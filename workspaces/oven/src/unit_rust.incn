@@ -45,6 +45,8 @@ from mixed_rust_inputs import prepare_mixed_rust
 from rust_freshness import RELAXED_MACRO_REFUSAL
 from rust_library_items import append_linked_record_sets
 from registry_units import RegistryUnits
+from registry_library_admission import stage_registry_library
+from registry_reader import registry_reader
 from rust_target import target_configuration
 from search_index import search_index
 from target_link import dual_macro_builds, shipped_host_units, with_shipped_externs
@@ -84,7 +86,7 @@ pub def describe_native(
     consumer_crumb: bool = false,
 ) -> Result[UnitDescription, str]:
     """Describe the source and prepare the exact native inputs checking and compilation share."""
-    mut unit = describe(source, profile, request)?
+    mut unit = describe(source, profile, request, registry_reader())?
     unit.unattended = unattended
     toolchain = toolchain_for(unit)?
     mut ready = prepare_native(unit, toolchain, unattended)?
@@ -363,12 +365,23 @@ def select_library(
         if documents.matches_fact(library, store, fact)?:
             trace(f"{label}: reused (built meanwhile by another command)")
             return retained_library(library, toolchain, store, fact, warnings)
-    return bake_library(store, identity, library, toolchain, output, key, provider_counts, warnings)
+    offered = stage_registry_library(store, library, toolchain, output, key)?
+    if let Some(staged) = offered.stage:
+        trace(f"{label}: admitted registry asset")
+        return seal_library(
+            store, library, staged, output.parent(), key, warnings, None, PreparedUnitCompletion(code=0),
+            provenance=offered.archive_evidence,
+        )
+    return bake_library(
+        store, identity, library, toolchain, output, key, provider_counts, warnings,
+        source_reason=offered.source_reason,
+    )
 
 
 def bake_library(
     store: Path, identity: str, library: UnitDescription, toolchain: Toolchain, output: Path,
     base: Key, provider_counts: Option[bool], warning: str, activation: Option[CallerActivation] = None,
+    source_reason: str = "",
 ) -> Result[PreparedUnitCompletion, str]:
     """Compile under the caller's claim and seal only the full artifact set for the selected mode."""
     directory = output.parent()
@@ -394,12 +407,15 @@ def bake_library(
     mut checked = bind_provider_rust_records(store, library, toolchain)?
     if checked.own_rust_signature != "":
         checked = retain_callable_products(checked, toolchain)?
+    reason = match source_reason:
+        "" => library_reason(store, library)
+        reached => reached
     compiled = compile_prepared_unit_completion(
         checked,
         toolchain,
         staged.joinpath(output.name()),
         Some(base),
-        library_reason(store, library),
+        reason,
         checked_warnings=warning_companion,
         library_checked_output=rows,
         provider_counts=provider_counts,
@@ -420,12 +436,16 @@ def bake_library(
         completed = seal_library(store, library, staged, directory, selected, warnings, rows, compiled)?
         retain_caller_items(library, base, inventory)
         return Ok(completed)
-    return seal_library(store, library, staged, directory, base, warning, rows, compiled)
+    provenance = match source_reason:
+        "" => ""
+        reason => f"incan library {library.profile} from source ({reason})"
+    return seal_library(store, library, staged, directory, base, warning, rows, compiled, provenance)
 
 
 def seal_library(
     store: Path, library: UnitDescription, staged: Path, directory: Path, key: Key,
     warnings: str, rows: Option[Path], compiled: PreparedUnitCompletion,
+    provenance: str = "",
 ) -> Result[PreparedUnitCompletion, str]:
     """Admit all required artifacts and retain their exact producer and dependency reach."""
     # 4. Publication can add an indexed Rust ABI cache, and the new manifest decides whether a vocabulary worker
@@ -447,7 +467,10 @@ def seal_library(
         record_payload(staged.joinpath(PROVIDER_CALL_SHAPES), key.digest, key.provenance)?
     _ = retain_checked_warnings(store, warnings, library, staged.joinpath(".checked-warnings"), false)?
     reaches = reached(store, [loaf.dir for loaf in library.loaves])?
-    fact = seal(store, unit_identity(key), staged, "library", unit_name(library), reaches, f"incan library {library.profile}")?
+    reason = match provenance:
+        "" => f"incan library {library.profile}"
+        recorded => recorded
+    fact = seal(store, unit_identity(key), staged, "library", unit_name(library), reaches, reason)?
     return Ok(PreparedUnitCompletion(
         code=compiled.code,
         plan_module_selection_digest=compiled.plan_module_selection_digest,

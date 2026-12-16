@@ -5,19 +5,10 @@ from std.fs import Path
 from files import read, read_bytes
 from home_paths import installation_catalog
 from loaf_identity import validate_loaf_identity
-from registry_audit_wire import VerifiedAudit
 from registry_configuration import RegistryConfiguration
-from registry_index import IndexVersion, signed_mirror_index_rows
+from registry_index import signed_mirror_index_rows
+from registry_source_selection import MirrorPackage
 from registry_observation import observe_mirror
-
-
-pub model MirrorPackage:
-    """An authenticated sparse index backed by one operator's registry registration and audit."""
-
-    pub registry: RegistryConfiguration
-    pub mirror: Path
-    pub audit: VerifiedAudit
-    pub rows: list[IndexVersion]
 
 
 pub def package_mirror(loaf: str, mirrors: list[RegistryConfiguration]) -> Result[Option[RegistryConfiguration], str]:

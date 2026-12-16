@@ -13,9 +13,9 @@ from pub::incan_platform.trace import Operation
 from files import read
 from git_pins import DependencySource, GitLoaf, GitPins, GitSource, LocalPin
 from jec import begin, record
-from loaf_identity import crate_name
+from loaf_identity import crate_name, is_adopted_scope
 from local_admission import admit_local
-from lock_format import lock_path, read_lock_text
+from lock_format import OvenLock, lock_path, read_lock_text
 from loaf_sources import source_root_for
 from observation import ObservationClock, observe
 from rust::std::rc import Rc
@@ -34,6 +34,7 @@ from manifest_intent import (
 )
 from manifest_tolerance import library_scripts, without_scripts
 from rust_activation import ActivationPurpose
+from registry_source_selection import RegistryMemo, RegistrySource, SourcePolicy, Supply, open_memo
 from error_text import intake_result, toml_result
 from workspace_inheritance import WorkspaceMembers, root_members
 from overlay_location import OverlayLocation
@@ -84,6 +85,11 @@ model ManifestStore:
     pub resolved_locks: Dict[str, str] = {}
     # The commit each Git dependency's revision is pinned to, and the trees this preparation handed out.
     pub git: GitPins = GitPins()
+    pub authored: Dict[str, RegistrySource] = {}
+    pub source_policy: SourcePolicy = SourcePolicy()
+    pub registry_memo: Option[RegistryMemo] = None
+    pub registry_supply: Option[Supply] = None
+    pub source_selection_set: bool = false
     # The preparation's root, which is read in place and never admitted, even when a path edge names it.
     pub root: str = ""
 
@@ -138,7 +144,10 @@ model ManifestStore:
             self.root = root.0
             self.git.select_workspace(root)?
             self.adopt_root_lock(root)
-        mut intent = intent_from_snapshot(snapshot, issued, standard)?
+        source = self.authored.get(root.0)
+        mut intent = intent_from_snapshot(snapshot, issued or source is not None, standard)?
+        if let Some(admitted) = source:
+            require_authored_source(admitted, intent, snapshot.evidence)?
         require_disjoint_sources(root, snapshot)?
         intent = self.locate_edges(root, intent, snapshot.evidence)?
         # A script that names the conventional library is ignored; the library is built as one (`manifest_tolerance`).
@@ -169,7 +178,11 @@ model ManifestStore:
                 Err(_) => pass
         if let Some(found) = text:
             match read_lock_text(found, path.0):
-                Ok(lock) => self.git.adopt(lock, root)
+                Ok(lock) =>
+                    self.git.adopt(lock, root)
+                    if not self.source_selection_set:
+                        self.source_policy.mode = lock.mode
+                        self.source_policy.previous = Some(lock)
                 # The same holds for a lock that does not decode.
                 Err(_) => pass
 
@@ -188,7 +201,10 @@ model ManifestStore:
         mut located = intent.clone()
         production = self.located(root, intent.dependencies, [], evidence)?
         located.dependencies = production.edges
-        located.rust_inputs = self.located_requests(root, intent.rust_inputs, [], evidence)? + production.crates
+        requests = self.located_requests(root, intent.rust_inputs, [], evidence)?
+        authored = self.registry_edges(root, requests, [], evidence)?
+        located.dependencies = located.dependencies + authored.edges
+        located.rust_inputs = authored.crates + production.crates
         mut overlays: Dict[str, list[RustInputRequest]] = {}
         for environment in sorted([name for name in intent.environment_local_dependencies.keys()]):
             selected = intent.environment_local_dependencies[environment].clone()
@@ -200,9 +216,15 @@ model ManifestStore:
             mut crates = production.crates.clone()
             if environment in overlays:
                 crates = overlays[environment].clone()
-            requests = intent.environment_rust_inputs[environment].clone()
-            placed = self.located_requests(root, requests, ["envs", environment], evidence)?
-            located.environment_rust_inputs[environment] = placed + crates
+            environment_requests = intent.environment_rust_inputs[environment].clone()
+            placed = self.located_requests(root, environment_requests, ["envs", environment], evidence)?
+            environment_sources = self.registry_edges(root, placed, ["envs", environment], evidence)?
+            if len(environment_sources.edges) > 0:
+                local = match located.environment_local_dependencies.get(environment):
+                    Some(selected) => selected
+                    None => production.edges
+                located.environment_local_dependencies[environment] = local + environment_sources.edges
+            located.environment_rust_inputs[environment] = environment_sources.crates + crates
         # 3. A fetched Loaf reads nothing outside its repository.
         self.contained(root, located, evidence)?
         return Ok(located)
@@ -249,6 +271,46 @@ model ManifestStore:
                 located.path = Some(self.selected_path(found, path, evidence, field)?)
             placed.append(located)
         return Ok(placed)
+
+    def registry_edges(
+        mut self, root: Path, requests: list[RustInputRequest], environment: list[str], evidence: ManifestEvidence,
+    ) -> Result[LocatedEdges, IntakeError]:
+        """Place an authenticated authored dependency in the ordinary graph under its declared alias."""
+        mut selected = LocatedEdges()
+        for request in requests:
+            loaf = request.loaf.unwrap_or("")
+            if request.path is not None or "/" not in loaf or is_adopted_scope(loaf.split("/")[0]):
+                selected.crates.append(request)
+                continue
+            field = environment + ["dependencies", request.alias]
+            supply = match self.registry_supply:
+                Some(provider) => provider
+                None =>
+                    selected.crates.append(request)
+                    continue
+            memo = match self.registry_memo:
+                Some(known) => known
+                None => open_memo(Path(self.root), self.source_policy)
+            self.registry_memo = Some(memo)
+            match supply(memo, loaf, request.version, root.0 == self.root):
+                Err(reason) => return Err(edge_refusal(evidence, field, reason))
+                Ok(None) => selected.crates.append(request)
+                Ok(Some(source)) =>
+                    project = self.snapshot(source.root)?
+                    intent = intent_from_snapshot(project, true, false)?
+                    require_authored_source(source, intent, project.evidence)?
+                    self.authored[source.root.0] = source
+                    library = Path(source_root_for(source.root, intent)).joinpath("lib.incn")
+                    if library.is_file() and request.target is None:
+                        selected.edges.append(LocalDependency(
+                            alias=request.alias, path=source.root.0, optional=request.optional,
+                            default_features=request.default_features, features=request.features,
+                        ))
+                    else:
+                        mut native = request.clone()
+                        native.path = Some(source.root.0)
+                        selected.crates.append(native)
+        return Ok(selected)
 
     def selected_path(
         mut self, found: DependencySource, authored: str, evidence: ManifestEvidence, field: list[str],
@@ -303,6 +365,20 @@ model ManifestStore:
                 return Ok(None)
 
 
+def require_authored_source(
+    source: RegistrySource, intent: ProjectIntent, evidence: ManifestEvidence,
+) -> Result[None, IntakeError]:
+    """Match the manifest to the admitted publication and keep any authored edge inside the registry provider."""
+    if (
+        intent.name != source.row.loaf or intent.version != source.row.version
+        or hexlify(evidence.sha256_digest) != source.manifest_digest
+    ):
+        return Err(edge_refusal(evidence, [], "authored source manifest differs from the signed publication"))
+    if len(intent.dependencies) > 0 or len([request for request in intent.rust_inputs if request.path is not None]) > 0:
+        return Err(edge_refusal(evidence, ["dependencies"], "published Loaves require registry dependencies"))
+    return Ok(None)
+
+
 model LocatedEdges:
     """One dependency list with its Git edges located, and the Rust-facet requests its Rust-crate Git edges make."""
 
@@ -331,6 +407,11 @@ pub model ManifestReader:
     pub state: Rc[RefCell[ManifestStore]] = Rc.new(RefCell.new(ManifestStore()))
     # Exact physical manifest paths and digests already admitted by the source publisher.
     issued_manifests: Dict[str, str] = {}
+
+    @staticmethod
+    pub def with_registry(supply: Supply) -> ManifestReader:
+        """Use the executable's registry provider within this preparation's source readings."""
+        return ManifestReader(state=Rc.new(RefCell.new(ManifestStore(registry_supply=Some(supply)))))
 
     @staticmethod
     pub def for_issued(admitted: Dict[str, str]) -> ManifestReader:
@@ -428,6 +509,23 @@ pub def editor_placement(reader: ManifestReader) -> Option[OverlayLocation]:
     """The overlay placement the preparation used to resolve this project's dependencies."""
     held = reader.state.as_ref().borrow()
     return held.deref().git.editor_placement()
+
+
+pub def select_registry_sources(
+    reader: ManifestReader, mode: str, locked: bool, previous: Option[OvenLock], supply: Supply,
+) -> None:
+    """Give intake the registry provider and the exact source policy selected by reconciliation."""
+    mut held = reader.state.as_ref().borrow_mut()
+    mut store = held.deref_mut()
+    store.source_policy = SourcePolicy(mode=mode, locked=locked, previous=previous)
+    store.registry_supply = Some(supply)
+    store.source_selection_set = true
+
+
+pub def authored_source(reader: ManifestReader, root: str) -> Option[RegistrySource]:
+    """Return the registry evidence for a graph-owned source copy."""
+    held = reader.state.as_ref().borrow()
+    return held.deref().authored.get(root)
 
 
 pub def read_project(

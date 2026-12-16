@@ -1,0 +1,118 @@
+"""Resolve authored sources from the operator's signed sparse-index mirrors."""
+
+from rust::std::ops import DerefMut
+from rust::std::sync import Arc
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from files import read, read_bytes
+from git_store import GitStore
+from registry_configuration import configured_registries
+from registry_dependency_selection import require_source_policy
+from registry_index import IndexVersion
+from registry_mirror_index import observe_package, package_mirror
+from registry_source_selection import AuthoredSources, MirrorPackage, RegistryMemo, RegistrySource
+from registry_projection import verify_projection
+from registry_trust import StatementKind
+from rust_fact_values import fact_digest
+from source_archive_codec import read_archive
+from trust_policy import PUBLISHER, load as load_trust
+
+
+pub def select_source(
+    state: RegistryMemo, loaf: str, requirement: str, direct: bool,
+) -> Result[Option[RegistrySource], str]:
+    """Borrow one request's registry state for this source selection."""
+    mut held = state.as_ref().lock().map_err((_) => "the registry source selection lock is poisoned")?
+    return supply(held.deref_mut(), loaf, requirement, direct)
+
+
+def supply(
+    mut state: BorrowedMut[AuthoredSources], loaf: str, requirement: str, direct: bool,
+) -> Result[Option[RegistrySource], str]:
+    """
+    Admit an authored source for the ordinary dependency graph.
+
+    1. Find the configured mirror and authenticate its sparse index.
+    2. Keep the compatible source pin or select the requested version and apply publisher policy.
+    3. Admit the exact source archive and share its copy across this graph.
+    """
+    # 1. A pin cannot silently move to the installed supply if its configured mirror omits the package.
+    pins = state.policy.pins(loaf, requirement)?
+    package = match select_package(state, loaf)?:
+        Some(found) => found
+        None =>
+            if len(pins) > 0:
+                return Err(f"{loaf}: no configured mirror for the locked source")
+            return Ok(None)
+    observed = package.as_ref()
+    if len([row for row in observed.rows if row.publisher_scope != ""]) == 0:
+        if len(pins) > 0:
+            return Err(f"{loaf}: mirror omitted the locked authored publication")
+        return Ok(None)
+
+    # 2. Version selection precedes native unit selection.
+    row = state.policy.select_row(observed, loaf, requirement, direct, pins)?
+    if state.publishers is None:
+        state.publishers = Some(load_trust(Some(state.consumer))?.values(PUBLISHER))
+    require_source_policy(observed.audit, row, state.publishers.unwrap_or([]), pinned=len(pins) == 1)?
+
+    # 3. Each selected version is placed once for the graph's shared manifest reader.
+    key = f"{row.loaf}@{row.version}"
+    if let Some(selected) = state.selected.get(key):
+        return Ok(Some(selected))
+    source = place_source(package, row)?
+    state.selected[key] = source
+    return Ok(Some(source))
+
+
+def select_package(mut state: BorrowedMut[AuthoredSources], loaf: str) -> Result[Option[Arc[MirrorPackage]], str]:
+    """Read operator registrations once and retain each authenticated package projection."""
+    if let Some(selected) = state.packages.get(loaf):
+        return Ok(Some(selected))
+    registrations = match state.operator:
+        Some(known) => known
+        None => configured_registries(state.consumer)?
+    state.operator = Some(registrations)
+    if let Some(registry) = package_mirror(loaf, registrations)?:
+        package = Arc.new(observe_package(loaf, registry)?)
+        state.packages[loaf] = package
+        return Ok(Some(package))
+    return Ok(None)
+
+
+def place_source(package: Arc[MirrorPackage], row: IndexVersion) -> Result[RegistrySource, str]:
+    """Check the archive and version manifest and admit one copy at its exact assumed source identity."""
+    mirror = package.as_ref().mirror
+    origin = mirror.joinpath(f"{row.loaf}/{row.version}")
+    stores = GitStore.selected()?
+    checksum = row.checksum
+    if not fact_digest(checksum):
+        return Err(f"{row.loaf}: signed source has an invalid digest")
+    published = signed_source_manifest(package.as_ref(), row)?
+    manifest_digest = hexlify(sha256.digest(published))
+    if let Some(root) = stores.admitted(origin.0, checksum)?:
+        return Ok(RegistrySource(package=package, row=row, root=root, manifest_digest=manifest_digest))
+    archive = mirror.joinpath(f"blobs/sha256/{checksum[7:]}.tar")
+    if archive.is_symlink() or not archive.is_file():
+        return Err(f"{row.loaf} {row.version}: mirror is missing source archive {checksum}")
+    raw = read_bytes(archive)?
+    if "sha256:" + hexlify(sha256.digest(raw)) != checksum:
+        return Err(f"{row.loaf} {row.version}: source digest differs from the signed index")
+    members = read_archive(raw)?
+    if len([member.path for member in members if member.path == "loaf.toml" and member.data == published]) != 1:
+        return Err(f"{row.loaf} {row.version}: authored archive manifest differs from the issued manifest")
+    root = stores.admit_registry_source(origin, checksum, members)?
+    return Ok(RegistrySource(package=package, row=row, root=root, manifest_digest=manifest_digest))
+
+
+def signed_source_manifest(package: Borrowed[MirrorPackage], row: IndexVersion) -> Result[bytes, str]:
+    """Authenticate the version's rendered manifest at its immutable path."""
+    relative = f"{row.loaf}/{row.version}/loaf.toml"
+    manifest = package.mirror.joinpath(relative)
+    statement = Path(manifest.0 + ".statement")
+    if manifest.is_symlink() or not manifest.is_file() or statement.is_symlink() or not statement.is_file():
+        return Err(f"{row.loaf} {row.version}: mirror is missing its signed authored manifest")
+    content = read_bytes(manifest)?
+    _ = verify_projection(package.audit, StatementKind.Manifest, relative, content, read(statement)?, 0)?
+    return Ok(content)

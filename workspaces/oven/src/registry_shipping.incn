@@ -8,6 +8,8 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
+from baked_loaf import BakedLoaf, evidence_name, receipt_name
+from compiler_signature_documentation import SIGNATURE_DOCUMENTATION_FILE
 from bakery_records import Fact
 from closure_compile import ProductFile
 from closure_products import NativeProducts
@@ -132,7 +134,9 @@ pub model AssetProduct:
         mut representation: Option[TarEntry] = None
         mut payload = ""
         for member in fact.files:
-            if member.path.startswith(".") or member.path.endswith(".oven-unit"):
+            if member.path == evidence_name(package) or member.path.endswith(".oven-unit"):
+                continue
+            if member.path.startswith(".") and member.path != SIGNATURE_DOCUMENTATION_FILE:
                 continue
             data = read_bytes(payload_path(store, member.digest))?
             if hexlify(sha256.digest(data)) != member.digest or len(data) != member.size:
@@ -141,6 +145,9 @@ pub model AssetProduct:
             if member.path == library:
                 name = "payload"
                 payload = f"sha256:{member.digest}"
+            elif member.path == receipt_name(package):
+                baked = BakedLoaf(receipt_digest="sha256:" + member.digest)
+                files.append(baked.member(package)?)
             elif member.path == f"{stem}.incnbody":
                 representation = Some(TarEntry(path=member.path, data=data, executable=false))
             files.append(TarEntry(path=name, data=data, executable=member.program))

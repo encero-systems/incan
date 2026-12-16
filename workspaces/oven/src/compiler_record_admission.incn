@@ -106,7 +106,7 @@ def compiler_record_receipt(records: list[Record]) -> Result[str, str]:
     return Ok(hexlify(digest.finalize_bytes()))
 
 
-def read_export(directory: Path) -> Result[list[CompilerExportMember], str]:
+pub def read_export(directory: Path) -> Result[list[CompilerExportMember], str]:
     """The declared typed index is authoritative. A predecessor index must name the same canonical object paths."""
     index_path = directory.joinpath("index.crumb")
     if index_path.is_file():
@@ -205,7 +205,7 @@ pub def shipped_pin(document: JsonValue) -> Result[Option[CompilerRecordPin], st
             return Ok(Some(CompilerRecordPin(root=required_text(value, "root")?, digest=required_text(value, "digest")?, directory=directory)))
 
 
-def export_records(driver: str, installed: Path, output: Path, typed: bool) -> Result[None, str]:
+pub def export_records(driver: str, installed: Path, output: Path, typed: bool) -> Result[None, str]:
     """Have the candidate compiler validate the installed manifests and export their compiler records into `output`."""
     mut arguments = ["--compiler-records", installed.0, output.0]
     if typed:

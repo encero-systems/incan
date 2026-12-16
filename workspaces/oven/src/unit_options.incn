@@ -5,6 +5,7 @@ PATH, the profile, feature flags, substitutes, program entries and the other uni
 
 from features import FeatureRequest
 from intake import ManifestReader
+from registry_reader import registry_reader
 from cli_help import refused_option
 from command_help import UNIT_VALUE_OPTIONS
 
@@ -39,7 +40,7 @@ pub model Options:
 
 pub def parse_options(arguments: list[str], default_path: str = "", outputs: bool = false) -> Result[Options, str]:
     """The unit options: one PATH, or `default_path` when the command has one, and the profile and feature flags."""
-    mut options = Options()
+    mut options = Options(manifests=registry_reader())
     mut index = 0
     while index < len(arguments):
         argument = arguments[index]

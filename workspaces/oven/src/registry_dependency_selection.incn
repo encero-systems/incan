@@ -24,19 +24,10 @@ pub model RegistryDependencySelection:
 
     pub def available(self, row: IndexVersion) -> Result[PublishedVersion, str]:
         """Require current publisher authority and an exact source and profile binding."""
-        label = f"{row.loaf} {row.version}"
-        scope = row.loaf.split("/")[0]
-        policy_publisher = match row.publisher_scope:
-            "" => row.publisher
-            declared => declared
-        if not (row.adopted and is_adopted_scope(scope)) and policy_publisher not in self.publishers:
-            return Err(f"{label}: publisher {row.publisher} is not trusted")
-        require_not_revoked(RevocationKind.Publisher, row.publisher, self.audit.revocations)?
+        require_source_policy(self.audit, row, self.publishers)?
         if row.publisher_scope != "":
-            require_not_revoked(RevocationKind.Publisher, row.publisher_scope, self.audit.revocations)?
-        if row.yanked:
-            return Err(f"{label}: the signed index has yanked this version")
-        audit_advisories(row.loaf, row.version, self.audit.advisories)?
+            return Ok(PublishedVersion(loaf=row.loaf, version=row.version))
+        label = f"{row.loaf} {row.version}"
         registry = f"sha256:{self.audit.registry}"
         for unit in self.units:
             if (
@@ -90,3 +81,24 @@ pub model RegistryDependencySelection:
         if blocked and change.text == original:
             return Err(f"{locked.name} {locked.version}: the requirement blocks recovery from signed registry state")
         return Ok(change)
+
+
+pub def require_source_policy(
+    audit: VerifiedAudit, row: IndexVersion, publishers: list[str], pinned: bool = false,
+) -> Result[None, str]:
+    """Check publisher enrollment, revocations and availability of one authenticated source version."""
+    label = f"{row.loaf} {row.version}"
+    scope = row.loaf.split("/")[0]
+    policy_publisher = match row.publisher_scope:
+        "" => row.publisher
+        declared => declared
+    if not (row.adopted and is_adopted_scope(scope)) and policy_publisher not in publishers:
+        return Err(f"{label}: publisher {row.publisher} is not trusted")
+    require_not_revoked(RevocationKind.Publisher, row.publisher, audit.revocations)?
+    if row.publisher_scope != "":
+        require_not_revoked(RevocationKind.Publisher, row.publisher_scope, audit.revocations)?
+    if row.yanked and not pinned:
+        return Err(f"{label}: the signed index has yanked this version")
+    audit_advisories(row.loaf, row.version, audit.advisories)?
+    require_not_revoked(RevocationKind.Artifact, row.checksum, audit.revocations)?
+    return Ok(None)

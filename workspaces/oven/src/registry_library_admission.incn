@@ -1,0 +1,104 @@
+"""Admit an authenticated registry archive under the ordinary selected library key."""
+
+from std.fs import Path
+from baked_loaf import admitted_bake, evidence_name
+from bakery import staging
+from compiler_record_admission import export_records, read_export
+from compiler_signature_documentation import (
+    SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
+)
+from intake import authored_source
+from registry_asset_archive import AssetArchive, read_mirrored_archive
+from registry_asset_offer import AssetDemand, AssetOffer, read_mirror_asset_offer
+from registry_source_selection import RegistrySource
+from scratch import scratch_directory
+from storage_admission import release
+from toolchain import Toolchain
+from unit import UnitDescription
+from unit_freshness import Key
+from unix_source_mode import set_unix_source_mode
+
+
+pub model RegistryLibrary:
+    """An authenticated stage or a reason to produce the library from its verified source."""
+
+    pub stage: Option[Path] = None
+    pub source_reason: str = ""
+    pub archive_evidence: str = ""
+
+
+pub def stage_registry_library(
+    store: Path, library: UnitDescription, toolchain: Toolchain, output: Path, key: Key,
+) -> Result[RegistryLibrary, str]:
+    """
+    Under the ordinary unit claim, stage an exact asset if the selected source offers it.
+
+    1. Select from the authenticated registry version using the library's already-computed RFC 124 identity.
+    2. Verify provenance and archive integrity before staging.
+    3. Check the original compiler receipt before handing the stage to ordinary Bakery sealing.
+    """
+    # 1. Only a source supplied by the active registry provider has an asset offer.
+    source = match authored_source(library.manifests, library.project_root):
+        None => return Ok(RegistryLibrary())
+        Some(found) => found
+    offer = match published_offer(source, library, key)?:
+        None => return Ok(RegistryLibrary(source_reason="no published asset matches the selected unit"))
+        Some(found) => found
+
+    # 2. The archive is still inert when the independent checks run.
+    package = source.package.as_ref()
+    archive = match read_mirrored_archive(offer, package.mirror, package.registry)?:
+        None => return Ok(RegistryLibrary(source_reason=f"the verified archive {offer.archive} is unavailable"))
+        Some(found) => found
+    if archive.library != output.name():
+        return Err(f"{library.package}: registry archive names another primary library {archive.library}")
+    bytes = archive_size(archive)
+
+    # 3. A refused asset leaves no selectable unit.
+    staged = staging(store, key.digest, bytes)?
+    match prepare_asset(archive, staged, library, toolchain):
+        Ok(_) => return Ok(RegistryLibrary(
+            stage=Some(staged), archive_evidence=f"verified registry asset {offer.archive}",
+        ))
+        Err(reason) =>
+            _ = staged.remove_tree()
+            release(store, staged.name())
+            return Err(reason)
+
+
+def published_offer(
+    source: RegistrySource, library: UnitDescription, key: Key,
+) -> Result[Option[AssetOffer], str]:
+    """Ask the authenticated source's registry for the unit required by this plan."""
+    demand = AssetDemand(
+        loaf=library.package, version=library.version, source=source.row.checksum, identity=key.digest,
+    )
+    package = source.package.as_ref()
+    return read_mirror_asset_offer(package.mirror, package.audit, demand, [source.row.publisher_scope])
+
+
+def archive_size(archive: AssetArchive) -> int:
+    """Reserve enough staging bytes for the accepted archive members."""
+    mut bytes = 0
+    for member in archive.members:
+        bytes += len(member.data)
+    return bytes
+
+
+def prepare_asset(
+    archive: AssetArchive, staged: Path, library: UnitDescription, toolchain: Toolchain,
+) -> Result[None, str]:
+    """Verify compiler records and the same dependency documentation the ordinary library admission checks."""
+    _ = archive.stage(staged, set_unix_source_mode)?
+    temporary = scratch_directory()?
+    exported = temporary.path().joinpath("compiler-records")
+    export_records(toolchain.driver, staged, exported, true)?
+    if len(read_export(exported)?) == 0:
+        return Err(f"{library.package}: registry archive contains no verified compiler records")
+    baked = admitted_bake(staged, library.package)?
+    if not staged.joinpath(evidence_name(library.package)).is_file():
+        baked.write(staged, library.package)?
+    reads = read_signature_documentation(staged.joinpath(SIGNATURE_DOCUMENTATION_FILE))?
+    if not SignatureDocSelection().matches(library, reads)?:
+        return Err(f"{library.package}: registry archive's dependency documentation differs from the selected inputs")
+    return Ok(None)
