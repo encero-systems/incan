@@ -6,11 +6,14 @@ from rust::std::rc import Rc
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from std.json import JsonValue
-from pub::incan_platform.error_text import store_result
+from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_delete, stage_put
 from pub::internal_models import CompiledBodyValue
 from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_record
-from pub::internal_models.library_fact_archive import published_documentation_revisions
+from pub::internal_models.library_fact_archive import (
+    decode_signature_documentation_module, decode_signature_documentation_page, encode_signature_documentation_page,
+    published_documentation_revisions,
+)
 from pub::internal_models.records import RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
 from bakery import candidate_facts, fact_member, payload_current, verify_fact
@@ -19,8 +22,7 @@ from compiler_graph_records import REVERSE_EDGE, decode_record_key
 from compiler_source_projection import SourceFamily
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_body_projection import add_namespace_read
-from error_text import json_result
-from files import json_text, parse_json, read
+from files import parse_json
 from json_fields import required_text
 from store_path_conversion import payload_path
 from unit import UnitDescription
@@ -42,13 +44,9 @@ pub model SignatureDocRead:
         """Address the canonical declaration independently of its publication generation and import spelling."""
         return documentation_key(origin, self.provider, self.anchor)
 
-    pub def json(self) -> JsonValue:
-        """Preserve exactly the checker-owned read in the graph and native selection."""
-        return JsonValue.object({
-            "provider": JsonValue.string(self.provider),
-            "anchor": JsonValue.string(self.anchor),
-            "revision": JsonValue.string(self.revision),
-        })
+    pub def observation(self) -> tuple[str, str, str]:
+        """Pass the checked evidence to the shared compiler record codec."""
+        return (self.provider, self.anchor, self.revision)
 
 
 model DocumentationValues:
@@ -172,18 +170,6 @@ def parse_read(value: JsonValue) -> Result[SignatureDocRead, str]:
     ))
 
 
-def parse_reads(value: JsonValue) -> Result[list[SignatureDocRead], str]:
-    """Read the exact documented declarations of one module."""
-    items = json_result(value.expect_array())?
-    return Ok([parse_read(item)? for item in items])
-
-
-def read_sets(text: str) -> Result[Dict[str, list[SignatureDocRead]], str]:
-    """Decode module-indexed evidence produced by the checker or retained with a unit."""
-    fields = json_result(parse_json(text)?.expect_object())?
-    return Ok({module: parse_reads(fields[module])? for module in fields.keys()})
-
-
 pub def read_signature_documentation(path: Path) -> Result[Dict[str, list[SignatureDocRead]], str]:
     """Read the optional bounded proof. A unit that never queried a published docstring has none."""
     if not path.is_file():
@@ -191,7 +177,15 @@ pub def read_signature_documentation(path: Path) -> Result[Dict[str, list[Signat
     size = path.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
     if size <= 0 or size > 67108864:
         return Err(f"invalid signature documentation proof length {size}")
-    return read_sets(read(path)?)
+    data = io_result(path.read_bytes())?
+    rows = decode_signature_documentation_page(data)?
+    mut documents: Dict[str, list[SignatureDocRead]] = {}
+    for module, reads in rows:
+        documents[module] = [
+            SignatureDocRead(provider=provider, anchor=anchor, revision=revision)
+            for provider, anchor, revision in reads
+        ]
+    return Ok(documents)
 
 
 def checked_documentation_keys(fields: bytes, identity: str, origin: str) -> Result[list[RecordKey], str]:
@@ -223,7 +217,7 @@ def stage_documentation_modules(
     for module in modules:
         key = module_key(origin, module)
         if module in reads:
-            encoded = json_text(JsonValue.array([read.json() for read in reads[module]]))?.encode("utf-8")
+            encoded = encode_signature_documentation_page([(module, [read.observation() for read in reads[module]])])?
             stage_put(transaction, key, encoded)
         elif key in previous:
             stage_delete(transaction, key)
@@ -235,16 +229,15 @@ pub def retained_documentation_page(
 ) -> Result[Option[bytes], str]:
     """Travel with the selected namespace pages, excluding any module this request already invalidated."""
     prefix = module_key(origin)
-    mut rows: Dict[str, JsonValue] = {}
+    mut rows: list[tuple[str, list[tuple[str, str, str]]]] = []
     for key in store_result(keys_with_prefix(selected, prefix))?:
         name = key[len(prefix):]
         if name in complete_namespaces:
             if let Some(value) = store_result(get(selected, key))?:
-                text = value.decode("utf-8", "strict").map_err((error) => f"invalid documentation read set: {error}")?
-                rows[name] = parse_json(text)?
+                rows.append((name, decode_signature_documentation_module(name, value)?))
     if len(rows) == 0:
         return Ok(None)
-    return Ok(Some(json_text(JsonValue.object(rows))?.encode("utf-8")))
+    return Ok(Some(encode_signature_documentation_page(rows)?))
 
 
 pub def stage_current_documentation(
