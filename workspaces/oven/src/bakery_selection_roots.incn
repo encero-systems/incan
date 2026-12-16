@@ -1,10 +1,10 @@
 """Read live native retention roots from the Bakery's authenticated current views."""
 
 from pub::incan_platform.error_text import store_result
-from pub::incan_platform.store import Snapshot, get, keys_with_prefix, view_snapshot
+from pub::incan_platform.store import Lookup, Snapshot, keys_with_prefix, lookup, view_snapshot
 from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
 from engine_program_records import (
-    STANDALONE_PROGRAM_PREFIX, decode_program, program_key, selected_program_handle,
+    STANDALONE_PROGRAM_PREFIX, program_key, retained_program_units, selected_program_handle,
 )
 
 
@@ -32,9 +32,9 @@ def selected_roots(current: Snapshot) -> Result[list[str], str]:
 
 def keep_descriptor(selected: Snapshot, key: str, mut roots: set[str]) -> Result[None, str]:
     """Mark the units named by a live, successfully decoded descriptor."""
-    if let Some(data) = store_result(get(selected, key))?:
-        unit = decode_program(key, data)?
-        roots.add(unit.identity)
-        if unit.warnings != "":
-            roots.add(unit.warnings)
+    if let Lookup.Found(data) = store_result(lookup(selected, key))?:
+        identity, warnings = retained_program_units(key, data.view)?
+        roots.add(identity)
+        if warnings != "":
+            roots.add(warnings)
     return Ok(None)

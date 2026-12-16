@@ -11,6 +11,7 @@ from std.fs import Path
 from files import write, json_text, parse_json
 from bakery import find
 from bakery_roots import Collected, collect, leased_units
+from bakery_selection_roots import native_selection_roots
 from compiler_graph_records import ReceiptProjectionCache
 from engine_programs import (
     read_program,
@@ -21,13 +22,16 @@ from engine_programs import (
     selected_program,
     view_sealed,
 )
-from engine_program_records import SELECTION_KEY, decode_program, decode_selection, encode_selection
+from engine_program_records import SELECTION_KEY, decode_program, decode_selection, encode_selection, program_key
 from engine_epochs import prepare_admitted_submit, prepare_submit
 from engine_client import service_generation, service_identity
 from engine_environment import encode_entries
 from request_environment import oven_environment
 from compiler_worker import relay_console
 from pub::incan_platform.store import SnapshotAdmission, Transaction, durable_commits, begin, get, put, commit, commit_group
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import encode_graph_row
+from std.primitives.crumb.values import Value
 from store_path_conversion import compact, snapshot, store_path
 from engine_proofs import report
 from std.json import JsonValue, parse
@@ -269,7 +273,54 @@ def check_native_program_records(store: Path, unit: NativeUnit, handle: str, vie
     restored = select_program(store, legacy_view, unit, legacy_handle)?
     assert store_result(get(restored.snapshot, legacy_key))? == Some(legacy)
     assert store_result(get(restored.snapshot, SELECTION_KEY))? == Some(encode_selection(legacy_view, legacy_handle)?)
+    prove_positioned_retention()?
     return Ok(None)
+
+
+def prove_positioned_retention() -> Result[None, str]:
+    """Keep both roots of a positioned selection and refuse a descriptor whose embedded key disagrees."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    view = "prior-positioned-selection"
+    handle = program_handle("positioned epoch", "compiler", view)?
+    key = program_key(handle)
+    initial = store_result(snapshot(store, view))?
+    mut transaction = put(begin(initial), key, positioned_descriptor(key)?)
+    transaction = put(transaction, SELECTION_KEY, encode_selection(view, handle)?)
+    admitted = store_result(commit(transaction))?
+    roots = native_selection_roots(store_result(snapshot(store))?)?
+    assert "positioned-unit" in roots and "positioned-warnings" in roots
+
+    corrupted = put(begin(admitted), key, positioned_descriptor(key + "-other")?)
+    _ = store_result(commit(corrupted))?
+    result = native_selection_roots(store_result(snapshot(store))?)
+    match result:
+        Ok(_) => return Err("retention accepted a positioned descriptor under another key")
+        Err(reason) => assert "native descriptor was stored under a different key" in reason, reason
+    return Ok(None)
+
+
+def positioned_descriptor(key: str) -> Result[bytes, str]:
+    """Generate the positioned descriptor using the stored field identities and declaration order of version 5."""
+    selector = b"natun5\x00"
+    description = model_description(selector, "incan.engine.native-unit/5", [
+        ModelField(identity=b"binary", name="binary", storage="string"),
+        ModelField(identity=b"ident_", name="identity", storage="string"),
+        ModelField(identity=b"key___", name="key", storage="string"),
+        ModelField(identity=b"paylod", name="payload", storage="string"),
+        ModelField(identity=b"warn__", name="warnings", storage="string"),
+        ModelField(identity=b"prepar", name="preparation", storage="binary"),
+        ModelField(identity=b"zzpos_", name="position_sources", storage="list<string>"),
+    ])
+    return encode_graph_row(selector, description, [
+        required_value(b"binary", Value.Text("program")),
+        required_value(b"ident_", Value.Text("positioned-unit")),
+        required_value(b"key___", Value.Text(key)),
+        required_value(b"paylod", Value.Text("payload")),
+        required_value(b"warn__", Value.Text("positioned-warnings")),
+        required_value(b"prepar", Value.Binary(b"")),
+        required_value(b"zzpos_", Value.List([Value.Text("library\tselected.incnlib")])),
+    ])
 
 
 pub def test_a_finished_request_s_spans_reach_the_trace_while_its_engine_runs() -> Result[None, str]:
