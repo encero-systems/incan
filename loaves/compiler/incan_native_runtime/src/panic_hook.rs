@@ -3,6 +3,7 @@
 use std::io::Write;
 
 mod executable_positions;
+mod native_cells;
 use std::panic::{self, PanicHookInfo};
 
 /// Install canonical reporting before native entry execution, preserving unwinding and exit status.
@@ -38,7 +39,7 @@ fn report_panic(info: &PanicHookInfo<'_>) {
 
 /// Open the executable's source map only for a panic that reports an Incan source location.
 fn authored_position(location: &panic::Location<'_>, source: &str) -> Option<(i64, i64)> {
-    let rows = executable_positions::read()?;
+    let rows = executable_positions::read(std::ptr::from_ref(location).addr())?;
     let native = (i64::from(location.line()), i64::from(location.column()));
     let mut nearest = None;
     for row in rows.lines() {
