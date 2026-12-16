@@ -22,7 +22,7 @@ use crate::list_iteration::frozen_list_snapshot_declaration;
 use crate::nominal_frames::whole_slot;
 use crate::slice_inputs::{slice_copy_declaration, slice_element, viewed_list_shape};
 
-/// Retain the checked source of a frozen sequence or an indexed nested-list length.
+/// Retain the checked source of a nonlocal sequence or an indexed nested-list length.
 pub(crate) fn checked_sequence_call(
     body: &Body,
     callee: &Callee,
@@ -82,7 +82,7 @@ pub(crate) fn checked_sequence_call(
         native_constructor: false,
         start,
     };
-    (facts.frozen_sequence_input().is_some() || facts.indexed_list_length().is_some()).then_some(facts)
+    (facts.nonlocal_sequence_input().is_some() || facts.indexed_list_length().is_some()).then_some(facts)
 }
 
 /// Declare the selected owned index read and the length of the resulting sequence.
@@ -121,8 +121,8 @@ pub(crate) fn declare_indexed_list_length(
     Ok(())
 }
 
-/// Select the runtime operation from the frozen carrier while leaving its contents in the checked body.
-pub(crate) fn declare_frozen_sequence(
+/// Declare the selected sequence operation while leaving its contents in the checked body.
+pub(crate) fn declare_nonlocal_sequence(
     frame: &FrameSelection<'_>,
     (builtin, source): (BuiltinFnId, &IncanType),
     intrinsics: &[EnumDeclaration],
@@ -131,7 +131,7 @@ pub(crate) fn declare_frozen_sequence(
 ) -> Result<(), String> {
     let source = crate::frame_call_types::close_arguments(frame, std::slice::from_ref(source))?;
     let [source] = source.as_slice() else {
-        return Err("checked frozen length lost its carrier".into());
+        return Err("checked nonlocal sequence lost its carrier".into());
     };
     let native = crate::layout_types::native_source_type(
         &frame.program.constructors,
@@ -143,10 +143,14 @@ pub(crate) fn declare_frozen_sequence(
         frame.file,
     )?;
     if builtin == BuiltinFnId::Len {
-        externals.push(
-            crate::list_methods::frozen_length_declaration(&native, span)?
-                .ok_or("checked frozen length has no immutable carrier")?,
-        );
+        let declaration = if let Some(declaration) = crate::list_methods::frozen_length_declaration(&native, span)? {
+            declaration
+        } else if let Some((leaf, depth)) = crate::lists::list_shape(&native) {
+            crate::list_methods::list_length_declaration(leaf, depth, span)
+        } else {
+            crate::hashed_collections::collection_length_declaration(&native, span)?
+        };
+        externals.push(declaration);
         return Ok(());
     }
     declare_sequence_operation(native, builtin, span, externals)

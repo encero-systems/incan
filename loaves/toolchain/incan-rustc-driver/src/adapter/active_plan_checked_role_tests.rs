@@ -8,6 +8,47 @@ use incan_mir_plan_native::fold_native_frame;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 
+pub(super) const STATIC_OPERATIONS: &str = concat!(
+    "def first() -> set[int]:\n    return {1}\n\n",
+    "def next_value() -> dict[str, int]:\n    return {\"old\": len(MEMBERS)}\n\n",
+    "static MEMBERS: set[int] = first()\n",
+    "static COUNTS: dict[str, int] = next_value()\n",
+    "static ITEMS: list[int] = [1]\n",
+    "static FLAG: bool = true\n",
+    "static RATIO: float = 1.5\n",
+    "static COUNT: int = 17\n",
+    "static LABEL: str = \"old\"\n",
+    "const RAW: FrozenDict[str, bytes] = {\"one\": b\"one\"}\n\n",
+    "def own_baked_bytes(values: FrozenDict[str, bytes]) -> bytes:\n    return values[\"one\"]\n\n",
+    "def update() -> None:\n",
+    "    MEMBERS = {2, 3}\n",
+    "    COUNTS = {\"new\": 2, \"other\": 3}\n",
+    "    ITEMS = [2, 3]\n",
+    "    FLAG = false\n",
+    "    RATIO = 2.5\n",
+    "    COUNT = 18\n",
+    "    LABEL = \"new\"\n\n",
+    "def main() -> int:\n",
+    "    assert FLAG\n",
+    "    assert RATIO == 1.5\n",
+    "    assert COUNT == 17\n",
+    "    assert LABEL == \"old\"\n",
+    "    assert len(MEMBERS) == 1\n",
+    "    assert len(COUNTS) == 1\n",
+    "    assert len(ITEMS) == 1\n",
+    "    assert COUNTS[\"old\"] == 1\n",
+    "    assert own_baked_bytes(RAW) == b\"one\"\n",
+    "    update()\n",
+    "    assert not FLAG\n",
+    "    assert RATIO == 2.5\n",
+    "    assert COUNT == 18\n",
+    "    assert LABEL == \"new\"\n",
+    "    assert len(MEMBERS) == 2\n",
+    "    assert len(COUNTS) == 2\n",
+    "    assert len(ITEMS) == 2\n",
+    "    return 0\n",
+);
+
 /// Publish a fixture's checked namespace with separately addressable executable fields.
 fn graph_fixture_body_view(
     file: &str,
@@ -245,5 +286,85 @@ fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(),
         &*checked.requested.lock().map_err(|why| why.to_string())?,
         &[4, 3, 1, 2, 0]
     );
+    verify_static_native_operations()
+}
+
+/// Demand checked cell bodies, including the two initialization calls and the guarded aggregate paths.
+fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_mir_plan_native::{CalleeKind, PlanType, TerminatorKind};
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture(path, STATIC_OPERATIONS)?;
+    let (tables, headers, checked) = prepare_frames(path, "program", &[])?;
+    let calls = |name: &str| -> Result<Vec<CalleeKind>, Box<dyn std::error::Error>> {
+        let position = headers
+            .iter()
+            .position(|header| header.name.ends_with(name) || header.name.starts_with(name))
+            .ok_or_else(|| format!("no checked static fixture body for {name}"))?;
+        assert!(checked.checked_input(position)?.is_some());
+        let body = checked.claim_from(position, &tables)?;
+        Ok(body
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.terminator.kind {
+                TerminatorKind::Call(callee, ..) => Some(callee.kind.clone()),
+                _ => None,
+            })
+            .collect())
+    };
+    for (body, dependencies) in [
+        (
+            "__incan_init_module_statics_",
+            &["begin_unit_module_initialization", "end_unit_module_initialization"][..],
+        ),
+        (
+            "main",
+            &[
+                "read_static_bool_in_unit",
+                "read_static_float_in_unit",
+                "read_static_int_in_unit",
+                "read_static_text_in_unit",
+                "length_list",
+                "length_set",
+                "length_dict",
+            ][..],
+        ),
+        (
+            "update",
+            &[
+                "write_static_bool_in_unit",
+                "write_static_float_in_unit",
+                "write_static_int_in_unit",
+                "write_static_text_in_unit",
+            ][..],
+        ),
+        ("own_baked_bytes", &["own_static_bytes"][..]),
+    ] {
+        let selected = calls(body)?;
+        for dependency in dependencies {
+            let external = format!("incan_native_runtime::{dependency}");
+            assert!(
+                selected.iter().any(|callee| {
+                    matches!(callee, CalleeKind::External(path) | CalleeKind::Instantiated(path, ..) if path == &external)
+                }),
+                "{body} did not select {external}"
+            );
+            println!("checked-native-body\t{body}\t{external}");
+        }
+        if matches!(body, "main" | "update") {
+            for cell in &tables.statics {
+                if matches!(cell.ty, PlanType::Set(..) | PlanType::Dict(..) | PlanType::List(..)) {
+                    let operation = if body == "update" {
+                        CalleeKind::StaticStore(cell.slot)
+                    } else {
+                        CalleeKind::StaticLoad(cell.slot)
+                    };
+                    assert!(selected.contains(&operation), "{body} did not select {operation:?}");
+                    println!("checked-native-body\t{body}\t{operation:?}\t{:?}", cell.ty);
+                }
+            }
+        }
+    }
     Ok(())
 }

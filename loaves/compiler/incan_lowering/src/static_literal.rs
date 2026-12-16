@@ -1,7 +1,7 @@
 //! Declare and materialize an effect-free checked static collection.
 
 use incan_mir_plan_native::{
-    EnumDeclaration, ExternalFunction, Function, Local, PlanType, RvalueKind, StaticCell, TerminatorKind,
+    EnumDeclaration, ExternalFunction, Function, Local, PlanType, RvalueKind, SourceSpan, StaticCell, TerminatorKind,
     assign as plan_assign, place as plan_place, source_span as plan_span,
 };
 use incan_semantics_core::IncanType;
@@ -9,7 +9,7 @@ use incan_semantics_core::body_ir::{BodyIrModule, StaticInitializer};
 
 use super::static_initial_operand;
 use crate::builtins::list_declaration;
-use crate::collections::{collection_arguments, collection_declaration, collection_reference};
+use crate::collections::{collection_arguments, collection_insert_declaration, empty_collection_declaration};
 use crate::computed_statics::{static_initializer_name, static_owner};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::layout_types::native_source_type;
@@ -23,6 +23,21 @@ use crate::string_input::{SyntheticFrame, synthetic_builder};
 pub(crate) struct LiteralStatic {
     cell: StaticCell,
     source: usize,
+}
+
+/// Declare the same allocation and insert ABI for literal sets and dictionaries.
+fn hashed_initializer(
+    ty: &PlanType,
+    populated: bool,
+    span: &SourceSpan,
+) -> Result<(ExternalFunction, Option<(bool, ExternalFunction)>), String> {
+    let insert = if populated {
+        let text = collection_arguments(ty).contains(&PlanType::String);
+        Some((text, collection_insert_declaration(ty, span)?))
+    } else {
+        None
+    };
+    Ok((empty_collection_declaration(ty, span)?, insert))
 }
 
 impl LiteralStatic {
@@ -84,7 +99,7 @@ impl LiteralStatic {
 
     /// Declare allocation, optional owned text and insertion in first-use order.
     ///
-    /// Checked literal lists and dictionaries contain only primitive constant elements. An empty collection has
+    /// Checked literal collections contain only primitive constant elements. An empty collection has
     /// no element operations. An owned string uses the same materialization ABI as a scalar string literal.
     pub(crate) fn externals(&self, module: &BodyIrModule) -> Result<Vec<ExternalFunction>, String> {
         let ty = &self.cell.ty;
@@ -108,19 +123,9 @@ impl LiteralStatic {
                 (empty, populated)
             }
             (PlanType::Dict(..), StaticInitializer::Dict(entries)) => {
-                let empty = collection_declaration(ty, "empty", Vec::new(), ty.clone(), span)?;
-                let populated = if entries.is_empty() {
-                    None
-                } else {
-                    let mut parameters = vec![collection_reference(ty, true)];
-                    let arguments = collection_arguments(ty);
-                    let text = arguments.contains(&PlanType::String);
-                    parameters.extend(arguments);
-                    let insert = collection_declaration(ty, "insert", parameters, PlanType::Unit, span)?;
-                    Some((text, insert))
-                };
-                (empty, populated)
+                hashed_initializer(ty, !entries.is_empty(), span)?
             }
+            (PlanType::Set(..), StaticInitializer::Set(members)) => hashed_initializer(ty, !members.is_empty(), span)?,
             _ => return Err("unsupported Body IR literal collection initializer carrier".into()),
         };
         let mut externals = vec![empty];
