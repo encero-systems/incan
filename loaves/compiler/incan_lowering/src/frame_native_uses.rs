@@ -438,18 +438,10 @@ impl FrameSelection<'_> {
                             Ok(())
                         }
                         DeclaredFrameInput::Call(callee, arguments, destination) => {
-                            let shape = crate::stored_members::checked_shape_receiver(callee, arguments).map_or(
-                                Ok(false),
-                                |(target, receiver)| {
-                                    self.declare_stored_shape(
-                                        target,
-                                        receiver,
-                                        intrinsics,
-                                        location(start),
-                                        &mut dependencies,
-                                    )
-                                },
-                            );
+                            let shape =
+                                crate::nominal_frames::member_read(callee, arguments).map_or(Ok(false), |member| {
+                                    self.declare_member_input(&member, intrinsics, location(start), &mut dependencies)
+                                });
                             match shape {
                                 Ok(true) => Ok(()),
                                 Err(reason) => Err(reason),
@@ -523,17 +515,7 @@ impl FrameSelection<'_> {
             retain(FrameNativeUse::FieldTable(target), *start, dependencies)?;
         }
         for member in &facts.members {
-            if let internal_models_native::namespace_nominal_records::FrameMemberReceiver::Token(receiver) =
-                &member.receiver
-            {
-                self.declare_stored_shape(
-                    &member.target,
-                    receiver,
-                    intrinsics,
-                    location(self.body.span.start),
-                    dependencies,
-                )?;
-            }
+            self.declare_member_input(member, intrinsics, location(self.body.span.start), dependencies)?;
         }
         for call in facts.clone_calls.iter().filter(|call| call.projection.is_empty()) {
             retain(FrameNativeUse::Clone(call), call.start, dependencies)?;

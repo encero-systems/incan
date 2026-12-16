@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::SymbolOrigin;
 use incan_semantics_core::body_ir::NativeCallableParameter;
-use internal_models_native::namespace_nominal_records::{FrameDemandFacts, NativeCallFacts};
+use internal_models_native::namespace_nominal_records::{
+    FrameDemandFacts, FrameFieldRead, FrameMemberRead, FrameMemberReceiver, NativeCallFacts,
+};
 
 use super::{FrameDeclaration, FrameDependencies, FrameSelection};
 use crate::native_callables::{CheckedNativeCallbacks, declare_native_callbacks};
@@ -80,6 +82,54 @@ impl FrameDependencies<'_> {
 }
 
 impl FrameSelection<'_> {
+    /// Declare the generated member selected by the checked receiver and its owning identity.
+    pub(super) fn declare_member_input(
+        &self,
+        member: &FrameMemberRead,
+        intrinsics: &[EnumDeclaration],
+        span: SourceSpan,
+        dependencies: &mut FrameDependencies<'_>,
+    ) -> Result<bool, String> {
+        if let FrameMemberReceiver::Token(receiver) = &member.receiver {
+            return self.declare_stored_shape(&member.target, receiver, intrinsics, span, dependencies);
+        }
+        if member.target.declaration_name != "message" {
+            return Ok(false);
+        }
+        let (slot, fields) = match &member.receiver {
+            FrameMemberReceiver::Local(slot) => (*slot, Vec::new()),
+            FrameMemberReceiver::Fields { local, path } => {
+                let fields = path
+                    .iter()
+                    .map(|field| FrameFieldRead {
+                        name: field.declaration_name.to_string(),
+                        identity: field.clone(),
+                    })
+                    .collect();
+                (*local, fields)
+            }
+            FrameMemberReceiver::Token(_) => return Ok(false),
+        };
+        let ty = crate::frame_collection_uses::selected_field_type(self, slot, &fields, intrinsics)?;
+        let (PlanType::Enum(index, _) | PlanType::EnumRef(index, _) | PlanType::EnumMutRef(index, _)) = ty else {
+            return Ok(false);
+        };
+        let Some(layout) = self
+            .module
+            .enum_declarations
+            .get(crate::plan_indices::table_position(index))
+        else {
+            return Ok(false);
+        };
+        if !crate::value_enums::generated_enum_message(&member.target, &layout.canonical) {
+            return Ok(false);
+        }
+        dependencies
+            .externals
+            .push(crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(&span));
+        Ok(true)
+    }
+
     /// Use the exact lifted carrier to close instance and operand declarations at the original call position.
     pub(super) fn finish_deferred_calls(
         &self,
