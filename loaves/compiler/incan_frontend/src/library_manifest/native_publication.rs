@@ -777,7 +777,7 @@ impl NativeLibraryReader {
                 let row = self.read_definition(defining_library(key)?, key)?;
                 let target = alias_target(row.references)?;
                 let source_bytes = row.signature.len().saturating_add(target.identity.len());
-                let spellings = fact_value::decode_embedded(row.signature)?;
+                let spellings = implementation_spellings::decode(key, &target, row.signature)?;
                 Ok((NativeImplementationAlias { target, spellings }, source_bytes))
             },
         )

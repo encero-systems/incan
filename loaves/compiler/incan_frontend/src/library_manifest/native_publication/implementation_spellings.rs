@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use incan_lang::interop::RustImplementedTrait;
 use internal_models_native::library_fact_values::{Metadata, project};
+use internal_models_native::library_trait_implementation::{decode_spellings, encode_spellings};
 use sha2::{Digest, Sha256};
 
 use super::{LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, LibraryManifestError};
@@ -15,11 +16,35 @@ pub(super) type Substitutions = Vec<(u32, String)>;
 /// Shared names for the different checked views retained in one mixed Loaf.
 pub(super) type SpellingAliases = BTreeMap<LibraryDeclarationKey, LibraryDeclarationRow>;
 
-const SPELLING: &str = "#spelling:";
+const LEGACY_SPELLING: &str = "#spelling:";
+const TYPED_SPELLING: &str = "#spelling-2:";
 
 /// Match a native view alias in the compiler's declaration namespace. Source paths cannot spell the suffix.
 pub(super) fn is_alias(key: &LibraryDeclarationKey) -> bool {
-    key.kind == LibraryDeclarationKind::Alias && key.identity.contains(SPELLING)
+    key.kind == LibraryDeclarationKind::Alias
+        && (key.identity.contains(TYPED_SPELLING) || key.identity.contains(LEGACY_SPELLING))
+}
+
+/// Reopen the spelling version selected by its exact declaration key and target.
+pub(super) fn decode(
+    key: &LibraryDeclarationKey,
+    target: &LibraryDeclarationKey,
+    signature: Vec<u8>,
+) -> Result<Substitutions, LibraryManifestError> {
+    let suffix = key
+        .identity
+        .strip_prefix(&target.identity)
+        .ok_or_else(|| invalid("native implementation spelling names another target"))?;
+    if let Some(expected) = suffix.strip_prefix(TYPED_SPELLING) {
+        if expected != format!("{:x}", Sha256::digest(&signature)) {
+            return Err(invalid("typed native implementation spelling differs from its address"));
+        }
+        return decode_spellings(&signature).map_err(invalid);
+    }
+    if suffix.starts_with(LEGACY_SPELLING) {
+        return fact_value::decode_embedded(signature);
+    }
+    Err(invalid("unregistered native implementation spelling version"))
 }
 
 /// Register one template per identity and one alias per distinct spelling it had in the admitted inputs.
@@ -63,10 +88,14 @@ fn alias(
             definition.identity
         ))
     })?;
-    let signature = fact_value::encode_embedded(&changes)?;
+    let signature = encode_spellings(changes).map_err(invalid)?;
     let key = LibraryDeclarationKey {
         kind: LibraryDeclarationKind::Alias,
-        identity: format!("{}{SPELLING}{:x}", definition.identity, Sha256::digest(&signature)),
+        identity: format!(
+            "{}{TYPED_SPELLING}{:x}",
+            definition.identity,
+            Sha256::digest(&signature)
+        ),
     };
     if !aliases.contains_key(&key) {
         aliases.insert(

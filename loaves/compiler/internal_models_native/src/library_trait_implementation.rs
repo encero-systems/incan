@@ -6,7 +6,7 @@ use incan_lang::interop::metadata::{
     RustAssociatedTypeBinding, RustImplPredicateEvidence, RustImplTemplate, RustNativePredicate,
     RustNativePredicateRequirement, RustTraitBound,
 };
-use internal_models_bindings::{Description, Value};
+use internal_models_bindings::{Description, IntegerValue, Value};
 
 use crate::crumb_rows::{ModelField, model_description, required_value};
 use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
@@ -22,6 +22,8 @@ const PATH: &[u8] = b"path__";
 const SELF_TYPE: &[u8] = b"self__";
 const ARGUMENTS: &[u8] = b"tyargs";
 const PARAMETERS: &[u8] = b"typarm";
+const SPELLING: &[u8] = b"libspl\0";
+const REPLACEMENTS: &[u8] = b"replce";
 
 static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     model_description(
@@ -52,6 +54,50 @@ static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
         ],
     )
 });
+
+static SPELLING_DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
+    model_description(
+        SPELLING,
+        "compiler.library.rust-implementation-spelling/1",
+        &[ModelField::new(REPLACEMENTS, "text_slots", "list<tuple<u32,string>>")],
+    )
+});
+
+/// Write an implementation alias's ordered text replacements under its own checked model.
+pub fn encode_spellings(changes: Vec<(u32, String)>) -> Result<Vec<u8>, String> {
+    let values = changes
+        .into_iter()
+        .map(|(slot, text)| {
+            Value::Tuple(vec![
+                Value::Integer(IntegerValue::Unsigned(u128::from(slot))),
+                Value::Text(text),
+            ])
+        })
+        .collect();
+    encode_graph_row(
+        SPELLING,
+        &SPELLING_DESCRIPTION,
+        vec![required_value(REPLACEMENTS, Value::List(values))],
+    )
+}
+
+/// Read only the typed alias chosen by the versioned implementation reference.
+pub fn decode_spellings(bytes: &[u8]) -> Result<Vec<(u32, String)>, String> {
+    let mut fields = decode_graph_row(bytes, SPELLING, &SPELLING_DESCRIPTION, 1)?;
+    let Some(Value::List(values)) = fields.pop().map(|field| field.value) else {
+        return Err("invalid Rust implementation spelling list".into());
+    };
+    values
+        .into_iter()
+        .map(|value| {
+            let [Value::Integer(IntegerValue::Unsigned(slot)), Value::Text(spelling)] = tuple(value)? else {
+                return Err("invalid Rust implementation spelling slot".into());
+            };
+            let slot = u32::try_from(slot).map_err(|error| error.to_string())?;
+            Ok((slot, spelling))
+        })
+        .collect()
+}
 
 /// Store one checked implementation independent of its declaration key or consumers.
 pub fn encode(template: &RustImplTemplate) -> Result<Vec<u8>, String> {
