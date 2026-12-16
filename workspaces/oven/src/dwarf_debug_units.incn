@@ -132,7 +132,7 @@ def read_directory(mut reader: Reader, form: int, strings: bytes, line_strings: 
     return directory.cstring()
 
 
-def skip_root_attribute(mut reader: Reader, form: int, address_size: int) -> Result[None, str]:
+pub def skip_root_attribute(mut reader: Reader, form: int, address_size: int) -> Result[None, str]:
     """Skip root fields outside the directory and line-program binding."""
     if form in [26, 27, 34, 35, 7937, 7938]:
         _ = reader.leb()?

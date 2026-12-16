@@ -1,10 +1,13 @@
-"""Refresh authored DWARF line rows in a private ELF image without touching its loadable segments."""
+"""Refresh authored DWARF rows and declarations in a private ELF image without changing loadable bytes."""
 
 from rust::std::str import from_utf8
 from std.fs import File, Path
 from std.io import BytesIO, Endian
 from pub::incan_platform.error_text import io_result
-from loaf.dwarf_debug_units import line_references, updated_line_references
+from loaf.dwarf_debug_units import line_references
+from loaf.elf_debug_indexes import authored_debug_index
+from loaf.elf_debug_relocations import ElfDebugRelocations
+from loaf.elf_dwarf_attributes import ElfAttributes, authored_elf_attributes
 from loaf.dwarf_line_program import LineAnchor, relocate_line_table
 
 const ELF_HEADER: int = 64
@@ -17,6 +20,7 @@ const EXECUTABLE: int = 2
 const SHARED_OBJECT: int = 3
 const PROGBITS: int = 1
 const STRING_TABLE: int = 3
+const SYMBOL_TABLE: int = 2
 const RELA: int = 4
 const RELA_BYTES: int = 24
 const DWARF64: int = 4294967295
@@ -34,6 +38,7 @@ model Section:
     start: int
     size: int
     info: int
+    link: int
     alignment: int
     entry_size: int
 
@@ -42,8 +47,8 @@ model ElfDebug:
     """Sections used by the line program and its references."""
 
     kind: int
+    machine: int
     sections: Dict[str, Section]
-    relocations: Option[Section] = None
 
 
 model PositionedLines:
@@ -52,26 +57,28 @@ model PositionedLines:
     data: bytes
     units: Dict[int, int]
     addresses: Dict[int, int]
+    files: Dict[int, list[str]]
     changed: bool
 
 
 pub def write_authored_elf_positions(path: Path, positions: Dict[str, list[LineAnchor]]) -> Result[bool, str]:
     """
-    Rewrite matching line units while retaining the ELF program headers, code and build ID.
+    Rewrite matching line units and their declaration and call coordinates without changing code.
 
-    1. Read the uncompressed debug sections selected by the section table.
-    2. Translate the line programs and rebase their compilation-unit or relocation references.
-    3. Publish the new section extent within the private ELF image.
+    1. Select the bounded debug sections and resolve the compiler's line table ownership.
+    2. Translate the selected line and DIE contributions, retaining every original address operand.
+    3. Place the new debug bytes and retarget the remaining debug readers.
     """
-    # 1. The sections are read directly from the selected ELF file, without copying its executable bytes.
+    # 1. An ELF object binds source paths through section-relative relocation addends.
     file = io_result(path.open("r+b"))?
     elf = debug_sections(file)?
     if ".debug_line" not in elf.sections:
         return Ok(false)
+    relocations = info_relocations(file, elf)?
     line_section = elf.sections[".debug_line"]
     info_section = elf.sections[".debug_info"]
     lines = read_section(file, line_section)?
-    info = read_section(file, info_section)?
+    info = relocations.read_info(read_section(file, info_section)?)?
     abbreviations = debug_data(file, elf, ".debug_abbrev")?
     strings = debug_data(file, elf, ".debug_str")?
     line_strings = debug_data(file, elf, ".debug_line_str")?
@@ -81,23 +88,74 @@ pub def write_authored_elf_positions(path: Path, positions: Dict[str, list[LineA
         if reference.program in directories and directories[reference.program] != reference.directory:
             return Err("ELF line program has conflicting compilation directories")
         directories[reference.program] = reference.directory
-    # 2. Linked references and object relocation offsets address different parts of the same line section.
+    # 2. Both the line rows and DIE attributes use the same selected file table.
     positioned = position_lines(lines, directories, positions)?
     if not positioned.changed:
         return Ok(false)
-    if elf.kind == RELOCATABLE:
-        if len(positioned.units) != 1:
-            return Err("ELF object has more than one line unit")
-        if let Some(relocations) = elf.relocations:
-            data = read_section(file, relocations)?
-            updated = update_relocations(data, positioned.addresses)?
-            write_at(file, relocations.start, updated)?
-    else:
-        write_at(file, info_section.start, updated_line_references(info, references, positioned.units)?)?
-    # 3. Growing the nonallocated line section never shifts another section or segment.
-    write_line_section(file, line_section, positioned.data)?
+    relocatable = elf.kind == RELOCATABLE
+    if relocatable and len(positioned.units) != 1:
+        return Err("ELF object has more than one line unit")
+    debug = authored_elf_attributes(
+        info, abbreviations, references, positioned.units, positioned.files, positions, relocatable,
+    )?
+    # 3. A private section may move, but no program range moves with it.
+    if relocatable:
+        publish_relocations(file, elf, relocations, positioned, debug)?
+    publish_indexes(file, elf, debug)?
+    write_debug_section(file, info_section, debug.info)?
+    if debug.changed:
+        write_debug_section(file, elf.sections[".debug_abbrev"], debug.abbreviations)?
+    write_debug_section(file, line_section, positioned.data)?
     _ = io_result(file.flush())?
     return Ok(true)
+
+
+def info_relocations(file: File, elf: ElfDebug) -> Result[ElfDebugRelocations, str]:
+    """Admit the symbol and relocation tables that qualify a relocatable object's debug references."""
+    if ".rela.debug_info" not in elf.sections:
+        return Ok(ElfDebugRelocations())
+    section = elf.sections[".rela.debug_info"]
+    if ".symtab" not in elf.sections or section.link != elf.sections[".symtab"].index:
+        return Err("ELF debug information relocations have no symbol table")
+    symbols = elf.sections[".symtab"]
+    if symbols.kind != SYMBOL_TABLE or symbols.entry_size != 24 or symbols.size % 24 != 0:
+        return Err("ELF debug symbol table has an invalid entry layout")
+    mut names: Dict[int, str] = {}
+    for name in elf.sections.keys():
+        names[elf.sections[name].index] = name
+    return Ok(ElfDebugRelocations(
+        data=read_section(file, section)?, symbols=read_section(file, symbols)?, sections=names, machine=elf.machine,
+    ))
+
+
+def publish_relocations(
+    file: File, elf: ElfDebug, relocations: ElfDebugRelocations, lines: PositionedLines, debug: ElfAttributes,
+) -> Result[None, str]:
+    """Move relocation operands within the re-encoded line and DIE attributes while preserving their code addresses."""
+    if ".rela.debug_line" in elf.sections:
+        section = elf.sections[".rela.debug_line"]
+        data = read_section(file, section)?
+        write_at(file, section.start, update_relocations(data, lines.addresses)?)?
+    if debug.changed and ".rela.debug_info" in elf.sections:
+        if len(debug.units) != 1:
+            return Err("ELF relocatable debug information has more than one unit")
+        section = elf.sections[".rela.debug_info"]
+        write_at(file, section.start, relocations.rebase_info(debug.units[0])?)?
+    return Ok(None)
+
+
+def publish_indexes(file: File, elf: ElfDebug, debug: ElfAttributes) -> Result[None, str]:
+    """Rebase optional debugger accelerators that select a compilation unit or its members."""
+    if not debug.changed:
+        return Ok(None)
+    if ".debug_names" in elf.sections or ".gdb_index" in elf.sections:
+        return Err("authored ELF attributes cannot rebase this debugger name index")
+    for name in [".debug_aranges", ".debug_pubnames", ".debug_pubtypes", ".debug_gnu_pubnames", ".debug_gnu_pubtypes"]:
+        if name in elf.sections:
+            section = elf.sections[name]
+            updated = authored_debug_index(read_section(file, section)?, debug.units, name)?
+            write_at(file, section.start, updated)?
+    return Ok(None)
 
 
 def debug_sections(file: File) -> Result[ElfDebug, str]:
@@ -109,6 +167,7 @@ def debug_sections(file: File) -> Result[ElfDebug, str]:
     kind = word(header, 16, 2)?
     if kind not in [RELOCATABLE, EXECUTABLE, SHARED_OBJECT]:
         return Err("unsupported ELF image type for line regeneration")
+    machine = word(header, 18, 2)?
     table = word(header, 40, 8)?
     size = word(header, 58, 2)?
     count = word(header, 60, 2)?
@@ -126,31 +185,37 @@ def debug_sections(file: File) -> Result[ElfDebug, str]:
     mut selected: Dict[str, Section] = {}
     for index in range(1, count):
         name = section_name(name_table, word(entries, index * SECTION_HEADER, 4)?)?
-        if name in [".debug_line", ".debug_info", ".debug_abbrev", ".debug_str", ".debug_line_str", ".rela.debug_line"]:
+        if name in [
+            ".debug_line", ".debug_info", ".debug_abbrev", ".debug_str", ".debug_line_str", ".rela.debug_line",
+            ".rela.debug_info", ".symtab", ".debug_aranges", ".debug_pubnames", ".debug_pubtypes",
+            ".debug_gnu_pubnames", ".debug_gnu_pubtypes", ".debug_names", ".gdb_index",
+        ]:
             if name in selected:
                 return Err(f"ELF repeats the {name} section")
             section = section_at(entries, table, index)?
             verify_extent(section, end)?
             selected[name] = section
-        elif name == ".zdebug_line" or name == ".rel.debug_line":
+        elif name in [".zdebug_line", ".zdebug_info", ".rel.debug_line", ".rel.debug_info"]:
             return Err(f"ELF line regeneration does not support {name}")
     if ".debug_line" not in selected:
-        return Ok(ElfDebug(kind=kind, sections=selected))
+        return Ok(ElfDebug(kind=kind, machine=machine, sections=selected))
     if ".debug_info" not in selected or ".debug_abbrev" not in selected:
         return Err("ELF line section has no compilation-unit information")
-    for name in [".debug_line", ".debug_info", ".debug_abbrev", ".debug_str", ".debug_line_str"]:
-        if name in selected:
+    for name in selected.keys():
+        if name.startswith(".debug") or name == ".gdb_index":
             section = selected[name]
             if section.flags & 2050 != 0 or section.kind != PROGBITS:
                 return Err(f"ELF {name} must be uncompressed and outside the loadable segments")
-    if ".rela.debug_line" in selected:
-        relocs = selected[".rela.debug_line"]
-        if kind != RELOCATABLE or relocs.kind != RELA or relocs.info != selected[".debug_line"].index:
-            return Err("ELF line relocations refer to an unexpected section")
+    for target in [".debug_line", ".debug_info"]:
+        name = ".rela" + target
+        if name not in selected:
+            continue
+        relocs = selected[name]
+        if kind != RELOCATABLE or relocs.kind != RELA or relocs.info != selected[target].index:
+            return Err(f"ELF {target} relocations refer to an unexpected section")
         if relocs.entry_size != RELA_BYTES or relocs.size % RELA_BYTES != 0:
-            return Err("ELF line relocations have an invalid entry size")
-        return Ok(ElfDebug(kind=kind, sections=selected, relocations=Some(relocs)))
-    return Ok(ElfDebug(kind=kind, sections=selected))
+            return Err(f"ELF {target} relocations have an invalid entry size")
+    return Ok(ElfDebug(kind=kind, machine=machine, sections=selected))
 
 
 def section_at(table: bytes, start: int, index: int) -> Result[Section, str]:
@@ -159,7 +224,7 @@ def section_at(table: bytes, start: int, index: int) -> Result[Section, str]:
     return Ok(Section(
         index=index, header=start + at, kind=word(table, at + 4, 4)?, flags=word(table, at + 8, 8)?,
         start=word(table, at + 24, 8)?, size=word(table, at + 32, 8)?, info=word(table, at + 44, 4)?,
-        alignment=word(table, at + 48, 8)?, entry_size=word(table, at + 56, 8)?,
+        link=word(table, at + 40, 4)?, alignment=word(table, at + 48, 8)?, entry_size=word(table, at + 56, 8)?,
     ))
 
 
@@ -191,6 +256,7 @@ def position_lines(
     mut changed = false
     mut units: Dict[int, int] = {}
     mut addresses: Dict[int, int] = {}
+    mut files: Dict[int, list[str]] = {}
     output = BytesIO(b"")
     while at < len(lines):
         length = word(lines, at, 4)?
@@ -205,12 +271,14 @@ def position_lines(
             positioned = relocate_line_table(unit, positions, directory)?
             for old in positioned.addresses.keys():
                 addresses[at + old] = output.tell() + positioned.addresses[old]
-            changed = changed or len(positioned.addresses) > 0
+            if len(positioned.files) > 0:
+                files[at] = positioned.files
+                changed = true
             _ = io_result(output.write_bytes(positioned.data))?
         else:
             _ = io_result(output.write_bytes(unit))?
         at = stop
-    return Ok(PositionedLines(data=output.getvalue(), units=units, addresses=addresses, changed=changed))
+    return Ok(PositionedLines(data=output.getvalue(), units=units, addresses=addresses, files=files, changed=changed))
 
 
 def update_relocations(data: bytes, addresses: Dict[int, int]) -> Result[bytes, str]:
@@ -227,8 +295,8 @@ def update_relocations(data: bytes, addresses: Dict[int, int]) -> Result[bytes, 
     return Ok(output.getvalue())
 
 
-def write_line_section(file: File, section: Section, data: bytes) -> Result[None, str]:
-    """Reuse the line section extent when it fits, or append an aligned extent and point its header there."""
+def write_debug_section(file: File, section: Section, data: bytes) -> Result[None, str]:
+    """Reuse a nonallocated extent when it fits, or append a new aligned section and bind its header."""
     mut start = section.start.clone()
     if len(data) > section.size:
         mut end = io_result(file.seek(0, 2))?
