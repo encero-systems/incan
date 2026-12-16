@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::crumb::encode_graph_value;
-use super::{GraphArtifact, GraphArtifactError, payload_codec, project_value, record_value};
+use super::{GraphArtifact, GraphArtifactError, payload_codec, project_value, record_value, take_call_selection};
 
 /// A checked row and the selectors Oven needs to admit it. The field table belongs to this row alone.
 #[derive(Deserialize, Serialize)]
@@ -39,6 +39,7 @@ impl GraphArtifact {
             let object = value.as_object_mut().ok_or_else(malformed)?;
             object.remove("record");
             object.remove("id");
+            let selection = take_call_selection(object, &entry.kind)?;
             let mut interned = BTreeMap::new();
             let payload = encode_graph_value(value, &mut interned)?;
             let mut fields = vec![String::new(); interned.len()];
@@ -47,7 +48,7 @@ impl GraphArtifact {
                 fields[slot] = name;
             }
             let encoded = payload_codec(&mut codecs, &entry.kind)?
-                .write(&entry.id, payload)
+                .write(&entry.id, payload, selection)
                 .ok_or_else(malformed)?;
             let row = StoreRow {
                 kind: entry.kind.clone(),
@@ -77,7 +78,7 @@ pub fn project_store_rows(
         let payload = payload_codec(&mut codecs, &row.kind)?
             .read(&encoded, &row.id)
             .ok_or_else(malformed)?;
-        let value = record_value(&payload, &row.fields, &row.kind, &row.id)?;
+        let value = record_value(payload, &row.fields, &row.kind, &row.id)?;
         let value = project_value(value, &row.kind, root, fields);
         serde_json::to_writer(&mut output, &value)?;
         writeln!(output)?;

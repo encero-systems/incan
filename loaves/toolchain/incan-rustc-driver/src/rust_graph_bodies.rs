@@ -208,6 +208,7 @@ impl Body<'_, '_> {
             canonical_identity: None,
             canonical_owner: None,
             stable_identity: target.map(|def| identity(self.tcx, def)),
+            selection: None,
             span: span(self.tcx, expression.span),
             provenance: CodegraphProvenance::RustInspection,
             degraded: false,

@@ -9,8 +9,8 @@ pub use store_rows::project_store_rows;
 
 use crate::CodegraphRecord;
 use crumb::{
-    PayloadCodec, decode_graph_value, decode_index, decode_origins, encode_graph_value, encode_index, encode_origins,
-    read_first_row,
+    GraphPayload, PayloadCodec, decode_graph_value, decode_index, decode_origins, encode_graph_value, encode_index,
+    encode_origins, read_first_row,
 };
 use serde_json::Value;
 use std::borrow::Borrow;
@@ -143,12 +143,13 @@ fn write_portable_rows(
             None if kind == "header" => String::new(),
             _ => return Err(GraphArtifactError::Malformed("invalid graph record identity".into())),
         };
+        let selection = take_call_selection(object, &kind)?;
         if matches!(kind.as_str(), "reference" | "call" | "import") {
             package_origins(&wire, &mut origins)?;
         }
         let document = encode_graph_value(wire, &mut fields)?;
         let bytes = payload_codec(&mut codecs, &kind)?
-            .write(&id, document)
+            .write(&id, document, selection)
             .ok_or_else(|| GraphArtifactError::Malformed("cannot encode graph Crumb row".into()))?;
         entries.push(Entry {
             kind,
@@ -310,13 +311,33 @@ impl GraphArtifact {
             .get(&entry.kind)
             .and_then(|codec| codec.read(&self.payload[offset..offset + length], &entry.id))
             .ok_or_else(|| GraphArtifactError::Malformed("graph Crumb row does not match its index".into()))?;
-        record_value(&payload, &self.index.fields, &entry.kind, &entry.id)
+        record_value(payload, &self.index.fields, &entry.kind, &entry.id)
     }
 }
 
+/// Remove the public selection projection before the legacy payload is encoded. The call row owns these fields.
+fn take_call_selection(
+    object: &mut serde_json::Map<String, Value>,
+    kind: &str,
+) -> Result<Option<crate::CodegraphCallSelection>, GraphArtifactError> {
+    if kind != "call" {
+        return Ok(None);
+    }
+    object
+        .remove("selection")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(Into::into)
+}
+
 /// Admit the decoded row's identity and header schema for both storage placements.
-fn record_value(payload: &[u8], fields: &[String], kind: &str, id: &str) -> Result<Value, GraphArtifactError> {
-    let Value::Object(mut value) = decode_graph_value(payload, fields)? else {
+fn record_value(
+    (payload, selection): GraphPayload,
+    fields: &[String],
+    kind: &str,
+    id: &str,
+) -> Result<Value, GraphArtifactError> {
+    let Value::Object(mut value) = decode_graph_value(&payload, fields)? else {
         return Err(GraphArtifactError::Malformed("expected graph record fields".into()));
     };
     if value.contains_key("record") || value.contains_key("id") {
@@ -326,6 +347,14 @@ fn record_value(payload: &[u8], fields: &[String], kind: &str, id: &str) -> Resu
         && value.get("schema_version").and_then(Value::as_u64) != Some(u64::from(crate::CODEGRAPH_SCHEMA_VERSION))
     {
         return Err(GraphArtifactError::Malformed("unsupported graph wire schema".into()));
+    }
+    if kind == "call" && value.contains_key("selection") {
+        return Err(GraphArtifactError::Malformed(
+            "call selection requires its typed row".into(),
+        ));
+    }
+    if let Some(selection) = selection {
+        value.insert("selection".into(), serde_json::to_value(selection)?);
     }
     value.insert("record".into(), Value::String(kind.to_owned()));
     if !id.is_empty() {

@@ -1,10 +1,10 @@
 //! Reference and call records, file records, diagnostics, and finishing the record set.
 
 use super::{
-    BTreeMap, CODEGRAPH_SCHEMA_VERSION, CanonicalSymbolId, CodegraphBuilder, CodegraphCallRecord, CodegraphFileRecord,
-    CodegraphHeaderRecord, CodegraphImportBinding, CodegraphLanguage, CodegraphProvenance, CodegraphRecord,
-    CodegraphReferenceRecord, CodegraphRegistryReexportProjection, CompilerNodeId, Declaration, Expr, INCAN_VERSION,
-    ImportKind, ParsedModule, Path, Span, Spanned, StableDiagnostic, codegraph_canonical_identity,
+    BTreeMap, CODEGRAPH_SCHEMA_VERSION, CallArg, CanonicalSymbolId, CodegraphBuilder, CodegraphCallRecord,
+    CodegraphFileRecord, CodegraphHeaderRecord, CodegraphImportBinding, CodegraphLanguage, CodegraphProvenance,
+    CodegraphRecord, CodegraphReferenceRecord, CodegraphRegistryReexportProjection, CompilerNodeId, Declaration, Expr,
+    INCAN_VERSION, ImportKind, ParsedModule, Path, Span, Spanned, StableDiagnostic, codegraph_canonical_identity,
     codegraph_import_item_names, codegraph_source_import_path, containment_record, dedup_diagnostics,
     diagnostic_record, module_segments_for_file, path_string, provenance_for_identity, record_degraded,
     reference_language, registry_identity_path, registry_subject_path, represented_languages,
@@ -179,7 +179,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
         owner_id: Option<&str>,
         callee: &str,
         kind: &str,
-        argument_count: usize,
+        arguments: &[CallArg],
         type_argument_count: usize,
         span: Span,
         target_span: Span,
@@ -197,6 +197,10 @@ impl<'analysis> CodegraphBuilder<'analysis> {
             .cloned();
         let provenance = provenance_for_identity(canonical_identity.as_ref());
         let stable_identity = self.stable_identity_for(canonical_identity.as_ref());
+        let selection = canonical_identity.as_ref().and_then(|identity| {
+            (!degraded).then_some(())?;
+            self.type_directed_call_selection(module, identity, span, arguments, type_argument_count)
+        });
         self.records.push(CodegraphRecord::Call(CodegraphCallRecord {
             id: id.clone(),
             language: CodegraphLanguage::Incan,
@@ -204,10 +208,11 @@ impl<'analysis> CodegraphBuilder<'analysis> {
             owner_id: owner_id.clone(),
             callee: callee.to_string(),
             kind: kind.to_string(),
-            argument_count,
+            argument_count: arguments.len(),
             type_argument_count,
             target_id,
             canonical_identity: canonical_identity.as_ref().map(codegraph_canonical_identity),
+            selection,
             stable_identity,
             canonical_owner: canonical_owner.as_ref().map(codegraph_canonical_identity),
             span: Some(source_span(module, span)),

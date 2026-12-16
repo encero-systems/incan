@@ -27,6 +27,32 @@ pub(super) fn expr_label(expr: &Expr) -> String {
     }
 }
 
+/// Describe the type evidence in a selected source call without exposing the implementation's linker name.
+pub(super) fn type_directed_call_selection(
+    target: &incan_semantics_core::CanonicalSymbolId,
+    returned: &incan_semantics_core::IncanType,
+    type_token_arguments: Vec<String>,
+    type_argument_count: usize,
+) -> Option<incan_codegraph::CodegraphCallSelection> {
+    if type_token_arguments.is_empty() && type_argument_count == 0 {
+        return None;
+    }
+    let source_name = &target.declaration_name;
+    let return_type = returned.to_string();
+    let explanation = if !type_token_arguments.is_empty() {
+        let arguments = type_token_arguments.join(", ");
+        format!("`{source_name}` accepts {arguments} and returns {return_type}.")
+    } else {
+        format!("`{source_name}` accepts the supplied type arguments and returns {return_type}.")
+    };
+    Some(incan_codegraph::CodegraphCallSelection {
+        source_name: source_name.clone(),
+        type_token_arguments,
+        return_type,
+        explanation,
+    })
+}
+
 /// Sanitize free-form labels so record ids stay readable and single-line.
 pub(super) fn sanitize_record_label(label: &str) -> String {
     let sanitized = label
@@ -110,7 +136,7 @@ pub(super) fn export_record(
     degraded: bool,
 ) -> CodegraphExportRecord {
     CodegraphExportRecord {
-        id: format!("export:{module_id}:{name}:{kind}"),
+        id: format!("export:{source_id}:{name}:{kind}"),
         language: CodegraphLanguage::Incan,
         module_id: module_id.to_string(),
         name: name.to_string(),

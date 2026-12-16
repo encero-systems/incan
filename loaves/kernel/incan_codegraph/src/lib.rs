@@ -444,6 +444,19 @@ pub struct CodegraphReferenceRecord {
     pub degraded: bool,
 }
 
+/// Checked type-directed evidence explaining the selected callable at a source call site.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodegraphCallSelection {
+    /// Canonical declaration spelling shared by direct calls, reexports, and aliases.
+    pub source_name: String,
+    /// Checked type-token arguments in written call order.
+    pub type_token_arguments: Vec<String>,
+    /// Checked result type of this call.
+    pub return_type: String,
+    /// Source-facing explanation of the selection.
+    pub explanation: String,
+}
+
 /// Source-level call expression inside declaration bodies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodegraphCallRecord {
@@ -474,6 +487,9 @@ pub struct CodegraphCallRecord {
     /// The same declaration's edit-stable identity, for a consumer keying across compilations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_identity: Option<CodegraphStableDeclarationId>,
+    /// Type evidence for the selected callable, when the check proves a type-directed invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<CodegraphCallSelection>,
     /// Source span for the call expression.
     pub span: Option<CodegraphSourceSpan>,
     /// Fact provenance.

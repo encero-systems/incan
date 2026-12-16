@@ -519,7 +519,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                     owner_id,
                     &expr_label(&callee.node),
                     "function",
-                    args.len(),
+                    args,
                     type_count,
                     expr.span,
                     codegraph_callee_identity_span(callee),
@@ -540,7 +540,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                     owner_id,
                     name,
                     "constructor",
-                    args.len(),
+                    args,
                     0,
                     expr.span,
                     expr.span,
@@ -552,6 +552,49 @@ impl<'analysis> CodegraphBuilder<'analysis> {
             }
             _ => {}
         }
+    }
+
+    /// Project the actual checked argument and result facts. The callee identity is the checker's selection at
+    /// the reference token, so a call through an alias needs no second name or overload resolution.
+    pub(super) fn type_directed_call_selection(
+        &self,
+        module: &ParsedModule,
+        target: &incan_semantics_core::CanonicalSymbolId,
+        span: Span,
+        arguments: &[CallArg],
+        type_argument_count: usize,
+    ) -> Option<incan_codegraph::CodegraphCallSelection> {
+        use incan_semantics_core::{CompilerNodeId, IncanType, SemanticSourceTargetKind, module_identity_for_path};
+
+        if !matches!(
+            target.kind,
+            SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
+        ) {
+            return None;
+        }
+        let checked = self.semantic_snapshots_by_path.get(&module.file_path)?;
+        let owner = module_identity_for_path(&module.path_segments);
+        let expression_type = |span| {
+            checked
+                .facts
+                .type_facts_for(&CompilerNodeId::expression_at(&owner, span))
+                .next()
+        };
+        let returned = expression_type(span)?;
+        let type_tokens = arguments
+            .iter()
+            .filter_map(|arg| {
+                let expression = match arg {
+                    CallArg::Positional(expr) | CallArg::Named(_, expr) => expr,
+                    CallArg::PositionalUnpack(_) | CallArg::KeywordUnpack(_) => return None,
+                };
+                let ty @ IncanType::TypeToken(_) = expression_type(expression.span)? else {
+                    return None;
+                };
+                Some(ty.to_string())
+            })
+            .collect::<Vec<_>>();
+        super::record_builders::type_directed_call_selection(target, returned, type_tokens, type_argument_count)
     }
 
     /// Read the ordinary checked subscript fact without assuming that authored brackets are runtime operands.
@@ -593,7 +636,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
             owner_id,
             callee_label,
             "method",
-            args.len(),
+            args,
             type_count,
             span,
             span,
@@ -700,7 +743,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                     owner_id,
                     symbol,
                     "surface_symbol",
-                    args.len(),
+                    args,
                     0,
                     span,
                     span,

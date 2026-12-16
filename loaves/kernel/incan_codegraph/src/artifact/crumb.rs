@@ -172,49 +172,89 @@ pub(super) fn decode_graph_value(
     value::restore(value, names)
 }
 
-/// The registered Crumb model shared by every row of one graph record kind.
+/// The registered row models for one graph record kind. Call rows with type evidence use typed fields
+/// alongside the established declaration and navigation payload.
 pub(super) struct PayloadCodec {
-    dictionary: Arc<[Stored]>,
+    dictionaries: Vec<Arc<[Stored]>>,
     supplied: Arc<[Meta]>,
-    encoded: [Vec<u8>; 1],
+    encoded: Vec<Vec<u8>>,
 }
 
+const ID: &[u8] = b"id____";
+const PAYLOAD: &[u8] = b"value_";
+const SOURCE_NAME: &[u8] = b"srcnam";
+const TOKEN_ARGUMENTS: &[u8] = b"tokens";
+const RETURN_TYPE: &[u8] = b"return";
+const EXPLANATION: &[u8] = b"reason";
+
+pub(super) type GraphPayload = (Vec<u8>, Option<crate::CodegraphCallSelection>);
+
 impl PayloadCodec {
-    /// Admit the model once. Each payload carries its Crumb description reference.
+    /// Admit each model once and retain the established call model for rows without type evidence.
     pub(super) fn new(selector: &[u8], model: &str) -> Option<Self> {
+        let common = [(ID, "identity_digest", "binary"), (PAYLOAD, "payload", "binary")];
+        let mut supplied = vec![description(selector, model, &common)];
+        if selector == b"cgcall\0" {
+            let mut directed = common.to_vec();
+            directed.extend([
+                (SOURCE_NAME, "source_callable", "string"),
+                (TOKEN_ARGUMENTS, "type_token_arguments", "list<string>"),
+                (RETURN_TYPE, "return_type", "string"),
+                (EXPLANATION, "explanation", "string"),
+            ]);
+            supplied.push(description(
+                b"cgtcal\0",
+                "incan.codegraph.type-directed-call/1",
+                &directed,
+            ));
+        }
         let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
-        let schema = description(
-            selector,
-            model,
-            &[
-                (b"id____", "identity_digest", "binary"),
-                (b"value_", "payload", "binary"),
-            ],
-        );
-        let checked = admit(schema.clone(), false, &[], &mut budget).ok()?;
-        let encoded = [encode_value(schema.clone())?];
+        let mut dictionaries = Vec::new();
+        let mut encoded = Vec::new();
+        for schema in &supplied {
+            let checked = admit(schema.clone(), false, &[], &mut budget).ok()?;
+            encoded.push(encode_value(schema.clone())?);
+            dictionaries.push(Arc::from([checked]));
+        }
         Some(Self {
-            dictionary: vec![checked].into(),
-            supplied: vec![schema].into(),
+            dictionaries,
+            supplied: supplied.into(),
             encoded,
         })
     }
 
-    /// Keep a fixed-width identity witness so the reader can still reject a row at the wrong index address.
-    pub(super) fn write(&self, id: &str, payload: Vec<u8>) -> Option<Vec<u8>> {
+    /// Keep a fixed-width identity witness and encode the selected overload facts as named Crumb fields.
+    pub(super) fn write(
+        &self,
+        id: &str,
+        payload: Vec<u8>,
+        selection: Option<crate::CodegraphCallSelection>,
+    ) -> Option<Vec<u8>> {
         if payload.len() > MAX_PAYLOAD_BYTES {
             return None;
         }
-        let value = Value::Record(vec![
-            binary_field(b"id____", Sha256::digest(id.as_bytes()).to_vec()),
-            binary_field(b"value_", payload),
-        ]);
+        let dictionary = self.dictionaries.get(usize::from(selection.is_some()))?;
+        let mut values = vec![
+            binary_field(ID, Sha256::digest(id.as_bytes()).to_vec()),
+            binary_field(PAYLOAD, payload),
+        ];
+        if let Some(selected) = selection {
+            values.extend([
+                required_field(SOURCE_NAME, Value::Text(selected.source_name)),
+                required_field(
+                    TOKEN_ARGUMENTS,
+                    Value::List(selected.type_token_arguments.into_iter().map(Value::Text).collect()),
+                ),
+                required_field(RETURN_TYPE, Value::Text(selected.return_type)),
+                required_field(EXPLANATION, Value::Text(selected.explanation)),
+            ]);
+        }
         row_write::write_rows(&Rows {
-            dictionary: Arc::clone(&self.dictionary),
+            dictionary: Arc::clone(dictionary),
             records: vec![Record {
                 slot: 0,
                 read_allowance: None,
-                value,
+                value: Value::Record(values),
                 origin: 0,
                 length: 0,
             }],
@@ -223,8 +263,8 @@ impl PayloadCodec {
         })
     }
 
-    /// Restore the payload selected by the directory and refuse another record or description at that address.
-    pub(super) fn read(&self, data: &[u8], id: &str) -> Option<Vec<u8>> {
+    /// Admit the indexed row and restore its typed selection extension by field identity.
+    pub(super) fn read(&self, data: &[u8], id: &str) -> Option<GraphPayload> {
         if data.len() > MAX_PAYLOAD_BYTES + 4096 {
             return None;
         }
@@ -245,21 +285,63 @@ impl PayloadCodec {
         let [schema] = rows.dictionary.as_ref() else {
             return None;
         };
-        if schema.inline || schema.key != self.dictionary[0].key || schema.digest != self.dictionary[0].digest {
+        let model = self
+            .dictionaries
+            .iter()
+            .position(|dictionary| schema.key == dictionary[0].key && schema.digest == dictionary[0].digest)?;
+        if schema.inline {
             return None;
         }
         let [row] = <[Record; 1]>::try_from(rows.records).ok()?;
         let Value::Record(fields) = row.value else { return None };
-        let [identity, payload] = <[hash::Field; 2]>::try_from(fields).ok()?;
-        match (identity.value, payload.value) {
-            (Value::Binary(hash::Binary::Owned(identity)), Value::Binary(hash::Binary::Owned(payload)))
-                if identity.as_slice() == &Sha256::digest(id.as_bytes())[..] =>
-            {
-                Some(payload)
-            }
-            _ => None,
+        if model == 0 {
+            let [identity, payload] = <[hash::Field; 2]>::try_from(fields).ok()?;
+            return match (identity.value, payload.value) {
+                (Value::Binary(hash::Binary::Owned(identity)), Value::Binary(hash::Binary::Owned(payload)))
+                    if identity.as_slice() == &Sha256::digest(id.as_bytes())[..] =>
+                {
+                    Some((payload, None))
+                }
+                _ => None,
+            };
         }
+        let mut values = fields
+            .into_iter()
+            .map(|field| (field.identity, field.value))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let Value::Binary(hash::Binary::Owned(identity)) = values.remove(ID)? else {
+            return None;
+        };
+        if identity.as_slice() != &Sha256::digest(id.as_bytes())[..] {
+            return None;
+        }
+        let Value::Binary(hash::Binary::Owned(payload)) = values.remove(PAYLOAD)? else {
+            return None;
+        };
+        Some((payload, Some(read_call_selection(values)?)))
     }
+}
+
+/// Restore a selected call's optional typed facts after its owning model has been admitted.
+fn read_call_selection(
+    mut values: std::collections::BTreeMap<Vec<u8>, Value>,
+) -> Option<crate::CodegraphCallSelection> {
+    let Value::List(arguments) = values.remove(TOKEN_ARGUMENTS)? else {
+        return None;
+    };
+    let type_token_arguments = arguments.into_iter().map(selection_text).collect::<Option<_>>()?;
+    Some(crate::CodegraphCallSelection {
+        source_name: selection_text(values.remove(SOURCE_NAME)?)?,
+        type_token_arguments,
+        return_type: selection_text(values.remove(RETURN_TYPE)?)?,
+        explanation: selection_text(values.remove(EXPLANATION)?)?,
+    })
+}
+
+/// Move one text field from the admitted call payload.
+fn selection_text(value: Value) -> Option<String> {
+    let Value::Text(text) = value else { return None };
+    Some(text)
 }
 
 #[cfg(test)]
@@ -289,11 +371,16 @@ impl PayloadCodec {
 
 /// Move a graph buffer directly into its required Crumb field.
 fn binary_field(identity: &[u8], value: Vec<u8>) -> hash::Field {
+    required_field(identity, Value::Binary(value.into()))
+}
+
+/// Place a value under the declared field identity with the model's required-presence policy.
+fn required_field(identity: &[u8], value: Value) -> hash::Field {
     hash::Field {
         identity: identity.to_vec(),
         canonical: true,
         absent: 'r',
-        value: Value::Binary(value.into()),
+        value,
     }
 }
 
@@ -326,4 +413,37 @@ fn payload_field_description(identity: &[u8], name: &str, storage: &str) -> Meta
         ("absent".to_string(), Meta::Text("required".to_string())),
         ("properties".to_string(), Meta::Map(Vec::new())),
     ])
+}
+
+#[cfg(test)]
+mod callable_payload_tests {
+    use super::{PayloadCodec, encode_graph_value};
+    use crate::CodegraphCallSelection;
+
+    /// A selected call uses the typed Crumb extension and remains readable beside ordinary call rows.
+    #[test]
+    fn typed_call_selection_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+        let codec = PayloadCodec::new(b"cgcall\0", "incan.codegraph.call/4").ok_or("call model refused")?;
+        let selection = CodegraphCallSelection {
+            source_name: "cast".into(),
+            type_token_arguments: vec!["Type[int]".into()],
+            return_type: "str".into(),
+            explanation: "`cast` accepts Type[int] and returns str.".into(),
+        };
+        let payload = encode_graph_value(serde_json::json!({"callee": "safe_cast"}), &mut Default::default())?;
+        let ordinary = codec
+            .write("ordinary", payload.clone(), None)
+            .ok_or("ordinary call could not be written")?;
+        let selected = codec
+            .write("selected", payload.clone(), Some(selection.clone()))
+            .ok_or("selected call could not be written")?;
+        assert_ne!(codec.model_reference(&ordinary)?, codec.model_reference(&selected)?);
+        assert_eq!(
+            codec.read(&selected, "selected"),
+            Some((payload.clone(), Some(selection)))
+        );
+        assert_eq!(codec.read(&ordinary, "ordinary"), Some((payload, None)));
+        assert!(codec.read(&selected, "ordinary").is_none());
+        Ok(())
+    }
 }
