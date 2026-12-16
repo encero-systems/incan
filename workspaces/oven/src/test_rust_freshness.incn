@@ -204,14 +204,17 @@ pub def test_native_compilation_keeps_jobserver_inputs_out_of_the_archive() -> R
     first_command.env("MFLAGS", "--jobserver-auth=fifo:/missing-make-jobserver")
     first_child = jobserver_child(first_command, first)?
     second_child = jobserver_child(second_command, second)
-    first_result = first_child.wait_with_output().map_err((error) => str(error))
+    first_result: Result[Output, str] = first_child.wait_with_output().map_err((error) => str(error))
     first_charge.finish()?
-    second_result = match second_child:
-        Ok(child) => child.wait_with_output().map_err((error) => str(error))
-        Err(reason) => Err(reason)
-    second_charge.finish()?
-    verify_job_products(first, expected_first, first_result?)?
-    verify_job_products(second, expected_second, second_result?)?
+    match second_child:
+        Err(reason) =>
+            second_charge.finish()?
+            return Err(reason)
+        Ok(child) =>
+            second_result: Result[Output, str] = child.wait_with_output().map_err((error) => str(error))
+            second_charge.finish()?
+            verify_job_products(first, expected_first, first_result?)?
+            verify_job_products(second, expected_second, second_result?)?
 
     # A two-job build may charge two activations. It withholds two only once, atomically with the first.
     idle = pool.prepare()?
