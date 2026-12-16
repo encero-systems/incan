@@ -12,6 +12,11 @@ use crate::crumb_rows::{ModelField, model_description, required_value};
 use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
 use crate::library_fact_values::Metadata;
 
+/// The predecessor identity for a Rust implementation's source spellings.
+pub const LEGACY_SPELLING_SUFFIX: &str = "#spelling:";
+/// An implementation alias that addresses the typed spelling substitutions.
+pub const TYPED_SPELLING_SUFFIX: &str = "#spelling-2:";
+
 const ROOT: &[u8] = b"libimp\0";
 const ASSOCIATED: &[u8] = b"assoc_";
 const BOUNDS: &[u8] = b"bounds";
@@ -24,6 +29,7 @@ const ARGUMENTS: &[u8] = b"tyargs";
 const PARAMETERS: &[u8] = b"typarm";
 const SPELLING: &[u8] = b"libspl\0";
 const REPLACEMENTS: &[u8] = b"replce";
+pub(crate) const BOUND_LAYOUT: &str = "list<tuple<string,string,list<string>,list<tuple<string,string>>>>";
 
 static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     model_description(
@@ -31,11 +37,7 @@ static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
         "compiler.library.rust-implementation-template/1",
         &[
             ModelField::new(ASSOCIATED, "associated_type_bindings", "list<tuple<string,string>>"),
-            ModelField::new(
-                BOUNDS,
-                "bounds",
-                "list<tuple<string,string,list<string>,list<tuple<string,string>>>>",
-            ),
+            ModelField::new(BOUNDS, "bounds", BOUND_LAYOUT),
             ModelField::new(CONSTS, "const_parameters", "list<string>"),
             ModelField::new(
                 EVIDENCE,
@@ -287,7 +289,7 @@ fn read_requirement(value: Value) -> Result<RustNativePredicateRequirement, Stri
 }
 
 /// Keep the declared order of associated names and their concrete type paths.
-fn associated(bindings: &[RustAssociatedTypeBinding]) -> Value {
+pub(crate) fn associated(bindings: &[RustAssociatedTypeBinding]) -> Value {
     Value::List(
         bindings
             .iter()
@@ -297,7 +299,7 @@ fn associated(bindings: &[RustAssociatedTypeBinding]) -> Value {
 }
 
 /// Reopen only the selected typed associated bindings.
-fn read_associated(value: Value) -> Result<Vec<RustAssociatedTypeBinding>, String> {
+pub(crate) fn read_associated(value: Value) -> Result<Vec<RustAssociatedTypeBinding>, String> {
     let Value::List(values) = value else {
         return Err("invalid associated type bindings".into());
     };

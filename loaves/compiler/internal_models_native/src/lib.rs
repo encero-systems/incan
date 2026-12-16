@@ -45,10 +45,18 @@ pub mod library_metadata;
 pub mod library_name_facts;
 /// Typed storage for independently selected public Loaf namespaces.
 pub mod library_namespace_facts;
+/// Typed native source bindings selected through Rust aliases.
+pub mod library_native_binding;
 /// Typed native value types in independently selected Rust constants and statics.
 pub mod library_native_constant;
 /// Typed native callable fields in an independently selected Rust declaration.
 pub mod library_native_function;
+/// Typed Rust macro forms and their independently observed expansion evidence.
+pub mod library_native_macro_signature;
+/// Typed Rust trait signatures and their implementation references.
+pub mod library_native_trait;
+/// Typed nominal native signatures and their layout and structural evidence.
+pub mod library_native_type;
 pub mod library_runtime_facts;
 pub mod library_signature_positions;
 pub mod library_trait_implementation;
