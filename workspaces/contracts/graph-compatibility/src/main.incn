@@ -1,0 +1,28 @@
+pub def status(action: str) -> int:
+    """Return the status associated with an operation."""
+    return match action:
+        "read" => 1
+        "write" => 2
+        _ => 0
+
+
+pub def describe(action: str) -> str:
+    """Return the label associated with an operation."""
+    return match action:
+        "read" => "reader"
+        "write" => "writer"
+        _ => "unknown"
+
+
+def initial_status() -> int:
+    """Select the default state."""
+    return status("read")
+
+
+static status_on_start: int = initial_status()
+
+
+def main() -> None:
+    """Display the initialized state with its operation label."""
+    println(status_on_start)
+    println(describe("read"))

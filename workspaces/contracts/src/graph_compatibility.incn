@@ -1,0 +1,232 @@
+"""Verify a versioned cross-surface compatibility corpus using the installed graph, editor, and MCP commands."""
+
+from rust::std::env import args
+from std.fs import Path
+from std.json import JsonValue
+from std.serde.json import Deserialize
+from std.tempfile import TemporaryDirectory
+from files import io_result, items, json_result, json_text, make_directory, parse_json, read, required, write
+from files import optional_text as text
+from protocol_peer import Peer, start
+from run import invoke
+
+
+@derive(Deserialize)
+model Corpus:
+    """Hand-authored fact, finding, and MCP catalog expectations."""
+
+    schema: str
+    fixture: str
+    record_kinds: list[str]
+    finding_kinds: list[str]
+    mcp_tools: list[str]
+
+
+def main() -> Result[None, str]:
+    """Run the corpus and keep its machine-readable result when a required surface is unavailable."""
+    arguments = [str(argument) for argument in args()]
+    if len(arguments) != 6:
+        return Err("usage: graph_compatibility INCAN LSP IMPORTER CORPUS.json OUTPUT.json")
+    incan = io_result(Path(arguments[1]).absolute())?.0
+    lsp = io_result(Path(arguments[2]).absolute())?.0
+    importer = io_result(Path(arguments[3]).absolute())?.0
+    manifest = io_result(Path(arguments[4]).absolute())?
+    corpus = Corpus.from_json(read(manifest)?)?
+    if corpus.schema != "incan.graph-compatibility/1":
+        return Err("unsupported graph compatibility corpus")
+    scratch = io_result(TemporaryDirectory.try_new())?
+    project = io_result(scratch.path().resolve())?
+    original = manifest.parent().joinpath(corpus.fixture)
+    make_directory(project.joinpath("src"))?
+    source = read(original.joinpath("src/main.incn"))?
+    write(project.joinpath("loaf.toml"), read(original.joinpath("loaf.toml"))?)?
+    write(project.joinpath("src/main.incn"), source)?
+    result = run_corpus(incan, lsp, importer, project, source, corpus)?
+    write(Path(arguments[5]), json_text(result)?)?
+    if not passed(result, "complete"):
+        return Err("the graph compatibility corpus has a refused or missing surface")
+    return Ok(None)
+
+
+def run_corpus(
+    incan: str, lsp: str, importer: str, project: Path, source: str, corpus: Corpus,
+) -> Result[JsonValue, str]:
+    """
+    Verify one captured fixture across the compiler's public graph consumers.
+
+    1. Compare both CLI encodings and the checked facts the corpus names.
+    2. Compare editor evidence, the opaque importer, and the MCP catalog.
+    3. Edit the scratch source and require stale and tolerant evidence.
+    """
+    # 1. Both encodings must agree before another surface interprets their records.
+    arguments = ["inspect", "codegraph", ".", "--profile", "release", "--strict", "--architecture", "-", "--format"]
+    json = output(incan, project, arguments + ["json"])?
+    jsonl = output(incan, project, arguments + ["jsonl"])?
+    records = items(parse_json(json)?)?
+    mut lines: list[JsonValue] = []
+    for line in jsonl.split("\n"):
+        if line != "":
+            lines.append(parse_json(line)?)
+    if json_text(JsonValue.array(records))? != json_text(JsonValue.array(lines))?:
+        return Err("CLI graph JSON and JSONL disagree")
+    checked = check_records(records, corpus)?
+    # 2. Keep independent pass or refusal records for each exposed route.
+    editor = verdict(check_editor(lsp, project, source, records))
+    exported = project.joinpath("compatibility.jsonl")
+    write(exported, jsonl)?
+    external = verdict(check_importer(importer, project, exported, records))
+    mcp = verdict(check_mcp(incan, project, corpus.mcp_tools))
+    # 3. An actual source edit invalidates the previously checked snapshot.
+    changed = verdict(check_edit(incan, project, source, text(records[0], "snapshot_id")))
+    complete = passed(editor) and passed(external) and passed(mcp) and passed(changed)
+    return Ok(JsonValue.object({
+        "schema": JsonValue.string("incan.graph-compatibility-result/1"), "complete": JsonValue.bool(complete),
+        "cli": checked, "editor": editor, "external_ingestion": external, "mcp_catalog": mcp, "edited_source": changed,
+    }))
+
+
+def check_records(records: list[JsonValue], corpus: Corpus) -> Result[JsonValue, str]:
+    """Require the hand-labeled record kinds, rules, and complete checked authority."""
+    if len(records) == 0 or text(records[0], "mode") != "strict":
+        return Err("the compatibility fixture needs a checked graph header")
+    kinds = set([text(record, "record") for record in records])
+    for kind in corpus.record_kinds:
+        if kind not in kinds:
+            return Err(f"checked compatibility graph is missing {kind}")
+    expected = sorted(corpus.finding_kinds)
+    actual = sorted([text(record, "kind") for record in findings(records)])
+    if expected != actual:
+        return Err(f"architecture rules differ from the compatibility fixture: {actual}")
+    return Ok(JsonValue.object({
+        "passed": JsonValue.bool(true), "records": JsonValue.int(len(records)),
+        "schema_version": required(records[0], "schema_version")?,
+        "snapshot_id": required(records[0], "snapshot_id")?,
+    }))
+
+
+def check_editor(lsp: str, project: Path, source: str, expected: list[JsonValue]) -> Result[None, str]:
+    """Reap the LSP after comparing the captured buffer's architecture evidence with the CLI."""
+    mut peer = start(lsp, project, arguments=["--profile", "release"])?
+    surface = observe_editor(peer, project, source, expected)
+    shutdown = peer.request(3, "shutdown", JsonValue.null())
+    exited = peer.notify("exit", JsonValue.null())
+    peer.finish()?
+    _ = shutdown?
+    exited?
+    return surface
+
+
+def observe_editor(mut peer: Peer, project: Path, source: str, expected: list[JsonValue]) -> Result[None, str]:
+    """Ask the live editor about the exact buffer version and compare the fact and evidence identities."""
+    path = project.joinpath("src/main.incn")
+    uri = file_uri(path)
+    _ = peer.request(1, "initialize", JsonValue.object({"processId": JsonValue.null(),
+        "rootUri": JsonValue.string(file_uri(project)), "capabilities": JsonValue.object({})}))?
+    peer.notify("initialized", JsonValue.object({}))?
+    peer.notify("textDocument/didOpen", JsonValue.object({"textDocument": JsonValue.object({
+        "uri": JsonValue.string(uri), "languageId": JsonValue.string("incan"),
+        "version": JsonValue.int(1), "text": JsonValue.string(source),
+    })}))?
+    peer.diagnostics(uri, 1)?
+    answer = peer.request(2, "incan/architectureFindings", JsonValue.object({
+        "textDocument": JsonValue.object({"uri": JsonValue.string(uri)}),
+    }))?
+    if json_result(required(answer, "version")?.expect_int())? != 1:
+        return Err("architecture evidence belongs to another editor version")
+    actual = findings(items(required(answer, "records")?)?)
+    if evidence_signatures(actual)? != evidence_signatures(findings(expected))?:
+        return Err("editor and CLI architecture evidence disagree")
+    if read(path)? != source:
+        return Err("the editor changed the authored document")
+    return Ok(None)
+
+
+def evidence_signatures(records: list[JsonValue]) -> Result[list[str], str]:
+    """Compare graph identities and provenance with the restored authored ranges."""
+    mut result: list[str] = []
+    for finding in records:
+        for item in items(required(finding, "evidence")?)?:
+            span = required(item, "span")?
+            keys = [
+                required(finding, "id")?, required(finding, "kind")?, required(item, "id")?,
+                required(item, "provenance")?, required(item, "degraded")?, span,
+            ]
+            result.append(json_text(JsonValue.array(keys))?)
+    return Ok(sorted(result))
+
+
+def check_importer(
+    importer: str, project: Path, exported: Path, records: list[JsonValue],
+) -> Result[None, str]:
+    """The external reader counts the exported facts and preserves unfamiliar kinds as opaque."""
+    summary = parse_json(output(importer, project, [exported.0])?)?
+    if json_result(required(summary, "fact_count")?.expect_int())? != len(records) - 1:
+        return Err("the external importer changed the exported fact count")
+    opaque = json_result(required(summary, "unknown_record_count")?.expect_int())?
+    if opaque < len(findings(records)):
+        return Err("the external importer claimed semantics for unfamiliar advisory records")
+    return Ok(None)
+
+
+def check_mcp(incan: str, project: Path, expected: list[str]) -> Result[None, str]:
+    """Check that the actual MCP catalog offers every operation named in RFC 106."""
+    mut peer = start(incan, project, arguments=["mcp", ".", "--profile", "release"], framing="jsonl")?
+    catalog = peer.request(1, "tools/list", JsonValue.object({
+        "_meta": JsonValue.object({"protocolVersion": JsonValue.string("2026-07-28")}),
+    }))
+    peer.finish()?
+    tools = items(required(catalog?, "tools")?)?
+    names = [text(tool, "name") for tool in tools]
+    missing = [name for name in expected if name not in names]
+    if len(missing) > 0:
+        return Err("MCP catalog is missing " + ", ".join(missing))
+    return Ok(None)
+
+
+def check_edit(incan: str, project: Path, source: str, snapshot: str) -> Result[None, str]:
+    """Require explicit staleness and degraded dispatch evidence after a broken scratch edit."""
+    changed = source + "\n\ndef fail_check() -> int:\n    return unknown_graph_corpus_name\n"
+    write(project.joinpath("src/main.incn"), changed)?
+    base = ["inspect", "codegraph", ".", "--profile", "release"]
+    status = parse_json(output(incan, project, base + ["--stale", snapshot])?)?
+    if not passed(status, "stale"):
+        return Err("editing the source left the checked graph snapshot current")
+    exported = items(parse_json(output(
+        incan, project, base + ["--allow-errors", "--architecture", "-", "--format", "json"],
+    )?)?)?
+    repeated = [item for item in findings(exported) if text(item, "kind") == "repeated_dispatch"]
+    if len(repeated) != 1 or not passed(repeated[0], "degraded"):
+        return Err("the tolerant graph failed to preserve degraded dispatch advice")
+    return Ok(None)
+
+
+def output(program: str, project: Path, arguments: list[str]) -> Result[str, str]:
+    """Require the selected ordinary entry point to complete."""
+    observed = invoke(program, arguments, project)?
+    if observed.code != Some(0):
+        return Err(observed.stderr)
+    return Ok(observed.stdout)
+
+
+def findings(records: list[JsonValue]) -> list[JsonValue]:
+    """Select architecture nodes independently of diagnostics, process risk and evidence edges."""
+    return [record for record in records if text(record, "record") == "architecture_finding"]
+
+
+def verdict(result: Result[None, str]) -> JsonValue:
+    """Retain a refusal as a failed surface in the same machine-readable output."""
+    match result:
+        Ok(_) => return JsonValue.object({"passed": JsonValue.bool(true)})
+        Err(reason) => return JsonValue.object({"passed": JsonValue.bool(false), "reason": JsonValue.string(reason)})
+
+
+def passed(record: JsonValue, field: str = "passed") -> bool:
+    """Read the verdict explicitly so incomplete surfaces cannot qualify the corpus."""
+    match record.get(field):
+        Some(value) => return value.as_bool() == Some(true)
+        None => return false
+
+
+def file_uri(path: Path) -> str:
+    """Encode the authored fixture path for use in LSP requests."""
+    return "file://" + path.0.replace("%", "%25").replace("#", "%23").replace("?", "%3F").replace(" ", "%20")

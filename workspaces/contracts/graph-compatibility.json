@@ -1,0 +1,10 @@
+{
+  "schema": "incan.graph-compatibility/1",
+  "fixture": "graph-compatibility",
+  "record_kinds": [
+    "header", "file", "module", "namespace", "declaration", "export",
+    "reference", "call", "containment", "match_dispatch", "architecture_finding", "evidences"
+  ],
+  "finding_kinds": ["repeated_dispatch", "hidden_initialization"],
+  "mcp_tools": ["context_for_task", "context_for_files", "explain_context", "graph_neighbors", "graph_summary"]
+}
