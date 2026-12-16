@@ -1,0 +1,39 @@
+# behavior: A discovered test invokes the declared overloads with the same token types and decorator identities as ordinary callers (#3544)
+# expect-stdout-contains:
+#   test_type_directed_overloads.incn::type_directed_in_test PASSED
+
+"""Keep source overload identities through decorator initialization and test discovery."""
+
+from std.testing import test
+
+type Positive = int[gt=0]
+
+
+def verify_name[F](func: F) -> F:
+    """Check the same name for each decorated implementation."""
+    assert func.__name__ == "cast"
+    return func
+
+
+@verify_name
+def cast(target: Type[int]) -> str:
+    """Select the unvalidated integer route."""
+    return "integer"
+
+
+@verify_name
+def cast(target: Type[Positive]) -> Positive:
+    """Select the validated type's route."""
+    return Positive(7)
+
+
+safe_cast = alias cast
+
+
+@test
+def type_directed_in_test() -> None:
+    """Compare direct and alias calls from the generated test harness."""
+    integer: str = cast(int)
+    positive: Positive = safe_cast(Positive)
+    assert integer == safe_cast(int)
+    assert positive.0 == cast(Positive).0
