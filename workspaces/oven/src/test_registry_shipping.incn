@@ -14,8 +14,10 @@ from compiler_record_admission import (
     CompilerRecordPin, SHIPPED_RECORDS, compiler_record_profile, convert, installed_records, shipped_pin,
 )
 from error_text import json_result
+from features import FeatureRequest
 from files import json_text, make_directory, parse_json, read, read_bytes, read_json, write
 from home import home
+from intake import ManifestReader
 from pub::internal_models.compiler_export import decode_compiler_export
 from pub::incan_platform.store import lease
 from sealed_set import SetSpec, admit_with_spec, mapped_value, verify
@@ -25,9 +27,14 @@ from toolchain import load_toolchain, toolchain_file
 from toolchain_archive import archive as pack_archive, run_command
 from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.error_text import io_result, store_result
+from registry_asset_fixture import prove_signed_offer
+from registry_asset_offer import AssetDemand
 from registry_shipping import enclosing_checkout, ships, ships_search, shipped_entries
 from registry_units import RegistryUnit
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from unit import describe
+from unit_freshness import unit_key
+from unit_rust import prepare_native, with_callable_products
 
 
 pub def test_standard_packages_outside_a_checkout_have_none() -> Result[None, str]:
@@ -132,6 +139,16 @@ pub def test_bake_matches_the_published_unit_and_a_consumer_runs_its_source() ->
             assert "sha256:" + hexlify(sha256.digest(entry.data)) == text(assets[0], "payload")?
     prove_bake_matches_published_unit(oven, project, scratch.path().joinpath("standalone"), unit_identity)?
     staged = admit_authored_source(scratch.path(), project, output, digest)?
+    toolchain = load_toolchain()?
+    mut described = describe(
+        staged.joinpath("src/lib.incn"), "release", FeatureRequest(), ManifestReader(), Some(toolchain),
+    )?
+    described.kind = "library"
+    prepared = with_callable_products(prepare_native(described, toolchain)?, toolchain)
+    selected = unit_key(prepared, toolchain)?
+    assert selected.digest == unit_identity, "the admitted source computes a different native unit"
+    demand = AssetDemand(loaf="incan/widgets", version="1.0.0", source=digest, identity=selected.digest)
+    prove_signed_offer(scratch.path().joinpath("asset-mirror"), toolchain.driver, demand, archive, entries)?
     prove_separate_consumer_runs_published_source(oven, scratch.path(), staged)?
     asset_digest = text(assets[0], "digest")?
     payload_digest = text(assets[0], "payload")?

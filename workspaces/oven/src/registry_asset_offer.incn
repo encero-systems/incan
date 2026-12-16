@@ -1,0 +1,163 @@
+"""Select the signed registry offer for the exact compiled unit a consumer plans to build."""
+
+from std.fs import Path
+from std.json import JsonValue
+from error_text import json_result
+from files import parse_json, read, read_bytes
+from git_sources import commit_id
+from json_fields import required_items, required_text, string_value
+from loaf_identity import validate_loaf_identity
+from registry_audit_wire import VerifiedAudit
+from registry_projection import verify_projection
+from registry_publisher import PublisherRun, TAG_PREFIX, publisher_in_force
+from registry_revocation import RevocationKind, require_not_revoked
+from registry_trust import StatementKind
+from rust_fact_values import fact_digest
+from semver_req import parse_version
+
+
+pub model AssetDemand:
+    """The selected source version and complete compilation identity, both computed by the consumer."""
+
+    pub loaf: str
+    pub version: str
+    pub source: str
+    pub identity: str
+
+    pub def manifest_path(self) -> Result[str, str]:
+        """Return the canonical asset manifest path for an authored Loaf."""
+        validate_loaf_identity(self.loaf)?
+        _ = parse_version(self.version)?
+        return Ok(f"{self.loaf}/{self.version}/assets.json")
+
+
+pub model AssetBinding:
+    """Discovery facts that must agree with the receipt once a unit identity has matched."""
+
+    pub compiler: str
+    pub target: str
+    pub profile: str
+    pub features: list[str]
+
+    pub def read(value: JsonValue) -> Result[AssetBinding, str]:
+        """Read the compiler, target, profile and feature spellings shared with the archive receipt."""
+        return Ok(AssetBinding(
+            compiler=required_text(value, "toolchain")?, target=required_text(value, "target")?,
+            profile=required_text(value, "profile")?,
+            features=[string_value(item)? for item in required_items(value, "features")?],
+        ))
+
+
+pub model PublisherAssetOffer:
+    """An authenticated offer whose recorded workflow meets the consumer's publisher policy."""
+
+    pub demand: AssetDemand
+    pub archive: str
+    pub payload: str
+    pub toolchain: str
+    pub binding: AssetBinding
+    pub attestation: str
+    pub bundle: str
+    pub publisher: PublisherRun
+
+
+pub def read_mirror_asset_offer(
+    mirror: Path, audit: VerifiedAudit, demand: AssetDemand, trusted_scopes: list[str],
+) -> Result[Option[PublisherAssetOffer], str]:
+    """Read the authored manifest and its detached signature from one registered mirror."""
+    manifest = mirror.joinpath(demand.manifest_path()?)
+    statement = Path(manifest.0 + ".statement")
+    if not manifest.exists() and not statement.exists():
+        if f"{demand.loaf}@{demand.version}" in audit.asset_changes:
+            return Err(f"{manifest.0}: mirror omitted an asset manifest covered by the signed log")
+        return Ok(None)
+    if not manifest.is_file() or manifest.is_symlink() or not statement.is_file() or statement.is_symlink():
+        return Err(f"{manifest.0}: expected a regular asset manifest and its detached statement")
+    return select_publisher_asset(audit, demand, read_bytes(manifest)?, read(statement)?, trusted_scopes)
+
+
+def select_publisher_asset(
+    audit: VerifiedAudit, demand: AssetDemand, manifest: bytes, statement: str, trusted_scopes: list[str],
+) -> Result[Option[PublisherAssetOffer], str]:
+    """
+    Select a publisher-built offer before reading any archive or provenance bundle.
+
+    1. Authenticate the manifest at this source version's path.
+    2. Compare the consumer's exact unit identity with the offered entries.
+    3. Require a matching signed event whose publisher workflow and tag the consumer accepts.
+    """
+    # 1. Neither a detached statement nor an asset event can change the consumer's selected source.
+    path = demand.manifest_path()?
+    if not fact_digest(demand.identity) or not fact_digest(demand.source):
+        return Err("registry asset selection needs canonical unit and source digests")
+    key = f"{demand.loaf}@{demand.version}"
+    source = match audit.versions.get(key):
+        None => return Err(f"{key}: no signed source publication covers the requested unit")
+        Some(value) => value
+    if source.checksum != demand.source or source.yanked:
+        return Err(f"{key}: signed source is unavailable or differs from the consumer's source")
+    changed_at = audit.asset_changes.get(key).unwrap_or(0)
+    signed_at = verify_projection(audit, StatementKind.Manifest, path, manifest, statement, changed_at).map_err(
+        (reason) => f"{path}: {reason}",
+    )?
+    document = parse_json(manifest.decode("utf-8", "strict").map_err((_) => f"{path}: manifest is not UTF-8")?)?
+    if required_text(document, "name")? != demand.loaf or required_text(document, "vers")? != demand.version:
+        return Err(f"{path}: manifest identifies another Loaf version")
+
+    # 2. Only equality can select an archive. An ordinary miss leaves source baking available.
+    mut found: Option[JsonValue] = None
+    for candidate in required_items(document, "assets")?:
+        if required_text(candidate, "unit_identity")? == demand.identity:
+            if found.is_some():
+                return Err(f"{path}: manifest repeats unit {demand.identity}")
+            found = Some(candidate)
+
+    # 3. An offered unit is either authenticated or refused.
+    match found:
+        None => return Ok(None)
+        Some(candidate) => return Ok(Some(authenticate_offer(audit, demand, candidate, signed_at, trusted_scopes)?))
+
+
+def authenticate_offer(
+    audit: VerifiedAudit, demand: AssetDemand, candidate: JsonValue, signed_at: int, trusted_scopes: list[str],
+) -> Result[PublisherAssetOffer, str]:
+    """Join the manifest's matching entry to the registry event and apply the consumer's policy."""
+    label = f"{demand.loaf} {demand.version}"
+    if required_text(candidate, "builder")? != "publisher":
+        return Err(f"{label}: the selected asset has no publisher-built attestation")
+    archive = required_text(candidate, "archive")?
+    recorded = match audit.assets.get(archive):
+        None => return Err(f"{label}: no signed asset event covers {archive}")
+        Some(value) => value
+    publisher = match recorded.publisher:
+        None => return Err(f"{label}: signed asset event has no publisher attestation")
+        Some(value) => value
+    payload = required_text(candidate, "payload")?
+    toolchain = required_text(candidate, "toolchain")?
+    attestation = required_text(candidate, "attestation")?
+    if (
+        recorded.sequence > signed_at or recorded.unit != demand.identity or "sha256:" + recorded.payload != payload or
+        publisher.loaf != demand.loaf or publisher.version != demand.version or publisher.entry != demand.identity or
+        publisher.entry != required_text(candidate, "entry")? or publisher.toolchain != toolchain or
+        publisher.attestation != attestation
+    ):
+        return Err(f"{label}: manifest entry differs from its signed asset event")
+    if not toolchain.startswith("incan@") or len(toolchain) != len("incan@") + 40:
+        return Err(f"{label}: recorded asset needs its producing Incan toolchain")
+    _ = commit_id(toolchain[len("incan@"):])?
+    scope = demand.loaf.split("/")[0]
+    run = publisher.run
+    if scope not in trusted_scopes:
+        return Err(f"{label}: publisher scope {scope} is not trusted")
+    if not run.git_ref.startswith(TAG_PREFIX) or not publisher_in_force(
+        audit.publishers, scope, run, recorded.sequence,
+    ):
+        return Err(f"{label}: publisher workflow or tag is not trusted: {run.identity()}")
+    require_not_revoked(RevocationKind.Publisher, scope, audit.revocations)?
+    require_not_revoked(RevocationKind.Publisher, run.identity(), audit.revocations)?
+    require_not_revoked(RevocationKind.Artifact, archive, audit.revocations)?
+    binding = AssetBinding.read(json_result(candidate.require("binding"))?)?
+    return Ok(PublisherAssetOffer(
+        demand=demand, archive=archive, payload=payload, toolchain=toolchain, binding=binding,
+        attestation=attestation, bundle=publisher.bundle, publisher=run,
+    ))

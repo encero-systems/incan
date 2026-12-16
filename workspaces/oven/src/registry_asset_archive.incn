@@ -1,0 +1,121 @@
+"""Verify the archive and receipt of the compiled unit selected from a registry manifest."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from files import parse_json, read_bytes
+from json_fields import required_text
+from registry_asset_offer import AssetBinding, PublisherAssetOffer
+from registry_units import is_rust_library
+from source_archive_codec import TarEntry, path_problem, read_archive
+from source_archive_stage import stage_archive_entries
+
+const ARTIFACTS: str = "artifacts/"
+const RECEIPT: str = "artifact.json"
+const PAYLOAD: str = "payload"
+
+
+pub model AssetArchive:
+    """The transported unit's checked inventory and the address of its native payload inside it."""
+
+    pub library: str
+    pub members: list[TarEntry]
+
+    pub def stage(self, directory: Path, set_mode: Callable[(Path, bool) -> Result[None, str]]) -> Result[Path, str]:
+        """Materialize members into a private directory for ordinary producer receipt admission."""
+        stage_archive_entries(self.members, directory, set_mode)?
+        return Ok(directory.joinpath(self.library))
+
+
+pub def read_mirrored_archive(offer: PublisherAssetOffer, mirror: Path) -> Result[AssetArchive, str]:
+    """Read the archive named by the signed offer from a registered mirror's content-addressed blobs."""
+    relative = f"blobs/sha256/{offer.archive[7:]}.loaf"
+    archive = mirror.joinpath(relative)
+    if not archive.is_file() or archive.is_symlink():
+        return Err(f"registry mirror is missing the asset {offer.archive}")
+    return read_asset_archive(offer, read_bytes(archive)?)
+
+
+pub def read_asset_archive(offer: PublisherAssetOffer, raw: bytes) -> Result[AssetArchive, str]:
+    """
+    Verify the transport of the requested unit without admitting any files.
+
+    1. Check the archive digest before reading any member.
+    2. Require the exact unit, source and binding in its artifact receipt.
+    3. Check the native payload and place it at the receipt's address in the decoded inventory.
+    """
+    # 1. The signed digest covers every byte, including the compiler records.
+    archive_digest = digest(raw)
+    if archive_digest != offer.archive:
+        return Err(f"registry archive digest {archive_digest} differs from {offer.archive}")
+    entries = read_archive(raw)?
+    mut receipt: Option[JsonValue] = None
+    mut payload: Option[TarEntry] = None
+    mut members: list[TarEntry] = []
+    for member in entries:
+        match member.path:
+            "artifact.json" => receipt = Some(read_receipt(member.data)?)
+            "payload" => payload = Some(member)
+            _ =>
+                if not member.path.startswith(ARTIFACTS):
+                    return Err(f"registry archive has unexpected member {member.path}")
+                members.append(TarEntry(
+                    path=member.path[len(ARTIFACTS):], data=member.data, executable=member.executable,
+                ))
+
+    # 2. The receipt must name the same bytes and compilation identity selected by the consumer.
+    document = match receipt:
+        None => return Err(f"registry archive has no {RECEIPT}")
+        Some(value) => value
+    validate_receipt(offer, document)?
+    artifact = required_text(document, "artifact")?
+    if not artifact.startswith(ARTIFACTS) or path_problem(artifact).is_some():
+        return Err("registry artifact receipt locates its payload outside the artifacts directory")
+    library = artifact[len(ARTIFACTS):]
+    if "/" in library or not is_rust_library(library):
+        return Err("registry artifact receipt does not name one native library")
+
+    # 3. One payload is carried separately from the other members of the same unit.
+    primary = match payload:
+        None => return Err(f"registry archive has no {PAYLOAD}")
+        Some(value) => value
+    if primary.executable:
+        return Err("registry library payload has executable mode")
+    actual = digest(primary.data)
+    if actual != offer.payload:
+        return Err(f"registry payload digest {actual} differs from {offer.payload}")
+    members.append(TarEntry(path=library, data=primary.data, executable=false))
+    return Ok(AssetArchive(library=library, members=members))
+
+
+def read_receipt(data: bytes) -> Result[JsonValue, str]:
+    """Read the artifact receipt's UTF-8 JSON."""
+    return parse_json(data.decode("utf-8", "strict").map_err((_) => "registry artifact receipt is not UTF-8")?)
+
+
+def validate_receipt(offer: PublisherAssetOffer, document: JsonValue) -> Result[None, str]:
+    """Check all manifest and selected source identities against the archive receipt."""
+    expected = offer.demand
+    if (
+        required_text(document, "loaf")? != expected.loaf or required_text(document, "version")? != expected.version or
+        required_text(document, "source_digest")? != expected.source or
+        required_text(document, "incan")? != offer.toolchain or
+        required_text(document, "unit")? != expected.identity or required_text(document, "entry")? != expected.identity
+    ):
+        return Err("registry artifact receipt differs from the selected source, toolchain or unit")
+    binding = AssetBinding.read(document)?
+    if (
+        binding.compiler != offer.binding.compiler or binding.target != offer.binding.target or
+        binding.profile != offer.binding.profile or binding.features != offer.binding.features
+    ):
+        return Err("registry artifact receipt differs from the signed binding")
+    payload = required_text(document, "payload_digest")?
+    if payload != offer.payload and "sha256:" + payload != offer.payload:
+        return Err("registry artifact receipt names another payload digest")
+    return Ok(None)
+
+
+def digest(raw: bytes) -> str:
+    """Name the exact transport or payload bytes by their RFC 125 digest."""
+    return "sha256:" + hexlify(sha256.digest(raw))

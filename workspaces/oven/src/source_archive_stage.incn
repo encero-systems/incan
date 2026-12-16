@@ -10,14 +10,35 @@ pub def extract_source_archive(
     archive: bytes, root: Path, set_mode: Callable[(Path, bool) -> Result[None, str]],
 ) -> Result[None, str]:
     """Accept the producer's exact wire, then place only its decoded regular files in an empty physical stage."""
+    require_empty_stage(root)?
+    entries = read_archive(archive)?
+    if write_archive(entries)? != archive:
+        return Err("the issued source archive does not use the canonical RFC 125 encoding")
+    return place_archive_entries(entries, root, set_mode)
+
+
+pub def stage_archive_entries(
+    entries: list[TarEntry], root: Path, set_mode: Callable[(Path, bool) -> Result[None, str]],
+) -> Result[None, str]:
+    """Place decoded regular files with validated member names in an empty physical stage."""
+    require_empty_stage(root)?
+    return place_archive_entries(entries, root, set_mode)
+
+
+def require_empty_stage(root: Path) -> Result[None, str]:
+    """Keep extraction within one physical private directory owned by the caller."""
     physical = io_result(root.resolve())?
     if physical.0 != root.0 or root.is_symlink() or not root.is_dir():
         return Err(f"{root.0}: source archive needs a physical private directory")
     if len(io_result(root.iterdir())?) != 0:
         return Err(f"{root.0}: source archive stage is not empty")
-    entries = read_archive(archive)?
-    if write_archive(entries)? != archive:
-        return Err("the issued source archive does not use the canonical RFC 125 encoding")
+    return Ok(None)
+
+
+def place_archive_entries(
+    entries: list[TarEntry], root: Path, set_mode: Callable[(Path, bool) -> Result[None, str]],
+) -> Result[None, str]:
+    """Check the complete decoded tree before creating any file in the stage."""
     verify_tree(entries)?
     for entry in entries:
         target = root.joinpath(entry.path)
