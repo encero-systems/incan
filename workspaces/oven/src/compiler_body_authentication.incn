@@ -1,13 +1,18 @@
 """Authenticate compiler output before it can supply the prepared graph transaction."""
 
 from std.fs import Path
+from std.primitives.views import MappedView
 from rust::std::fs import remove_dir_all
+from rust::std::thread import spawn
 from pub::internal_models import CompiledBodyOutputs, NamespaceOrder
-from pub::internal_models.overload_members import MethodLookup, MethodReads
+from pub::internal_models.overload_members import MethodLookup, MethodReads, TransferableMethodReads
 from pub::incan_platform.trace import Operation
 from compiler_captured_sources import source_origin
 from compiler_body_projection import ProjectionRefusalMode, projection_refusal_mode, projection_refusals
-from compiler_body_rows import compiled_method_reads, compiled_namespace_order, compiled_rust_witnesses, read_compiled_body_rows
+from compiler_body_rows import (
+    CompiledBodyRows, CompiledNamespaceFrame, compiled_method_reads, compiled_namespace_order,
+    compiled_rust_witnesses, read_compiled_body_rows,
+)
 from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
 from compiler_signature_documentation import (
     SIGNATURE_DOCUMENTATION_FILE, SignatureDocRead, read_signature_documentation,
@@ -15,6 +20,7 @@ from compiler_signature_documentation import (
 from compiler_executable_scopes import ExecutableScopeInputs, compiled_executable_scopes
 from compiler_namespace_layouts import read_compiled_layouts
 from jec import begin as begin_work, record as record_work
+from request_environment import activation_cpus
 from unit import UnitDescription
 
 
@@ -23,8 +29,10 @@ pub model AuthenticatedCompiledBodies:
 
     pub outputs: CompiledBodyOutputs
     pub project_sources: Dict[str, str]
-    pub layouts: Dict[str, bytes]
+    pub layouts: Dict[str, MappedView]
     pub order: Dict[str, NamespaceOrder]
+    pub body_frames: Dict[str, MappedView]
+    pub namespace_frames: Dict[str, CompiledNamespaceFrame]
 
     pub scopes: ExecutableScopeInputs
     pub methods: MethodReads
@@ -36,6 +44,91 @@ pub model AuthenticatedCompiledBodies:
     pub body_ir_evaluations: int
     # The invocation restored these owners from selected records, including owners offered via whole modules.
     pub restored_owners: set[str]
+
+
+model CompiledWitnessPages:
+    """Companion pages that require no namespace or owner census to decode."""
+
+    rust_witnesses: str
+    documentation: Dict[str, list[SignatureDocRead]]
+
+
+def witness_pages(output: Path) -> Result[CompiledWitnessPages, str]:
+    """Authenticate Rust and signature witnesses independently of the compiler row inventory."""
+    started = begin_work()
+    witnesses = compiled_rust_witnesses(output)?
+    documentation = read_signature_documentation(output.joinpath(SIGNATURE_DOCUMENTATION_FILE))?
+    record_work(Operation.EngineSidecarAuthentication, "compiled-witness-pages", started)
+    return Ok(CompiledWitnessPages(rust_witnesses=witnesses, documentation=documentation))
+
+
+def compiled_rows(output: Path) -> Result[CompiledBodyRows, str]:
+    """Authenticate the compiler's ordered rows and project-source inventory."""
+    started = begin_work()
+    rows = read_compiled_body_rows(output, mapped=true)?
+    record_work(Operation.EngineSidecarAuthentication, "compiled-row-inventory", started)
+    return Ok(rows)
+
+
+def method_page(output: Path) -> Result[TransferableMethodReads, str]:
+    """Authenticate the method inventory before the owner census validates its readers."""
+    started = begin_work()
+    methods = compiled_method_reads(output)?
+    record_work(Operation.EngineSidecarAuthentication, "compiled-method-page", started)
+    return Ok(methods)
+
+
+def authenticate_sidecars(output: Path) -> Result[tuple[CompiledBodyRows, MethodReads, CompiledWitnessPages], str]:
+    """Join all readers before consuming their input directory, reporting failures in input order."""
+    if activation_cpus() == 1:
+        return Ok((compiled_rows(output)?, method_page(output)?, witness_pages(output)?))
+    method_output = output.clone()
+    methods = spawn(() => method_page(method_output))
+    rows = compiled_rows(output)
+    witnesses = witness_pages(output)
+    method_result = methods.join().map_err((_) => "compiled method reader panicked")
+    return Ok((rows?, (method_result?)?, witnesses?))
+
+
+model CompiledLayouts:
+    """The loaded layout pages, owned by the request that joins their reader."""
+
+    pages: Dict[str, MappedView]
+
+
+def compiled_layouts(output: Path, modules: list[str]) -> Result[CompiledLayouts, str]:
+    """Authenticate namespace layout pages after the compiler's namespace census is known."""
+    started = begin_work()
+    layouts = read_compiled_layouts(output, modules)?
+    record_work(Operation.EngineSidecarAuthentication, "compiled-namespace-layout-pages", started)
+    return Ok(CompiledLayouts(pages=layouts))
+
+
+def compiled_scopes(output: Path, origin: str, rows: Borrowed[CompiledBodyRows]) -> Result[ExecutableScopeInputs, str]:
+    """Authenticate executable owners and their first-use scopes independently of layouts."""
+    started = begin_work()
+    scopes = compiled_executable_scopes(output, origin, rows.outputs, rows.body_frames, rows.namespace_frames)?
+    record_work(Operation.EngineSidecarAuthentication, "compiled-executable-scopes", started)
+    return Ok(scopes)
+
+
+def authenticate_namespace_pages(
+    output: Path, origin: str, rows: Borrowed[CompiledBodyRows],
+) -> Result[tuple[Dict[str, NamespaceOrder], Dict[str, MappedView], ExecutableScopeInputs], str]:
+    """Use the namespace census to check the independent layout and executable scope pages."""
+    modules = [namespace.module for namespace in rows.outputs.namespaces]
+    if activation_cpus() == 1:
+        return Ok((
+            compiled_namespace_order(output, origin, rows.outputs.namespaces)?,
+            compiled_layouts(output, modules)?.pages,
+            compiled_scopes(output, origin, rows)?,
+        ))
+    layout_output = output.clone()
+    layouts = spawn(() => compiled_layouts(layout_output, modules))
+    order = compiled_namespace_order(output, origin, rows.outputs.namespaces)
+    scopes = compiled_scopes(output, origin, rows)
+    loaded = layouts.join().map_err((_) => "compiled layout reader panicked")
+    return Ok((order?, ((loaded?)?).pages, scopes?))
 
 
 pub def authenticate_compiled_bodies(
@@ -51,16 +144,13 @@ pub def authenticate_compiled_bodies(
     authenticating = begin_work()
     if not output.is_dir():
         return Err("successful graph-enabled compile did not publish body output rows")
-    rows = read_compiled_body_rows(output)?
+    mut pages = authenticate_sidecars(output)?
+    rows = pages.0
+    mut methods = pages.1
+    witnesses = pages.2
     outputs = rows.outputs
-    layouts = read_compiled_layouts(output, outputs.namespaces)?
     origin = source_origin(unit)
-    order = compiled_namespace_order(output, origin, outputs.namespaces)?
-
-    mut methods = compiled_method_reads(output)?
-    scopes = compiled_executable_scopes(output, origin, outputs)?
-    witnesses = compiled_rust_witnesses(output)?
-    documentation = read_signature_documentation(output.joinpath(SIGNATURE_DOCUMENTATION_FILE))?
+    order, layouts, scopes = authenticate_namespace_pages(output, origin, rows)?
     remove_dir_all(output.0).map_err((error) => f"cannot consume compiled body output {output.0}: {error}")?
     chosen = set([record.identity for record in retained])
     installed_frames = set(restored_body_ir)
@@ -107,11 +197,13 @@ pub def authenticate_compiled_bodies(
             project_sources=rows.project_sources,
             layouts=layouts,
             order=order,
+            body_frames=rows.body_frames,
+            namespace_frames=rows.namespace_frames,
 
             scopes=scopes,
             methods=methods,
-            rust_witnesses=witnesses,
-            documentation=documentation,
+            rust_witnesses=witnesses.rust_witnesses,
+            documentation=witnesses.documentation,
             origin=origin,
             owner_evaluations=owner_evaluations,
             owner_reuses=owner_reuses,

@@ -12,6 +12,13 @@ from std.primitives.views import MappedView
 const SEGMENT_BUFFER_BYTES: usize = 1048576
 
 
+pub model MappedEnvelope:
+    """Canonical codec bytes before and after a mapped binary field."""
+
+    pub before: bytes
+    pub after: bytes
+
+
 pub model Write:
     """One immutable staged value or tombstone and its precondition, shared until its publication finishes."""
 
@@ -20,12 +27,16 @@ pub model Write:
     pub value: bytes
     pub expect: int
     pub mapped: Option[MappedView] = None
+    pub envelope: Option[Rc[MappedEnvelope]] = None
     pub shared: bool = false
 
     pub def payload_length(self) -> int:
         """Return the encoded payload length without reading or copying its contents."""
         match self.mapped:
-            Some(view) => return view.len()
+            Some(view) =>
+                if let Some(envelope) = self.envelope:
+                    return len(envelope.as_ref().before) + view.len() + len(envelope.as_ref().after)
+                return view.len()
             None => return len(self.value)
 
 
@@ -101,6 +112,8 @@ class SegmentWriter:
         match payload.mapped:
             None => return self.append(payload.value)
             Some(view) =>
+                if let Some(envelope) = payload.envelope:
+                    self.append(envelope.as_ref().before)?
                 match self.file:
                     Some(file) =>
                         mut output = file.borrow_mut()
@@ -108,6 +121,8 @@ class SegmentWriter:
                     None => Vec.extend_from_slice(self.image, view.0.as_bytes())
                 if self.hash_bytes:
                     self.digest.update_view(view)
+                if let Some(envelope) = payload.envelope:
+                    self.append(envelope.as_ref().after)?
                 return Ok(None)
 
     pub def content_name(mut self) -> str:

@@ -98,6 +98,7 @@ pub class Settlement:
     receipt_projections: ReceiptProjectionCache = ReceiptProjectionCache.empty()
     origin: str = ""
     origin_request: bytes = zero_id()
+    cpu_tokens: int = 1
 
     @staticmethod
     pub def run(store: Path, producer: str, records: str, channel: Channel) -> Result[None, Refusal]:
@@ -131,8 +132,11 @@ pub class Settlement:
         match frame.message:
             Message.Ack(_) => pass
             Message.Event(event) =>
-                if event.status != "GraphOrigin" or self.origin != "":
+                if event.status not in ["GraphOrigin", "GraphOriginWithReader"] or self.origin != "":
                     return Err(out_of_order("settlement received an unexpected origin"))
+                self.cpu_tokens = match event.status:
+                    "GraphOriginWithReader" => 2
+                    _ => 1
                 self.origin = event.trace_handle
                 self.origin_request = request
             Message.Submit(submit) =>
@@ -146,7 +150,9 @@ pub class Settlement:
 
     def settle(mut self, request: bytes, submit: Submit) -> Result[None, Refusal]:
         """Select the caller's transient environment through capture and compilation."""
-        begin_request(decode_entries(submit.runtime_environment)?, submit.temp_root, submit.issuing_oven)
+        begin_request(
+            decode_entries(submit.runtime_environment)?, submit.temp_root, submit.issuing_oven, self.cpu_tokens,
+        )
         serve_from(submit.directory)
         settled = self.settle_with_environment(request, submit)
         served()

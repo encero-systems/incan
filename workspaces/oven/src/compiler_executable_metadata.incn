@@ -31,7 +31,15 @@ pub def executable_view(data: bytes) -> Result[MappedView, str]:
 
 pub def typed_owner_metadata(reader: Borrowed[PreparedWireReader], data: bytes) -> Result[ExecutableOwnerMetadata, str]:
     """Admit an exact typed owner and read only the fields needed by graph publication."""
-    fields = read_executable_owner_header(reader, executable_view(data)?)?
+    view = executable_view(data)?
+    return typed_owner_metadata_view(reader, view)
+
+
+pub def typed_owner_metadata_view(
+    reader: Borrowed[PreparedWireReader], view: MappedView,
+) -> Result[ExecutableOwnerMetadata, str]:
+    """Read one authenticated owner's header directly from an immutable sidecar field."""
+    fields = read_executable_owner_header(reader, view)?
     return Ok(ExecutableOwnerMetadata(
         identity=metadata_text(fields[OWNER_HEADER_IDENTITY])?, source=metadata_text(fields[OWNER_HEADER_SOURCE])?,
         name=metadata_text(fields[OWNER_HEADER_NAME])?, symbol=metadata_text(fields[OWNER_HEADER_SYMBOL])?,
@@ -63,7 +71,7 @@ pub def namespace_digests(
     return executable_scope_digests(reader, module, selected.body_ir)
 
 
-def executable_scope_digests(
+pub def executable_scope_digests(
     reader: Borrowed[PreparedWireReader], module: str, body: MappedView,
 ) -> Result[list[str], str]:
     """Admit one typed executable namespace and read its unique digest directory."""

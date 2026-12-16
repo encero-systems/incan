@@ -70,7 +70,7 @@ from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
 from shared_link import development_link, linkage_key
 from rust_freshness import RELAXED_MACRO_REFUSAL
-from jec import begin as begin_work, record as record_work
+from jec import StoreWork, begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from engine_lowering_evidence import LoweringWork
@@ -509,13 +509,17 @@ def settle_record_program(
         body_reuses = bodies.body_reuses
         body_ir_evaluations = bodies.body_ir_evaluations
     # The plan-module selection is recorded with the request: the next one selects again only the slots that changed.
+    selection_work = StoreWork.begin()
     selected.stage_next_plan_selection(request_transaction)?
     selected.interface.publish(request_transaction, graph, plan_report)?
+    selection_work.finish(Operation.EngineGraphStaging, "compiled-plan-and-interface-selection")
+    retirement_work = StoreWork.begin()
     # Each slot keeps one indexed output: the request's new evaluations retire the outputs they replace.
     retire_compiler_versions(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
     supersede_outputs(graph, request_transaction, selected.plan_reads)?
+    retirement_work.finish(Operation.EngineGraphStaging, "compiled-output-retirement")
     kept_bodies = [body.identity for body in selected.bodies]
     mut retired = 0
     mut graph_readers: list[InputReaders] = []
@@ -526,8 +530,10 @@ def settle_record_program(
         shared_base = Some(graph.clone())
         graph_readers = reached.direct
     else:
+        reconciliation_work = StoreWork.begin()
         unchanged_sources: set[str] = set()
         retired = retire_stale_readers(graph, request_transaction, reached.direct, set(kept_bodies), unchanged_sources)?
+        reconciliation_work.finish(Operation.EngineGraphStaging, "compiled-graph-reconciliation")
     mut validations = 0
     if unmarked:
         stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
@@ -536,9 +542,11 @@ def settle_record_program(
     unit = NativeUnit(
         identity=key.digest, payload=executable_payload(fact, binary.name())?, binary=binary.0, warnings=produced.warnings,
     )
+    indexing_work = StoreWork.begin()
     indexed, view_records, sealed = index_baked_program(
         request, produced, key, unit, fact, binary, request_transaction, native, shared_graph,
     )?
+    indexing_work.finish(Operation.EngineGraphStaging, "compiled-native-descriptor-index")
     return Ok(
         ProgramOutcome(
             code=0,

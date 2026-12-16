@@ -452,6 +452,10 @@ pub class CoordinatorResources:
             cpu_tokens=1, memory_bytes=min([bytes, self.limits.memory_bytes]), exclusive=native, workload=selection,
         )
 
+    pub def available_cpus(self) -> int:
+        """Return the CPU tokens the coordinator has yet to charge to work."""
+        return max([0, self.limits.cpu_tokens - self.held().cpu_tokens])
+
     pub def watch(mut self, holder: str, process: int, now: int) -> None:
         """Read `process` and its descendants for `holder`'s use from now on, counting none of their earlier use."""
         for index in range(len(self.active)):

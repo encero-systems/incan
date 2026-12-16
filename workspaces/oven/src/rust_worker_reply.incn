@@ -2,13 +2,13 @@
 
 from std.fs import Path
 from std.json import JsonValue
-from rust::std::io import Write, stderr, stdout
 from rust::std::process import ExitStatus
-from rust::std::string import String as RustString
 from apple_sdk import accept_sdk_link_diagnostic, worker_sdk_link_diagnostic
-from compiler_worker import show_compiler_warnings
+from compiler_worker import show_compiler_warnings, write_console
 from files import json_text, read_json
-from json_fields import field, required_flag, required_text
+from json_fields import field, required_flag, required_int, required_text
+from preparation_evidence import PreparationCause, PreparationRefusal
+from provider_body_work import ProviderBodyTotal
 from publication import publish
 from rust_build import BuiltUnit
 from rust_unit_receipts import receipt_document, receipt_units
@@ -24,6 +24,9 @@ pub model RustWorkerReply:
     pub outcome: Result[BuiltUnit, str]
     pub output: str = ""
     pub errors: str = ""
+    pub sdk_diagnostic: str = ""
+    pub providers: ProviderBodyTotal = ProviderBodyTotal()
+    pub preparation: Option[PreparationRefusal] = None
 
 
 pub def publish_worker_reply(path: Path, key: str, completion: Result[RustWorkerReply, str]) -> Result[None, str]:
@@ -36,10 +39,19 @@ pub def publish_worker_reply(path: Path, key: str, completion: Result[RustWorker
         "key": JsonValue.string(key),
         "output": JsonValue.string(reply.output),
         "errors": JsonValue.string(reply.errors),
+        "provider_evaluations": JsonValue.int(reply.providers.evaluations),
+        "rust_unit_builds": JsonValue.int(reply.providers.rust_unit_builds),
+        "incomplete": JsonValue.string(reply.providers.incomplete),
     }
     sdk_diagnostic = worker_sdk_link_diagnostic()
     if sdk_diagnostic != "":
         fields[SDK_LINK_DIAGNOSTIC] = JsonValue.string(sdk_diagnostic)
+    if let Some(refusal) = reply.preparation:
+        fields["preparation"] = JsonValue.object({
+            "message": JsonValue.string(refusal.message),
+            "diagnostic": JsonValue.string(refusal.diagnostic),
+            "requires_expectation": JsonValue.bool(refusal.requires_expectation),
+        })
     match reply.outcome:
         Ok(unit) =>
             fields["receipt"] = receipt_document({key: unit}, true)
@@ -48,21 +60,20 @@ pub def publish_worker_reply(path: Path, key: str, completion: Result[RustWorker
     return publish(path, json_text(JsonValue.object(fields))?)
 
 
-pub def completed_scheduled_unit(path: Path, key: str, status: ExitStatus) -> Result[BuiltUnit, str]:
-    """Consume one keyed reply, preserving refusal order and successful compiler streams."""
+pub def completed_scheduled_unit(path: Path, key: str, status: ExitStatus) -> Result[RustWorkerReply, str]:
+    """Consume one keyed reply without reordering its console and accounting ahead of earlier facets."""
     if not status.success():
         return Err(f"Rust worker exited with {status} before delivering a reply")
-    reply = read_worker_reply(path, key)?
-    match reply.outcome:
-        Err(reason) => return Err(reply.output + reply.errors + reason)
-        Ok(unit) =>
-            if reply.output != "":
-                mut out = stdout()
-                out.write_all(RustString.from(reply.output).into_bytes()).map_err((error) => str(error))?
-            if reply.errors != "":
-                mut err = stderr()
-                err.write_all(RustString.from(reply.errors).into_bytes()).map_err((error) => str(error))?
-            return Ok(unit)
+    return read_worker_reply(path, key)
+
+
+pub def relay_unit_output(reply: Borrowed[RustWorkerReply], console: str) -> Result[None, str]:
+    """Deliver a settled unit's stdout, stderr, and one-time SDK observation to its caller."""
+    if reply.sdk_diagnostic != "":
+        diagnostic = accept_sdk_link_diagnostic(reply.sdk_diagnostic)
+        show_compiler_warnings(diagnostic.encode(), console)?
+    write_console(reply.output.encode(), "out", console)?
+    return write_console(reply.errors.encode(), "err", console)
 
 
 def read_worker_reply(path: Path, key: str) -> Result[RustWorkerReply, str]:
@@ -73,10 +84,25 @@ def read_worker_reply(path: Path, key: str) -> Result[RustWorkerReply, str]:
     output = required_text(reply, "output")?
     errors = required_text(reply, "errors")?
     outcome = worker_outcome(reply, path, key)?
+    mut sdk = ""
     if reply.contains_key(SDK_LINK_DIAGNOSTIC):
-        diagnostic = accept_sdk_link_diagnostic(required_text(reply, SDK_LINK_DIAGNOSTIC)?)
-        show_compiler_warnings(diagnostic.encode(), "")?
-    return Ok(RustWorkerReply(outcome=outcome, output=output, errors=errors))
+        sdk = required_text(reply, SDK_LINK_DIAGNOSTIC)?
+    mut preparation: Option[PreparationRefusal] = None
+    if let Some(refusal) = reply.get("preparation"):
+        preparation = Some(PreparationRefusal(
+            cause=PreparationCause.DependencyLibrary,
+            message=required_text(refusal, "message")?,
+            diagnostic=required_text(refusal, "diagnostic")?,
+            requires_expectation=required_flag(refusal, "requires_expectation")?,
+        ))
+    return Ok(RustWorkerReply(
+        outcome=outcome, output=output, errors=errors, sdk_diagnostic=sdk, preparation=preparation,
+        providers=ProviderBodyTotal(
+            evaluations=required_int(reply, "provider_evaluations")?,
+            rust_unit_builds=required_int(reply, "rust_unit_builds")?,
+            incomplete=required_text(reply, "incomplete")?,
+        ),
+    ))
 
 
 def worker_outcome(reply: JsonValue, path: Path, key: str) -> Result[Result[BuiltUnit, str], str]:

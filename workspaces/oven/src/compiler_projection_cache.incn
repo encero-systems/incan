@@ -19,7 +19,7 @@ from unit import UnitDescription, dependency_source_roots
 pub def projection_cache(
     unit: UnitDescription,
     origin: str,
-    outputs: CompiledBodyOutputs,
+    outputs: Borrowed[CompiledBodyOutputs],
     lookup_modules: set[str],
     project_sources: Borrowed[Dict[str, str]],
     mut projections: Dict[str, SourceProjection],

@@ -2,10 +2,18 @@
 
 from std.hash import sha256
 from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.metadata_values import encode
+from std.primitives.crumb.row_values import settle
 from std.primitives.crumb.values import Value
+from std.primitives.text import copy_frozen_bytes
+from std.primitives.views import MappedView
+from pub::internal_models_bindings import view_request
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import KEY_TYPE, decode_graph_row, encode_graph_row, key_value, read_key, text
+from pub::internal_models.graph_crumb_fields import graph_read_budget
 from pub::internal_models.records import RecordKey
+from compiler_executable_metadata import executable_view
+from compiler_graph_records import MappedGraphPayload
 
 const BODY_FRAME: bytes = b"bodfrm\x00"
 # Where each field of a decoded body frame sits: Crumb orders a record's fields by identity.
@@ -33,6 +41,32 @@ pub def encode_body_frame(key: RecordKey, profile: str, frame: bytes) -> Result[
         required_value(b"digest", Value.Binary(sha256.digest(frame))), required_value(b"frame_", Value.Binary(frame)),
         required_value(b"key___", key_value(key)), required_value(b"profil", Value.Text(profile)),
     ])
+
+
+pub def mapped_body_record(key: RecordKey, profile: str, body: MappedView) -> Result[MappedGraphPayload, str]:
+    """Keep the exact typed codec's envelope and use the original immutable bytes for its binary field."""
+    encoded = executable_view(encode_body_frame(key, profile, body.to_bytes())?)?
+    mut budget = graph_read_budget()?
+    mut request = view_request(encoded, false, true)
+    description = body_description()
+    request.supply(encode(description.metadata, budget).map_err((error) => error.message())?)
+    allowance = budget.codec_allowance()
+    request.allow(allowance[0], allowance[1], budget.depth_allowance())
+    admitted = request.admit()
+    if not admitted.admitted() or admitted.records != 1 or admitted.key(0) != copy_frozen_bytes(BODY_FRAME):
+        return Err("the encoded executable owner has no canonical row")
+    budget.charge_bytes(admitted.bytes_charged).map_err((error) => error.message())?
+    budget.charge_elements(admitted.elements_charged).map_err((error) => error.message())?
+    remaining = budget.codec_allowance()
+    field = admitted.binary_field_cell(0, b"frame_", remaining[0], remaining[1], budget.depth_allowance())
+    settle(field, budget).map_err((error) => f"executable owner payload refused: {error:?}")?
+    if not field.present or field.length != body.len():
+        return Err("the encoded executable owner did not retain the complete kernel frame")
+    split = field.origin + field.length
+    match (encoded.slice(0, field.origin), encoded.slice(split, encoded.len() - split)):
+        (Some(before), Some(after)) =>
+            return Ok(MappedGraphPayload(view=body, before=before.to_bytes(), after=after.to_bytes()))
+        _ => return Err("the encoded executable owner's envelope is outside its row")
 
 
 pub def read_body_frame(key: RecordKey, profile: str, encoded: bytes) -> Result[bytes, str]:

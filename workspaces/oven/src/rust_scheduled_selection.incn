@@ -1,0 +1,173 @@
+"""Transfer admitted inputs to an isolated dependency worker without rediscovering the graph."""
+
+from std.fs import Path
+from std.json import JsonValue
+from error_text import intake_result, json_result
+from intake import read_digests, read_manifest_snapshot
+from json_fields import required_flag, required_items, required_text, string_value
+from loaf_local_graph import LocalEdge, LocalFacet
+from preparation_evidence import PreparationEvidence
+from provider_body_work import ProviderBodyWork
+from rust_activation import ActivationPurpose, DependencyDomain
+from rust_build import RustBuild, selected_toolchain
+from rust_caller_receipt import StandardCaller, read_caller_artifact
+from std.encoding.hex import hexlify
+
+
+pub def selection_document(request: Borrowed[RustBuild]) -> Result[JsonValue, str]:
+    """Keep the request's registry selection, authority, and pinned compiler context together for its workers."""
+    compiler = selected_toolchain(request)?
+    counts = match request.provider_body_work:
+        Some(work) => JsonValue.bool(work.supported)
+        None => JsonValue.null()
+    return Ok(JsonValue.object({
+        "driver": JsonValue.string(compiler.driver),
+        "compiler_identity": JsonValue.string(request.compiler),
+        "rustc_identity": JsonValue.string(request.native_compiler),
+        "source_capture": JsonValue.string(compiler.captured_source_directory),
+        "registry_entries": list_document([unit.identity() for unit in request.registry.units]),
+        "registry_bindings": strings_document(request.registry.bindings),
+        "registry_search": list_document(request.registry.search),
+        "manifest_digests": strings_document(read_digests(request.manifests)),
+        "covered_by": strings_document(request.covered_by),
+        "native_facets": JsonValue.bool(request.rust_facet_dependencies),
+        "unattended": JsonValue.bool(request.unattended),
+        "private_views": JsonValue.bool(request.private_rust_test_views),
+        "provider_counts": counts,
+        "preparation": JsonValue.bool(request.preparation is not None),
+    }))
+
+
+pub def selected_worker_request(
+    request: RustBuild, selected: JsonValue, facet: Borrowed[LocalFacet],
+) -> Result[RustBuild, str]:
+    """Require the admitted compiler, registry entries and manifest before starting the selected producer."""
+    mut worker, _ = request, 0
+    mut compiler = selected_toolchain(worker)?
+    if compiler.driver != required_text(selected, "driver")?:
+        return Err("the scheduled worker selected a different compiler generation")
+    compiler.captured_source_directory = required_text(selected, "source_capture")?
+    worker.toolchain = Some(compiler)
+    worker.compiler = required_text(selected, "compiler_identity")?
+    worker.native_compiler = required_text(selected, "rustc_identity")?
+    entries = set(read_list(selected, "registry_entries")?)
+    units = [unit for unit in worker.registry.units if unit.identity() in entries]
+    if set([unit.identity() for unit in units]) != entries:
+        return Err("the scheduled worker cannot select its admitted registry entries")
+    worker.registry.units = units
+    worker.registry.bindings = read_strings(selected, "registry_bindings")?
+    worker.registry.search = read_list(selected, "registry_search")?
+    manifests = read_strings(selected, "manifest_digests")?
+    snapshot = intake_result(read_manifest_snapshot(Path(facet.project), worker.manifests))?
+    manifest = snapshot.evidence.path
+    if manifest not in manifests or hexlify(snapshot.evidence.sha256_digest) != manifests[manifest]:
+        return Err(f"the scheduled manifest changed after dependency selection: {manifest}")
+    worker.covered_by = read_strings(selected, "covered_by")?
+    worker.rust_facet_dependencies = required_flag(selected, "native_facets")?
+    worker.unattended = required_flag(selected, "unattended")?
+    worker.private_rust_test_views = required_flag(selected, "private_views")?
+    worker.schedule_rust_units = false
+    if let Some(supported) = json_result(selected.require("provider_counts"))?.as_bool():
+        worker.provider_body_work = Some(ProviderBodyWork(supported=supported))
+    if required_flag(selected, "preparation")?:
+        worker.preparation = Some(PreparationEvidence())
+    return Ok(worker)
+
+
+pub def facet_document(facet: Borrowed[LocalFacet]) -> JsonValue:
+    """Frame the selected facet's dependencies, features, and installed caller with its exact identity."""
+    mut fields = {
+        "project": JsonValue.string(facet.project),
+        "domain": JsonValue.string(facet.domain.value()),
+        "purpose": JsonValue.string(facet.purpose.value()),
+        "package": JsonValue.string(facet.package),
+        "version": JsonValue.string(facet.version),
+        "features": list_document(facet.features),
+        "requested": list_document(facet.requested),
+        "local": JsonValue.array([edge_document(edge) for edge in facet.local]),
+        "registry": JsonValue.array(facet.registry),
+        "registry_aliases": list_document(facet.registry_aliases),
+        "caller_references": facet.caller_references,
+    }
+    if let Some(standard) = facet.standard_caller:
+        fields["standard"] = JsonValue.object({
+            "artifact": standard.artifact.document(),
+            "search": list_document(standard.search),
+        })
+    return JsonValue.object(fields)
+
+
+pub def read_facet(document: JsonValue) -> Result[LocalFacet, str]:
+    """Recover the one parent-admitted facet from the private exchange."""
+    purpose = match required_text(document, "purpose")?:
+        "normal" => ActivationPurpose.Normal
+        "test" => ActivationPurpose.Test
+        _ => return Err("invalid purpose for a scheduled dependency")
+    mut standard: Option[StandardCaller] = None
+    if let Some(entry) = document.get("standard"):
+        artifact = read_caller_artifact(json_result(entry.require("artifact"))?)?
+        standard = Some(StandardCaller(artifact=artifact, search=read_list(entry, "search")?))
+    mut edges: list[LocalEdge] = []
+    for edge in required_items(document, "local")?:
+        edges.append(LocalEdge(
+            project=required_text(edge, "project")?,
+            domain=read_domain(edge)?,
+            alias=required_text(edge, "alias")?,
+            path=required_text(edge, "path")?,
+        ))
+    return Ok(LocalFacet(
+        project=required_text(document, "project")?,
+        domain=read_domain(document)?,
+        purpose=purpose,
+        package=required_text(document, "package")?,
+        version=required_text(document, "version")?,
+        features=read_list(document, "features")?,
+        requested=read_list(document, "requested")?,
+        local=edges,
+        registry=required_items(document, "registry")?,
+        registry_aliases=read_list(document, "registry_aliases")?,
+        caller_references=json_result(document.require("caller_references"))?,
+        standard_caller=standard,
+    ))
+
+
+def edge_document(edge: Borrowed[LocalEdge]) -> JsonValue:
+    """Carry the exact local producer behind one selected alias."""
+    return JsonValue.object({
+        "project": JsonValue.string(edge.project),
+        "alias": JsonValue.string(edge.alias),
+        "domain": JsonValue.string(edge.domain.value()),
+        "path": JsonValue.string(edge.path),
+    })
+
+
+def read_domain(document: JsonValue) -> Result[DependencyDomain, str]:
+    """Refuse an unknown compilation domain rather than changing the producer key."""
+    match required_text(document, "domain")?:
+        "host" => return Ok(DependencyDomain.Host)
+        "target" => return Ok(DependencyDomain.Target)
+        _ => return Err("invalid domain for a scheduled dependency")
+
+
+def list_document(values: Borrowed[list[str]]) -> JsonValue:
+    return JsonValue.array([JsonValue.string(value) for value in values])
+
+
+def read_list(document: JsonValue, field: str) -> Result[list[str], str]:
+    mut values: list[str] = []
+    for item in required_items(document, field)?:
+        values.append(string_value(item)?)
+    return Ok(values)
+
+
+def strings_document(values: Borrowed[Dict[str, str]]) -> JsonValue:
+    return JsonValue.object({key: JsonValue.string(values[key]) for key in values.keys()})
+
+
+def read_strings(document: JsonValue, field: str) -> Result[Dict[str, str], str]:
+    mapping = json_result(document.require(field))?
+    _ = json_result(mapping.expect_object())?
+    mut values: Dict[str, str] = {}
+    for key in mapping.keys():
+        values[key] = required_text(mapping, key)?
+    return Ok(values)

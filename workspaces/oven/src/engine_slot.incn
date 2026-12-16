@@ -87,11 +87,14 @@ pub class Slot:
         process, channel = program.start(store, producer, records)?
         return Ok(Slot(identity=identity, process=process, channel=channel))
 
-    pub def submit(mut self, work: Queued) -> Result[None, Refusal]:
+    pub def submit(mut self, work: Queued, cpu_tokens: int) -> Result[None, Refusal]:
         """Allocate an activation identity that cannot collide with an old request's console or pin."""
         request = session_id().map_err(transport)?
         self.active = Some(Activation(work=work, request=request))
-        send(self.channel, request, Message.Event(Event(status="GraphOrigin", trace_handle=work.origin)))?
+        status = match cpu_tokens:
+            2 => "GraphOriginWithReader"
+            _ => "GraphOrigin"
+        send(self.channel, request, Message.Event(Event(status=status, trace_handle=work.origin)))?
         return send(self.channel, request, Message.Submit(work.submit))
 
     pub def release(mut self, release: LeaseRelease, token: str) -> Result[None, Refusal]:

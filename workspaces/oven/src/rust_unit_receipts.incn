@@ -8,8 +8,9 @@ and, for a hybrid provider, its own Rust facet. A keyed receipt also carries eac
 from std.fs import Path
 from std.json import JsonValue
 from error_text import json_result
+from bakery_records import FactFile
 from files import json_text, parse_json, read, read_json
-from json_fields import field, required_items, required_text, strings
+from json_fields import field, required_flag, required_int, required_items, required_text, strings
 from loaf_local_graph import LocalFacet
 from rust_build import BuiltUnit, rust_output
 from rust_caller_plan import CallerPlan
@@ -113,6 +114,15 @@ pub def receipt_document(
             fields["native_artifact"] = JsonValue.string(built[key].native_artifact)
         if let Some(carrier) = built[key].caller:
             fields["caller"] = carrier.document()
+        if keyed:
+            if let Some(shape) = built[key].provider_call_shapes:
+                fields["provider"] = JsonValue.object({
+                    "project": JsonValue.string(built[key].provider_project),
+                    "path": JsonValue.string(shape.path),
+                    "digest": JsonValue.string(shape.digest),
+                    "size": JsonValue.int(shape.size),
+                    "program": JsonValue.bool(shape.program),
+                })
         units.append(JsonValue.object(fields))
     mut receipt = {"schema": JsonValue.string(RECEIPT_SCHEMA), "units": JsonValue.array(units)}
     if let Some(plan) = caller_plan:
@@ -162,6 +172,15 @@ pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dic
             caller = match field(item, "caller", []):
                 Ok(selected) => Some(read_caller_artifact(selected)?)
                 Err(_) => None
+            mut provider = ""
+            mut shapes: Option[FactFile] = None
+            if keyed:
+                if let Some(record) = item.get("provider"):
+                    provider = required_text(record, "project")?
+                    shapes = Some(FactFile(
+                        path=required_text(record, "path")?, digest=required_text(record, "digest")?,
+                        size=required_int(record, "size")?, program=required_flag(record, "program")?,
+                    ))
             result[key] = BuiltUnit(
                 crate_name=name,
                 artifact=artifact,
@@ -172,5 +191,7 @@ pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dic
                 native_crate=native_crate,
                 native_artifact=native_artifact,
                 caller=caller,
+                provider_project=provider,
+                provider_call_shapes=shapes,
             )
     return Ok(result)

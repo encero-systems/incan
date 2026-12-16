@@ -115,5 +115,16 @@ def needed(write: Borrowed[Write], found: Lookup) -> Result[bool, StoreError]:
 pub def matches_payload(write: Borrowed[Write], selected: MappedView) -> bool:
     """Compare equally sized staged and selected payloads in place."""
     match write.mapped:
-        Some(view) => return selected.0.as_bytes().starts_with(view.0.as_bytes())
+        Some(view) =>
+            if let Some(shared) = write.envelope:
+                envelope = shared.as_ref()
+                if not selected.0.as_bytes().starts_with(envelope.before.as_slice()):
+                    return false
+                match selected.slice(len(envelope.before), view.len()):
+                    None => return false
+                    Some(body) =>
+                        return body.0.as_bytes().starts_with(view.0.as_bytes()) and (
+                            selected.0.as_bytes().ends_with(envelope.after.as_slice())
+                        )
+            return selected.0.as_bytes().starts_with(view.0.as_bytes())
         None => return selected.0.as_bytes().starts_with(write.value.as_slice())

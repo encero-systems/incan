@@ -48,15 +48,17 @@ model RequestEnvironment:
     entries: Option[list[EnvironmentEntry]] = None
     temp: str = ""
     oven: str = ""
+    cpu_tokens: int = 1
 
     def select(mut self, entries: Option[list[EnvironmentEntry]]) -> None:
         """Replace the transient environment at the request boundary."""
         self.entries = entries
 
-    def select_runtime(mut self, directory: str, oven: str) -> None:
-        """Use the caller's resolved temporary directory and issuing executable throughout its request."""
+    def select_runtime(mut self, directory: str, oven: str, cpu_tokens: int) -> None:
+        """Bind the caller's paths and the coordinator's CPU reservation for this activation."""
         self.temp = directory
         self.oven = oven
+        self.cpu_tokens = cpu_tokens
 
     pub def apply(self, mut command: BorrowedMut[Command]) -> None:
         """Start rustc with this invocation's environment, including values removed since settlement started."""
@@ -136,10 +138,15 @@ pub def issuing_executable() -> str:
     return REQUEST.oven
 
 
-pub def begin_request(entries: list[EnvironmentEntry], directory: str, oven: str) -> None:
+pub def activation_cpus() -> int:
+    """CPU tokens reserved for the current activation, or one for a foreground call."""
+    return REQUEST.cpu_tokens
+
+
+pub def begin_request(entries: list[EnvironmentEntry], directory: str, oven: str, cpu_tokens: int = 1) -> None:
     """Make the caller's context available even when native Rust preparation needs no exchange."""
     REQUEST.select(Some(entries))
-    REQUEST.select_runtime(directory, oven)
+    REQUEST.select_runtime(directory, oven, cpu_tokens)
 
 
 pub def begin_environment(entries: Option[list[EnvironmentEntry]]) -> None:
@@ -150,7 +157,7 @@ pub def begin_environment(entries: Option[list[EnvironmentEntry]]) -> None:
 pub def end_environment() -> None:
     """Release the caller's values before the settlement accepts another request."""
     REQUEST.select(None)
-    REQUEST.select_runtime("", "")
+    REQUEST.select_runtime("", "", 1)
 
 
 pub def rust_environment(mut command: BorrowedMut[Command]) -> None:

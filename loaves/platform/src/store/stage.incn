@@ -57,9 +57,16 @@ def place_delta(root: Path, staged: Path, frames: Borrowed[list[Rc[Write]]]) -> 
     if len(frames) == 0:
         return Ok([])
     staging = begin_work()
+    hashing = begin_work()
     data, encoded = encoded_frames(frames)?
+    if encoded.mapped_digest_bytes > 0:
+        record_work(Operation.StoreDeltaStage, "canonical-frame-digests", hashing, encoded.mapped_digest_bytes)
     delta = staged.joinpath("delta.seg")
+    writing = begin_work()
     segment = install_segment(root, delta, data)?
+    if encoded.mapped_publish_bytes > 0:
+        # The writer copies each mapped extent to the output and hashes it into the segment name.
+        record_work(Operation.StoreDeltaStage, "canonical-segment-write", writing, encoded.mapped_publish_bytes * 2)
     record_work(Operation.StoreDeltaStage, delta.value, staging)
     publication_boundary("segment-installed")
     return Ok(leaf_entries(encoded, segment))

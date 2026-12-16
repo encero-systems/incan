@@ -59,6 +59,7 @@ from native_closure_input import NativeClosureInput
 from native_references import closure_reference, native_anchors
 from unit_compiler import PreparedUnitCompletion, compile_prepared_unit_completion
 from provider_body_work import ProviderBodyWork
+from request_environment import activation_cpus
 from callable_products import retain_callable_products
 from preparation_evidence import PreparationEvidence
 from compiler_rust_records import bind_provider_rust_records, bind_request_rust_records, supports_rust_records
@@ -786,6 +787,7 @@ def resolve_dependencies(
         unattended=prepared.unattended,
         covered_by=prepared.covered_by,
         private_rust_test_views=verification_dependency_views(prepared.project_root)?,
+        schedule_rust_units=activation_cpus() > 1,
     )
     built = build_dependencies(request, facets, include_root=prepared.mixed_rust is None)?
     # 4. The unit searches what was built, names its own crate, and binds each edge under the alias it is written by.

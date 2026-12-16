@@ -63,6 +63,20 @@ pub model ProviderBodyWork:
         mut held = self.state.as_ref().borrow_mut()
         add_rust_unit(held.deref_mut())
 
+    pub def join(self, selected: Borrowed[ProviderBodyTotal]) -> None:
+        """Integrate one dependency worker's completed counts in the parent's graph order."""
+        mut held = self.state.as_ref().borrow_mut()
+        mut total: BorrowedMut[ProviderBodyTotal] = held.deref_mut()
+        total.rust_unit_builds += selected.rust_unit_builds
+        if total.incomplete != "":
+            return
+        if selected.incomplete != "":
+            total.incomplete = selected.incomplete
+        elif selected.evaluations < 0 or selected.evaluations > 9223372036854775807 - total.evaluations:
+            total.incomplete = "invalid scheduled provider body count"
+        else:
+            total.evaluations += selected.evaluations
+
 
 def add_rust_unit(mut total: BorrowedMut[ProviderBodyTotal]) -> None:
     """Increment the count through one mutable access to the request subtotal."""

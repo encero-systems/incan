@@ -37,6 +37,7 @@ from pub::internal_models import (
     ProducerStage,
     decode_graph_body_values,
     decode_namespace_header,
+    encode_read_receipt,
     encode_compiled_body_rows,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
@@ -48,15 +49,16 @@ from pub::internal_models.namespace_references import (
 from compiler_namespace_products import contract_key, interface_key, member_key
 from compiler_graph_records import reusable_evaluation
 from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs
-from compiler_body_keys import namespace_header_key, namespace_key, project_declaration_slot
+from compiler_body_keys import body_key, namespace_header_key, namespace_key, project_declaration_slot
+from compiler_owner_records import encode_body_frame
 from compiler_body_values import (
     invalid_namespace_modules,
     encode_body_inventory,
     invalid_body_owners,
     select_body_inventory,
 )
-from compiler_captured_sources import publish_captured_source_inputs
-from compiler_body_projection import projection_refusals
+from compiler_captured_sources import publish_captured_source_inputs, source_origin
+from compiler_body_projection import projection_refusals, root as checker_root
 from compiler_body_publication import (
     CapturedPosition, prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies,
 )
@@ -102,6 +104,17 @@ def check_positioned_namespace_products() -> Result[None, str]:
     assert member_plan_inputs("fixture", "different", "event at position one", members).is_err()
     legacy = member_plan_inputs("fixture", row.module, "unproven owner", members)?
     assert len(legacy) == 1 and legacy[0].key.family == "namespace"
+    # An opaque selection spans zero payload bytes. Its complete receipt must preserve the original evidence.
+    scope = ReadScope(snapshot="fixture-transaction", profile=CHECKER_PROFILE)
+    key = encode_record_key(legacy[0].key)?
+    mut whole = PreparedBodyRecordSource.open(scope)
+    whole.add(key, row.body_ir)
+    mut compact = PreparedBodyRecordSource.open(scope)
+    compact.add_product_digest(key, hexlify(sha256.digest(row.body_ir)))
+    output = interface_key("fixture", row.module)
+    assert encode_read_receipt(whole.receipt(scope, output, legacy)?)? == (
+        encode_read_receipt(compact.receipt(scope, output, legacy)?)?
+    )
     first = staged_namespace_values(row, stable)?
     row.interface = b"position two"
     row.body_ir = b"full body two"
@@ -202,6 +215,9 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
     published = publish_compiled_bodies(before, unit, output)?
     assert published.bodies == 1 and published.fallbacks == 1
     assert published.checking_evaluations == 2 and published.body_ir_evaluations == 2
+    body = body_key("body-ir", source_origin(unit), identity, "checked", checker_root(final)?)
+    encoded_body = encode_body_frame(body, CHECKER_PROFILE, executable_owner("src/main.incn", "main", identity)?)?
+    assert store_result(get(published.snapshot, encode_record_key(body)?))? == Some(encoded_body)
     assert store_result(keys_with_prefix(published.snapshot, "eligibility\t"))? == []
     assert published.snapshot.generation == before.generation + 1, "one compiled body publication used more than one generation"
     assert not output.is_file()

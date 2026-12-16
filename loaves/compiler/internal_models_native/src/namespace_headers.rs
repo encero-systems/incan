@@ -212,7 +212,7 @@ pub fn namespace_admission_records(record: &[u8]) -> Result<(Vec<String>, Option
 }
 
 /// Project the header without materializing either producer payload and return the decoded roots to their caller.
-fn header_from_view(view: GraphNamespaceView) -> Result<(Option<Vec<u8>>, Vec<String>), String> {
+pub fn header_from_view(view: GraphNamespaceView) -> Result<(Option<Vec<u8>>, Vec<String>), String> {
     if !view.call_reads_known || view.identity_proof.is_empty() {
         return Ok((None, view.package_roots));
     }

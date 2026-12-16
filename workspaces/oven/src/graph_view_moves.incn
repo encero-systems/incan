@@ -10,6 +10,8 @@ request on the new view.
 from rust::std::rc import Rc
 from pub::incan_platform.store import Lookup, Snapshot, Transaction, begin_compared, get, lookup
 from pub::incan_platform.store.codec import KIND_VALUE, Write
+from pub::incan_platform.store.pending import matches_payload
+from pub::incan_platform.trace import Operation
 from pub::internal_models import decode_read_receipt
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.namespace_order import checking_basis_key
@@ -22,6 +24,7 @@ from compiler_graph_records import (
 from compiler_graph_rows import read_pointer
 from compiler_owner_retirement import OWNER_FAMILIES, retire_stale_readers
 from compiler_plan_values import LOWERING_PROFILE
+from jec import StoreWork
 from compiler_source_projection import position_only_frame_read
 from pub::incan_platform.error_text import store_result
 
@@ -67,7 +70,9 @@ pub def settle_on_moved_view(
     withdrawn. Bind the reconciled transaction to the same revision the publisher holds.
     """
     written = set([write.as_ref().key for write in transaction.writes])
+    comparison = StoreWork.begin()
     sources = compare_sources(base, current, transaction)?
+    comparison.finish(Operation.EngineGraphStaging, "publication-compare-captured-sources")
     mut stale = sources.conflicts.clone()
     mut validated = 0
     # Full publication already has the index writes. Inspect each receipt once and release it before the next.
@@ -269,14 +274,13 @@ def compare_sources(
         fields = write.key.split("\t")
         if len(fields) != 6 or fields[1] != SOURCE_PROFILE:
             continue
-        now = store_result(get(current, write.key))?
-        mut mine: Option[bytes] = None
-        if write.kind == KIND_VALUE:
-            mine = Some(write.value)
-        if same(now, mine):
+        now = store_result(lookup(current, write.key))?
+        if same_staged_source(now, write):
             compared.already_current.add(write.key)
-        elif not same(now, store_result(get(base, write.key))?):
-            compared.conflicts.append(write.key)
+        else:
+            prior = store_result(lookup(base, write.key))?
+            if not same_selected_source(now, prior):
+                compared.conflicts.append(write.key)
     return Ok(compared)
 
 
@@ -306,11 +310,18 @@ def unvalidated_readers(
     return Ok(unseen)
 
 
-def same(left: Option[bytes], right: Option[bytes]) -> bool:
-    """Whether two optional record values are both absent or both present with equal bytes."""
-    match left:
-        Some(value) =>
-            match right:
-                Some(other) => return value == other
-                None => return false
-        None => return right is None
+def same_staged_source(selected: Borrowed[Lookup], write: Borrowed[Write]) -> bool:
+    """Compare the retained frame directly with an unpublished source write."""
+    if let Lookup.Found(value) = selected:
+        return write.kind == KIND_VALUE and value.len() == write.payload_length() and matches_payload(write, value.view)
+    return write.kind != KIND_VALUE
+
+
+def same_selected_source(left: Borrowed[Lookup], right: Borrowed[Lookup]) -> bool:
+    """Compare two authenticated source selections without making copies of their mapped values."""
+    match (left, right):
+        (Lookup.Found(value), Lookup.Found(other)) =>
+            return value.len() == other.len() and value.view.0.as_bytes().starts_with(other.view.0.as_bytes())
+        (Lookup.Found(_), _) => return false
+        (_, Lookup.Found(_)) => return false
+        _ => return true

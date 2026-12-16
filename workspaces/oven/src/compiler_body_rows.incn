@@ -1,13 +1,17 @@
 """Read compiler-produced checker and Body IR values from independently bounded Crumb row files."""
 
 from std.fs import Path
+from std.primitives.views import MappedView
+from rust::std::path import Path as NativePath
 from compiler_rust_witnesses import RUST_READ_WITNESSES
 from compiler_signature_documentation import SIGNATURE_DOCUMENTATION_FILE
 from pub::internal_models.namespace_order import (
     IMPORT_ORDER_FILE, LIBRARY_OWNER_OUTPUT_SUFFIX, NamespaceOrder, certified_namespace_order, ranked_output_suffix, read_import_closures,
 )
 
-from pub::internal_models.overload_members import LOOKUP_FILE, MethodReads, method_lookup_suffix, read_method_lookups
+from pub::internal_models.overload_members import (
+    LOOKUP_FILE, MethodReads, TransferableMethodReads, method_lookup_suffix, read_method_lookups,
+)
 from pub::internal_models.namespace_references import namespace_layout_output_directory
 from pub::internal_models.executable_scope import EXECUTABLE_SCOPE_DIRECTORY
 from pub::internal_models import (
@@ -18,6 +22,10 @@ from pub::internal_models import (
     CompiledNamespaceValue,
     decode_compiled_body_row,
 )
+from pub::internal_models.compiled_body_rows import published_namespace_view, value_description
+from pub::internal_models.checker_records import decode_graph_namespace_view, header_from_view
+from pub::internal_models.crumb_rows import admit_rows_view, operation_budget
+from pub::internal_models_bindings import binary_field_at
 from files import read, read_bytes, read_json
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
@@ -32,6 +40,18 @@ pub model CompiledBodyRows:
 
     pub outputs: CompiledBodyOutputs
     pub project_sources: Dict[str, str]
+    pub body_frames: Dict[str, MappedView] = {}
+    pub namespace_frames: Dict[str, CompiledNamespaceFrame] = {}
+
+
+pub model CompiledNamespaceFrame:
+    """A namespace's durable producer bytes and its typed views, admitted once for all sections."""
+
+    pub record: MappedView
+    pub body_ir: MappedView
+    pub interface: MappedView
+    pub header: Option[bytes]
+    pub roots: list[str]
 
 
 def compiled_project_source_modules(page: Path) -> Result[Dict[str, str], str]:
@@ -91,7 +111,7 @@ def compiled_import_closures(path: Path) -> Result[Dict[str, list[str]], str]:
     return read_import_closures(read_bytes(order)?)
 
 
-pub def compiled_method_reads(path: Path) -> Result[MethodReads, str]:
+pub def compiled_method_reads(path: Path) -> Result[TransferableMethodReads, str]:
     """Return the method lookups a member-lookup output published, else none; an empty or oversized page fails."""
     page = path.joinpath(LOOKUP_FILE)
     if not path.0.endswith(method_lookup_suffix()) or not page.exists():
@@ -118,8 +138,8 @@ pub def read_compiled_body_outputs(path: Path) -> Result[CompiledBodyOutputs, st
     return Ok(read_compiled_body_rows(path)?.outputs)
 
 
-pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
-    """Read every bounded compiler row and its selected project source bindings, one sidecar file at a time."""
+pub def read_compiled_body_rows(path: Path, mapped: bool = false) -> Result[CompiledBodyRows, str]:
+    """Read each bounded row, optionally retaining executable payloads on their immutable sidecar backing."""
     if not path.is_dir():
         return Err("compiled body output is not a row directory")
     layout_directory = path.joinpath(namespace_layout_output_directory()).0
@@ -139,6 +159,8 @@ pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
     mut values: list[CompiledBodyValue] = []
     mut fallbacks: list[CompiledBodyFallback] = []
     mut namespaces: list[CompiledNamespaceValue] = []
+    mut body_frames: Dict[str, MappedView] = {}
+    mut namespace_frames: Dict[str, CompiledNamespaceFrame] = {}
     mut project_sources: Dict[str, str] = {}
     mut previous_namespace = ""
     mut previous_value = ""
@@ -157,26 +179,49 @@ pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
         size = io_result(io_result(row.stat())?.size())?
         if size <= 0 or size > MAX_COMPILED_BODY_ROW_BYTES:
             return Err("compiled body output row exceeds its bound")
-        encoded = row.read_bytes().map_err((error) => f"cannot read compiled body row: {error.message()}")?
-        output = decode_compiled_body_row(encoded).map_err((error) => f"compiled body output refused: {error:?}")?
-        match output:
-            CompiledBodyOutput.Namespace(value) =>
+        file = io_result(row.map_read())?
+        if file.len() != size:
+            return Err("compiled body output row changed before admission")
+        view = match file.view(0, size):
+            Some(found) => found
+            None => return Err("compiled body row has no mapped envelope")
+        match decode_compiled_body_row(view.0.as_bytes()).map_err(
+            (error) => f"compiled body output refused: {error:?}",
+        )?:
+            CompiledBodyOutput.Namespace(mut value) =>
                 if len(values) > 0 or len(fallbacks) > 0 or value.module <= previous_namespace:
                     return Err("compiled namespace rows are not in canonical order")
                 previous_namespace = value.module
+                if mapped and len(value.published_record) > 0:
+                    record = published_namespace_view(NativePath.new(row.0))?
+                    admitted = decode_graph_namespace_view(record).map_err(
+                        (error) => f"published namespace refused: {error:?}",
+                    )?
+                    if admitted.module != value.module:
+                        return Err("published executable namespace disagrees with its source")
+                    body = admitted.body_ir.clone()
+                    interface = admitted.interface.clone()
+                    header, roots = header_from_view(admitted)?
+                    namespace_frames[value.module] = CompiledNamespaceFrame(
+                        record=record, body_ir=body, interface=interface, header=header, roots=roots,
+                    )
+                    value.published_record = b""
                 namespaces.append(value)
             CompiledBodyOutput.LegacyNamespace(module) =>
                 # Older compilers emitted no package-root set. Their callable rows still stand independently.
                 if len(values) > 0 or len(fallbacks) > 0 or module <= previous_namespace:
                     return Err("compiled namespace rows are not in canonical order")
                 previous_namespace = module
-            CompiledBodyOutput.Value(value) =>
+            CompiledBodyOutput.Value(mut value) =>
                 if len(fallbacks) > 0:
                     return Err("compiled body value follows a fallback row")
                 order = value.module + "\n" + value.identity
                 if order <= previous_value:
                     return Err("compiled body value rows are not in canonical order")
                 previous_value = order
+                if mapped:
+                    body_frames[value.identity] = mapped_body_frame(view)?
+                    value.body_ir = b""
                 values.append(value)
             CompiledBodyOutput.Fallback(fallback) =>
                 identity = match fallback.identity:
@@ -195,4 +240,16 @@ pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
     return Ok(CompiledBodyRows(
         outputs=CompiledBodyOutputs(namespaces=namespaces, values=values, fallbacks=fallbacks),
         project_sources=project_sources,
+        body_frames=body_frames,
+        namespace_frames=namespace_frames,
     ))
+
+
+def mapped_body_frame(view: MappedView) -> Result[MappedView, str]:
+    """Keep the executable field of an admitted compiler owner on its original backing."""
+    mut budget = operation_budget(MAX_COMPILED_BODY_ROW_BYTES * 4)?
+    descriptions = [value_description(true), value_description(false)]
+    fields = admit_rows_view(view, descriptions, MAX_COMPILED_BODY_ROW_BYTES, budget)?
+    return binary_field_at(fields, 0, b"bodyir", budget).map_err(
+        (error) => f"compiled body field refused: {error:?}",
+    )

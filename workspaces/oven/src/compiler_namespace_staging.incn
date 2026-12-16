@@ -1,0 +1,140 @@
+"""Publish one checked namespace at a time from its authenticated compiler row."""
+
+from rust::std::mem import take
+from std.primitives.views import MappedView
+from compiler_body_keys import namespace_header_key, namespace_key
+from compiler_body_rows import CompiledNamespaceFrame
+from compiler_executable_scopes import ExecutableScopeInputs
+from compiler_graph_records import MappedGraphPayload, prepare_evaluation
+from compiler_namespace_layouts import stage_namespace_layout
+from compiler_namespace_products import ExecutableCallInputs
+from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
+from compiler_source_projection import SourceProjection, declaration_index_key, owner_census_key
+from pub::incan_platform.store import Transaction
+from pub::internal_models import (
+    CompiledNamespaceValue, GraphNamespaceValue, NamespaceOrder, ProducerRank, ProducerStage,
+    encode_graph_namespace_value, namespace_admission_records,
+)
+from pub::internal_models.records import ReadScope, RecordKey, encode_record_key
+from pub::internal_models.namespace_references import namespace_interface_key
+from selected_provider_call_shapes import namespace_provider_bindings
+
+
+model NamespaceStage:
+    """The namespace and optional positioned header and interface, in canonical storage form."""
+
+    roots: list[str]
+    value: bytes = b""
+    mapped: Option[MappedGraphPayload] = None
+    header: Option[bytes] = None
+    interface: bytes = b""
+    mapped_interface: Option[MappedGraphPayload] = None
+
+
+pub def stage_compiled_namespaces(
+    mut prepared: Transaction,
+    mut source: PreparedBodyRecordSource,
+    scope: ReadScope,
+    projections: Borrowed[Dict[str, SourceProjection]],
+    mut namespaces: BorrowedMut[list[CompiledNamespaceValue]],
+    origin: str,
+    order: Borrowed[Dict[str, NamespaceOrder]],
+    executable: Borrowed[ExecutableCallInputs],
+    dependency_reads: Borrowed[Dict[str, list[RecordKey]]],
+    layouts: Borrowed[Dict[str, MappedView]],
+    scopes: Borrowed[ExecutableScopeInputs],
+    frames: Borrowed[Dict[str, CompiledNamespaceFrame]],
+) -> Result[None, str]:
+    """
+    Stage every checked namespace row with its projection owners and imported declaration indexes as witnesses.
+
+    A namespace row carries its module's whole Body IR, so it reads every owner's source: a body edit that leaves the
+    census and the declaration index unchanged must still retire the row, or the module is restored with the old body.
+    Its restoration also depends on the editable declaration spans and checked provider shapes its owners read.
+    Those executable inputs do not change the semantic interface and member authority prepared above them.
+    """
+    for index in range(len(namespaces)):
+        mut namespace: BorrowedMut[CompiledNamespaceValue] = namespaces[index]
+        projection = projections[namespace.module]
+        frame = frames.get(namespace.module)
+        value = namespace_record(namespace, frame)?
+        key = namespace_key(origin, namespace.module)
+        mut reads = [
+            prepared_product_request(projection.header.key),
+            prepared_product_request(projection.declarations.key),
+            prepared_product_request(projection.census.key),
+        ]
+        for feature in projection.feature_inputs:
+            reads.append(prepared_product_request(feature.key))
+        for owner in projection.owners:
+            reads.append(prepared_product_request(owner.key))
+        for binding in namespace_provider_bindings(origin, value.roots)?:
+            if source.holds(encode_record_key(binding)?):
+                reads.append(prepared_product_request(binding))
+        for dependency in namespace.dependencies:
+            reads.append(prepared_product_request(declaration_index_key(origin, dependency)))
+            reads.append(prepared_product_request(owner_census_key(origin, dependency)))
+        mut position = NamespaceOrder()
+        if order.contains_key(namespace.module):
+            position = order[namespace.module]
+        rank = ProducerRank(namespace=position.rank, stage=ProducerStage.Signature, dependency=0)
+        source.prepare_namespace_products(prepared, scope, namespace, origin, reads, rank, position.evidence)?
+        # Restoring the complete record also restores positioned spans and editor documentation.
+        reads.append(prepared_product_request(projection.positioned.key))
+        if namespace.module in dependency_reads:
+            reads.extend([prepared_product_request(key) for key in dependency_reads[namespace.module]])
+        if namespace.module in executable.modules:
+            reads.extend([prepared_product_request(target) for target in executable.modules[namespace.module]])
+        if namespace.module in scopes.namespaces:
+            reads.extend([prepared_product_request(binding) for binding in scopes.namespaces[namespace.module]])
+        receipt = source.receipt(scope, key, reads, position.evidence)?
+        settled = prepare_evaluation(
+            prepared,
+            "compiled-namespace-" + namespace.module,
+            rank,
+            value.value,
+            receipt,
+            mapped_value=value.mapped,
+        )?
+        # A checker can select the header and open the positioned interface under the same snapshot.
+        if let Some(header) = value.header:
+            header_key = namespace_header_key(origin, namespace.module)
+            header_receipt = source.receipt(scope, header_key, reads, position.evidence)?
+            _ = prepare_evaluation(
+                prepared, "compiled-namespace-header-" + namespace.module, rank, header, header_receipt,
+            )?
+            interface_key = namespace_interface_key(origin, namespace.module)
+            interface_receipt = source.receipt(scope, interface_key, reads, position.evidence)?
+            _ = prepare_evaluation(
+                prepared, "compiled-namespace-interface-" + namespace.module, rank, value.interface, interface_receipt,
+                mapped_value=value.mapped_interface,
+            )?
+        stage_namespace_layout(
+            prepared, source, scope, layouts, origin, namespace.module, reads, rank, position.evidence,
+        )?
+        # A member body's plan reads this row: it carries the member's Body IR, which has no owner record of its own.
+        source.add_product_digest(settled.value_key, settled.value_digest)
+    return Ok(None)
+
+
+def namespace_record(
+    mut namespace: BorrowedMut[CompiledNamespaceValue], frame: Option[CompiledNamespaceFrame],
+) -> Result[NamespaceStage, str]:
+    """Use admitted immutable fields, or encode the existing inline namespace transport."""
+    if let Some(found) = frame:
+        return Ok(NamespaceStage(
+            roots=found.roots, mapped=Some(MappedGraphPayload(view=found.record)), header=found.header,
+            mapped_interface=Some(MappedGraphPayload(view=found.interface)),
+        ))
+    value = encode_graph_namespace_value(
+        GraphNamespaceValue(
+            module=namespace.module, interface=take(namespace.interface), identity_proof=namespace.identity_proof,
+            body_ir=take(namespace.body_ir), lowering_inputs=namespace.lowering_inputs,
+            package_roots=namespace.package_roots,
+            call_reads=namespace.call_reads,
+        ),
+    ).map_err((error) => f"compiled namespace output refused: {error:?}")?
+    roots, admission = namespace_admission_records(value)?
+    if let Some((header, interface)) = admission:
+        return Ok(NamespaceStage(roots=roots, value=value, header=Some(header), interface=interface))
+    return Ok(NamespaceStage(roots=roots, value=value))

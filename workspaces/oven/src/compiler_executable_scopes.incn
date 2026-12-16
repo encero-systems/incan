@@ -3,8 +3,10 @@
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.primitives.hash import sha256
-from pub::incan_platform.store import Transaction, stage_put
+from std.primitives.views import MappedView
+from pub::incan_platform.store import Transaction, stage_mapped_put
 from pub::internal_models import CompiledBodyOutputs
+from compiler_body_rows import CompiledNamespaceFrame
 from pub::internal_models.executable_body_wire import (
     prepare_executable_namespace_reader, prepare_executable_owner_reader,
 )
@@ -14,10 +16,9 @@ from pub::internal_models.executable_scope import (
 )
 from pub::internal_models.records import RecordKey, encode_record_key
 from compiler_executable_metadata import (
-    ExecutableOwnerMetadata, compiled_namespace_digests, executable_view, typed_owner_metadata,
+    ExecutableOwnerMetadata, compiled_namespace_digests, executable_scope_digests, typed_owner_metadata_view,
 )
 from compiler_prepared_records import PreparedBodyRecordSource
-from files import read_bytes
 from pub::incan_platform.error_text import io_result
 
 const MAX_SCOPE_BYTES: int = 67108864
@@ -27,7 +28,7 @@ pub model ExecutableScopePayload:
     """Compiler bytes verified against the referenced record key."""
 
     pub digest: str
-    pub value: bytes
+    pub value: MappedView
 
 
 pub model ExecutableScopeInputs:
@@ -38,15 +39,18 @@ pub model ExecutableScopeInputs:
     pub values: Dict[str, ExecutableScopePayload] = {}
 
 
-pub def compiled_executable_scopes(output: Path, origin: str, records: Borrowed[CompiledBodyOutputs]) -> Result[ExecutableScopeInputs, str]:
+pub def compiled_executable_scopes(
+    output: Path, origin: str, records: Borrowed[CompiledBodyOutputs],
+    bodies: Borrowed[Dict[str, MappedView]], namespaces: Borrowed[Dict[str, CompiledNamespaceFrame]],
+) -> Result[ExecutableScopeInputs, str]:
     """Resolve the bounded sidecar addresses named by checked owners and namespaces."""
     owner_reader = prepare_executable_owner_reader()?
     namespace_reader = prepare_executable_namespace_reader()?
     mut owners: Dict[str, ExecutableOwnerMetadata] = {}
-    mut namespaces: Dict[str, list[RecordKey]] = {}
+    mut module_keys: Dict[str, list[RecordKey]] = {}
     mut wanted: Dict[str, RecordKey] = {}
     for value in records.values:
-        header = typed_owner_metadata(owner_reader, value.body_ir)?
+        header = typed_owner_metadata_view(owner_reader, bodies[value.identity])?
         if header.identity != value.identity or header.source != value.module or header.name != value.name:
             return Err("executable owner disagrees with its compiled checker row")
         owners[value.identity] = header
@@ -54,14 +58,17 @@ pub def compiled_executable_scopes(output: Path, origin: str, records: Borrowed[
             wanted[digest] = executable_scope_key(origin, value.module, digest)?
     for namespace in records.namespaces:
         mut keys: list[RecordKey] = []
-        for digest in compiled_namespace_digests(namespace_reader, namespace)?:
+        digests = match namespaces.get(namespace.module):
+            None => compiled_namespace_digests(namespace_reader, namespace)?
+            Some(frame) => executable_scope_digests(namespace_reader, namespace.module, frame.body_ir)?
+        for digest in digests:
             key = executable_scope_key(origin, namespace.module, digest)?
             wanted[digest] = key
             keys.append(key)
-        namespaces[namespace.module] = keys
+        module_keys[namespace.module] = keys
 
     values = read_scope_values(output.joinpath(EXECUTABLE_SCOPE_DIRECTORY), wanted)?
-    return Ok(ExecutableScopeInputs(owners=owners, namespaces=namespaces, values=values))
+    return Ok(ExecutableScopeInputs(owners=owners, namespaces=module_keys, values=values))
 
 
 def read_scope_values(directory: Path, wanted: Borrowed[Dict[str, RecordKey]]) -> Result[Dict[str, ExecutableScopePayload], str]:
@@ -78,17 +85,24 @@ def read_scope_values(directory: Path, wanted: Borrowed[Dict[str, RecordKey]]) -
         size = io_result(io_result(path.stat())?.size())?
         if size <= 0 or size > MAX_SCOPE_BYTES:
             return Err("compiled executable scope exceeds its byte bound")
-        data = read_bytes(path)?
-        if len(data) != size or hexlify(sha256.digest(data)) != digest:
-            return Err("compiled executable scope disagrees with its sidecar digest")
-        if read_executable_scope_source(reader, executable_view(data)?)? != key.identity:
-            return Err("compiled executable scope belongs to another module")
-        values[encode_record_key(key)?] = ExecutableScopePayload(digest=digest, value=data)
+        file = io_result(path.map_read())?
+        if file.len() != size:
+            return Err("compiled executable scope changed before admission")
+        match file.view(0, size):
+            None => return Err("compiled executable scope has no mapped payload")
+            Some(data) =>
+                mut hasher = sha256.new()
+                hasher.update_view(data)
+                if hexlify(hasher.finalize_bytes()) != digest:
+                    return Err("compiled executable scope disagrees with its sidecar digest")
+                if read_executable_scope_source(reader, data)? != key.identity:
+                    return Err("compiled executable scope belongs to another module")
+                values[encode_record_key(key)?] = ExecutableScopePayload(digest=digest, value=data)
     return Ok(values)
 
 
 pub def stage_executable_scopes(mut transaction: Transaction, mut source: PreparedBodyRecordSource, inputs: Borrowed[ExecutableScopeInputs]) -> None:
     """Stage each authenticated scope before a dependent body or namespace writes its receipt."""
     for key in sorted([key for key in inputs.values.keys()]):
-        stage_put(transaction, key, inputs.values[key].value)
+        stage_mapped_put(transaction, key, inputs.values[key].value)
         source.add_verified_executable_scope(key, inputs.values[key].digest)

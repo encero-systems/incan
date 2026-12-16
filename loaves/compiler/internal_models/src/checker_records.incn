@@ -39,3 +39,4 @@ pub from rust::internal_models_native import (
     GraphNamespaceView,
     SettledCallRead,
 )
+pub from rust::internal_models_native::namespace_headers import header_from_view

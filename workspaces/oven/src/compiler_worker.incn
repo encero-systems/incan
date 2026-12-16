@@ -212,7 +212,7 @@ def relay_file(prefix: str, stream: str, destination: str) -> Result[None, str]:
     return write_console(contents, stream, destination)
 
 
-def write_console(contents: bytes, stream: str, destination: str) -> Result[None, str]:
+pub def write_console(contents: bytes, stream: str, destination: str) -> Result[None, str]:
     """Append one completed stream to the request sink or its terminal stream."""
     if len(contents) == 0:
         return Ok(None)

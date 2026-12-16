@@ -3,8 +3,9 @@
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.primitives.hash import sha256
+from std.primitives.views import MappedView
 from pub::incan_platform.store import Snapshot, Transaction
-from pub::internal_models import CompiledNamespaceValue, ProducerRank
+from pub::internal_models import ProducerRank
 from pub::internal_models.namespace_references import (
     NAMESPACE_IDENTITY_PROFILE,
     NamespaceReference,
@@ -12,10 +13,11 @@ from pub::internal_models.namespace_references import (
     namespace_layout_output_directory,
 )
 from pub::internal_models.records import ReadScope, RecordRequest
-from compiler_graph_records import EditCutoff, OutputSlots, ReceiptProjectionCache, prepare_evaluation, select_namespace_records
+from compiler_graph_records import (
+    EditCutoff, MappedGraphPayload, OutputSlots, ReceiptProjectionCache, prepare_evaluation, select_namespace_records,
+)
 from compiler_plan_reads import PlanReads
 from compiler_prepared_records import PreparedBodyRecordSource
-from files import read_bytes
 from pub::incan_platform.error_text import io_result
 
 
@@ -51,24 +53,29 @@ pub def select_layout_references(
 
 
 pub def read_compiled_layouts(
-    output: Path, namespaces: Borrowed[list[CompiledNamespaceValue]],
-) -> Result[Dict[str, bytes], str]:
-    """Read bounded companions only for namespace outputs this invocation actually produced."""
+    output: Path, modules: Borrowed[list[str]],
+) -> Result[Dict[str, MappedView], str]:
+    """Keep immutable companion ranges only for namespace outputs this invocation actually produced."""
     directory = output.joinpath(namespace_layout_output_directory())
-    mut layouts: Dict[str, bytes] = {}
+    mut layouts: Dict[str, MappedView] = {}
     if not directory.exists():
         return Ok(layouts)
     if not directory.is_dir():
         return Err("compiled namespace layouts are not a row directory")
-    for namespace in namespaces:
-        name = hexlify(sha256.digest(namespace.module.encode("utf-8")))
+    for module in modules:
+        name = hexlify(sha256.digest(module.encode("utf-8")))
         path = directory.joinpath(name)
         if not path.exists():
             continue
         size = io_result(io_result(path.stat())?.size())?
         if not path.is_file() or size <= 0 or size > 67108864:
             return Err("compiled namespace layout record exceeds its bound")
-        layouts[namespace.module] = read_bytes(path)?
+        file = io_result(path.map_read())?
+        if file.len() != size:
+            return Err("compiled namespace layout changed before admission")
+        match file.view(0, size):
+            Some(view) => layouts[module] = view
+            None => return Err("compiled namespace layout has no mapped payload")
     return Ok(layouts)
 
 
@@ -76,7 +83,7 @@ pub def stage_namespace_layout(
     mut transaction: Transaction,
     mut source: PreparedBodyRecordSource,
     scope: ReadScope,
-    layouts: Borrowed[Dict[str, bytes]],
+    layouts: Borrowed[Dict[str, MappedView]],
     origin: str,
     module: str,
     reads: list[RecordRequest],
@@ -87,7 +94,10 @@ pub def stage_namespace_layout(
     if module in layouts:
         key = namespace_layout_key(origin, module)
         receipt = source.receipt(scope, key, reads, certificate)?
-        _ = prepare_evaluation(transaction, "compiled-namespace-layout-" + module, rank, layouts[module], receipt)?
+        _ = prepare_evaluation(
+            transaction, "compiled-namespace-layout-" + module, rank, b"", receipt,
+            mapped_value=Some(MappedGraphPayload(view=layouts[module])),
+        )?
     return Ok(None)
 
 

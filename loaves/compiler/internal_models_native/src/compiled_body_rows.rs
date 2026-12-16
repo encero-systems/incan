@@ -958,7 +958,7 @@ fn validate_scope_names(owner: &str, names: &[String], reads: &[CompiledBodyDepe
 }
 
 /// A compiled owner, optionally with the names proved sufficient by the producing frontend.
-fn value_description(scoped: bool) -> Description {
+pub fn value_description(scoped: bool) -> Description {
     let mut fields = vec![
         ModelField::new(b"bodyir", "body_ir", "binary"),
         ModelField::new(b"declar", "declaration", "binary"),

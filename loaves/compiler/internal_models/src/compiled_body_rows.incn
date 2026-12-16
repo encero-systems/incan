@@ -5,3 +5,4 @@ pub from rust::internal_models_native import (
     encode_compiled_body_rows,
     decode_compiled_body_row,
 )
+pub from rust::internal_models_native::compiled_body_rows import published_namespace_view, value_description

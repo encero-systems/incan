@@ -603,7 +603,9 @@ class Coordinator:
             return Ok(Some(WaitReason.SettlementSlots))
         # 3. Resources to run it with.
         workload = (work.submit.view, work.submit.command, work.submit.unit_options)
-        demand = self.resources.activation(workload)
+        mut demand = self.resources.activation(workload)
+        # A companion reader can authenticate independent pages while the settlement checks the row inventory.
+        demand.cpu_tokens = max([1, min([2, self.resources.available_cpus()])])
         waited = self.now - work.queued
         admission = self.resources.reserve(work.token, Purpose.Activation, demand, self.now, work.waits, waited)
         match admission.map_err(transport)?:
@@ -617,7 +619,7 @@ class Coordinator:
             Ok(index) =>
                 mut slot = self.slots[index].clone()
                 slot.charge = Some(work.token)
-                result = slot.submit(work)
+                result = slot.submit(work, demand.cpu_tokens)
                 if result.is_ok():
                     self.resources.watch(work.token, slot.process.pid(), self.now)
                 if let Err(reason) = result:

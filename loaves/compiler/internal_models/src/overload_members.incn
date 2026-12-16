@@ -1,5 +1,8 @@
 """Bind a checked overload lookup to the exact signature-addressed candidates enumerated by the resolver. Implemented in Rust by `internal_models_native`; this module keeps the reference import path."""
 
+from rust::std::marker import Send
+from rust::internal_models_native::overload_members import MethodReads as NativeMethodReads
+
 pub from rust::internal_models_native import (
     OVERLOAD_MEMBERS,
     LOOKUP_FILE,
@@ -15,3 +18,6 @@ pub from rust::internal_models_native import (
     contract_output_suffix,
     scope_output_suffix,
 )
+
+# Keep the native storage evidence on the type exported to sidecar readers.
+pub type TransferableMethodReads = rusttype NativeMethodReads with Send

@@ -52,6 +52,7 @@ from pub::incan_platform.store import (
     keys_with_prefix,
     manifest_path,
     segments,
+    stage_mapped_put,
     index_levels,
 )
 from pub::incan_platform.store import snapshot as placed_snapshot
@@ -328,6 +329,26 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
     right_segments = store_result(segments(right))?
     assert len(left_segments) == 1 and len(right_segments) == 1
     assert left_segments[0] == right_segments[0] and left.index == right.index
+    # An immutable sidecar range must use exactly the same segment bytes as an owned write.
+    sidecar = scratch.path().joinpath("sidecar")
+    io_result(sidecar.write_bytes(b"beforexafter"))?
+    mapping = io_result(sidecar.map_read())?
+    match mapping.view(6, 1):
+        None => return Err("test sidecar payload is outside its mapping")
+        Some(view) =>
+            prior = store_result(snapshot(scratch.path().joinpath("mapped")))?
+            mut staged = begin(prior)
+            stage_mapped_put(staged, "a", view, before=b"start", after=b"end")
+            io_result(sidecar.unlink())?
+            mapped = store_result(commit(staged))?
+            owned_root = scratch.path().joinpath("owned")
+            owned = store_result(write_one(owned_root, "a", "startxend"))?
+            mapped_segment = added_segment(prior, mapped)?
+            owned_segment = store_result(segments(owned))?[0]
+            assert mapped_segment == owned_segment
+            assert read_bytes(scratch.path().joinpath("mapped/segments/" + mapped_segment + ".seg"))? == (
+                read_bytes(owned_root.joinpath("segments/" + owned_segment + ".seg"))?
+            )
     println(f"S2 canonical compaction: equal_base={left_segments[0]} equal_index={left.index}")
     assert text(lookup(right, "b")) == "y"
     assert text(lookup(right, "c")) == "<deleted>"

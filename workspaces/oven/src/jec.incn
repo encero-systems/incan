@@ -1,6 +1,7 @@
 """Keep the existing JEC call surface as an adapter over platform observations."""
 
 from rust::std::string import String as RustString
+from pub::incan_platform.store import read_counts
 from pub::incan_platform.trace import Clock, Operation
 from trace_adapter import work_clock, work
 
@@ -13,6 +14,32 @@ pub def begin() -> Option[Clock]:
 pub def record(category: Operation, input: str, clock: Option[Clock], bytes: int = 0) -> None:
     """Record measured work through the platform; the JEC switch selects its compatibility export."""
     work(category, input, clock, bytes)
+
+
+pub model StoreWork:
+    """Measure authenticated frame and index bytes in one settlement phase."""
+
+    clock: Option[Clock]
+    before: int = 0
+
+    @staticmethod
+    pub def begin() -> StoreWork:
+        """Snapshot the store counters only when a work observer is enabled."""
+        clock = work_clock()
+        if clock is not None:
+            return StoreWork(clock=clock, before=authenticated_store_bytes())
+        return StoreWork(clock=None)
+
+    pub def finish(self, operation: Operation, key: str) -> None:
+        """Emit the logical mapped bytes examined in this phase."""
+        if self.clock is not None:
+            work(operation, key, self.clock, authenticated_store_bytes() - self.before)
+
+
+def authenticated_store_bytes() -> int:
+    """Count inspected frame and index extents independently of physical page-ins."""
+    counts = read_counts()
+    return counts.bytes + counts.index_bytes_checked
 
 
 pub def text_size(content: Borrowed[str], clock: Option[Clock]) -> int:

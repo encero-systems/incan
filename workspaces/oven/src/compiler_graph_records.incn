@@ -29,6 +29,7 @@ from pub::incan_platform.store import (
     read_frame,
     revisions_with_prefix,
     stage_delete,
+    stage_mapped_put,
     stage_put,
 )
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, matches_value_frame
@@ -114,6 +115,24 @@ pub model PreparedEvaluation:
     pub receipt_root: str
     pub evaluation_key: str
     pub edge_count: int
+    pub staged_value: Rc[Write]
+
+
+pub model MappedGraphPayload:
+    """Canonical codec bytes around one immutable sidecar field."""
+
+    pub view: MappedView
+    pub before: bytes = b""
+    pub after: bytes = b""
+
+    pub def digest(self) -> str:
+        """Bind the complete typed payload with the same digest as its assembled bytes."""
+        hashed["bytes"] = hashed.get("bytes", 0) + len(self.before) + self.view.len() + len(self.after)
+        mut hasher = sha256.new()
+        hasher.update(self.before)
+        hasher.update_view(self.view)
+        hasher.update(self.after)
+        return hexlify(hasher.finalize_bytes())
 
 
 pub model ReusableEvaluation:
@@ -177,6 +196,7 @@ pub def prepare_evaluation(
     value: bytes,
     receipt: ReadReceipt,
     expected_value_digest: str = "",
+    mapped_value: Option[MappedGraphPayload] = None,
 ) -> Result[PreparedEvaluation, str]:
     """
     Stage a value, evaluation, completed receipt and the reverse edges of its reads in a caller-owned transaction.
@@ -189,7 +209,9 @@ pub def prepare_evaluation(
     if rank.namespace < 0 or rank.dependency < 0:
         return Err("a completed evaluation requires a nonnegative certified rank")
     value_key = encode_record_key(receipt.preparation.output)?
-    value_digest = content_digest(value)
+    value_digest = match mapped_value:
+        Some(payload) => payload.digest()
+        None => content_digest(value)
     if expected_value_digest != "" and value_digest != expected_value_digest:
         return Err("retained compiler value differs from its selected witness")
     edges = normalized_edges(receipt.witnesses)?
@@ -199,7 +221,11 @@ pub def prepare_evaluation(
     evaluation_key = evaluation_record_key(receipt.scope.profile, value_key)
     evaluation = encode_evaluation(receipt.scope.profile, value_key, claim_key, value_digest, receipt_root, rank)?
 
-    stage_put(transaction, value_key, value)
+    match mapped_value:
+        Some(payload) =>
+            stage_mapped_put(transaction, value_key, payload.view, before=payload.before, after=payload.after)
+        None => stage_put(transaction, value_key, value)
+    staged_value = transaction.writes[len(transaction.writes) - 1].clone()
     stage_put(transaction, receipt_key, receipt_bytes)
     stage_put(transaction, evaluation_key, evaluation)
     stage_put(transaction, output_index_key(receipt.scope.profile, value_key)?, encode_pointer(value_key)?)
@@ -217,6 +243,7 @@ pub def prepare_evaluation(
             receipt_root=receipt_root,
             evaluation_key=evaluation_key,
             edge_count=len(edges),
+            staged_value=staged_value,
         ),
     )
 

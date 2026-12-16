@@ -1,6 +1,8 @@
 """Publish successful compiler body outputs into the ranked record graph."""
 
 from std.fs import Path
+from std.primitives.views import MappedView
+from rust::std::mem import drop, take
 from pub::incan_mir_plan import INTERFACE_REPORT, LoweringEvent, decode_lowering_event, decode_native_interface
 from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, stage_delete, stage_put
 from pub::internal_models import (
@@ -13,12 +15,8 @@ from pub::internal_models import (
     CompiledBodyOutputs,
     NamespaceOrder,
     checking_basis_key,
-    GraphNamespaceValue,
-    encode_graph_namespace_value,
-    namespace_admission_records,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE
-from pub::internal_models.namespace_references import namespace_interface_key
 from pub::internal_models.records import (
     ReadScope,
     RecordKey,
@@ -29,7 +27,9 @@ from pub::internal_models.records import (
 from pub::internal_models.source_value_records import source_value
 from pub::internal_models.namespace_order import encode_checking_basis
 from compiler_owner_retirement import retire_missing_functions, retire_missing_methods
-from compiler_owner_records import encode_body_frame, read_body_frame
+from compiler_body_rows import CompiledNamespaceFrame
+from compiler_namespace_staging import stage_compiled_namespaces
+from compiler_owner_records import mapped_body_record, read_body_frame
 from store_selection_records import encode_binding
 from compiler_graph_records import EditCutoff, prepare_evaluation, reusable_evaluation
 from compiler_publication_local_receipts import PublicationLocalReceipts
@@ -38,7 +38,6 @@ from compiler_executable_metadata import typed_owner_metadata
 from pub::internal_models.executable_body_wire import prepare_executable_owner_reader
 from compiler_executable_scopes import ExecutableScopeInputs, stage_executable_scopes
 from pub::internal_models.executable_scope import executable_scope_key
-from compiler_namespace_layouts import stage_namespace_layout
 from pub::internal_models.overload_members import MethodLookup, MethodReads, OVERLOAD_MEMBERS, method_member_request
 from compiler_method_lookups import method_inputs
 pub from compiler_captured_sources import (
@@ -74,7 +73,7 @@ from compiler_body_projection import (
     root,
     source_projection,
 )
-from compiler_body_keys import body_key, namespace_header_key, namespace_key, project_declaration_slot
+from compiler_body_keys import body_key, project_declaration_slot
 from compiler_rust_witnesses import checked_rust_slots, read_rust_witnesses
 from compiler_signature_documentation import SignatureDocSelection, stage_checked_documentation
 from compiler_plan_values import LOWERING_PROFILE
@@ -84,16 +83,14 @@ from compiler_lowering_settlement import check_reused_output, require_plan_refus
 from engine_lowering_evidence import LoweredFunction, PlanRefusalReport, SelectedBodyRoot
 from stale_retention import StaleKind, StaleRetention
 from selected_provider_call_shapes import (
-    ProviderCallShapeSelection, dependency_provider_keys, namespace_provider_bindings,
+    ProviderCallShapeSelection, dependency_provider_keys,
 )
 from compiler_source_projection import (
     SourceFamily,
     SourceProjection,
     compiled_owner_source,
     compiler_generation_record,
-    declaration_index_key,
     import_declaration_indexes,
-    owner_census_key,
     owner_source_key,
     signature_record,
     scope_key,
@@ -218,17 +215,17 @@ pub def prepare_compiled_bodies(
     3. Stage local, final and Body IR evaluations in the caller's request transaction.
     """
     # 1. The sidecar is invocation output, not an authority until this graph publication succeeds.
-    authenticated = authenticate_compiled_bodies(unit, output, retained, restored, restored_body_ir, covered, ranked_methods)?
-    origin = authenticated.origin
-    owner_evaluations = authenticated.owner_evaluations
-    owner_reuses = authenticated.owner_reuses
+    mut authenticated = authenticate_compiled_bodies(
+        unit, output, retained, restored, restored_body_ir, covered, ranked_methods,
+    )?
+    origin = take(authenticated.origin)
 
     # 2. The prepared source authenticates pending values and the request's selected Rust evidence.
     staging = begin_work()
     staging_sources = begin_work()
     mut staged = stage_compiled_body_sources(
         transaction, unit, origin, authenticated.outputs, authenticated.methods, authenticated.project_sources,
-        compiler, captured_sources, selected,
+        compiler, captured_sources, selected, authenticated.namespace_frames,
     )?
     if unit.graph_rust_selection != "":
         observed = read_rust_witnesses(ranked_rust_witnesses + authenticated.rust_witnesses, origin)?
@@ -243,11 +240,11 @@ pub def prepare_compiled_bodies(
             CapturedPosition.Staged(write) => staged.source.add(positioned, write.as_ref().value)
 
     record_work(Operation.EngineGraphStaging, "compiled-source-staging", staging_sources)
-    order = authenticated.order
     executable, local_receipts = stage_compiled_scope_and_namespaces(
         staged, unit, authenticated, origin, selected, changed_sources, retained, cutoff, plan_output is not None,
         provider_shapes, documentation,
     )?
+    order = authenticated.order
     staging_bodies = begin_work()
     mut body_roots = BodyRootSelection(enabled=report_roots, restored=set(restored_body_ir))
     published = stage_compiled_body_values(
@@ -266,7 +263,9 @@ pub def prepare_compiled_bodies(
         executable,
         authenticated.scopes, body_roots, provider_shapes, authenticated.project_sources,
         staged.declaration_spans.owners,
+        authenticated.body_frames,
     )?
+    drop(take(authenticated.body_frames))
     record_work(Operation.EngineGraphStaging, "compiled-body-staging", staging_bodies)
     staging_lowering = begin_work()
     lowering = prepare_optional_lowering_records(
@@ -306,9 +305,9 @@ pub def prepare_compiled_bodies(
             transaction=staged.transaction,
             bodies=published,
             fallbacks=len(authenticated.outputs.fallbacks),
-            checking_evaluations=owner_evaluations,
+            checking_evaluations=authenticated.owner_evaluations,
             body_ir_evaluations=authenticated.body_ir_evaluations,
-            body_reuses=owner_reuses,
+            body_reuses=authenticated.owner_reuses,
             lowering_demands=lowering_demands, selected_body_roots=selected_roots,
             lowered_functions=lowered_functions,
         ),
@@ -317,7 +316,7 @@ pub def prepare_compiled_bodies(
 
 def stage_compiled_scope_and_namespaces(
     mut staged: BorrowedMut[StagedCompiledBodySources], unit: Borrowed[UnitDescription],
-    authenticated: Borrowed[AuthenticatedCompiledBodies],
+    mut authenticated: BorrowedMut[AuthenticatedCompiledBodies],
     origin: str, selected: Option[Snapshot], changed_sources: list[RecordKey], retained: list[SelectedBodyRecord],
     cutoff: EditCutoff, has_plan: bool, provider_shapes: Borrowed[ProviderCallShapeSelection],
     documentation: SignatureDocSelection,
@@ -325,6 +324,7 @@ def stage_compiled_scope_and_namespaces(
     """Stage scope, namespace order and namespaces in the same transaction as their dependent bodies."""
     staging_scope = begin_work()
     stage_executable_scopes(staged.transaction, staged.source, authenticated.scopes)
+    drop(take(authenticated.scopes.values))
 
     # A cold whole check stages the same graph values later edited activations replace independently.
     let order: Borrowed[Dict[str, NamespaceOrder]] = authenticated.order
@@ -358,7 +358,10 @@ def stage_compiled_scope_and_namespaces(
     stage_compiled_namespaces(
         staged.transaction, staged.source, staged.scope, staged.projections, authenticated.outputs.namespaces, origin,
         order, executable, dependencies.modules, authenticated.layouts, authenticated.scopes,
+        authenticated.namespace_frames,
     )?
+    drop(take(authenticated.namespace_frames))
+    drop(take(authenticated.layouts))
     record_work(Operation.EngineGraphStaging, "compiled-namespace-staging", staging_namespaces)
     return Ok((executable, local_receipts))
 
@@ -368,7 +371,7 @@ def stage_compiled_body_values(
     mut source: PreparedBodyRecordSource,
     scope: ReadScope,
     mut projections: Dict[str, SourceProjection],
-    values: list[CompiledBodyValue],
+    mut values: BorrowedMut[list[CompiledBodyValue]],
     methods: Borrowed[MethodReads],
     selected: Option[Snapshot],
     unit: UnitDescription,
@@ -380,13 +383,15 @@ def stage_compiled_body_values(
     scopes: Borrowed[ExecutableScopeInputs], mut body_roots: BorrowedMut[BodyRootSelection],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
     project_sources: Borrowed[Dict[str, str]], declaration_spans: Borrowed[Dict[str, list[RecordKey]]],
+    frames: Borrowed[Dict[str, MappedView]],
 ) -> Result[int, str]:
     """Stage each compiler-produced local, final and Body IR value with its exact source and dependency witnesses."""
     mut published = 0
     mut declarations: Dict[str, RecordKey] = {}
     for value in values:
         declarations[value.identity] = body_key("declaration", origin, value.identity, value.name, root(value.declaration)?)
-    for value in values:
+    for index in range(len(values)):
+        mut value: BorrowedMut[CompiledBodyValue] = values[index]
         mut position = NamespaceOrder()
         if order.contains_key(value.module):
             position = order[value.module]
@@ -440,14 +445,14 @@ def stage_compiled_body_values(
             prepared,
             "compiled-local-" + value.identity,
             ProducerRank(namespace=position.rank, stage=ProducerStage.CheckBody, dependency=0),
-            value.local,
+            take(value.local),
             local_receipt,
         )?
         if independent:
             stage_put(prepared, checking_basis_key(local_key)?, encode_checking_basis(local_key, local.receipt_root)?)
         else:
             stage_delete(prepared, checking_basis_key(local_key)?)
-        source.add(encode_record_key(local_key)?, value.local)
+        source.add_staged(local)
         final_key = body_key("final", origin, value.identity, "checked", root(value.final)?)
         final_reads = local_reads + [prepared_product_request(local_key)]
         final_receipt = source.receipt(scope, final_key, final_reads, position.evidence)?
@@ -455,16 +460,16 @@ def stage_compiled_body_values(
             prepared,
             "compiled-final-" + value.identity,
             ProducerRank(namespace=position.rank, stage=ProducerStage.CheckBody, dependency=1),
-            value.final,
+            take(value.final),
             final_receipt,
         )?
         if independent:
             stage_put(prepared, checking_basis_key(final_key)?, encode_checking_basis(final_key, settled.receipt_root)?)
         else:
             stage_delete(prepared, checking_basis_key(final_key)?)
-        source.add(encode_record_key(final_key)?, value.final)
+        source.add_staged(settled)
         body_ir_key = body_key("body-ir", origin, value.identity, "checked", final_key.context)
-        body_frame = encode_body_frame(body_ir_key, scope.profile, value.body_ir)?
+        body_frame = mapped_body_record(body_ir_key, scope.profile, frames[value.identity])?
         mut frame_reads = [prepared_product_request(final_key), prepared_product_request(projection.placements[owner.key.facet].key)]
         frame_reads.extend([prepared_product_request(key) for key in offered])
         if value.identity in declaration_spans:
@@ -475,17 +480,18 @@ def stage_compiled_body_values(
             if let Some(digest) = scopes.owners[value.identity].scope:
                 frame_reads.append(prepared_product_request(executable_scope_key(origin, value.module, digest)?))
         body_ir_receipt = source.receipt(scope, body_ir_key, frame_reads, position.evidence)?
-        _ = prepare_evaluation(
+        body = prepare_evaluation(
             prepared,
             "compiled-body-ir-" + value.identity,
             ProducerRank(namespace=position.rank, stage=ProducerStage.BodyIr, dependency=0),
-            body_frame,
+            b"",
             body_ir_receipt,
+            mapped_value=Some(body_frame),
         )?
         if value.identity in body_roots.restored:
-            source.add_positioned_body(body_ir_key, body_frame)?
+            source.add_positioned_body(body_ir_key, body.value_digest)?
         else:
-            source.add(encode_record_key(body_ir_key)?, body_frame)
+            source.add_product_digest(body.value_key, body.value_digest)
         body_roots.published(body_ir_key, value.name)
         published += 1
     return Ok(published)
@@ -525,97 +531,6 @@ def stage_namespace_rust_reads(
     return Ok(None)
 
 
-def stage_compiled_namespaces(
-    mut prepared: Transaction,
-    mut source: PreparedBodyRecordSource,
-    scope: ReadScope,
-    projections: Borrowed[Dict[str, SourceProjection]],
-    namespaces: list[CompiledNamespaceValue],
-    origin: str,
-    order: Borrowed[Dict[str, NamespaceOrder]],
-    executable: Borrowed[ExecutableCallInputs],
-    dependency_reads: Borrowed[Dict[str, list[RecordKey]]],
-    layouts: Borrowed[Dict[str, bytes]],
-    scopes: Borrowed[ExecutableScopeInputs],
-) -> Result[None, str]:
-    """
-    Stage every checked namespace row with its projection owners and imported declaration indexes as witnesses.
-
-    A namespace row carries its module's whole Body IR, so it reads every owner's source: a body edit that leaves the
-    census and the declaration index unchanged must still retire the row, or the module is restored with the old body.
-    Its restoration also depends on the editable declaration spans and checked provider shapes its owners read.
-    Those executable inputs do not change the semantic interface and member authority prepared above them.
-    """
-    for namespace in namespaces:
-        projection = projections[namespace.module]
-        value = namespace_record(namespace)?
-        roots, admission = namespace_admission_records(value)?
-        key = namespace_key(origin, namespace.module)
-        mut reads = [
-            prepared_product_request(projection.header.key),
-            prepared_product_request(projection.declarations.key),
-            prepared_product_request(projection.census.key),
-        ]
-        for feature in projection.feature_inputs:
-            reads.append(prepared_product_request(feature.key))
-        for owner in projection.owners:
-            reads.append(prepared_product_request(owner.key))
-        for binding in namespace_provider_bindings(origin, roots)?:
-            if source.holds(encode_record_key(binding)?):
-                reads.append(prepared_product_request(binding))
-        for dependency in namespace.dependencies:
-            reads.append(prepared_product_request(declaration_index_key(origin, dependency)))
-            reads.append(prepared_product_request(owner_census_key(origin, dependency)))
-        mut position = NamespaceOrder()
-        if order.contains_key(namespace.module):
-            position = order[namespace.module]
-        rank = ProducerRank(namespace=position.rank, stage=ProducerStage.Signature, dependency=0)
-        source.prepare_namespace_products(prepared, scope, namespace, origin, reads, rank, position.evidence)?
-        # Restoring the complete record also restores positioned spans and editor documentation.
-        reads.append(prepared_product_request(projection.positioned.key))
-        if namespace.module in dependency_reads:
-            reads.extend([prepared_product_request(key) for key in dependency_reads[namespace.module]])
-        if namespace.module in executable.modules:
-            reads.extend([prepared_product_request(target) for target in executable.modules[namespace.module]])
-        if namespace.module in scopes.namespaces:
-            reads.extend([prepared_product_request(binding) for binding in scopes.namespaces[namespace.module]])
-        receipt = source.receipt(scope, key, reads, position.evidence)?
-        _ = prepare_evaluation(
-            prepared,
-            "compiled-namespace-" + namespace.module,
-            rank,
-            value,
-            receipt,
-        )?
-        # A checker can select the header and open the positioned interface under the same snapshot.
-        if let Some((header, interface)) = admission:
-            header_key = namespace_header_key(origin, namespace.module)
-            header_receipt = source.receipt(scope, header_key, reads, position.evidence)?
-            _ = prepare_evaluation(prepared, "compiled-namespace-header-" + namespace.module, rank, header, header_receipt)?
-            interface_key = namespace_interface_key(origin, namespace.module)
-            interface_receipt = source.receipt(scope, interface_key, reads, position.evidence)?
-            _ = prepare_evaluation(
-                prepared, "compiled-namespace-interface-" + namespace.module, rank, interface, interface_receipt,
-            )?
-        stage_namespace_layout(prepared, source, scope, layouts, origin, namespace.module, reads, rank, position.evidence)?
-        # A member body's plan reads this row: it carries the member's Body IR, which has no owner record of its own.
-        source.add(encode_record_key(key)?, value)
-    return Ok(None)
-
-
-def namespace_record(namespace: CompiledNamespaceValue) -> Result[bytes, str]:
-    """Use the published record or seal the same typed executable payload with its checked namespace fields."""
-    if len(namespace.published_record) > 0:
-        return Ok(namespace.published_record)
-    return encode_graph_namespace_value(
-        GraphNamespaceValue(
-            module=namespace.module, interface=namespace.interface, identity_proof=namespace.identity_proof,
-            body_ir=namespace.body_ir, lowering_inputs=namespace.lowering_inputs, package_roots=namespace.package_roots,
-            call_reads=namespace.call_reads,
-        ),
-    ).map_err((error) => f"compiled namespace output refused: {error:?}")
-
-
 # One activation's lowering demands, its reported Body roots and the functions it lowered.
 type LoweringStage = tuple[LoweringDemandWork, Option[list[SelectedBodyRoot]], list[LoweredFunction]]
 
@@ -624,7 +539,7 @@ def prepare_optional_lowering_records(
     mut prepared: Transaction,
     mut source: PreparedBodyRecordSource,
     mut projections: Dict[str, SourceProjection],
-    outputs: CompiledBodyOutputs,
+    outputs: Borrowed[CompiledBodyOutputs],
     mut orders: LoweringOrders,
     retained: list[SelectedBodyRecord],
     selected: Option[Snapshot],
@@ -716,12 +631,13 @@ def stage_compiled_body_sources(
     transaction: Transaction,
     unit: UnitDescription,
     origin: str,
-    outputs: CompiledBodyOutputs,
+    outputs: Borrowed[CompiledBodyOutputs],
     methods: Borrowed[MethodReads],
     project_sources: Borrowed[Dict[str, str]],
     compiler: str,
     mut captured_sources: Dict[str, SourceProjection],
     selected: Option[Snapshot],
+    namespace_frames: Borrowed[Dict[str, CompiledNamespaceFrame]],
 ) -> Result[StagedCompiledBodySources, str]:
     """
     Stage the source, dependency and declaration records that authenticate compiler output rows, and the
@@ -746,7 +662,7 @@ def stage_compiled_body_sources(
     staging_declarations = begin_work()
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
     declaration_spans = stage_compiled_dependency_sources(
-        prepared, source, projections, outputs, editable_packages, origin, project_sources,
+        prepared, source, projections, outputs, editable_packages, origin, project_sources, namespace_frames,
     )?
     for value in outputs.values:
         declaration_key = encode_record_key(
@@ -772,7 +688,7 @@ def stage_compiled_projection_sources(
     mut prepared: Transaction,
     mut source: PreparedBodyRecordSource,
     projections: Borrowed[Dict[str, SourceProjection]],
-    outputs: CompiledBodyOutputs,
+    outputs: Borrowed[CompiledBodyOutputs],
     origin: str,
     unit: UnitDescription,
 ) -> Result[list[str], str]:
@@ -828,10 +744,11 @@ def stage_compiled_dependency_sources(
     mut prepared: Transaction,
     mut source: PreparedBodyRecordSource,
     projections: Borrowed[Dict[str, SourceProjection]],
-    outputs: CompiledBodyOutputs,
+    outputs: Borrowed[CompiledBodyOutputs],
     editable_packages: list[str],
     origin: str,
     project_sources: Borrowed[Dict[str, str]],
+    namespace_frames: Borrowed[Dict[str, CompiledNamespaceFrame]],
 ) -> Result[ProjectDeclarationSpans, str]:
     """
     Stage the exact editable-package or same-project declaration records each compiled owner reports reading, and the
@@ -873,7 +790,7 @@ def stage_compiled_dependency_sources(
                         )?
                 None =>
                     spans.read(prepared, source, projections, project_sources, dependency, fallback.module, None)?
-    spans.read_layout_references(prepared, source, projections, project_sources, outputs.namespaces)?
+    spans.read_layout_references(prepared, source, projections, project_sources, outputs.namespaces, namespace_frames)?
     return Ok(spans.spans)
 
 
@@ -952,7 +869,8 @@ def lowering_witnesses(
     mut witnesses: list[LoweringBody] = []
     mut witnessed: set[str] = set()
     add_fresh_lowering_witnesses(
-        witnesses, witnessed, projections, fresh, unit, origin, project_sources, orders, scopes, provider_shapes,
+        witnesses, witnessed, projections, fresh, unit, origin, project_sources, orders, scopes,
+        body_roots.published_contexts, provider_shapes,
         source.signature_documentation,
     )?
     if len(retained) == 0:
@@ -1037,7 +955,7 @@ def lowering_witnesses(
                 symbol=decoded.symbol,
                 module=decoded.source,
                 order=position,
-                final=record.final,
+                body_key=key,
                 retained=true,
                 signature_reads=signatures,
             ),

@@ -31,7 +31,7 @@ from pub::incan_platform.store import (
     read_counts, measure_frame_reads, finish_frame_reads, begin_request_reads, end_request_reads,
 )
 from observation import FileDigest, trace
-from jec import begin, record
+from jec import StoreWork, begin, record
 from pub::incan_platform.trace import Operation
 from installation_page import begin_command, end_command
 from trace_adapter import collect_reasons, collected_reasons, count_frozen_work, finish_frozen_counting
@@ -202,6 +202,7 @@ def selected_program(
     """
     # 3. A completed native descriptor is selected independently for each caller.
     selecting = begin()
+    selecting_records = StoreWork.begin()
     mut captured = after_projection(pending.capture, entry_only=produced.entry_only)?
     handle = match produced.transient:
         true => program_handle(unit.identity, unit.payload, pending.view)?
@@ -209,6 +210,7 @@ def selected_program(
     mut selection = prepare_selection(
         admission, pending.view, unit, handle, restored=take(produced.restored_selection),
     )?
+    selecting_records.finish(Operation.EngineGraphStaging, "publication-capture-and-selection")
     mut group: list[Transaction] = []
     if let Some(transaction) = take(captured.transaction):
         group.append(transaction)
@@ -273,7 +275,9 @@ def published_program(
     Publish the request's views under one switch. Validate a moved graph and commit against the same revision under the
     store's publication lock. A stale input leaves the independent evaluations available to the next attempt.
     """
+    ordering = StoreWork.begin()
     mut order = store_result(PublicationOrder.acquire(admission))?
+    ordering.finish(Operation.EngineGraphStaging, "publication-admission")
     published = reconcile_publication(order, group, graph, pending, run, counters, produced, attempts)
     order.release()
     return published
@@ -287,6 +291,7 @@ def reconcile_publication(
     """Reconcile the staged record group and publish while the store's writer lock owns its revision."""
     mut publishing = group.clone()
     if let Some(base) = produced.graph_base:
+        reconciling = StoreWork.begin()
         if graph < 0:
             return Err(f"home graph publication for request {run} has no staged transaction. Report this error.")
         current = store_result(order.home())?
@@ -305,17 +310,26 @@ def reconcile_publication(
             attempts.moves += 1
             attempts.validations += moved.validated
             if len(moved.stale) > 0:
+                reconciling.finish(Operation.EngineGraphStaging, "publication-graph-reconciliation")
+                retaining = StoreWork.begin()
                 if let Some(holding) = holding_evaluations(current, transaction)?:
                     _ = store_result(order.commit([holding]))?
+                retaining.finish(Operation.EngineGraphStaging, "publication-retained-evaluations")
                 return Ok(None)
             produced.graph_view_moves = attempts.moves
             produced.graph_view_validations = attempts.validations
             produced.stale_readers_retired = moved.retired
         publishing.append(transaction)
         publishing.swap(graph, last)
+        reconciling.finish(Operation.EngineGraphStaging, "publication-graph-reconciliation")
     if pending.proofs and produced.incomplete_provider_proof == "":
+        reporting = StoreWork.begin()
         publishing.append(prepare_report(store_result(order.home())?, run, counters, produced)?)
-    return store_result(order.commit(publishing, pending.view)).map((selected) => Some(selected))
+        reporting.finish(Operation.EngineGraphStaging, "publication-request-proof")
+    committing = StoreWork.begin()
+    result = store_result(order.commit(publishing, pending.view))
+    committing.finish(Operation.EngineGraphStaging, "publication-atomic-commit")
+    return result.map((selected) => Some(selected))
 
 
 def settled_failure(

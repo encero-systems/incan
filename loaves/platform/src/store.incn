@@ -93,7 +93,7 @@ from loaf.store.view_layers import (
 pub from loaf.store.request_reads import (
     FrameRead, Lookup, begin_request_reads, end_request_reads, measure_frame_reads, finish_frame_reads,
 )
-from loaf.store.segment_data import SegmentData
+from loaf.store.segment_data import MappedEnvelope, SegmentData
 from loaf.store.stage import stage_view
 from loaf.store.releases import advance_releases, check_selection, finish_publication
 from loaf.store.releases import prepare_publication, recover_releases
@@ -744,6 +744,18 @@ pub def delete(transaction: Transaction, key: str) -> Transaction:
 pub def stage_put(mut transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY) -> None:
     """Give the transaction a shared handle to one newly staged value."""
     Vec.push(transaction.writes, Rc.new(Write(key=key, kind=KIND_VALUE, value=value, expect=expect)))
+
+pub def stage_mapped_put(
+    mut transaction: Transaction, key: str, view: MappedView, expect: int = EXPECT_ANY,
+    before: bytes = b"", after: bytes = b"",
+) -> None:
+    """Keep immutable backing and any typed envelope around it until the canonical frame has been published."""
+    envelope = match len(before) + len(after):
+        0 => None
+        _ => Some(Rc.new(MappedEnvelope(before=before, after=after)))
+    Vec.push(transaction.writes, Rc.new(Write(
+        key=key, kind=KIND_VALUE, value=b"", mapped=Some(view), expect=expect, envelope=envelope,
+    )))
 
 pub def stage_delete(mut transaction: Transaction, key: str) -> None:
     """Give the transaction a shared handle to one newly staged tombstone."""

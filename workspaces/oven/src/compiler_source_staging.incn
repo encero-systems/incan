@@ -2,7 +2,7 @@
 
 from pub::incan_platform.store import Transaction, stage_put
 from pub::internal_models import CompiledBodyDependencyRead, CompiledNamespaceValue
-from pub::internal_models.checker_records import decode_owned_namespace_view
+from compiler_body_rows import CompiledNamespaceFrame
 from pub::internal_models.executable_body_wire import ExecutableLayoutReference, ExecutableLayoutReferences
 from pub::internal_models.records import RecordKey, encode_record_key
 from compiler_body_projection import ProjectDeclarationSpans, add_namespace_read, project_declaration_span_records
@@ -47,6 +47,7 @@ pub class ProjectDeclarationSpanStaging:
         mut self, mut prepared: Transaction, mut source: PreparedBodyRecordSource,
         projections: Borrowed[Dict[str, SourceProjection]], project_sources: Borrowed[Dict[str, str]],
         namespaces: Borrowed[list[CompiledNamespaceValue]],
+        frames: Borrowed[Dict[str, CompiledNamespaceFrame]],
     ) -> Result[None, str]:
         """Bind declared inheritance and trait layouts even when no checked owner reads their members."""
         if not has_project_layout_target(projections):
@@ -56,11 +57,9 @@ pub class ProjectDeclarationSpanStaging:
         for namespace in namespaces:
             if len(namespace.dependencies) == 0 or not has_nominal_layout(projections[namespace.module]):
                 continue
-            body = match len(namespace.published_record):
-                0 => executable_view(namespace.body_ir)?
-                _ => decode_owned_namespace_view(namespace.published_record).map_err(
-                    (error) => f"published namespace refused: {error:?}",
-                )?.body_ir
+            body = match frames.get(namespace.module):
+                None => executable_view(namespace.body_ir)?
+                Some(frame) => frame.body_ir
             for target in reader.read(body)?:
                 if target.module not in project_sources or project_sources[target.module] == namespace.module:
                     continue

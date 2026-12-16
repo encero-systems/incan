@@ -51,6 +51,8 @@ pub model FrameIndex:
     pub lengths: list[int]
     pub digests: list[bytes]
     pub tombstones: list[bool]
+    pub mapped_digest_bytes: int = 0
+    pub mapped_publish_bytes: int = 0
 
 
 model SegmentEntry:
@@ -64,6 +66,7 @@ model SegmentEntry:
 pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[SegmentData, FrameIndex], StoreError]:
     """Index each distinct frame and keep a handle to its payload for the canonical write."""
     mut entries: Dict[str, SegmentEntry] = {}
+    mut mapped_digest_bytes = 0
     for position in range(len(writes)):
         let write: Borrowed[Write] = writes[position].as_ref()
         if write.kind != KIND_VALUE and write.kind != KIND_TOMBSTONE:
@@ -75,6 +78,8 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
         mut length = len(prefix)
         if write.kind == KIND_VALUE:
             length += write.payload_length()
+            if let Some(view) = write.mapped:
+                mapped_digest_bytes += view.len()
         entries[order] = SegmentEntry(position=position, prefix=prefix, digest=digest, length=length)
 
     ordered = sorted([order for order in entries.keys()])
@@ -82,7 +87,9 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
     append(buffer, segment_magic())
     write_u64(buffer, len(ordered))?
     mut offset = HEADER_BYTES + len(ordered) * ENTRY_BYTES
-    mut result = FrameIndex(keys=[], offsets=[], lengths=[], digests=[], tombstones=[])
+    mut result = FrameIndex(
+        keys=[], offsets=[], lengths=[], digests=[], tombstones=[], mapped_digest_bytes=mapped_digest_bytes,
+    )
     mut frames: list[SegmentFrame] = []
     for order in ordered:
         entry = entries[order]
@@ -101,6 +108,9 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
         payload = match kind == KIND_VALUE:
             true => Some(writes[entry.position].clone())
             false => None
+        if kind == KIND_VALUE:
+            if let Some(view) = write.mapped:
+                result.mapped_publish_bytes += view.len()
         frames.append(SegmentFrame(prefix=entry.prefix, payload=payload))
         offset += entry.length
     return Ok((SegmentData(directory=buffer, frames=frames, length=offset), result))
@@ -151,7 +161,12 @@ pub def frame_digest(prefix: bytes, write: Borrowed[Write]) -> bytes:
     hasher.update(prefix)
     if write.kind == KIND_VALUE:
         match write.mapped:
-            Some(view) => hasher.update_view(view)
+            Some(view) =>
+                if let Some(envelope) = write.envelope:
+                    hasher.update(envelope.as_ref().before)
+                hasher.update_view(view)
+                if let Some(envelope) = write.envelope:
+                    hasher.update(envelope.as_ref().after)
             None => hasher.update(write.value)
     return hasher.finalize_bytes()
 

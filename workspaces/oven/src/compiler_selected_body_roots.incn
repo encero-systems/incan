@@ -29,12 +29,14 @@ pub model BodyRootSelection:
     pub enabled: bool = false
     pub restored: set[str] = set()
     pub admissions: list[AdmittedOutcome] = []
+    pub published_contexts: Dict[str, str] = {}
     refused: bool = false
     roots: Dict[str, SelectedBodyRoot] = {}
     demanded_whole: Dict[str, CoveredRoot] = {}
 
     pub def published(mut self, key: Borrowed[RecordKey], name: str) -> None:
-        """Record a Body IR evaluation once its prepared receipt names the exact checked root."""
+        """Retain the checked context for lowering and report its authority when requested."""
+        self.published_contexts[key.identity] = key.context
         if not self.enabled:
             return
         authority = match key.identity in self.restored:
