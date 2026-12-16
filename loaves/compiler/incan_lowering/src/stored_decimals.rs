@@ -44,11 +44,7 @@ impl DecimalNative {
                 vec![PlanType::I128, PlanType::I128],
                 PlanType::I128,
             ),
-            Self::Construct => (
-                "incan_native_runtime::decimal_from_parts".into(),
-                vec![PlanType::I128, PlanType::U8],
-                PlanType::Decimal,
-            ),
+            Self::Construct => return crate::frame_runtime::FrameRuntimeCall::DecimalFromParts.declare(span),
         };
         ExternalFunction {
             path,
