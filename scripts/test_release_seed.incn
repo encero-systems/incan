@@ -1,0 +1,100 @@
+"""A stage seed requires the pinned archive, its published lineage and the matching installed generation."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from build_toolchain_pin import BuildToolchainPin, StagePin
+from check_support import io_result, json_result, make_directory, write
+from release_receipts import RELEASE_RECEIPT
+from release_seed import select_release_seed
+from release_support import digest, parse_release_options, write_json
+
+const TARGET: str = "aarch64-apple-darwin"
+const PUBLISHED: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const STAGE: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const TOP: str = "cccccccccccccccccccccccccccccccccccccccc"
+const UNKNOWN_DIGEST: str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+
+def test_release_admits_the_stage_installation_named_by_its_pin() -> Result[None, str]:
+    """Accept the matching stage and identify differences in the home, archive, lineage and target."""
+    tmp = io_result(TemporaryDirectory.try_new())?
+    root = tmp.path()
+    home = root.joinpath("seed")
+    manifest = home.joinpath("toolchains/stage/toolchain.json")
+    oven = home.joinpath("bin/incan")
+    lsp = home.joinpath("bin/incan-lsp")
+    archive = root.joinpath("bundle/toolchain.tar.zst")
+    for path in [manifest, oven, lsp, archive]:
+        make_directory(path.parent())?
+        write(path, path.name())?
+    archive_digest = digest(archive)?
+    pinned = "sha256:" + archive_digest
+    reference = f"example.org/incan:{PUBLISHED}-{TARGET}@{UNKNOWN_DIGEST}"
+    references = {
+        str(TARGET): reference,
+        "x86_64-unknown-linux-gnu": f"example.org/incan:{PUBLISHED}-x86_64-unknown-linux-gnu@{UNKNOWN_DIGEST}",
+    }
+    legacy = BuildToolchainPin(version="0.6.0-dev.15", references=references)
+    unchanged = select_release_seed(legacy, TARGET, PUBLISHED, home, lsp, "")?
+    assert unchanged.source == PUBLISHED and unchanged.stage_bundle == ""
+
+    stage = StagePin(source=str(STAGE), bundles={str(TARGET): pinned})
+    pin = BuildToolchainPin(version="0.6.0-dev.15", references=references, stage=Some(stage))
+    mut receipt = stage_receipt(reference, manifest, oven, lsp, archive_digest)?
+    receipt_path = root.joinpath(RELEASE_RECEIPT)
+    write_json(receipt_path, receipt)?
+    options = parse_release_options([TOP, "out", "--seed-source", STAGE, "--stage-seed-release", root.0])?
+    selected = select_release_seed(pin, TARGET, options.seed_source, home, lsp, options.stage_seed_release)?
+    assert selected.source == STAGE and selected.stage_bundle == pinned and selected.published == reference
+    assert "has no bundle digest for x86_64-unknown-linux-gnu" in refusal(
+        pin, "x86_64-unknown-linux-gnu", home, lsp, root,
+    )
+
+    write(manifest, "another installed generation")?
+    assert "seed home differs from the stage source installation" in refusal(pin, TARGET, home, lsp, root)
+    write(manifest, manifest.name())?
+    write(archive, "different archive")?
+    assert "stage bundle digest " in refusal(pin, TARGET, home, lsp, root)
+    write(archive, archive.name())?
+    json_result(receipt.set("source_sha", JsonValue.string(TOP)))?
+    write_json(receipt_path, receipt)?
+    assert "stage receipt source commit " in refusal(pin, TARGET, home, lsp, root)
+    json_result(receipt.set("source_sha", JsonValue.string(STAGE)))?
+    json_result(receipt.set("published_seed", JsonValue.string("other published seed")))?
+    write_json(receipt_path, receipt)?
+    assert "stage receipt published seed other published seed differs" in refusal(pin, TARGET, home, lsp, root)
+    return Ok(None)
+
+
+def stage_receipt(reference: str, manifest: Path, oven: Path, lsp: Path, archive: str) -> Result[JsonValue, str]:
+    """Build the release and installation evidence consumed by the stage admission check."""
+    return Ok(
+        JsonValue.object(
+            {
+                "schema": JsonValue.string("incan.release-rehearsal/1"),
+                "host": JsonValue.string(TARGET),
+                "source_sha": JsonValue.string(STAGE),
+                "outcome": JsonValue.string("passed"),
+                "phase": JsonValue.string("complete"),
+                "published_seed": JsonValue.string(reference),
+                "sha256": JsonValue.object({"toolchain.tar.zst": JsonValue.string(archive)}),
+                "verification": JsonValue.object(
+                    {
+                        "schema": JsonValue.string("incan.verified-installation/1"),
+                        "source_sha": JsonValue.string(STAGE),
+                        "manifest_sha256": JsonValue.string(digest(manifest)?),
+                        "launcher_sha256": JsonValue.string(digest(oven)?),
+                        "lsp_sha256": JsonValue.string(digest(lsp)?),
+                    },
+                ),
+            },
+        ),
+    )
+
+
+def refusal(pin: BuildToolchainPin, target: str, home: Path, lsp: Path, root: Path) -> str:
+    """Return the production pin refusal so each test can match the differing identity."""
+    match select_release_seed(pin, target, STAGE, home, lsp, root.0):
+        Ok(_) => return "accepted"
+        Err(message) => return message

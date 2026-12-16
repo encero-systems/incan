@@ -1,0 +1,93 @@
+"""Select the seed permitted by the exact release commit's published and optional local stage pins."""
+
+from std.fs import Path
+from std.json import JsonValue
+from build_toolchain_pin import PIN_FILE, BuildToolchainPin
+from check_support import json_result, required_text
+from publish_build_toolchain import valid_digest
+from release_helpers import read_json
+from release_pin import pinned_reference, pinned_seed_source
+from release_receipts import RELEASE_RECEIPT
+from release_run import ReleaseSeed
+from release_support import digest, full_sha, seed_toolchain_directory
+
+const BUNDLE_ARCHIVE: str = "toolchain.tar.zst"
+
+
+pub def select_release_seed(
+    pin: BuildToolchainPin, target: str, requested: str, home: Path, lsp: Path, stage_release: str,
+) -> Result[ReleaseSeed, str]:
+    """
+    Resolve the published pin, then authenticate any local stage before a source release creates output.
+
+    The stage release directory supplies the bundle and final receipt. The installed seed may be relocated,
+    provided its selected manifest and launchers have the exact identities the stage verified.
+    """
+    published = pinned_reference(pin, target)?
+    if let Some(stage) = pin.stage:
+        _ = pinned_seed_source(pin, target, "")?
+        if not full_sha(stage.source):
+            return Err(f"{PIN_FILE} stage must name a full lowercase source commit: {stage.source}")
+        if requested != "" and requested != stage.source:
+            return Err(
+                f"--seed-source {requested} disagrees with the {PIN_FILE} stage source {stage.source} for {target}",
+            )
+        expected = stage.bundles.get(target, "")
+        if expected == "":
+            return Err(f"{PIN_FILE} stage {stage.source} has no bundle digest for {target}")
+        if not valid_digest(expected):
+            return Err(f"{PIN_FILE} stage {stage.source} has an invalid bundle digest for {target}: {expected}")
+        if stage_release == "":
+            return Err(f"{PIN_FILE} stage {stage.source} requires --stage-seed-release DIR for {target}")
+        verify_stage_release(Path(stage_release), stage.source, target, published, expected, home, lsp)?
+        return Ok(ReleaseSeed(source=stage.source, published=published, stage_bundle=expected))
+    if stage_release != "":
+        return Err(f"--stage-seed-release requires a stage entry in {PIN_FILE}")
+    return Ok(ReleaseSeed(source=pinned_seed_source(pin, target, requested)?, published=published))
+
+
+def verify_stage_release(
+    release: Path, source: str, target: str, published: str, expected: str, home: Path, lsp: Path,
+) -> Result[None, str]:
+    """Bind the stage archive and its qualified release to the selected installed generation."""
+    receipt = read_json(release.joinpath(RELEASE_RECEIPT))?
+    require_stage_field(receipt, "schema", "incan.release-rehearsal/1", "stage receipt schema")?
+    require_stage_field(receipt, "source_sha", source, "stage receipt source commit")?
+    require_stage_field(receipt, "host", target, "stage receipt host")?
+    require_stage_field(receipt, "outcome", "passed", "stage receipt outcome")?
+    require_stage_field(receipt, "phase", "complete", "stage receipt terminal phase")?
+    require_stage_field(receipt, "published_seed", published, "stage receipt published seed")?
+    if receipt.get("stage_seed").is_some():
+        return Err("stage receipt must name the published seed directly")
+    artifacts = json_result(receipt.require("sha256"))?
+    require_stage_field(artifacts, BUNDLE_ARCHIVE, expected[7:], "stage receipt bundle SHA-256")?
+    actual = "sha256:" + digest(release.joinpath("bundle").joinpath(BUNDLE_ARCHIVE))?
+    if actual != expected:
+        return Err(f"stage bundle digest {actual} differs from pinned {expected}")
+    verification = json_result(receipt.require("verification")).map_err(
+        (_) => "stage receipt has no installed verification identity. Release with --retain-verified-home",
+    )?
+    require_stage_field(verification, "schema", "incan.verified-installation/1", "stage installation schema")?
+    require_stage_field(verification, "source_sha", source, "stage installation source commit")?
+    generation = home.joinpath(seed_toolchain_directory(home)?)
+    require_installed_member(verification, "manifest_sha256", generation.joinpath("toolchain.json"))?
+    require_installed_member(verification, "launcher_sha256", home.joinpath("bin/incan"))?
+    require_installed_member(verification, "lsp_sha256", lsp)?
+    return Ok(None)
+
+
+def require_installed_member(verification: JsonValue, key: str, path: Path) -> Result[None, str]:
+    """Report a different installed generation by its member and both observed identities."""
+    expected = required_text(verification, key)?
+    actual = digest(path)?
+    if actual != expected:
+        return Err(f"seed home differs from the stage source installation: {path.0} is {actual}, expected {expected}")
+    return Ok(None)
+
+
+def require_stage_field(value: JsonValue, key: str, expected: str, detail: str) -> Result[None, str]:
+    """Require the existing release wire field, naming both sides of any mismatch."""
+    found = required_text(value, key).map_err((error) => f"{detail}: {error}")?
+    if found != expected:
+        return Err(f"{detail} {found} differs from expected {expected}")
+    return Ok(None)

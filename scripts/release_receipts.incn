@@ -150,6 +150,13 @@ pub def write_receipt(
         parity,
         reference,
     )
+    if run.seed.published != "":
+        json_result(value.set("published_seed", JsonValue.string(run.seed.published)))?
+    if run.seed.stage_bundle != "":
+        stage = JsonValue.object(
+            {"source_sha": JsonValue.string(run.seed.source), "bundle_digest": JsonValue.string(run.seed.stage_bundle)},
+        )
+        json_result(value.set("stage_seed", stage))?
     if not verification.is_null():
         json_result(value.set("verification", verification))?
     if let Some(evidence) = driver_evidence:

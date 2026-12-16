@@ -90,6 +90,7 @@ from release_run import (
     Candidate,
     ReleasePaths,
     ReleaseRun,
+    ReleaseSeed,
     release_paths,
     release_step,
     require_installed_verifier,
@@ -100,7 +101,8 @@ from release_run import (
 from build_toolchain_pin import PIN_FILE, read_pin
 from release_fixed_point import record_fixed_point_candidate, retained_fixed_point_candidate
 from bundle_sizes import RECORDS, report_bundle_sizes
-from release_pin import adopt_pinned_bundle, pinned_seed_source, require_pinned_source
+from release_pin import adopt_pinned_bundle, require_pinned_source
+from release_seed import select_release_seed
 from release_receipts import (
     FIXED_POINT_PHASE,
     FIXED_POINT_RESUME,
@@ -446,10 +448,12 @@ def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = No
         if not seed_lsp.is_file():
             return Err(f"missing seed language server: {seed_lsp.0}")
     target = host_target()?
-    mut seed_source = ""
+    mut seed = ReleaseSeed()
     if retained is None and options.verified_bundle == "":
         pin = command_text("git", ["-C", root.0, "show", f"{options.source_sha}:{PIN_FILE}"])?
-        seed_source = pinned_seed_source(read_pin(pin)?, target, options.seed_source)?
+        seed = select_release_seed(
+            read_pin(pin)?, target, options.seed_source, seed_home, seed_lsp, options.stage_seed_release,
+        )?
     paths = prepare_release_paths(options.output, retained)?
     trace = ReleaseTrace.open(paths.output.joinpath("trace"))?
     mut run = ReleaseRun(
@@ -462,9 +466,10 @@ def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = No
         target=target,
         started=Instant.now(),
         trace=trace,
+        seed=seed,
     )
-    if seed_source != "":
-        run.options.seed_source = seed_source
+    if seed.source != "":
+        run.options.seed_source = seed.source
     if retained is None:
         phase(run, "initializing")?
     return Ok(run)

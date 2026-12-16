@@ -90,3 +90,26 @@ def test_a_pin_outside_its_canonical_text_or_missing_a_host_is_refused() -> Resu
         Err(message) =>
             assert message == f"{PIN_FILE} has no pin for {PIN_TARGETS[1]}", message
     return Ok(None)
+
+
+def test_a_stage_pin_round_trips_with_only_one_qualified_host() -> Result[None, str]:
+    """The published references still identify both hosts when the stage has only one host bundle."""
+    published = sample_pin()
+    canonical = pin_text(published)?
+    description = (
+        "incan.BuildToolchain = Record {\n"
+        + "    version: string\n"
+        + "    aarch64_apple_darwin: string\n"
+        + "    x86_64_unknown_linux_gnu: string\n"
+        + "    stage_source: string\n"
+        + "    stage_aarch64_apple_darwin: string\n"
+        + "}"
+    )
+    text = canonical.replace(canonical.split("\n")[0], description).replace(
+        "\n)\n", f"\n    stage_source=\"{REVISION}\",\n    stage_aarch64_apple_darwin=\"{DIGEST}\",\n)\n",
+    )
+    decoded = read_pin(text)?
+    assert pin_text(decoded)? == text
+    for target in PIN_TARGETS:
+        assert decoded.reference(target)? == published.reference(target)?
+    return Ok(None)

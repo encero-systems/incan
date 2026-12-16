@@ -31,6 +31,14 @@ pub model ReleasePaths:
     pub bundle: Path
 
 
+pub model ReleaseSeed:
+    """The selected source and its published seed, with an archive digest when the selected seed is a stage."""
+
+    pub source: str = ""
+    pub published: str = ""
+    pub stage_bundle: str = ""
+
+
 pub model ReleaseRun:
     """Release-wide source, seed, host, caller settings, and retained path selection."""
 
@@ -43,6 +51,7 @@ pub model ReleaseRun:
     pub target: str
     pub started: Instant
     pub trace: ReleaseTrace
+    pub seed: ReleaseSeed = ReleaseSeed()
 
 
 pub model Candidate:
