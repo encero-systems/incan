@@ -468,10 +468,13 @@ pub(crate) fn collection_extension(
         let PlanType::Set(leaf) = target else {
             return Err("unsupported Body IR dictionary spread source".into());
         };
-        if *source != PlanType::List(leaf.clone(), 1) {
+        let PlanType::List(source_leaf, depth) = crate::lists::list_type_for_leaf(leaf.clone())? else {
+            return Err("unsupported Body IR set constructor source".into());
+        };
+        if *source != PlanType::List(source_leaf.clone(), depth) {
             return Err("unsupported Body IR set constructor source".into());
         }
-        ("extend_list", PlanType::ListRef(leaf.clone(), 1))
+        ("extend_list", PlanType::ListRef(source_leaf, depth))
     };
     let declaration = collection_declaration(
         target,

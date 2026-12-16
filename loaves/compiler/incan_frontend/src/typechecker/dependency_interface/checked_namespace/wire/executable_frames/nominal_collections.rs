@@ -3,12 +3,12 @@
 use incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD;
 use incan_lang::lang::surface::{dict_methods, list_methods, set_methods};
 use incan_semantics_core::body_ir::FormatStyle;
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, encode_incan_symbol_identity};
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolNamespace, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
     CarrierReadFacts, CarrierWriteVariant, CheckedCollectionMethod, CheckedComparison, CheckedOperandAccess,
     CheckedSequenceBuiltin, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
-    CollectionMethodFacts, ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NativeOperandFacts, NominalFrameVersion,
-    OwnedCloneFacts, OwnedCloneKind,
+    CollectionMethodFacts, ExternalUseOrder, FrameFieldRead, FrameFormatFacts, FrozenGeneratorFacts,
+    NativeOperandFacts, NominalFrameVersion, OwnedCloneFacts, OwnedCloneKind,
 };
 
 use super::{Cell, Project, native_calls, restore_identity, spread_entries};
@@ -110,6 +110,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             CheckedSequenceBuiltin::Maximum => 49,
         },
         CollectionCallKind::FrozenSnapshot => 32,
+        CollectionCallKind::FrozenGenerator(_) => 68,
         CollectionCallKind::Read {
             operation: CheckedSequenceRead::BorrowElement { mutable, .. },
             ..
@@ -268,6 +269,23 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
                 .collect(),
         ));
     }
+    if version.has_frozen_observations() {
+        row.push(match &call.kind {
+            CollectionCallKind::FrozenGenerator(facts) => Cell::Some(Box::new(Cell::Tuple(vec![
+                facts.source.project(),
+                facts.item.project(),
+                facts.statement.project(),
+                Cell::List(
+                    facts
+                        .branches
+                        .iter()
+                        .map(|branch| super::closure_sites::project_closure_branch(branch, version))
+                        .collect(),
+                ),
+            ]))),
+            _ => Cell::None,
+        });
+    }
     Cell::Tuple(row)
 }
 
@@ -323,6 +341,15 @@ pub(super) fn restore_collection_call(
 ) -> Result<CollectionCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace list operation".into());
+    };
+    let mut frozen_generator = if version.has_frozen_observations() {
+        match fields.pop().ok_or("missing namespace frozen generator source")? {
+            Cell::None => None,
+            Cell::Some(value) => Some(restore_frozen_generator(*value, version)?),
+            _ => return Err("invalid namespace frozen generator source".into()),
+        }
+    } else {
+        None
     };
     let mut projected = if version.has_collection_operands() {
         let Some(Cell::List(inputs)) = fields.pop() else {
@@ -752,8 +779,16 @@ pub(super) fn restore_collection_call(
             item.take(),
             true,
         )?),
+        68 if version.has_frozen_observations() => CollectionCallKind::FrozenGenerator(
+            frozen_generator
+                .take()
+                .ok_or("missing checked frozen generator facts")?,
+        ),
         _ => return Err("unknown namespace list operation".into()),
     };
+    if frozen_generator.is_some() {
+        return Err("unexpected namespace frozen generator source".into());
+    }
     if comparison_fields.is_some() {
         return Err("unexpected namespace comparison operand projections".into());
     }
@@ -825,6 +860,7 @@ pub(super) fn restore_collection_call(
             | CollectionCallKind::ProjectedCompare { .. }
             | CollectionCallKind::SequenceBuiltin { .. }
             | CollectionCallKind::FrozenSnapshot
+            | CollectionCallKind::FrozenGenerator(_)
     ) && text_literal.is_some()
     {
         return Err("collection operation names a legacy text literal slot".into());
@@ -834,6 +870,28 @@ pub(super) fn restore_collection_call(
         local,
         start: usize::restore(start)?,
         text_literal,
+    })
+}
+
+/// Restore the baked source carrier and its expansion's checked lexical address.
+fn restore_frozen_generator(value: Cell, version: NominalFrameVersion) -> Result<FrozenGeneratorFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace frozen generator facts".into());
+    };
+    let [source, item, statement, Cell::List(branches)]: [Cell; 4] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace frozen generator field count")?
+    else {
+        return Err("invalid namespace frozen generator branches".into());
+    };
+    Ok(FrozenGeneratorFacts {
+        source: IncanType::restore(source)?,
+        item: usize::restore(item)?,
+        statement: usize::restore(statement)?,
+        branches: branches
+            .into_iter()
+            .map(|branch| super::closure_sites::restore_closure_branch(branch, version))
+            .collect::<Result<_, _>>()?,
     })
 }
 
@@ -901,7 +959,7 @@ fn restore_collection_method(
 }
 
 /// Retain the local, field path and exact selection of each formatting site.
-pub(super) fn project_formats(formats: &[FrameFormatFacts]) -> Cell {
+pub(super) fn project_formats(formats: &[FrameFormatFacts], version: NominalFrameVersion) -> Cell {
     Cell::List(
         formats
             .iter()
@@ -911,27 +969,39 @@ pub(super) fn project_formats(formats: &[FrameFormatFacts]) -> Cell {
                     FormatStyle::Debug => 1,
                     FormatStyle::TypeParameterDisplay => 2,
                 };
-                Cell::Tuple(vec![
+                let mut fields = vec![
                     format.local.project(),
                     format.start.project(),
                     style.project(),
                     project_fields(&format.fields),
-                ])
+                ];
+                if version.has_frozen_observations() {
+                    fields.push(super::clone_calls::project_place_steps(&format.indexed, version));
+                }
+                Cell::Tuple(fields)
             })
             .collect(),
     )
 }
 
 /// Read format sites owned by just the enclosing callable or lifted evaluator.
-pub(super) fn restore_formats(value: Cell) -> Result<Vec<FrameFormatFacts>, String> {
+pub(super) fn restore_formats(value: Cell, version: NominalFrameVersion) -> Result<Vec<FrameFormatFacts>, String> {
     let Cell::List(formats) = value else {
         return Err("invalid namespace format list".into());
     };
     formats
         .into_iter()
         .map(|value| {
-            let Cell::Tuple(fields) = value else {
+            let Cell::Tuple(mut fields) = value else {
                 return Err("invalid namespace format row".into());
+            };
+            let indexed = if version.has_frozen_observations() {
+                super::clone_calls::restore_place_steps(
+                    fields.pop().ok_or("missing namespace indexed format projection")?,
+                    version,
+                )?
+            } else {
+                Vec::new()
             };
             let [local, start, style, fields] = fields.try_into().map_err(|_| "invalid namespace format fields")?;
             let style = match usize::restore(style)? {
@@ -940,11 +1010,16 @@ pub(super) fn restore_formats(value: Cell) -> Result<Vec<FrameFormatFacts>, Stri
                 2 => FormatStyle::TypeParameterDisplay,
                 _ => return Err("unknown namespace format style".into()),
             };
+            let fields = restore_fields(fields)?;
+            if !indexed.is_empty() && (!fields.is_empty() || !indexed.iter().any(|step| step.index_input().is_some())) {
+                return Err("invalid namespace indexed format projection".into());
+            }
             Ok(FrameFormatFacts {
                 local: usize::restore(local)?,
                 start: usize::restore(start)?,
                 style,
-                fields: restore_fields(fields)?,
+                fields,
+                indexed,
             })
         })
         .collect()

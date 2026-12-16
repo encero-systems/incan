@@ -1,10 +1,10 @@
 //! Close checked fields read from shared list, slice, and dictionary elements.
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
-use incan_semantics_core::body_ir::{Body, Operand, Place, PlaceElem, Rvalue, Statement, StatementKind};
+use incan_semantics_core::body_ir::{Body, FormatStyle, Operand, Place, PlaceElem, Rvalue, Statement, StatementKind};
 use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedTextInput, CloneReceiverStep, CollectionCallFacts, CollectionCallKind,
-    NativeOperandFacts,
+    FrameFormatFacts, NativeOperandFacts,
 };
 
 use crate::collections::collection_arguments;
@@ -609,12 +609,66 @@ enum IndexedStep {
     Field(PlanType),
 }
 
+/// Declare the same accessors as formatting before the selected element reaches the formatter.
+pub(crate) fn declare_indexed_format(
+    frame: &FrameSelection<'_>,
+    usage: &FrameFormatFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<PlanType, String> {
+    let shared = resolve_with(
+        frame,
+        usage.local,
+        &usage.indexed,
+        intrinsics,
+        crate::display_projections::shared_index_type,
+    )?;
+    if let Some((ty, steps)) = shared
+        && if usage.style == FormatStyle::Debug {
+            crate::formatting::structural_debug_type(&ty)
+        } else {
+            crate::display_projections::structured_display_type(&ty)
+        }
+    {
+        for step in steps {
+            if let IndexedStep::Index(storage, key) = step {
+                crate::frame_projected_aliases::declare_shared_index(
+                    frame, &storage, key, intrinsics, span, externals,
+                )?
+                .ok_or("checked format path has no shared index ABI")?;
+            }
+        }
+        return Ok(ty);
+    }
+    let (ty, steps) =
+        resolve(frame, usage.local, &usage.indexed, intrinsics)?.ok_or("checked format path has no value read")?;
+    for step in steps {
+        if let IndexedStep::Index(storage, key) = step {
+            declare_owned_index(frame, storage, key, intrinsics, span, externals, effects)?;
+        }
+    }
+    Ok(ty)
+}
+
 /// Determine the full layout first so no producer claims an unsupported prefix.
 fn resolve(
     frame: &FrameSelection<'_>,
     slot: usize,
     path: &[CloneReceiverStep],
     intrinsics: &[EnumDeclaration],
+) -> Result<Option<(PlanType, Vec<IndexedStep>)>, String> {
+    resolve_with(frame, slot, path, intrinsics, indexed_element_type)
+}
+
+/// Close the recorded projections using the storage interpretation selected by the consumer.
+fn resolve_with(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    path: &[CloneReceiverStep],
+    intrinsics: &[EnumDeclaration],
+    index: fn(&PlanType) -> Option<PlanType>,
 ) -> Result<Option<(PlanType, Vec<IndexedStep>)>, String> {
     let mut storage = selected_field_type(frame, slot, &[], intrinsics)?;
     let mut steps = Vec::new();
@@ -625,7 +679,7 @@ fn resolve(
             }
             CloneReceiverStep::Index(_) | CloneReceiverStep::LiteralIndex(_) => {
                 let key = step.index_input().ok_or("checked projection lost its index")?;
-                let Some(element) = indexed_element_type(&storage) else {
+                let Some(element) = index(&storage) else {
                     return Ok(None);
                 };
                 steps.push(IndexedStep::Index(storage, key));
@@ -646,12 +700,20 @@ fn resolve(
 /// Select the value a checked index produces, including frozen materialization before a subsequent index.
 pub(crate) fn indexed_element_type(storage: &PlanType) -> Option<PlanType> {
     match storage {
-        PlanType::FrozenCollection(name, _) if name == "FrozenList" => {
-            let snapshot = crate::list_iteration::frozen_list_snapshot_type(storage).ok()?;
+        PlanType::FrozenCollection(name, fields) | PlanType::FrozenCollectionRef(name, fields)
+            if name == "FrozenList" =>
+        {
+            let snapshot = crate::list_iteration::frozen_list_snapshot_type(&PlanType::FrozenCollection(
+                name.clone(),
+                fields.clone(),
+            ))
+            .ok()?;
             let (leaf, depth) = crate::lists::list_shape(&snapshot)?;
             return Some(crate::frozen_plan::frozen_read_type(&list_element(&leaf, depth)));
         }
-        PlanType::FrozenCollection(name, fields) if name == "FrozenDict" => {
+        PlanType::FrozenCollection(name, fields) | PlanType::FrozenCollectionRef(name, fields)
+            if name == "FrozenDict" =>
+        {
             return fields.get(1).map(crate::frozen_plan::frozen_read_type);
         }
         PlanType::FrozenBytes => return Some(PlanType::U8),

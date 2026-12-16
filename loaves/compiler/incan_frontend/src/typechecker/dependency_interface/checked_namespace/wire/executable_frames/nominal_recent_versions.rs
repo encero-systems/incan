@@ -12,6 +12,21 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
     use internal_models_native::namespace_nominal_records::CheckedLiteralEntry;
     use internal_models_native::namespace_nominal_records::{CallableArgumentFacts, CheckedOperandAccess};
     if frames.iter().any(|frame| {
+        frame.demands.formats.iter().any(|format| !format.indexed.is_empty())
+            || frame
+                .demands
+                .closures
+                .iter()
+                .any(|closure| closure.formats.iter().any(|format| !format.indexed.is_empty()))
+            || frame.demands.collection_calls.iter().any(|call| {
+                matches!(&call.kind, CollectionCallKind::FrozenGenerator(_))
+                    || matches!(&call.kind, CollectionCallKind::SpreadLiteral { entries, .. }
+                    if entries.iter().any(|entry| matches!(entry, CheckedLiteralEntry::FrozenSetSpread(_))))
+            })
+    }) {
+        return Some(NominalFrameVersion::FrozenObservations);
+    }
+    if frames.iter().any(|frame| {
         frame
             .demands
             .static_collections

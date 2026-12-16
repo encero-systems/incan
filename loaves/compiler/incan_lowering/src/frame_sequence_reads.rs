@@ -89,7 +89,9 @@ pub(crate) fn visit_sequence_reads(
                     style: FormatStyle::Display,
                 } = part
                 {
-                    visit(operand, false);
+                    if crate::frame_format_uses::checked_frozen_format_path(body, operand).is_none() {
+                        visit(operand, false);
+                    }
                 }
             }
         }
@@ -400,7 +402,22 @@ pub(crate) fn declare_frozen_dictionary_index(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<NativeCallee>,
 ) -> Result<Option<PlanType>, String> {
-    use crate::frozen_key_probes::{FrozenDictionaryProbe, frozen_dictionary_declaration};
+    use crate::frozen_key_probes::{
+        FrozenDictionaryProbe, frozen_dictionary_declaration, frozen_dictionary_predicate_declaration,
+    };
+
+    if let Some(declaration) = frozen_dictionary_predicate_declaration(storage, FrozenDictionaryProbe::Entry, span)? {
+        let (stored, _) = crate::explicit_arguments::reference_contract(&declaration.return_type)?;
+        let observed = crate::frozen_plan::frozen_read_type(&stored);
+        externals.push(declaration);
+        if matches!(stored, PlanType::Tuple(_)) {
+            crate::frame_carrier_methods::declare_payload_copy(&stored, span, externals)?;
+        } else {
+            crate::frame_clone_receiver::declare_copy(frame, &stored, span, externals, effects)?;
+        }
+        crate::frozen_plan::declare_frozen_read(&stored, &observed, span, externals, effects);
+        return Ok(Some(observed));
+    }
 
     let Some(declaration) = frozen_dictionary_declaration(storage, FrozenDictionaryProbe::Entry, span) else {
         return Ok(None);
@@ -442,6 +459,10 @@ pub(crate) fn declare_frozen_list_index(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<NativeCallee>,
 ) -> Result<PlanType, String> {
+    let storage = match storage {
+        PlanType::FrozenCollectionRef(name, elements) => PlanType::FrozenCollection(name, elements),
+        owned => owned,
+    };
     let snapshot = crate::list_iteration::frozen_list_snapshot_declaration(storage, span)?;
     let vector = snapshot.return_type.clone();
     externals.push(snapshot);
@@ -470,6 +491,7 @@ pub(crate) fn sequence_value_storage(
             externals.push(crate::frame_text_reads::copy_frozen_bytes_declaration(span));
             PlanType::List(ListLeaf::U8, 1)
         }
+        PlanType::FrozenCollectionRef(name, arguments) => PlanType::FrozenCollection(name, arguments),
         other => other,
     }
 }

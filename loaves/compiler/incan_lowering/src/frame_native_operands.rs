@@ -327,6 +327,10 @@ fn declare_direct_operand(
     }
     let payload = boundary_payload_type(&source, expected, intrinsics);
     let expected = payload.as_ref().unwrap_or(expected);
+    if source == PlanType::FrozenStr && *expected == PlanType::StrRef && input.access == CheckedOperandAccess::Direct {
+        externals.push(crate::operand_borrows::frozen_string_slice_declaration(span));
+        return Ok(());
+    }
     if matches!(expected, PlanType::Tuple(_)) {
         let copied = match &source {
             PlanType::Tuple(_) if clone => Some(source.clone()),

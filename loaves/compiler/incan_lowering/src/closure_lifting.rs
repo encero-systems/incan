@@ -582,6 +582,7 @@ fn lift_closure(
         if !function.name.starts_with("__incan_generator_step_")
             && !lifted.guarded_methods.contains(&function.name)
             && !is_dictionary_key_formatter(&lifted.name, &function)
+            && !crate::frozen_key_probes::is_frozen_key_predicate(&lifted.name, &function)
         {
             return Err("unsupported Body IR closure nested in a closure".into());
         }
@@ -1044,11 +1045,7 @@ pub fn lower_later_clause(
 
 /// Identify a generated step by its checked position within the enclosing native frame.
 fn generator_step_name(builder: &Builder) -> String {
-    format!(
-        "__incan_generator_step_{}{}",
-        builder.name,
-        builder.helper_site_suffix()
-    )
+    crate::frame_frozen_generators::step_name(&builder.name, &builder.helper_site_suffix())
 }
 
 /// Snapshot a list, set or zip source per item, or move a generator the step built.

@@ -443,21 +443,53 @@ pub fn generator_runtime_call(
     output: Place,
     span: &SourceSpan,
 ) {
-    let path = format!("incan_native_runtime::{name}");
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: vec![element.clone()],
+    let declaration = ExternalFunction {
+        path: format!("incan_native_runtime::{name}"),
+        type_arguments: vec![element],
         parameters,
         return_type: result,
         span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path, vec![element]),
-        operands,
-        output,
-        span,
-    );
+    };
+    emit_generator_declaration(builder, declaration, operands, output);
+}
+
+/// Emit one generator operation into its selected result storage, leaving ownership to the cursor.
+pub(crate) fn emit_generator_declaration(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    operands: Vec<Operand>,
+    output: Place,
+) {
+    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+    let span = declaration.span.clone();
+    builder.externals.push(declaration);
+    terminate_call(builder, callee, operands, output, &span);
+}
+
+/// Select the allocation, poll and item read used by an ordinary lazy generator cursor.
+pub(crate) fn generator_poll_declarations(leaf: &ListLeaf, depth: i64, span: &SourceSpan) -> [ExternalFunction; 3] {
+    let element = generator_element(leaf, depth);
+    let buffer = PlanType::ListMutRef(leaf.clone(), depth + 1);
+    let declaration = |path: &str, parameters, return_type| ExternalFunction {
+        path: path.into(),
+        type_arguments: vec![element.clone()],
+        parameters,
+        return_type,
+        span: span.clone(),
+    };
+    [
+        declaration(
+            "incan_native_runtime::empty_list",
+            Vec::new(),
+            PlanType::List(leaf.clone(), depth + 1),
+        ),
+        declaration(
+            "incan_native_runtime::poll_generator",
+            vec![PlanType::GeneratorMutRef(leaf.clone(), depth), buffer.clone()],
+            PlanType::Bool,
+        ),
+        declaration("incan_native_runtime::pop_list", vec![buffer], element.clone()),
+    ]
 }
 
 /// Poll one lazy item, branching to the existing loop exit on exhaustion without replaying the prefix.
@@ -468,19 +500,9 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
     let Some((leaf, depth)) = generator_shape(&builder.locals[table_position(receiver.local)].ty) else {
         return Err("unsupported Body IR generator poll receiver".into());
     };
-    let element = generator_element(&leaf, depth);
-    let storage_type = PlanType::List(leaf.clone(), depth + 1);
-    let storage = temporary(builder, storage_type.clone(), span);
-    generator_runtime_call(
-        builder,
-        "empty_list",
-        element.clone(),
-        Vec::new(),
-        storage_type,
-        Vec::new(),
-        storage.clone(),
-        span,
-    );
+    let [allocate, poll, read] = generator_poll_declarations(&leaf, depth, span);
+    let storage = temporary(builder, allocate.return_type.clone(), span);
+    emit_generator_declaration(builder, allocate, Vec::new(), storage.clone());
     builder.owned.push(storage.local);
     let buffer_type = PlanType::ListMutRef(leaf.clone(), depth + 1);
     let item_reference = temporary(builder, buffer_type.clone(), span);
@@ -491,15 +513,11 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
     ));
     let reference = generator_reference(builder, receiver, span)?;
     let available = temporary(builder, PlanType::Bool, span);
-    generator_runtime_call(
+    emit_generator_declaration(
         builder,
-        "poll_generator",
-        element.clone(),
-        vec![PlanType::GeneratorMutRef(leaf, depth), buffer_type.clone()],
-        PlanType::Bool,
+        poll,
         vec![reference, read_place(item_reference, true, span)],
         available.clone(),
-        span,
     );
     let exhausted = builder.new_block(span);
     let selected = builder.new_block(span);
@@ -522,17 +540,14 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
         RvalueKind::MutBorrow(storage.clone()),
         span,
     ));
-    generator_runtime_call(
+    let owns_item = read.return_type == PlanType::String || depth > 0;
+    emit_generator_declaration(
         builder,
-        "pop_list",
-        element.clone(),
-        vec![buffer_type],
-        element.clone(),
+        read,
         vec![read_place(final_reference, true, span)],
         output.clone(),
-        span,
     );
-    if element == PlanType::String || depth > 0 {
+    if owns_item {
         builder.owned.push(output.local);
     }
     drop_owned(builder, storage.local, span);

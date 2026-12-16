@@ -29,7 +29,7 @@ pub(crate) fn native_call(
     if let Some(call) = crate::frame_float_methods::checked_call(body, callee, args, start) {
         return Some(call);
     }
-    if let Some(probe) = crate::frozen_key_probes::checked_frozen_text_probe(body, callee, args, start) {
+    if let Some(probe) = crate::frozen_key_probes::checked_frozen_probe(body, callee, args, start) {
         return Some(probe);
     }
     if matches!(

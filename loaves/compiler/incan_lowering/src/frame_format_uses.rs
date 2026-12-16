@@ -1,6 +1,7 @@
 //! Select injected formatting helpers from checked source storage.
 
 use incan_lang::lang::derives::DeriveId;
+use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_mir_plan_native::{
     CalleeKind, Carrier, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, carrier_position, is_carrier_index,
 };
@@ -9,7 +10,7 @@ use incan_semantics_core::body_ir::{
     Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType, SymbolOrigin};
-use internal_models_native::namespace_nominal_records::FrameFormatFacts;
+use internal_models_native::namespace_nominal_records::{CloneReceiverStep, FrameFormatFacts};
 
 use crate::decls::{has_derive, library_enum_item, library_item};
 use crate::frame_collection_uses::{checked_collection_fields, selected_field_type};
@@ -25,6 +26,16 @@ pub(crate) fn visit_format_uses(body: &Body, statement: &Statement, mut retain: 
         let Some(local) = read.place.local_id().map(|local| local.index()) else {
             return;
         };
+        if let Some(indexed) = checked_frozen_format_path(body, operand) {
+            retain(FrameFormatFacts {
+                local,
+                fields: Vec::new(),
+                indexed,
+                style,
+                start: statement.span.start,
+            });
+            return;
+        }
         if style == FormatStyle::Display
             && read.place.projection.is_empty()
             && matches!(
@@ -48,12 +59,36 @@ pub(crate) fn visit_format_uses(body: &Body, statement: &Statement, mut retain: 
             retain(FrameFormatFacts {
                 local,
                 fields,
+                indexed: Vec::new(),
                 style,
                 start: statement.span.start,
             });
         }
     };
     visit_format_operands(body, statement, &mut observe);
+}
+
+/// Retain the checked indexes and fields of a format operand whose root has immutable collection storage.
+pub(crate) fn checked_frozen_format_path(body: &Body, operand: &Operand) -> Option<Vec<CloneReceiverStep>> {
+    let Operand::Place(read) = operand else { return None };
+    if !read
+        .place
+        .projection
+        .iter()
+        .any(|step| matches!(step, PlaceElem::Index(_)))
+    {
+        return None;
+    }
+    let source = &body.locals.get(read.place.local_id()?.index())?.ty;
+    let source = match source {
+        IncanType::Ref(inner) | IncanType::RefMut(inner) => inner.as_ref(),
+        source => source,
+    };
+    [CollectionTypeId::FrozenList, CollectionTypeId::FrozenDict]
+        .into_iter()
+        .any(|id| source.collection_arguments(id).is_some())
+        .then(|| crate::frame_clone_receiver::checked_projection(&read.place))
+        .flatten()
 }
 
 /// Visit checked display and debug operands in their native evaluation order.
@@ -105,12 +140,17 @@ pub(crate) fn declare_format_use(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<incan_mir_plan_native::Callee>,
 ) -> Result<Option<CalleeKind>, String> {
-    let ty = selected_field_type(frame, usage.local, &usage.fields, intrinsics)?;
+    let ty = if usage.indexed.is_empty() {
+        selected_field_type(frame, usage.local, &usage.fields, intrinsics)?
+    } else {
+        crate::frame_indexed_fields::declare_indexed_format(frame, usage, intrinsics, span, externals, effects)?
+    };
     declare_format_carrier(
         frame,
         ty,
-        !usage.fields.is_empty(),
+        !usage.fields.is_empty() || !usage.indexed.is_empty(),
         usage.style,
         intrinsics,
         span,
@@ -130,6 +170,9 @@ pub(crate) fn declare_format_carrier(
 ) -> Result<Option<CalleeKind>, String> {
     let debug = style == FormatStyle::Debug;
     if debug && crate::formatting::structural_debug_type(&ty) {
+        return crate::formatting::borrowed_format_type(ty).map(|view| Some(CalleeKind::FormatValue(view, true)));
+    }
+    if projected && matches!(ty, PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..)) {
         return crate::formatting::borrowed_format_type(ty).map(|view| Some(CalleeKind::FormatValue(view, true)));
     }
     if !debug && let Some(borrow) = crate::formatting::projected_collection_display(&ty, projected) {

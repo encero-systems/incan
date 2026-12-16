@@ -78,7 +78,7 @@ pub(super) fn project_closure(closure: &ClosureFrameFacts, version: NominalFrame
         ));
     }
     if version.has_selected_effects() {
-        fields.push(collections::project_formats(&closure.formats));
+        fields.push(collections::project_formats(&closure.formats, version));
     }
     if version.has_capture_sources() {
         fields.push(Cell::List(
@@ -109,7 +109,10 @@ pub(super) fn restore_closure(value: Cell, version: NominalFrameVersion) -> Resu
         Vec::new()
     };
     let formats = if version.has_selected_effects() {
-        collections::restore_formats(fields.pop().ok_or("missing namespace closure format use list")?)?
+        collections::restore_formats(
+            fields.pop().ok_or("missing namespace closure format use list")?,
+            version,
+        )?
     } else {
         Vec::new()
     };

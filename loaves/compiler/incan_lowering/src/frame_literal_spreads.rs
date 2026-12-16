@@ -47,6 +47,11 @@ pub(crate) fn checked_typed_literal(body: &Body, statement: &Statement) -> Optio
                 .iter()
                 .map(|item| match item {
                     ArgumentElement::Spread(spread) => {
+                        if *kind == AggregateKind::Set
+                            && let Operand::Constant(Constant::FrozenAggregate(ty, _)) = &spread.source
+                        {
+                            return Some(CheckedLiteralEntry::FrozenSetSpread(ty.clone()));
+                        }
                         Some(CheckedLiteralEntry::Spread(checked_operand(0, &spread.source)))
                     }
                     item => Some(CheckedLiteralEntry::Value(checked_body_operand(
@@ -186,6 +191,23 @@ pub(crate) fn declare_literal(
                 if let Some(source) = source {
                     declare_spread(frame, &output, source, intrinsics, span, externals, effects)?;
                 }
+                continue;
+            }
+            CheckedLiteralEntry::FrozenSetSpread(source) => {
+                let source =
+                    crate::type_parameters::substitute(source, &frame.body.type_parameters, frame.type_arguments)?;
+                let storage = crate::layout_types::native_source_type(
+                    &frame.program.constructors,
+                    &frame.program.nominals,
+                    &frame.program.enums,
+                    frame.unions,
+                    &source,
+                    intrinsics,
+                    frame.file,
+                )?;
+                let snapshot = crate::list_iteration::frozen_list_snapshot_declaration(storage, span)?;
+                let (_, extension) = collection_extension(&output, &snapshot.return_type, span)?;
+                externals.extend([snapshot, extension]);
                 continue;
             }
         };
