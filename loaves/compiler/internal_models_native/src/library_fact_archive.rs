@@ -395,7 +395,12 @@ fn shared_signatures(
         let cell = &payload[emitted_signature_cell(payload)?];
         let mut framed = cell;
         let value = read_frame(&mut framed)?;
-        if framed.is_empty() && value.starts_with(CRUMB_REFERENCE_ROW) && (!use_atlas || cell.len() >= 64) {
+        let shared = if use_atlas {
+            cell.len() >= 64 && crate::library_signature_wire::is_typed(value)
+        } else {
+            value.starts_with(CRUMB_REFERENCE_ROW)
+        };
+        if framed.is_empty() && shared {
             duplicates
                 .entry(cell)
                 .and_modify(|seen| *seen = true)
@@ -686,7 +691,7 @@ fn write_crumb_length(output: &mut impl Write, mut size: u64) -> io::Result<()> 
 }
 
 /// Split the logical address used by the independent baked record store into its archive coordinates.
-fn split_address(key: &str) -> Result<(&str, u64, [u8; 32]), String> {
+pub fn split_address(key: &str) -> Result<(&str, u64, [u8; 32]), String> {
     let mut parts = key.split('/');
     let (Some(kind), Some(index), Some(name), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return Err(format!("invalid library address `{key}`"));

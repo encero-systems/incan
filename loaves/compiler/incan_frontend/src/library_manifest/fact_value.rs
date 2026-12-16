@@ -39,6 +39,10 @@ pub(crate) fn decode_named<T: serde::de::DeserializeOwned>(
     if let Some(kind) = LibraryDeclarationKind::from_name(family) {
         let (identity, row) =
             decode_library_declaration_kind(kind, name, bytes).map_err(LibraryManifestError::Parse)?;
+        if internal_models_native::library_checked_signature::is_typed(&row.signature) {
+            return super::root_signature::read(kind, &row.signature, row.signature_positions.as_deref(), &identity)
+                .map_err(LibraryManifestError::Parse);
+        }
         return super::signature_positions::decode(row.signature, row.signature_positions, &identity)
             .map_err(LibraryManifestError::Parse);
     }
