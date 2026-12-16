@@ -214,7 +214,9 @@ use incan_lang::lang::types::stringlike::StringLikeId;
 use incan_lang::numeric_values::numeric_type_losslessly_widens_to;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
-pub(crate) use dependency_interface::{CheckedCellProjection, callable_projection, install_projection};
+pub(crate) use dependency_interface::{
+    CheckedCellProjection, callable_projection, contract_projection, install_projection,
+};
 pub use dependency_interface::{
     CheckedNamespaceError, CheckedNamespaceInterface, DependencyInterfacePreparationCache, ModuleDependencyInterface,
     ModuleDependencyInterfaceSnapshot, NamespaceCell, NamespaceCrumb, executable_body_value, executable_frames,
