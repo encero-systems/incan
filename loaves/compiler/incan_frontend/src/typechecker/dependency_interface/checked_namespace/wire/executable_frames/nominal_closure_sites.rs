@@ -5,12 +5,15 @@ use internal_models_native::namespace_nominal_records::{
     ClosureCaptureSource, ClosureFrameFacts, ClosureRegion, NominalFrameVersion,
 };
 
+use super::super::read_fields;
 use super::{Cell, Project, collections};
+
+const ORIGINAL_ITEM_FIELD: u64 = 0x6f726967696e;
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, encode_incan_symbol_identity};
 
 /// Publish the checked named read's target and adapter address.
 pub(super) fn project_item(item: &CallableItemFacts, version: NominalFrameVersion) -> Cell {
-    Cell::Tuple(vec![
+    let mut fields = vec![
         encode_incan_symbol_identity(&item.target).project(),
         IncanType::project_list(&item.arguments),
         item.destination.project(),
@@ -22,13 +25,26 @@ pub(super) fn project_item(item: &CallableItemFacts, version: NominalFrameVersio
                 .map(|branch| project_closure_branch(branch, version))
                 .collect(),
         ),
-    ])
+    ];
+    if version.has_decorated_items() {
+        fields.push(Cell::Record(vec![(ORIGINAL_ITEM_FIELD, item.original.project())]));
+    }
+    Cell::Tuple(fields)
 }
 
 /// Admit the named callable and its position without consulting executable statements.
 pub(super) fn restore_item(value: Cell, version: NominalFrameVersion) -> Result<CallableItemFacts, String> {
-    let Cell::Tuple(fields) = value else {
+    let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace callable item".into());
+    };
+    let original = if version.has_decorated_items() {
+        let Some(Cell::Record(role)) = fields.pop() else {
+            return Err("missing namespace callable item role".into());
+        };
+        let [original] = read_fields(role, [ORIGINAL_ITEM_FIELD])?;
+        bool::restore(original)?
+    } else {
+        false
     };
     let [target, arguments, destination, statement, start, Cell::List(branches)]: [_; 6] = fields
         .try_into()
@@ -42,6 +58,7 @@ pub(super) fn restore_item(value: Cell, version: NominalFrameVersion) -> Result<
     }
     Ok(CallableItemFacts {
         target,
+        original,
         arguments: IncanType::restore_list(arguments)?,
         destination: usize::restore(destination)?,
         statement: usize::restore(statement)?,

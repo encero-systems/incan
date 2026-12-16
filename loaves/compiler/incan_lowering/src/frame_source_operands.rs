@@ -1,10 +1,13 @@
 //! Declare operand effects at checked source calls and model construction.
 
+use std::borrow::Cow;
+
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, tuple_element_type};
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentBinding, ArgumentElement, Body, LocalCallableTarget, Place, Rvalue, Statement, StatementKind,
+    AggregateKind, ArgumentBinding, ArgumentElement, Body, LocalCallableTarget, LocalDecl, LocalOrigin, Place, Rvalue,
+    Statement, StatementKind,
 };
-use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
+use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameDemandFacts, NativeCallFacts,
     NativeOperandFacts,
@@ -290,7 +293,7 @@ pub(crate) fn checked_callable_input(
     {
         return None;
     }
-    let identity = local.identity.as_deref()?;
+    let identity = callable_input_identity(body, local)?;
     if !matches!(
         identity.kind,
         SemanticSourceTargetKind::Local | SemanticSourceTargetKind::Parameter
@@ -302,7 +305,7 @@ pub(crate) fn checked_callable_input(
         return None;
     }
     Some(NativeCallFacts {
-        target: identity.clone(),
+        target: identity.into_owned(),
         arguments: Vec::new(),
         receiver: Some(receiver),
         trait_arguments: None,
@@ -313,6 +316,29 @@ pub(crate) fn checked_callable_input(
         native_constructor: false,
         start,
     })
+}
+
+/// Authenticate an owning higher-order call through a compiler temporary by its enclosing declaration and slot.
+/// Named bindings keep their own identity. A temporary carries the checked signature and the recorded receiver slot.
+fn callable_input_identity<'a>(body: &'a Body, local: &'a LocalDecl) -> Option<Cow<'a, CanonicalSymbolId>> {
+    if let Some(identity) = local.identity.as_deref() {
+        return Some(Cow::Borrowed(identity));
+    }
+    let IncanType::Function { params, .. } = local.ty.callable_view_signature() else {
+        return None;
+    };
+    if local.origin != LocalOrigin::Temporary
+        || !params
+            .iter()
+            .any(|input| matches!(input.ty.callable_view_signature(), IncanType::Function { .. }))
+    {
+        return None;
+    }
+    let owner = body.canonical.as_ref()?;
+    Some(Cow::Owned(owner.generated_member(
+        owner.declaration_name.clone(),
+        SemanticSourceTargetKind::Local,
+    )))
 }
 
 /// Settle materialization for the written arguments under the held function's checked input signature.
@@ -331,9 +357,10 @@ pub(crate) fn declare_callable_input(
         .locals
         .get(slot)
         .ok_or("checked callable input lost its local")?;
-    if local.identity.as_deref() != Some(&call.target) {
+    if callable_input_identity(frame.body, local).as_deref() != Some(&call.target) {
         return Err("invalid checked callable input identity".into());
     }
+    stored_items.retain_called_item(slot, call.result);
     let carrier = selected_field_type(frame, slot, &[], intrinsics)?;
     let value = crate::scalar_reads::implicit_scalar_referent(&carrier)?.unwrap_or(&carrier);
     let signature = crate::closures::callable_signature(value)?;

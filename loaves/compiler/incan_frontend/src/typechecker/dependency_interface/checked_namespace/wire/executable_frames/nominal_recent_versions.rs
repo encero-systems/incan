@@ -11,6 +11,12 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
 
     use internal_models_native::namespace_nominal_records::CheckedLiteralEntry;
     use internal_models_native::namespace_nominal_records::{CallableArgumentFacts, CheckedOperandAccess};
+    if frames
+        .iter()
+        .any(|frame| frame.demands.callable_items.iter().any(|item| item.original))
+    {
+        return Some(NominalFrameVersion::DecoratedItems);
+    }
     if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| {
             matches!(

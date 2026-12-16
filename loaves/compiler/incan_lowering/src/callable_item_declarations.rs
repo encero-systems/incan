@@ -46,6 +46,20 @@ pub(crate) fn checked_named_item(
     let IncanType::Function { .. } = owner.locals.get(destination)?.ty.callable_view_signature() else {
         return None;
     };
+    if let Some(target) = &body.original_callable {
+        if !body.stmts.is_empty() || target.kind != SemanticSourceTargetKind::Function {
+            return None;
+        }
+        return Some(CallableItemFacts {
+            target: target.clone(),
+            original: true,
+            arguments: Vec::new(),
+            destination,
+            statement,
+            branches: branches.to_vec(),
+            start: source.span.start,
+        });
+    }
     let [
         Statement {
             kind:
@@ -65,6 +79,7 @@ pub(crate) fn checked_named_item(
     }
     Some(CallableItemFacts {
         target: identity.clone(),
+        original: false,
         arguments: target.type_args.clone(),
         destination,
         statement,
@@ -81,6 +96,7 @@ pub(crate) struct StoredItemUses {
     bound_arguments: BTreeMap<(usize, usize), PlanType>,
     named_materializations: BTreeSet<(usize, i64, i64)>,
     observed_items: BTreeSet<usize>,
+    called_items: BTreeMap<usize, Vec<usize>>,
 }
 
 /// One storage boundary for which the checked input is a whole callable local.
@@ -99,6 +115,12 @@ impl StoredItemUses {
         {
             self.observed_items.insert(slot);
         }
+    }
+
+    /// Keep a named value's actual native item and any result slot its checked invocation initializes.
+    pub(crate) fn retain_called_item(&mut self, receiver: usize, result: Option<usize>) {
+        self.observed_items.insert(receiver);
+        self.called_items.entry(receiver).or_default().extend(result);
     }
 
     /// Keep a checked field's exact erased signature without allocating a declaration for other input kinds.
@@ -184,7 +206,9 @@ impl StoredItemUses {
         let mut repeated_slots = BTreeSet::new();
         let mut slots = BTreeSet::new();
         for item in items {
-            if (self.fields.contains_key(&item.destination) || self.observed_items.contains(&item.destination))
+            if (item.original
+                || self.fields.contains_key(&item.destination)
+                || self.observed_items.contains(&item.destination))
                 && !slots.insert(item.destination)
             {
                 repeated_slots.insert(item.destination);
@@ -203,17 +227,38 @@ impl StoredItemUses {
             } else {
                 Vec::new()
             };
-            let observed = self.observed_items.contains(&item.destination)
+            let observed = (item.original || self.observed_items.contains(&item.destination))
                 && !repeated_slots.contains(&item.destination)
                 && matches!(target, PlanType::FunctionPointer(_));
             if observed || local_view.is_some() || !fields.is_empty() {
                 let selected = match &adapter {
-                    Some(adapter) => Some((adapter.name.clone(), adapter.provides_defaults)),
-                    None => native_item(frame, item)?,
+                    Some(adapter) => Some(SelectedItem {
+                        name: adapter.name.clone(),
+                        has_defaults: adapter.provides_defaults,
+                        signature: callable_signature(target)?,
+                    }),
+                    None => native_item(frame, item, intrinsics)?,
                 };
-                if let Some((name, has_defaults)) = selected {
-                    let actual = callable_signature(target)?;
+                if let Some(SelectedItem {
+                    name,
+                    has_defaults,
+                    signature: actual,
+                }) = selected
+                {
                     if observed {
+                        if let Some(result) = actual.last()
+                            && let Some(destinations) = self.called_items.get(&item.destination)
+                        {
+                            for &destination in destinations {
+                                if let Some(ty) = types.get(destination + 1)
+                                    && crate::callable_calls::retains_callable_result(result, || {
+                                        matches!(ty, PlanType::FunctionPointer(_))
+                                    })
+                                {
+                                    carriers.insert(destination + 1, result.clone());
+                                }
+                            }
+                        }
                         carriers.insert(
                             item.destination + 1,
                             PlanType::FunctionItem(name.clone(), actual.clone()),
@@ -354,13 +399,21 @@ fn owned_signature(ty: &PlanType) -> Option<(&[PlanType], bool)> {
 }
 
 /// Name the same local callback used by function-item lowering, with its checked applied arguments.
-fn native_item(frame: &FrameSelection<'_>, item: &CallableItemFacts) -> Result<Option<(String, bool)>, String> {
+fn native_item(
+    frame: &FrameSelection<'_>,
+    item: &CallableItemFacts,
+    intrinsics: &[EnumDeclaration],
+) -> Result<Option<SelectedItem>, String> {
+    if item.original {
+        return declare_original_item(frame, item, intrinsics).map(Some);
+    }
     let Some(target) = frame.module.body_for_canonical_target(&item.target).or_else(|| {
         let position = frame.program.body_indices.unique(&item.target)?;
         frame.module.bodies.get(position)
     }) else {
         return Ok(None);
     };
+    let template = target;
     let closed;
     let target = if item.arguments.is_empty() {
         target
@@ -370,16 +423,85 @@ fn native_item(frame: &FrameSelection<'_>, item: &CallableItemFacts) -> Result<O
         &closed
     };
     let name = crate::async_::evaluator_name(frame.module, target);
-    let defaults = target
+    let generator = frame.program.recorded.is_generator(template)?;
+    select_item_abi(frame, target, name, generator, intrinsics).map(Some)
+}
+
+/// Resolve an original item from the owning decorator recipe and the current initializer's checked arguments.
+fn declare_original_item(
+    frame: &FrameSelection<'_>,
+    item: &CallableItemFacts,
+    intrinsics: &[EnumDeclaration],
+) -> Result<SelectedItem, String> {
+    use crate::decorator_caches::{DecoratorFrame, validate_binding_policy};
+    use incan_semantics_core::body_ir::DecoratedInitialization;
+
+    let binding = frame
+        .module
+        .decorated_bindings
+        .iter()
+        .find(|binding| binding.original_body.canonical.as_ref() == Some(&item.target))
+        .ok_or("checked original item has no owning decorator")?;
+    validate_binding_policy(binding)?;
+    let template = &binding.original_body;
+    let closed;
+    let target = if binding.initialization == DecoratedInitialization::PerInstantiation {
+        if frame.role != DecoratorFrame::Initializer || frame.body.canonical.as_ref() != Some(&item.target) {
+            return Err("checked original item is outside its closed decorator initializer".into());
+        }
+        closed = crate::type_parameters::instantiate_declaration(template, frame.type_arguments, &[])?;
+        &closed
+    } else {
+        template
+    };
+    let name = crate::function_items::original_item_name(frame.module, target);
+    let generator = frame.program.recorded.is_generator_for_role(
+        template,
+        incan_semantics_core::executable_representation::CheckedBodyRole::OriginalCallable,
+    )?;
+    select_item_abi(frame, target, name, generator, intrinsics)
+}
+
+/// A checked item's physical symbol, signature and permission to omit defaulted inputs.
+struct SelectedItem {
+    name: String,
+    signature: Vec<PlanType>,
+    has_defaults: bool,
+}
+
+/// Select the same source declaration ABI before either a named environment or its call result acquires storage.
+fn select_item_abi(
+    frame: &FrameSelection<'_>,
+    target: &Body,
+    mut name: String,
+    generator: bool,
+    intrinsics: &[EnumDeclaration],
+) -> Result<SelectedItem, String> {
+    let mut signature = crate::function_items::checked_item_abi(&target.params, target, generator, |ty| {
+        crate::layout_types::native_source_type(
+            &frame.program.constructors,
+            &frame.program.nominals,
+            &frame.program.enums,
+            frame.unions,
+            ty,
+            intrinsics,
+            frame.file,
+        )
+    })?;
+    if target.is_async {
+        name.push_str("__incan_future");
+        let output = signature.last_mut().ok_or("checked future item has no result")?;
+        *output = PlanType::Future(vec![output.clone()]);
+    }
+    let has_defaults = target
         .params
         .iter()
         .any(|param| !matches!(param.default, CallableParamDefault::Required));
-    let name = if target.is_async {
-        format!("{name}__incan_future")
-    } else {
-        name
-    };
-    Ok(Some((name, defaults)))
+    Ok(SelectedItem {
+        name,
+        signature,
+        has_defaults,
+    })
 }
 
 /// Native signature and injected operations selected for one contextual named-item adapter.
@@ -404,6 +526,10 @@ impl ItemAdapter {
         span: &SourceSpan,
         externals: &mut Vec<ExternalFunction>,
     ) -> Result<Option<Self>, String> {
+        // The decorator passes the checked original's own signature. Any contextual conversion belongs to its use.
+        if item.original {
+            return Ok(None);
+        }
         let Some(IncanType::Function { params: parameters, .. }) = frame
             .body
             .locals

@@ -485,19 +485,16 @@ pub fn lower_callable_result(
     result_type: PlanType,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let mut owned_closure = false;
-    if matches!(result_type, PlanType::Closure(_) | PlanType::BorrowingClosure(_)) {
-        // The destination's function type takes the returned closure's own boxed representation.
-        if output.projection != incan_mir_plan_native::Projection::Whole {
-            return Err("unsupported Body IR projected closure result".into());
-        }
-        builder.locals[table_position(output.local)].ty = result_type.clone();
-        owned_closure = true;
-    } else if matches!(result_type, PlanType::Model(..))
-        && matches!(place_type(&builder.locals, &output), PlanType::FunctionPointer(_))
-        && output.projection == incan_mir_plan_native::Projection::Whole
+    let owned_closure = matches!(result_type, PlanType::Closure(_) | PlanType::BorrowingClosure(_));
+    let whole = output.projection == incan_mir_plan_native::Projection::Whole;
+    if owned_closure && !whole {
+        return Err("unsupported Body IR projected closure result".into());
+    }
+    if whole
+        && retains_callable_result(&result_type, || {
+            matches!(place_type(&builder.locals, &output), PlanType::FunctionPointer(_))
+        })
     {
-        // The selected body returns the same checked adopter on every path. Keep that carrier in the call temporary.
         builder.locals[table_position(output.local)].ty = result_type.clone();
     }
     if matches!(
@@ -525,6 +522,12 @@ pub fn lower_callable_result(
         terminate_call(builder, callee, operands, output, span);
     }
     Ok(())
+}
+
+/// Whether a whole destination must retain the selected callable's closed result carrier.
+pub(crate) fn retains_callable_result(result: &PlanType, pointer_destination: impl FnOnce() -> bool) -> bool {
+    matches!(result, PlanType::Closure(_) | PlanType::BorrowingClosure(_))
+        || matches!(result, PlanType::Model(..)) && pointer_destination()
 }
 
 /// Select the concrete implementation of a trait associated call after closing its bounded receiver.
