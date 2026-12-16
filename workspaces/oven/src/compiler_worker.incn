@@ -3,6 +3,7 @@ Submit each compilation to an idle driver in the home's pool for its immutable c
 """
 
 from native_job_pool import NativeJobPermit, NativeJobPool, charge_compiler, compiler_job_pool
+from pub::incan_platform.job_tokens import JobFifo
 from rust::std::io import Error as IoError, Write, stderr, stdout
 from rust::std::mem import drop
 from rust::std::os::unix::process import CommandExt
@@ -594,7 +595,7 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
     mut command = Command.new(toolchain.driver)
     set_environment(command, environment)
     pool: NativeJobPool = compiler_job_pool()?
-    pipe = pool.prepare()?
+    pipe: JobFifo = pool.prepare()?
     command.env("MAKEFLAGS", pool.flags()?)
     command.arg("--resident").arg(f"{endpoint.socket}").arg(f"{endpoint.generation}")
     command.arg(f"{endpoint.ready}").arg(f"{endpoint.directory}")
@@ -634,6 +635,7 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
     discard_file(Path(endpoint.ready[:-len(".ready")] + ".waiting"))
     discard_file(readiness_failure(endpoint))
     discard_file(Path(endpoint.ready))
+    _ = pipe
     return started
 
 

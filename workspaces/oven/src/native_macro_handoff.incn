@@ -1,6 +1,7 @@
 """Settle a native handoff under the exact macro reach the lowering worker selected."""
 
 from native_job_pool import NativeJobPermit, NativeJobPool, charge_compiler, compiler_job_pool
+from pub::incan_platform.job_tokens import JobFifo
 from rust::std::env::consts import OS
 from rust::std::fs import File
 from rust::std::io import Read, Seek, SeekFrom, copy as copy_stream
@@ -469,7 +470,7 @@ def launch_worker(
     set_environment(command, environment)
     handoff.diagnostics.configure(outputs, command)?
     pool: NativeJobPool = compiler_job_pool()?
-    pipe = pool.prepare()?
+    pipe: JobFifo = pool.prepare()?
     command.env("MAKEFLAGS", pool.flags()?)
     fifo = pool.fifo()?.0
     grant = CompilerGrant(
@@ -477,6 +478,7 @@ def launch_worker(
     )
     mode = handoff.artifacts.authority.mode
     pid, compiler = start_pipe(command, grant, mode)?
+    _ = pipe
     trace(f"native macro compiler started: pid={pid} unit={handoff.unit} macros={handoff.artifacts.digests}")
     return Ok((pid, compiler, grant))
 

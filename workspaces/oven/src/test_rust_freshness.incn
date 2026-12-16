@@ -15,7 +15,7 @@ from files import read, read_bytes, read_json, remove
 from json_fields import required_text
 from native_driver_facts import retain_binary_pair
 from native_job_pool import NativeJobPool
-from pub::incan_platform.job_tokens import job_fifo_bytes
+from pub::incan_platform.job_tokens import JobFifo
 from intake import ManifestReader
 from invocation_identity import invocation_facts
 from observation import file_digest, load_ledger
@@ -285,7 +285,7 @@ def verify_job_products(unit: JobserverProducts, expected: list[bytes], captured
 
 def pool_balance(pool: NativeJobPool) -> Result[tuple[int, int, int], str]:
     """Cross-check Oven's typed active charges with the pipe's independently reported extent."""
-    fifo = pool.prepare()?
+    fifo: JobFifo = pool.prepare()?
     charges = pool.charges()?
     mut withheld = 0
     mut counted: set[str] = set()
@@ -293,7 +293,7 @@ def pool_balance(pool: NativeJobPool) -> Result[tuple[int, int, int], str]:
         if charge.build not in counted:
             withheld += pool.jobs - charge.jobs
             counted.add(charge.build)
-    return Ok((len(charges), withheld, job_fifo_bytes(fifo)?))
+    return Ok((len(charges), withheld, fifo.available()?))
 
 
 pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_it_links() -> Result[None, str]:
