@@ -23,24 +23,28 @@ pub use source_imports::{
 
 /// A resolved local source module import.
 ///
-/// `file_path` is the concrete source file to read. `path_segments` comes from the source root when the file is in it,
-/// or from the directory that resolved the import for a file outside it. Directory entrypoints are normalized, so
-/// `mod.incn` and `__init__.incn` name their directory. `module_name` is the underscore-joined form of those segments.
+/// `file_path` retains the spelling selected by the import, including source symlinks. Derive `path_segments` from
+/// that spelling relative to the source root or the directory that resolved the import. Directory entrypoints use
+/// their directory's name. `module_name` is the underscore-joined form of those segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceModuleRef {
     pub file_path: PathBuf,
+    /// The physical file used for traversal deduplication and self-import detection.
+    pub physical_path: PathBuf,
     pub module_name: String,
     pub path_segments: Vec<String>,
-    /// Whether `path_segments` was derived from the supplied source root, including through a path alias.
+    /// Whether `path_segments` was derived from the supplied source root.
     pub in_source_root: bool,
 }
 
 impl SourceModuleRef {
-    /// Retain the selected file and whether its logical path is rooted in the source root.
+    /// Retain the selected spelling and its physical file together for later graph consumers.
     fn new(file_path: PathBuf, path_segments: Vec<String>, in_source_root: bool) -> Self {
+        let physical_path = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
         let module_name = path_segments.join("_");
         Self {
             file_path,
+            physical_path,
             module_name,
             path_segments,
             in_source_root,
