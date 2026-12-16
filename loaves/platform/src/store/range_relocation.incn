@@ -17,13 +17,26 @@ const ROW_BYTES: int = 88
 const LOCATOR_BYTES: int = 32
 const DIGEST_OFFSET: int = 48
 const DIRECTORY_BATCH_ROWS: int = 64
+const OFFSET_BYTES: int = 8
+const UNSELECTED: int = 0
+const SELECTED: int = -1
 
 
 model SegmentSelection:
-    """The unique selected offsets of one backing and its replacement offsets after relocation."""
+    """One mapped directory and one selection or replacement offset per physical row."""
 
-    offsets: dict[int, int] = {}
+    cursor: EvacuationCursor
+    offsets: list[int]
+    count: int = 0
     replacement: str = ""
+
+    pub def mark(mut self, name: str, offset: int) -> Result[None, StoreError]:
+        """Mark one row regardless of how many index leaves select it."""
+        position = directory_position(self.cursor, name, offset)?
+        if self.offsets[position] == UNSELECTED:
+            self.offsets[position] = SELECTED
+            self.count += 1
+        return Ok(None)
 
 
 pub class FrameRelocation:
@@ -42,13 +55,16 @@ pub class FrameRelocation:
         """Record one distinct framed address. Managed shared payloads have no internal dead ranges."""
         if location.is_shared():
             return Ok(None)
-        name = location.segment
-        if name not in self.segments:
-            self.work.reserve(inventory_bytes(name), "segment selection")?
-            self.segments[name] = SegmentSelection()
-        if location.offset not in self.segments[name].offsets:
-            self.work.reserve(64, "selected segment offset")?
-            self.segments[name].offsets[location.offset] = 0
+        if location.segment not in self.segments:
+            self.open_selection(location.segment)?
+        return self.segments[location.segment].mark(location.segment, location.offset)
+
+    def open_selection(mut self, name: str) -> Result[None, StoreError]:
+        """Reserve the compact offset table before opening selections for this segment."""
+        cursor = EvacuationCursor.open(self.root, name)?
+        rows = cursor.rows()
+        self.work.reserve(selection_bytes(name, rows), "segment selection")?
+        self.segments[name] = SegmentSelection(cursor=cursor, offsets=list.repeat(UNSELECTED, rows))
         return Ok(None)
 
     pub def install(mut self, staging: Path) -> Result[bool, StoreError]:
@@ -58,42 +74,46 @@ pub class FrameRelocation:
             mut segment = match HashMap.remove(self.segments, name):
                 None => return Err(invalid_segment(name, "selection was not recorded"))
                 Some(found) => found
-            segment.replacement = self.copy(name, segment.offsets, staging)?
+            segment.replacement = self.copy(name, segment, staging)?
             if segment.replacement != "":
                 self.segments[name] = segment
                 changed = true
             else:
-                self.work.release(inventory_bytes(name) + 64 * len(segment.offsets))?
+                self.work.release(selection_bytes(name, segment.cursor.rows()))?
         return Ok(changed)
 
-    pub def location(self, original: Location) -> Location:
+    pub def replaces(self, location: Location) -> bool:
+        """Check whether the indexed backing moved without opening its row."""
+        return not location.is_shared() and location.segment in self.segments
+
+    pub def location(self, original: Location) -> Result[Location, StoreError]:
         """Keep the original authenticated key-frame digest, length and kind at its new coordinates."""
-        if original.segment in self.segments:
+        if self.replaces(original):
             let selected: Borrowed[SegmentSelection] = self.segments[original.segment]
-            if let Some(offset) = selected.offsets.get(original.offset):
-                mut moved = original.clone()
-                moved.segment = selected.replacement
-                moved.offset = offset
-                return moved
-        return original
+            position = directory_position(selected.cursor, original.segment, original.offset)?
+            offset = selected.offsets[position]
+            if offset <= UNSELECTED:
+                return Err(invalid_segment(original.segment, "an indexed row was not moved"))
+            mut moved = original.clone()
+            moved.segment = selected.replacement
+            moved.offset = offset
+            return Ok(moved)
+        return Ok(original)
 
     pub def has_replacements(self) -> bool:
         """Report whether any segment needs a new address in its referring leaves."""
         return len(self.segments) > 0
 
-    def copy(self, name: str, mut selected: dict[int, int], staging: Path) -> Result[str, StoreError]:
+    def copy(self, name: str, mut selected: SegmentSelection, staging: Path) -> Result[str, StoreError]:
         """Copy the original frames in directory order, keeping the index's mapping cardinality."""
-        cursor = EvacuationCursor.open(self.root, name)?
-        if len(selected) == cursor.rows():
+        if selected.count == selected.cursor.rows():
             return Ok("")
-        if len(selected) > cursor.rows():
-            return Err(invalid_segment(name, "more selected offsets than directory rows"))
         buffer = min([1048576, self.work.remaining() // 8])
-        charge = buffer + DIRECTORY_BATCH_ROWS * ROW_BYTES * 3 + len(selected) * 40
+        charge = buffer + DIRECTORY_BATCH_ROWS * ROW_BYTES * 3 + selected.count * 40
         self.work.reserve(charge, "segment relocation")?
         parts = staging.joinpath("frame-directory")
         ensure_directory(parts)?
-        mut data = selected_frames(cursor, name, selected, parts)?
+        mut data = selected_frames(name, selected, parts)?
         data.buffer_bytes = buffer.saturating_resize[usize]()
         installed = install_segment(self.root, staging.joinpath("delta.seg"), data)?
         publication_boundary("segment-installed")
@@ -101,23 +121,46 @@ pub class FrameRelocation:
         return Ok(installed)
 
 
-def selected_frames(
-    cursor: EvacuationCursor, name: str, mut selected: dict[int, int], parts: Path,
-) -> Result[SegmentData, StoreError]:
+def selection_bytes(name: str, rows: int) -> int:
+    """Charge the mapped directory handle and one fixed-width offset per directory row."""
+    return inventory_bytes(name) + rows * OFFSET_BYTES
+
+
+def directory_position(cursor: EvacuationCursor, name: str, offset: int) -> Result[int, StoreError]:
+    """Resolve the selected physical offset against the ordered directory without copying it."""
+    mut first = 0
+    mut end = cursor.rows()
+    while first < end:
+        middle = first + (end - first) // 2
+        found = row_number(cursor.row(middle)?, LOCATOR_BYTES, name)?
+        if found == offset:
+            return Ok(middle)
+        if found < offset:
+            first = middle + 1
+        else:
+            end = middle
+    return Err(invalid_segment(name, "an indexed offset does not name a directory row"))
+
+
+def selected_frames(name: str, mut selected: SegmentSelection, parts: Path) -> Result[SegmentData, StoreError]:
     """Reuse the directory's key locator, digest and kind, and stream the exact frame bytes into the replacement."""
     mut directory: list[u8] = []
     append_bytes(directory, b"INCSEG\x00\x03")
-    write_number(directory, len(selected), name)?
+    write_number(directory, selected.count, name)?
     mut ranges: list[tuple[int, int]] = []
     mut batch = 0
-    mut offset = HEADER_BYTES + ROW_BYTES * len(selected)
-    for position in range(cursor.rows()):
-        row = cursor.row(position)?
+    mut offset = HEADER_BYTES + ROW_BYTES * selected.count
+    mut previous = UNSELECTED
+    for position in range(selected.cursor.rows()):
+        row = selected.cursor.row(position)?
         old = row_number(row, LOCATOR_BYTES, name)?
-        if old not in selected:
+        if old <= previous:
+            return Err(invalid_segment(name, "frame offsets are not strictly ordered"))
+        previous = old
+        if selected.offsets[position] == UNSELECTED:
             continue
         length = row_number(row, LOCATOR_BYTES + 8, name)?
-        frame = cursor.extent(old, length)?
+        frame = selected.cursor.extent(old, length)?
         tail = required(row.slice(DIGEST_OFFSET, ROW_BYTES - DIGEST_OFFSET), name)?
         digest = required(tail.slice(0, 32), name)?.to_bytes()
         if view_digest(frame) != digest:
@@ -126,21 +169,21 @@ def selected_frames(
         write_number(directory, offset, name)?
         write_number(directory, length, name)?
         append_bytes(directory, tail.to_bytes())
-        selected[old] = offset
+        selected.offsets[position] = offset
         ranges.append((old, length))
         offset += length
         if len(ranges) % DIRECTORY_BATCH_ROWS == 0:
             write_directory_part(parts.joinpath(str(batch)), directory)?
             directory = []
             batch += 1
-    if len(ranges) != len(selected):
+    if len(ranges) != selected.count:
         return Err(invalid_segment(name, "an indexed offset does not name a directory row"))
     if len(directory) > 0:
         write_directory_part(parts.joinpath(str(batch)), directory)?
         batch += 1
     return Ok(SegmentData(
         directory=b"", frames=[], length=offset, parts=Some((parts, batch)),
-        ranges=Some(SegmentRanges(source=cursor.mapping(), coordinates=ranges)),
+        ranges=Some(SegmentRanges(source=selected.cursor.mapping(), coordinates=ranges)),
     ))
 
 

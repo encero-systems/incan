@@ -225,7 +225,7 @@ pub class Repacking:
         """Check whether an index leaf's backing is one the collector replaced."""
         for entry in page.entries:
             if let Some(location) = entry.location:
-                if self.frames.location(location).segment != location.segment:
+                if self.frames.replaces(location):
                     return true
         return false
 
@@ -236,7 +236,7 @@ pub class Repacking:
         for index in range(len(page.entries)):
             mut entry = page.entries[index].clone()
             if let Some(location) = entry.location:
-                entry.location = Some(self.frames.location(location))
+                entry.location = Some(self.frames.location(location)?)
             elif page.level > 0:
                 entry.child = self.replacement(entry.child, group)?
             updated.entries.append(entry)
