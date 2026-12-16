@@ -12,7 +12,7 @@ from loaf.store.index import (
     Page, encode_page, encode_page_file, installed_reference, pack_path, packed_page, page_digest, page_file, page_path,
     page_working_bytes, read_transient_page,
 )
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StoreIoError, StorePath as Path
 from loaf.store.range_relocation import FrameRelocation
 from loaf.store.segment_data import SegmentData
 from loaf.store.work_budget import WorkBudget, inventory_bytes
@@ -203,7 +203,7 @@ pub class Repacking:
         """Identify edits without staging unaffected fully selected files."""
         if name.startswith("p"):
             path = page_file(self.root, pages[0].1).map_err(index_failure)?
-            size = path.store_stat().map_err((error) => unreadable_failure(path, error))?.length
+            size = path.store_stat().map_err((error) => pack_stat_failure(path, error))?.length
             if used < size:
                 return Ok(true)
         for child in children:
@@ -286,6 +286,13 @@ pub class Repacking:
         charge = page_working_bytes(self.root, reference).map_err(index_failure)?
         self.work.reserve(charge, reference)?
         return Ok((charge, read_transient_page(self.root, reference).map_err(index_failure)?))
+
+
+def pack_stat_failure(path: Path, error: StoreIoError) -> StoreError:
+    """Classify a missing indexed pack from the failed stat itself, preserving every other I/O error."""
+    if error.missing:
+        return failure(StoreFailure.Integrity, path.value, error.message())
+    return io_failure(path, error)
 
 
 def group_of(reference: str) -> str:

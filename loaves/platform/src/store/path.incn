@@ -84,6 +84,7 @@ pub model StoreIoError:
     pub path: str
     pub detail: str
     pub operation: str = "store io"
+    pub missing: bool = false
 
     pub def message(self) -> str:
         """Return an actionable diagnostic naming the failed operation and object."""
@@ -120,7 +121,7 @@ pub model StorePathOps:
     pub write_all: Callable[(StoreContextRef, str, bytes) -> Result[None, str]]
     pub write_segment: Callable[(StoreContextRef, str, SegmentData) -> Result[str, str]]
     pub children: Callable[(StoreContextRef, str, int) -> Result[Option[list[str]], str]]
-    pub length: Callable[(StoreContextRef, str) -> Result[int, str]]
+    pub length: Callable[(StoreContextRef, str) -> Result[int, StoreIoError]]
     pub copy: Callable[(StoreContextRef, str, str) -> Result[None, str]]
     pub set_readonly: Callable[(StoreContextRef, str, bool) -> Result[None, str]]
     pub remove: Callable[(StoreContextRef, str) -> Result[None, str]]
@@ -273,9 +274,7 @@ pub model StorePath:
     pub def store_stat(self) -> Result[StorePathStat, StoreIoError]:
         """Read object metadata and retain only the length the substrate consumes."""
         length = self.operations.length
-        return length(self.context.clone(), self.value)
-            .map((length) => StorePathStat(length=length))
-            .map_err((detail) => self.io_error(detail))
+        return length(self.context.clone(), self.value).map((length) => StorePathStat(length=length))
 
     pub def store_copy(
         self,
