@@ -48,7 +48,10 @@ mod member_metadata;
 mod native_source_docs;
 mod partial_defaults;
 mod public_namespaces;
+mod type_directed;
 mod type_names;
+pub use type_directed::collect_type_directed_api;
+pub(crate) use type_directed::{restore_callable_api, take_callable_api};
 
 pub(crate) use checked_collection::collect_checked_namespace_api;
 pub use checked_collection::{collect_checked_api_alias_metadata, collect_checked_api_metadata};
@@ -93,6 +96,9 @@ pub struct CheckedApiMetadataPackage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<CheckedApiPackageIdentity>,
     pub modules: Vec<CheckedApiMetadata>,
+    /// Type-directed facts independently addressed by their callable slot in the package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callable_api: Vec<crate::library_manifest::CallableApiEntry>,
     /// Materialized public namespace projection consumed at package boundaries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub public_namespaces: Vec<CheckedApiPublicNamespace>,

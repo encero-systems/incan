@@ -107,6 +107,7 @@ fn provider_index_with_identities(
             version: Some(manifest.version.clone()),
         }),
         modules: vec![collect_checked_api_metadata(&provider, &checker, module_path)],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     });
     let record = checker.loaf_install_record(package, &manifest);

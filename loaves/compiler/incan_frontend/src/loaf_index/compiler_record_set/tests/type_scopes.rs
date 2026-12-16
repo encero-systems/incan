@@ -50,6 +50,7 @@ fn reexporting(package: &str, root: &[&str]) -> Result<LibraryManifest, Box<dyn 
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: Vec::new(),
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     let model = "pub model EncodingError:\n    pub detail: str\n";

@@ -35,6 +35,8 @@ pub enum RecordFamily {
     SoftKeyword,
     ContractMetadata,
     Documentation,
+    /// Typed tooling facts about a checked callable declaration.
+    CallableApi,
     /// The executable descriptor executable resolution checks a reached Loaf against.
     ExecutableDescriptor,
     /// Physical authority over a library's executable declaration ranges.
@@ -62,7 +64,7 @@ pub enum RecordFamily {
 
 impl RecordFamily {
     /// Families selected by a published compiler record directory.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Metadata,
         Self::Alias,
         Self::Partial,
@@ -81,6 +83,7 @@ impl RecordFamily {
         Self::SoftKeyword,
         Self::ContractMetadata,
         Self::Documentation,
+        Self::CallableApi,
         Self::ExecutableDescriptor,
         Self::ExecutableRangeSet,
         Self::ExecutableRange,
@@ -115,6 +118,7 @@ impl RecordFamily {
             Self::SoftKeyword => "soft-keyword",
             Self::ContractMetadata => "contract-metadata",
             Self::Documentation => "documentation",
+            Self::CallableApi => "callable-api",
             Self::ExecutableDescriptor => "executable-descriptor",
             Self::ExecutableRangeSet => EXECUTABLE_RANGE_SET,
             Self::ExecutableRange => EXECUTABLE_RANGE,

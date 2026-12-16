@@ -182,6 +182,11 @@ fn shared_schema(family: RecordFamily) -> Result<SharedSchema, String> {
             library_metadata_schema_selector(),
             false,
         ),
+        RecordFamily::CallableApi => (
+            crate::library_callable_api::callable_api_schema_hash()?,
+            crate::library_callable_api::callable_api_schema_selector(),
+            false,
+        ),
         RecordFamily::Documentation => (
             library_documentation_schema_hash()?,
             library_documentation_schema_selector(),

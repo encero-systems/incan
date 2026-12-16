@@ -478,6 +478,7 @@ fn rust_reexport_provider(
             collect_checked_api_metadata(&root_program, &root_checker, root_path.clone()),
             collect_checked_api_metadata(&namespace_program, &namespace_checker, namespace_path.clone()),
         ],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     materialize_checked_api_public_namespaces(&mut api)?;

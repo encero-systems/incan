@@ -51,6 +51,7 @@ pub(super) fn catalog_with(extra: &str) -> Result<LibraryManifest, Box<dyn std::
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: vec![collect_checked_api_metadata(&program, &checker, module.clone())],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     materialize_checked_api_public_namespaces(&mut api)?;
@@ -158,6 +159,7 @@ fn codecs() -> Result<LibraryManifest, Box<dyn std::error::Error>> {
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: Vec::new(),
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     let mut exports = Vec::new();

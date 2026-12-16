@@ -28,6 +28,18 @@ pub(crate) fn registry(arguments: &[String]) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// Return the checked API and its documentation after admitting a published library manifest.
+pub(crate) fn api(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let [path] = arguments else {
+        return Err("usage: incan-rustc-driver --library-api PATH".into());
+    };
+    let manifest = incan_frontend::library_manifest::LibraryManifest::read_documented_from_path(Path::new(path))?;
+    io::stdout().lock().write_all(&manifest.source_metadata_json()?)?;
+    Ok(())
+}
+
 /// Print the actual admitted library, declaration and optional documentation records in COMIC.
 pub(crate) fn facts(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use internal_models_native::library_declaration_rows::{LibraryDeclarationKind, inspect_library_declaration};

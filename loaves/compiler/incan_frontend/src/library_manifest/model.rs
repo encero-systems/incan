@@ -10,6 +10,20 @@ use super::{
     COMPILED_PROVIDER_METADATA_SCHEMA_VERSION, DslSurface, LIBRARY_MANIFEST_FORMAT, RUST_ABI_SCHEMA_VERSION,
     VocabKeywordRegistration, VocabProviderManifest,
 };
+pub use internal_models_native::library_callable_api::{CallableApiExport, ReturnMapping};
+
+/// Type-directed metadata associated with a source callable in the checked API's declaration order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallableApiEntry {
+    /// Position among package functions and methods, in checked declaration order.
+    pub position: usize,
+    /// Source anchor of that slot. Same-name overloads have distinct positions.
+    pub anchor: String,
+    /// Checked type-directed or decorator facts.
+    #[serde(flatten)]
+    pub facts: CallableApiExport,
+}
+
 use crate::api_metadata::CheckedApiMetadataPackage;
 use crate::contract_metadata::ContractMetadataPackage as ModelContractMetadataPackage;
 use crate::library_exports::{

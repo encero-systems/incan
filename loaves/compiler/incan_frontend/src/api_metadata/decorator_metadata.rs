@@ -6,6 +6,19 @@ use super::{
     SafeMetadataValue, Spanned, Statement, TypeChecker, decorator_resolution, source_span, type_ref_from_resolved,
 };
 
+/// Retain the authored callable name separately from the linker identity beside this decorator's signature.
+pub(super) fn record_decorated_name(
+    facts: &mut crate::library_manifest::CallableApiExport,
+    decorators: &[DecoratorMetadata],
+    name: &str,
+    emitted_name: Option<&str>,
+) {
+    if !decorators.is_empty() {
+        facts.source_callable_name = Some(name.to_owned());
+        facts.emitted_name = emitted_name.map(str::to_owned);
+    }
+}
+
 /// Convert source decorators into checked API metadata entries.
 pub(super) fn decorators_metadata(
     decorators: &[Spanned<Decorator>],

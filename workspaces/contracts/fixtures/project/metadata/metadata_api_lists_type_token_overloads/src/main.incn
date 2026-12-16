@@ -1,0 +1,36 @@
+# behavior: Checked API metadata exposes type-directed callables and their declared mappings (#3544)
+# cli-commands:
+#   tools metadata api src/main.incn --format json
+# expect-stdout-contains:
+#   {
+#     "callable_api": [
+#         "anchor": "main::cast",
+#         "source_callable_name": "cast",
+#         "type_token_parameters": [
+#         "return_mappings": [
+#             "source": "Positive"
+# expect-stderr:
+# expect-exit: 0
+
+pub type Positive = newtype int
+
+def keep[F](func: F) -> F:
+    return func
+
+@keep
+pub def cast(target: Type[int]) -> str:
+    return "integer"
+
+pub def cast(target: Type[Positive]) -> Positive:
+    return Positive(1)
+
+pub def mapped[T with int]() -> str:
+    return "integer"
+
+pub def mapped[T with Positive]() -> Positive:
+    return Positive(1)
+
+pub safe_cast = alias cast
+
+def main() -> None:
+    println(safe_cast(int))

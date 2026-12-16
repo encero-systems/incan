@@ -168,3 +168,80 @@ fn sibling_module_overloads_follow_an_import_rename() -> TestResult {
     assert!(result.is_ok(), "{result:?}");
     Ok(())
 }
+
+/// The same overload body and return type are selected by each route to the authoring module.
+#[test]
+fn type_directed_overload_same_across_routes() -> TestResult {
+    use crate::ast::{Declaration, Expr, Statement};
+    use crate::symbols::ResolvedType;
+
+    let producer = r#"pub type Positive = newtype int
+
+pub def cast(target: Type[int]) -> str:
+    return "integer"
+
+pub def cast(target: Type[Positive]) -> Positive:
+    return Positive(1)
+
+pub safe_cast = alias cast
+"#;
+    let original = parse(producer)?;
+    let facade = parse("pub from kinds import cast, safe_cast, Positive\n")?;
+    let directory = tempfile::tempdir()?;
+    let installed = installed(
+        directory.path(),
+        &published_root("typed", producer, LoafIndex::default())?,
+    )?;
+    let index = Arc::new(LoafIndex::new([installed])?);
+    let mut expected = None;
+    for (imports, name) in [
+        ("", "cast"),
+        ("from kinds import cast, Positive\n", "cast"),
+        ("from facade import cast, Positive\n", "cast"),
+        ("from pub::typed import cast, Positive\n", "cast"),
+        ("from pub::typed import safe_cast, Positive\n", "safe_cast"),
+    ] {
+        let local = if imports.is_empty() { producer } else { imports };
+        let program = parse(&format!(
+            "{local}\ndef consume() -> None:\n    {name}(int)\n    {name}(Positive)\n"
+        ))?;
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(index.clone());
+        checker
+            .check_test_program_with_imports(&program, &[("kinds", &original), ("facade", &facade)])
+            .map_err(|errors| format!("{imports}: {errors:?}"))?;
+        let Some(Declaration::Function(consume)) = program.declarations.last().map(|declaration| &declaration.node)
+        else {
+            return Err("missing consumer function".into());
+        };
+        let mut selected = Vec::new();
+        for statement in &consume.body {
+            let Statement::Expr(call) = &statement.node else {
+                return Err("expected consumer call".into());
+            };
+            let Expr::Call(callee, _, _) = &call.node else {
+                return Err("expected overload call".into());
+            };
+            let identity = checker
+                .type_info()
+                .resolved_identity(callee.span)
+                .ok_or("missing selected overload")?;
+            let result = checker
+                .type_info()
+                .expr_type(call.span)
+                .ok_or("missing selected result")?;
+            assert_eq!(identity.declaration_name, "cast", "{imports}");
+            selected.push((identity.declaration_span, matches!(result, ResolvedType::Str)));
+        }
+        assert_eq!(selected.len(), 2, "{imports}");
+        assert!(selected[0].1, "{imports}");
+        assert!(!selected[1].1, "{imports}");
+        assert_ne!(selected[0].0, selected[1].0, "{imports}");
+        if let Some(expected) = &expected {
+            assert_eq!(&selected, expected, "{imports}");
+        } else {
+            expected = Some(selected);
+        }
+    }
+    Ok(())
+}

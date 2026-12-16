@@ -99,7 +99,7 @@ impl TypeChecker {
     /// the type argument itself (RFC 107). Only a name [`Self::generic_bound_target`] classifies as a type qualifies,
     /// so a trait bound keeps its meaning and a type never shadows a trait of the same name. The name resolves the
     /// way a parameter annotation does, aliases expanded, so a builtin, a model and an alias of either agree.
-    pub(super) fn bound_names_a_type(&self, bound: &str) -> Option<ResolvedType> {
+    pub(crate) fn bound_names_a_type(&self, bound: &str) -> Option<ResolvedType> {
         if self.generic_bound_target(bound) != GenericBoundTarget::Type {
             return None;
         }

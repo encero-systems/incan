@@ -14,6 +14,7 @@ fn checked_api_materializes_public_namespace_members_and_children_issue948() -> 
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: vec![index.clone()],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     assert!(checked_api_public_module_paths(&root_only).is_empty());
@@ -26,6 +27,7 @@ fn checked_api_materializes_public_namespace_members_and_children_issue948() -> 
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: vec![index],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
 
@@ -65,6 +67,7 @@ fn checked_api_rejects_duplicate_logical_source_modules_issue948() -> Result<(),
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: vec![first, second],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
 

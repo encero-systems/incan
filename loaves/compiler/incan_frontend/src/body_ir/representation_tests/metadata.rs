@@ -120,6 +120,7 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules,
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     materialize_checked_api_public_namespaces(&mut api)?;

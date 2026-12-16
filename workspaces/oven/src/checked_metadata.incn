@@ -127,6 +127,10 @@ pub def checked_metadata(request: MetadataRequest) -> Result[i32, str]:
     """Print the requested view; a model or registry the package does not hold is refused with the ones it does."""
     if request.view == MetadataView.Model:
         return print_model(request)
+    if request.view == MetadataView.Api and request.path.endswith(".incnlib"):
+        path = Path(request.path)
+        manifest = parse_json(caller_driver(load_toolchain()?, ["--library-api", path.0])?)?
+        return render_api(request, contract_metadata(manifest, path)?, manifest.get("vocab"))
     vocabulary = request.view == MetadataView.Api and request.format == "markdown"
     checked = checked_source(Path(request.path), vocabulary)?
     metadata = checked.metadata
@@ -136,13 +140,18 @@ pub def checked_metadata(request: MetadataRequest) -> Result[i32, str]:
             None =>
                 mut empty: Dict[str, JsonValue] = {}
                 return inspect_registry(request.name, JsonValue.object(empty), checked.unit.loaves)
+    return render_api(request, metadata, checked.registration)
+
+
+def render_api(request: MetadataRequest, metadata: JsonValue, registration: Option[JsonValue]) -> Result[i32, str]:
+    """Render the checked API selected from either source or a published manifest."""
     match metadata.get("api"):
         None => return Err(f"{request.path}: the compiler published no checked API metadata")
         Some(api) =>
             if request.format == "markdown":
                 # The reference ends with its own blank line, as 0.5.1 printed it.
                 mut out = stdout()
-                match out.write_all(api_markdown(api, checked.registration)?.encode("utf-8")):
+                match out.write_all(api_markdown(api, registration)?.encode("utf-8")):
                     Err(error) => return Err(str(error))
                     Ok(_) => pass
             else:

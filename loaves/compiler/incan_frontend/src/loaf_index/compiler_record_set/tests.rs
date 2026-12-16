@@ -86,6 +86,7 @@ fn documented_contract() -> Result<LibraryContractMetadata, Box<dyn std::error::
             schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
             package: None,
             modules: vec![module],
+            callable_api: Vec::new(),
             public_namespaces: Vec::new(),
         }),
         ..LibraryContractMetadata::default()
@@ -143,6 +144,7 @@ fn surfaced_library_for(name: &str, source: &str) -> Result<LibraryManifest, Box
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: vec![module; 200],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     });
     manifest.contract_metadata.executable_representation = Some(ExecutableRepresentationExport {

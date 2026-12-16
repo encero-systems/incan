@@ -497,7 +497,7 @@ binding NAME in FILE: header HEADER, link CAPABILITY("LIBRARY")
 
 ## `incan tools metadata api` and `model`
 
-`incan tools metadata api [PATH] [--format json|markdown]` prints the [checked API metadata](checked_api_metadata.md) of the source or project at `PATH` (default `.`): the `contract_metadata.api` its library manifest would carry, checked as a dependent sees it, without native compilation. `markdown` renders it as a reference: a ``# PACKAGE API`` title, a ``Version: `VERSION` `` line, a ``## Module `PATH` `` section per module and, per declaration, a ``### `NAME` `` heading with its signature in an `incan` code block; a function's docstring follows its signature, and a partial lists its target and presets.
+`incan tools metadata api [PATH] [--format json|markdown]` prints the [checked API metadata](checked_api_metadata.md) of the source, project, or published `.incnlib` manifest at `PATH` (default `.`). A source or project returns the `contract_metadata.api` its library manifest would carry, checked as a dependent sees it, without native compilation. A manifest reads the published API facts and documentation. `markdown` renders it as a reference: a ``# PACKAGE API`` title, a ``Version: `VERSION` `` line, a ``## Module `PATH` `` section per module and, per declaration, a ``### `NAME` `` heading with its signature in an `incan` code block; a function's docstring follows its signature, and a partial lists its target and presets.
 
 A generic function's Markdown signature shows its checked type parameters and bounds. Overloads appear in separate sections, as with `pub def convert[T with Int](value: int) -> int` and `pub def convert[T with Float](value: int) -> float`.
 

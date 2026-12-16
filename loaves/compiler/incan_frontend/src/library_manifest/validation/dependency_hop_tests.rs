@@ -33,6 +33,7 @@ fn published(package: &str, module: &str, source: &str, loaves: LoafIndex) -> Te
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: vec![collect_checked_api_metadata(&program, &checker, path.clone())],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     materialize_api_alias_projections(&mut api.modules);

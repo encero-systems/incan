@@ -351,7 +351,8 @@ impl LibraryManifest {
             >,
         >,
     ) -> Result<CompilerRecordSet, LibraryManifestError> {
-        let (contract_facts, documentation) = self.contract_metadata.split_documentation();
+        let (mut contract_facts, documentation) = self.contract_metadata.split_documentation();
+        let callable_api = crate::api_metadata::take_callable_api(contract_facts.api.as_mut())?;
         let facts = super::declaration_facts::DeclarationFacts::new(self, contract_facts.api.as_ref(), reached);
         let mut records = self.declaration_records(&facts)?;
         append_reachable_records(&mut records, &self.name, &facts)?;
@@ -382,6 +383,7 @@ impl LibraryManifest {
             None => (api_records(self, &contract_facts)?, self.executable_records()?),
         };
         records.extend(api);
+        records.extend(callable_api);
         records.extend(
             documentation
                 .into_iter()
@@ -905,6 +907,11 @@ fn content_member(key: String, family: RecordFamily, value: &[u8]) -> Result<[St
         let (schema, hash) = library_metadata_hash(value, &key, false).map_err(LibraryManifestError::Parse)?;
         return Ok([key, hex::encode(schema), hex::encode(hash)]);
     }
+    if family == RecordFamily::CallableApi {
+        let (schema, hash) = internal_models_native::library_callable_api::callable_api_hash(value)
+            .map_err(LibraryManifestError::Parse)?;
+        return Ok([key, hex::encode(schema), hex::encode(hash)]);
+    }
     if family == RecordFamily::Documentation {
         let (schema, hash) = library_documentation_hash(value, &key).map_err(LibraryManifestError::Parse)?;
         return Ok([key, hex::encode(schema), hex::encode(hash)]);
@@ -920,7 +927,10 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
         content.push(content_member(record.key(), record.family, &record.value)?);
         if matches!(
             record.family,
-            RecordFamily::Documentation | RecordFamily::ExecutableRangeSet | RecordFamily::ExecutableRange
+            RecordFamily::Documentation
+                | RecordFamily::CallableApi
+                | RecordFamily::ExecutableRangeSet
+                | RecordFamily::ExecutableRange
         ) {
             continue;
         }

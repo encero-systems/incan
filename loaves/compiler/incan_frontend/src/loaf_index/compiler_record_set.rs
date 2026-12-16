@@ -146,7 +146,11 @@ impl Projection {
             EXECUTABLE_DESCRIPTOR | PUBLIC_IDENTITIES | RUNTIME_BINDINGS | HEAD | RANGE
         ) || NAMED_FAMILIES.contains(&family);
         match self {
-            Self::Complete => family != DOCUMENTATION && !surface,
+            Self::Complete => {
+                family != DOCUMENTATION
+                    && family != crate::library_manifest::compiler_records::RecordFamily::CallableApi.as_str()
+                    && !surface
+            }
             Self::Execution => matches!(
                 family,
                 "metadata" | "contract-metadata" | "model" | "class" | "trait" | "enum" | "newtype"
@@ -779,6 +783,21 @@ fn decode_manifest(
         contract_metadata
             .restore_documentation(documentation)
             .map_err(|reason| unreadable(dir, name, format!("invalid compiler-record documentation: {reason}")))?;
+    }
+    let callable_api = values(
+        &mut families,
+        crate::library_manifest::compiler_records::RecordFamily::CallableApi.as_str(),
+    );
+    if !callable_api.is_empty() {
+        let api = contract_metadata.api.as_mut().ok_or_else(|| {
+            unreadable(
+                dir,
+                name,
+                "callable API records require checked declarations".to_owned(),
+            )
+        })?;
+        crate::api_metadata::restore_callable_api(api, callable_api.iter().map(|record| record.as_slice()))
+            .map_err(|reason| unreadable(dir, name, format!("invalid callable API records: {reason}")))?;
     }
     let manifest = LibraryManifest {
         name: metadata.name,

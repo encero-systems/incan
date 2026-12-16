@@ -101,8 +101,8 @@ pub(super) fn api_function(
     let mut callable = ApiCallableMetadata {
         result_dependency: export.result_dependency,
         ownership: checked_api_ownership(export.ownership.as_ref(), checker),
-        name: export.name.clone(),
-        anchor: anchor(module_path, &export.name, span),
+        name: function.name.clone(),
+        anchor: anchor(module_path, &function.name, span),
         type_params: type_params(&export.type_params),
         receiver: None,
         params: defaults.project(&signature.params, &export.param_defaults),

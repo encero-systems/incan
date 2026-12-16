@@ -59,8 +59,11 @@ impl TypeChecker {
             self.consumed_iterator_bindings = baseline_consumed_iterator_bindings.clone();
 
             let selected_identity = self.checked_overload_identity(overload);
+            let source_name = selected_identity
+                .as_ref()
+                .map_or(func_name, |identity| identity.declaration_name.as_str());
             let result = self.validate_function_call_with_identity(
-                func_name,
+                source_name,
                 &overload.info,
                 type_args,
                 args,
@@ -73,7 +76,7 @@ impl TypeChecker {
             };
             if let Some(first_error) = diagnostics.first() {
                 rejections.push((
-                    self.overload_candidate_signature(func_name, &overload.info),
+                    self.overload_candidate_signature(source_name, &overload.info),
                     first_error.message.clone(),
                 ));
                 if diagnostics
@@ -102,6 +105,12 @@ impl TypeChecker {
             }
         }
 
+        let source_name = || {
+            overloads
+                .first()
+                .and_then(|candidate| self.checked_overload_identity(candidate))
+                .map_or_else(|| func_name.to_owned(), |identity| identity.declaration_name)
+        };
         match matches.len() {
             1 => {
                 let (selected_identity, result, errors, warnings, type_info, consumed_iterator_bindings) =
@@ -116,6 +125,7 @@ impl TypeChecker {
                 result
             }
             0 => {
+                let source_name = source_name();
                 self.errors = baseline_errors;
                 self.warnings = baseline_warnings;
                 self.type_info = baseline_type_info;
@@ -132,7 +142,7 @@ impl TypeChecker {
                 // then re-validated so its own diagnostics keep their argument-level spans (#1373).
                 if rejections.len() > 1 {
                     self.errors
-                        .push(errors::no_overload_accepts_call(func_name, &rejections, span));
+                        .push(errors::no_overload_accepts_call(&source_name, &rejections, span));
                 }
                 if !scalar_rejections.is_empty() {
                     return ResolvedType::Unknown;
@@ -143,7 +153,7 @@ impl TypeChecker {
                 if let Some(candidate) = shape_match.or_else(|| overloads.first()) {
                     let identity = self.checked_overload_identity(candidate);
                     self.validate_function_call_with_identity(
-                        func_name,
+                        &source_name,
                         &candidate.info,
                         type_args,
                         args,
@@ -156,12 +166,13 @@ impl TypeChecker {
                 }
             }
             _ => {
+                let source_name = source_name();
                 self.errors = baseline_errors;
                 self.warnings = baseline_warnings;
                 self.type_info = baseline_type_info;
                 self.consumed_iterator_bindings = baseline_consumed_iterator_bindings;
                 self.errors.push(CompileError::type_error(
-                    format!("Call to overloaded function '{func_name}' is ambiguous"),
+                    format!("Call to overloaded function '{source_name}' is ambiguous"),
                     span,
                 ));
                 ResolvedType::Unknown

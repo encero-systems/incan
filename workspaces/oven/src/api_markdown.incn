@@ -26,10 +26,7 @@ pub def api_markdown(api: JsonValue, vocabulary: Option[JsonValue]) -> Result[st
     mut output = f"# {title} API\n\n"
     if version != "":
         output += f"Version: `{version}`\n\n"
-    for module in items(api.get("modules"))?:
-        output += f"## Module `{"::".join(texts(module.get("module_path"))?)}`\n\n"
-        for declaration in items(module.get("declarations"))?:
-            output += declaration_markdown(declaration)?
+    output += modules_markdown(api)?
     # 2. Keep the surface and the authored order of each published descriptor list.
     mut grammar = ""
     mut surfaces: list[JsonValue] = []
@@ -46,6 +43,45 @@ pub def api_markdown(api: JsonValue, vocabulary: Option[JsonValue]) -> Result[st
             grammar += scoped_syntax_grammar(descriptor)?
     if grammar != "":
         output += "## Vocabulary\n\n" + grammar + "\n"
+    return Ok(output)
+
+
+def modules_markdown(api: JsonValue) -> Result[str, str]:
+    """Pair each signature with its checked callable facts in declaration order."""
+    mut callable_facts: Dict[int, JsonValue] = {}
+    mut token_overloads: Dict[str, int] = {}
+    mut mapped_overloads: set[str] = set()
+    for entry in items(api.get("callable_api"))?:
+        position = json_result(field(entry, "position").expect_int())?
+        callable_facts[position] = entry
+        anchor = text_or(entry.get("anchor"), "")
+        if len(items(entry.get("type_token_parameters"))?) > 0:
+            token_overloads[anchor] = token_overloads.get(anchor).unwrap_or(0) + 1
+        for mapping in items(entry.get("return_mappings"))?:
+            if text_or(mapping.get("input_type"), "") != text_or(mapping.get("return_type"), ""):
+                mapped_overloads.add(anchor)
+
+    mut position = 0
+    mut output = ""
+    for module in items(api.get("modules"))?:
+        output += f"## Module `{"::".join(texts(module.get("module_path"))?)}`\n\n"
+        for declaration in items(module.get("declarations"))?:
+            if text_or(declaration.get("kind"), "") == "function":
+                facts = callable_facts.get(position)
+                anchor = text_or(field(declaration, "anchor").get("id"), "")
+                show_tokens = token_overloads.get(anchor).unwrap_or(0) > 1
+                output += declaration_markdown(declaration, facts, show_tokens, anchor in mapped_overloads)?
+                position += 1
+            else:
+                output += declaration_markdown(declaration, None, false, false)?
+            for method in items(declaration.get("methods"))?:
+                if let Some(facts) = callable_facts.get(position):
+                    anchor = text_or(facts.get("anchor"), "")
+                    show_tokens = token_overloads.get(anchor).unwrap_or(0) > 1
+                    output += method_type_directed_markdown(
+                        declaration, method, facts, show_tokens, anchor in mapped_overloads,
+                    )?
+                position += 1
     return Ok(output)
 
 
@@ -95,18 +131,25 @@ def grammar_spelling(descriptor: JsonValue) -> Result[str, str]:
     return Ok(" ".join([text_or(descriptor.get("keyword"), "")] + texts(descriptor.get("compound_tokens"))?))
 
 
-def declaration_markdown(declaration: JsonValue) -> Result[str, str]:
+def declaration_markdown(
+    declaration: JsonValue, facts: Option[JsonValue], show_tokens: bool, show_mappings: bool,
+) -> Result[str, str]:
     """One declaration's section; a kind without a signature contributes nothing."""
     kind = text_or(declaration.get("kind"), "")
     name = text_or(declaration.get("name"), "")
     if kind == "function":
+        source_name = match facts:
+            Some(callable) => text_or(callable.get("source_callable_name"), name)
+            None => name
         generics = type_parameters(declaration)?
         returned = authored_type(declaration, "return_surface_type_name", field(declaration, "return_type"))?
-        signature = f"pub def {name}{generics}({parameters(declaration)?}) -> {returned}"
-        mut section = signature_section(name, signature)
+        signature = f"pub def {source_name}{generics}({parameters(declaration)?}) -> {returned}"
+        mut section = signature_section(source_name, signature)
         docstring = text_or(declaration.get("docstring"), "").strip()
         if docstring != "":
             section += f"{docstring}\n\n"
+        if let Some(callable) = facts:
+            section += type_directed_markdown(callable, show_tokens, show_mappings)?
         return Ok(section)
     if kind == "partial":
         target = "::".join(texts(declaration.get("target_path"))?)
@@ -126,6 +169,54 @@ def declaration_markdown(declaration: JsonValue) -> Result[str, str]:
                 return Ok(section)
             return Ok(section + members + "\n")
         None => return Ok("")
+
+
+def type_directed_markdown(facts: JsonValue, show_tokens: bool, show_mappings: bool) -> Result[str, str]:
+    """Annotate token alternatives and nonidentity mapping sets whose signatures benefit from comparison."""
+    mut lines = ""
+    if show_tokens:
+        tokens = texts(facts.get("type_token_parameters"))?
+        if len(tokens) > 0:
+            names = [grammar_code(name) for name in tokens]
+            lines += f"- Type-token parameters: {", ".join(names)}\n"
+    if show_mappings:
+        for mapping in items(facts.get("return_mappings"))?:
+            parameter = text_or(mapping.get("parameter"), "")
+            source = text_or(mapping.get("source"), "")
+            input = grammar_code(text_or(mapping.get("input_type"), ""))
+            result = grammar_code(text_or(mapping.get("return_type"), ""))
+            bound = grammar_code(f"{parameter} with {source}")
+            lines += f"- Return mapping: {input} → {result} (declared by {bound})\n"
+    if lines == "":
+        return Ok("")
+    return Ok(lines + "\n")
+
+
+def method_type_directed_markdown(
+    owner: JsonValue, method: JsonValue, facts: JsonValue, show_tokens: bool, show_mappings: bool,
+) -> Result[str, str]:
+    """Show type-directed methods with the name and signature visible to callers."""
+    tokens = items(facts.get("type_token_parameters"))?
+    mappings = items(facts.get("return_mappings"))?
+    if len(tokens) == 0 and len(mappings) == 0:
+        return Ok("")
+    details = type_directed_markdown(facts, show_tokens, show_mappings)?
+    name = text_or(facts.get("source_callable_name"), text_or(method.get("name"), ""))
+    qualified = f"{text_or(owner.get("name"), "")}.{name}"
+    generics = type_parameters(method)?
+    returned = authored_type(method, "return_surface_type_name", field(method, "return_type"))?
+    mut arguments = parameters(method)?
+    receiver = text_or(method.get("receiver"), "")
+    if receiver in ["Immutable", "Mutable"]:
+        mut receiver_text = "self"
+        if receiver == "Mutable":
+            receiver_text = "mut self"
+        if arguments == "":
+            arguments = receiver_text
+        else:
+            arguments = f"{receiver_text}, {arguments}"
+    signature = f"def {qualified}{generics}({arguments}) -> {returned}"
+    return Ok(signature_section(qualified, signature) + details)
 
 
 def stored_callable_members(declaration: JsonValue) -> Result[str, str]:

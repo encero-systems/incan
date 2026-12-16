@@ -11,6 +11,7 @@ use crate::{lexer, parser, typechecker};
 mod documentation;
 mod public_namespaces;
 mod surface_spellings;
+mod type_directed;
 mod type_names;
 
 /// Validate fixtures whose signatures contain no internal nominals.
@@ -1206,6 +1207,7 @@ fn standard_validation_fixture()
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules,
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     materialize_checked_api_public_namespaces(&mut api)?;

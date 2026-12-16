@@ -171,6 +171,7 @@ fn a_loaf_index_lists_public_modules_with_their_members() -> Result<(), Box<dyn 
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: vec![collect_checked_api_metadata(&declarations, &provider, path.clone())],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     materialize_checked_api_public_namespaces(&mut api)?;

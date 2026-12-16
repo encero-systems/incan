@@ -23,8 +23,9 @@ use crate::unit::UnitDescription;
 use exports::{LibraryReexportResolver, module_key};
 use incan_frontend::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadata, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
-    collect_checked_api_alias_metadata, collect_checked_api_metadata, materialize_api_alias_projections,
-    materialize_checked_api_public_namespaces, present_checked_api_type_names, validate_checked_api_docstrings,
+    collect_checked_api_alias_metadata, collect_checked_api_metadata, collect_type_directed_api,
+    materialize_api_alias_projections, materialize_checked_api_public_namespaces, present_checked_api_type_names,
+    validate_checked_api_docstrings,
 };
 use incan_frontend::ast::{Declaration, ImportKind, Visibility};
 use incan_frontend::contract_metadata::{CanonicalModelBundle, ContractMetadataPackage};
@@ -138,6 +139,9 @@ pub struct PublicationFacts {
     made_private_types: Vec<MadePrivateTypeExport>,
     /// Checked API metadata, one per module.
     api_modules: Vec<CheckedApiMetadata>,
+    /// Type-directed tooling facts addressed by the checked callable's position in the package.
+    callable_api: Vec<incan_frontend::library_manifest::CallableApiEntry>,
+    callable_position: usize,
     /// The `pub from … import` aliases each module declares, under its registry module path.
     alias_modules: Vec<CheckedApiMetadata>,
     /// Checked registries and entries, one per module.
@@ -167,6 +171,8 @@ impl PublicationFacts {
             exports_by_source_module: Vec::new(),
             made_private_types: Vec::new(),
             api_modules: Vec::new(),
+            callable_api: Vec::new(),
+            callable_position: 0,
             alias_modules: Vec::new(),
             registry_modules: Vec::new(),
             provider_operations: BTreeMap::new(),
@@ -223,11 +229,15 @@ impl PublicationFacts {
                 .map(|stem| vec![stem.to_string()])
                 .unwrap_or_else(|| module.path_segments.clone()),
         };
-        self.api_modules.push(collect_checked_api_metadata(
-            &module.ast,
+        let api = collect_checked_api_metadata(&module.ast, checker, module.path_segments.clone());
+        collect_type_directed_api(
+            &api,
+            &exports,
             checker,
-            module.path_segments.clone(),
-        ));
+            &mut self.callable_position,
+            &mut self.callable_api,
+        );
+        self.api_modules.push(api);
         self.alias_modules
             .push(collect_checked_api_alias_metadata(&module.ast, registry_path.clone()));
         self.registry_modules.push(collect_checked_registry_metadata(
@@ -458,6 +468,7 @@ impl PublicationFacts {
                 version: Some(unit.version.clone()),
             }),
             modules: self.api_modules,
+            callable_api: self.callable_api,
             public_namespaces: Vec::new(),
         };
         materialize_checked_api_public_namespaces(&mut api)

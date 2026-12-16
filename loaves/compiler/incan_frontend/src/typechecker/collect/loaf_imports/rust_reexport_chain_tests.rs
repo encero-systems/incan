@@ -83,6 +83,7 @@ pub(super) fn published_module(
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: vec![collect_checked_api_metadata(&program, &checker, path.clone())],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     materialize_api_alias_projections(&mut api.modules);
@@ -115,6 +116,7 @@ pub(super) fn published_root(package: &str, source: &str, loaves: LoafIndex) -> 
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: vec![collect_checked_api_metadata(&program, &checker, path.clone())],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     materialize_api_alias_projections(&mut api.modules);
@@ -367,6 +369,7 @@ fn a_rust_item_a_library_reexports_through_a_second_module_keeps_its_identity() 
             collect_checked_api_metadata(&vendor, &vendor_checker, vec!["vendor".to_owned()]),
             collect_checked_api_metadata(&facade, &facade_checker, vec!["facade".to_owned()]),
         ],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     materialize_api_alias_projections(&mut api.modules);

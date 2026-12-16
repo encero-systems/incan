@@ -69,6 +69,11 @@ impl LibraryManifest {
     pub fn read_from_path(path: &Path) -> Result<Self, LibraryManifestError> {
         crate::loaf_index::read_fact_manifest(path, false)
     }
+
+    /// Read the checked interface and its independently stored callable and documentation facts for display.
+    pub fn read_documented_from_path(path: &Path) -> Result<Self, LibraryManifestError> {
+        crate::loaf_index::read_fact_manifest(path, true)
+    }
 }
 
 impl LibraryExports {

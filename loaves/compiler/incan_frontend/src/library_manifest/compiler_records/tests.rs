@@ -39,6 +39,7 @@ fn manifest(source: &str, version: &str) -> Result<LibraryManifest, String> {
             &checker,
             vec!["prices".to_owned()],
         )],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     });
     manifest.contract_metadata.registry = Some(CheckedRegistryMetadataPackage {
@@ -646,6 +647,7 @@ fn namespaced(source: &str) -> Result<LibraryManifest, String> {
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
         modules: vec![collect_checked_api_metadata(&program, &checker, module.clone())],
+        callable_api: Vec::new(),
         public_namespaces: Vec::new(),
     };
     materialize_checked_api_public_namespaces(&mut api).map_err(|error| error.to_string())?;

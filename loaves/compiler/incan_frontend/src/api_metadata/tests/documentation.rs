@@ -26,6 +26,7 @@ pub model Money:
             schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
             package: None,
             modules: vec![module],
+            callable_api: Vec::new(),
             public_namespaces: Vec::new(),
         }),
         ..LibraryContractMetadata::default()

@@ -28,6 +28,7 @@ pub mod graph_crumb_fields;
 mod hex_text;
 mod incan_debug;
 mod input_fields;
+pub mod library_callable_api;
 pub mod library_declaration_cells;
 pub mod library_declaration_index;
 pub mod library_declaration_rows;

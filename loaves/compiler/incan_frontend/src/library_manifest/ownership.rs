@@ -607,6 +607,7 @@ mod tests {
             schema_version: crate::api_metadata::CHECKED_API_METADATA_SCHEMA_VERSION,
             package: None,
             modules: vec![api],
+            callable_api: Vec::new(),
             public_namespaces: Vec::new(),
         });
         manifest.round_trip_checked_interface()?;
@@ -687,6 +688,7 @@ mod tests {
                 collect_checked_api_metadata(&target_program, &target_checker, target_path.clone()),
                 collect_checked_api_metadata(&facade_program, &facade_checker, facade_path.clone()),
             ],
+            callable_api: Vec::new(),
             public_namespaces: Vec::new(),
         };
         materialize_api_alias_projections(&mut api.modules);
@@ -884,6 +886,7 @@ mod tests {
             schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
             package: None,
             modules: vec![collect_checked_api_metadata(&program, &checker, vec!["views".into()])],
+            callable_api: Vec::new(),
             public_namespaces: Vec::new(),
         };
         materialize_checked_api_public_namespaces(&mut api)?;
