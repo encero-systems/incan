@@ -13,7 +13,7 @@ use incan_lang::interop::{RustImplementedTrait, RustItemKind, RustItemMetadata, 
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration,
 };
-use internal_models_native::library_fact_values::{Metadata, decode_projected, read_embedded, restore_projected};
+use internal_models_native::library_fact_values::{Metadata, decode_projected, restore_projected};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

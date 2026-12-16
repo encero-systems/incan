@@ -144,6 +144,8 @@ fn restore_text(value: &mut Metadata, position: &mut u32, remaining: &mut &[(u32
             *position += 1;
         }
         Metadata::Map(fields) => {
+            // Typed projections can arrive in declaration order, while spelling slots use the serialized key order.
+            fields.sort_unstable_by(|left, right| left.key.cmp(&right.key));
             for field in fields {
                 restore_text(&mut field.value, position, remaining);
             }
