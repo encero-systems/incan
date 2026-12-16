@@ -1,0 +1,173 @@
+"""Place authored ELF compilation units and retarget readers after their debug sections grow."""
+
+from std.io import BytesIO, Endian, _BytesIO
+from pub::incan_platform.error_text import io_result
+from loaf.dwarf_debug_units import LineReference, updated_line_references
+from loaf.dwarf_line_program import LineAnchor, Reader
+from loaf.dwarf_source_attributes import (
+    DebugAttributes, DebugOperand, DebugReference, absolute_debug_references, authored_debug_attributes,
+)
+
+
+const DWARF64: int = 4294967295
+
+
+pub model ElfAttributes:
+    """The authored section data and the exact coordinates of the original units."""
+
+    pub info: bytes
+    pub abbreviations: bytes
+    pub units: list[ElfDebugUnit]
+    pub changed: bool
+
+
+pub model ElfDebugUnit:
+    """One unit's original and new extent and its independently retargetable DIEs."""
+
+    pub original: int
+    pub end: int
+    pub authored: int
+    pub authored_size: int
+    pub dies: Dict[int, int]
+    pub operands: list[DebugOperand]
+    pub rewritten: bool
+    pub abbreviation: int = 0
+    pub absolute: list[DebugReference] = []
+
+
+class AttributeSections:
+    """Retain the original abbreviations and append only regenerated tables to their shared publication."""
+
+    pub info: _BytesIO
+    pub abbreviations: _BytesIO
+    units: list[ElfDebugUnit] = []
+    absolute: list[DebugReference] = []
+    changed: bool = false
+
+    pub def append(
+        mut self, unit: bytes, old: int, authored: Option[DebugAttributes],
+    ) -> Result[None, str]:
+        """Place one contribution and retain its exact address translation."""
+        start = self.info.tell()
+        match authored:
+            None =>
+                _ = io_result(self.info.write_bytes(unit))?
+                self.units.append(ElfDebugUnit(
+                    original=old, end=old + len(unit), authored=start, authored_size=len(unit),
+                    dies={}, operands=[], rewritten=false,
+                ))
+            Some(debug) =>
+                offset = self.abbreviations.tell()
+                _ = io_result(self.abbreviations.write_bytes(debug.abbreviations))?
+                _ = io_result(self.info.write_bytes(debug.info))?
+                self.units.append(ElfDebugUnit(
+                    original=old, end=old + len(unit), authored=start, authored_size=len(debug.info),
+                    dies=debug.dies, operands=debug.operands, rewritten=true, abbreviation=offset,
+                    absolute=debug.absolute,
+                ))
+                write_offset(self.info, start + 6, offset, 4)?
+                _ = io_result(self.info.seek(start + len(debug.info), 0))?
+                for reference in debug.absolute:
+                    self.absolute.append(DebugReference(
+                        field=start + reference.field, target=reference.target, width=reference.width,
+                    ))
+                self.changed = true
+        return Ok(None)
+
+    pub def bind(
+        mut self, original: bytes, abbreviations: bytes, relocatable: bool,
+    ) -> Result[ElfAttributes, str]:
+        """Update cross-unit references when an authored contribution moved another unit."""
+        if self.changed and not relocatable:
+            for unit in self.units:
+                if not unit.rewritten:
+                    references = absolute_debug_references(original[unit.original:unit.end], abbreviations)?
+                    for reference in references:
+                        self.absolute.append(DebugReference(
+                            field=unit.authored + reference.field, target=reference.target, width=reference.width,
+                        ))
+            for reference in self.absolute:
+                target = translated_die(self.units, reference.target)?
+                write_offset(self.info, reference.field, target, reference.width)?
+        return Ok(ElfAttributes(
+            info=self.info.getvalue(), abbreviations=self.abbreviations.getvalue(),
+            units=self.units, changed=self.changed,
+        ))
+
+
+pub def authored_elf_attributes(
+    info: bytes, abbreviations: bytes, references: list[LineReference], line_offsets: Dict[int, int],
+    files: Dict[int, list[str]], positions: Dict[str, list[LineAnchor]], relocatable: bool,
+) -> Result[ElfAttributes, str]:
+    """
+    Rewrite selected DWARF 4 DIEs and their abbreviations without shifting code or referenced strings.
+
+    1. Bind each compilation unit to its selected line program and remap its statement-list offset.
+    2. Place rewritten and retained units and resolve their final offsets.
+    3. Bind cross-unit references only after the complete layout settles.
+    """
+    source = updated_line_references(info, references, line_offsets)?
+    tables = BytesIO(abbreviations)
+    _ = io_result(tables.seek(0, 2))?
+    mut sections = AttributeSections(info=BytesIO(b""), abbreviations=tables)
+    mut offset = 0
+    mut selected = 0
+    while offset < len(source):
+        mut unit = Reader(data=source, offset=offset)
+        length = unit.word(4)?
+        end = offset + length + 4
+        if length == DWARF64 or length < 7 or end > len(source):
+            return Err("invalid ELF debug compilation unit extent")
+        version = unit.word(2)?
+        mut authored: Option[DebugAttributes] = None
+        if selected < len(references) and references[selected].field < end:
+            reference = references[selected]
+            selected += 1
+            if reference.program in files:
+                if version != 4:
+                    return Err("authored ELF attributes require DWARF 4 for the selected source")
+                authored = authored_debug_attributes(
+                    source[offset:end], abbreviations, files[reference.program], positions, true,
+                )?
+        sections.append(source[offset:end], offset, authored)?
+        offset = end
+    return sections.bind(info, abbreviations, relocatable)
+
+
+pub def selected_debug_unit(units: list[ElfDebugUnit], original: int) -> Result[ElfDebugUnit, str]:
+    """Resolve the original unit by its exact containing extent."""
+    mut first = 0
+    mut stop = len(units)
+    while first < stop:
+        middle = first + (stop - first) // 2
+        if units[middle].end <= original:
+            first = middle + 1
+        else:
+            stop = middle
+    if first >= len(units) or original < units[first].original:
+        return Err("ELF debug reference leaves the compilation unit inventory")
+    return Ok(units[first])
+
+
+pub def translated_die(units: list[ElfDebugUnit], original: int) -> Result[int, str]:
+    """Retarget an absolute DIE reference into its rewritten or retained compilation unit."""
+    unit = selected_debug_unit(units, original)?
+    relative = original - unit.original
+    if not unit.rewritten:
+        return Ok(unit.authored + relative)
+    if relative not in unit.dies:
+        return Err("ELF debug reference does not name a retained DIE")
+    return Ok(unit.authored + unit.dies[relative])
+
+
+pub def write_offset(output: _BytesIO, field: int, value: int, width: int) -> Result[None, str]:
+    """Overwrite a debug index field without changing its encoded width."""
+    _ = io_result(output.seek(field, 0))?
+    if width == 8:
+        wide: u64 = value.wrapping_resize()
+        _ = io_result(output.write(wide, Endian.Little))?
+        return Ok(None)
+    if let Some(word) = value.try_resize[u32]():
+        _ = io_result(output.write(word, Endian.Little))?
+        return Ok(None)
+    return Err("ELF debug offset exceeds DWARF32")
