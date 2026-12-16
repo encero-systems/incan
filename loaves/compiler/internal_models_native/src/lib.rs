@@ -40,6 +40,8 @@ pub mod library_metadata;
 pub mod library_name_facts;
 /// Typed storage for independently selected public Loaf namespaces.
 pub mod library_namespace_facts;
+/// Typed native value types in independently selected Rust constants and statics.
+pub mod library_native_constant;
 /// Typed native callable fields in an independently selected Rust declaration.
 pub mod library_native_function;
 pub mod library_runtime_facts;
