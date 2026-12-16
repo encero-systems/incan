@@ -4,20 +4,15 @@ from rust::std::rc import Rc
 from rust::std::sync import Arc
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
-from loaf.store.cell_frames import cell_dictionary, verify_cell_frame
-from loaf.store.cell_layout import CELL_BLOCK_LEN_BYTES, DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, cell_segment_magic
-from loaf.store.codec import segment_magic
+from loaf.store.cell_frames import dictionary_at, verify_cell_frame
+from loaf.store.cell_layout import CELL_BLOCK_LEN_BYTES
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, natural, place_segment, sync_directory, unreadable_failure
 from loaf.store.index import Location, view_digest
 from loaf.store.path import StorePath as Path
 from loaf.store.segment_data import SegmentData, SegmentFrame, Write
+from loaf.store.segment_directory import DirectoryLayout, HEADER_BYTES, read_layout
 from loaf.store.segment_reads import open_segment
-
-const FRAME_OFFSET: int = 32
-const FRAME_LENGTH: int = 40
-const FRAME_DIGEST: int = 48
-
 
 pub def segment_path(root: Path, segment: str) -> Path:
     """Address the original immutable segment named by index locations."""
@@ -87,36 +82,41 @@ pub model EvacuationCursor:
     segment: str
     mapped: Arc[MappedFile]
     count: int
+    pub layout: DirectoryLayout
     pub dictionary: Option[MappedView] = None
 
     @staticmethod
     pub def open(root: Path, segment: str) -> Result[EvacuationCursor, StoreError]:
         """Check the directory extent before selecting any frame."""
         path = segment_path(root, segment)
-        mapped = open_segment(path, 0, DIRECTORY_HEADER_BYTES).map_err((error) => unreadable_failure(path, error))?
+        mapped = open_segment(path, 0, HEADER_BYTES).map_err((error) => unreadable_failure(path, error))?
         let area: Borrowed[MappedFile] = mapped.as_ref()
-        header = require_view(path, area.view(0, DIRECTORY_HEADER_BYTES))?
-        magic = require_view(path, header.slice(0, 8))?
+        header = require_view(path, area.view(0, HEADER_BYTES))?
+        layout = match read_layout(header):
+            Some(found) => found
+            None => return Err(bad_directory(path))
         count = number(path, header, 8)?
-        if count > (area.len() - DIRECTORY_HEADER_BYTES) // DIRECTORY_ROW_BYTES:
+        if count > (area.len() - HEADER_BYTES) // layout.row_bytes:
             return Err(bad_directory(path))
-        version = magic.to_bytes()
         mut dictionary: Option[MappedView] = None
-        if version == cell_segment_magic():
-            first = require_view(path, area.view(DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES))?
-            dictionary = Some(cell_dictionary(path, area, number(path, first, FRAME_OFFSET)?)?)
-        elif version != segment_magic():
-            return Err(bad_directory(path))
-        return Ok(EvacuationCursor(path=path, segment=segment, mapped=mapped, count=count, dictionary=dictionary))
+        if layout.cells:
+            if count == 0:
+                return Err(bad_directory(path))
+            first = require_view(path, area.view(HEADER_BYTES, layout.row_bytes))?
+            offset = number(path, first, layout.locator_bytes)?
+            dictionary = Some(dictionary_at(path, area, offset, HEADER_BYTES + count * layout.row_bytes)?)
+        return Ok(EvacuationCursor(
+            path=path, segment=segment, mapped=mapped, count=count, layout=layout, dictionary=dictionary,
+        ))
 
     pub def at(self, position: int) -> Result[Option[EvacuationFrame], StoreError]:
         """Visit one bounded directory row and present only its frame extent."""
         if position >= self.count:
             return Ok(None)
         row = self.row(position)?
-        offset = number(self.path, row, FRAME_OFFSET)?
-        length = number(self.path, row, FRAME_LENGTH)?
-        digest = hexlify(require_view(self.path, row.slice(FRAME_DIGEST, 32))?.to_bytes())
+        offset = number(self.path, row, self.layout.locator_bytes)?
+        length = number(self.path, row, self.layout.length_at())?
+        digest = hexlify(require_view(self.path, row.slice(self.layout.digest_at(), 32))?.to_bytes())
         frame = self.extent(offset, length)?
         key = extent_key(self.segment, offset, length, digest)
         return Ok(Some(EvacuationFrame(key=key, digest=digest, view=frame)))
@@ -125,8 +125,8 @@ pub model EvacuationCursor:
         """Bound a directory row by the checked count, before interpreting its coordinates."""
         if position < 0 or position >= self.count:
             return Err(bad_directory(self.path))
-        offset = DIRECTORY_HEADER_BYTES + position * DIRECTORY_ROW_BYTES
-        return require_view(self.path, self.mapped.as_ref().view(offset, DIRECTORY_ROW_BYTES))
+        offset = HEADER_BYTES + position * self.layout.row_bytes
+        return require_view(self.path, self.mapped.as_ref().view(offset, self.layout.row_bytes))
 
     pub def rows(self) -> int:
         """Return the number of bounded directory entries."""
@@ -144,7 +144,7 @@ pub model EvacuationCursor:
 
     pub def directory_end(self) -> int:
         """Return the boundary between the directory and its data."""
-        return DIRECTORY_HEADER_BYTES + self.count * DIRECTORY_ROW_BYTES
+        return HEADER_BYTES + self.count * self.layout.row_bytes
 
     pub def cell_block_bytes(self) -> int:
         """Count the dictionary header and bytes that precede all frames in a packed segment."""

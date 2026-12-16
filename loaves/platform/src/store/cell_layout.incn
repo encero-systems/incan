@@ -2,8 +2,6 @@
 
 from std.primitives.views import MappedView
 
-pub const DIRECTORY_HEADER_BYTES: int = 16
-pub const DIRECTORY_ROW_BYTES: int = 88
 pub const CELL_BLOCK_LEN_BYTES: int = 8
 
 
@@ -15,8 +13,3 @@ pub model CellLayout:
 
 
 pub type CellLayoutProjection = Callable[(MappedView) -> Result[CellLayout, str]]
-
-
-pub def cell_segment_magic() -> bytes:
-    """Identify a segment whose directory is followed by a block of shared cells."""
-    return b"INCSEG\x00\x04"

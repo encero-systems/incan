@@ -70,6 +70,7 @@ from loaf.store.files import (
     unreadable_failure,
 )
 from loaf.store.failure_kind import StoreFailure
+pub from loaf.store.formats import check_format, marked_current, store_format
 from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision, frame_prefix
 from loaf.store.cell_frames import read_cell_frame
 pub from loaf.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
@@ -102,12 +103,6 @@ pub from loaf.store.reader_leases import ReaderLease
 from loaf.store.reader_leases import acquire_reader
 from loaf.store.releases import prepare_publication, recover_releases
 
-const FORMAT: str = "incan.segment-store/6"
-const MANAGED_FORMAT: str = "incan.segment-store/7"
-const LEGACY_FORMAT: str = "incan.segment-store/4"
-const LEGACY_MANAGED_FORMAT: str = "incan.segment-store/5"
-# A store written before index packs; this version reads its page files, and its first commit marks it with `FORMAT`.
-const PAGE_FILE_FORMAT: str = "incan.segment-store/3"
 const STORE_ID_LENGTH: int = 32
 pub const HOME_VIEW: str = "home"
 
@@ -402,38 +397,6 @@ pub def current(view: Snapshot) -> Result[Snapshot, StoreError]:
     if text.strip() == f"{view.generation} {view.digest}":
         return Ok(view)
     return snapshot(view.root, view.view)
-
-
-pub def check_format(root: Path) -> Result[None, StoreError]:
-    """Refuse a store written in another format; a store without `FORMAT` has never committed."""
-    marker = root.joinpath("FORMAT")
-    if not marker.is_file():
-        if root.joinpath("CURRENT").is_file():
-            return Err(failure(StoreFailure.Format, marker.value, "a committed store has no format descriptor"))
-        return Ok(None)
-    text = read_text(marker)?
-    version = text.strip()
-    if root.managed_layouts and (version == MANAGED_FORMAT or version == LEGACY_MANAGED_FORMAT):
-        return Ok(None)
-    if version != FORMAT and version != LEGACY_FORMAT and version != PAGE_FILE_FORMAT:
-        return Err(failure(StoreFailure.Format, marker.value, f"unsupported store format {version}"))
-    return Ok(None)
-
-
-pub def marked_current(root: Path) -> Result[bool, StoreError]:
-    """Whether the store's `FORMAT` marker already names this version's format."""
-    marker = root.joinpath("FORMAT")
-    if not marker.is_file():
-        return Ok(false)
-    text = read_text(marker)?
-    return Ok(text.strip() == store_format(root))
-
-
-pub def store_format(root: Path) -> str:
-    """Return the layout profile selected for this placement."""
-    if root.managed_layouts:
-        return MANAGED_FORMAT
-    return FORMAT
 
 
 pub def read_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:

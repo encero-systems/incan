@@ -188,11 +188,11 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
     1. When the version or installed support sources change, select the seed source and build the support helper.
        Publish source-matched providers in a private home and build the driver against them.
     2. When the home's Oven has a different or unavailable source identity, build this tree's Oven using the same
-       provider home as the driver.
+       provider home as the driver. Build the candidate's support reader in that home before either candidate tool
+       publishes any installation records.
     3. Start a candidate home beside the installation, as a release starts its candidate home from its seed, with that
        Oven or the home's own, and install the driver there.
-    4. Rebuild the support crates and standard Loaves with the relinked compiler. When native provider APIs match,
-       the seed helper prepares these inputs before the candidate compiler builds its own support reader.
+    4. Rebuild the support crates and standard Loaves with the relinked compiler and its source-matched support reader.
     5. Pack the candidate's toolchain with the release's own pack, install the archive into the candidate with its
        own install, and build and run one program through the candidate's Oven and compiler.
     6. Commit as a release install does: the candidate's Oven installs the archive into the home and selects their
@@ -237,7 +237,7 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
     outcome = compile_relink(relink, prepared, sysroot, source, started)
     mut candidate_support: Result[Option[Path], str] = Ok(helper)
     build_support_here = relink.install and seed != "" and get_or("INCAN_DRIVER_INSTALL", "1") != "0"
-    if outcome.is_ok() and build_support_here and rebuild_native:
+    if outcome.is_ok() and build_support_here:
         candidate_support = prepare_candidate_support(prepared).map((built) => Some(built))
     if rebuild_native:
         remove_resident_scratch(Path(builder), prepared.home)?
@@ -255,7 +255,6 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
             schema=schema,
             conductor=conductor,
             helper=helper,
-            build_candidate_helper=build_support_here and not rebuild_native,
             compiler_home=compiler_home,
             source_identity=decision.identity,
         )
@@ -409,8 +408,6 @@ pub model InstalledRelink:
     # This tree's Oven, built when the installed Oven could not be kept.
     pub conductor: Option[Path]
     pub helper: Option[Path]
-    # The candidate can build its own helper when the native provider APIs already match.
-    pub build_candidate_helper: bool
     pub compiler_home: Path
     # The source rule and digest that identify the Oven selected for the candidate.
     pub source_identity: Option[JsonValue]
@@ -480,11 +477,7 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
         if building.readmit:
             readmit(building.builder, building.toolchain_home, [])?
         context = standard_context(building)?
-        if relinked.build_candidate_helper:
-            candidate_helper = prepare_candidate_support(context)?
-            complete_registry_supply(context, candidate_helper, target, supply)?
-        else:
-            complete_registry_supply(context, helper, target, supply)?
+        complete_registry_supply(context, helper, target, supply)?
     # 5. The candidate's archive, installed and run in the candidate before anything reaches the home.
     context = standard_context(building)?
     identity = match relinked.source_identity:

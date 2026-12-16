@@ -5,15 +5,16 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedView
 from loaf.store.bytes import append_bytes, append_u64
-from loaf.store.cell_layout import CELL_BLOCK_LEN_BYTES, DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, cell_segment_magic
+from loaf.store.cell_layout import CELL_BLOCK_LEN_BYTES
 from loaf.store.index import CELL_VALUE_OFFSET, Entry, Location
 from loaf.store.files import StoreError, failure
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.segment_data import SegmentData, SegmentFrame
+from loaf.store.segment_directory import (
+    BINARY_LOCATOR_BYTES, COMPACT_ROW_BYTES, HEADER_BYTES, LEGACY_ROW_BYTES, compact_magic, legacy_magic,
+)
 pub from loaf.store.segment_data import Write
 
-const LOCATOR_BYTES: int = 32
-const DIGEST_BYTES: int = 32
 pub const KIND_VALUE: int = 0
 pub const KIND_TOMBSTONE: int = 1
 # Internal index maintenance removes a binding without serializing a frame.
@@ -25,19 +26,14 @@ pub const EXPECT_ABSENT_OR_DAMAGED: int = 2
 pub const EXPECT_REPAIR: int = 3
 
 
-pub def fingerprint(data: bytes) -> str:
-    """The 128-bit locator of `data`, as 32 lowercase hexadecimal digits; never an identity on its own."""
-    return hexlify(sha256.digest(data))[:LOCATOR_BYTES]
-
-
 pub def encode_segment(writes: list[Rc[Write]]) -> Result[bytes, StoreError]:
     """
-    The canonical bytes of a segment holding `writes`, one frame per distinct key and value.
+    The canonical base segment of a portable sealed set, one frame per distinct key and value.
 
     Entries are sorted by locator, full key and frame digest; frames follow the directory in that order. No time,
-    location or process state enters the encoding, so equal writes always give equal bytes.
+    location or process state enters the encoding. Portable identities use the original directory layout.
     """
-    data, _ = encoded_frames(writes)?
+    data, _ = encoded_frames(writes, compact=false)?
     return data.materialize(false).map((output) => output.0).map_err(
         (error) => failure(StoreFailure.Io, "segment", error),
     )
@@ -57,6 +53,7 @@ pub model FrameIndex:
 model SegmentEntry:
     """Directory fields and the input row that supplies a frame's value bytes."""
     position: int
+    locator: bytes
     prefix: bytes
     digest: bytes
     length: int
@@ -64,7 +61,7 @@ model SegmentEntry:
 
 
 pub def encoded_frames(
-    writes: Borrowed[list[Rc[Write]]], cells: list[MappedView] = [], cell_bytes: int = 0,
+    writes: Borrowed[list[Rc[Write]]], cells: list[MappedView] = [], cell_bytes: int = 0, compact: bool = true,
 ) -> Result[tuple[SegmentData, FrameIndex], StoreError]:
     """Index each distinct frame and keep a handle to its payload for the canonical write."""
     mut entries: Dict[str, SegmentEntry] = {}
@@ -80,19 +77,21 @@ pub def encoded_frames(
         digest, logical_length = match write.packed_identity:
             Some((binding, size)) => (binding.clone(), size.clone())
             None => (frame_digest(prefix, write), length)
-        order = fingerprint(key) + "\t" + frame_identity(write.key, digest, write.kind == KIND_TOMBSTONE)
+        locator = sha256.digest(key)[:BINARY_LOCATOR_BYTES]
+        order = hexlify(locator) + "\t" + frame_identity(write.key, digest, write.kind == KIND_TOMBSTONE)
         entries[order] = SegmentEntry(
-            position=position, prefix=prefix, digest=digest, length=length, logical_length=logical_length,
+            position=position, locator=locator, prefix=prefix, digest=digest,
+            length=length, logical_length=logical_length,
         )
 
     ordered = sorted([order for order in entries.keys()])
     mut buffer: list[u8] = []
-    if cell_bytes > 0:
-        append(buffer, cell_segment_magic())
-    else:
-        append(buffer, segment_magic())
+    magic, width = match compact:
+        true => (compact_magic(cell_bytes > 0), COMPACT_ROW_BYTES)
+        false => (legacy_magic(cell_bytes > 0), LEGACY_ROW_BYTES)
+    append(buffer, magic)
     write_u64(buffer, len(ordered))?
-    mut offset = DIRECTORY_HEADER_BYTES + len(ordered) * DIRECTORY_ROW_BYTES
+    mut offset = HEADER_BYTES + len(ordered) * width
     if cell_bytes > 0:
         offset += CELL_BLOCK_LEN_BYTES + cell_bytes
     mut result = FrameIndex(keys=[], offsets=[], lengths=[], digests=[], tombstones=[])
@@ -103,12 +102,17 @@ pub def encoded_frames(
         kind = write.kind
         if offset >= CELL_VALUE_OFFSET:
             return Err(failure(StoreFailure.Format, write.key, "frame offset exceeds supported file range"))
-        append(buffer, order[:LOCATOR_BYTES].encode("utf-8"))
+        if compact:
+            append(buffer, entry.locator)
+        else:
+            append(buffer, order[:BINARY_LOCATOR_BYTES * 2].encode("utf-8"))
         write_u64(buffer, offset)?
         write_u64(buffer, entry.length)?
         append(buffer, entry.digest)
         packed = write.packed_identity is not None
-        append(buffer, entry_tail(kind, packed))
+        buffer.append(directory_kind(kind, packed))
+        if not compact:
+            append(buffer, b"\x00\x00\x00\x00\x00\x00\x00")
         result.keys.append(write.key)
         result.offsets.append(offset)
         result.lengths.append(entry.logical_length)
@@ -179,13 +183,13 @@ pub def frame_digest(prefix: bytes, write: Borrowed[Write]) -> bytes:
     return hasher.finalize_bytes()
 
 
-def entry_tail(kind: int, packed: bool) -> bytes:
-    """The kind byte and the padding that end a directory entry."""
+def directory_kind(kind: int, packed: bool) -> u8:
+    """The single kind byte ending a compact directory row."""
     if kind == KIND_TOMBSTONE:
-        return b"\x01\x00\x00\x00\x00\x00\x00\x00"
+        return 1u8
     if packed:
-        return b"\x02\x00\x00\x00\x00\x00\x00\x00"
-    return b"\x00\x00\x00\x00\x00\x00\x00\x00"
+        return 2u8
+    return 0u8
 
 
 def append(mut buffer: list[u8], data: bytes) -> None:
@@ -212,11 +216,3 @@ pub def leaf_entries(encoded: Borrowed[FrameIndex], segment: str) -> list[Entry]
             )
         result.append(Entry(key=encoded.keys[position], location=Some(location), child=""))
     return result
-
-
-# ---- Transactions ----
-
-
-pub def segment_magic() -> bytes:
-    """Identify a segment whose frames follow the directory directly."""
-    return b"INCSEG\x00\x03"

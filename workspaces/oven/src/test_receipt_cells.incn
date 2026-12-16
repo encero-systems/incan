@@ -11,8 +11,8 @@ from std.encoding.hex import hexlify
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import Lookup, Snapshot, Transaction, begin, commit, delete, get, locate_value, put
 from pub::incan_platform.store.codec import frame_prefix
-from pub::incan_platform.store.cell_layout import DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES
 from pub::incan_platform.store.index import Location
+from pub::incan_platform.store.segment_directory import HEADER_BYTES, read_layout
 from pub::incan_platform.store.segment_reads import SegmentValue
 from pub::internal_models import encode_read_receipt
 from pub::internal_models.records import (
@@ -177,13 +177,16 @@ def receipt_key(encoded: Borrowed[bytes]) -> str:
 def dictionary_length(receipt: Borrowed[SegmentValue]) -> Result[int, str]:
     """Measure the exact dictionary extent retained by the receipt's existing test mapping."""
     backing = receipt.mapping()
-    header = match backing.as_ref().view(0, DIRECTORY_HEADER_BYTES):
+    header = match backing.as_ref().view(0, HEADER_BYTES):
         Some(found) => found
         None => return Err("fixture has no segment directory")
     count = match header.read_u64_le(8):
         Some(found) => int(found)
         None => return Err("fixture has no directory row count")
-    extent = match backing.as_ref().view(DIRECTORY_HEADER_BYTES + count * DIRECTORY_ROW_BYTES, 8):
+    width = match read_layout(header):
+        Some(layout) => layout.row_bytes
+        None => return Err("fixture has an unknown directory version")
+    extent = match backing.as_ref().view(HEADER_BYTES + count * width, 8):
         Some(found) => found
         None => return Err("fixture has no shared cell extent")
     match extent.read_u64_le(0):

@@ -4,13 +4,14 @@ from std.primitives.crumb import Budget
 from std.primitives.crumb.encoding_cursor import EncodingCursor
 from std.primitives.hash import sha256
 from std.primitives.views import MappedFile, MappedView
-from loaf.store.cell_layout import CELL_BLOCK_LEN_BYTES, DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, cell_segment_magic
+from loaf.store.cell_layout import CELL_BLOCK_LEN_BYTES
 from loaf.store.cell_rows import CellValueRow, read_cell_value
 from loaf.store.codec import frame_prefix
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, decode_text, failure, unreadable_failure
 from loaf.store.index import Location
 from loaf.store.path import StorePath
+from loaf.store.segment_directory import HEADER_BYTES, read_layout
 from loaf.store.segment_reads import SegmentValue, open_segment
 
 
@@ -90,16 +91,24 @@ def descriptor_view(path: StorePath, remaining: MappedView) -> Result[MappedView
 
 pub def cell_dictionary(path: StorePath, owner: Borrowed[MappedFile], limit: int) -> Result[MappedView, StoreError]:
     """Find the cell block immediately after the immutable segment's fixed-width directory."""
-    header = require_part(path, owner.view(0, DIRECTORY_HEADER_BYTES))?
-    magic = require_part(path, header.slice(0, 8))?
-    if magic.to_bytes() != cell_segment_magic():
-        return Err(bad_cells(path, "packed frame requires a segment cell block"))
-    count = number(path, header, 8)?
-    if limit < DIRECTORY_HEADER_BYTES + CELL_BLOCK_LEN_BYTES:
+    header = require_part(path, owner.view(0, HEADER_BYTES))?
+    if let Some(layout) = read_layout(header):
+        if layout.cells:
+            count = number(path, header, 8)?
+            if limit < HEADER_BYTES + CELL_BLOCK_LEN_BYTES:
+                return Err(bad_cells(path, "segment cell directory runs past its frames"))
+            if count > (limit - HEADER_BYTES - CELL_BLOCK_LEN_BYTES) // layout.row_bytes:
+                return Err(bad_cells(path, "segment cell directory runs past its frames"))
+            return dictionary_at(path, owner, limit, HEADER_BYTES + count * layout.row_bytes)
+    return Err(bad_cells(path, "packed frame requires a segment cell block"))
+
+
+pub def dictionary_at(
+    path: StorePath, owner: Borrowed[MappedFile], limit: int, length_at: int,
+) -> Result[MappedView, StoreError]:
+    """Read the dictionary after a validated directory and before the first referenced frame."""
+    if length_at > limit - CELL_BLOCK_LEN_BYTES:
         return Err(bad_cells(path, "segment cell directory runs past its frames"))
-    if count > (limit - DIRECTORY_HEADER_BYTES - CELL_BLOCK_LEN_BYTES) // DIRECTORY_ROW_BYTES:
-        return Err(bad_cells(path, "segment cell directory runs past its frames"))
-    length_at = DIRECTORY_HEADER_BYTES + count * DIRECTORY_ROW_BYTES
     length_header = require_part(path, owner.view(length_at, CELL_BLOCK_LEN_BYTES))?
     length = number(path, length_header, 0)?
     offset = length_at + CELL_BLOCK_LEN_BYTES

@@ -4,20 +4,15 @@ from rust::std::collections import HashMap
 from std.primitives.views import MappedView
 from loaf.store import install_segment
 from loaf.store.bytes import append_bytes, append_u64
-from loaf.store.cell_layout import DIRECTORY_HEADER_BYTES as HEADER_BYTES, DIRECTORY_ROW_BYTES as ROW_BYTES
-from loaf.store.cell_layout import cell_segment_magic
-from loaf.store.codec import segment_magic
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, io_failure, publication_boundary
 from loaf.store.index import CELL_VALUE_OFFSET, Location, view_digest
 from loaf.store.path import StorePath as Path
 from loaf.store.relocated_frames import EvacuationCursor
 from loaf.store.segment_data import SegmentData, SegmentRanges
+from loaf.store.segment_directory import COMPACT_ROW_BYTES, DirectoryLayout, HEADER_BYTES, binary_locator, compact_magic
 from loaf.store.work_budget import WorkBudget, inventory_bytes
 
-const LOCATOR_BYTES: int = 32
-const DIGEST_OFFSET: int = 48
-const KIND_OFFSET: int = 80
 const PACKED_ROW: u8 = 2
 const DIRECTORY_BATCH_ROWS: int = 64
 const OFFSET_BYTES: int = 8
@@ -119,7 +114,7 @@ pub class FrameRelocation:
         if selected.count == selected.cursor.rows():
             return Ok("")
         buffer = min([1048576, self.work.remaining() // 8])
-        charge = buffer + DIRECTORY_BATCH_ROWS * ROW_BYTES * 3 + (selected.count + 1) * 40
+        charge = buffer + DIRECTORY_BATCH_ROWS * COMPACT_ROW_BYTES * 3 + (selected.count + 1) * 40
         self.work.reserve(charge, "segment relocation")?
         parts = staging.joinpath("frame-directory")
         ensure_directory(parts)?
@@ -141,11 +136,12 @@ def directory_position(cursor: EvacuationCursor, location: Location) -> Result[t
     name = location.segment
     offset = location.physical_offset()
     embedded = location.is_embedded()
+    layout = cursor.layout
     mut first = 0
     mut end = cursor.rows()
     while first < end:
         middle = first + (end - first) // 2
-        found = row_number(cursor.row(middle)?, LOCATOR_BYTES, name)?
+        found = row_number(cursor.row(middle)?, layout.locator_bytes, name)?
         # A zero-length range at the end of one frame can share the next frame's starting coordinate.
         if found < offset or (found == offset and not embedded):
             first = middle + 1
@@ -155,10 +151,10 @@ def directory_position(cursor: EvacuationCursor, location: Location) -> Result[t
         return Err(invalid_segment(name, "an indexed offset precedes the first directory row"))
     position = first - 1
     row = cursor.row(position)?
-    old = row_number(row, LOCATOR_BYTES, name)?
-    kind = row_kind(row, name)?
+    old = row_number(row, layout.locator_bytes, name)?
+    kind = row_kind(row, layout, name)?
     if embedded:
-        length = row_number(row, LOCATOR_BYTES + 8, name)?
+        length = row_number(row, layout.length_at(), name)?
         frame = cursor.extent(old, length)?
         key_bytes = row_number(frame, 0, name)?
         within = offset - old
@@ -174,37 +170,37 @@ def selected_frames(
 ) -> Result[SegmentData, StoreError]:
     """Stream selected frame bytes and any dictionary they address, retaining each row's logical digest."""
     mut directory: list[u8] = []
-    magic = match selected.keep_cells:
-        true => cell_segment_magic()
-        false => segment_magic()
-    append_bytes(directory, magic)
+    append_bytes(directory, compact_magic(selected.keep_cells))
     write_number(directory, selected.count, name)?
     mut ranges: list[tuple[int, int]] = []
     mut batch = 0
-    mut offset = HEADER_BYTES + ROW_BYTES * selected.count
+    mut offset = HEADER_BYTES + COMPACT_ROW_BYTES * selected.count
     if selected.keep_cells:
         length = selected.cursor.cell_block_bytes()
         ranges.append((selected.cursor.directory_end(), length))
         offset += length
     mut previous = UNSELECTED
     mut written = 0
+    layout = selected.cursor.layout
     for position in range(selected.cursor.rows()):
         row = selected.cursor.row(position)?
-        old = row_number(row, LOCATOR_BYTES, name)?
+        old = row_number(row, layout.locator_bytes, name)?
         if old <= previous:
             return Err(invalid_segment(name, "frame offsets are not strictly ordered"))
         previous = old
         if selected.offsets[position] == UNSELECTED:
             continue
-        length = row_number(row, LOCATOR_BYTES + 8, name)?
+        length = row_number(row, layout.length_at(), name)?
         frame = selected.cursor.extent(old, length)?
-        tail = required(row.slice(DIGEST_OFFSET, ROW_BYTES - DIGEST_OFFSET), name)?
-        digest = required(tail.slice(0, 32), name)?.to_bytes()
-        verify_frame(selected.cursor, work, name, row_kind(row, name)?, frame, digest)?
-        append_bytes(directory, required(row.slice(0, LOCATOR_BYTES), name)?.to_bytes())
+        digest = required(row.slice(layout.digest_at(), 32), name)?.to_bytes()
+        kind = row_kind(row, layout, name)?
+        verify_frame(selected.cursor, work, name, kind, frame, digest)?
+        locator = binary_locator(layout, row).map_err((error) => invalid_segment(name, error))?
+        append_bytes(directory, locator)
         write_number(directory, offset, name)?
         write_number(directory, length, name)?
-        append_bytes(directory, tail.to_bytes())
+        append_bytes(directory, digest)
+        directory.append(kind)
         selected.offsets[position] = offset
         ranges.append((old, length))
         offset += length
@@ -240,9 +236,9 @@ def verify_frame(
     return Ok(None)
 
 
-def row_kind(row: MappedView, name: str) -> Result[u8, StoreError]:
+def row_kind(row: MappedView, layout: DirectoryLayout, name: str) -> Result[u8, StoreError]:
     """Require the directory's ordinary, tombstone or packed row tag."""
-    if let Some(kind) = row.read_u8(KIND_OFFSET):
+    if let Some(kind) = row.read_u8(layout.kind_at()):
         if kind <= PACKED_ROW:
             return Ok(kind)
     return Err(invalid_segment(name, "invalid directory row kind"))

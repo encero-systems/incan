@@ -11,6 +11,7 @@ from pub::incan_platform.store import (
 )
 from pub::incan_platform.store.files import index_failure
 from pub::incan_platform.store.index import Location, page_file, page_reads
+from pub::incan_platform.store.segment_directory import HEADER_BYTES, read_layout
 from pub::incan_platform.store.value_ranges import stage_value_range
 from scratch import scratch_directory
 from store_path_conversion import collect_layouts, compact, snapshot, store_path
@@ -21,11 +22,31 @@ pub def test_frames_in_one_segment_share_one_mapping() -> Result[None, str]:
     scratch = scratch_directory()?
     root = scratch.path()
     current = populated(root, 2)?
-    segment = segment_at(root, address(current, "0")?)
+    first = address(current, "0")?
+    second = address(current, "1")?
+    segment = segment_at(root, first)
+    assert first.segment == second.segment
+    layout_bytes = min([first.offset, second.offset]) - HEADER_BYTES
+    assert layout_bytes == 2 * 65, "two frame rows must use a binary locator and an unpadded kind"
+    verify_compact_header(root, segment)?
     begin_request_reads()
     result = read_after_rename(current, segment, 2)
     end_request_reads()
     return result
+
+
+def verify_compact_header(root: Path, segment: Path) -> Result[None, str]:
+    """Read the produced header and check the same width the mixed-layout collector will use."""
+    mapped = store_path(root).joinpath("segments").joinpath(segment.name()).store_map_read().map_err(
+        (error) => error.message(),
+    )?
+    header = match mapped.view(0, HEADER_BYTES):
+        Some(found) => found
+        None => return Err("segment has no directory header")
+    match read_layout(header):
+        Some(layout) => assert layout.row_bytes == 65 and layout.locator_bytes == 16 and not layout.cells
+        None => return Err("segment header names an unknown directory layout")
+    return Ok(None)
 
 
 pub def test_thousands_of_frames_reuse_the_same_segment_mapping() -> Result[None, str]:

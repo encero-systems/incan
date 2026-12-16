@@ -14,7 +14,14 @@ pub def append_digest(mut output: list[u8], name: str) -> Result[None, str]:
     digits = name.encode("utf-8")
     if len(digits) != 64:
         return Err("segment name is not a SHA-256 digest")
-    for offset in range(0, 64, 2):
+    return append_hex(output, digits)
+
+
+pub def append_hex(mut output: list[u8], digits: bytes) -> Result[None, str]:
+    """Append the bytes specified by complete pairs of canonical hexadecimal digits."""
+    if len(digits) % 2 != 0:
+        return Err("hexadecimal field ends in a partial byte")
+    for offset in range(0, len(digits), 2):
         high = hex_digit(digits[offset])?
         low = hex_digit(digits[offset + 1])?
         output.append((high * 16 + low).wrapping_resize[u8]())
@@ -27,7 +34,7 @@ def hex_digit(digit: u8) -> Result[int, str]:
         return Ok(int(digit) - 48)
     if digit >= 97u8 and digit <= 102u8:
         return Ok(int(digit) - 87)
-    return Err("segment name is not lowercase hexadecimal")
+    return Err("field is not lowercase hexadecimal")
 
 
 pub def append_u64(mut output: list[u8], value: int, object: str) -> Result[None, str]:

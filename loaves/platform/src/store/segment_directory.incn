@@ -1,0 +1,71 @@
+"""Wire layouts for the fixed-width directory of an authenticated segment."""
+
+from std.primitives.views import MappedView
+from loaf.store.bytes import append_hex
+
+pub const HEADER_BYTES: int = 16
+pub const BINARY_LOCATOR_BYTES: int = 16
+pub const COMPACT_ROW_BYTES: int = 65
+const TEXT_LOCATOR_BYTES: int = 32
+pub const LEGACY_ROW_BYTES: int = 88
+
+
+pub model DirectoryLayout:
+    """Widths and field positions read from one segment's immutable magic."""
+
+    pub locator_bytes: int
+    pub row_bytes: int
+    pub cells: bool
+
+    pub def length_at(self) -> int:
+        """Locate the length after the physical offset."""
+        return self.locator_bytes + 8
+
+    pub def digest_at(self) -> int:
+        """Locate the full SHA-256 after both u64 coordinates."""
+        return self.locator_bytes + 16
+
+    pub def kind_at(self) -> int:
+        """Locate the kind immediately after the digest."""
+        return self.locator_bytes + 48
+
+
+pub def read_layout(header: MappedView) -> Option[DirectoryLayout]:
+    """Recognize ordinary and cell-backed directories with either locator spelling."""
+    if let Some(magic) = header.slice(0, 8):
+        version = magic.to_bytes()
+        if version == compact_magic(false) or version == compact_magic(true):
+            return Some(DirectoryLayout(
+                locator_bytes=BINARY_LOCATOR_BYTES, row_bytes=COMPACT_ROW_BYTES, cells=version == compact_magic(true),
+            ))
+        if version == legacy_magic(false) or version == legacy_magic(true):
+            return Some(DirectoryLayout(
+                locator_bytes=TEXT_LOCATOR_BYTES, row_bytes=LEGACY_ROW_BYTES, cells=version == legacy_magic(true),
+            ))
+    return None
+
+
+pub def compact_magic(cells: bool) -> bytes:
+    """Identify a binary directory, recording whether a cell block follows it."""
+    if cells:
+        return b"INCSEG\x00\x06"
+    return b"INCSEG\x00\x05"
+
+
+pub def legacy_magic(cells: bool) -> bytes:
+    """Identify a text directory or the canonical directory in a portable sealed set."""
+    if cells:
+        return b"INCSEG\x00\x04"
+    return b"INCSEG\x00\x03"
+
+
+pub def binary_locator(layout: DirectoryLayout, row: MappedView) -> Result[bytes, str]:
+    """Retain the 128-bit locator when relocating a row from either layout."""
+    match row.slice(0, layout.locator_bytes):
+        None => return Err("locator runs past its directory row")
+        Some(locator) =>
+            if layout.locator_bytes == BINARY_LOCATOR_BYTES:
+                return Ok(locator.to_bytes())
+            mut decoded: list[u8] = []
+            append_hex(decoded, locator.to_bytes())?
+            return Ok(decoded)

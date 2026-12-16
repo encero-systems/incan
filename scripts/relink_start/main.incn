@@ -26,7 +26,7 @@ def start(arguments: list[str]) -> Result[i32, str]:
     """
     1. Select the same installed source generation for the relink and its first support tool.
     2. Build their shared executable from the selected providers and current scripts.
-    3. Start the relink. Later support calls use the same executable.
+    3. Start the relink with this executable as its seed support helper.
     """
     # 1. A bootstrap selects a physical source generation before using any checkout providers.
     standard = "--standard" in arguments
@@ -60,7 +60,7 @@ def start(arguments: list[str]) -> Result[i32, str]:
     if not compiled.success():
         return Err(f"the relink bootstrap build failed: {compiled}")
 
-    # 3. The same executable dispatches the native helper's existing command line.
+    # 3. Use the bootstrap's native helper until the candidate support reader is built.
     executable = project.joinpath("target/incan/release/bin/oven")
     mut relink = Command.new(executable.0)
     relink.env("TMPDIR", location.lane.0)
