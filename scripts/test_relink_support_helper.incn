@@ -49,7 +49,7 @@ def test_candidate_support_reads_candidate_sources_and_native_home() -> Result[N
 
 def test_stock_relink_starts_with_an_edited_platform_provider() -> Result[None, str]:
     """
-    1. Edit the platform source in a projection of the checkout, keeping the installed provider unchanged.
+    1. Make the projected helper require a Platform export and module the installation lacks.
     2. Run the stock entry through the installed compiler.
     3. Require the running implementation to reach its evidence directory, where a file stops provider work.
     """
@@ -73,8 +73,15 @@ def test_stock_relink_starts_with_an_edited_platform_provider() -> Result[None, 
     archive = lane.joinpath("source.tar")
     _ = command_text("git", ["-C", repository.0, "archive", "--format=tar", "-o", archive.0, "HEAD"])?
     _ = command_text("tar", ["-xf", archive.0, "-C", source.0])?
-    provider = source.joinpath("loaves/platform/rust/src/lib.rs")
-    write(provider, read(provider)? + "\n// This checkout's platform is newer than the running installation.\n")?
+    provider = source.joinpath("loaves/platform/src/store/collection.incn")
+    write(provider, read(provider)? + "\n\npub def relink_test_platform_export() -> None:\n    pass\n")?
+    extra_module = source.joinpath("loaves/platform/src/store/relink_test_module.incn")
+    write(extra_module, "pub def relink_test_cell_layout() -> None:\n    pass\n")?
+    helper = source.joinpath("workspaces/oven/src/toolchain_native.incn")
+    old_import = "from std.fs import Path"
+    export = "from pub::incan_platform.store.collection import relink_test_platform_export"
+    module = "from pub::incan_platform.store.relink_test_module import relink_test_cell_layout"
+    write(helper, read(helper)?.replace(old_import, old_import + "\n" + export + "\n" + module))?
     blocker = lane.joinpath("block-before-provider-work")
     write(blocker, "Stop when the relink creates its evidence directory.\n")?
 

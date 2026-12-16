@@ -1,4 +1,4 @@
-"""Compare installed native sources and select authenticated seed sources for the first support helper."""
+"""Compare installed source evidence and select authenticated sources for the first support helper."""
 
 from rust::std::process import Command
 from std.encoding.hex import hexlify
@@ -19,7 +19,7 @@ const PLATFORM_PROJECT: str = "loaves/platform"
 
 
 model NativeSourceProof:
-    """The selected producer's project, crate, source inventory and recorded digest."""
+    """A selected source inventory and digest, with exact membership for the shipped Platform sources."""
 
     project: str
     crate_name: str
@@ -30,37 +30,34 @@ model NativeSourceProof:
 
 pub def select_seed_source(
     repo: Path, helper_home: Path, explicit: str, previous: str, candidate: str, rebuild_native: bool,
-    platform_source: Option[Path] = None,
+    helper_platform: Option[Path] = None,
 ) -> Result[str, str]:
     """
     Resolve the seed commit before any relink build.
 
     1. Honor an explicit commit, including for a same-version relink.
-    2. Resolve a shipped-platform change independently of the need to rebuild native providers.
-    3. Find the nearest ancestor matching the installed sources the first helper will compile against.
+    2. Check the Platform source Loaf the bootstrap will use, when supplied. If it differs or native providers will
+       be rebuilt, read the first helper's installed native producer proofs.
+    3. Find the nearest ancestor with the same installed source contents within the two versions.
     """
     # 1. An explicit commit has the same authority as a release's --seed-source.
     if explicit != "":
         return require_commit(repo, explicit, SEED_SOURCE_OPTION)
-    # 2. The stock helper binds to installed platform source. Its Oven source must use that platform's API.
     mut platform: Option[NativeSourceProof] = None
     mut platform_changed = false
-    if let Some(directory) = platform_source:
-        paths = platform_files(directory, "")?
-        digest = source_digest(directory, paths)?
-        checkout = repo.joinpath(PLATFORM_PROJECT)
-        platform_changed = platform_files(checkout, "")? != paths or source_digest(checkout, paths)? != digest
-        platform = Some(NativeSourceProof(
-            project=PLATFORM_PROJECT, crate_name="incan_platform sources", paths=paths, digest=digest, complete=true,
-        ))
+    if let Some(installed) = helper_platform:
+        selected = platform_sources(installed)?
+        checkout = platform_sources(repo.joinpath(PLATFORM_PROJECT))?
+        platform_changed = selected.digest != checkout.digest
+        platform = Some(selected)
     if not rebuild_native and not platform_changed and (previous == "" or previous == candidate):
         return Ok("")
-
-    # 3. Native proofs and the shipped source inventory must describe the same revision.
+    # 2. The helper links this installation's native providers.
     toolchain = helper_home.joinpath(selected_generation(helper_home.0, "")?)
     mut proofs = installed_proofs(repo, toolchain)?
-    if let Some(proof) = platform:
-        proofs.append(proof)
+    if let Some(selected) = platform:
+        proofs.append(selected)
+    # 3. Commits are provenance for the source checkout. The producer's digest decides which commit qualifies.
     match matching_ancestor(repo, previous, candidate, proofs)?:
         Some(commit) => return Ok(commit)
         None =>
@@ -71,33 +68,33 @@ pub def select_seed_source(
             )
 
 
-def platform_files(root: Path, relative: str) -> Result[list[str], str]:
-    """List the authored files of a platform Loaf, excluding only the root build output."""
-    directory = root.joinpath(relative)
-    mut files: list[str] = []
-    for entry in io_result(directory.iterdir())?:
-        name = entry.name()
-        if relative == "" and name == "target":
-            continue
-        child = match relative == "":
-            true => name
-            false => f"{relative}/{name}"
-        if entry.is_symlink():
-            return Err(f"the platform source inventory contains a symlink: {entry.0}")
-        if entry.is_dir():
-            files.extend(platform_files(root, child)?)
-        elif entry.is_file():
-            files.append(child)
-    return Ok(sorted(files))
-
-
-def source_digest(directory: Path, paths: Borrowed[list[str]]) -> Result[str, str]:
-    """Hash each source's bytes under its own portable name."""
+def platform_sources(root: Path) -> Result[NativeSourceProof, str]:
+    """Fingerprint the shipped Incan source inventory and its package manifest through the existing source rule."""
+    mut pending = ["src"]
+    mut paths = ["loaf.toml"]
+    while len(pending) > 0:
+        directory = pending.pop()
+        for child in io_result(root.joinpath(directory).iterdir())?:
+            relative = f"{directory}/{child.name()}"
+            if child.is_symlink():
+                return Err(f"Platform source contains a symbolic link: {child.0}")
+            if child.is_dir():
+                pending.append(relative)
+            elif platform_source_path(relative):
+                paths.append(relative)
     mut facts: list[str] = []
     for path in paths:
-        bytes = io_result(directory.joinpath(path).read_bytes())?
+        bytes = io_result(root.joinpath(path).read_bytes())?
         facts.append(f"{relative_source_binding(path)} {hexlify(sha256.digest(bytes))}")
-    return fingerprint(sorted(facts))
+    return Ok(NativeSourceProof(
+        project=PLATFORM_PROJECT, crate_name="incan_platform source", paths=sorted(paths),
+        digest=fingerprint(sorted(facts))?, complete=true,
+    ))
+
+
+def platform_source_path(path: str) -> bool:
+    """Select the package manifest and authored Incan modules from a Platform tree."""
+    return path == "loaf.toml" or (path.startswith("src/") and path.endswith(".incn"))
 
 
 def read_source_proof(directory: Path) -> Result[str, str]:
@@ -173,7 +170,7 @@ pub def manifest_field(text: str, field: str) -> Result[str, str]:
 def matching_ancestor(
     repo: Path, previous: str, candidate: str, proofs: list[NativeSourceProof],
 ) -> Result[Option[str], str]:
-    """Walk parent edges nearest-first, hashing each distinct in-range native source state once."""
+    """Walk parent edges nearest-first, hashing each distinct in-range source state once."""
     history = command_text("git", ["-C", repo.0, "rev-list", "--parents", "HEAD"])?.strip().split("\n")
     mut parents: Dict[str, list[str]] = {}
     for row in history:
@@ -209,7 +206,7 @@ def matching_ancestor(
 
 
 def commit_trees(repo: Path, commit: str, proofs: list[NativeSourceProof]) -> Result[list[str], str]:
-    """Read the native project tree IDs at a commit, in overlay order."""
+    """Read the source project tree IDs at a commit, in overlay order."""
     mut arguments = ["ls-tree", "-z", commit, "--"]
     projects = [proof.project for proof in proofs]
     for project in projects:
@@ -224,7 +221,7 @@ def matches_proofs(repo: Path, trees: list[str], proofs: list[NativeSourceProof]
         tree = trees[index]
         proof = proofs[index]
         files = tree_entries(git_text(repo, ["ls-tree", "-r", "-z", tree])?, "blob")
-        if proof.complete and sorted(list(files.keys())) != proof.paths:
+        if proof.complete and sorted([path for path in files.keys() if platform_source_path(path)]) != proof.paths:
             return Ok(false)
         mut facts: list[str] = []
         for path in proof.paths:

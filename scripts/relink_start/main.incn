@@ -43,11 +43,12 @@ def start(arguments: list[str]) -> Result[i32, str]:
     previous = required_text(manifest, "name")?
     candidate = manifest_field(read(location.repo.joinpath("scripts/loaf.toml"))?, "project.version")?
     rebuild = standard and (previous != candidate or native_sources_changed(location.repo, selected)?)
-    mut seed = ""
-    if standard:
-        seed = select_seed_source(
-            location.repo, bootstrap_home, get_or(SEED_SOURCE_OPTION, ""), previous, candidate, rebuild, Some(platform),
-        )?
+    seed_version = match standard:
+        true => candidate
+        false => previous
+    seed = select_seed_source(
+        location.repo, bootstrap_home, get_or(SEED_SOURCE_OPTION, ""), previous, seed_version, rebuild, Some(platform),
+    )?
 
     # 2. The projected workspace binds every platform edge to the installed sources.
     project = prepare_bootstrap(location, platform, seed)?
