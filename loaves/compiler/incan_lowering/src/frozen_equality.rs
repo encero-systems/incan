@@ -14,7 +14,7 @@ use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::list_values::value_operand;
 use crate::static_storage::{computed_static_root, computed_static_type};
 
-/// Keep a frozen owner or field; a bare baked aggregate gets its existing typed temporary.
+/// Find the exact frozen storage or shared view for structural equality, including indexed and baked operands.
 pub fn frozen_place(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Option<Place>, String> {
     match value {
         SourceOperand::Place(read) => {
@@ -22,7 +22,7 @@ pub fn frozen_place(builder: &mut Builder, value: &SourceOperand, span: &SourceS
             if is_element_place(builder, &read.place)? {
                 if !matches!(
                     element_place_type(builder, &read.place)?,
-                    PlanType::FrozenCollection(..)
+                    PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..)
                 ) {
                     return Ok(None);
                 }
@@ -43,7 +43,7 @@ pub fn frozen_place(builder: &mut Builder, value: &SourceOperand, span: &SourceS
             }
             let place = frozen_storage_place(builder, &read.place, span)?;
             match place_type(&builder.locals, &place) {
-                PlanType::FrozenCollection(..) => Ok(Some(place)),
+                PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..) => Ok(Some(place)),
                 _ => Ok(None),
             }
         }
@@ -78,7 +78,9 @@ fn frozen_storage_place(builder: &mut Builder, value: &SourcePlace, span: &Sourc
 /// Keep a shared view's complete wrapper name and element storage types.
 pub fn frozen_reference_type(ty: &PlanType) -> Result<PlanType, String> {
     match ty {
-        PlanType::FrozenCollection(name, elements) => Ok(PlanType::FrozenCollectionRef(name.clone(), elements.clone())),
+        PlanType::FrozenCollection(name, elements) | PlanType::FrozenCollectionRef(name, elements) => {
+            Ok(PlanType::FrozenCollectionRef(name.clone(), elements.clone()))
+        }
         _ => Err("unsupported Body IR frozen reference carrier".into()),
     }
 }
@@ -98,12 +100,13 @@ pub fn borrow_frozen_argument(
     }
 }
 
-/// Create a shared view of exact baked storage, including non-Copy model elements.
+/// Lend an existing shared view or borrow the exact baked owner, including non-Copy model elements.
 pub fn borrow_frozen(builder: &mut Builder, value: Place, span: &SourceSpan) -> Result<Operand, String> {
-    let PlanType::FrozenCollection(name, elements) = place_type(&builder.locals, &value) else {
-        return Err("unsupported Body IR frozen equality carrier".into());
-    };
-    let reference = temporary(builder, PlanType::FrozenCollectionRef(name, elements), span);
+    let ty = place_type(&builder.locals, &value);
+    if matches!(ty, PlanType::FrozenCollectionRef(..)) {
+        return Ok(read_place(value, false, span));
+    }
+    let reference = temporary(builder, frozen_reference_type(&ty)?, span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(value), span));
     Ok(read_place(reference, false, span))
 }
@@ -124,8 +127,8 @@ pub fn compare_frozen(
     match (first, second) {
         (None, None) => Ok(None),
         (Some(first_place), Some(second_place)) => {
-            let ty = place_type(&builder.locals, &first_place);
-            if ty != place_type(&builder.locals, &second_place) {
+            let ty = frozen_comparison_storage(place_type(&builder.locals, &first_place));
+            if ty != frozen_comparison_storage(place_type(&builder.locals, &second_place)) {
                 return Err("unsupported Body IR frozen equality across different layouts".into());
             }
             let references = vec![
@@ -138,6 +141,14 @@ pub fn compare_frozen(
             Ok(Some(read_place(output, false, span)))
         }
         _ => Err("unsupported Body IR mixed frozen equality".into()),
+    }
+}
+
+/// Close the value identity of a frozen comparison without changing either operand's access.
+pub(crate) fn frozen_comparison_storage(storage: PlanType) -> PlanType {
+    match storage {
+        PlanType::FrozenCollectionRef(name, elements) => PlanType::FrozenCollection(name, elements),
+        other => other,
     }
 }
 

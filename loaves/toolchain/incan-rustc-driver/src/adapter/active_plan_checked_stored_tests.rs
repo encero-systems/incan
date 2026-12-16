@@ -122,6 +122,26 @@ const OVEN_OPERATIONS: &str = concat!(
     "    return sorted(values)\n",
     "\n\npub def typed_slice_join(values: list[str]) -> str:\n",
     "    return \"/\".join(values)\n",
+    "\n\npub def owned_frozen_key(key: str) -> int:\n",
+    "    return FROZEN_VALUES[key]\n",
+    "\n\npub def native_slice_count(values: list[int]) -> int:\n",
+    "    return values.count(2)\n",
+    "\n\npub def native_slice_position(values: list[int]) -> int:\n",
+    "    return values.index(2)\n",
+    "\n\npub def native_slice_item(values: list[int]) -> int:\n",
+    "    return values[1]\n",
+    "\n\npub def native_frozen_difference(left: FrozenSet[int], right: FrozenSet[int]) -> bool:\n",
+    "    return left != right\n",
+    "\n\nenum OperandState(str):\n",
+    "    Ready = \"ready\"\n",
+    "    Busy = \"busy\"\n",
+    "\n\npub def native_state_message(value: OperandState) -> str:\n",
+    "    return value.message()\n",
+    "\n\ndef native_float_source() -> Generator[float]:\n",
+    "    yield 1.5\n",
+    "    yield 2.5\n",
+    "\n\npub def native_generator_sum() -> float:\n",
+    "    return native_float_source().sum()\n",
 );
 
 /// Compare the exact roster and requested effects of the stored protocol's normal library operations.
@@ -162,6 +182,17 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
     verify_body_externals(&native, "join_retained_field", &["incan_native_runtime::join_text"])?;
     verify_body_externals(&native, "debug_retained_slice", &[])?;
     verify_frozen_operations(&native)?;
+    for (body, operation) in [
+        ("owned_frozen_key", "alloc::string::String::as_str"),
+        ("native_slice_count", "incan_std_primitives::collections::list_count"),
+        ("native_slice_position", "incan_std_primitives::collections::list_index"),
+        ("native_slice_item", "incan_std_primitives::collections::list_get"),
+        ("native_frozen_difference", "incan_native_runtime::unequal_model"),
+        ("native_state_message", "incan_std_primitives::strings::str_concat"),
+        ("native_generator_sum", "core::iter::Sum::sum"),
+    ] {
+        verify_body_externals(&native, body, &[operation])?;
+    }
     for (body, operation) in [
         (
             "typed_list_membership",
@@ -378,15 +409,19 @@ fn verify_body_externals(
         .position(|header| header.name.ends_with(name))
         .ok_or_else(|| format!("the native projection fixture has no declared function {name}"))?;
     let body = native.body_provider().claim(position, &declarations)?;
+    let calls = body
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.terminator.kind {
+            TerminatorKind::Call(callee, ..) => match &callee.kind {
+                CalleeKind::External(path) | CalleeKind::Instantiated(path, ..) => Some(path.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     for accessor in accessors {
-        assert!(
-            body.blocks.iter().any(|block| {
-                matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
-                if matches!(&callee.kind, CalleeKind::External(path) | CalleeKind::Instantiated(path, ..)
-                    if path == accessor))
-            }),
-            "{name} did not request {accessor}"
-        );
+        assert!(calls.contains(accessor), "{name} did not request {accessor}: {calls:?}");
         println!("checked-native-body\t{name}\t{accessor}");
     }
     Ok(())

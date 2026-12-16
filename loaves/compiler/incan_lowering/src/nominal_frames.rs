@@ -696,7 +696,7 @@ pub(crate) fn whole_slot(place: &Place) -> Option<usize> {
 }
 
 /// Capture the same selected receiver input in a form that can be resolved after specialization.
-fn member_read(callee: &Callee, args: &[ArgumentElement]) -> Option<FrameMemberRead> {
+pub(crate) fn member_read(callee: &Callee, args: &[ArgumentElement]) -> Option<FrameMemberRead> {
     if let Some((target, receiver)) = crate::stored_members::checked_shape_receiver(callee, args) {
         return Some(FrameMemberRead {
             target: target.clone(),

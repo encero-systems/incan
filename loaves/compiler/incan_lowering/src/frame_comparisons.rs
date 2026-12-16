@@ -349,7 +349,6 @@ fn comparison_storage(ty: PlanType) -> PlanType {
     match ty {
         PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(owner, name),
         PlanType::EnumRef(owner, name) => PlanType::Enum(owner, name),
-        PlanType::FrozenCollectionRef(name, arguments) => PlanType::FrozenCollection(name, arguments),
-        other => other,
+        other => crate::frozen_equality::frozen_comparison_storage(other),
     }
 }

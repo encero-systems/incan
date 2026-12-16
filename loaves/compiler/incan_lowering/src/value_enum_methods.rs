@@ -15,11 +15,11 @@ use crate::checked_values::scalar_place;
 use crate::decls::library_enum_item;
 use crate::formatting::lower_string_assignment;
 use crate::frame::{
-    Builder, drop_owned, external_call, literal, place_type, read_place, temporary, text_literal, track_rvalue_moves,
-    value_type,
+    Builder, dereferenced_place, drop_owned, literal, place_type, read_place, temporary, text_literal,
+    track_rvalue_moves, value_type,
 };
 use crate::layout_types::native_source_type;
-use crate::list_methods::{argument_place, argument_value, call_destination};
+use crate::list_methods::{argument_value, call_destination};
 use crate::list_values::value_operand;
 use crate::options::{assign_carrier, carrier_layout};
 use crate::plan_indices::{plan_index, table_position};
@@ -33,9 +33,15 @@ fn value_enum_receiver_place(
     argument: &ArgumentElement,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    match argument.as_one() {
-        Some(SourceOperand::Place(read)) => scalar_place(builder, &read.place, span),
-        _ => Err("unsupported Body IR nonplace value enum receiver".into()),
+    let Some(SourceOperand::Place(read)) = argument.as_one() else {
+        return Err("unsupported Body IR nonplace value enum receiver".into());
+    };
+    let place = scalar_place(builder, &read.place, span)?;
+    match place_type(&builder.locals, &place) {
+        PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name) => {
+            dereferenced_place(&place, PlanType::Enum(owner, name), span)
+        }
+        _ => Ok(place),
     }
 }
 
@@ -379,7 +385,7 @@ pub fn lower_enum_message(
     if arguments.len() != 1 {
         return Err("unsupported Body IR enum message arguments".into());
     }
-    let source = argument_place(builder, arguments, 0, span)?;
+    let source = value_enum_receiver_place(builder, &arguments[0], span)?;
     let output = call_destination(builder, destination, PlanType::String, span)?;
     if place_type(&builder.locals, &output) != PlanType::String || builder.owned.contains(&output.local) {
         return Err("unsupported Body IR enum message destination".into());
@@ -395,11 +401,9 @@ pub fn lower_enum_message(
     for (branch, name) in branches.into_iter().zip(names) {
         builder.select(branch);
         let texts = vec![text_literal(&name, span), text_literal("", span)];
-        external_call(
+        crate::frame::emit_declared_external(
             builder,
-            "incan_std_primitives::strings::str_concat",
-            vec![PlanType::StrRef, PlanType::StrRef],
-            PlanType::String,
+            crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(span),
             texts,
             output.clone(),
             span,
