@@ -22,7 +22,7 @@ mod stable_encoding;
 
 pub use checked_namespace::executable_frames;
 pub(crate) use checked_namespace::{
-    CheckedCellProjection, callable_projection, contract_projection, install_projection,
+    CheckedCellProjection, callable_projection, contract_projection, install_projection, source_span_field_ids,
 };
 pub use checked_namespace::{
     CheckedNamespaceError, CheckedNamespaceInterface, NamespaceCell, NamespaceCrumb, executable_body_value,

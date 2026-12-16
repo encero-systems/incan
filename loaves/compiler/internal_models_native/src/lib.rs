@@ -29,6 +29,8 @@ mod hex_text;
 mod incan_debug;
 mod input_fields;
 pub mod library_authored_inputs;
+/// An independently selected checked Incan signature from the namespace declaration model.
+pub mod library_checked_signature;
 /// Typed published contract metadata and its selected registry field.
 pub mod library_contract_record;
 pub mod library_declaration_cells;
@@ -57,8 +59,11 @@ pub mod library_native_macro_signature;
 pub mod library_native_trait;
 /// Typed nominal native signatures and their layout and structural evidence.
 pub mod library_native_type;
+/// Checked roots using the same callable, type and member descriptions as scoped publications.
+pub mod library_root_signature;
 pub mod library_runtime_facts;
 pub mod library_signature_positions;
+mod library_signature_wire;
 pub mod library_trait_implementation;
 /// Typed storage for independently selected Loaf module type scopes.
 pub mod library_type_scope;

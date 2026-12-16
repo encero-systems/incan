@@ -12,13 +12,15 @@ use crate::api_metadata::{
 };
 use crate::library_manifest::{
     CanonicalIdentityExport, CanonicalIdentityNamespaceExport, CanonicalIdentityOriginExport,
-    CanonicalIdentitySpanExport, EnumValueExport, EnumValueTypeExport, FieldExport, ImplementationAssociatedTypeExport,
+    CanonicalIdentitySpanExport, ClassExport, ConstExport, EnumExport, EnumValueExport, EnumValueTypeExport,
+    EnumVariantAliasExport, EnumVariantExport, FieldExport, FieldRequirementExport, ImplementationAssociatedTypeExport,
     ImplementationTraitBoundExport, ImplementationTraitBoundOriginExport, ImplementationTypeParamExport,
-    MadePrivateExport, MemberVisibilityExport, MethodReadDecoratorExport, NativeUnionExport, NativeUnionOwnerExport,
-    NativeUnionProjection, NewtypeConstraintExport, NewtypeConstraintKeyExport, NominalTypeOriginExport,
-    OwnershipExport, ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport,
-    ParamDefaultExport, ParamExport, ParamKindExport, PartialPresetExport, PartialTargetKindExport,
-    PresetDictEntryExport, PresetModelFieldExport, PresetValueExport, ReceiverExport, TypeAliasExport, TypeBoundExport,
+    MadePrivateExport, MadePrivateTypeExport, MemberVisibilityExport, MethodExport, MethodReadDecoratorExport,
+    ModelExport, NativeUnionExport, NativeUnionOwnerExport, NativeUnionProjection, NewtypeConstraintExport,
+    NewtypeConstraintKeyExport, NewtypeExport, NominalTypeOriginExport, OwnershipExport, ParamDefaultCallArgExport,
+    ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, ParamKindExport,
+    PartialExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport, PresetModelFieldExport,
+    PresetValueExport, PropertyExport, ReceiverExport, StaticExport, TraitExport, TypeAliasExport, TypeBoundExport,
     TypeParamExport, TypeRef,
 };
 use crate::loaf_index::LoafIdentity;

@@ -24,7 +24,7 @@ use std::borrow::Cow;
 
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
-    library_declaration_hash,
+    library_declaration_hash, library_declaration_hash_with_projection,
 };
 use internal_models_native::library_documentation::{
     LibraryDocumentation, encode_library_documentation, library_documentation_hash,
@@ -648,7 +648,7 @@ fn seal_loaf_facts(set: CompilerRecordSet, manifest_digest: String) -> Result<Pr
 }
 
 /// Add one record per value of a repeatable family, in declaration order.
-fn named<T: Serialize>(
+fn named<T: Serialize + crate::typechecker::CheckedCellProjection>(
     records: &mut Vec<CompilerRecord>,
     library: &str,
     facts: Option<&super::declaration_facts::DeclarationFacts<'_>>,
@@ -674,7 +674,7 @@ fn named<T: Serialize>(
 
 /// Store one Incan declaration in the shared language-neutral declaration model. Its checked projection still
 /// supplies the same Incan source contracts to manifest readers.
-fn wrap_declaration<T: Serialize>(
+fn wrap_declaration<T: Serialize + crate::typechecker::CheckedCellProjection>(
     library: &str,
     kind: LibraryDeclarationKind,
     name: &str,
@@ -686,11 +686,12 @@ fn wrap_declaration<T: Serialize>(
             .root(kind, name)
             .and_then(|identity| facts.identity_source(identity))
     });
-    let (canonical, members) =
-        super::signature_positions::split(signature, source).map_err(LibraryManifestError::Serialize)?;
+    let (canonical, members) = super::root_signature::split(kind, signature, source.is_some()).map_err(|error| {
+        LibraryManifestError::Serialize(format!("{} root signature `{name}`: {error}", kind.name()))
+    })?;
     let mut key = LibraryDeclarationKey {
         kind,
-        identity: format!("{library}::{name}|{}", sha256_hex(&canonical)),
+        identity: String::new(),
     };
     let selected = facts.and_then(|facts| {
         let identity = facts.root(kind, name)?;
@@ -712,6 +713,11 @@ fn wrap_declaration<T: Serialize>(
     } else {
         (Vec::new(), None)
     };
+    if key.identity.is_empty() {
+        let (previous, _) =
+            super::signature_positions::split(signature, source).map_err(LibraryManifestError::Serialize)?;
+        key.identity = format!("{library}::{name}|{}", sha256_hex(&previous));
+    }
     let signature_positions = super::signature_positions::encode_positions(members, &key.identity, source)
         .map_err(LibraryManifestError::Serialize)?;
     encode_library_declaration(
@@ -775,6 +781,9 @@ fn authored_record(
         .find(|family| family.as_str() == key.kind.name())
         .ok_or_else(|| LibraryManifestError::Invalid("unregistered authored declaration kind".into()))?;
     let (signature, members) = match declaration {
+        Some(declaration) if source.is_some() => super::checked_signature::split(declaration).map_err(|error| {
+            LibraryManifestError::Serialize(format!("checked signature `{}`: {error}", key.identity))
+        })?,
         Some(declaration) => {
             super::signature_positions::split(declaration, source).map_err(LibraryManifestError::Serialize)?
         }
@@ -1132,8 +1141,14 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
         }
         if let Some(kind) = LibraryDeclarationKind::from_name(record.family.as_str()) {
             let key = record.key();
-            let (schema, hash) =
-                library_declaration_hash(kind, &key, &record.value, true).map_err(LibraryManifestError::Parse)?;
+            let (schema, hash) = library_declaration_hash_with_projection(
+                kind,
+                &key,
+                &record.value,
+                true,
+                Some(super::root_signature::canonical_record),
+            )
+            .map_err(LibraryManifestError::Parse)?;
             semantic.push([key, hex::encode(schema), hex::encode(hash)]);
             continue;
         }
