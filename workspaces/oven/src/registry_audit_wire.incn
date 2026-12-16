@@ -5,7 +5,7 @@ from std.encoding.hex import hexlify, unhexlify
 from std.hash import sha256
 from std.json import JsonValue, parse
 from json_fields import required_items, required_text
-from loaf_identity import validate_loaf_identity
+from loaf_identity import is_adopted_scope, validate_loaf_identity
 from registry_advisory import AdvisoryAction, VerifiedAdvisory
 from registry_checkpoint import Checkpoint, DEFAULT_MAX_AGE_SECONDS, verify_checkpoint
 from registry_publisher import PublisherRule, publisher_in_force, publisher_rule, publisher_run
@@ -219,8 +219,12 @@ def project_event(mut log: BorrowedMut[AuditLog], statement: VerifiedStatement, 
                     if before.unit != asset.unit or before.payload != asset.payload:
                         return Err(f"registry archive {asset.archive} names conflicting units or payloads")
                 None =>
-                    if let Some(published) = asset.publisher:
-                        log.asset_changes[f"{published.loaf}@{published.version}"] = statement.sequence
+                    if let Some(subject) = event.get("subject"):
+                        loaf = required_text(subject, "scope")? + "/" + required_text(subject, "name")?
+                        validate_loaf_identity(loaf)?
+                        version = required_text(subject, "version")?
+                        _ = parse_version(version)?
+                        log.asset_changes[f"{loaf}@{version}"] = statement.sequence
                     log.assets[asset.archive] = asset
         elif kind == "trusted-publisher":
             log.publishers.append(publisher_rule(event, statement.sequence)?)
@@ -228,7 +232,6 @@ def project_event(mut log: BorrowedMut[AuditLog], statement: VerifiedStatement, 
             subject = json_result(event.require("subject"))?
             package = required_text(subject, "scope")? + "/" + required_text(subject, "name")?
             validate_loaf_identity(package)?
-            log.version_changes[package] = statement.sequence
             record_version_event(log, package, subject, kind, event, statement.sequence)?
     return Ok(None)
 
@@ -236,10 +239,12 @@ def project_event(mut log: BorrowedMut[AuditLog], statement: VerifiedStatement, 
 def record_version_event(
     mut log: BorrowedMut[AuditLog], package: str, subject: JsonValue, kind: str, event: JsonValue, sequence: int,
 ) -> Result[None, str]:
-    """Track only source archives and yank state authenticated by the registry log."""
-    authored = kind == "publish" and event.get("source").is_some()
+    """Track issued source archives, leaving upstream publication metadata in the log only."""
+    scope = package.split("/")[0]
+    authored = kind == "publish" and not is_adopted_scope(scope) and event.get("source").is_some()
     if kind in ["publish", "adopt", "supersede"] and not authored and event.get("archive").is_none():
         return Ok(None)
+    log.version_changes[package] = sequence
     version = required_text(subject, "version")?
     _ = parse_version(version)?
     key = f"{package}@{version}"
@@ -255,7 +260,6 @@ def record_version_event(
         source = json_result(event.require("source"))?
         checksum = required_text(source, "archive")?
         run = publisher_run(json_result(event.require("publisher"))?)?
-        scope = required_text(subject, "scope")?
         if not publisher_in_force(log.publishers, scope, run, sequence):
             return Err(f"{key}: source publication has no trusted publisher in force")
         publisher = run.identity()

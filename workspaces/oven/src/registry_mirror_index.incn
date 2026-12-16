@@ -1,0 +1,47 @@
+"""Authenticate a package index from an operator-configured mirror and its observed audit."""
+
+from rust::std::time import SystemTime, UNIX_EPOCH
+from std.fs import Path
+from files import read, read_bytes
+from home_paths import installation_catalog
+from loaf_identity import validate_loaf_identity
+from registry_audit_wire import VerifiedAudit
+from registry_configuration import RegistryConfiguration
+from registry_index import IndexVersion, signed_mirror_index_rows
+from registry_observation import observe_mirror
+
+
+pub model MirrorPackage:
+    """An authenticated sparse index backed by one operator's registry registration and audit."""
+
+    pub registry: RegistryConfiguration
+    pub mirror: Path
+    pub audit: VerifiedAudit
+    pub rows: list[IndexVersion]
+
+
+pub def package_mirror(loaf: str, mirrors: list[RegistryConfiguration]) -> Result[Option[RegistryConfiguration], str]:
+    """Select the one configured authority for the full sparse-index name."""
+    validate_loaf_identity(loaf)?
+    mut selected: Option[RegistryConfiguration] = None
+    for registry in mirrors:
+        if let Some(root) = registry.mirror:
+            if root.joinpath(f"index/{loaf}").is_file():
+                if selected is not None:
+                    return Err(f"{loaf}: multiple configured registry mirrors contain this package")
+                selected = Some(registry)
+    return Ok(selected)
+
+
+pub def observe_package(loaf: str, registry: RegistryConfiguration) -> Result[MirrorPackage, str]:
+    """Check the operator's mirror and its detached package index against one audit observation."""
+    mirror = match registry.mirror:
+        None => return Err(f"{registry.alias}: no configured registry mirror")
+        Some(found) => found
+    clock = SystemTime.now().duration_since(UNIX_EPOCH).map_err((error) => f"cannot read the audit clock: {error}")?
+    audit = observe_mirror(installation_catalog()?, registry, mirror, int(clock.as_secs()))?
+    path = mirror.joinpath(f"index/{loaf}")
+    if path.is_symlink() or Path(path.0 + ".statement").is_symlink():
+        return Err(f"{loaf}: mirror index and detached statement must be regular files")
+    rows = signed_mirror_index_rows(audit, loaf, read_bytes(path)?, read(Path(path.0 + ".statement"))?)?
+    return Ok(MirrorPackage(registry=registry, mirror=mirror, audit=audit, rows=rows))
