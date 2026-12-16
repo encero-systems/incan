@@ -57,6 +57,7 @@ pub model RecordProgramRequest:
     pub toolchain: Toolchain
     pub compiled_key: Key
     pub selector: Option[str]
+    pub entry_only: bool
     pub console: str
     pub epoch_reads: int
     pub record_writer: str
