@@ -15,8 +15,8 @@ use incan_mir_plan_native::{
     PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleMember, PlanModuleReuse,
     PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule, PlanSelectionScope, REPOSITION_MODULE_PAGE,
     WholeModuleAdmission, decode_plan_module, decode_plan_module_selection, decode_staged_plan_module_selection,
-    encode_module_note, encode_whole_module_admission, projected_definition, read_plan_module_directory,
-    read_plan_module_reuse, write_module_placement,
+    encode_module_note, encode_whole_module_admission, projected_definition, read_plan_module_selection,
+    write_module_placement,
 };
 
 use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
@@ -559,21 +559,14 @@ fn no_page() -> AdmittedPage {
 
 /// Decode a module page, refusing one that names another module.
 fn read_page(view: &MappedView, module: &str, inspect: bool) -> Option<AdmittedPage> {
-    let (owner, members) = read_plan_module_directory(view).ok()?;
-    if owner != module {
-        return None;
-    }
+    let (members, reuse) = read_plan_module_selection(view, module, !inspect).ok()?;
     Some(AdmittedPage {
         events: members
             .into_iter()
             .map(|member| (member.function.clone(), member))
             .collect(),
         inspect_placement: inspect,
-        reuse: if inspect {
-            None
-        } else {
-            read_plan_module_reuse(view).ok()?
-        },
+        reuse,
     })
 }
 
