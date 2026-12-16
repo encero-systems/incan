@@ -289,6 +289,12 @@ pub(crate) fn declare_owned_clone(
         return Ok(None);
     }
     if clone.kind == OwnedCloneKind::Value
+        && let PlanType::Tuple(fields) | PlanType::TupleRef(fields) | PlanType::TupleMutRef(fields) = storage
+    {
+        crate::frame_carrier_methods::declare_payload_copy(&PlanType::Tuple(fields), span, externals)?;
+        return Ok(None);
+    }
+    if clone.kind == OwnedCloneKind::Value
         && clone.tuple_slot.is_some()
         && let Some(declaration) = declare_collection_copy(&storage, span)?
     {

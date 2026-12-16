@@ -169,12 +169,13 @@ fn check_fixture_in(
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let parsed = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
-    checker.set_loaves(super::super::fixture_prelude::selected()?);
+    let loaves = super::super::fixture_prelude::selected()?;
+    checker.set_loaves(loaves.clone());
     checker.set_current_module_path(Some(owner.clone()));
     checker.set_current_package_identity(library.map(str::to_owned));
     checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
     let providers = ProviderOperationCatalog::new();
-    Ok(build_body_ir_module(
+    let mut module = build_body_ir_module(
         &parsed,
         &owner,
         checker.type_info(),
@@ -186,7 +187,14 @@ fn check_fixture_in(
             include_inline_tests: false,
             stored_callable_contracts: None,
         },
-    ))
+    );
+    module.string_conversion_contract = incan_frontend::body_ir::compilation_string_conversion_contract(
+        [&parsed],
+        &loaves,
+        &std::collections::BTreeSet::new(),
+    )
+    .ok_or("unsupported fixture string conversion contract identity")?;
+    Ok(module)
 }
 
 /// Check the fixture once and issue its selected declaration records and checked archive.
