@@ -1,0 +1,66 @@
+"""A compiler-record publication's portable reference to the original producer receipt."""
+
+from rust::incan_loaf_names import artifact_stem
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
+from files import read_bytes
+from publication import publish_binary
+from source_archive_codec import TarEntry
+from rust_fact_values import fact_digest
+
+const BAKED_LOAF: bytes = b"baklof\x00"
+const RECEIPT_FIELD: bytes = b"recpt_"
+
+
+pub model BakedLoaf:
+    """The SHA-256 of the producer's exact compiler-record receipt."""
+
+    pub receipt_digest: str
+
+    pub def member(self, loaf: str) -> Result[TarEntry, str]:
+        """Carry the typed digest beside the published compiler records."""
+        return Ok(TarEntry(path=f"artifacts/{evidence_name(loaf)}", data=self.encode()?, executable=false))
+
+    pub def write(self, directory: Path, loaf: str) -> Result[None, str]:
+        """Place the producer receipt reference beside the verified records it names."""
+        return publish_binary(directory.joinpath(evidence_name(loaf)), self.encode()?)
+
+    def encode(self) -> Result[bytes, str]:
+        """Encode the typed producer receipt reference shared by the archive and Bakery."""
+        return encode_graph_row(BAKED_LOAF, description(), [
+            required_value(RECEIPT_FIELD, Value.Text(self.receipt_digest)),
+        ])
+
+
+pub def admitted_bake(root: Path, loaf: str) -> Result[BakedLoaf, str]:
+    """Recover the receipt digest from a verified bake and require any transport pin to match."""
+    digest = "sha256:" + hexlify(sha256.digest(read_bytes(root.joinpath(receipt_name(loaf)))?))
+    carried = root.joinpath(evidence_name(loaf))
+    if carried.is_file():
+        row = decode_graph_row(read_bytes(carried)?, BAKED_LOAF, description(), 1)?
+        recorded = text(row[0].value)?
+        if not fact_digest(recorded) or recorded != digest:
+            return Err(f"{loaf}: carried producer receipt differs from the verified bake")
+    return Ok(BakedLoaf(receipt_digest=digest))
+
+
+pub def receipt_name(loaf: str) -> str:
+    """Name the compiler's ordinary record-content receipt."""
+    return f"{artifact_stem(loaf)}.incnfacts"
+
+
+pub def evidence_name(loaf: str) -> str:
+    """Name the portable typed reference that travels with the receipt."""
+    return f"{artifact_stem(loaf)}.incnbaked"
+
+
+def description() -> Description:
+    """Describe the typed producer receipt reference."""
+    return model_description(BAKED_LOAF, "incan.oven.baked-loaf/1", [
+        ModelField(identity=RECEIPT_FIELD, name="receipt_digest", storage="string"),
+    ])

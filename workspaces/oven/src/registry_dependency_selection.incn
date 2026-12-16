@@ -1,5 +1,6 @@
 """Resolve a dependency edit from authenticated registry state and locally admitted units."""
 
+from rust::std::sync import Arc
 from dependency_plans import (
     ManifestChange, PublishedVersion, plan_remove, plan_update, published_version, require_offer_dependency,
 )
@@ -17,27 +18,18 @@ from semver_req import compare_versions, parse_requirement, parse_version, requi
 pub model RegistryDependencySelection:
     """One authenticated index's candidates and the installed profile that will consume them."""
 
-    pub audit: VerifiedAudit
+    pub audit: Arc[VerifiedAudit]
     pub profile: str
     pub units: list[RegistryUnit]
     pub publishers: list[str]
 
     pub def available(self, row: IndexVersion) -> Result[PublishedVersion, str]:
         """Require current publisher authority and an exact source and profile binding."""
-        label = f"{row.loaf} {row.version}"
-        scope = row.loaf.split("/")[0]
-        policy_publisher = match row.publisher_scope:
-            "" => row.publisher
-            declared => declared
-        if not (row.adopted and is_adopted_scope(scope)) and policy_publisher not in self.publishers:
-            return Err(f"{label}: publisher {row.publisher} is not trusted")
-        require_not_revoked(RevocationKind.Publisher, row.publisher, self.audit.revocations)?
+        require_source_policy(self.audit.as_ref(), row, self.publishers)?
         if row.publisher_scope != "":
-            require_not_revoked(RevocationKind.Publisher, row.publisher_scope, self.audit.revocations)?
-        if row.yanked:
-            return Err(f"{label}: the signed index has yanked this version")
-        audit_advisories(row.loaf, row.version, self.audit.advisories)?
-        registry = f"sha256:{self.audit.registry}"
+            return Ok(PublishedVersion(loaf=row.loaf, version=row.version))
+        label = f"{row.loaf} {row.version}"
+        registry = f"sha256:{self.audit.as_ref().registry}"
         for unit in self.units:
             if (
                 unit.loaf == row.loaf and unit.version == row.version and unit.registry == registry
@@ -55,7 +47,7 @@ pub model RegistryDependencySelection:
         2. Prefer a newer eligible version. Remove a direct dependency only after an authenticated withdrawal.
         """
         # 1. An observation for one registry never edits a pin from another registry.
-        if locked.origin != "registry" or locked.registry != f"sha256:{self.audit.registry}":
+        if locked.origin != "registry" or locked.registry != f"sha256:{self.audit.as_ref().registry}":
             return Err(f"{locked.name}: the index does not describe the locked registry")
         requirement = require_offer_dependency(original, manifest, locked.name)?
         wanted = parse_requirement(requirement)?
@@ -63,7 +55,8 @@ pub model RegistryDependencySelection:
         if len(pinned) != 1 or pinned[0].checksum != locked.checksum:
             return Err(f"{locked.name} {locked.version}: the signed index does not match the locked source")
         before = pinned[0]
-        blocked = before.yanked or audit_advisories(before.loaf, before.version, self.audit.advisories).is_err()
+        advisories = self.audit.as_ref().advisories
+        blocked = before.yanked or audit_advisories(before.loaf, before.version, advisories).is_err()
 
         # 2. A newer index row defines the upgrade. A signed withdrawal permits an explicit removal if none remains.
         current = parse_version(locked.version)?
@@ -74,7 +67,7 @@ pub model RegistryDependencySelection:
             version = parse_version(candidate.version)?
             if compare_versions(version, current) <= 0 or not requirement_matches(wanted, version):
                 continue
-            if audit_advisories(candidate.loaf, candidate.version, self.audit.advisories).is_err():
+            if audit_advisories(candidate.loaf, candidate.version, self.audit.as_ref().advisories).is_err():
                 continue
             candidates.append(PublishedVersion(loaf=locked.name, version=candidate.version))
         if len(candidates) == 0 and blocked:
@@ -90,3 +83,24 @@ pub model RegistryDependencySelection:
         if blocked and change.text == original:
             return Err(f"{locked.name} {locked.version}: the requirement blocks recovery from signed registry state")
         return Ok(change)
+
+
+pub def require_source_policy(
+    audit: VerifiedAudit, row: IndexVersion, publishers: list[str], pinned: bool = false,
+) -> Result[None, str]:
+    """Check publisher enrollment, revocations and availability of one authenticated source version."""
+    label = f"{row.loaf} {row.version}"
+    scope = row.loaf.split("/")[0]
+    policy_publisher = match row.publisher_scope:
+        "" => row.publisher
+        declared => declared
+    if not (row.adopted and is_adopted_scope(scope)) and policy_publisher not in publishers:
+        return Err(f"{label}: publisher {row.publisher} is not trusted")
+    require_not_revoked(RevocationKind.Publisher, row.publisher, audit.revocations)?
+    if row.publisher_scope != "":
+        require_not_revoked(RevocationKind.Publisher, row.publisher_scope, audit.revocations)?
+    if row.yanked and not pinned:
+        return Err(f"{label}: the signed index has yanked this version")
+    audit_advisories(row.loaf, row.version, audit.advisories)?
+    require_not_revoked(RevocationKind.Artifact, row.checksum, audit.revocations)?
+    return Ok(None)

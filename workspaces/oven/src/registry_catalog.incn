@@ -1,0 +1,78 @@
+"""Authenticate package projections from the registry provider selected for this request."""
+
+from rust::std::sync import Arc
+from rust::std::time import SystemTime, UNIX_EPOCH
+from home_paths import installation_catalog
+from loaf_identity import validate_loaf_identity
+from registry_audit_wire import VerifiedAudit
+from registry_configuration import RegistryConfiguration
+from registry_index import signed_registry_index_rows
+from registry_observation import retain_audit
+from registry_projection import ServedProjection
+from registry_source_selection import RegistryCatalog, RegistryPackage
+from registry_transport import RegistryTransport, utf8
+
+const AUDIT_PATH: str = "audit/v1.json"
+
+
+pub def select_package_index(
+    mut catalog: BorrowedMut[RegistryCatalog], loaf: str, authority: str = "", hosted: bool = true,
+) -> Result[Option[RegistryPackage], str]:
+    """
+    1. Find the operator-selected local projection, respecting any existing source pin.
+    2. Otherwise ask the configured HTTPS bases when the request uses hosted supply.
+    """
+    # 1. A local mirror is an explicit choice of transport for its registry.
+    validate_loaf_identity(loaf)?
+    path = f"index/{loaf}"
+    registries = [
+        registry for registry in catalog.registries
+        if authority == "" or f"sha256:{registry.root.registry}" == authority
+    ]
+    mut local: Option[RegistryPackage] = None
+    for registry in registries:
+        if let Some(directory) = registry.mirror:
+            provider = RegistryTransport(mirror=Some(directory))
+            if let Some(projection) = ServedProjection.read(provider, path)?:
+                if local is not None:
+                    return Err(f"{loaf}: multiple configured registry mirrors contain this package")
+                local = Some(authenticate(catalog, loaf, registry, provider, projection)?)
+    if local is not None or not hosted:
+        return Ok(local)
+
+    # 2. An HTTPS miss can continue to the next configured base. A signature refusal propagates.
+    for registry in registries:
+        if registry.mirror is not None:
+            continue
+        for base in registry.served_bases:
+            provider = RegistryTransport(base=base)
+            if let Some(projection) = ServedProjection.read(provider, path)?:
+                return Ok(Some(authenticate(catalog, loaf, registry, provider, projection)?))
+    return Ok(None)
+
+
+def authenticate(
+    mut catalog: BorrowedMut[RegistryCatalog], loaf: str, registry: RegistryConfiguration,
+    provider: RegistryTransport, offered: ServedProjection,
+) -> Result[RegistryPackage, str]:
+    """Reuse the request's verified log and check the package's signed projection against it."""
+    audit = observed_audit(catalog, registry, provider)?
+    rows = signed_registry_index_rows(audit.as_ref(), loaf, offered.content, offered.statement)?
+    return Ok(RegistryPackage(registry=registry, provider=provider, audit=audit, rows=rows))
+
+
+def observed_audit(
+    mut catalog: BorrowedMut[RegistryCatalog], registry: RegistryConfiguration, provider: RegistryTransport,
+) -> Result[Arc[VerifiedAudit], str]:
+    """Observe each registry and served base once within this request."""
+    key = (registry.root.registry, provider.origin(AUDIT_PATH))
+    if let Some(known) = catalog.audits.get(key):
+        return Ok(known)
+    clock = SystemTime.now().duration_since(UNIX_EPOCH).map_err((error) => f"cannot read the audit clock: {error}")?
+    raw = provider.required(AUDIT_PATH)?
+    verified = Arc.new(retain_audit(
+        installation_catalog()?, registry.root, utf8(AUDIT_PATH, raw)?, int(clock.as_secs()),
+        max_age_seconds=registry.max_age_seconds, online=provider.mirror is None,
+    )?)
+    catalog.audits[key] = verified.clone()
+    return Ok(verified)

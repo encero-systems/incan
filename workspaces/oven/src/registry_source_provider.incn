@@ -1,0 +1,114 @@
+"""Resolve authored sources through the authenticated registry provider."""
+
+from rust::std::ops import DerefMut
+from rust::std::sync import Arc
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from git_store import GitStore
+from registry_catalog import select_package_index
+from registry_dependency_selection import require_source_policy
+from registry_index import IndexVersion
+from registry_source_selection import AuthoredSources, RegistryCatalog, RegistryMemo, RegistryPackage, RegistrySource
+from registry_projection import ServedProjection, verify_projection
+from registry_transport import ArchiveKind
+from registry_trust import StatementKind
+from source_archive_codec import read_archive
+from trust_policy import PUBLISHER, load as load_trust
+
+
+pub def select_source(
+    state: RegistryMemo, loaf: str, requirement: str, direct: bool,
+) -> Result[Option[RegistrySource], str]:
+    """Borrow one request's registry state for this source selection."""
+    mut held = state.as_ref().lock().map_err((_) => "the registry source selection lock is poisoned")?
+    return supply(held.deref_mut(), loaf, requirement, direct)
+
+
+def supply(
+    mut state: BorrowedMut[AuthoredSources], loaf: str, requirement: str, direct: bool,
+) -> Result[Option[RegistrySource], str]:
+    """
+    Admit an authored source for the ordinary dependency graph.
+
+    1. Find the configured provider and authenticate its sparse index.
+    2. Keep the compatible source pin or select the requested version and apply publisher policy.
+    3. Admit the exact source archive and share its copy across this graph.
+    """
+    # 1. A missing projection cannot move a pinned source to the installed supply.
+    pins = state.policy.pins(loaf, requirement)?
+    if len(pins) > 1:
+        return Err(f"{loaf}: more than one authored source pin satisfies {requirement}")
+    authority = match len(pins):
+        1 => pins[0].registry
+        _ => ""
+    package = match select_package(state, loaf, authority)?:
+        Some(found) => found
+        None =>
+            if len(pins) > 0:
+                return Err(f"{loaf}: no configured registry serves the locked source")
+            return Ok(None)
+    observed = package.as_ref()
+    if len([row for row in observed.rows if row.publisher_scope != ""]) == 0:
+        if len(pins) > 0:
+            return Err(f"{loaf}: registry omitted the locked authored publication")
+        return Ok(None)
+
+    # 2. Version selection precedes native unit selection.
+    row = state.policy.select_row(observed, loaf, requirement, direct, pins)?
+    if state.publishers is None:
+        state.publishers = Some(load_trust(Some(state.consumer))?.values(PUBLISHER))
+    require_source_policy(observed.audit.as_ref(), row, state.publishers.unwrap_or([]), pinned=len(pins) == 1)?
+
+    # 3. Each selected version is placed once for the graph's shared manifest reader.
+    key = f"{row.loaf}@{row.version}"
+    if let Some(selected) = state.selected.get(key):
+        return Ok(Some(selected))
+    source = place_source(package, row)?
+    state.selected[key] = source
+    return Ok(Some(source))
+
+
+def select_package(
+    mut state: BorrowedMut[AuthoredSources], loaf: str, authority: str,
+) -> Result[Option[Arc[RegistryPackage]], str]:
+    """Read operator registrations once and retain each authenticated package projection."""
+    if let Some(selected) = state.packages.get(loaf):
+        return Ok(Some(selected))
+    if len(state.catalog.registries) == 0:
+        state.catalog = RegistryCatalog.open(state.consumer)?
+    offered = select_package_index(state.catalog, loaf, authority)?
+    if let Some(found) = offered:
+        package = Arc.new(found)
+        state.packages[loaf] = package.clone()
+        return Ok(Some(package))
+    return Ok(None)
+
+
+def place_source(package: Arc[RegistryPackage], row: IndexVersion) -> Result[RegistrySource, str]:
+    """Check the archive and version manifest and admit one copy at its exact assumed source identity."""
+    provider = package.as_ref().provider
+    origin = provider.origin(f"{row.loaf}/{row.version}")
+    stores = GitStore.selected()?
+    checksum = row.checksum
+    published = signed_source_manifest(package.as_ref(), row)?
+    manifest_digest = hexlify(sha256.digest(published))
+    if let Some(root) = stores.admitted(origin, checksum)?:
+        return Ok(RegistrySource(package=package, row=row, root=root, manifest_digest=manifest_digest))
+    raw = match provider.archive(ArchiveKind.Source, checksum, row.location)?:
+        Some(found) => found
+        None => return Err(f"{row.loaf} {row.version}: registry is missing source archive {checksum}")
+    members = read_archive(raw)?
+    if len([member.path for member in members if member.path == "loaf.toml" and member.data == published]) != 1:
+        return Err(f"{row.loaf} {row.version}: authored archive manifest differs from the issued manifest")
+    root = stores.admit_registry_source(origin, checksum, members)?
+    return Ok(RegistrySource(package=package, row=row, root=root, manifest_digest=manifest_digest))
+
+
+def signed_source_manifest(package: Borrowed[RegistryPackage], row: IndexVersion) -> Result[bytes, str]:
+    """Authenticate the version's rendered manifest at its immutable path."""
+    path = f"{row.loaf}/{row.version}/loaf.toml"
+    offered = match ServedProjection.read(package.provider, path)?:
+        Some(pair) => pair
+        None => return Err(f"{row.loaf} {row.version}: registry is missing its signed authored manifest")
+    _ = verify_projection(package.audit.as_ref(), StatementKind.Manifest, path, offered.content, offered.statement, 0)?
+    return Ok(offered.content)

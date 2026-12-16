@@ -331,6 +331,13 @@ pub class GitStore:
         trace(f"local Loaf admitted from {origin.0} ({digest})")
         return Ok(digest)
 
+    pub def admit_registry_source(self, origin: str, digest: str, members: list[TarEntry]) -> Result[Path, str]:
+        """Keep a verified registry archive in the immutable source-copy store under its signed digest."""
+        self.place_local(origin, digest, members)?
+        match self.admitted(origin, digest)?:
+            Some(root) => return Ok(root)
+            None => return Err(f"verified registry source {digest} has no admitted copy")
+
     pub def current(self, directory: str) -> Result[Option[str], str]:
         """The digest this Bakery admits the local Loaf at `directory` at, for a consumer whose lock pins none."""
         match self.remembered(directory)?:

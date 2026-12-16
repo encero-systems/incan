@@ -48,6 +48,7 @@ from compile_time_trust import MISSING_TRUST_CODE
 from engine_overlay import OverlayDiagnostic, is_editor_view
 from store_path_conversion import snapshot, store_path
 from toolchain import Toolchain, load_toolchain, toolchain_directory
+from registry_reader import registry_reader
 from unit import UnitDescription, describe, with_c_abi_target
 from engine_unit_options import decode_unit_options
 from clove_units import serve_c_compiler
@@ -715,6 +716,7 @@ def requested_unit(
         root,
         profile,
         options.request,
+        reader=registry_reader(),
         selected_toolchain=Some(toolchain),
         selected_standard=standard,
     )?

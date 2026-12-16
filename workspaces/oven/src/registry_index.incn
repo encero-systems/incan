@@ -6,6 +6,7 @@ from json_fields import required_flag, required_text, string_value
 from loaf_identity import validate_loaf_identity
 from registry_audit_wire import VerifiedAudit
 from registry_projection import verify_projection
+from registry_transport import ArchiveLocation
 from registry_trust import StatementKind
 from rust_fact_values import fact_digest
 from semver_req import parse_version
@@ -21,6 +22,7 @@ pub model IndexVersion:
     pub yanked: bool
     pub adopted: bool = false
     pub publisher_scope: str = ""
+    pub location: Option[ArchiveLocation] = None
 
 
 pub def published_index_versions(
@@ -39,7 +41,7 @@ pub def signed_index_rows(
     return index_rows(loaf, index)
 
 
-pub def signed_mirror_index_rows(
+pub def signed_registry_index_rows(
     audit: VerifiedAudit, loaf: str, index: bytes, statement: str,
 ) -> Result[list[IndexVersion], str]:
     """Require the registry's detached index statement and the signed source events that cover its rows."""
@@ -71,6 +73,7 @@ pub def mirror_index_rows(audit: VerifiedAudit, loaf: str, index: bytes) -> Resu
                 verified.append(IndexVersion(
                     loaf=loaf, version=row.version, checksum=source.checksum, publisher=source.publisher,
                     yanked=source.yanked, adopted=source.adopted, publisher_scope=source.publisher_scope,
+                    location=source.location,
                 ))
     if len(verified) != len([key for key in audit.versions.keys() if key.startswith(loaf + "@")]):
         return Err(f"{loaf}: mirror index is missing versions covered by the signed log")

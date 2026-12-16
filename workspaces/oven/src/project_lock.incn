@@ -8,6 +8,8 @@ from features import FeatureRequest
 from git_pins import GitSource
 from git_sources import GitRevisionKind
 from home_paths import TOOLCHAIN
+from intake import authored_source, select_registry_sources
+from registry_source_provider import select_source
 from intake import (
     ManifestReader,
     admission_lines,
@@ -379,6 +381,14 @@ def reconcile(
                 change = build_identity_change(known.toolchain.identity, identity)
                 return Err(f"{path.0} differs in {change}; run `oven lock`")
     mode = selected_mode(existing, requested_mode)
+    mut previous: Option[OvenLock] = None
+    if let Some(known) = existing:
+        if keeps_existing(known, requested_mode, mode):
+            previous = Some(known)
+    select_registry_sources(
+        reader, mode, locked or check, previous,
+        (state, loaf, requirement, direct) => select_source(state, loaf, requirement, direct),
+    )
     rustc = rust_compiler(toolchain)
     configuration = target_configuration(rustc)?
     demand = LocalDemand(
@@ -588,7 +598,13 @@ def resolved_lock(
     mut loaves: list[LockLoaf] = []
     for facet in facets:
         mut entry = local_entry(root, facet, facets, registry, target)?
-        if entry.origin == "path":
+        if let Some(source) = authored_source(reader, facet.project):
+            if entry.origin != "root":
+                entry.origin = "registry"
+                entry.registry = source.authority()
+                entry.checksum = source.row.checksum
+                entry.revision = 1
+        elif entry.origin == "path":
             # A Loaf from a Git tree is pinned by its commit; a local Loaf admitted by copy, by its copy's digest at
             # the directory it was admitted from, never the store's.
             match git_source_of(reader, facet.project):

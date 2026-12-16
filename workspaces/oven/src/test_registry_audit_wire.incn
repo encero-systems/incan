@@ -3,6 +3,7 @@
 from std.encoding.base64 import b64decode, b64encode
 from std.encoding.hex import hexlify, unhexlify
 from std.hash import sha256
+from rust::std::sync import Arc
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
@@ -18,7 +19,7 @@ from registry_audit_selection import LockedRegistryAudit, NO_REGISTRY_ORIGIN, au
 from registry_audit_wire import VerifiedAudit, verify_audit_document
 from registry_configuration import RegistryConfiguration, read_registries
 from registry_dependency_selection import RegistryDependencySelection
-from registry_index import mirror_index_rows, published_index_versions, signed_mirror_index_rows
+from registry_index import mirror_index_rows, published_index_versions, signed_registry_index_rows
 from registry_observation import audit_observed_lock, retain_audit, retained_audit
 from registry_projection import verify_projection
 from registry_units import RegistryUnit
@@ -594,7 +595,7 @@ pub def test_signed_dependency_changes_require_a_trusted_publisher_and_exact_uni
         domain="target", directory="release", profile="release", entry=identity,
     )
     mut selection = RegistryDependencySelection(
-        audit=audit, profile="release", units=[successor], publishers=["example"],
+        audit=Arc.new(audit), profile="release", units=[successor], publishers=["example"],
     )
 
     # 1. The source change is an authenticated new version, and the producer matches its exact source.
@@ -626,8 +627,10 @@ pub def test_signed_dependency_changes_require_a_trusted_publisher_and_exact_uni
     yank_pin = LockLoaf(
         name=loaf, version="1.0.0", origin="registry", registry=f"sha256:{yank_audit.registry}", checksum=first,
     )
-    selection.audit = yank_audit
-    removed = selection.update(yank_pin, yank_rows, manifest, "loaf.toml")?
+    withdrawal = RegistryDependencySelection(
+        audit=Arc.new(yank_audit), profile="debug", units=[successor], publishers=["example"],
+    )
+    removed = withdrawal.update(yank_pin, yank_rows, manifest, "loaf.toml")?
     assert removed.text == original
     hosted = directory.joinpath("hosted")
     io_result(hosted.mkdir(false, false))?
@@ -667,13 +670,15 @@ def prove_authored_projection(directory: Path, checksum: str) -> Result[None, st
     loaf = "example/loaf"
     row = index_version("1.0.0", checksum, false)?.replace('"publisher":"example"', f'"publisher":"{identity}"')
     index = detached_statement(directory, audit, StatementKind.Index, f"index/{loaf}", row.encode())?
-    verified = signed_mirror_index_rows(audit, loaf, row.encode(), index)?[0]
+    verified = signed_registry_index_rows(audit, loaf, row.encode(), index)?[0]
     assert verified.publisher == identity and verified.publisher_scope == "example"
     unit = RegistryUnit(
         loaf=loaf, version="1.0.0", registry=f"sha256:{audit.registry}", source_digest=checksum, entry=checksum,
         domain="target", directory="release", profile="release",
     )
-    selection = RegistryDependencySelection(audit=audit, profile="release", units=[unit], publishers=["example"])
+    selection = RegistryDependencySelection(
+        audit=Arc.new(audit), profile="release", units=[unit], publishers=["example"],
+    )
     assert selection.available(verified).is_ok()
 
     path = f"{loaf}/1.0.0/assets.json"

@@ -28,15 +28,15 @@ from files import read, write
 from git_pins import EVERY_LOCAL, local_key
 from git_sources import GitRequest
 from intake import ManifestReader
-from lock_format import OvenLock, lock_path, read_lock, read_lock_text
+from loaf_identity import is_adopted_scope
+from lock_format import LockLoaf, OvenLock, lock_path, read_lock, read_lock_text
 from workspace_inheritance import root_members
 from pub::incan_platform.error_text import io_result
 from manifest_intent import parse_document
 from project_lock import LockCommand, locked_report, root_project, selected_mode
-from registry_configuration import RegistryConfiguration, configured_registries
+from registry_catalog import select_package_index
+from registry_source_selection import RegistryCatalog, RegistryPackage
 from registry_dependency_selection import RegistryDependencySelection
-from registry_index import IndexVersion
-from registry_mirror_index import observe_package, package_mirror
 from registry_units import RegistryUnit
 from rust_registry import read_registry_units
 from toolchain import load_toolchain
@@ -254,81 +254,104 @@ def planned_change(request: DependencyRequest, original: str, manifest: str) -> 
     units = read_registry_units(Path(toolchain.registry_units), "", ManifestReader(), false)?.units
     versions = [PublishedVersion(loaf=unit.loaf, version=unit.version) for unit in units if unit.refusal == ""]
     root = Path(manifest).parent()
-    mirrors = [entry for entry in configured_registries(root)? if entry.mirror is not None]
-    if len(mirrors) > 0:
-        return plan_mirror_change(request, original, manifest, units, versions, mirrors)
-    return plan_registry_change(request, original, manifest, versions)
-
-
-def plan_mirror_change(
-    request: DependencyRequest, original: str, manifest: str, units: list[RegistryUnit],
-    versions: list[PublishedVersion], mirrors: list[RegistryConfiguration],
-) -> Result[ManifestChange, str]:
-    """Check the authenticated projection for every dependency served by an operator-configured mirror."""
-    root = Path(manifest).parent()
+    mut catalog = RegistryCatalog.open(root)?
     if request.verb == DependencyVerb.Add:
-        name = asked_name(request.name, [entry.loaf for entry in versions])?
-        loaf = full_name(name, [entry.loaf for entry in versions], "published Loaf")?
-        if let Some(registry) = package_mirror(loaf, mirrors)?:
-            selection, rows = selected_mirror(root, loaf, registry, units)?
-            candidates = [PublishedVersion(loaf=loaf, version=row.version) for row in rows if not row.yanked]
-            mut existing: Option[OvenLock] = None
-            path = lock_path(root)
-            if path.is_file():
-                existing = Some(read_lock(path)?)
-            newest = request.version == "" or selected_mode(existing, "") == "newest"
-            if let Some(selected) = published_version(candidates, loaf, request.version, newest)?:
-                version = selected[1].version
-                row = [item for item in rows if item.version == version][0]
-                available = selection.available(row)?
-                requirement = match request.version:
-                    "" => version
-                    supplied => supplied
-                return plan_add(loaf, requirement, request.key, original, manifest, [available])
-            return Err(f"{loaf}: no signed version satisfies `{request.version}`")
-        return Err(f"{loaf}: no configured registry mirror contains this package")
+        names = [entry.loaf for entry in versions]
+        loaf = full_name(asked_name(request.name, names)?, names, "published Loaf")?
+        if let Some(package) = select_package_index(catalog, loaf, hosted=not is_adopted_scope(loaf.split("/")[0]))?:
+            return plan_published_add(request, original, manifest, units, package, loaf)
+        return plan_add(loaf, request.version, request.key, original, manifest, versions)
 
     dependencies = registry_dependencies(original, manifest)?
     mut names = sorted(list(set([entry.loaf for entry in dependencies])))
     if request.name != "":
         names = [full_name(request.name, names, "registry dependency")?]
+    lock = optional_project_lock(root)?
     mut combined = ManifestChange(text=original, report=[])
     for loaf in names:
-        change = match package_mirror(loaf, mirrors)?:
-            Some(registry) => plan_mirrored_update(root, registry, loaf, combined.text, manifest, units)?
-            None => return Err(f"{loaf}: no configured registry mirror contains this package")
+        pin = direct_registry_pin(lock, loaf)?
+        authority = match pin:
+            Some(entry) => entry.registry
+            None => ""
+        package = select_package_index(catalog, loaf, authority, hosted=not is_adopted_scope(loaf.split("/")[0]))?
+        if package is None:
+            if let Some(selected) = pin:
+                if not selected.adopted and selected.entry == "":
+                    return Err(f"{loaf}: no configured registry serves the locked source")
+        change = match package:
+            Some(offered) => plan_published_update(pin, units, offered, loaf, combined.text, manifest)?
+            None => plan_update(loaf, combined.text, manifest, versions)?
         combined.text = change.text
-        combined.report.extend(change.report)
+        combined.report.extend([line for line in change.report if line != "nothing to raise"])
     if len(combined.report) == 0:
         combined.report.append("nothing to raise")
     return Ok(combined)
 
 
-def selected_mirror(
-    project: Path, loaf: str, registry: RegistryConfiguration, units: list[RegistryUnit],
-) -> Result[tuple[RegistryDependencySelection, list[IndexVersion]], str]:
-    """Open and verify the operator-owned mirror and the source facts consumed by dependency planning."""
-    package = observe_package(loaf, registry)?
-    publishers = load_trust(Some(project))?.values(PUBLISHER)
-    selection = RegistryDependencySelection(audit=package.audit, profile="debug", units=units, publishers=publishers)
-    return Ok((selection, package.rows))
+def plan_published_add(
+    request: DependencyRequest, original: str, manifest: str, units: list[RegistryUnit],
+    package: RegistryPackage, loaf: str,
+) -> Result[ManifestChange, str]:
+    """Select a version from the signed package projection and check its source policy."""
+    root = Path(manifest).parent()
+    candidates = [PublishedVersion(loaf=loaf, version=row.version) for row in package.rows if not row.yanked]
+    newest = request.version == "" or selected_mode(optional_project_lock(root)?, "") == "newest"
+    if let Some(selected) = published_version(candidates, loaf, request.version, newest)?:
+        version = selected[1].version
+        row = [item for item in package.rows if item.version == version][0]
+        available = dependency_selection(root, package, units)?.available(row)?
+        requirement = match request.version:
+            "" => version
+            supplied => supplied
+        return plan_add(loaf, requirement, request.key, original, manifest, [available])
+    return Err(f"{loaf}: no signed version satisfies `{request.version}`")
 
 
-def plan_mirrored_update(
-    root: Path, registry: RegistryConfiguration, loaf: str, original: str, manifest: str, units: list[RegistryUnit],
+def optional_project_lock(root: Path) -> Result[Option[OvenLock], str]:
+    """Open the current lock if an earlier dependency command has made one."""
+    path = lock_path(root)
+    if path.is_file():
+        return Ok(Some(read_lock(path)?))
+    return Ok(None)
+
+
+def direct_registry_pin(lock: Option[OvenLock], loaf: str) -> Result[Option[LockLoaf], str]:
+    """Find the direct registry pin without accepting a different transitive version of the same Loaf."""
+    if let Some(current) = lock:
+        mut direct: set[tuple[str, str, str]] = set([])
+        for entry in current.loaves:
+            if entry.origin == "root":
+                for edge in entry.dependencies:
+                    direct.add((edge.loaf, edge.version, edge.entry))
+        pins = [
+            entry for entry in current.loaves
+            if entry.origin == "registry" and entry.name == loaf and (entry.name, entry.version, entry.entry) in direct
+        ]
+        if len(pins) > 1:
+            return Err(f"{loaf}: the lock must select one direct registry pin")
+        if len(pins) == 1:
+            return Ok(Some(pins[0]))
+    return Ok(None)
+
+
+def plan_published_update(
+    pin: Option[LockLoaf], units: list[RegistryUnit], package: RegistryPackage,
+    loaf: str, original: str, manifest: str,
 ) -> Result[ManifestChange, str]:
     """Join the existing direct pin to its own registry observation before proposing a change."""
-    lock = read_lock(lock_path(root))?
-    mut direct: set[tuple[str, str, str]] = set([])
-    for entry in lock.loaves:
-        if entry.origin == "root":
-            for edge in entry.dependencies:
-                direct.add((edge.loaf, edge.version, edge.entry))
-    pins = [entry for entry in lock.loaves if entry.name == loaf and (entry.name, entry.version, entry.entry) in direct]
-    if len(pins) != 1:
-        return Err(f"{loaf}: the lock must select one direct registry pin")
-    selection, rows = selected_mirror(root, loaf, registry, units)?
-    return selection.update(pins[0], rows, original, manifest)
+    selected = match pin:
+        Some(direct) => direct
+        None => return Err(f"{loaf}: the lock must select one direct registry pin")
+    selection = dependency_selection(Path(manifest).parent(), package, units)?
+    return selection.update(selected, package.rows, original, manifest)
+
+
+def dependency_selection(
+    project: Path, package: RegistryPackage, units: list[RegistryUnit],
+) -> Result[RegistryDependencySelection, str]:
+    """Combine the authenticated package observation and operator publisher policy."""
+    publishers = load_trust(Some(project))?.values(PUBLISHER)
+    return Ok(RegistryDependencySelection(audit=package.audit, profile="debug", units=units, publishers=publishers))
 
 
 pub def plan_registry_change(

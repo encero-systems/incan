@@ -1,0 +1,130 @@
+"""Prove the installed consumer route against a signed local registry mirror."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.fs import Path
+from std.testing import fixture as test_fixture
+from bakery import find
+from baked_loaf import evidence_name
+from closure_fixture import installed_oven, items, text
+from files import make_directory, read, read_bytes, read_json, write
+from home import home
+from lock_format import read_lock
+from pub::incan_platform.error_text import io_result
+from registry_asset_fixture import publish_consumer_mirror
+from registry_asset_offer import AssetDemand
+from registry_builder import REGISTRY_BUILDER_KEY
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from source_archive_codec import read_archive
+
+
+pub def test_registry_add_locks_authored_source_and_build_admits_the_exact_unit() -> Result[None, str]:
+    """
+    Publish one real Loaf, then use an independent consumer to resolve, lock and build from its signed mirror.
+
+    The consumer imports a working value and its Bakery holds the asset the publisher's unit identity selected.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    oven = installed_oven()?
+    publisher = root.joinpath("publisher")
+    make_directory(publisher.joinpath("src"))?
+    manifest = '[project]\nname = "incan/widgets"\nversion = "1.0.0"\n'
+    write(publisher.joinpath("loaf.toml"), manifest)?
+    write(publisher.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 17\n")?
+    write(publisher.joinpath("README.md"), "# Widgets\n")?
+    write(publisher.joinpath("LICENSE"), "Test data\n")?
+    output = root.joinpath("publication")
+    _ = run(oven, publisher, ["publish", "--output", output.0], home()?)?
+    report = read_json(output.joinpath("publication.json"))?
+    assets = items(report, "assets")?
+    assert len(assets) == 1
+    digest = text(report.require("source").map_err((error) => error.message())?, "digest")?
+    identity = text(assets[0], "unit")?
+    payload = text(assets[0], "payload")?
+    archive = read_bytes(output.joinpath(text(assets[0], "archive")?))?
+    demand = AssetDemand(loaf="incan/widgets", version="1.0.0", source=digest, identity=identity)
+    entries = read_archive(archive)?
+    source = read_bytes(output.joinpath("source.tar"))?
+    for builder in ["publisher", "registry"]:
+        route = root.joinpath(builder + "-route")
+        config = publish_consumer_mirror(route.joinpath("mirror"), demand, archive, entries, source, manifest, builder)?
+        _ = prove_consumer_build(route, oven, config, demand, payload, builder)?
+    return Ok(None)
+
+
+def prove_consumer_build(
+    root: Path, oven: Path, config: Path, demand: AssetDemand, payload: str, builder: str,
+) -> Result[None, str]:
+    """Lock the published source and select the authenticated output in a fresh consumer Bakery."""
+    consumer = root.joinpath("consumer")
+    consumer_home = root.joinpath("consumer-home")
+    make_directory(consumer.joinpath("src"))?
+    make_directory(consumer_home)?
+    io_result(consumer_home.joinpath("toolchains").symlink_to(home()?.joinpath("toolchains")))?
+    operator_config = consumer_home.joinpath("config.toml")
+    settings = read(config)?
+    write(operator_config, settings)?
+    write(
+        consumer.joinpath("loaf.toml"),
+        '[project]\nname = "application"\nversion = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n',
+    )?
+    write(
+        consumer.joinpath("src/main.incn"),
+        "from pub::widgets import value\n\ndef main() -> None:\n    println(value())\n",
+    )?
+    _ = run(oven, consumer, ["add", "incan/widgets"], consumer_home)?
+    lock_path = consumer.joinpath("oven.lock")
+    first = read_bytes(lock_path)?
+    _ = run(oven, consumer, ["lock"], consumer_home)?
+    assert read_bytes(lock_path)? == first, "explicit lock changed the source pin made by add"
+    lock = read_lock(lock_path)?
+    pins = [entry for entry in lock.loaves if entry.name == demand.loaf]
+    assert len(pins) == 1
+    pin = pins[0]
+    assert pin.origin == "registry" and pin.registry.startswith("sha256:") and pin.checksum == demand.source
+    assert pin.revision == 1 and pin.entry == "" and not pin.adopted
+    incan = oven.parent().joinpath("incan")
+    binaries = consumer.joinpath("bin")
+    build = ["build", "src/main.incn", binaries.0, "--profile", "release"]
+    if builder == "registry":
+        without_pin = [line for line in settings.split("\n") if not line.startswith(REGISTRY_BUILDER_KEY)]
+        write(operator_config, "\n".join(without_pin))?
+        match run(incan, consumer, build, consumer_home):
+            Err(reason) => assert "registry-built units require a registry-builder pin" in reason, reason
+            Ok(_) => return Err("a registry builder without an operator builder pin was accepted")
+        assert find(consumer_home.joinpath("bakery"), demand.identity)?.is_none()
+        write(operator_config, settings)?
+    _ = run(incan, consumer, build, consumer_home)?
+    assert binaries.joinpath("application").is_file()
+    assert run(binaries.joinpath("application"), consumer, [], consumer_home)? == "17\n"
+    store = consumer_home.joinpath("bakery")
+    fact = match find(store, demand.identity)?:
+        None => return Err(f"the consumer did not admit the selected unit {demand.identity}")
+        Some(selected) => selected
+    assert len([member.path for member in fact.files if "sha256:" + member.digest == payload]) == 1
+    assert fact.identity == demand.identity
+    receipt = evidence_name(demand.loaf)
+    assert len([member.path for member in fact.files if member.path == receipt]) == 1, "unit was baked from source"
+    println(f"{builder}: locked {demand.loaf} {pin.version} and admitted {fact.identity}")
+    return Ok(None)
+
+
+def run(launcher: Path, project: Path, arguments: list[str], selected_home: Path) -> Result[str, str]:
+    """Run an installed command in the fixture's home and include its diagnostic on refusal."""
+    mut command = Command.new(launcher.0)
+    command.args(arguments).current_dir(project.0).env("INCAN_HOME", selected_home.0).env_remove("INCAN_BAKERY")
+    result = command.output().map_err((error) => str(error))?
+    out = str(from_utf8(result.stdout).map_err((error) => str(error))?)
+    if not result.status.success():
+        err = str(from_utf8(result.stderr).map_err((error) => str(error))?)
+        return Err(f"{launcher.name()} {arguments} exited {result.status}: {out}{err}")
+    return Ok(out)
+
+
+@test_fixture(autouse=true)
+def private_registry_home() -> None:
+    """Keep the fixture alive while its subprocess owners use the private Bakery."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

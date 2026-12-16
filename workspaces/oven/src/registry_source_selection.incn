@@ -1,0 +1,121 @@
+"""The source request and evidence shared by manifest intake and the registry provider."""
+
+from rust::std::sync import Arc, Mutex
+from std.fs import Path
+from dependency_plans import PublishedVersion, published_version
+from lock_format import LockLoaf, OvenLock
+from loaf_identity import LOAVES_PUB_REGISTRY_ID
+from registry_audit_wire import VerifiedAudit
+from registry_configuration import RegistryConfiguration, configured_registries, default_registry
+from registry_transport import RegistryTransport
+from registry_index import IndexVersion
+from semver_req import parse_requirement, parse_version, requirement_matches
+
+
+pub model RegistryPackage:
+    """An authenticated sparse index backed by one registration, transport and audit observation."""
+
+    pub registry: RegistryConfiguration
+    pub provider: RegistryTransport
+    pub audit: Arc[VerifiedAudit]
+    pub rows: list[IndexVersion]
+
+
+pub model RegistryCatalog:
+    """The operator registrations and verified audit documents shared within one request."""
+
+    pub registries: list[RegistryConfiguration] = []
+    pub audits: Dict[tuple[str, str], Arc[VerifiedAudit]] = {}
+
+    pub def open(project: Path) -> Result[RegistryCatalog, str]:
+        """Keep any operator-selected endpoint for the shipped authority and supply its default otherwise."""
+        mut registries = configured_registries(project)?
+        identities = [f"sha256:{registry.root.registry}" for registry in registries]
+        if LOAVES_PUB_REGISTRY_ID not in identities:
+            registries.append(default_registry()?)
+        return Ok(RegistryCatalog(registries=registries))
+
+pub model RegistrySource:
+    """The source copy and publication selected before any compiled asset is considered."""
+
+    pub package: Arc[RegistryPackage]
+    pub row: IndexVersion
+    pub root: Path
+    pub manifest_digest: str
+
+    pub def authority(self) -> str:
+        """Return the canonical registry identity named by the source lock."""
+        return "sha256:" + self.package.as_ref().audit.as_ref().registry
+
+
+pub model SourcePolicy:
+    """A manifest reader's version policy and exact prior lock pins."""
+
+    pub mode: str = "lowest"
+    pub locked: bool = false
+    pub previous: Option[OvenLock] = None
+
+
+    pub def pins(self, loaf: str, requirement: str) -> Result[list[LockLoaf], str]:
+        """Keep only format-1 authored source pins satisfying this exact dependency requirement."""
+        if let Some(lock) = self.previous:
+            wanted = parse_requirement(requirement)?
+            mut matching: list[LockLoaf] = []
+            for entry in lock.loaves:
+                if (
+                    entry.origin == "registry" and entry.name == loaf and not entry.adopted
+                    and entry.entry == "" and entry.revision == 1
+                    and requirement_matches(wanted, parse_version(entry.version)?)
+                ):
+                    matching.append(entry)
+            return Ok(matching)
+        return Ok([])
+
+    pub def select_row(
+        self, package: Borrowed[RegistryPackage], loaf: str, requirement: str, direct: bool, pins: list[LockLoaf],
+    ) -> Result[IndexVersion, str]:
+        """A compatible pin must still match its signed source; a new request selects by SemVer preference."""
+        if len(pins) > 1:
+            return Err(f"{loaf}: more than one authored source pin satisfies {requirement}")
+        if len(pins) == 1:
+            pin = pins[0]
+            if pin.registry != f"sha256:{package.audit.as_ref().registry}":
+                return Err(f"{loaf}: the selected provider uses another registry than the lock")
+            for row in package.rows:
+                if row.version == pin.version and row.checksum == pin.checksum and row.publisher_scope != "":
+                    return Ok(row)
+            return Err(f"{loaf} {pin.version}: the signed index does not cover the locked source")
+        if self.locked:
+            return Err(f"{loaf}: the authored source is not pinned in oven.lock; run `oven lock`")
+        offered = [
+            PublishedVersion(loaf=loaf, version=row.version)
+            for row in package.rows if row.publisher_scope != "" and not row.yanked
+        ]
+        newest = self.mode == "newest" or (self.mode == "lowest-direct" and not direct)
+        if let Some(found) = published_version(offered, loaf, requirement, newest)?:
+            for row in package.rows:
+                if row.version == found[1].version:
+                    return Ok(row)
+        return Err(f"{loaf}: no signed authored source satisfies `{requirement}`")
+
+
+
+pub model AuthoredSources:
+    """The registry inputs and admitted source generations shared within one request."""
+
+    pub consumer: Path
+    pub policy: SourcePolicy
+    pub catalog: RegistryCatalog = RegistryCatalog()
+    pub publishers: Option[list[str]] = None
+    pub packages: Dict[str, Arc[RegistryPackage]] = {}
+    pub selected: Dict[str, RegistrySource] = {}
+
+
+# A manifest reader keeps the same registry observations while describing each dependency.
+pub type RegistryMemo = Arc[Mutex[AuthoredSources]]
+pub type Supply = Callable[(RegistryMemo, str, str, bool) -> Result[Option[RegistrySource], str]]
+
+
+pub def open_memo(consumer: Path, policy: SourcePolicy) -> RegistryMemo:
+    """Own one mirror selection for the lifetime of the manifest reader requesting it."""
+    return Arc.new(Mutex.new(AuthoredSources(consumer=consumer, policy=policy)))

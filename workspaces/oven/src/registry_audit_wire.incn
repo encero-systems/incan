@@ -10,6 +10,7 @@ from registry_advisory import AdvisoryAction, VerifiedAdvisory
 from registry_checkpoint import Checkpoint, DEFAULT_MAX_AGE_SECONDS, verify_checkpoint
 from registry_publisher import PublisherRule, publisher_in_force, publisher_rule, publisher_run
 from registry_revocation import AuditedAsset, AuditedPublisherAsset, RevocationKind, VerifiedRevocation
+from registry_transport import ArchiveLocation
 from registry_trust import (
     Key,
     KeyKind,
@@ -50,6 +51,7 @@ pub model VersionAuthority:
     pub yanked: bool
     pub adopted: bool
     pub publisher_scope: str = ""
+    pub location: Option[ArchiveLocation] = None
 
 
 pub model VerifiedAudit:
@@ -256,9 +258,11 @@ def record_version_event(
     mut checksum = ""
     mut publisher = ""
     mut publisher_scope = ""
+    mut location: Option[ArchiveLocation] = None
     if authored:
         source = json_result(event.require("source"))?
         checksum = required_text(source, "archive")?
+        location = ArchiveLocation.optional(source)?
         run = publisher_run(json_result(event.require("publisher"))?)?
         if not publisher_in_force(log.publishers, scope, run, sequence):
             return Err(f"{key}: source publication has no trusted publisher in force")
@@ -272,6 +276,7 @@ def record_version_event(
     adopted = kind == "adopt" and event.get("adopted").is_some()
     log.versions[key] = VersionAuthority(
         checksum=checksum, publisher=publisher, yanked=false, adopted=adopted, publisher_scope=publisher_scope,
+        location=location,
     )
     return Ok(None)
 

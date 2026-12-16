@@ -1,0 +1,11 @@
+"""Bind the authenticated registry provider to one ordinary manifest reader."""
+
+from intake import ManifestReader
+from registry_source_provider import select_source
+
+
+pub def registry_reader() -> ManifestReader:
+    """Give the current preparation the same source provider as ordinary lock reconciliation."""
+    return ManifestReader.with_registry((state, loaf, requirement, direct) => select_source(
+        state, loaf, requirement, direct,
+    ))
