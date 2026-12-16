@@ -13,6 +13,10 @@ use std::sync::OnceLock;
 /// The fixed number of native codegen partitions; a `u64` so the partition hash is reduced the same way on every host.
 const NATIVE_CGU_PARTITIONS: u64 = 16;
 
+#[cfg(test)]
+#[path = "placeholder_tests.rs"]
+mod placeholder_tests;
+
 /// The exact record input attached to one compiler definition.
 #[derive(Clone)]
 pub(crate) struct DefinitionInput {
