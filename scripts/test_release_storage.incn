@@ -5,6 +5,7 @@ from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, read, write
 from release_helpers import reclaim_release_scratch
 from release_reference import SEED_BRIDGE_SOURCE, SEED_TOOL_SOURCE, seed_projection_scratch
+from relink_seed_standard import SEED_STANDARD_SOURCE
 from release_run import release_paths
 from release_support import check_baseline, parse_release_options
 from release_verification import fixed_point_before_verification, packed_build_scratch
@@ -66,7 +67,8 @@ def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> R
     verifier_bakery = paths.output.joinpath("verification-home/bakery")
     seed_tools = paths.output.joinpath(SEED_TOOL_SOURCE)
     bridge = paths.output.joinpath(SEED_BRIDGE_SOURCE)
-    for output in [oven_target, support, lsp_target, built_bakery, verifier_bakery, seed_tools, bridge]:
+    seed_standard = paths.lane.joinpath(SEED_STANDARD_SOURCE)
+    for output in [oven_target, support, lsp_target, built_bakery, verifier_bakery, seed_tools, bridge, seed_standard]:
         make_directory(output)?
         write(output.joinpath("artifact"), "build output")?
     for evidence in [helper, archive, paths.output.joinpath("receipt.json")]:
@@ -79,9 +81,10 @@ def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> R
     assert not fixed_point_before_verification(paths, fixed_point, "/caller/bakery")
     assert len(seed_projection_scratch(paths, true)) == 0
     projections = seed_projection_scratch(paths, fixed_point.keep_trees)
-    assert [item.0 for item in projections] == [seed_tools.0, bridge.0]
+    assert [item.0 for item in projections] == [seed_tools.0, bridge.0, seed_standard.0]
     reclaim_release_scratch(paths.output, "seed-source-projections", projections)?
-    assert not seed_tools.exists() and not bridge.exists() and paths.source.is_dir()
+    assert not seed_tools.exists() and not bridge.exists() and not seed_standard.exists()
+    assert paths.source.is_dir()
     disposable = packed_build_scratch(paths, fixed_point, Some(verifier_bakery.0))
     assert [item.0 for item in disposable] == [lsp_target.0, support.0]
     reclaim_release_scratch(paths.output, "packed-build-scratch", disposable)?

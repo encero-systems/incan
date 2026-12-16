@@ -8,7 +8,9 @@ from std.json import JsonValue
 from pub::incan_platform.directory_retention import remove_retained_runtime_receipt, write_retained_runtime_receipt
 from pub::incan_platform.file_limits import raise_open_file_limit
 from pub::incan_platform.toolchain_location import TOOLCHAINS
-from check_support import io_result, json_result, make_directory, read, repository_from_working_directory, write, write_stderr
+from check_support import (
+    io_result, json_result, make_directory, read, repository_from_working_directory, write, write_stderr,
+)
 from driver_evidence import retain_driver_build_evidence
 from native_build import (
     DriverFactRequest,
@@ -76,6 +78,7 @@ from release_residents import ReleaseResidents
 from release_registry_supply import complete_registry_supply
 from rust_std_dispatch import build_rust_std_dispatch
 from relink_source import record_oven_source, require_oven_sources
+from relink_seed_selection import SEED_SOURCE_OPTION
 from release_helpers import (
     command_text,
     host_target,
@@ -122,7 +125,6 @@ from release_verification import (
 )
 from release_verifier_teardown import finish_installed_verifier
 from relink import DriverBuild, Relink, release_relink
-from relink_seed_selection import SEED_SOURCE_OPTION
 from verify_fixed_point import prove_fixed_point
 from verification_options import RECLAIM_VERIFICATION_WORK
 
@@ -300,7 +302,7 @@ def prepare_and_build(run: ReleaseRun) -> Result[tuple[Candidate, Path], str]:
     match prepared:
         Err(message) => return seed.finish(finish_build_home[tuple[Candidate, Path]](run, run.seed_oven, Err(message)))
         Ok(supply) =>
-            reference = match seed_build_environment(run).and_then((environment) => start_reference_census(run, environment)):
+            reference = match start_reference_census(run, seed_build_environment(run)?):
                 Ok(started) => started
                 Err(message) =>
                     return seed.finish(finish_build_home[tuple[Candidate, Path]](run, run.seed_oven, Err(message)))

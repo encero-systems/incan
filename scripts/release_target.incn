@@ -18,7 +18,7 @@ from std.environ import args
 from std.fs import Path
 from check_support import io_result, write_stderr
 from native_build import NativeContext, StandardProfile, build_standard_packages
-from oven_tests import host_memory, shared_memory
+from oven_test_program import host_memory, shared_memory
 
 
 model TargetBuild:

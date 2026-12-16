@@ -4,8 +4,8 @@ from rust::std::env import current_exe
 from std.fs import Path
 from check_support import io_result, write
 from reference_cache import reference_cache_root
-from release_helpers import reclaim_release_scratch
 from relink_seed_standard import SEED_STANDARD_SOURCE
+from release_helpers import reclaim_release_scratch
 from release_receipts import phase
 from release_residents import ReleaseResidents
 from release_run import ReleasePaths, ReleaseRun, release_step
