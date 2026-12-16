@@ -104,6 +104,25 @@ const GENERATOR_OPERATIONS: &str = concat!(
     "    assert list_zip() == 14\n",
     "    return 0\n",
 );
+const NATIVE_OPERANDS: &str = concat!(
+    "const COUNTS: FrozenDict[str, int] = {\"one\": 1}\n",
+    "const LEFT: FrozenSet[int] = {1}\n",
+    "const RIGHT: FrozenSet[int] = {2}\n\n",
+    "def select(key: str) -> int:\n    return COUNTS[key]\n\n",
+    "def differs(left: FrozenSet[int], right: FrozenSet[int]) -> bool:\n    return left != right\n\n",
+    "def numbers() -> Generator[float]:\n    yield 1.5\n    yield 2.5\n\n",
+    "def read(values: list[int]) -> int:\n    return values.count(2) + values.index(2) + values[0]\n\n",
+    "enum OperandState(str):\n    Ready = \"ready\"\n    Busy = \"busy\"\n\n",
+    "def label(value: OperandState) -> str:\n    return value.message()\n\n",
+    "def main() -> int:\n",
+    "    assert select(\"one\") == 1\n",
+    "    assert differs(LEFT, RIGHT)\n",
+    "    assert not differs(LEFT, LEFT)\n",
+    "    assert numbers().sum() == 4.0\n",
+    "    assert read([1, 2, 2, 3]) == 4\n",
+    "    assert label(OperandState.Ready) == \"Ready\"\n",
+    "    return 0\n",
+);
 
 /// Find the stable linker beside this fixture's verified driver generation. The test binary itself cannot serve
 /// linker requests, so its native session explicitly selects the installed linker on Darwin.
@@ -246,7 +265,8 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
     verify_checked_program(FROZEN_READS, "frozen-reads")?;
     verify_checked_program(super::role_tests::STATIC_OPERATIONS, "static-operations")?;
     verify_typed_sequences()?;
-    verify_generator_operations()
+    verify_generator_operations()?;
+    verify_checked_program(NATIVE_OPERANDS, "native-operands")
 }
 
 /// Demand checked generator owners and their helper, then execute both sides of their lazy protocol.
