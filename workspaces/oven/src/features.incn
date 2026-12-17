@@ -1,5 +1,6 @@
 """Project requests and the Incan dependency view of the shared local facet graph (RFC 114)."""
 
+from clove_units import CloveCompileSelection
 from intake import DependencyEdge, LocalIntake, ManifestReader
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets
 from rust_activation import ActivationPurpose, DependencyDomain
@@ -22,8 +23,15 @@ pub model ActiveGraph:
     pub active: Dict[str, list[str]]
     pub edges: list[DependencyEdge]
     pub facets: list[LocalFacet]
+    pub clove_facets: Dict[str, int] = {}
     # The generation selected for this graph, reused by description and compilation.
     pub toolchain: Option[Toolchain] = None
+
+    pub def clove_at(self, root: str) -> Option[CloveCompileSelection]:
+        """Find the selected target facet's compile entries for this Clove."""
+        if root in self.clove_facets:
+            return self.facets[self.clove_facets[root]].clove
+        return None
 
 
 pub def resolve_features(
@@ -62,17 +70,28 @@ pub def resolve_features(
     mut reached: list[str] = []
     mut active: Dict[str, list[str]] = {}
     mut edges: list[DependencyEdge] = []
-    for facet in facets:
+    mut clove_facets: Dict[str, int] = {}
+    for index in range(len(facets)):
+        facet = facets[index]
         if facet.domain != DependencyDomain.Target or facet.project not in known:
             continue
         if facet.project == root and facet.purpose != purpose:
             continue
         reached.append(facet.project)
         active[facet.project] = facet.features
+        if facet.clove is not None:
+            clove_facets[facet.project] = index
         for edge in intake.edges:
             if edge.requester_root != facet.project:
                 continue
             for selected in facet.local:
                 if selected.alias == edge.alias and selected.project == edge.dependency_root:
                     edges.append(edge)
-    return Ok(ActiveGraph(reached=reached, active=active, edges=edges, facets=facets, toolchain=Some(toolchain)))
+    return Ok(ActiveGraph(
+        reached=reached,
+        active=active,
+        edges=edges,
+        facets=facets,
+        clove_facets=clove_facets,
+        toolchain=Some(toolchain),
+    ))
