@@ -252,8 +252,21 @@ pub def macro_host_linker(sysroot: str) -> Result[tuple[list[str], list[str]], s
                 false => "/usr/bin/" + reported
             if Path(path).is_file():
                 executables.append(path)
+        executables.extend(self_contained_linker(sysroot))
         return Ok((executables, [f"-Clinker={cc}"]))
     return Ok(([], []))
+
+
+def self_contained_linker(sysroot: str) -> list[str]:
+    """
+    Name the selected sysroot's lld files that rustc's default Linux link runs, when the sysroot ships them.
+
+    rustc passes `-B <sysroot>/lib/rustlib/<host>/bin/gcc-ld -fuse-ld=lld`, so collect2 starts the `gcc-ld/ld.lld`
+    wrapper and the wrapper starts `rust-lld`. Each is granted as its exact file, never as its directory.
+    """
+    tools = Path(sysroot).joinpath(f"lib/rustlib/{build_host()}/bin")
+    linkers = [tools.joinpath("gcc-ld").joinpath("ld.lld"), tools.joinpath("rust-lld")]
+    return [linker.0 for linker in linkers if linker.is_file()]
 
 
 def output_directories(arguments: list[str]) -> Result[list[str], str]:
