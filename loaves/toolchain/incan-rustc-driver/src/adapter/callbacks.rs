@@ -67,11 +67,11 @@ impl Callbacks {
                 ));
             }
             if self.partition {
-                grouped
-                    .entry(plan.function_partition(&function.name))
-                    .or_default()
-                    .push(item);
+                let partition = plan.function_partition(&function.name);
+                super::rustc_queries::placeholders::record_ast(&item, Some(partition));
+                grouped.entry(partition).or_default().push(item);
             } else {
+                super::rustc_queries::placeholders::record_ast(&item, None);
                 krate.items.push(item);
             }
         }

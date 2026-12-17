@@ -337,7 +337,7 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
     let _ = track_definition(tcx, def, &plan);
     let read = match plan.mir_function(tcx, def) {
         Ok(Some(read)) => read,
-        Ok(None) => return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def),
+        Ok(None) => return placeholders::stock_mir(tcx, def),
         Err(error) => tcx.dcx().fatal(error.to_string()),
     };
     let function = read.function();
@@ -358,3 +358,6 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
         Err(error) => refuse(tcx, error),
     }
 }
+
+#[path = "placeholders.rs"]
+pub(super) mod placeholders;
