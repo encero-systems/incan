@@ -251,8 +251,10 @@ fn collect_trait_artifacts(value: &TraitArtifacts, refusals: &mut Vec<&'static s
         inferred_method_identities,
         adoption_type_args,
         body_ir_adoption_type_args,
+        stored_interfaces,
     } = value;
     collect_nonempty!(refusals, "TraitArtifacts"; direct_supertraits, type_params, method_identities, default_method_identities, standard_method_identities, self_method_identities, self_method_result_types, self_method_params, inferred_method_identities, adoption_type_args, body_ir_adoption_type_args);
+    collect_nonempty!(refusals, "TraitArtifacts"; stored_interfaces);
 }
 
 /// Refuse every unrepresented nonempty CAbiInteropArtifacts field; additions must choose a canonical capability.

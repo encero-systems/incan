@@ -354,6 +354,9 @@ impl TypeChecker {
                 ListEntry::Element(value) => {
                     let value_ty = self.check_expr_with_expected(value, hinted_elem_ty.as_ref());
                     member_types.push(value_ty.clone());
+                    if let Some(expected) = &hinted_elem_ty {
+                        self.record_trait_storage_destination(&value_ty, expected, value.span);
+                    }
                     if let Some(expected) = &hinted_elem_ty
                         && self.check_stored_collection_callable(value, &value_ty, expected, "list element")
                     {

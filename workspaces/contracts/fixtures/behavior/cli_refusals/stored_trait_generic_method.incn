@@ -1,0 +1,13 @@
+# behavior: A trait with a generic method cannot form stored values (#4606)
+# expect-exit: 1
+# expect-stderr-contains:
+#   Cannot store trait 'Poly': method 'convert' has type parameters
+
+trait Poly:
+    def convert[T](self, input: T) -> T
+
+model Catalog:
+    entries: list[Poly]
+
+def main() -> None:
+    pass

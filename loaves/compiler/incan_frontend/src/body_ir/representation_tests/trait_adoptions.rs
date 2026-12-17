@@ -155,3 +155,62 @@ fn a_default_in_two_adoptions_lowers_once_per_adoption() -> Result<(), Box<dyn s
     );
     Ok(())
 }
+
+/// A list uses one stored trait type and retains each reaching adopter's identity at the conversion.
+#[test]
+fn stored_trait_list_retains_checked_adopters() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"trait Entry:
+    def read(self) -> str
+
+model First with Entry:
+    def read(self) -> str:
+        return "first"
+
+model Second with Entry:
+    def read(self) -> str:
+        return "second"
+
+model Catalog:
+    entries: list[Entry]
+
+def catalog() -> Catalog:
+    return Catalog(entries=[First(), Second()])
+"#;
+    let (_, _, module) = checked_seed(source)?;
+    let catalog = module
+        .nominal_declarations
+        .iter()
+        .find(|declaration| declaration.name == "Catalog")
+        .ok_or("missing catalog declaration")?;
+    let fields = catalog.field_types.first().ok_or("missing catalog field")?;
+    let [IncanType::StoredTrait(value)] = fields
+        .collection_arguments(incan_lang::lang::types::CollectionTypeId::List)
+        .ok_or("catalog field is not a list")?
+    else {
+        return Err("catalog list has no checked trait storage".into());
+    };
+    assert_eq!(value.declaration.declaration_name, "Entry");
+    let body = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "catalog")
+        .ok_or("missing catalog body")?;
+    let conversions = body
+        .block
+        .stmts
+        .iter()
+        .filter_map(|statement| match &statement.kind {
+            bir::StatementKind::Assign {
+                rvalue: bir::Rvalue::EraseTrait(conversion),
+                ..
+            } => Some(conversion),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(conversions.len(), 2);
+    for (conversion, adopter) in conversions.into_iter().zip(["First", "Second"]) {
+        assert_eq!(conversion.adopter.declaration_name, adopter);
+        assert_eq!(&conversion.target, value.as_ref());
+    }
+    Ok(())
+}

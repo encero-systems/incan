@@ -102,6 +102,7 @@ fn project_module(module: &BodyIrModule, traits: &ProjectTraits<'_>) -> Result<B
     projection.value_enum_declarations = module.value_enum_declarations.clone();
     projection.trait_declarations = module.trait_declarations.clone();
     projection.trait_implementations = module.trait_implementations.clone();
+    projection.stored_trait_interfaces = module.stored_trait_interfaces.clone();
     projection.static_declarations = module.static_declarations.clone();
     projection.decorated_bindings = module.decorated_bindings.clone();
     projection.loaf_callables = module.loaf_callables.clone();
@@ -187,6 +188,9 @@ impl ProjectJoin<'_> {
             .extend(projection.value_enum_declarations);
         context.trait_declarations.extend(projection.trait_declarations);
         context.trait_implementations.extend(projection.trait_implementations);
+        context
+            .stored_trait_interfaces
+            .extend(projection.stored_trait_interfaces);
         context.static_declarations.extend(projection.static_declarations);
         context.decorated_bindings.extend(projection.decorated_bindings);
         for declaration in projection.loaf_callables {

@@ -398,6 +398,9 @@ impl TypeChecker {
                     Some(CallArg::Positional(value) | CallArg::Named(_, value)) => Some(value),
                     _ => None,
                 };
+                if let (Some(value), Some(actual)) = (value, arg_types.first()) {
+                    self.record_trait_storage_destination(actual, &element, value.span);
+                }
                 if let (Some(value), Some(actual)) = (value, arg_types.first())
                     && self.check_stored_collection_write(call.base, value, actual, &element, "list element")
                 {

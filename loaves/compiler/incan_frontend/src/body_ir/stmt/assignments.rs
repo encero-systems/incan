@@ -246,7 +246,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .body_ir_newtypes
             .assignment_type(span, self.type_info)
             .or_else(|| self.type_info.assignment_binding_type(span))
-            .map(|ty| self.checked_type(ty))
+            .map(|ty| {
+                super::super::trait_erasure::storage_type(ty, self.type_info, &self.type_parameters)
+                    .unwrap_or_else(|| self.checked_type(ty))
+            })
             .or_else(|| self.callable_value_ty(&assignment.value))
             .unwrap_or_else(|| self.resolve_ty(assignment.value.span));
         // A `mut` local owns what it holds: a native `&'static str` constant initializes owned text storage, so a

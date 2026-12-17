@@ -340,14 +340,14 @@ pub(super) fn nominal_field_types(
                     .fields
                     .iter()
                     .find(|checked| checked.name == field.node.name)
-                    .map(|checked| parameter_types::checked_parameter_type(&checked.ty, type_info, type_parameters))
+                    .map(|checked| parameter_types::checked_field_storage_type(&checked.ty, type_info, type_parameters))
                     .unwrap_or(IncanType::Unknown)
             } else {
                 type_info
                     .declarations
                     .model_field_types
                     .get(&field.span)
-                    .map(|ty| parameter_types::checked_parameter_type(ty, type_info, type_parameters))
+                    .map(|ty| parameter_types::checked_field_storage_type(ty, type_info, type_parameters))
                     .unwrap_or(IncanType::Unknown)
             }
         })
@@ -396,7 +396,7 @@ pub(super) fn retain_inherited_layout(
     retained.field_types = layout
         .fields
         .iter()
-        .map(|field| parameter_types::checked_parameter_type(&field.ty, type_info, &retained.type_parameters))
+        .map(|field| parameter_types::checked_field_storage_type(&field.ty, type_info, &retained.type_parameters))
         .collect();
     retained.field_public = layout
         .fields

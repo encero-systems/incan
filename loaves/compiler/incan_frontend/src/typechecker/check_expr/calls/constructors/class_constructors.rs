@@ -145,6 +145,7 @@ impl TypeChecker {
             });
             self.attach_stored_collection(collection, field_info.identity.as_ref(), display_name);
             self.record_value_destination_if_compatible(expr.span, &value_ty, &field_info.ty);
+            self.record_trait_storage_destination(&value_ty, expected, expr.span);
 
             if provided.contains_key(&canonical_name) {
                 self.errors.push(errors::duplicate_field_in_call(

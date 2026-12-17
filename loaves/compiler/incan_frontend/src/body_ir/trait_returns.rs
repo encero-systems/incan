@@ -1,13 +1,15 @@
 //! Preserve the concrete carrier behind legacy's opaque trait results and supertrait returns.
 //!
 //! Only checked trait annotations, canonical callees, and a selected method's exact Self-result fact authorize
-//! refinement. Different return carriers remain open and are refused; no boxing or vtable conversion is introduced.
+//! refinement. A return with distinct checked adopters settles on owned trait storage.
 
 use super::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir};
 use crate::body_ir::ContextModules;
 use incan_semantics_core::body_ir::NominalLookup;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+mod stored_returns;
 
 /// A retained callable's original source result and its current concrete representation witness.
 #[derive(Clone)]
@@ -125,7 +127,8 @@ pub(super) fn refine_body(body: &mut bir::Body, context: &ReturnContext<'_>) -> 
     if !retained.opaque {
         return None;
     }
-    let carrier = return_witness(&body.block, &body.locals, &body.named_type_identities)?;
+    let carrier = return_witness(&body.block, &body.locals, &body.named_type_identities)
+        .or_else(|| stored_returns::retain(body, context))?;
     if carrier == body.return_type {
         return None;
     }
@@ -251,16 +254,19 @@ fn refine_block(
             }
             bir::StatementKind::Assign { place, rvalue } if place.projection.is_empty() => {
                 let Some(local) = place.local_id() else { continue };
+                let Some(original_type) = original.get(local.index()) else {
+                    continue;
+                };
                 let retained_copy = match rvalue {
                     bir::Rvalue::Use(bir::Operand::Place(read)) if read.place.projection.is_empty() => {
                         read.place.local_id().is_some_and(|source| {
-                            original[source.index()] == original[local.index()]
-                                && locals[source.index()].ty != original[source.index()]
+                            original.get(source.index()) == Some(original_type)
+                                && locals[source.index()].ty != *original_type
                         })
                     }
                     _ => false,
                 };
-                if !trait_type(&original[local.index()], identities) && !retained_copy {
+                if !trait_type(original_type, identities) && !retained_copy {
                     continue;
                 }
                 let carrier = match rvalue {

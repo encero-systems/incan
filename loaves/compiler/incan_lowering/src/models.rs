@@ -64,6 +64,7 @@ pub fn model_type(
             represented,
             source_file,
         )?])),
+        IncanType::StoredTrait(value) => crate::stored_traits::carrier(value),
         IncanType::Trait(identity) => Ok(PlanType::Trait(
             authored_plan_symbol_id(
                 identity,

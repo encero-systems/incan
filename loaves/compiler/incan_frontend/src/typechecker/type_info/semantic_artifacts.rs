@@ -61,6 +61,8 @@ pub struct TraitArtifacts {
     /// existing semantic instantiation rule supplies owner parameter witnesses; legacy's explicit-only snapshot stays
     /// unchanged. Ambiguous or incomplete adoptions contribute no fact.
     pub body_ir_adoption_type_args: HashMap<crate::ast::Span, Vec<ResolvedType>>,
+    /// Source signatures retained only when an annotation asks for owned trait storage.
+    pub stored_interfaces: HashMap<ResolvedType, Vec<(Vec<ResolvedType>, MethodInfo)>>,
 }
 
 impl TraitArtifacts {

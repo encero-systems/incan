@@ -536,10 +536,13 @@ fn scalar_borrow_owner(
         return Ok(place);
     }
     if !mutable
-        && matches!(referent, PlanType::Parameter(..))
+        && (matches!(referent, PlanType::Parameter(..)) || crate::stored_traits::is_carrier(referent))
         && let Some(place) = shared_element_place(builder, &read.place, span)?
     {
         return Ok(place);
+    }
+    if mutable && crate::stored_traits::is_carrier(referent) && is_element_place(builder, &read.place)? {
+        return crate::element_borrows::mutable_element_place(builder, &read.place, span);
     }
     if !mutable && let Some(value) = reference_value_read(builder, &read.place, read.fact, span)? {
         match value.kind {

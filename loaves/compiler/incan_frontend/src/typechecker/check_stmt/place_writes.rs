@@ -271,6 +271,7 @@ impl TypeChecker {
             ));
         }
         self.record_value_destination_if_compatible(field_assign.value.span, &value_ty, &expected_ty);
+        self.record_trait_storage_destination(&value_ty, &expected_ty, field_assign.value.span);
     }
 
     /// Return the key and value types a list or dict index assignment writes through: `int` and the element type of a
@@ -315,6 +316,7 @@ impl TypeChecker {
         let value_ty = self.check_expr_with_expected(&index_assign.value, slot_types.as_ref().map(|(_, value)| value));
         if let Some((_, value_slot_ty)) = &slot_types {
             self.record_value_destination_if_compatible(index_assign.value.span, &value_ty, value_slot_ty);
+            self.record_trait_storage_destination(&value_ty, value_slot_ty, index_assign.value.span);
         }
 
         // Verify object is indexable and types match

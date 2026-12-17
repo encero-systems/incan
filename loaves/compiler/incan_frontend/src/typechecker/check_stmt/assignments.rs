@@ -560,14 +560,10 @@ impl TypeChecker {
     ) -> ResolvedType {
         if let Some(ty_ann) = &assign.ty {
             let ann_ty = annotated_ty.unwrap_or_else(|| self.resolve_type_checked(ty_ann));
-            let trait_typed_local = self.is_trait_typed_local_annotation(&ann_ty);
-            if trait_typed_local {
-                self.errors.push(errors::trait_typed_local_annotation_unsupported(
-                    &self.diagnostic_type(&ann_ty),
-                    ty_ann.span,
-                ));
-            } else {
+            if !self.check_stored_trait_annotation(&ann_ty, ty_ann.span) {
                 self.refuse_trait_type_nested_in_annotation(&ann_ty, ty_ann.span);
+            } else {
+                self.record_trait_storage_destination(&value_ty, &ann_ty, assign.value.span);
             }
             // RFC 164: a `mut` binding never receives an implicit clone of a borrowed value.
             if assign.binding == BindingKind::Mutable
@@ -619,9 +615,7 @@ impl TypeChecker {
                 };
                 self.errors.push(error);
             }
-            if trait_typed_local {
-                value_ty
-            } else if let Some(signature) = local_callable {
+            if let Some(signature) = local_callable {
                 signature.clone()
             } else {
                 ann_ty

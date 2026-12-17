@@ -47,6 +47,9 @@ fn adoption_arguments(
     adoptions: &BTreeMap<(CanonicalSymbolId, CanonicalSymbolId), Vec<IncanType>>,
     identities: &dyn NominalLookup,
 ) -> Option<Vec<IncanType>> {
+    if let IncanType::StoredTrait(value) = carrier {
+        return (&*value.declaration == trait_owner).then(|| value.arguments.clone());
+    }
     let (name, arguments) = match carrier {
         IncanType::Named(name) => (name, &[][..]),
         IncanType::Generic { base, args } => (base, args.as_slice()),

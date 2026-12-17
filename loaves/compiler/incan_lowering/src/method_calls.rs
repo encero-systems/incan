@@ -104,7 +104,7 @@ fn lower_checked_method_call(
     if arguments.is_empty() {
         return Err("invalid Body IR Method missing receiver".into());
     }
-    if crate::open_trait_calls::method(builder, target, arguments, destination, span)? {
+    if crate::open_trait_calls::method(module, builder, target, arguments, destination, span)? {
         return Ok(());
     }
     if let Some(path) = builder.constructors().open_callees.get(identity).cloned() {
@@ -632,7 +632,7 @@ pub fn owner_method_index(
 }
 
 /// Match the declared receiver frame against the caller's checked concrete model or enum carrier.
-fn receiver_matches(receiver: &PlanType, owner: &PlanType) -> bool {
+pub(crate) fn receiver_matches(receiver: &PlanType, owner: &PlanType) -> bool {
     match (owner, receiver) {
         (PlanType::Model(owner_index, _), PlanType::ModelRef(index, _) | PlanType::ModelMutRef(index, _)) => {
             index == owner_index

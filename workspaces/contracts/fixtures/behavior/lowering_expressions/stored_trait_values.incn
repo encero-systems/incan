@@ -1,0 +1,53 @@
+# behavior: A catalog can hold different adopters and dispatch from a list, fields, a local, a parameter, and a return value, including an awaited method (#4606)
+# expect-stdout:
+#   first
+#   second
+#   first
+#   second
+#   second async
+
+trait Entry:
+    def read(self) -> str
+    async def dispatch(self, suffix: str) -> str
+
+model First with Entry:
+    def read(self) -> str:
+        return "first"
+
+    async def dispatch(self, suffix: str) -> str:
+        return self.read() + suffix
+
+model Second with Entry:
+    def read(self) -> str:
+        return "second"
+
+    async def dispatch(self, suffix: str) -> str:
+        return self.read() + suffix
+
+model ModelSlot:
+    entry: Entry
+
+class ClassSlot:
+    pub entry: Entry
+
+model Catalog:
+    entries: list[Entry]
+
+def choose(first: bool) -> Entry:
+    if first:
+        return First()
+    return Second()
+
+def read(entry: Entry) -> str:
+    return entry.read()
+
+async def main() -> None:
+    catalog = Catalog(entries=[First(), Second()])
+    for entry in catalog.entries:
+        println(entry.read())
+    local: Entry = choose(True)
+    println(read(local))
+    model_slot = ModelSlot(entry=choose(False))
+    println(model_slot.entry.read())
+    class_slot = ClassSlot(entry=Second())
+    println(await class_slot.entry.dispatch(" async"))

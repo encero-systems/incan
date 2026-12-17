@@ -1,0 +1,19 @@
+# behavior: A catalog dispatches through published adoption records for a Second from a dependency Loaf (#4606)
+# expect-stdout:
+#   first
+#   second
+
+from pub::catalog_entries import Entry, Second
+
+
+model First with Entry:
+    def read(self) -> str:
+        return "first"
+
+model Catalog:
+    entries: list[Entry]
+
+def main() -> None:
+    catalog = Catalog(entries=[First(), Second()])
+    for entry in catalog.entries:
+        println(entry.read())

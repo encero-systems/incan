@@ -1,0 +1,6 @@
+pub trait Entry:
+    def read(self) -> str
+
+pub model Second with Entry:
+    def read(self) -> str:
+        return "second"

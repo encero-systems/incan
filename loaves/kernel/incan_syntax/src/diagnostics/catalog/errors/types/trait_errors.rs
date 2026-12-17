@@ -127,6 +127,14 @@ pub fn trait_typed_field_annotation_unsupported(
     .with_note("Trait annotations are supported on callable boundaries and `with` adoption clauses, not stored fields")
 }
 
+/// Refuse storing a source trait whose method signature has no common dispatch slot.
+pub fn trait_method_prevents_storage(trait_name: &str, method: &str, reason: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Cannot store trait '{trait_name}': method '{method}' {reason}"),
+        span,
+    )
+}
+
 /// Emitted when two supertraits require the same field with incompatible types (RFC 042).
 pub fn supertrait_requires_conflict(
     trait_name: &str,

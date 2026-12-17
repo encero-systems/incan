@@ -548,7 +548,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .type_info
             .resolved_builtin_method_call(call_span)
             .is_some_and(collection_method_changes_receiver)
-            || self.type_info.calls.mutable_receiver_method_calls.contains(&key);
+            || self.type_info.calls.mutable_receiver_method_calls.contains(&key)
+            || self.type_info.resolved_method_call(call_span).is_some_and(|call| {
+                matches!(
+                    call.dispatch,
+                    crate::typechecker::ResolvedMethodDispatch::Trait {
+                        receiver_is_mutable: true,
+                        ..
+                    }
+                )
+            });
         let fact = if mutable {
             bir::OwnershipFact::MutBorrow
         } else {

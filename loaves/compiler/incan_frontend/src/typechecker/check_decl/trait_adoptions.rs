@@ -451,7 +451,11 @@ impl TypeChecker {
     }
 
     /// Apply resolved type arguments to one trait definition so conformance uses the instantiated contract.
-    pub(super) fn instantiate_trait_info(&self, trait_info: &TraitInfo, args: &[ResolvedType]) -> TraitInfo {
+    pub(in crate::typechecker) fn instantiate_trait_info(
+        &self,
+        trait_info: &TraitInfo,
+        args: &[ResolvedType],
+    ) -> TraitInfo {
         let subst = type_param_subst_map(&trait_info.type_params, args);
         TraitInfo {
             type_params: trait_info.type_params.clone(),
@@ -772,7 +776,7 @@ impl TypeChecker {
     }
 
     /// Collect all methods from an instantiated trait and its supertraits with type arguments applied.
-    pub(super) fn collect_instantiated_trait_method_entries(
+    pub(in crate::typechecker) fn collect_instantiated_trait_method_entries(
         &self,
         trait_name: &str,
         trait_info: &TraitInfo,

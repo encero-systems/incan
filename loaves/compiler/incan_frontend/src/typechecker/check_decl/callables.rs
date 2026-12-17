@@ -864,7 +864,7 @@ impl TypeChecker {
         }
     }
 
-    /// Refuse a field annotation that would store a bare trait value.
+    /// Check the declared trait interface wherever a field stores trait values.
     pub(super) fn refuse_stored_trait_field(
         &mut self,
         owner_kind: &str,
@@ -872,6 +872,9 @@ impl TypeChecker {
         field: &FieldDecl,
         ty: &ResolvedType,
     ) {
+        if self.check_stored_trait_annotation(ty, field.ty.span) {
+            return;
+        }
         if let Some(trait_name) = self.stored_trait_annotation(ty) {
             self.errors.push(errors::trait_typed_field_annotation_unsupported(
                 owner_kind,

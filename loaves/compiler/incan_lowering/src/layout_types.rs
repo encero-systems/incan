@@ -160,6 +160,9 @@ pub fn native_source_type(
         IncanType::TypeToken(represented) => {
             return Ok(PlanType::TypeToken(vec![resolve(represented, source_file)?]));
         }
+        IncanType::StoredTrait(value) => {
+            return crate::stored_traits::carrier(value);
+        }
         IncanType::Trait(identity) => {
             return Ok(PlanType::Trait(
                 authored_plan_symbol_id(

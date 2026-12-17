@@ -131,6 +131,12 @@ impl BodyBuilder<'_, '_> {
 
     /// Recover the checked value's task storage before evaluation, without inventing a call or its output.
     pub(super) fn retained_expression_type(&self, expression: &ast::Spanned<ast::Expr>) -> IncanType {
+        if let Some(ty @ crate::symbols::ResolvedType::Generic(..)) = self.type_info.expr_type(expression.span)
+            && let Some(storage) = super::trait_erasure::storage_type(ty, self.type_info, &self.type_parameters)
+            && storage.collection().is_some()
+        {
+            return storage;
+        }
         let checked = self
             .published_expression_type(expression)
             .unwrap_or_else(|| self.resolve_ty(expression.span));

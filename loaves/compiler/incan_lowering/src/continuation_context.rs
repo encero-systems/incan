@@ -230,6 +230,11 @@ fn extend_execution_context(context: &mut BodyIrModule, mut module: BodyIrModule
             context.trait_implementations.push(implementation);
         }
     }
+    for interface in std::mem::take(&mut module.stored_trait_interfaces) {
+        if !context.stored_trait_interfaces.contains(&interface) {
+            context.stored_trait_interfaces.push(interface);
+        }
+    }
     append_runtime_storage(context, module);
     Ok(())
 }

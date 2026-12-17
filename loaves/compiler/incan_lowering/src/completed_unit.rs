@@ -7,6 +7,7 @@ pub struct ReadyUnit {
     constructors: Arc<ConstructorIndex>,
     retained_constructors: Arc<ConstructorIndex>,
     body_indices: BodyIndex,
+    unions: Vec<IncanType>,
     recorded: Arc<crate::RecordedLayouts>,
     publication: Option<LibrarySource>,
     entry_owner: String,
@@ -61,7 +62,7 @@ fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<Un
     } = finishing;
     // Generic instances have closed. Only library publication still needs the source templates and frame positions.
     let signatures = planning_stage("release_closed_carrier_signatures");
-    drop((closed_carrier_signatures, owners, sources, files, unions, products));
+    drop((closed_carrier_signatures, owners, sources, files, products));
     drop(signatures);
     let retained_constructors = retained_program.constructors.clone();
     let body_indices = retained_program.body_indices.clone();
@@ -82,6 +83,7 @@ fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<Un
         constructors,
         retained_constructors,
         body_indices,
+        unions,
         recorded,
         publication,
         entry_owner,
@@ -142,6 +144,7 @@ impl ReadyUnit {
             constructors,
             retained_constructors,
             body_indices,
+            unions,
             recorded,
             publication,
             entry_owner,
@@ -185,6 +188,17 @@ impl ReadyUnit {
                 &mut inventories.models,
             )?;
         }
+        crate::stored_traits::retain(
+            &context,
+            &body_indices,
+            &crate::stored_traits::LayoutContext {
+                constructors: &retained_constructors,
+                unions: &unions,
+                intrinsics: &intrinsics,
+            },
+            &mut inventories,
+        )?;
+        drop(unions);
         let zip_carriers = runtime_zip_carriers(&retained_constructors, &context, &intrinsics)?;
         drop(retained_constructors);
         // Closed frames keep their native layouts. Source readers use the original declaration inventory.

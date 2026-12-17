@@ -61,7 +61,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .ok()
             .and_then(|proof| proof.as_ref())
             .is_some_and(|proof| proof.dependent_value(span));
-        let ty = if retain_references {
+        let stored = self
+            .type_info
+            .expr_type(span)
+            .and_then(|ty| super::trait_erasure::storage_type(ty, self.type_info, &self.type_parameters));
+        let ty = if let Some(stored) = stored {
+            stored
+        } else if retain_references {
             self.retained_reference_list_type(entries)
                 .unwrap_or_else(|| self.retained_list_type(&self.resolve_ty(span), &elements, true))
         } else {

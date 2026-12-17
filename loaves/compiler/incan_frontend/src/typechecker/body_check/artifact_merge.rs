@@ -374,6 +374,7 @@ pub(super) fn append_traits(target: &mut TraitArtifacts, local: TraitArtifacts) 
         inferred_method_identities,
         adoption_type_args,
         body_ir_adoption_type_args,
+        stored_interfaces,
     } = local;
     target.direct_supertraits.extend(direct_supertraits);
     target.type_params.extend(type_params);
@@ -386,6 +387,7 @@ pub(super) fn append_traits(target: &mut TraitArtifacts, local: TraitArtifacts) 
     target.inferred_method_identities.extend(inferred_method_identities);
     target.adoption_type_args.extend(adoption_type_args);
     target.body_ir_adoption_type_args.extend(body_ir_adoption_type_args);
+    target.stored_interfaces.extend(stored_interfaces);
 }
 
 /// Consume the exact checked C bridge, resource, output-slot and raw-call decisions in source order.

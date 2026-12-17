@@ -147,6 +147,7 @@ pub fn parameter_storage_type(ty: &PlanType, mutable: bool) -> PlanType {
             PlanType::Enum(owner, name) => return PlanType::EnumMutRef(*owner, name.clone()),
             PlanType::Tuple(elements) => return PlanType::TupleMutRef(elements.clone()),
             PlanType::Closure(_) | PlanType::ExclusiveClosure(_) => return PlanType::ScalarMutRef(vec![ty.clone()]),
+            _ if crate::stored_traits::is_carrier(ty) => return PlanType::ScalarMutRef(vec![ty.clone()]),
             _ => {}
         }
     }

@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{CalleeKind, Operand, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, MethodTarget, NamedCallableTarget, Operand as SourceOperand, Place as SourcePlace,
+    ArgumentBinding, ArgumentElement, BodyIrModule, MethodTarget, NamedCallableTarget, Operand as SourceOperand,
+    Place as SourcePlace,
 };
 use incan_semantics_core::{IncanInputAccess, IncanType};
 
@@ -57,12 +58,16 @@ pub(crate) fn associated(
 
 /// A checked bound member carries its selected trait slot independently from the receiver's native layout.
 pub(crate) fn method(
+    module: &BodyIrModule,
     builder: &mut Builder,
     target: &MethodTarget,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<bool, String> {
+    if crate::stored_traits::lower_method(module, builder, target, arguments, destination, span)? {
+        return Ok(true);
+    }
     let Some(slot) = target
         .canonical
         .as_ref()

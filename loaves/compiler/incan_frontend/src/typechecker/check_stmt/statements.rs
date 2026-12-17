@@ -91,20 +91,6 @@ impl TypeChecker {
         }
     }
 
-    /// Return whether a local annotation names a trait surface that does not yet have a local value representation.
-    ///
-    /// Callable parameters and returns have dedicated trait-bound lowering paths, but local bindings do not preserve a
-    /// hidden concrete adopter yet. Rejecting this shape in the typechecker prevents accepted Incan from reaching Rust
-    /// codegen as a bare trait local type.
-    pub(super) fn is_trait_typed_local_annotation(&self, ty: &ResolvedType) -> bool {
-        match ty {
-            ResolvedType::Named(name) | ResolvedType::Generic(name, _) => {
-                self.lookup_semantic_trait_info(name).is_some()
-            }
-            _ => false,
-        }
-    }
-
     /// Return the first trait type written inside another type, as a type argument or a tuple item (`Serialize` in
     /// `Option[Serialize]`), never the annotation itself.
     ///
@@ -140,6 +126,9 @@ impl TypeChecker {
 
     /// Refuse a callable parameter, return or local annotation that writes a trait inside another type (#1866).
     pub(in crate::typechecker) fn refuse_trait_type_nested_in_annotation(&mut self, ty: &ResolvedType, span: Span) {
+        if self.check_stored_trait_list_annotation(ty, span) {
+            return;
+        }
         if let Some(trait_type) = self.trait_type_nested_in(ty) {
             self.errors.push(errors::trait_type_nested_in_annotation_unsupported(
                 &self.diagnostic_type(&trait_type),

@@ -17,6 +17,7 @@ These derives belong to every declaration of the kind, without `@derive(...)`:
 - An enum's authored `__eq__` supplies equality through `PartialEq` and through `Eq` when the enum has the automatic `Eq` shape. A type's authored `clone` supplies the implementation called under `Clone`.
 - Writing an automatic derive in `@derive(...)` is accepted and adds nothing.
 - A class whose name starts with `_` and whose fields contain a directly imported Rust type omits automatic `Debug`. An explicit or implied `Debug` derive still applies and requires the fields to implement it. A private class with only source fields keeps automatic `Debug`.
+- A model or class with a field of an owned trait type, or a list of that trait type, omits automatic `Clone` and `Debug`. The field can own any admitted adopter regardless of its concrete derives.
 - A newtype carries `Clone` when its underlying type implements `Clone` or is `Copy`. The newtype's own type parameters count as implementing `Clone`, and the newtype is then `Clone` for the type arguments that are. A newtype over a `rust::` type or a `rusttype` carries `Clone` only through `@derive(Clone)` or `@rust.derive(Clone)`.
 - A `model` or `class` field, or an `enum` payload, whose type does not implement its declaration's automatic derives is refused at the declaration (`INCAN-T0113`). Those are `Clone` and `Debug`, except for the private class exception above, which requires `Clone` alone. `JoinHandle[T]` and `RaceArm[R]` implement neither; `Receiver[T]`, `OneshotSender[T]` and `OneshotReceiver[T]` lack `Clone`; a newtype lacks what its underlying type lacks, and deriving it on the newtype is refused (`INCAN-T0001`); a `list`, `dict`, `set`, `Option`, `Result`, tuple or generic declaration lacks what a type argument lacks.
 - For a directly imported Rust field type, an unmet derive bound can instead report a Rust trait-bound diagnostic, such as `E0277`.
@@ -335,6 +336,12 @@ def first_item(values: Collection[int]) -> int:
 def require_ordering[T with OrderedCollection[int]](values: T) -> T:
     return values
 ```
+
+### Owned trait values
+
+A field of a model or class and a local binding can store a value of a source trait type. A `list[TraitName]` can store values of different types that adopt the same trait. Initializing a stored trait value moves the adopter into storage. Iteration borrows each element, and a call through the trait selects the implementation for that element's adopter. A function can receive a stored trait value or return one.
+
+The trait's instance methods must have a single callable signature for all adopters. A generic method, an associated function, or a method with `Self` in an input or result prevents the trait from being stored. The diagnostic names the member that prevents storage.
 
 ### Multiple instantiations of one generic trait
 

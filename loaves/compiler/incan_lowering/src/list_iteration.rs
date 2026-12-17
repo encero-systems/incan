@@ -565,6 +565,10 @@ fn bind_item(
     if is_list(ty) && is_mutable_list_reference(ty) {
         return in_place_item(builder, receiver, &target, element, position, span);
     }
+    if is_list(ty) && crate::stored_traits::is_carrier(&element) {
+        builder.locals[table_position(target.local)].ty = crate::layout_types::shared_receiver_type(element)?;
+        return shared_item(builder, receiver, target, position, span);
+    }
     if is_shared_item(&place_type(&builder.locals, &target), &element) {
         return shared_item(builder, receiver, target, position, span);
     }

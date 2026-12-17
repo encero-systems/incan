@@ -37,6 +37,12 @@ pub(super) fn checked_semantic_type(ty: &crate::symbols::ResolvedType, facts: &T
     )
 }
 
+/// Project a field's trait value independently of callable signatures that retain a concrete adopter.
+pub(super) fn checked_field_storage_type(ty: &ResolvedType, facts: &TypeCheckInfo, parameters: &[String]) -> IncanType {
+    super::trait_erasure::storage_type(ty, facts, parameters)
+        .unwrap_or_else(|| checked_parameter_type(ty, facts, parameters))
+}
+
 /// Preserve the checked owned ABI of an imported native collection before storage projection erases its provenance.
 pub(super) fn native_collection_parameter(ty: &ResolvedType, facts: &TypeCheckInfo) -> bool {
     let ty = expand_argument_model_layouts(ty, facts);

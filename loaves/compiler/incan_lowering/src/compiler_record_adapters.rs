@@ -361,6 +361,10 @@ fn complete_checked_type_provenance(
             source_files,
             package_versions,
         )?),
+        CheckedType::StoredTrait(identity, arguments) => CheckedType::StoredTrait(
+            complete_authored_provenance(identity, fallback_source_file, source_files, package_versions)?,
+            arguments.into_iter().map(complete).collect::<Result<_, _>>()?,
+        ),
         other => other,
     })
 }

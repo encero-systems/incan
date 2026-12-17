@@ -197,6 +197,7 @@ mod stored_dispatch;
 mod stored_members;
 mod stored_reconstruction;
 mod stored_shapes;
+mod stored_traits;
 mod stored_types;
 mod stored_walking;
 mod string_conversion;

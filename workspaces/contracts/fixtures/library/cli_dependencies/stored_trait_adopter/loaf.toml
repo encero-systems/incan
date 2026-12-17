@@ -1,0 +1,9 @@
+[project]
+name = "stored_catalog"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+catalog_entries = { path = "deps/catalog_entries" }
