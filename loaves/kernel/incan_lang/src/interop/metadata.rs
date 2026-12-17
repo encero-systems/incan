@@ -130,6 +130,23 @@ pub fn rust_thread_safety_owner(key: &str) -> Option<&str> {
     key.strip_suffix(THREAD_SAFETY_SUFFIX)
 }
 
+/// Recover a re-export's explicit Loaf authority and original Rust path.
+fn rust_reexport_owner(key: &str) -> Option<(&str, &str)> {
+    let (path, library) = key.strip_suffix(']')?.rsplit_once(REEXPORT_PREFIX)?;
+    Some((library, path))
+}
+
+/// Compiler-generation facts have no mutable project slot.
+pub fn rust_lookup_is_frozen(path: &str) -> bool {
+    if rust_reexport_owner(path).is_some() {
+        return false;
+    }
+    let path = path.strip_prefix("dyn ").unwrap_or(path);
+    matches!(path.split("::").next(), Some("std" | "core" | "alloc" | "[]"))
+}
+
+const REEXPORT_PREFIX: &str = "::[loaf-reexport:";
+
 const THREAD_SAFETY_SUFFIX: &str = "::[thread-safety]";
 
 /// Metadata for one resolved Rust item (type, fn, module, …).
