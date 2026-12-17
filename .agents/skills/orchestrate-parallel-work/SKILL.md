@@ -176,8 +176,10 @@ Do not parallelize by:
 ## Relationship to other skills
 
 - Use `start-work` first when you need issue/RFC context, a base branch, or learnings.
+- Use `create-project-plan` first when the slices themselves are not yet settled; its slices and their ownership are this skill's input.
 - Use `create-plan` first when the main task still needs a settled implementation plan.
-- Use `ralph-loop` when the user wants a heavier end-to-end loop with per-worker planning, review/fix iteration, orchestrator integration review, and final commit/PR drafting.
 - Use this skill after that preparation, when the task is clearly decomposable.
+
+This skill is the generic substrate. It does not know which workflow called it.
 
 If the task cannot be decomposed cleanly, do not force parallelism. Keep the work local.
