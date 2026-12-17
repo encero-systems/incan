@@ -525,21 +525,15 @@ fn closure_receiver<'tcx>(
     ))
 }
 
-/// The function handle of a resolved callee, as a value.
+/// Retain the same native instance for a function value as for an invocation of its declaration.
 fn function_item_rvalue<'tcx>(
     tcx: TyCtxt<'tcx>,
     sources: &Sources<'_>,
     callee: &crate::plan::Callee,
 ) -> Result<mir::Rvalue<'tcx>, PlanError> {
-    Ok(mir::Rvalue::Use(
-        mir::Operand::function_handle(
-            tcx,
-            crate::callees::resolve(tcx, callee)?,
-            [],
-            sources.span(&callee.span)?,
-        ),
-        mir::WithRetag::Yes,
-    ))
+    let (definition, arguments) = crate::terminators::call_instance(tcx, callee)?;
+    let handle = mir::Operand::function_handle(tcx, definition, arguments, sources.span(&callee.span)?);
+    Ok(mir::Rvalue::Use(handle, mir::WithRetag::Yes))
 }
 
 /// Coerce a safe function item to the function pointer its destination declares.

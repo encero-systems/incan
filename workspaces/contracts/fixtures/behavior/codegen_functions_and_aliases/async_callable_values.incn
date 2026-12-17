@@ -1,8 +1,9 @@
-# behavior: named async functions and bound async methods can be passed as Callable values and awaited (#4610)
+# behavior: named async functions and bound async methods can be awaited through Callable, including with a borrowed input (#4610)
 # expect-stdout:
 #   named 3
 #   receiver 7
 #   receiver
+#   borrowed text
 
 from std.async.task import yield_now
 
@@ -27,9 +28,21 @@ async def apply(callback: Callable[async (int) -> str], value: int) -> str:
     return await callback(value)
 
 
+async def borrowed(value: Borrowed[str]) -> str:
+    """Keep reading the caller's text after suspension."""
+    await yield_now()
+    return f"borrowed {value}"
+
+
+async def apply_borrowed(callback: Callable[async (Borrowed[str]) -> str], value: str) -> str:
+    """Await a callback whose input loan lasts for the invocation."""
+    return await callback(value)
+
+
 async def main() -> None:
     """Use the same checked callback slot with both suppliers."""
     formatter = Formatter(prefix="receiver")
     println(await apply(named, 3))
     println(await apply(formatter.render, 7))
     println(formatter.prefix)
+    println(await apply_borrowed(borrowed, "text"))

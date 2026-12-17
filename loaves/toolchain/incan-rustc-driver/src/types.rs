@@ -402,14 +402,15 @@ fn hash_reference_type<'tcx>(
     Ok(native_reference(tcx, hash_collection_type(tcx, name, leaves)?, mutable))
 }
 
-/// Resolve the existing external-versus-planned function identity and instantiate its non-generic item type.
+/// Resolve the function item's exact declaration, including erased regions for its early-bound loans.
 fn function_item_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanError> {
     let definition = if name.contains("::") {
         crate::callees::external(tcx, name)?
     } else {
         crate::callees::planned(tcx, name)?
     };
-    Ok(Ty::new_fn_def(tcx, definition, tcx.mk_args(&[])))
+    let arguments = crate::callees::arguments(tcx, definition, &[])?;
+    Ok(Ty::new_fn_def(tcx, definition, arguments))
 }
 
 /// Require exactly one native slice element before translating it; reference modes are applied by the caller.
