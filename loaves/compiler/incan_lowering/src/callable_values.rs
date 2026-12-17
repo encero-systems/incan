@@ -538,6 +538,16 @@ pub(crate) fn callable_argument(
     if adapter.is_none() && callable_signature(&source)? != signature {
         return Err("invalid Body IR callable argument signature".into());
     }
+    if adapter.is_none()
+        && mode == CallableArgumentMode::AsyncShared
+        && signature.iter().any(crate::closures::borrowed_capture)
+        && let PlanType::FunctionItem(name, _) = &source
+        && !builder.externals.iter().any(|declaration| declaration.path == *name)
+    {
+        let storage = PlanType::BorrowingClosure(signature.to_vec());
+        let owner = named_callable_environment(builder, name, signature, storage, span);
+        return callable_object(builder, owner, signature, span);
+    }
     let drop_after_call = read.last_use
         && read.place.projection.is_empty()
         && place.local > builder.parameter_count
@@ -719,20 +729,7 @@ pub fn callable_view_value(
         && inputs_and_result == signature
         && !builder.externals.iter().any(|declaration| declaration.path == *name)
     {
-        let constructor = format!("__incan_item_closure_{}_{}", builder.name, builder.synthesized.len());
-        synthesize(
-            builder,
-            closure_constructor(&constructor, name, &[], signature, false, span, false, false, exclusive),
-        );
-        let boxed = temporary(builder, target, span);
-        terminate_call(
-            builder,
-            CalleeKind::Planned(constructor),
-            Vec::new(),
-            boxed.clone(),
-            span,
-        );
-        builder.owned.push(boxed.local);
+        let boxed = named_callable_environment(builder, name, signature, target, span);
         return Ok(read_place(boxed, true, span));
     }
     if !callable_copy_type(&source) || callable_signature(&source)? != signature {
@@ -748,6 +745,32 @@ pub fn callable_view_value(
     builder.emit(plan_assign(pointer.clone(), operation, span));
     let boxed = pointer_callable_owner(builder, pointer, signature, exclusive, span)?;
     Ok(read_place(boxed, true, span))
+}
+
+/// Construct the exact callable view of a named item without capturing another callable environment.
+fn named_callable_environment(
+    builder: &mut Builder,
+    item: &str,
+    signature: &[PlanType],
+    storage: PlanType,
+    span: &SourceSpan,
+) -> Place {
+    let constructor = format!("__incan_item_closure_{}_{}", builder.name, builder.synthesized.len());
+    let exclusive = matches!(storage, PlanType::ExclusiveClosure(_));
+    let mut environment = closure_constructor(&constructor, item, &[], signature, false, span, false, false, exclusive);
+    environment.locals[0].ty = storage.clone();
+    environment.return_type = storage.clone();
+    synthesize(builder, environment);
+    let boxed = temporary(builder, storage, span);
+    terminate_call(
+        builder,
+        CalleeKind::Planned(constructor),
+        Vec::new(),
+        boxed.clone(),
+        span,
+    );
+    builder.owned.push(boxed.local);
+    boxed
 }
 
 /// Keep the same environment layout family when the checked destination changes its invocation access.

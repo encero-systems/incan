@@ -212,15 +212,25 @@ pub(crate) fn sdk_path(name: &str, span: Span) -> ast::Path {
     global_path(&[PRIMITIVES, NATIVE_MODULE, name], span)
 }
 
-/// Retain the checked signature and receiver in the standard trait, with Rust's input lifetime elision.
+/// Retain the checked signature and receiver in the standard trait, including a future's dependent input scope.
 pub(crate) fn object_ty(signature: &[PlanType], exclusive: bool, span: Span) -> Box<ast::Ty> {
+    let mut binder = None;
     let arguments = signature.split_last().map(|(result, inputs)| {
-        (
-            inputs.iter().map(|ty| declarations::ty(ty, span)).collect(),
-            declarations::ty(result, span),
-        )
+        let mut inputs: ThinVec<_> = inputs.iter().map(|ty| declarations::ty(ty, span)).collect();
+        if let Some((scope, output)) = crate::futures::scope_invocation_ast(&mut inputs, result, span) {
+            binder = Some(scope);
+            return (inputs, output);
+        }
+        (inputs, declarations::ty(result, span))
     });
-    object_ty_from_arguments(arguments, exclusive, span)
+    let mut object = object_ty_from_arguments(arguments, exclusive, span);
+    if let Some(scope) = binder
+        && let ast::TyKind::TraitObject(bounds, _) = &mut object.kind
+        && let Some(ast::GenericBound::Trait(principal)) = bounds.first_mut()
+    {
+        principal.bound_generic_params.push(scope);
+    }
+    object
 }
 
 /// Build the same standard callable object for concrete signatures and signatures with open ADT field binders.

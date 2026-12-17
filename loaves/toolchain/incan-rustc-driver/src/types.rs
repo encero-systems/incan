@@ -533,28 +533,55 @@ fn function_pointer_type<'tcx>(tcx: TyCtxt<'tcx>, signature: &[PlanType]) -> Res
         function: "function pointer".into(),
         reason: "callable signature has no return type".into(),
     })?;
-    let (inputs, bound) = bound_callable_inputs(tcx, parameters)?;
-    let signature = tcx.mk_fn_sig_safe_rust_abi(inputs, native_type(tcx, result)?);
+    let (inputs, output, bound) = bound_callable_signature(tcx, parameters, result, None)?;
+    let signature = tcx.mk_fn_sig_safe_rust_abi(inputs, output);
     Ok(Ty::new_fn_ptr(
         tcx,
         rustc_middle::ty::Binder::bind_with_vars(signature, tcx.mk_bound_variable_kinds(&bound)),
     ))
 }
 
-/// Bind each borrowed input independently so a callable accepts a fresh caller loan on every invocation.
-///
-/// Body-local references use erased regions, but every input reference, including those nested in collection
-/// elements, must agree with rustc's higher-ranked AST declarations. Nested callable signatures keep their own
-/// binders and are not traversed.
-fn bound_callable_inputs<'tcx>(
+/// Give an async callable's direct loans and its future one fresh lifetime per invocation. Without a future that
+/// holds those loans, the usual independent input binders and the enclosing environment's output lifetime apply.
+fn bound_callable_signature<'tcx>(
     tcx: TyCtxt<'tcx>,
     parameters: &[PlanType],
-) -> Result<(Vec<Ty<'tcx>>, Vec<rustc_middle::ty::BoundVariableKind<'tcx>>), PlanError> {
-    let inputs = parameters
+    result: &PlanType,
+    environment: Option<rustc_middle::ty::Region<'tcx>>,
+) -> Result<(Vec<Ty<'tcx>>, Ty<'tcx>, Vec<rustc_middle::ty::BoundVariableKind<'tcx>>), PlanError> {
+    use rustc_middle::ty::{BoundRegion, BoundRegionKind, BoundVar, BoundVariableKind, INNERMOST, Region};
+
+    let mut inputs = parameters
         .iter()
         .map(|parameter| native_type(tcx, parameter))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(crate::native_loans::inputs(tcx, &inputs))
+    if let PlanType::Future(outputs) = result
+        && inputs.iter().any(|ty| matches!(ty.kind(), rustc_middle::ty::Ref(..)))
+    {
+        let kind = BoundRegionKind::Anon;
+        let region = Region::new_bound(
+            tcx,
+            INNERMOST,
+            BoundRegion {
+                var: BoundVar::from_usize(0),
+                kind,
+            },
+        );
+        for input in &mut inputs {
+            if let rustc_middle::ty::Ref(_, inner, mutability) = input.kind() {
+                *input = Ty::new_ref(tcx, region, *inner, *mutability);
+            }
+        }
+        let output = scoped_future_alias_type(tcx, outputs, region)?;
+        return Ok((inputs, output, vec![BoundVariableKind::Region(kind)]));
+    }
+    let output = if let (PlanType::Future(outputs), Some(region)) = (result, environment) {
+        scoped_future_alias_type(tcx, outputs, region)?
+    } else {
+        native_type(tcx, result)?
+    };
+    let (inputs, bound) = crate::native_loans::inputs(tcx, &inputs);
+    Ok((inputs, output, bound))
 }
 
 /// Recover the standard callable object through rustc's higher-ranked signature lowering.
@@ -692,14 +719,10 @@ fn bounded_callable_object_type<'tcx>(
         .lang_items()
         .fn_once_output()
         .ok_or_else(|| missing("FnOnce::Output"))?;
-    let (inputs, bound) = bound_callable_inputs(tcx, parameters)?;
+    let environment = matches!(principal, CallablePrincipal::BorrowingShared).then_some(region);
+    let (inputs, result, bound) = bound_callable_signature(tcx, parameters, result, environment)?;
     let arguments = Ty::new_tup(tcx, &inputs);
     let bound = tcx.mk_bound_variable_kinds(&bound);
-    let result = if let (CallablePrincipal::BorrowingShared, PlanType::Future(outputs)) = (&principal, result) {
-        scoped_future_alias_type(tcx, outputs, region)?
-    } else {
-        native_type(tcx, result)?
-    };
     let mut predicates = vec![
         rustc_middle::ty::Binder::bind_with_vars(
             rustc_middle::ty::ExistentialPredicate::Trait(rustc_middle::ty::ExistentialTraitRef::new(

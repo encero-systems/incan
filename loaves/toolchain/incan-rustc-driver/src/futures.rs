@@ -7,6 +7,9 @@ use rustc_ast as ast;
 use rustc_span::{Ident, Span, Symbol};
 use thin_vec::{ThinVec, thin_vec};
 
+/// The scope of the caller's loan to a borrowing async invocation.
+const INVOCATION_SCOPE: &str = "'invocation";
+
 /// Visit retained future outputs and nested callable arguments before AST injection.
 fn retain_outputs(ty: &PlanType, outputs: &mut Vec<PlanType>) {
     match ty {
@@ -250,6 +253,15 @@ fn scoped_callback(ty: &PlanType) -> Option<&[PlanType]> {
     }
 }
 
+/// A pointer to a borrowing constructor needs a late-bound lifetime shared by its inputs and result.
+fn uses_one_input_scope(function: &Function) -> bool {
+    borrows_future_input(function)
+        && function
+            .parameters
+            .iter()
+            .all(|parameter| scoped_callback(&parameter.ty).is_none())
+}
+
 /// Identify the standard Loaf's checked forwarding shim. The native enqueue signature proves the storage's
 /// outlives requirement before accepting the boxed invocation.
 pub(crate) fn scoped_queue_output(function: &Function) -> Option<&PlanType> {
@@ -316,6 +328,9 @@ pub(crate) fn constructor_generics(function: &Function, span: Span) -> ast::Gene
     if borrows || scoped_queue_output(function).is_some() {
         generics.params.push(lifetime_parameter("'future", Vec::new(), span));
     }
+    if uses_one_input_scope(function) {
+        return generics;
+    }
     for (index, parameter) in function.parameters.iter().enumerate() {
         let mut bounds = Vec::new();
         if borrows && borrowed_parameter(&parameter.ty) {
@@ -357,7 +372,12 @@ pub(crate) fn constructor_parameter_type(function: &Function, index: usize, span
     if borrows_future_input(function)
         && let ast::TyKind::Ref(region, _) = &mut ty.kind
     {
-        *region = Some(lifetime(&name, span));
+        let scope = if uses_one_input_scope(function) {
+            "'future"
+        } else {
+            &name
+        };
+        *region = Some(lifetime(scope, span));
     }
     ty
 }
@@ -381,6 +401,24 @@ fn lifetime_parameter(name: &str, bounds: Vec<ast::GenericBound>, span: Span) ->
         kind: ast::GenericParamKind::Lifetime,
         colon_span: None,
     }
+}
+
+/// Bind the future and every direct input loan to the same invocation scope in a callable signature.
+pub(crate) fn scope_invocation_ast(
+    inputs: &mut [Box<ast::Ty>],
+    result: &PlanType,
+    span: Span,
+) -> Option<(ast::GenericParam, Box<ast::Ty>)> {
+    if !inputs.iter().any(|ty| matches!(ty.kind, ast::TyKind::Ref(..))) {
+        return None;
+    }
+    let output = scoped_result_ast(result, INVOCATION_SCOPE, span)?;
+    for input in inputs {
+        if let ast::TyKind::Ref(region, _) = &mut input.kind {
+            *region = Some(lifetime(INVOCATION_SCOPE, span));
+        }
+    }
+    Some((lifetime_parameter(INVOCATION_SCOPE, Vec::new(), span), output))
 }
 
 /// Bound a returned future by the inputs it retains, including the receiver of a forwarded async method.

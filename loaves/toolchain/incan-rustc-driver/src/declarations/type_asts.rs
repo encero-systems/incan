@@ -695,11 +695,19 @@ pub(super) fn native_callable_object_ast(
     send: bool,
     sync: bool,
 ) -> Box<ast::Ty> {
+    let mut binders = ThinVec::new();
     let (inputs, output) = match signature.split_last() {
-        Some((result, parameters)) => (
-            parameters.iter().map(|parameter| ty(parameter, span)).collect(),
-            ty(result, span),
-        ),
+        Some((result, parameters)) => {
+            let mut inputs: ThinVec<_> = parameters.iter().map(|parameter| ty(parameter, span)).collect();
+            let output = match crate::futures::scope_invocation_ast(&mut inputs, result, span) {
+                Some((binder, output)) => {
+                    binders.push(binder);
+                    output
+                }
+                None => ty(result, span),
+            };
+            (inputs, output)
+        }
         None => (ThinVec::new(), ty(&PlanType::Unit, span)),
     };
     let mut path = ast::Path::from_ident(ident(callable_trait, span));
@@ -710,7 +718,7 @@ pub(super) fn native_callable_object_ast(
         output: ast::FnRetTy::Ty(output),
     })));
     let bound = ast::GenericBound::Trait(ast::PolyTraitRef::new(
-        ThinVec::new(),
+        binders,
         path,
         ast::TraitBoundModifiers::NONE,
         span,
@@ -762,6 +770,7 @@ fn borrowing_callable_object_ast_with_lifetime(
                 .and_then(|result| crate::futures::scoped_result_ast(result, scope, span))
             && let ast::TyKind::TraitObject(bounds, _) = &mut object.kind
             && let Some(ast::GenericBound::Trait(principal)) = bounds.first_mut()
+            && principal.bound_generic_params.is_empty()
             && let Some(ast::GenericArgs::Parenthesized(call)) =
                 principal.trait_ref.path.segments[0].args.as_deref_mut()
         {
@@ -851,7 +860,14 @@ pub(super) fn function_pointer_ast(signature: &[PlanType], span: Span) -> ast::T
     let Some((result, parameters)) = signature.split_last() else {
         unreachable!("preflight rejects empty function-pointer signatures");
     };
-    let inputs = parameters.iter().map(|parameter| ty(parameter, span)).collect();
+    let mut inputs: ThinVec<_> = parameters.iter().map(|parameter| ty(parameter, span)).collect();
+    if let Some((binder, output)) = crate::futures::scope_invocation_ast(&mut inputs, result, span) {
+        let mut pointer = crate::ast_build::function_pointer(inputs, output, span);
+        if let ast::TyKind::FnPtr(signature) = &mut pointer.kind {
+            signature.generic_params.push(binder);
+        }
+        return pointer.kind;
+    }
     crate::ast_build::function_pointer(inputs, return_ty(result, span), span).kind
 }
 

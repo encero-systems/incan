@@ -149,6 +149,8 @@ pub fn declaration_body(function: &Function, lifted: Option<&Function>, span: Sp
         PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
     );
     let (result, inputs) = signature.split_last()?;
+    let infer_invocation =
+        matches!(result, PlanType::Future(_)) && inputs.iter().any(crate::futures::borrowed_parameter);
     let borrows = function
         .parameters
         .iter()
@@ -198,7 +200,16 @@ pub fn declaration_body(function: &Function, lifted: Option<&Function>, span: Sp
         .iter()
         .map(|input| ast::Param {
             attrs: ThinVec::new(),
-            ty: declarations::ty(input, span),
+            ty: if infer_invocation {
+                Box::new(ast::Ty {
+                    id: ast::DUMMY_NODE_ID,
+                    kind: ast::TyKind::Infer,
+                    span,
+                    tokens: None,
+                })
+            } else {
+                declarations::ty(input, span)
+            },
             pat: Box::new(ast::Pat {
                 id: ast::DUMMY_NODE_ID,
                 kind: ast::PatKind::Wild,
@@ -225,7 +236,11 @@ pub fn declaration_body(function: &Function, lifted: Option<&Function>, span: Sp
             movability: ast::Movability::Movable,
             fn_decl: Box::new(ast::FnDecl {
                 inputs: parameters,
-                output: ast::FnRetTy::Ty(output),
+                output: if infer_invocation {
+                    ast::FnRetTy::Default(span)
+                } else {
+                    ast::FnRetTy::Ty(output)
+                },
             }),
             body: expression(ast::ExprKind::Block(closure_body, None), span),
             fn_decl_span: span,
