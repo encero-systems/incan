@@ -141,3 +141,51 @@ fn incompatible_callable_argument_projections_are_refused() -> Result<(), Box<dy
     }
     Ok(())
 }
+
+/// Name the two source declarations when their argument models have distinct nominal identities.
+#[test]
+fn argument_model_assignment_names_the_supplier() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+from std.reflection import ArgumentsOf
+
+def first(value: int) -> int:
+    return value
+
+def second(value: int) -> int:
+    return value
+
+def third(other: int) -> int:
+    return other
+
+def arguments[F](handler: F) -> Result[ArgumentsOf[F], str]:
+    return Err("unused")
+
+def refuse() -> None:
+    mut args = arguments(first)
+    args = arguments(second)
+    other = arguments(third)
+    args = other
+"#;
+    let (_, errors) = check(source)?;
+    let [same_shape, different_shape] = errors.as_slice() else {
+        return Err(format!("expected two assignment refusals: {errors:?}").into());
+    };
+    for (error, supplier, note) in [
+        (
+            same_shape,
+            "second",
+            "The parameters (value) match, and each declaration owns a separate argument model",
+        ),
+        (
+            different_shape,
+            "third",
+            "Parameter 1 differs: expected 'value', found 'other'",
+        ),
+    ] {
+        assert!(error.message.contains("ArgumentsOf[first]"), "{error:?}");
+        assert!(error.message.contains(&format!("ArgumentsOf[{supplier}]")), "{error:?}");
+        assert!(error.notes().iter().any(|message| message == note), "{error:?}");
+        assert!(!format!("{error:?}").contains("__incan_"), "{error:?}");
+    }
+    Ok(())
+}

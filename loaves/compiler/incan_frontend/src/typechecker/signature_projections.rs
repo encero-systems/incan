@@ -514,6 +514,76 @@ impl TypeChecker {
         None
     }
 
+    /// Name the callable that owns the checked argument layout, omitting the compact identity's kind and
+    /// disambiguators. A signature-only layout has no source declaration to name.
+    pub(super) fn argument_model_owner<'a>(&'a self, ty: &ResolvedType) -> Option<&'a str> {
+        let layout = self.type_info.declarations.argument_model_layouts.get(ty)?;
+        let identity = layout.argument_model_signature.as_ref()?.declaration.as_deref()?;
+        let (_, declaration) = identity.split_once(':')?;
+        Some(declaration.split(['#', '|']).next()?.trim_start_matches("::"))
+    }
+
+    /// Explain why two projected models in otherwise matching assignment types cannot be interchanged.
+    /// Matching slots still belong to separate declarations and carry independent omission rules.
+    pub(super) fn argument_model_assignment_note(
+        &self,
+        expected: &ResolvedType,
+        found: &ResolvedType,
+    ) -> Option<String> {
+        if expected == found {
+            return None;
+        }
+        let layouts = &self.type_info.declarations.argument_model_layouts;
+        if let (Some(left), Some(right)) = (layouts.get(expected), layouts.get(found)) {
+            let left = left.argument_model_signature.as_ref()?;
+            let right = right.argument_model_signature.as_ref()?;
+            for (position, (expected, found)) in left.parameters.iter().zip(&right.parameters).enumerate() {
+                if expected != found {
+                    let expected = expected.parameter.name.as_deref()?;
+                    let found = found.parameter.name.as_deref()?;
+                    return Some(format!(
+                        "Parameter {} differs: expected '{expected}', found '{found}'",
+                        position + 1
+                    ));
+                }
+            }
+            if left.parameters.len() != right.parameters.len() {
+                let slot = left.parameters.len().min(right.parameters.len());
+                let (side, extra) = if let Some(extra) = left.parameters.get(slot) {
+                    ("The expected declaration", extra)
+                } else {
+                    ("The supplied declaration", right.parameters.get(slot)?)
+                };
+                return Some(format!(
+                    "{side} also has parameter '{}'",
+                    extra.parameter.name.as_deref()?
+                ));
+            }
+            if left.declaration != right.declaration {
+                let names = left.parameters.iter().filter_map(|slot| slot.parameter.name.as_deref());
+                let names = names.collect::<Vec<_>>().join(", ");
+                return Some(if names.is_empty() {
+                    "These declarations each own a separate argument model".to_owned()
+                } else {
+                    format!("The parameters ({names}) match, and each declaration owns a separate argument model")
+                });
+            }
+            return None;
+        }
+        let (left, right) = match (expected, found) {
+            (ResolvedType::Generic(left_name, left), ResolvedType::Generic(right_name, right))
+                if left_name == right_name =>
+            {
+                (left, right)
+            }
+            (ResolvedType::Tuple(left), ResolvedType::Tuple(right)) => (left, right),
+            _ => return None,
+        };
+        left.iter()
+            .zip(right)
+            .find_map(|(expected, found)| self.argument_model_assignment_note(expected, found))
+    }
+
     /// Close models in a generic result before substitution erases which binder supplied each declaration.
     pub(in crate::typechecker) fn close_argument_model_result(
         &mut self,

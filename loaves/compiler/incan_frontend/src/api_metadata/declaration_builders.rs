@@ -238,7 +238,7 @@ pub(super) fn api_trait(
                 default_is_empty: false,
                 ty: type_ref_from_resolved(ty),
                 surface_type_name: Some(
-                    ty.for_diagnostic(&checker.type_info().declarations.named_type_identities, None)
+                    ty.for_diagnostic(&checker.type_info().declarations.named_type_identities, None, None)
                         .to_string(),
                 ),
                 visibility: crate::library_manifest::MemberVisibilityExport::Public,

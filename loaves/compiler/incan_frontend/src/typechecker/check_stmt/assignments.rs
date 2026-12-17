@@ -607,12 +607,17 @@ impl TypeChecker {
                 let expected_display = self
                     .alias_surface_type_name(&ty_ann.node)
                     .unwrap_or_else(|| self.diagnostic_type(&ann_ty));
-                self.errors.push(errors::assignment_type_mismatch(
+                let error = errors::assignment_type_mismatch(
                     &assign.name,
                     &expected_display,
                     &self.diagnostic_type(&value_ty),
                     assign.value.span,
-                ));
+                );
+                let error = match self.argument_model_assignment_note(&ann_ty, &value_ty) {
+                    Some(note) => error.with_note(note),
+                    None => error,
+                };
+                self.errors.push(error);
             }
             if trait_typed_local {
                 value_ty
@@ -893,12 +898,18 @@ impl TypeChecker {
                     span,
                 )
             }
-            _ => errors::assignment_type_mismatch(
-                name,
-                &self.diagnostic_type(declared),
-                &self.diagnostic_type(value),
-                span,
-            ),
+            _ => {
+                let error = errors::assignment_type_mismatch(
+                    name,
+                    &self.diagnostic_type(declared),
+                    &self.diagnostic_type(value),
+                    span,
+                );
+                match self.argument_model_assignment_note(declared, value) {
+                    Some(note) => error.with_note(note),
+                    None => error,
+                }
+            }
         }
     }
 

@@ -15,6 +15,7 @@ impl TypeChecker {
         ty.for_diagnostic(
             &self.type_info.declarations.named_type_identities,
             Some(&|name| self.diagnostic_provider_type_name(name)),
+            Some(&|ty| self.argument_model_owner(ty)),
         )
         .to_string()
     }
@@ -36,8 +37,12 @@ impl TypeChecker {
         if names.0 == names.1 && expected != actual {
             let identities = &self.type_info.declarations.named_type_identities;
             let qualified = (
-                expected.for_diagnostic(identities, None).to_string(),
-                actual.for_diagnostic(identities, None).to_string(),
+                expected
+                    .for_diagnostic(identities, None, Some(&|ty| self.argument_model_owner(ty)))
+                    .to_string(),
+                actual
+                    .for_diagnostic(identities, None, Some(&|ty| self.argument_model_owner(ty)))
+                    .to_string(),
             );
             if qualified.0 != qualified.1 {
                 return qualified;

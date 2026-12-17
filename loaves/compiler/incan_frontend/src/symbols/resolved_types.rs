@@ -64,6 +64,7 @@ pub(crate) fn diagnostic_nominal_name<'a>(
 pub(super) struct DiagnosticNames<'a> {
     identities: &'a BTreeMap<String, CanonicalSymbolId>,
     provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
+    argument_model_owner: Option<&'a dyn Fn(&ResolvedType) -> Option<&'a str>>,
 }
 
 impl<'a> DiagnosticNames<'a> {
@@ -254,12 +255,14 @@ impl ResolvedType {
         &'a self,
         identities: &'a BTreeMap<String, CanonicalSymbolId>,
         provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
+        argument_model_owner: Option<&'a dyn Fn(&ResolvedType) -> Option<&'a str>>,
     ) -> impl std::fmt::Display + 'a {
         DisplayType {
             ty: self,
             style: TypeNameStyle::Diagnostic(DiagnosticNames {
                 identities,
                 provider_name,
+                argument_model_owner,
             }),
         }
     }
@@ -276,6 +279,7 @@ impl ResolvedType {
             style: TypeNameStyle::SourceDiagnostic(DiagnosticNames {
                 identities,
                 provider_name,
+                argument_model_owner: None,
             }),
         }
     }
@@ -531,6 +535,16 @@ impl std::fmt::Display for DisplayType<'_> {
                     return write!(f, "{}[{}]", incan_lang::lang::callables::NAME, self.nested(signature));
                 }
                 if let Some(operation) = crate::typechecker::TypeChecker::retained_callable_type_operation(name) {
+                    if name == incan_lang::lang::callables::ARGUMENTS_PROJECTION
+                        && let [callable, ResolvedType::Named(_)] = args.as_slice()
+                        && let TypeNameStyle::Diagnostic(names) | TypeNameStyle::SourceDiagnostic(names) = self.style
+                    {
+                        let owner = names.argument_model_owner.and_then(|lookup| lookup(self.ty));
+                        return match owner {
+                            Some(owner) => write!(f, "{}[{owner}]", operation.declaration()),
+                            None => write!(f, "{}[{}]", operation.declaration(), self.nested(callable)),
+                        };
+                    }
                     f.write_str(operation.declaration())?;
                 } else {
                     write_type_name(f, name, self.style)?;
