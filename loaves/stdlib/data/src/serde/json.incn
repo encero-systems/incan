@@ -24,7 +24,7 @@ restored = Config.from_json(json_str)?
 Python equivalents: `json.dumps()`, `json.loads()`.
 """
 
-from rust::incan_std_data::json::__private import parse_or_error as native_from_json
+from std.json import JsonDecodeError
 
 __derives__ = [Serialize, Deserialize]
 
@@ -78,4 +78,4 @@ pub trait Deserialize:
     config = Config.from_json('{"host":"localhost","port":8080}')?
     ```
     """
-    def from_json(json_str: str) -> Result[Self, str]
+    def from_json(json_str: str) -> Result[Self, JsonDecodeError]

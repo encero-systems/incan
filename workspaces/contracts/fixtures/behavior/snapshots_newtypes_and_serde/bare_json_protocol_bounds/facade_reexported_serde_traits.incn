@@ -1,12 +1,13 @@
 # Former case facade_reexported_serde_traits: Serialize and Deserialize re-exported through a facade module keep the stdlib JSON protocol, with the adopter's own from_json used
 
+from std.json import JsonDecodeError
 from facade import Serialize, Deserialize
 
 
 model Payload with Serialize, Deserialize:
     value: int
 
-    def from_json(json_str: str) -> Result[Payload, str]:
+    def from_json(json_str: str) -> Result[Payload, JsonDecodeError]:
         return Ok(Payload(value=len(json_str)))
 
 
@@ -16,4 +17,4 @@ pub def main() -> None:
         case Ok(restored):
             println(restored.value)
         case Err(message):
-            println(message)
+            println(message.message())

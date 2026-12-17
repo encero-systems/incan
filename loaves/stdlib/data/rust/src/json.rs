@@ -128,6 +128,11 @@ pub struct JsonError {
 }
 
 impl JsonError {
+    /// Classify syntax errors from the shared serde parser before exposing a source error case.
+    pub(crate) fn from_parse_error(error: serde_json::Error) -> Self {
+        Self::parse(error.to_string())
+    }
+
     /// Return a JSON parse error.
     #[must_use]
     fn parse(detail: impl Into<String>) -> Self {
@@ -180,6 +185,11 @@ impl JsonError {
     #[must_use]
     pub fn detail(&self) -> String {
         self.detail.clone()
+    }
+
+    /// Move the provider detail into the corresponding source-authored error case.
+    pub fn into_detail(self) -> String {
+        self.detail
     }
 
     /// Return the canonical runtime diagnostic text for this error.
@@ -294,8 +304,7 @@ impl JsonValue {
 
     /// Parse JSON text.
     pub fn parse(source: String) -> Result<Self, JsonError> {
-        let parsed =
-            serde_json::from_str::<serde_json::Value>(&source).map_err(|err| JsonError::parse(err.to_string()))?;
+        let parsed = serde_json::from_str::<serde_json::Value>(&source).map_err(JsonError::from_parse_error)?;
         Self::from_serde(parsed)
     }
 

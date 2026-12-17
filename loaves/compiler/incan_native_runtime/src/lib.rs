@@ -14,7 +14,6 @@ mod builtins;
 #[cfg(test)]
 mod call_site_signatures;
 mod carriers;
-mod checked_json;
 mod collections;
 mod decimals;
 mod diverging_errors;
@@ -49,7 +48,6 @@ pub use builtins::{
     truth_bool, truth_float, truth_int, truth_list, truth_text, write_file_text,
 };
 pub use carriers::{clone_carrier_payload, format_carrier};
-pub use checked_json::checked_json_result;
 pub use collections::{
     borrow_mut_dict, borrow_mut_dict_with_key_text, clear_dict, clear_set, clone_dict, clone_set, contains_dict,
     contains_set, default_dict, empty_dict, empty_set, equal_dict, equal_set, extend_dict, extend_list_set, extend_set,
@@ -87,6 +85,8 @@ pub use generators::{
     str_callable_step_generator, sum_int_generator, take_generator, take_while_int_generator, zip_generators,
 };
 pub use generic_decorators::{callable_name, initialize_binding, register_callable_name};
+#[doc(hidden)]
+pub use incan_std_data::json_reconstruct;
 pub use incan_std_primitives::authority::{
     authority_scope_text, enter_capability_scope, initialize_invocation, poll_with_capability_scope, provider_refusal,
     restriction_specification,

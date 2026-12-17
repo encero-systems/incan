@@ -1,30 +1,92 @@
 //! Borrow diagnostic relationships from the case layout admitted by Body IR and native planning.
 
 use crate::ast_build::{
-    RUST_OPTION_NONE_SYMBOL, RUST_OPTION_SOME_SYMBOL, expression, global_path, ident, local, path_ty, self_value,
+    RUST_OPTION_NONE_SYMBOL, RUST_OPTION_SOME_SYMBOL, binding, expression, global_path, ident, local, path_ty,
+    self_value,
 };
+use crate::collecting_json::JsonErrorBridge;
 use crate::error::PlanError;
-use crate::plan::{Carrier, ModelDeclaration, Plan, PlanType};
+use crate::plan::{Carrier, EnumDeclaration, ModelDeclaration, Plan, PlanType};
 use incan_mir_plan_native::ErrorDiagnosticLayout;
+use incan_semantics_core::body_ir::ERROR_CASE_STORAGE_PREFIX;
 use rustc_ast as ast;
-use rustc_span::{Span, Symbol};
+use rustc_span::{Ident, Span, Symbol, kw};
 use thin_vec::{ThinVec, thin_vec};
 
 const TRAIT: &[&str] = &["incan_native_runtime", "DiagnosticError"];
 const NODE: &[&str] = &["incan_native_runtime", "DiagnosticNode"];
 
-/// Implement the runtime interface on each source-owned case whose exact message and cause layout was checked.
-pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
-    plan.models
-        .iter()
-        .enumerate()
-        .filter_map(|(owner, model)| {
-            model
-                .error_diagnostic
-                .as_ref()
-                .map(|diagnostic| implementation(plan, owner, model, diagnostic, span))
+/// Implement diagnostic readers on checked cases. A specialized aggregate lends private storage from its layout owner.
+pub(crate) fn items(
+    plan: &Plan,
+    json_error: Option<&JsonErrorBridge<'_>>,
+    declarations: &mut ThinVec<Box<ast::Item>>,
+    span: Span,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
+    let mut items = Vec::new();
+    for (owner, model) in plan.models.iter().enumerate() {
+        let Some(diagnostic) = &model.error_diagnostic else {
+            continue;
+        };
+        let registration = json_error
+            .filter(|json_error| json_error.aggregate == owner)
+            .map(|entry| entry.aggregate_field);
+        let inside_layout = registration.is_some() && crate::declarations::specialized_model(model);
+        let name = if inside_layout { &model.source_name } else { &model.name };
+        let item = implementation(plan, owner, model, diagnostic, registration, name, span)?;
+        if inside_layout {
+            attach_to_layout(declarations, model, item)?;
+        } else {
+            items.push(item);
+        }
+    }
+    items.extend(
+        plan.enums
+            .iter()
+            .filter(|layout| owned_error_union(plan, layout))
+            .map(|layout| union_implementation(layout, span)),
+    );
+    Ok(items)
+}
+
+/// Give the aggregate reader the same Rust visibility as the physical case without widening its field.
+fn attach_to_layout(
+    declarations: &mut ThinVec<Box<ast::Item>>,
+    model: &ModelDeclaration,
+    implementation: Box<ast::Item>,
+) -> Result<(), PlanError> {
+    let name = crate::declarations::model_module_name(model);
+    let items = declarations
+        .iter_mut()
+        .find_map(|declaration| match &mut declaration.kind {
+            ast::ItemKind::Mod(_, ident, ast::ModKind::Loaded(items, ..)) if ident.name.as_str() == name => Some(items),
+            _ => None,
+        });
+    items
+        .ok_or_else(|| invalid(model, "missing private registration layout"))?
+        .push(implementation);
+    Ok(())
+}
+
+/// Emit forwarding only on the owned closed layout whose active alternatives all lend original cases.
+fn owned_error_union(plan: &Plan, layout: &EnumDeclaration) -> bool {
+    layout.carrier == Carrier::Declared
+        && layout.view_lifetime_count == 0
+        && layout.semantic_key.is_some()
+        && layout.library_item.is_empty()
+        && !layout.variants.is_empty()
+        && layout.variants.iter().all(|variant| {
+            let [PlanType::Model(owner, _)] = variant.fields.as_slice() else {
+                return false;
+            };
+            usize::try_from(*owner)
+                .ok()
+                .and_then(|owner| plan.models.get(owner))
+                .is_some_and(|model| {
+                    model.error_diagnostic.is_some()
+                        || !model.library_item.is_empty() && model.source_name.starts_with(ERROR_CASE_STORAGE_PREFIX)
+                })
         })
-        .collect()
 }
 
 /// Connect one checked message frame and optional borrowed causes to their common runtime trait.
@@ -33,6 +95,8 @@ fn implementation(
     owner: usize,
     model: &ModelDeclaration,
     diagnostic: &ErrorDiagnosticLayout,
+    registration: Option<&str>,
+    name: &str,
     span: Span,
 ) -> Result<Box<ast::Item>, PlanError> {
     let owner = i64::try_from(owner).map_err(|_| invalid(model, "owner index"))?;
@@ -46,10 +110,12 @@ fn implementation(
     {
         return Err(invalid(model, "message signature"));
     }
-    let body = expression(
-        ast::ExprKind::Call(local(&frame.name, span), thin_vec![self_value(span)]),
-        span,
-    );
+    let mut message = ast::Path::from_ident(Ident::new(kw::Crate, span));
+    message
+        .segments
+        .push(ast::PathSegment::from_ident(ident(&frame.name, span)));
+    let message = expression(ast::ExprKind::Path(None, message), span);
+    let body = expression(ast::ExprKind::Call(message, thin_vec![self_value(span)]), span);
     let mut methods = thin_vec![crate::fallible_bridges::method(
         "diagnostic_message",
         false,
@@ -72,7 +138,10 @@ fn implementation(
         ));
         methods.push(upstream_method(plan, model, diagnostic, span)?);
     }
-    let self_ty = path_ty(ast::Path::from_ident(ident(&model.name, span)), span);
+    if let Some(field) = registration {
+        methods.push(registered_members(field, span));
+    }
+    let self_ty = path_ty(ast::Path::from_ident(ident(name, span)), span);
     Ok(crate::generic_layouts::trait_implementation(
         self_ty,
         ast::Generics::default(),
@@ -80,6 +149,87 @@ fn implementation(
         methods,
         span,
     ))
+}
+
+/// A checked union forwards diagnostic reads to its borrowed active payload, preserving that case's relationships.
+fn union_implementation(layout: &EnumDeclaration, span: Span) -> Box<ast::Item> {
+    let node = call(
+        &["incan_native_runtime", "DiagnosticNode", "from_error"],
+        self_value(span),
+        span,
+    );
+    let message = crate::generic_layouts::method_call(node, "message", ThinVec::new(), span);
+    let mut arms = ThinVec::new();
+    for variant in &layout.variants {
+        let mut path = ast::Path::from_ident(Ident::new(kw::SelfUpper, span));
+        path.segments
+            .push(ast::PathSegment::from_ident(ident(&variant.name, span)));
+        let node = call(
+            &["incan_native_runtime", "DiagnosticNode", "from_error"],
+            local("case", span),
+            span,
+        );
+        arms.push(arm(
+            ast::PatKind::TupleStruct(None, path, thin_vec![*binding("case", span)]),
+            call(&["core", "option", "Option", RUST_OPTION_SOME_SYMBOL], node, span),
+            span,
+        ));
+    }
+    let node = expression(
+        ast::ExprKind::Match(self_value(span), arms, ast::MatchKind::Prefix),
+        span,
+    );
+    let methods = thin_vec![
+        crate::fallible_bridges::method(
+            "diagnostic_message",
+            false,
+            ThinVec::new(),
+            ThinVec::new(),
+            crate::declarations::ty(&PlanType::String, span),
+            message,
+            span,
+        ),
+        crate::fallible_bridges::method(
+            "active_diagnostic_case",
+            false,
+            ThinVec::new(),
+            ThinVec::new(),
+            optional_node_type(span),
+            node,
+            span,
+        ),
+    ];
+    let owner = path_ty(ast::Path::from_ident(ident(&layout.name, span)), span);
+    crate::generic_layouts::trait_implementation(owner, ast::Generics::default(), TRAIT, methods, span)
+}
+
+/// Lend each registered member through the verified standard aggregate storage selected by the driver.
+fn registered_members(field: &str, span: Span) -> Box<ast::AssocItem> {
+    let owner = expression(ast::ExprKind::Field(self_value(span), ident(field, span)), span);
+    let owner = expression(
+        ast::ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, owner),
+        span,
+    );
+    let callee = global_path(&["incan_native_runtime", "registered_diagnostic_member"], span);
+    let body = expression(
+        ast::ExprKind::Call(
+            expression(ast::ExprKind::Path(None, callee), span),
+            thin_vec![owner, local("index", span)],
+        ),
+        span,
+    );
+    crate::fallible_bridges::method(
+        "diagnostic_member",
+        false,
+        ThinVec::new(),
+        thin_vec![(
+            "index",
+            path_ty(global_path(&["core", "primitive", "usize"], span), span)
+        )],
+        optional_node_type(span),
+        body,
+        span,
+    )
 }
 
 /// Read a direct upstream slot without taking ownership or materializing a diagnostic list.
@@ -124,8 +274,6 @@ fn upstream_method(
         ast::ExprKind::Match(local("index", span), arms, ast::MatchKind::Prefix),
         span,
     );
-    let mut output = global_path(&["core", "option", "Option"], span);
-    crate::shared_callables::type_arguments(&mut output, thin_vec![path_ty(global_path(NODE, span), span)], span);
     Ok(crate::fallible_bridges::method(
         "diagnostic_upstream",
         false,
@@ -134,10 +282,17 @@ fn upstream_method(
             "index",
             path_ty(global_path(&["core", "primitive", "usize"], span), span)
         )],
-        path_ty(output, span),
+        optional_node_type(span),
         body,
         span,
     ))
+}
+
+/// The runtime borrows a node from the receiver even when an indexed relationship is absent.
+fn optional_node_type(span: Span) -> Box<ast::Ty> {
+    let mut output = global_path(&["core", "option", "Option"], span);
+    crate::shared_callables::type_arguments(&mut output, thin_vec![path_ty(global_path(NODE, span), span)], span);
+    path_ty(output, span)
 }
 
 /// Construct an absolute runtime call without resolving it through source names.

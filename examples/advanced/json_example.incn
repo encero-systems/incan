@@ -72,4 +72,4 @@ def main() -> None:
             println(f"Parsed name: {parsed_user.name}")
             println(f"Parsed city: {parsed_user.address.city}")
         case Err(e):
-            println(f"Parse error: {e}")
+            println(f"Parse error: {e.message()}")

@@ -335,6 +335,16 @@ pub(crate) fn model_items(
                 span,
             )
         });
+    let decoder = (model.view_lifetime_count == 0 && model.derives.iter().any(|derive| derive == "serde::Deserialize"))
+        .then(|| {
+            crate::collecting_json::implementation(
+                plan,
+                model,
+                model_source_name(model),
+                specialized_model(model),
+                span,
+            )
+        });
     if !specialized_model(model) {
         let debug = structural_debug.then(|| {
             crate::model_debug::implementation(
@@ -345,10 +355,15 @@ pub(crate) fn model_items(
                 span,
             )
         });
-        return Ok(std::iter::once(declaration).chain(debug).chain(display).collect());
+        return Ok(std::iter::once(declaration)
+            .chain(debug)
+            .chain(display)
+            .chain(decoder)
+            .collect());
     }
     let namespace = model_module_name(model);
     let mut contents = thin_vec![declaration];
+    contents.extend(decoder);
     if structural_debug {
         contents.push(crate::model_debug::implementation(
             model_source_name(model),
@@ -480,7 +495,7 @@ pub(super) fn library_alias(name: &str, public: bool, span: Span) -> Box<ast::It
 }
 
 /// Distinguish specialized layouts from legacy plan records whose source name defaults to their physical name.
-pub(super) fn specialized_model(model: &crate::plan::ModelDeclaration) -> bool {
+pub(crate) fn specialized_model(model: &crate::plan::ModelDeclaration) -> bool {
     !model.source_name.is_empty() && model.source_name != model.name
 }
 

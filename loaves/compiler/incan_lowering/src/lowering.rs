@@ -644,7 +644,7 @@ pub fn initial_plan_roots(
     recorded: &crate::RecordedLayouts,
 ) -> Result<ProgramContext, String> {
     trace_lowering(trace, "checked deserialize");
-    let (checked_functions, checked_runtime, checked_instances) = lower_checked_deserialize(
+    let (checked_functions, checked_instances) = lower_checked_deserialize(
         &constructors,
         context,
         nominal_instances,
@@ -677,7 +677,6 @@ pub fn initial_plan_roots(
     inventories
         .functions
         .extend(string_functions.into_iter().map(FunctionSlot::from));
-    inventories.externals.extend(checked_runtime);
     merge_externals(&mut inventories.externals, conversion_runtime)?;
     merge_instance_requests(&mut inventories.instances, &checked_instances);
     let bridges = native_bridge_instances(context, &inventories.models, &inventories.enums);
@@ -705,7 +704,7 @@ fn resume_plan_roots(
     inventories: &mut Inventories,
 ) -> Result<(), String> {
     let unions = collect_unions(context);
-    let (checked_functions, checked_runtime, checked_instances) = lower_checked_deserialize(
+    let (checked_functions, checked_instances) = lower_checked_deserialize(
         &constructors,
         context,
         nominal_instances,
@@ -741,7 +740,6 @@ fn resume_plan_roots(
     inventories
         .functions
         .extend(string_functions.into_iter().map(FunctionSlot::from));
-    inventories.externals.extend(checked_runtime);
     merge_externals(&mut inventories.externals, conversion_runtime)?;
     merge_instance_requests(&mut inventories.instances, &checked_instances);
     let bridges = native_bridge_instances(context, &new_models, &[]);

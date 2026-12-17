@@ -6,7 +6,7 @@ semantics. It validates the stable envelope, keeps unknown future record kinds o
 summary that an external indexer can persist or compare.
 """
 
-from std.json import JsonError, JsonErrorKind, parse_jsonl
+from std.json import JsonError, parse_jsonl
 from std.serde.json import Serialize
 
 
@@ -152,4 +152,4 @@ def supported_schema(version: int) -> bool:
 def _invalid_snapshot(detail: str) -> JsonError:
     """Create the stable JSON type error used for invalid codegraph snapshot envelopes."""
 
-    return JsonError(kind_value=JsonErrorKind.Type, detail_value=detail)
+    return JsonError.Type(detail)

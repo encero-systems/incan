@@ -52,4 +52,4 @@ pub def decode_graph_task(arguments: JsonValue) -> Result[GraphTaskArguments, st
         return Err("a nonempty task or declaration is required")
     if invalid_budget:
         return Err("budget must be an integer")
-    return GraphTaskArguments.from_json(json_text(arguments)?)
+    return GraphTaskArguments.from_json(json_text(arguments)?).map_err((error) => str(error))

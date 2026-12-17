@@ -15,7 +15,7 @@ def create_report() -> Result[OrderReport, str]:
     source = input_path
         .read_text("utf-8", "strict")
         .map_err((error) => f"Could not read orders.json: {error.message()}")?
-    batch = OrderBatch.from_json(source).map_err((error) => f"Invalid order data: {error}")?
+    batch = OrderBatch.from_json(source).map_err((error) => f"Invalid order data: {error.message()}")?
     report = build_report(batch)
 
     output_dir

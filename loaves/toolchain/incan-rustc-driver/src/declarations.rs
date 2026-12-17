@@ -17,7 +17,7 @@ mod type_asts;
 use items::library_alias;
 pub(crate) use items::{
     GENERATED_MODULE, PARTITION_MODULE_PREFIX, item, keyword_token, mixed_items, model_items, model_module_name,
-    name_token, partition_module, serde_rename_tokens,
+    name_token, partition_module, serde_rename_tokens, specialized_model,
 };
 pub use items::{external_crate, function};
 pub use tokens_and_enums::{derive_attribute, enum_declaration};

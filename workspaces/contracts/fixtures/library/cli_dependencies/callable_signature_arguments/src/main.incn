@@ -31,6 +31,7 @@
 
 from pub::formatters import Counter, Holder, count_through, render_default, render_through, slice_published
 from pub::formatters import check_wrapper_documentation, decoded, forward_inline, read_arguments, round_trip, wrapped
+from std.json import JsonDecodeError
 from std.reflection import ArgumentsOf, SignatureInfo
 from std.serde.json import Deserialize
 
@@ -193,17 +194,24 @@ def check_undocumented(handler: EchoContract) -> None:
     assert fields[0].has_default
 
 
-def forward_to_double[F where ArgumentsOf[F] with Deserialize](handler: F, source: str) -> Result[int, str]:
+def forward_to_double[F where ArgumentsOf[F] with Deserialize](handler: F, source: str) -> Result[int, JsonDecodeError]:
     """Forward an argument model from a different declaration with the same shape."""
     args = ArgumentsOf[F].from_json(source)?
     return Ok(double_default(**args))
 
 
-def print_result[T with Display](result: Result[T, str]) -> None:
+def print_result[T with Display](result: Result[T, JsonDecodeError]) -> None:
     """Print a decoded call's successful result or its error."""
     match result:
         Ok(value) => println(value)
-        Err(error) => println(error)
+        Err(error) => println(error.message())
+
+
+def assert_decoded[T with Eq](result: Result[T, JsonDecodeError], expected: T) -> None:
+    """Check the parsed value and surface the diagnostic if its construction failed."""
+    match result:
+        Ok(decoded) => assert decoded == expected
+        Err(error) => assert false, error.message()
 
 
 def check_forwarding() -> None:
@@ -227,12 +235,15 @@ def check_forwarding() -> None:
     print_result(decoded(show, '{"value":1,"extra":[],"limit":null,"options":{}}'))
     print_result(decoded(scaler.scale, '{"value":2}'))
     print_result(decoded(scaler, '{"value":2}'))
-    assert round_trip(nullable_default, "{}") == Ok("{}")
-    assert round_trip(nullable_default, '{"value":null}') == Ok('{"value":null}')
-    assert round_trip(nullable, '{"value":null}') == Ok('{"value":null}')
+    assert_decoded(round_trip(nullable_default, "{}"), "{}")
+    assert_decoded(round_trip(nullable_default, '{"value":null}'), '{"value":null}')
+    assert_decoded(round_trip(nullable, '{"value":null}'), '{"value":null}')
     assert decoded(nullable, "{}").is_err()
-    assert decoded(nullable, '{"value":null}') == Ok(false)
+    assert_decoded(decoded(nullable, '{"value":null}'), false)
     assert decoded(echo, '{"value":null}').is_err()
+    assert decoded(echo, '{"value":1.0}').is_err()
+    assert decoded(echo, '{"value":9223372036854775808}').is_err()
+    assert decoded(echo, '{"value":1,"extra":1}').is_err()
     # 3. Read declaration docs and forward arguments across distinct identities.
     check_descriptions(echo, "Echoed value.")
     check_descriptions(double_default, "Doubled value.")
@@ -240,10 +251,10 @@ def check_forwarding() -> None:
     check_wrapper_documentation(slice_published)
     assert forward_inline("hello") == "he"
     assert forward_inline("hello", limit=3) == "hel"
-    assert forward_to_double(echo, "{}") == Ok(4)
+    assert_decoded(forward_to_double(echo, "{}"), 4)
     match read_arguments(echo, '{"value":3}'):
         Ok(args) => assert double_default(**args) == 6
-        Err(error) => assert false, error
+        Err(error) => assert false, error.message()
     omitted = EchoArguments()
     supplied = EchoArguments(value=Some(3))
     assert echo(**omitted) == 1

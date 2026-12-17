@@ -1,0 +1,119 @@
+# behavior: Generated argument models retain both located sibling failures and a caller reports their shared diagnostic chain
+# expect-exit: 1
+# expect-stderr:
+#   Input could not be decoded.
+#     Several values failed to decode.
+#       Required field 'query' is missing.
+#       Field 'limit' must be an integer.
+
+from std.diagnostics import DiagnosticReport
+from std.json import InputPath, InputSegment, JsonDecodeError, JsonError, JsonValue
+from std.mcp import IntegerBounds, ToolSpec
+from std.reflection import ArgumentsOf
+from std.serde.json import Deserialize
+
+
+def echo(query: str, limit: int) -> str:
+    return f"{query}:{limit}"
+
+
+type EchoArguments = ArgumentsOf[Callable[(query: str, limit: int) -> str]]
+
+
+def decode(source: str) -> Result[EchoArguments, JsonDecodeError]:
+    return EchoArguments.from_json(source)
+
+
+def has_member(path: Borrowed[InputPath], expected: str) -> bool:
+    """Check the concrete member segment without rendering its path."""
+    match path.segment(0usize):
+        Some(InputSegment.Member(name)) => return str(name) == expected
+        _ => return false
+
+
+def check_members(error: Borrowed[JsonDecodeError]) -> None:
+    """Read both registered failures with their original payloads in diagnostic order."""
+    report: DiagnosticReport = error.diagnostics()
+    root = report.root
+    assert root.message == "Several values failed to decode."
+    mut members = root.members()
+    match members.next():
+        Some(node) =>
+            match node.retained[JsonDecodeError]():
+                Some(JsonDecodeError.MissingField(path)) => assert has_member(path, "query")
+                _ => assert false
+        _ => assert false
+    match members.next():
+        Some(node) =>
+            match node.retained[JsonDecodeError]():
+                Some(JsonDecodeError.WrongType(path, expected)) =>
+                    assert has_member(path, "limit")
+                    assert expected == "an integer"
+                _ => assert false
+        _ => assert false
+    assert members.next().is_none()
+
+
+def check_field_and_parse_cases() -> None:
+    match decode('{"query":"a","limit":1,"extra":1}'):
+        Err(JsonDecodeError.UnknownField(path, fields)) =>
+            assert path.length() == 1
+            assert has_member(path, "extra")
+            assert "query" in fields
+            assert "limit" in fields
+        _ => assert false
+    match decode('{"query":"a","limit":1,"limit":2}'):
+        Err(JsonDecodeError.DuplicateField(path)) => assert str(path) == "limit"
+        _ => assert false
+    match (JsonValue.parse("{"), decode("{")):
+        (Err(JsonError.Parse(dynamic_detail)), Err(JsonError.Parse(typed_detail))) =>
+            assert dynamic_detail == typed_detail
+        _ => assert false
+
+
+def check_projected_schema() -> Result[None, str]:
+    spec = ToolSpec(
+        name="echo", description="Echo a query within the selected limit", fields=EchoArguments.__fields__(),
+        read_only=True, open_world=False,
+        integer_bounds=Some(IntegerBounds(minimum=-9223372036854775807 - 1, maximum=9223372036854775807)),
+    )
+    schema = spec.to_json_value()?.require("inputSchema").map_err((error) => error.message())?
+    additional = schema.require("additionalProperties").map_err((error) => error.message())?
+    assert additional.as_bool() == Some(false)
+    keys = schema.require("required").map_err((error) => error.message())?
+    required = keys.expect_array().map_err((error) => error.message())?
+    assert [value.as_str() for value in required] == [Some("query"), Some("limit")]
+    properties = schema.require("properties").map_err((error) => error.message())?
+    query = properties.require("query").map_err((error) => error.message())?
+    limit = properties.require("limit").map_err((error) => error.message())?
+    assert query.require("type").map_err((error) => error.message())?.as_str() == Some("string")
+    assert limit.require("type").map_err((error) => error.message())?.as_str() == Some("integer")
+    assert limit.require("minimum").map_err((error) => error.message())?.as_int() == Some(-9223372036854775807 - 1)
+    assert limit.require("maximum").map_err((error) => error.message())?.as_int() == Some(9223372036854775807)
+    assert decode('{"query":"a","limit":-9223372036854775808}').is_ok()
+    assert decode('{"query":"a","limit":9223372036854775807}').is_ok()
+    assert decode('{"query":"a","limit":9223372036854775808}').is_err()
+    assert decode('{"query":"a","limit":1.0}').is_err()
+    assert decode('{"query":"a","limit":-0.0}').is_err()
+    match decode('{"query":"a","limit":-0}'):
+        Ok(args) => assert echo(**args) == "a:0"
+        Err(error) => return Err(error.message())
+    return Ok(None)
+
+
+error DecodeReport:
+    Failed(cause: JsonDecodeError):
+        message = "Input could not be decoded."
+        caused_by = cause
+
+
+def main() -> Result[None, DecodeReport]:
+    check_field_and_parse_cases()
+    match check_projected_schema():
+        Ok(_) => pass
+        Err(reason) => assert false, reason
+    match decode('{"limit":false}'):
+        Ok(_) => assert false
+        Err(cause) =>
+            check_members(cause)
+            return Err(DecodeReport.Failed(cause))

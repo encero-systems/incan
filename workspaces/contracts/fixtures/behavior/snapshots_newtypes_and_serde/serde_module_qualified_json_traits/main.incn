@@ -5,6 +5,7 @@
 #   {"value":3}
 #   4
 
+from std.json import JsonDecodeError
 from std import serde
 from loaf.models import Payload
 
@@ -21,7 +22,7 @@ def make() -> serde.json.Serialize:
     return Payload(value=3)
 
 
-def decode[T with serde.json.Deserialize](text: str) -> Result[T, str]:
+def decode[T with serde.json.Deserialize](text: str) -> Result[T, JsonDecodeError]:
     return T.from_json(text)
 
 
@@ -31,4 +32,4 @@ def main() -> None:
     println(make().to_json())
     match decode[Payload]("{\"value\":4}"):
         Ok(payload) => println(payload.value)
-        Err(error) => println(error)
+        Err(error) => println(error.message())

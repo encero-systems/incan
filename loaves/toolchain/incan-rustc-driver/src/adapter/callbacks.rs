@@ -120,7 +120,7 @@ impl Callbacks {
         krate: &mut ast::Crate,
         plan: &Plan,
     ) {
-        match native_bridge_items(plan, krate.spans.inner_span) {
+        match native_bridge_items(plan, krate) {
             Ok(items) => krate.items.extend(items),
             Err(error) => compiler.sess.dcx().fatal(error.to_string()),
         }

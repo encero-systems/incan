@@ -16,4 +16,4 @@ def main() -> None:
     reader = Reader(source='{"value":8}')
     match reader.get[Amount]():
         Ok(value) => println(value.value)
-        Err(error) => println(error)
+        Err(error) => println(error.message())

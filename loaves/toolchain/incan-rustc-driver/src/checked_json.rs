@@ -94,7 +94,14 @@ pub(crate) fn validate_roots(plan: &Plan) -> Result<(), PlanError> {
                 reason: reason.into(),
             });
         }
-        validate_string_root(plan, index, model, &model.checked_deserialize, reason)?;
+        validate_string_root(
+            plan,
+            index,
+            model,
+            &model.checked_deserialize,
+            PlanType::ValidationError,
+            reason,
+        )?;
     }
     Ok(())
 }
@@ -116,7 +123,14 @@ pub(crate) fn validate_source_roots(plan: &Plan) -> Result<(), PlanError> {
                 reason: reason.into(),
             });
         }
-        validate_string_root(plan, index, model, &model.string_conversion_root, reason)?;
+        validate_string_root(
+            plan,
+            index,
+            model,
+            &model.string_conversion_root,
+            PlanType::String,
+            reason,
+        )?;
     }
     Ok(())
 }
@@ -145,6 +159,7 @@ fn validate_string_root(
     index: usize,
     model: &ModelDeclaration,
     name: &str,
+    error_type: PlanType,
     reason: &str,
 ) -> Result<(), PlanError> {
     let invalid = || PlanError::Invalid {
@@ -180,14 +195,14 @@ fn validate_string_root(
         || result.variants[0].name != constructors::as_str(ConstructorId::Ok)
         || result.variants[0].fields != [PlanType::Model(owner, model.name.clone())]
         || result.variants[1].name != constructors::as_str(ConstructorId::Err)
-        || result.variants[1].fields != [PlanType::String]
+        || result.variants[1].fields != [error_type]
     {
         return Err(invalid());
     }
     Ok(())
 }
 
-/// Declare std TryFrom<String> with one forwarding call; validation and error rendering remain in the planned root.
+/// Declare std TryFrom<String> forwarding the selected Incan hook's typed Result.
 pub(crate) fn forwarding_impl(model: &ModelDeclaration, span: Span) -> Box<ast::Item> {
     let mut trait_path = global_path(["std", "convert", RUST_CONVERT_TRY_FROM_SYMBOL], span);
     if let Some(segment) = trait_path.segments.last_mut() {
@@ -227,7 +242,7 @@ pub(crate) fn forwarding_impl(model: &ModelDeclaration, span: Span) -> Box<ast::
     })
 }
 
-/// Retain the string error of serde's native TryFrom ingress.
+/// Name the checked ValidationError in serde's native TryFrom ingress.
 fn error_association(span: Span) -> Box<ast::AssocItem> {
     Box::new(ast::AssocItem {
         attrs: ThinVec::new(),
@@ -240,7 +255,7 @@ fn error_association(span: Span) -> Box<ast::AssocItem> {
             generics: ast::Generics::default(),
             after_where_clause: ast::WhereClause::default(),
             bounds: Vec::new(),
-            ty: Some(declarations::ty(&PlanType::String, span)),
+            ty: Some(declarations::ty(&PlanType::ValidationError, span)),
         })),
         tokens: None,
     })
@@ -316,7 +331,10 @@ fn result_ty(model: &ModelDeclaration, span: Span) -> Box<ast::Ty> {
                     &model.name,
                     span
                 ))),
-                ast::AngleBracketedArg::Arg(ast::GenericArg::Type(declarations::ty(&PlanType::String, span))),
+                ast::AngleBracketedArg::Arg(ast::GenericArg::Type(declarations::ty(
+                    &PlanType::ValidationError,
+                    span
+                ))),
             ],
         })));
     }

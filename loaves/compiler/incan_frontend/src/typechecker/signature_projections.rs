@@ -732,6 +732,46 @@ impl TypeChecker {
         }
     }
 
+    /// Attach the standard decode derive to a concrete argument layout after its first selected decoder call.
+    /// The closed layout and each field's existing JSON eligibility check provide the same proof as a generic bound.
+    pub(in crate::typechecker) fn retain_closed_argument_decoder(
+        &mut self,
+        ty: &ResolvedType,
+        span: Span,
+    ) -> Option<bool> {
+        self.retain_closed_argument_model(ty, span);
+        let layout = self.type_info.declarations.argument_model_layouts.get(ty)?;
+        if layout.derives.iter().any(|derive| derive == "serde::Deserialize") {
+            return Some(true);
+        }
+        let signature = self.projected_callable_signature(Self::argument_model_callable(ty)?)?;
+        let ResolvedType::Function(parameters, _) = signature.as_ref() else {
+            return None;
+        };
+        let protocol = stdlib::StdlibJsonTraitId::Deserialize;
+        for parameter in parameters {
+            let field = Self::argument_model_field_type(parameter);
+            if !self.argument_model_payload_has_json_form(&field, protocol) {
+                let name = parameter.name().unwrap_or("<unnamed>");
+                self.errors.push(CompileError::type_error(
+                    format!(
+                        "ArgumentsOf cannot derive Deserialize for parameter '{name}' of type '{}'",
+                        self.diagnostic_type(&field)
+                    ),
+                    span,
+                ));
+                return Some(false);
+            }
+        }
+        self.type_info
+            .declarations
+            .argument_model_layouts
+            .get_mut(ty)?
+            .derives
+            .push("serde::Deserialize".into());
+        Some(true)
+    }
+
     /// A projected signature and an alias to one both keep the arrow's signature kind.
     pub(super) fn is_projected_signature_annotation(&self, annotation: &Type) -> bool {
         if let Some((operation, _)) = self.callable_type_application(annotation) {

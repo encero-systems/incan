@@ -12,6 +12,10 @@ known, or mixed-shape JSON.
 
 from rust::serde import Deserialize as RustDeserialize, Serialize as RustSerialize
 from rust::incan_std_data::json import JsonError as RustJsonError, JsonValue as RustJsonValue
+from rust::incan_std_data::json import JsonErrorKind as RustJsonErrorKind
+from rust::incan_std_data::json_reconstruct import DecodeFailure, DecodeFailureKind, InputFailure
+from rust::incan_std_data::json_reconstruct import InputPath as RustInputPath
+pub from rust::incan_std_data::json_reconstruct import InputSegment
 pub from std.traits.indexing import Index
 
 const _MAX_INCAN_INT_DECIMAL_PREFIX: int = 922_337_203_685_477_580
@@ -97,32 +101,90 @@ pub enum JsonErrorKind(str):
 
 
 @derive(Clone)
-pub model JsonError:
+pub error JsonError:
     """Error returned by `std.json` parsing, strict extraction, indexing, and mutation helpers."""
 
-    pub kind_value: JsonErrorKind
-    pub detail_value: str
+    Parse(detail: str) = f"JSONDecodeError: {detail}"
+    Type(detail: str) = f"TypeError: {detail}"
+    Key(detail: str) = f"KeyError: {detail}"
+    Index(detail: str) = f"IndexError: {detail}"
+    Number(detail: str) = f"ValueError: {detail}"
 
-    pub def kind(self) -> JsonErrorKind:
-        """Return the stable error category."""
-        return self.kind_value
 
-    pub def kind_name(self) -> str:
-        """Return the stable error category spelling."""
-        return self.kind_value.as_str()
+@derive(Clone)
+pub type InputPath = newtype RustInputPath:
+    """An immutable path, with object names and zero-based array indices stored separately."""
 
-    pub def detail(self) -> str:
-        """Return the human-readable detail without the diagnostic prefix."""
-        return self.detail_value
+    pub def clone(self) -> Self:
+        """Copy this path's typed location segments."""
+        return InputPath(self.0.clone())
 
-    pub def message(self) -> str:
-        """Return the canonical runtime diagnostic text."""
-        match self.kind_value:
-            JsonErrorKind.Parse => return f"JSONDecodeError: {self.detail_value}"
-            JsonErrorKind.Type => return f"TypeError: {self.detail_value}"
-            JsonErrorKind.Key => return f"KeyError: {self.detail_value}"
-            JsonErrorKind.Index => return f"IndexError: {self.detail_value}"
-            JsonErrorKind.Number => return f"ValueError: {self.detail_value}"
+    pub def length(self) -> int:
+        """Return the number of segments after the document root."""
+        return self.0.length()
+
+    pub def segment(self, index: usize) -> Option[Borrowed[InputSegment]] from self:
+        """Lend the segment at this zero-based position, or return None for an invalid index."""
+        return self.0.segment(index)
+
+    def __str__(self) -> str:
+        """Render the path in member and subscript notation."""
+        return self.0.text()
+
+
+trait _RegisterDecodeFailures:
+    """Move decoder members into the defining case's diagnostic registration."""
+
+    def retain(values: Owned[list[JsonDecodeError]]) -> Self
+
+
+pub error JsonDecodeError extends JsonError:
+    """A shared JSON failure or a located failure of checked reconstruction."""
+
+    MissingField(path: InputPath) = f"Required field '{path}' is missing."
+    UnknownField(path: InputPath, accepted_fields: FrozenList[str]):
+        message = f"Unknown field '{path}'. Accepted fields: {accepted_fields}."
+    DuplicateField(path: InputPath) = f"Field '{path}' was supplied more than once."
+    WrongType(path: InputPath, expected: str) = f"Field '{path}' must be {expected}."
+    InvalidValue(path: InputPath, cause: ValidationError):
+        message = f"Invalid value at {path}."
+        caused_by = cause
+    Multiple = "Several values failed to decode."
+
+
+pub def _retain_json_decode_error(failure: Owned[InputFailure]) -> JsonDecodeError:
+    """Move the decoder's original typed failures into the standard error family."""
+    match failure:
+        InputFailure.Syntax(error) =>
+            detail = error.into_detail()
+            return _json_parse_error(detail)
+        InputFailure.Single(field) => return _located_decode_error(field)
+        InputFailure.Multiple(fields) =>
+            mut retained: list[JsonDecodeError] = []
+            for field in fields:
+                retained.append(_located_decode_error(field))
+            return __IncanErrorCase_15_JsonDecodeError_8_Multiple.retain(retained)
+
+
+def _located_decode_error(failure: Owned[DecodeFailure]) -> JsonDecodeError:
+    """Convert one located provider alternative without rendering its payload or cause."""
+    raw_path, kind = failure.into_parts()
+    path = InputPath(raw_path)
+    return _assemble_decode_error(path, kind)
+
+
+def _assemble_decode_error(path: Owned[InputPath], kind: Owned[DecodeFailureKind]) -> JsonDecodeError:
+    """Transfer the one owned location into the selected case, retaining its original payload."""
+    match kind:
+        DecodeFailureKind.Missing => return JsonDecodeError.MissingField(path)
+        DecodeFailureKind.Unknown(fields) => return JsonDecodeError.UnknownField(path, fields)
+        DecodeFailureKind.Duplicate => return JsonDecodeError.DuplicateField(path)
+        DecodeFailureKind.WrongType(expected) =>
+            detail = str(expected)
+            return JsonDecodeError.WrongType(path, detail)
+        DecodeFailureKind.InvalidValue(raw_cause) =>
+            cause: ValidationError = raw_cause
+            return JsonDecodeError.InvalidValue(path, cause)
 
 
 @rust.derive(RustSerialize)
@@ -498,10 +560,7 @@ pub def parse_jsonl(source: str) -> Result[list[JsonValue], JsonError]:
             continue
         match JsonValue.parse(line):
             Ok(value) => values.append(value)
-            Err(error) =>
-                return Err(
-                    JsonError(kind_value=error.kind(), detail_value=f"JSONL line {line_number + 1}: {error.detail()}"),
-                )
+            Err(error) => return Err(_jsonl_error(error, line_number + 1))
     return Ok(values)
 
 
@@ -587,31 +646,51 @@ def _json_kind_from_name(name: str) -> JsonKind:
         None => return JsonKind.Null
 
 
-def _json_error_kind_from_name(name: str) -> JsonErrorKind:
-    """Convert the runtime error-kind spelling into the source-level enum."""
-    match JsonErrorKind.from_value(name):
-        Some(kind) => return kind
-        None => return JsonErrorKind.Type
-
-
 def _json_error_from_raw(error: RustJsonError) -> JsonError:
-    """Convert a runtime JSON error into the source-level error model."""
-    return JsonError(kind_value=_json_error_kind_from_name(error.kind_name()), detail_value=error.detail())
+    """Select the source error case for the raw reader's existing category."""
+    kind = error.kind()
+    detail = error.into_detail()
+    return _assemble_json_error(kind, detail)
+
+
+def _assemble_json_error(kind: RustJsonErrorKind, detail: Owned[str]) -> JsonError:
+    """Move the provider's original detail into the selected dynamic error."""
+    match kind:
+        RustJsonErrorKind.Parse => return _json_parse_error(detail)
+        RustJsonErrorKind.Type => return JsonError.Type(detail)
+        RustJsonErrorKind.Key => return JsonError.Key(detail)
+        RustJsonErrorKind.Index => return JsonError.Index(detail)
+        RustJsonErrorKind.Number => return JsonError.Number(detail)
+
+
+def _json_parse_error(detail: Owned[str]) -> JsonError.Parse:
+    """Construct the original parse case for both JSON reader entry points."""
+    return JsonError.Parse(detail)
+
+
+def _jsonl_error(error: JsonError, line_number: int) -> JsonError:
+    """Add the existing JSONL line context while retaining the underlying error category."""
+    match error:
+        JsonError.Parse(detail) => return JsonError.Parse(f"JSONL line {line_number}: {detail}")
+        JsonError.Type(detail) => return JsonError.Type(f"JSONL line {line_number}: {detail}")
+        JsonError.Key(detail) => return JsonError.Key(f"JSONL line {line_number}: {detail}")
+        JsonError.Index(detail) => return JsonError.Index(f"JSONL line {line_number}: {detail}")
+        JsonError.Number(detail) => return JsonError.Number(f"JSONL line {line_number}: {detail}")
 
 
 def _type_error(detail: str) -> JsonError:
     """Build a source-level runtime-shape error."""
-    return JsonError(kind_value=JsonErrorKind.Type, detail_value=detail)
+    return JsonError.Type(detail)
 
 
 def _key_error(detail: str) -> JsonError:
     """Build a source-level object-key or pointer-path error."""
-    return JsonError(kind_value=JsonErrorKind.Key, detail_value=detail)
+    return JsonError.Key(detail)
 
 
 def _index_error(detail: str) -> JsonError:
     """Build a source-level array-index error."""
-    return JsonError(kind_value=JsonErrorKind.Index, detail_value=detail)
+    return JsonError.Index(detail)
 
 
 def _select_pointer(root: Borrowed[RustJsonValue], path: str) -> Result[Option[JsonValue], JsonError]:

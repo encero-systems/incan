@@ -403,7 +403,7 @@ fn receiver(span: Span) -> ast::Param {
 }
 
 /// One by-value parameter.
-fn parameter(name: &str, ty: Box<ast::Ty>, span: Span) -> ast::Param {
+pub(crate) fn parameter(name: &str, ty: Box<ast::Ty>, span: Span) -> ast::Param {
     ast::Param {
         attrs: ThinVec::new(),
         ty,
@@ -415,7 +415,7 @@ fn parameter(name: &str, ty: Box<ast::Ty>, span: Span) -> ast::Param {
 }
 
 /// A method signature with the given parameters and return type.
-fn signature(inputs: ThinVec<ast::Param>, output: Box<ast::Ty>, span: Span) -> ast::FnSig {
+pub(crate) fn signature(inputs: ThinVec<ast::Param>, output: Box<ast::Ty>, span: Span) -> ast::FnSig {
     ast::FnSig {
         header: ast::FnHeader::default(),
         decl: Box::new(ast::FnDecl {
@@ -427,7 +427,7 @@ fn signature(inputs: ThinVec<ast::Param>, output: Box<ast::Ty>, span: Span) -> a
 }
 
 /// One trait method with its own generics and body.
-fn method(
+pub(crate) fn method(
     name: &str,
     generics: ast::Generics,
     sig: ast::FnSig,

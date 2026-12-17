@@ -21,6 +21,7 @@ use crate::frame::{
     Builder, bind_read_value, dereferenced_place, drop_owned, finish_fallthrough, forget_owned, place_type, read_place,
     temporary, terminate_call, track_rvalue_moves,
 };
+use crate::frozen_plan::frozen_observation_type;
 use crate::hashed_collections::cloned_collection;
 use crate::layout_types::shared_receiver_type;
 use crate::list_values::{list_base_place, list_borrow, list_index_operand, value_operand};
@@ -1026,7 +1027,7 @@ pub fn enum_payload_read(
     // The canonical frozen wrapper's Clone is its Copy value; it owns no allocation or custom clone hook. A type
     // parameter's payload binding is cloned by its checked fact, which is Rust's copy-valued Clone once the instance
     // makes the payload a concrete scalar.
-    if fact == OwnershipFact::Copy || payload_type == PlanType::FrozenStr || callable_copy_type(&payload_type) {
+    if fact == OwnershipFact::Copy || frozen_observation_type(&payload_type) || callable_copy_type(&payload_type) {
         return Ok(read_place(place, false, span));
     }
     match &payload_type {

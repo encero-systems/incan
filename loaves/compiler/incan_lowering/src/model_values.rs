@@ -19,9 +19,9 @@ use crate::formatting::native_format_text;
 use crate::frame::{Builder, external_call, place_type, read_place, temporary, terminate_call};
 use crate::layout_types::native_source_type;
 use crate::list_methods::materialized_receiver;
+use crate::operand_borrows::borrow_str_operand;
 use crate::options::carrier_layout;
 use crate::plan_indices::table_position;
-use crate::sequence_builtins::text_argument;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::type_parameters::substitute;
 
@@ -350,7 +350,7 @@ pub fn is_json_deserialize_method(target: &NamedCallableTarget) -> bool {
     is_json_protocol_member(target.canonical.as_ref(), "from_json")
 }
 
-/// Parse a model that derives serde's Deserialize through legacy's serde decoding and its error text.
+/// Decode a checked serde model through its collecting adapter and the standard JSON error family.
 pub fn lower_model_from_json(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -371,27 +371,31 @@ pub fn lower_model_from_json(
         return Err("unsupported Body IR model JSON deserialization without serde::Deserialize".into());
     }
     refuse_overridden_json_default(module, builder, &ty, "from_json")?;
-    if arguments.len() != 1 || !target.type_args.is_empty() {
+    let [argument] = arguments else {
         return Err("invalid Body IR from_json arguments".into());
-    }
+    };
+    let Some(text) = argument.as_one().filter(|_| target.type_args.is_empty()) else {
+        return Err("invalid Body IR from_json arguments".into());
+    };
     let Some(place) = destination else {
         return Err("unsupported Body IR discarded from_json".into());
     };
     let output = scalar_place(builder, place, span)?;
     let result = place_type(&builder.locals, &output);
-    require_parsed_result(builder, &result, &ty)?;
+    let error = parsed_result_error(builder, &result, &ty)?;
     let incoming = builder.owned.clone();
-    let text = text_argument(builder, arguments, 0, span)?;
-    let path = "incan_native_runtime::deserialize_model";
+    let text = borrow_str_operand(builder, text, span)?;
+    let path = "incan_native_runtime::json_reconstruct::decode_model";
+    let type_arguments = vec![ty, error];
     builder.externals.push(ExternalFunction {
         path: path.into(),
-        type_arguments: vec![ty.clone()],
-        parameters: vec![PlanType::StringRef],
+        type_arguments: type_arguments.clone(),
+        parameters: vec![PlanType::StrRef],
         return_type: result.clone(),
         span: span.clone(),
     });
     let local = output.local;
-    let callee = CalleeKind::Instantiated(path.into(), vec![ty]);
+    let callee = CalleeKind::Instantiated(path.into(), type_arguments);
     lower_callable_result(builder, callee, vec![text], output, result, span)?;
     drop_borrowed_text_temporaries(builder, &incoming, local, span);
     Ok(())
@@ -415,14 +419,18 @@ fn static_receiver_type(builder: &Builder, target: &NamedCallableTarget) -> Resu
     )
 }
 
-/// Require the destination to be the `Result[Model, str]` carrier legacy's `from_json` returns.
-fn require_parsed_result(builder: &Builder, result: &PlanType, payload: &PlanType) -> Result<(), String> {
+/// Keep the exact success and error carriers selected by the checked standard protocol signature.
+/// The driver verifies the error has the standard native registration when it checks the runtime call.
+fn parsed_result_error(builder: &Builder, result: &PlanType, payload: &PlanType) -> Result<PlanType, String> {
     let (_, declaration) = carrier_layout(builder, result)?;
-    if declaration.carrier != Carrier::Result
-        || declaration.variants[0].fields != [payload.clone()]
-        || declaration.variants[1].fields != [PlanType::String]
-    {
+    let [success, failure] = declaration.variants.as_slice() else {
+        return Err("unsupported Body IR from_json destination carrier".into());
+    };
+    let [error @ PlanType::Enum(_, _)] = failure.fields.as_slice() else {
+        return Err("unsupported Body IR from_json without the standard error family".into());
+    };
+    if declaration.carrier != Carrier::Result || success.fields.as_slice() != std::slice::from_ref(payload) {
         return Err("unsupported Body IR from_json destination carrier".into());
     }
-    Ok(())
+    Ok(error.clone())
 }

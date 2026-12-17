@@ -23,12 +23,13 @@ A bound on `ArgumentsOf[F]` can derive `Serialize` or `Deserialize` when every f
 
 ## Deserialize
 
-- **Provides**: `T.from_json(json_str: str) -> Result[T, str]`, and `T with Deserialize` bounds.
+- **Provides**: `T.from_json(json_str: str) -> Result[T, JsonDecodeError]`, and `T with Deserialize` bounds.
 - **Provided by**: `@derive(json)` or `@derive(Deserialize)`; adopting `Deserialize` and defining `from_json`.
-- **Behavior**: the input is read by the [type mapping](#type-mapping). Input that does not match returns `Err`.
+- **Behavior**: derived decoding checks the [type mapping](#type-mapping), refuses undeclared model fields, and returns every independently discoverable field failure. Those failures carry [structured paths](../stdlib/json.md#typed-decoding-errors). A syntax failure retains the shared `JsonError.Parse` case.
 - **Requires**: every field type deserializes. A field, payload or underlying type that holds a `model` or `class` that does not provide `Deserialize`, or a type with no JSON form (below), is refused (`INCAN-T0001`). A type that adopts `Deserialize` without deriving it defines `from_json`, or it is refused (`INCAN-T0001`).
 
 ```incan
+from std.json import JsonDecodeError
 from std.serde import json
 
 @derive(json)
@@ -41,7 +42,7 @@ def encode[T with json.Serialize](value: T) -> str:
 
 def main() -> None:
     text = encode(User(name="Alice", age=30))               # accepted
-    parsed: Result[User, str] = User.from_json(text)        # accepted
+    parsed: Result[User, JsonDecodeError] = User.from_json(text)        # accepted
 ```
 
 ## Bounds and trait types
@@ -49,7 +50,7 @@ def main() -> None:
 | Position | Accepts | Provides |
 | --- | --- | --- |
 | `T with Serialize`, for `value: T` | a type argument that provides `Serialize` | `value.to_json() -> str`, `json_stringify(value) -> str` |
-| `T with Deserialize` | a type argument that provides `Deserialize` | `T.from_json(json_str: str) -> Result[T, str]` |
+| `T with Deserialize` | a type argument that provides `Deserialize` | `T.from_json(json_str: str) -> Result[T, JsonDecodeError]` |
 | a parameter `value: Serialize` | an argument whose type provides `Serialize` | `value.to_json() -> str`, `json_stringify(value) -> str` |
 | a return type `-> Serialize` | a returned value whose type provides `Serialize` | `to_json()` and `json_stringify` over the result |
 
@@ -59,6 +60,7 @@ def main() -> None:
 - In a `model` or `class` whose type parameter is bounded `T with Serialize`, a field of type `T`, or of a collection of `T`, serializes.
 
 ```incan
+from std.json import JsonDecodeError
 from std.serde.json import Deserialize, Serialize
 
 @derive(Serialize, Deserialize)
@@ -78,7 +80,7 @@ def encode[T with Serialize](value: T) -> str:
 def stringify[T with Serialize](value: T) -> str:
     return json_stringify(value)
 
-def decode[T with Deserialize](text: str) -> Result[T, str]:
+def decode[T with Deserialize](text: str) -> Result[T, JsonDecodeError]:
     return T.from_json(text)
 
 def describe(value: Serialize) -> str:
@@ -124,7 +126,8 @@ def main() -> None:
 
 - `decimal`, `FrozenStr`, `FrozenBytes`, `FrozenList`, `FrozenSet` and `FrozenDict` have no JSON form. A field, payload or underlying type that holds one, directly or inside another type, is refused (`INCAN-T0001`), and so is a route payload that holds one (`INCAN-T0112`).
 - A `dict` key whose JSON form is not a string, a number or a `bool`, such as a model, a tuple or an enum variant with a payload, raises `TypeError` when the value is serialized.
-- A newtype with a `from_underlying` hook or constraints deserializes through them: a value they refuse returns `Err`.
+- An integer field requires an integer token within its declared range. A fractional or exponent spelling such as `1.0` or `1e0` is refused even when its mathematical value is integral.
+- A newtype with a `from_underlying` hook deserializes through that hook. A refusal retains the original `ValidationError` inside `JsonDecodeError.InvalidValue`.
 - An `enum` or `newtype` that a serializing `model` or `class` names as a field type serializes the same way, without its own derive.
 
 ### Argument models

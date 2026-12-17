@@ -1,9 +1,10 @@
+from std.json import JsonDecodeError
 from std.serde.json import Deserialize
 
 
 pub class Reader:
     pub source: str
 
-    pub def get[T with Deserialize](self) -> Result[T, str]:
+    pub def get[T with Deserialize](self) -> Result[T, JsonDecodeError]:
         """Decode the stored source as the caller's requested type."""
         return T.from_json(self.source)

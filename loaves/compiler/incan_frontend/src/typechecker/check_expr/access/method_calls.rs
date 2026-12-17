@@ -839,6 +839,9 @@ impl TypeChecker {
         if let Some(result) = self.resolve_generated_stored_method(call, base_ty, receiver_surface) {
             return result;
         }
+        if let Some(result) = self.resolve_closed_argument_decoder(call, base_ty, receiver_surface) {
+            return result;
+        }
 
         // ---- Arguments and native method resolution ----
         let argument_context = self.prepare_method_argument_context(call, base_ty);

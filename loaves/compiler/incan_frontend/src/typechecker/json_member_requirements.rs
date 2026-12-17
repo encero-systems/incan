@@ -31,8 +31,8 @@ enum JsonFormGap {
     Builtin(String),
 }
 
-/// The source name of a `std.serde.json` protocol trait, for diagnostics.
-fn protocol_name(protocol: StdlibJsonTraitId) -> &'static str {
+/// The source name of a `std.serde.json` protocol trait.
+pub(super) fn protocol_name(protocol: StdlibJsonTraitId) -> &'static str {
     match protocol {
         StdlibJsonTraitId::Serialize => "Serialize",
         StdlibJsonTraitId::Deserialize => "Deserialize",

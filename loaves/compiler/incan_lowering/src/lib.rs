@@ -237,6 +237,7 @@ pub use plan_product_inputs::namespace_plan_frames;
 pub use record_plan_outputs::PublishedPlanAdmissions;
 pub use runtime_calls::runtime_package;
 pub use runtime_requirements::{RefusalPlanning, RuntimeRequirement};
+pub use symbols::model_symbol;
 pub use trace_channel::emit as emit_engine_trace;
 
 /// Why one of Lowering's entry points failed, with source provenance for refused Loaf uses.

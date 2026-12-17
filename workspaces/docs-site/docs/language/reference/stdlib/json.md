@@ -12,8 +12,9 @@ Common imports: `from std.json import JsonValue, JsonError, parse_jsonl`. For ta
 | --- | --- |
 | `JsonValue` | Dynamic JSON value. |
 | `JsonKind` | Runtime kind enum: null, bool, int, float, string, array, object. |
-| `JsonError` | Error value returned by fallible JSON APIs. |
-| `JsonErrorKind` | Error category enum: parse, type, key, index, number. |
+| `JsonError` | Closed family returned by dynamic JSON operations. |
+| `JsonDecodeError` | Typed decoding errors, including the original `JsonError` cases. |
+| `InputPath` | Immutable document path made from object members and array indices. |
 
 ## Top-Level Functions
 
@@ -83,7 +84,7 @@ Common imports: `from std.json import JsonValue, JsonError, parse_jsonl`. For ta
 | `value.as_array() -> Option[list[JsonValue]]` | `value.expect_array() -> Result[list[JsonValue], JsonError]` |
 | `value.as_object() -> Option[Dict[str, JsonValue]]` | `value.expect_object() -> Result[Dict[str, JsonValue], JsonError]` |
 
-Optional extractors return `None` for kind mismatches. Required extractors return `JsonErrorKind.Type`.
+Optional extractors return `None` for kind mismatches. Required extractors return `JsonError.Type`.
 
 ## Object Access
 
@@ -98,7 +99,7 @@ Optional extractors return `None` for kind mismatches. Required extractors retur
 | `value.values()` | `list[JsonValue]` |
 | `value.items()` | `list[tuple[str, JsonValue]]` |
 
-Object lookup returns `Some(value)` when a key exists, including when the value is JSON null. It returns `None` when the receiver is not an object or the key is missing. Required lookup returns `JsonErrorKind.Type` for non-objects and `JsonErrorKind.Key` for missing keys.
+Object lookup returns `Some(value)` when a key exists, including when the value is JSON null. It returns `None` when the receiver is not an object or the key is missing. Required lookup returns `JsonError.Type` for non-objects and `JsonError.Key` for missing keys.
 
 ## Object Mutation
 
@@ -109,7 +110,7 @@ Object lookup returns `Some(value)` when a key exists, including when the value 
 | `value.remove(key: str)` | `Result[Option[JsonValue], JsonError]` |
 | `value.merge(other: JsonValue)` | `Result[None, JsonError]` |
 
-Object mutation APIs return `JsonErrorKind.Type` when the receiver is not an object. `merge` also requires the argument to be an object.
+Object mutation APIs return `JsonError.Type` when the receiver is not an object. `merge` also requires the argument to be an object.
 
 ## Array Access
 
@@ -121,7 +122,7 @@ Object mutation APIs return `JsonErrorKind.Type` when the receiver is not an obj
 | `value.len()` | `int` |
 | `value.is_empty()` | `bool` |
 
-Array lookup returns `Some(value)` for in-bounds non-negative indices. It returns `None` for non-arrays, negative indices, and out-of-range indices. Required lookup returns `JsonErrorKind.Type` for non-arrays and `JsonErrorKind.Index` for invalid indices.
+Array lookup returns `Some(value)` for in-bounds non-negative indices. It returns `None` for non-arrays, negative indices, and out-of-range indices. Required lookup returns `JsonError.Type` for non-arrays and `JsonError.Index` for invalid indices.
 
 ## Array Mutation
 
@@ -133,7 +134,7 @@ Array lookup returns `Some(value)` for in-bounds non-negative indices. It return
 | `value.insert(index: int, value: JsonValue)` | `Result[None, JsonError]` |
 | `value.remove_at(index: int)` | `Result[Option[JsonValue], JsonError]` |
 
-Array mutation APIs return `JsonErrorKind.Type` when the receiver is not an array. `insert` rejects indices outside `0..len`.
+Array mutation APIs return `JsonError.Type` when the receiver is not an array. `insert` rejects indices outside `0..len`.
 
 ## Traversal
 
@@ -148,7 +149,7 @@ Array mutation APIs return `JsonErrorKind.Type` when the receiver is not an arra
 
 Array pointer segments are non-negative decimal indices. Empty segments, `-`, leading-zero multi-digit indices, non-digits, out-of-range indices, and indices larger than Incan's signed 64-bit `int` range do not resolve.
 
-`pointer(...)` returns `Ok(None)` for unresolved paths and `Err(JsonError)` for malformed pointer syntax. `require_pointer(...)` returns `JsonErrorKind.Key` when the path does not resolve.
+`pointer(...)` returns `Ok(None)` for unresolved paths and `Err(JsonError)` for malformed pointer syntax. `require_pointer(...)` returns `JsonError.Key` when the path does not resolve.
 
 ## Equality And Cloning
 
@@ -166,7 +167,7 @@ JSON numbers are mapped by their lexical form:
 | integer-like JSON number | `JsonKind.Int` |
 | fraction or exponent JSON number | `JsonKind.Float` |
 
-The lexical contract matches `std.math.is_int_like` and `std.math.is_float_like`. Unsupported or out-of-range numeric payloads produce `JsonErrorKind.Number`.
+The lexical contract matches `std.math.is_int_like` and `std.math.is_float_like`. Unsupported or out-of-range numeric payloads produce `JsonError.Number`.
 
 ## Model Interop
 
@@ -174,17 +175,31 @@ The lexical contract matches `std.math.is_int_like` and `std.math.is_float_like`
 
 ## Errors
 
-| API | Returns |
+| Case | Condition |
 | --- | --- |
-| `error.kind()` | `JsonErrorKind` |
-| `error.kind_name()` | `str` |
-| `error.detail()` | `str` |
-| `error.message()` | `str` |
+| `JsonError.Parse(detail: str)` | Malformed JSON. |
+| `JsonError.Type(detail: str)` | Runtime kind mismatch. |
+| `JsonError.Key(detail: str)` | Missing object key or invalid pointer. |
+| `JsonError.Index(detail: str)` | Invalid array index. |
+| `JsonError.Number(detail: str)` | Non-finite, unsupported, or out-of-range number. |
 
-| Error kind | Used for |
+Every case provides `message() -> str`. Match the case to read its original `detail` payload.
+
+### Typed decoding errors
+
+`JsonDecodeError` includes the same `JsonError` cases and the following additional cases.
+
+| Case | Condition |
 | --- | --- |
-| `JsonErrorKind.Parse` | JSON parse failures. |
-| `JsonErrorKind.Type` | Runtime kind mismatches. |
-| `JsonErrorKind.Key` | Missing object keys and pointer failures. |
-| `JsonErrorKind.Index` | Invalid array indices. |
-| `JsonErrorKind.Number` | Non-finite, unsupported, or out-of-range numbers. |
+| `MissingField(path: InputPath)` | A required key was absent. |
+| `UnknownField(path: InputPath, accepted_fields: FrozenList[str])` | A supplied key has no matching declared input name. |
+| `DuplicateField(path: InputPath)` | An object member was supplied more than once. |
+| `WrongType(path: InputPath, expected: str)` | A value could not fill its declared input type. |
+| `InvalidValue(path: InputPath, cause: ValidationError)` | A checked newtype rejected an otherwise decodable value. The original validation error is retained as a direct cause. |
+| `Multiple` | More than one independent failure was retained. Its message is `Several values failed to decode.` |
+
+`Multiple` has no authored payload. `error.diagnostics().root.members()` yields the retained failures. Each member lends its original `JsonDecodeError` through `retained[JsonDecodeError]()`, including any structured input path on the selected case.
+
+`InputPath.length() -> int` counts the segments below the document root. `InputPath.segment(index: usize) -> Option[Borrowed[InputSegment]]` lends the segment at a zero-based position. Segments identify an object member or a zero-based array index. `str(path)` renders the location, with `$` for the document root.
+
+`diagnostics()` lends the registered members in input order. Missing members have no input occurrence and are ordered by field declaration. A borrow remains valid while its owning failure remains live.

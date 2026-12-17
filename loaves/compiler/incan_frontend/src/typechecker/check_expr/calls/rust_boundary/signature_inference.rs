@@ -692,8 +692,8 @@ impl TypeChecker {
         self.native_frozen_owner(display, owner, self.native_signature_storage_owner(ty))
     }
 
-    /// Preserve a metadata-proven frozen nominal's owner alongside its inferred arguments. Source frozen views are
-    /// useful for expression checking but cannot unify with a native impl Self template after erasing its owner.
+    /// Preserve a metadata-proven frozen nominal's owner with its inferred arguments. The canonical frozen list of
+    /// shared text slices already has the source `FrozenList[str]` layout: its element bound makes every slice static.
     pub(in crate::typechecker::check_expr) fn native_frozen_owner(
         &self,
         display: &str,
@@ -705,10 +705,16 @@ impl TypeChecker {
             ResolvedType::FrozenDict(key, value) => vec![*key.clone(), *value.clone()],
             _ => return ty,
         };
-        match self.rust_result_item_path(display, owner) {
-            Some(path) => ResolvedType::Generic(path, arguments),
-            None => ty,
+        let Some(path) = self.rust_result_item_path(display, owner) else {
+            return ty;
+        };
+        if Self::rust_collection_id_from_display_base(&path) == Some(CollectionTypeId::FrozenList)
+            && matches!(arguments.as_slice(), [ResolvedType::Ref(element)]
+                if matches!(element.as_ref(), ResolvedType::RustPath(name) if name == "str"))
+        {
+            return ResolvedType::FrozenList(Box::new(ResolvedType::Str));
         }
+        ResolvedType::Generic(path, arguments)
     }
 
     /// Canonicalize metadata-defaulted native storage at signature intake, as receiver selection already does. A

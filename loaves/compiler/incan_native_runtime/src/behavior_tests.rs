@@ -8,9 +8,9 @@ use crate::{
     FrozenBytesCarrier, FrozenCarrier, absolute_int, add_newtype_sum, all_int_generator, any_int_generator,
     any_text_callable_generator, append_list, assert_failure, assert_raises_deferred, batch_generator,
     begin_unit_module_initialization, bool_callable_step_generator, bool_step_generator, boolean_and, boolean_or,
-    borrow_list_mut, borrow_mut_dict, callable_name, chain_generators, checked_add_u8, checked_json_result,
-    checked_mul_u8, checked_newtype_result, checked_pow_u8, checked_sub_u8, checked_sum_result, clone_carrier_payload,
-    clone_dict, clone_list, clone_set, clone_zip, concat_list, concat_text, contains_dict, contains_list, contains_set,
+    borrow_list_mut, borrow_mut_dict, callable_name, chain_generators, checked_add_u8, checked_mul_u8,
+    checked_newtype_result, checked_pow_u8, checked_sub_u8, checked_sum_result, clone_carrier_payload, clone_dict,
+    clone_list, clone_set, clone_zip, concat_list, concat_text, contains_dict, contains_list, contains_set,
     contains_text, copy_frozen_bytes, count_generator, count_list, debug_bool, debug_float, debug_int, debug_model,
     debug_text, debug_unit, debug_value, decimal_from_parts, decode_replacement_policy, default_dict,
     deserialize_model, display_type_parameter, display_value, empty_dict, empty_generator, empty_list, empty_set,
@@ -764,11 +764,10 @@ mod statics_and_names {
 
 mod failures {
     use super::{
-        add_newtype_sum, assert_raises_deferred, checked_json_result, checked_newtype_result, checked_sum_result,
-        clone_carrier_payload, format_carrier, format_validation_error, make_coded_validation_error,
-        make_validation_error, missing_err, missing_ok, missing_some, missing_some_with, panic_message,
-        parse_newtype_int, raise_value_error, text, unexpected_some, unwrap_err, unwrap_none,
-        validate_newtype_constraint,
+        add_newtype_sum, assert_raises_deferred, checked_newtype_result, checked_sum_result, clone_carrier_payload,
+        format_carrier, format_validation_error, make_coded_validation_error, make_validation_error, missing_err,
+        missing_ok, missing_some, missing_some_with, panic_message, parse_newtype_int, raise_value_error, text,
+        unexpected_some, unwrap_err, unwrap_none, validate_newtype_constraint,
     };
 
     /// Unwrapping None or an Err panics with the standard library's texts, the error formatted through Debug.
@@ -846,7 +845,6 @@ mod failures {
             Some("ctx: cause")
         );
         validate_newtype_constraint(true, text("Port"), text("ge=1"));
-        assert_eq!(checked_json_result::<i64, String>(Err(text("bad"))), Err(text("bad")));
         assert_eq!(format_validation_error(&make_validation_error(text("m"))), "m");
         assert_eq!(
             format_validation_error(&make_coded_validation_error(text("m"), text("c"))),

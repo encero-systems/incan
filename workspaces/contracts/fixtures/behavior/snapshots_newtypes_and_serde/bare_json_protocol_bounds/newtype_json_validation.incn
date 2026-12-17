@@ -1,5 +1,6 @@
 # Former case newtype_json_validation: JSON deserialization of a validated newtype runs its from_underlying hook, accepting a short id and refusing a long one, for a plain and a generic newtype
 
+from std.json import JsonDecodeError
 from std.serde import json
 from std.serde.json import Deserialize
 
@@ -8,7 +9,7 @@ from std.serde.json import Deserialize
 type ShortId = newtype str:
     def from_underlying(value: str) -> Result[Self, ValidationError]:
         if len(value) > 8:
-            return Err(ValidationError("identifier too long"))
+            return Err(ValidationError("identifier too long", code="identifier-length"))
         return Ok(ShortId(value))
 
 
@@ -33,8 +34,11 @@ pub def main() -> None:
         Ok(envelope) => println(envelope.id.0)
         Err(_) => println("refused")
     match Envelope.from_json("{\"id\":\"far-too-long-identifier\"}"):
-        Ok(envelope) => println(envelope.id.0)
-        Err(_) => println("refused")
+        Err(JsonDecodeError.InvalidValue(path, cause)) =>
+            assert str(path) == "id"
+            assert str(cause) == "identifier-length: identifier too long"
+            println("refused")
+        _ => assert false
     println(Envelope(id=ShortId("valid")).to_json())
     match GenericEnvelope.from_json("{\"value\":\"valid\"}"):
         Ok(envelope) => println(envelope.value.0)

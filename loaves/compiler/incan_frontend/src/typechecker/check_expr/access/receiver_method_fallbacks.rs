@@ -474,6 +474,47 @@ impl TypeChecker {
         Some(result)
     }
 
+    /// Resolve a checked closed argument model's static JSON decoder through the standard trait's signature.
+    pub(super) fn resolve_closed_argument_decoder(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        receiver: &ResolvedType,
+        surface: MemberBindingSurface,
+    ) -> Option<ResolvedType> {
+        let protocol = stdlib::StdlibJsonTraitId::Deserialize;
+        if surface != MemberBindingSurface::Type
+            || !stdlib::stdlib_json_trait_method_names(protocol).contains(&call.method)
+        {
+            return None;
+        }
+        Self::argument_model_callable(receiver)?;
+        let name = crate::typechecker::json_member_requirements::protocol_name(protocol);
+        let module = [stdlib::STDLIB_ROOT, stdlib::STDLIB_SERDE, stdlib::STDLIB_JSON].map(str::to_owned);
+        self.loaf_member_identity(&module, name)?;
+        if !self.retain_closed_argument_decoder(receiver, call.span)? {
+            return Some(ResolvedType::Unknown);
+        }
+        let adoption = TypeBoundInfo {
+            name: name.into(),
+            source_name: Some(name.into()),
+            type_args: Vec::new(),
+            module_path: Some(module.to_vec()),
+            implementation_type_params: Vec::new(),
+            inferred: false,
+        };
+        let prepass = SourceMethodPrepass {
+            method: call.method,
+            receiver_surface: surface,
+            type_args: call.type_args,
+            args: call.args,
+            span: call.span,
+            receiver_ty: receiver,
+            expected_return_ty: call.expected_return_ty,
+            shared_receiver: false,
+        };
+        self.resolve_unambiguous_adopted_trait_method_without_arg_prepass(&[adoption], &prepass)
+    }
+
     /// Retain the checked adoption of this exact default so the ordinary trait lowering can instantiate its body.
     /// Only an accepted automatic Crumb call reaches this path, and the same owner needs each slot at most once.
     fn retain_generated_crumb_default(&mut self, receiver: &str, span: Span) {

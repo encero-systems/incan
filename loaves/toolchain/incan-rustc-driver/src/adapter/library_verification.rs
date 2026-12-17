@@ -57,12 +57,22 @@ pub(super) fn add_source_backed_declarations(
 }
 
 /// Keep the declaration order of compiler-owned adapters while propagating their typed preflight refusals.
-pub(super) fn native_bridge_items(plan: &Plan, span: rustc_span::Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+pub(super) fn native_bridge_items(plan: &Plan, krate: &mut ast::Crate) -> Result<Vec<Box<ast::Item>>, PlanError> {
+    let span = krate.spans.inner_span;
     let mut items = crate::shared_callables::items(plan, span);
     items.extend(crate::panic_hooks::items(plan, span)?);
     items.extend(crate::field_metadata::items(plan, span)?);
     items.extend(crate::comparison_bridges::items(plan, span)?);
-    items.extend(crate::error_diagnostics::items(plan, span)?);
+    let json_error = crate::collecting_json::error_bridge(plan, span)?;
+    items.extend(crate::error_diagnostics::items(
+        plan,
+        json_error.as_ref(),
+        &mut krate.items,
+        span,
+    )?);
+    if let Some(json_error) = json_error {
+        items.push(json_error.decode_impl);
+    }
     items.extend(crate::fallible_bridges::items(plan, span)?);
     items.extend(crate::fallible_bridges::ordinary_items(plan, span)?);
     items.extend(crate::callable_bridges::items(plan, span)?);
@@ -371,6 +381,12 @@ pub(super) fn enum_items(
     }
     if value_enum && value.derives.iter().any(|derive| derive == "serde::Deserialize") {
         items.push(value_enum_serde::deserialize_impl(value, span));
+    }
+    if value.carrier == Carrier::Declared
+        && value.library_item.is_empty()
+        && value.derives.iter().any(|derive| derive == "serde::Deserialize")
+    {
+        items.push(crate::collecting_json::enum_implementation(value, span));
     }
     Ok(items)
 }

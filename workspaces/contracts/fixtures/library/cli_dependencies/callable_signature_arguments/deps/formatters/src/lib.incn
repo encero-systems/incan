@@ -1,3 +1,4 @@
+from std.json import JsonDecodeError
 from std.reflection import ArgumentsOf, ReturnOf, SignatureOf
 from std.serde.json import Deserialize, Serialize
 
@@ -9,19 +10,19 @@ pub def wrapped[F](handler: F) -> Callable[SignatureOf[F]]:
     return invoke
 
 
-pub def decoded[F where ArgumentsOf[F] with Deserialize](handler: F, source: str) -> Result[ReturnOf[F], str]:
+pub def decoded[F where ArgumentsOf[F] with Deserialize](handler: F, source: str) -> Result[ReturnOf[F], JsonDecodeError]:
     """Decode and forward one set of supplied arguments."""
     args = ArgumentsOf[F].from_json(source)?
     return Ok(handler(**args))
 
 
-pub def round_trip[F where ArgumentsOf[F] with (Deserialize, Serialize)](handler: F, source: str) -> Result[str, str]:
+pub def round_trip[F where ArgumentsOf[F] with (Deserialize, Serialize)](handler: F, source: str) -> Result[str, JsonDecodeError]:
     """Encode the supplied keys of a decoded argument model."""
     args = ArgumentsOf[F].from_json(source)?
     return Ok(args.to_json())
 
 
-pub def read_arguments[F where ArgumentsOf[F] with Deserialize](handler: F, source: str) -> Result[ArgumentsOf[F], str]:
+pub def read_arguments[F where ArgumentsOf[F] with Deserialize](handler: F, source: str) -> Result[ArgumentsOf[F], JsonDecodeError]:
     """Decode an argument model as a value the caller can keep or forward."""
     return ArgumentsOf[F].from_json(source)
 

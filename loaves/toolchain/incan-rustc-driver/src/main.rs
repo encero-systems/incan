@@ -36,6 +36,7 @@ mod checked_json;
 mod cloneable_closures;
 mod closures;
 mod codegraph;
+mod collecting_json;
 mod command_diagnostics;
 mod command_format;
 mod comparison_bridges;

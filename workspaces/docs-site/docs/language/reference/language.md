@@ -277,11 +277,11 @@ def main() -> None:
     bad: str = "{"
     match User.from_json(bad):
         case Ok(u): print(u.name)
-        case Err(e): print(e)
+        case Err(e): print(e.message())
 
 ```
 
-`from_json` returns `Result[T, str]`; on failure the error string is prefixed with `JSONDecodeError: ...`.
+`from_json` returns `Result[T, JsonDecodeError]`. Malformed syntax returns the shared `JsonError.Parse` case. See the [JSON error reference](stdlib/json.md#typed-decoding-errors) for located decoding failures.
 
 ## Builtin functions
 

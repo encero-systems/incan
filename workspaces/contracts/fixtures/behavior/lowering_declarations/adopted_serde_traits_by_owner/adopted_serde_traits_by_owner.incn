@@ -25,4 +25,4 @@ pub def main() -> None:
         case Ok(config):
             println(config.port)
         case Err(message):
-            println(message)
+            println(message.message())

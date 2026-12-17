@@ -26,7 +26,7 @@ error StartupIssue = StartupError | InputError
 def notice() -> StartupIssue:
     return InputError.Invalid
 
-def main() -> Result[None, StartupError]:
+def main() -> Result[None, StartupIssue]:
     assert notice().message() == "Invalid input."
     failure = ReadError.Failed("settings.json", InputError.Invalid)
     wrapped = StartupError.Failed(None, failure)

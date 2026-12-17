@@ -465,7 +465,7 @@ pub(crate) fn clone_signature(span: Span) -> ast::FnSig {
 }
 
 /// Initialize one generic struct field with a fully constructed expression.
-fn initialized_field(name: &str, expr: Box<ast::Expr>, span: Span) -> ast::ExprField {
+pub(crate) fn initialized_field(name: &str, expr: Box<ast::Expr>, span: Span) -> ast::ExprField {
     ast::ExprField {
         attrs: ThinVec::new(),
         id: ast::DUMMY_NODE_ID,
