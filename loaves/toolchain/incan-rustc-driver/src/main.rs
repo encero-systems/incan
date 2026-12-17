@@ -203,7 +203,7 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
         Some("--rust-abi") => rust_facts_output(&args[1..], RustFactsOutput::Cache),
         Some("--rust-library-records") => rust_facts_output(&args[1..], RustFactsOutput::LibraryRecords),
-        Some("--rust-imports") => rust_imports::export(&args[1..]),
+        Some("--rust-imports") => rust_imports::export(&args[1..], false),
         Some("--prepare-rust-records") => rust_record_export::prepare(&args[1..]),
         Some("--rust-record-demand") => rust_record_export::demand(&args[1..]),
         Some("--emit-model") => model_emit::emit(&args[1..]),
