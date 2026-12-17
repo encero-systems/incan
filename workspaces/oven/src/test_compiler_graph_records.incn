@@ -1,7 +1,7 @@
 """Ranked compiler graph records publish their value, receipt and both edge directions atomically."""
 
 from compiler_graph_record_fixtures import count_prefix, family_key, key, projected_owner, record_request, request, required
-from compiler_graph_record_fixtures import verify_documentation_changes_no_record
+from compiler_graph_record_fixtures import verify_documentation_changes_no_record, verify_statement_boundaries
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
 import compiler_source_projection
@@ -747,9 +747,7 @@ pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[
     assert before.owners[4].text.startswith("def second"), before.owners[4].text
     assert before.owners[1].start < before.owners[1].end
 
-    branches = "def result(first: bool, second: bool) -> int:\n    if first:\n        pass\n    else:\n        pass\n    if second:\n        return 1\n    else:\n        return 2\n"
-    branch_projection = project_source("package", "src/branches.incn", branches)?
-    assert [owner.key.facet for owner in branch_projection.owners] == ["result"]
+    verify_statement_boundaries()?
     inventory = "pub const INPUTS: FrozenList[str] = [\n    \"first\",\n]\n"
     initial = project_source("package", "src/inputs.incn", inventory)?
     revised = project_source("package", "src/inputs.incn", inventory.replace("first", "second"))?
