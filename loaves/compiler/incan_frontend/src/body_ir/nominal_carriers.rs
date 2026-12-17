@@ -652,6 +652,12 @@ fn retain_rvalue(value: &mut bir::Rvalue, identities: &dyn NominalLookup) {
             qualify_type(&mut variant.ok_type, None, identities);
             qualify_type(&mut variant.error_type, None, identities);
         }
+        bir::Rvalue::EraseTrait(erasure) => {
+            qualify_type(&mut erasure.adopter_type, None, identities);
+            for argument in &mut erasure.target.arguments {
+                qualify_type(argument, None, identities);
+            }
+        }
         bir::Rvalue::IsInstance(payload) => {
             qualify_type(&mut payload.value_ty, None, identities);
             qualify_type(&mut payload.target.ty, None, identities);
@@ -801,6 +807,7 @@ fn retain_rvalue_operands(value: &mut bir::Rvalue, identities: &dyn NominalLooku
             retain_operand(right, identities);
         }
         bir::Rvalue::IsInstance(payload) => retain_operand(&mut payload.value, identities),
+        bir::Rvalue::EraseTrait(erasure) => retain_operand(&mut erasure.value, identities),
         bir::Rvalue::Aggregate(_, elements) => retain_elements(elements, identities),
         bir::Rvalue::Dict(entries) => {
             for entry in entries {

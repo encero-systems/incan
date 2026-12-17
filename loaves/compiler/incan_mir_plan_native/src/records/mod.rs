@@ -30,6 +30,7 @@ mod wire_nominal_identities;
 pub(crate) mod wire_schema;
 mod wire_shape_metadata;
 mod wire_sized_numeric;
+mod wire_stored_trait;
 
 /// Everything the profile's shape projections name.
 mod prelude {

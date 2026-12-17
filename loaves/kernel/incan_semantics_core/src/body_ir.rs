@@ -136,7 +136,7 @@ pub use statements::{
 use statements::{render_block, render_statement};
 pub use values::{
     Constant, FieldlessEnumVariantTarget, IsInstanceRvalue, IsInstanceTarget, NumericNewtypeConstant, OwnershipFact,
-    Rvalue, TypedNumericConstant, ValueEnumVariantTarget,
+    Rvalue, TraitErasure, TypedNumericConstant, ValueEnumVariantTarget,
 };
 
 // ============================================================================
@@ -226,6 +226,9 @@ pub struct BodyIrModule {
     /// Checked concrete trait slots and the implementation body selected for each adopter.
     #[serde(default)]
     pub trait_implementations: Vec<TraitImplementation>,
+    /// Declared signatures of trait instantiations used as owned storage in this module.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stored_trait_interfaces: Vec<StoredTraitInterface>,
     /// Canonical callables this module publishes: each `pub` function or method, which another module, package or
     /// Rust caller can name. Their parameter passing belongs to the published signature and follows declared rules
     /// only, never the body. Settlement reads it from a freshly lowered module; publication never serializes it.
@@ -237,6 +240,32 @@ pub struct BodyIrModule {
     /// bodies because the provider's original receiver still calls its compiled item.
     #[serde(skip)]
     pub inherited_receiver_bodies: Vec<std::sync::Arc<Body>>,
+}
+
+/// One storage-capable trait instantiation and the complete checked interface its values dispatch through.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredTraitInterface {
+    /// The canonical declaration and its checked arguments.
+    pub ty: crate::StoredTraitType,
+    /// The declared slots in canonical order, independent of concrete adopter methods.
+    pub methods: Vec<StoredTraitMethod>,
+}
+
+/// One erased receiver's source-level method signature before native layout projection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredTraitMethod {
+    /// The exact checked method selected by source calls.
+    pub canonical: CanonicalSymbolId,
+    /// Ordered arguments of the trait that declares the slot, including inherited instantiations.
+    pub trait_arguments: Vec<IncanType>,
+    /// Whether the slot borrows its receiver exclusively.
+    pub mutable: bool,
+    /// The declared ordinary parameters and their checked passing modes.
+    pub inputs: Vec<crate::IncanCallableParam>,
+    /// The checked result type before async suspension is represented.
+    pub output: IncanType,
+    /// Whether the caller receives a future retaining the receiver loan.
+    pub is_async: bool,
 }
 
 /// A compiled class publishes an inherited member under its own receiver ABI. Its original implementation keeps
@@ -276,6 +305,7 @@ impl BodyIrModule {
             type_alias_declarations: Vec::new(),
             trait_declarations: Vec::new(),
             trait_implementations: Vec::new(),
+            stored_trait_interfaces: Vec::new(),
             published_callables: Vec::new(),
             module_id: CompilerNodeId::module(owner),
             loaf_callables: Vec::new(),

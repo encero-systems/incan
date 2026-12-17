@@ -26,6 +26,9 @@ pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, Plan
     let mut items = Vec::new();
     for definition in &plan.open_traits {
         items.push(declaration(definition, &functions, span));
+        if let Some(storage) = incan_mir_plan_native::stored_trait_symbols::storage_name(&definition.name) {
+            items.extend(crate::stored_trait_items::items(definition, &storage, span)?);
+        }
         for implementation in &definition.implementations {
             items.push(adoption(definition, implementation, span)?);
         }
@@ -35,23 +38,22 @@ pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, Plan
 
 /// Make the trait visible to Rust metadata, including required slots and the checked default call targets.
 fn declaration(definition: &OpenTrait, functions: &BTreeMap<&str, &Function>, span: Span) -> Box<ast::Item> {
-    let parameters = definition
-        .parameters
+    let parameters = type_parameters(&definition.parameters, span);
+    let mut bounds = Vec::new();
+    if incan_mir_plan_native::stored_trait_symbols::storage_name(&definition.name).is_none() {
+        bounds.push(trait_bound(
+            applied_path("core::marker::Sized", std::iter::empty(), span),
+            span,
+        ));
+    } else if definition
+        .methods
         .iter()
-        .map(|name| ast::GenericParam {
-            id: ast::DUMMY_NODE_ID,
-            ident: ident(name, span),
-            attrs: ThinVec::new(),
-            bounds: Vec::new(),
-            is_placeholder: false,
-            kind: ast::GenericParamKind::Type { default: None },
-            colon_span: None,
-        })
-        .collect();
-    let mut bounds = vec![trait_bound(
-        applied_path("core::marker::Sized", std::iter::empty(), span),
-        span,
-    )];
+        .any(|method| crate::stored_trait_items::future_output(&method.output).is_some())
+    {
+        for marker in ["core::marker::Send", "core::marker::Sync"] {
+            bounds.push(trait_bound(applied_path(marker, std::iter::empty(), span), span));
+        }
+    }
     bounds.extend(definition.supertraits.iter().map(|bound| bound_ast(bound, span)));
     let mut items: ThinVec<_> = definition
         .methods
@@ -96,6 +98,22 @@ fn declaration(definition: &OpenTrait, functions: &BTreeMap<&str, &Function>, sp
         })),
         span,
     )
+}
+
+/// Declare Rust type parameters for the checked source trait binders.
+pub(crate) fn type_parameters(names: &[String], span: Span) -> ThinVec<ast::GenericParam> {
+    names
+        .iter()
+        .map(|name| ast::GenericParam {
+            id: ast::DUMMY_NODE_ID,
+            ident: ident(name, span),
+            attrs: ThinVec::new(),
+            bounds: Vec::new(),
+            is_placeholder: false,
+            kind: ast::GenericParamKind::Type { default: None },
+            colon_span: None,
+        })
+        .collect()
 }
 
 /// Put inferred default-body predicates on the method that needs them, in its trait's binder scope.
@@ -332,7 +350,10 @@ fn member(
                 header: ast::FnHeader::default(),
                 decl: Box::new(ast::FnDecl {
                     inputs,
-                    output: ast::FnRetTy::Ty(layout(&method.output)),
+                    output: ast::FnRetTy::Ty(
+                        crate::stored_trait_items::slot_result(&method.output, span)
+                            .unwrap_or_else(|| layout(&method.output)),
+                    ),
                 }),
                 span,
             },
@@ -346,7 +367,7 @@ fn member(
 }
 
 /// Bind one native parameter in a source-trait shim. The checked body defines the behavior.
-fn parameter(name: &str, ty: Box<ast::Ty>, span: Span) -> ast::Param {
+pub(crate) fn parameter(name: &str, ty: Box<ast::Ty>, span: Span) -> ast::Param {
     ast::Param {
         attrs: ThinVec::new(),
         ty,
@@ -376,7 +397,14 @@ fn forward(
     for index in 0..method.inputs.len() {
         arguments.push(local(&format!("arg{index}"), span));
     }
-    let path = applied_path(&format!("crate::{target}"), types, span);
+    let local;
+    let target = if target.contains("::") {
+        target
+    } else {
+        local = format!("crate::{target}");
+        local.as_str()
+    };
+    let path = applied_path(target, types, span);
     let call = expression(
         ast::ExprKind::Call(expression(ast::ExprKind::Path(None, path), span), arguments),
         span,

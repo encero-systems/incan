@@ -145,6 +145,7 @@ pub(super) fn build_module_seed_observed(
         constant_declarations,
         type_alias_declarations: collect::collect_type_aliases(program, type_info),
         trait_declarations: collect::collect_local_trait_declarations(program, type_info),
+        stored_trait_interfaces: Vec::new(),
         trait_implementations: collect::collect_local_trait_implementations(
             program,
             type_info,

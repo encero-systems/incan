@@ -36,6 +36,8 @@ pub def descriptions() -> list[Description]:
         describe_static_initializer(),
         describe_string_conversion_contract(),
         describe_string_conversion_selection(),
+        describe_stored_trait_interface(),
+        describe_stored_trait_method(),
         describe_trait_adoption(),
         describe_trait_field_implementation(),
         describe_trait_implementation(),
@@ -65,6 +67,7 @@ def describe_body_ir_module() -> Description:
         ModelField(identity=b"\x25\x5b\x9d\xe8\x43\xc8", name="value_enum_declarations", storage="list<record@0794abf185df>", canonical=true),
         ModelField(identity=b"\x8a\x47\xa8\x75\xcd\x2e", name="trait_declarations", storage="list<record@28cdd429f7ec>", canonical=true),
         ModelField(identity=b"\xfa\xa7\xa4\xa5\x77\xc9", name="trait_implementations", storage="list<record@98b89f46439c>", canonical=true),
+        ModelField(identity=b"\x88\x83\x07\x68\x72\xbb", name="stored_trait_interfaces", storage="list<record@3e1aa671b28e>", canonical=true),
         ModelField(identity=b"\x29\xa7\x11\x63\xaa\x38", name="bodies", storage="list<record@02ff73c4b317>", canonical=true),
     ])
 
@@ -363,6 +366,24 @@ def describe_string_conversion_selection() -> Description:
     return model_description(b"\xcd\xce\x61\x1f\x8a\x1a\x00", "incan.graph.executable/1/StringConversionSelection", [
         ModelField(identity=b"\x24\xc0\x71\x5f\x72\x4c", name="trait_identity", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\xc6\xc1\xcf\x3f\x70\xac", name="method_identity", storage="record@28cdd429f7ec", canonical=true),
+    ])
+
+def describe_stored_trait_interface() -> Description:
+    """Keep the qualified trait and the slots its stored values can invoke."""
+    return model_description(b"\x3e\x1a\xa6\x71\xb2\x8e\x00", "incan.graph.executable/1/StoredTraitInterface", [
+        ModelField(identity=b"\x4f\x9d\xb7\xf8\xe5\x06", name="ty", storage="record@5b017ce41dae", canonical=true),
+        ModelField(identity=b"\x3f\x38\x67\x31\x3a\x9d", name="methods", storage="list<record@fccbfe9cf088>", canonical=true),
+    ])
+
+def describe_stored_trait_method() -> Description:
+    """Keep the source callable signature independently of its adopter."""
+    return model_description(b"\xfc\xcb\xfe\x9c\xf0\x88\x00", "incan.graph.executable/1/StoredTraitMethod", [
+        ModelField(identity=b"\xad\x8f\x79\x57\x94\xaa", name="trait_arguments", storage="list<enum@b0e0f36c4c22>", canonical=true),
+        ModelField(identity=b"\x0d\xee\xb8\xfa\x1d\xbb", name="canonical", storage="record@28cdd429f7ec", canonical=true),
+        ModelField(identity=b"\x1d\xa8\x05\xf3\xd0\x3b", name="mutable", storage="boolean", canonical=true),
+        ModelField(identity=b"\x32\x38\x15\x23\xe6\x31", name="inputs", storage="list<record@1a386ae738bb>", canonical=true),
+        ModelField(identity=b"\xe0\xee\x8b\xb5\x06\x85", name="output", storage="enum@b0e0f36c4c22", canonical=true),
+        ModelField(identity=b"\x4e\x13\xcb\x86\xec\x33", name="is_async", storage="boolean", canonical=true),
     ])
 
 def describe_trait_adoption() -> Description:

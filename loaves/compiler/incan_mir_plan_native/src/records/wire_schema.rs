@@ -109,6 +109,10 @@ const LIST_CALLABLE_REVISION: ShapeRevision = ShapeRevision {
     shape: &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
     alternatives: AGGREGATE_CALLABLE_VARIANTS,
 };
+const STORED_TRAIT_REVISION: ShapeRevision = ShapeRevision {
+    shape: &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_TYPE,
+    alternatives: super::schema_layout_type_records::STORED_TRAIT_VARIANTS,
+};
 const FUNCTION_REVISIONS: &[ShapeRevision] = &[
     EXCLUSIVE_TARGET_REVISION,
     GENERATOR_TARGET_REVISION,
@@ -123,6 +127,7 @@ const FUNCTION_REVISIONS: &[ShapeRevision] = &[
     HASHED_LENDING_TYPE_REVISION,
 ];
 const TYPE_REVISIONS: &[ShapeRevision] = &[
+    STORED_TRAIT_REVISION,
     EXCLUSIVE_TYPE_REVISION,
     HASHED_TYPE_REVISION,
     LENDING_TYPE_REVISION,
@@ -351,7 +356,8 @@ pub(crate) static STORED_LAYOUT_CHECKED_TYPE_SCHEMA: Schema = Schema::new(&[
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_PRIMITIVE_TYPE,
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_RUNTIME_BUILTIN,
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_TYPE,
-]);
+])
+.with_revisions(&[STORED_TRAIT_REVISION]);
 
 /// The descriptions a `StoredInstanceRequest` row carries, in profile-key order.
 pub(crate) static STORED_INSTANCE_REQUEST_SCHEMA: Schema = Schema::new(&[
@@ -363,7 +369,8 @@ pub(crate) static STORED_INSTANCE_REQUEST_SCHEMA: Schema = Schema::new(&[
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_PRIMITIVE_TYPE,
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_RUNTIME_BUILTIN,
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_TYPE,
-]);
+])
+.with_revisions(&[STORED_TRAIT_REVISION]);
 
 /// One specializer's ordinary request with separately authenticated sources of omitted callable arguments.
 pub(crate) static STORED_CALLABLE_DEFAULT_INSTANCE_SCHEMA: Schema = Schema::new(&[
@@ -377,7 +384,8 @@ pub(crate) static STORED_CALLABLE_DEFAULT_INSTANCE_SCHEMA: Schema = Schema::new(
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_PRIMITIVE_TYPE,
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_RUNTIME_BUILTIN,
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_TYPE,
-]);
+])
+.with_revisions(&[STORED_TRAIT_REVISION]);
 
 /// The specialized request and the callable evidence that determines its model layout.
 pub(crate) static STORED_ARGUMENT_MODEL_INSTANCE_SCHEMA: Schema = Schema::new(&[
@@ -392,4 +400,5 @@ pub(crate) static STORED_ARGUMENT_MODEL_INSTANCE_SCHEMA: Schema = Schema::new(&[
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_PRIMITIVE_TYPE,
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_RUNTIME_BUILTIN,
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_TYPE,
-]);
+])
+.with_revisions(&[STORED_TRAIT_REVISION]);

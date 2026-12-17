@@ -64,7 +64,7 @@ pub use types::{
     AbiV0Ownership, AbiV0Representation, AbiV0ReservedFacts, AbiV0RuntimeRequirement, AbiV0TypeFacts,
     AbiV0TypeIdentity, BORROWING_CALLABLE_STORAGE, IncanCallableParam, IncanCallableParamKind, IncanInputAccess,
     IncanPrimitiveType, IncanType, MUTABLE_CALLABLE_STORAGE, OPTIONAL_CALLABLE_INPUT, OWNED_CALLABLE_STORAGE,
-    RuntimeBuiltinType, RuntimeCarrier, TraitTokenIdentity, function_type, generic, native_array_type,
+    RuntimeBuiltinType, RuntimeCarrier, StoredTraitType, TraitTokenIdentity, function_type, generic, native_array_type,
     rust_tuple_arity, substitute_type_parameters, write_rust_type_with_nominal_names,
 };
 

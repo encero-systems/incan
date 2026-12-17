@@ -292,6 +292,7 @@ fn shared_rvalue(value: &bir::Rvalue, local: bir::LocalId) -> bool {
             !uses(value, local) || scalar_projection(value, local)
         }
         bir::Rvalue::IsInstance(payload) => !uses(&payload.value, local) || scalar_projection(&payload.value, local),
+        bir::Rvalue::EraseTrait(erasure) => !uses(&erasure.value, local),
         bir::Rvalue::BinaryOp(_, left, right) => {
             (!uses(left, local) || scalar_projection(left, local))
                 && (!uses(right, local) || scalar_projection(right, local))

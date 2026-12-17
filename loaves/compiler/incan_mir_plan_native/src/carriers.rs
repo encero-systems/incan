@@ -48,6 +48,16 @@ pub fn fold_carrier_positions(mut plan: Plan, sources: i64) -> Result<Plan, Stri
     for declaration in &mut plan.generic_enums {
         fold_generic_enum(declaration, &mut remap)?;
     }
+    for declaration in &mut plan.open_traits {
+        if crate::stored_trait_symbols::storage_name(&declaration.name).is_some() {
+            for slot in &mut declaration.methods {
+                for input in &mut slot.inputs {
+                    *input = fold_layout(input, &mut remap)?;
+                }
+                slot.output = fold_layout(&slot.output, &mut remap)?;
+            }
+        }
+    }
     Ok(plan)
 }
 

@@ -26,6 +26,7 @@ pub fn type_name(ty: &IncanType) -> String {
         IncanType::Primitive(value) => value.to_string(),
         IncanType::Named(name) => format!("Named[{name}]"),
         IncanType::Trait(identity) => format!("Trait[{}]", identity.render_compact()),
+        IncanType::StoredTrait(value) => format!("StoredTrait[{}: {}]", value.declaration.render_compact(), ty),
         IncanType::Generic { base, args } => {
             let names: Vec<String> = args.iter().map(type_name).collect();
             format!("{base}[{}]", names.join(", "))

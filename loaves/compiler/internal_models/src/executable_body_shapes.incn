@@ -99,6 +99,7 @@ pub def descriptions() -> list[Description]:
         describe_result_variant_kind(),
         describe_returned_view(),
         describe_rvalue(),
+        describe_trait_erasure(),
         describe_scope_id(),
         describe_scope_info(),
         describe_set_method_id(),
@@ -1121,6 +1122,16 @@ def describe_rvalue() -> Description:
         variant_schema(b"\xe9\x0d\x61\x7d\x2b\x55", "Closure", [ModelField(identity=b"\xa2\x0b\x52\xfa\xe5\x7c", name="params", storage="list<record@e258fff0fa7a>", canonical=true), ModelField(identity=b"\xde\x6e\x9b\x04\x40\x79", name="captured_operands", storage="list<enum@ff6ff3cd7413>", canonical=true), ModelField(identity=b"\x23\x0d\x83\x58\xdc\x8e", name="body", storage="record@dda5a9340000", canonical=true)]),
         variant_schema(b"\x1a\xde\x60\xab\xe9\x3f", "Generator", [ModelField(identity=b"\x41\xcf\x67\x94\xba\x42", name="source", storage="enum@ff6ff3cd7413", canonical=true), ModelField(identity=b"\xde\x6e\x9b\x04\x40\x79", name="captured_operands", storage="list<enum@ff6ff3cd7413>", canonical=true), ModelField(identity=b"\x23\x0d\x83\x58\xdc\x8e", name="body", storage="record@584f660b80e8", canonical=true)]),
         variant_schema(b"\x03\xc0\xe8\x06\xbe\xcb", "Match", [ModelField(identity=b"\x84\xfa\x17\xe0\xc3\xba", name="scrutinee", storage="enum@ff6ff3cd7413", canonical=true), ModelField(identity=b"\xd8\x69\x82\xd2\x32\x9a", name="arms", storage="list<record@a8d191ebca0e>", canonical=true)]),
+        variant_schema(b"\x55\x05\x33\x34\xad\xd1", "EraseTrait", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@20262666fea7", canonical=true)]),
+    ])
+
+def describe_trait_erasure() -> Description:
+    """Describe the operand, concrete adopter and checked target of an owned trait conversion."""
+    return model_description(b"\x20\x26\x26\x66\xfe\xa7\x00", "incan.graph.executable/1/TraitErasure", [
+        ModelField(identity=b"\xcd\x42\x40\x4d\x52\xad", name="value", storage="enum@ff6ff3cd7413", canonical=true),
+        ModelField(identity=b"\xe8\xcf\x1c\xd6\x3f\x6e", name="adopter_type", storage="enum@b0e0f36c4c22", canonical=true),
+        ModelField(identity=b"\x28\x7f\xa9\x40\x43\x40", name="adopter", storage="record@28cdd429f7ec", canonical=true),
+        ModelField(identity=b"\x34\xa0\x40\x05\xbc\xaf", name="target", storage="record@5b017ce41dae", canonical=true),
     ])
 
 def describe_scope_id() -> Description:

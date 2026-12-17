@@ -80,6 +80,7 @@ fn native_type_fields_at(
         }
         IncanType::NativeCChar => fields.push("native-c-char".into()),
         IncanType::Trait(identity) => fields.extend(["trait".into(), positions.type_identity(identity)?]),
+        IncanType::StoredTrait(_) => return Err(NodeBindingError::Unsupported("source trait in Rust ABI")),
     }
     Ok(())
 }

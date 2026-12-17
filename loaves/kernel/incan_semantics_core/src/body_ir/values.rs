@@ -352,6 +352,21 @@ pub enum Rvalue {
         /// model a fallthrough "no arm matched" case.
         arms: Vec<MatchArm>,
     },
+    /// Move an adopter into owned trait storage using the checked nominal adoption.
+    EraseTrait(Box<TraitErasure>),
+}
+
+/// An owned conversion whose impl must be authenticated against the adopter's published records.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraitErasure {
+    /// The concrete value evaluated once and moved into the trait box.
+    pub value: Operand,
+    /// The complete checked type of the adopter, including any instantiated arguments.
+    pub adopter_type: IncanType,
+    /// The exact concrete declaration from the checker's conformance selection.
+    pub adopter: CanonicalSymbolId,
+    /// The canonical target contract, including its type arguments.
+    pub target: crate::StoredTraitType,
 }
 
 /// Checked operands and target for the rare [`Rvalue::IsInstance`] operation.
@@ -386,6 +401,14 @@ impl Rvalue {
                     payload.value.render_snapshot(),
                     payload.value_ty,
                     payload.target.render_snapshot()
+                )
+            }
+            Self::EraseTrait(erasure) => {
+                format!(
+                    "erase_trait({}: {} as {})",
+                    erasure.value.render_snapshot(),
+                    erasure.adopter_type,
+                    erasure.target.declaration.declaration_name
                 )
             }
             Self::Dict(entries) => {

@@ -569,6 +569,7 @@ fn rvalue_operands<'statement>(rvalue: &'statement mut bir::Rvalue, operands: &m
         bir::Rvalue::Use(value) | bir::Rvalue::UnaryOp(_, value) => operands.push(value),
         bir::Rvalue::BinaryOp(_, left, right) => operands.extend([left, right]),
         bir::Rvalue::IsInstance(test) => operands.push(&mut test.value),
+        bir::Rvalue::EraseTrait(erasure) => operands.push(&mut erasure.value),
         bir::Rvalue::Aggregate(_, elements) => argument_operands(elements, operands),
         bir::Rvalue::Dict(entries) => {
             for entry in entries {

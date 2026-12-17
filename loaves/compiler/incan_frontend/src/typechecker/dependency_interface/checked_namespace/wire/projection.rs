@@ -448,6 +448,12 @@ sum! { IncanType {
     NativePointer = 0xa69d400835c9 { mutable: 0x1da805f3d03b, pointee: 0x8ab1b3810888 },
     NativeCChar = 0xed5c31434646,
     Trait = 0x28e3e479e087 (arg0: 0xcc1d0de5a773),
+    StoredTrait = 0x80bad82675bc (arg0: 0xcc1d0de5a773),
+} }
+
+model! { StoredTraitType {
+    declaration: 0xabcd0ee1fc2c,
+    arguments: 0xb192017da47f,
 } }
 
 model! { LifecycleMetadata {

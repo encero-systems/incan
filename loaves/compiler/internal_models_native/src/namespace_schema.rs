@@ -37,6 +37,7 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
         shape_incan_input_access(),
         shape_incan_primitive_type(),
         shape_incan_type(),
+        shape_stored_trait_type(),
         shape_numeric_type_id(),
         shape_runtime_builtin_type(),
     ]);
@@ -108,6 +109,7 @@ pub(crate) fn namespace_descriptions_for_signature(
         shape_incan_input_access(),
         shape_incan_primitive_type(),
         shape_incan_type(),
+        shape_stored_trait_type(),
         shape_lifecycle_metadata(),
         shape_loaf_identity(),
         shape_made_private_export(),

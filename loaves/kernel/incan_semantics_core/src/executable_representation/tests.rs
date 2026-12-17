@@ -132,6 +132,7 @@ pub(super) fn module(bodies: Vec<Body>) -> BodyIrModule {
         type_alias_declarations: Vec::new(),
         trait_declarations: Vec::new(),
         trait_implementations: Vec::new(),
+        stored_trait_interfaces: Vec::new(),
         published_callables: Vec::new(),
         module_id: CompilerNodeId::module("lib"),
         loaf_callables: Vec::new(),

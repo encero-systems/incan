@@ -109,6 +109,8 @@ pub enum CheckedType {
     NativePointer(bool, Vec<CheckedType>),
     NativeCChar,
     Trait(CanonicalSymbolId),
+    /// The declaration and arguments of a source trait's owned value ABI.
+    StoredTrait(CanonicalSymbolId, Vec<CheckedType>),
 }
 
 /// Validate retained type identities, nested type lists and every exactly-one projection.
@@ -130,6 +132,7 @@ pub fn valid_checked_type(ty: &CheckedType) -> bool {
         | CheckedType::Unsupported(name)
         | CheckedType::NativeTraitObject(name, _, _) => !name.is_empty(),
         CheckedType::Trait(id) => valid_canonical_symbol_id(id),
+        CheckedType::StoredTrait(id, args) => valid_canonical_symbol_id(id) && args.iter().all(valid_checked_type),
         CheckedType::Never
         | CheckedType::Primitive(_)
         | CheckedType::Decimal(_, _)

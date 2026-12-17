@@ -83,6 +83,7 @@ impl LoopText {
                 self.operand(right);
             }
             Rvalue::IsInstance(test) => self.operand(&test.value),
+            Rvalue::EraseTrait(erasure) => self.operand(&erasure.value),
             Rvalue::Aggregate(_, args) => self.arguments(args),
             Rvalue::Dict(entries) => {
                 for entry in entries {

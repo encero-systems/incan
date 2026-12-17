@@ -152,6 +152,10 @@ pub fn checked_type(ty: &IncanType, source_file: &str, package_version: &str) ->
         IncanType::NativePointer { mutable, pointee } => CheckedType::NativePointer(*mutable, vec![close(pointee)]),
         IncanType::NativeCChar => CheckedType::NativeCChar,
         IncanType::Trait(identity) => CheckedType::Trait(canonical_symbol_id(identity, source_file, package_version)),
+        IncanType::StoredTrait(value) => CheckedType::StoredTrait(
+            canonical_symbol_id(&value.declaration, source_file, package_version),
+            value.arguments.iter().map(close).collect(),
+        ),
     }
 }
 
@@ -234,6 +238,12 @@ fn native_checked_type_unchecked(ty: &CheckedType) -> Result<IncanType, String> 
         },
         CheckedType::NativeCChar => IncanType::NativeCChar,
         CheckedType::Trait(identity) => IncanType::Trait(native_canonical_symbol_id(identity)?.into()),
+        CheckedType::StoredTrait(identity, arguments) => {
+            IncanType::StoredTrait(Box::new(incan_semantics_core::StoredTraitType {
+                declaration: native_canonical_symbol_id(identity)?.into(),
+                arguments: arguments.iter().map(native_checked_type).collect::<Result<_, _>>()?,
+            }))
+        }
     })
 }
 

@@ -1034,3 +1034,29 @@ pub(crate) const OPEN_TYPE_VARIANTS: &[ShapeVariant] = &[
     OPEN_PARAMETER_VARIANT,
     OPEN_APPLIED_VARIANT,
 ];
+
+/// The new owned source-trait alternative is selected only when a checked-type row uses it.
+pub(crate) const STORED_TRAIT: &[u8] = b"\x80\xba\xd8\x26\x75\xbc";
+pub(crate) const STORED_TRAIT_VARIANTS: &[ShapeVariant] = &[variant(
+    STORED_TRAIT,
+    "StoredTrait",
+    &[
+        field(super::wire_stored_trait::MODULE, "module", "list<string>"),
+        field(super::wire_stored_trait::EXPANSION, "expansion", "option<list<i64>>"),
+        field(super::wire_stored_trait::END, "end", "i64"),
+        field(super::wire_stored_trait::FILE, "file", "string"),
+        field(super::wire_stored_trait::NAME, "name", "string"),
+        field(super::wire_stored_trait::PACKAGE_NAME, "package_name", "option<string>"),
+        field(
+            super::wire_stored_trait::ARGUMENTS,
+            "arguments",
+            "list<enum@d306f4a06aec>",
+        ),
+        field(super::wire_stored_trait::START, "start", "i64"),
+        field(
+            super::wire_stored_trait::PACKAGE_VERSION,
+            "package_version",
+            "option<string>",
+        ),
+    ],
+)];

@@ -233,6 +233,7 @@ fn body_ir_module_snapshot_wraps_bodies() {
         value_enum_declarations: Vec::new(),
         trait_declarations: Vec::new(),
         trait_implementations: Vec::new(),
+        stored_trait_interfaces: Vec::new(),
         published_callables: Vec::new(),
         bodies: vec![sample_body()],
         inherited_receiver_bodies: Vec::new(),

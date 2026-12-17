@@ -5,6 +5,7 @@ use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::SharedPlanValue;
 use incan_mir_plan_native::record_types::{CanonicalSymbolId, DeclarationKind, SymbolNamespace, SymbolOrigin};
+use incan_mir_plan_native::stored_trait_symbols;
 use std::collections::BTreeSet;
 
 use crate::error::PlanError;
@@ -487,9 +488,10 @@ fn validate_declarations(
                             }))
                 });
             }
-            plan.functions.iter().any(|frame| {
-                frame.name == name && (name.starts_with("__incan_open_") || !frame.open_parameters.is_empty())
-            })
+            stored_trait_adapter(plan, name)
+                || plan.functions.iter().any(|frame| {
+                    frame.name == name && (name.starts_with("__incan_open_") || !frame.open_parameters.is_empty())
+                })
         });
         if incan_semantics_core::body_ir::rust_item_identity(&external.path).is_none()
             || !segments
@@ -550,6 +552,19 @@ fn validate_declarations(
         }
     }
     Ok(())
+}
+
+/// Admit only the local adapter functions declared by an authenticated dynamic trait in this unit.
+fn stored_trait_adapter(plan: &Plan, name: &str) -> bool {
+    plan.open_traits.iter().any(|definition| {
+        stored_trait_symbols::storage_name(&definition.name).is_some()
+            && (definition.implementations.iter().any(|implementation| {
+                stored_trait_symbols::constructor_name(&definition.name, &implementation.owner).as_deref() == Some(name)
+            }) || definition
+                .methods
+                .iter()
+                .any(|slot| stored_trait_symbols::dispatch_name(&definition.name, &slot.name) == name))
+    })
 }
 
 /// Apply the same closure, callable-storage and body checks in ordinary compilation and diagnostic enumeration.

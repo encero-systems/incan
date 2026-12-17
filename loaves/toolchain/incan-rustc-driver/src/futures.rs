@@ -54,6 +54,15 @@ pub(crate) fn outputs(plan: &crate::plan::Plan) -> Vec<PlanType> {
             retain_outputs(argument, &mut outputs);
         }
     }
+    for object in &plan.open_traits {
+        if incan_mir_plan_native::stored_trait_symbols::storage_name(&object.name).is_some() {
+            for slot in &object.methods {
+                if let crate::plan::GenericLayoutType::Concrete(ty) = &slot.output {
+                    retain_outputs(ty, &mut outputs);
+                }
+            }
+        }
+    }
     for model in &plan.models {
         for argument in &model.library_type_arguments {
             retain_outputs(argument, &mut outputs);

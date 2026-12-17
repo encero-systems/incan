@@ -154,7 +154,28 @@ fn incan_type_trailing_variants() -> Vec<internal_models_bindings::Metadata> {
                 "record@28cdd429f7ec",
             )],
         ),
+        variant_schema(
+            b"\x80\xba\xd8\x26\x75\xbc",
+            "StoredTrait",
+            &[ModelField::new(
+                b"\xcc\x1d\x0d\xe5\xa7\x73",
+                "arg0",
+                "record@5b017ce41dae",
+            )],
+        ),
     ]
+}
+
+/// The canonical identity and checked arguments shared by every stored adopter of a trait instantiation.
+fn shape_stored_trait_type() -> Description {
+    model_description(
+        b"\x5b\x01\x7c\xe4\x1d\xae\x00",
+        "checked_namespace.StoredTraitType",
+        &[
+            ModelField::new(b"\xab\xcd\x0e\xe1\xfc\x2c", "declaration", "record@28cdd429f7ec"),
+            ModelField::new(b"\xb1\x92\x01\x7d\xa4\x7f", "arguments", "list<enum@b0e0f36c4c22>"),
+        ],
+    )
 }
 
 /// The `checked_namespace.LifecycleMetadata` record description: the optional `since`, `retire_in`, `message`, `by` and

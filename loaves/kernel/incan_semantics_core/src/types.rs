@@ -131,9 +131,20 @@ pub enum IncanType {
     ///
     /// Appended so every earlier serialized discriminant remains unchanged.
     Trait(TraitTokenIdentity),
+    /// The owned storage of a checked source trait instantiation.
+    StoredTrait(Box<StoredTraitType>),
 }
 
-/// The canonical identity of a source trait retained only inside a type token.
+/// The exact source trait contract of an owned erased value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StoredTraitType {
+    /// Canonical declaration shared by aliases and Loaf imports.
+    pub declaration: TraitTokenIdentity,
+    /// Checked type arguments in the trait declaration's order.
+    pub arguments: Vec<IncanType>,
+}
+
+/// The canonical identity of a source trait retained by a token or an owned trait value.
 ///
 /// A token can pass through checking, Body IR and native layout readers. They share its immutable identity and
 /// serialize the original canonical value where a type record carries it.
@@ -308,6 +319,10 @@ pub fn substitute_type_parameters<'a>(
         IncanType::Ref(inner) => Ok(IncanType::Ref(Box::new(close(inner)?))),
         IncanType::RefMut(inner) => Ok(IncanType::RefMut(Box::new(close(inner)?))),
         IncanType::TypeToken(inner) => Ok(IncanType::TypeToken(Box::new(close(inner)?))),
+        IncanType::StoredTrait(value) => Ok(IncanType::StoredTrait(Box::new(StoredTraitType {
+            declaration: value.declaration.clone(),
+            arguments: value.arguments.iter().map(close).collect::<Result<_, _>>()?,
+        }))),
         IncanType::NativeArray { element, length } => Ok(native_array_type(close(element)?, *length)),
         IncanType::Generic { base, args } => {
             Ok(generic(base.clone(), args.iter().map(close).collect::<Result<_, _>>()?))
@@ -338,6 +353,11 @@ impl IncanType {
                     argument.visit_nominal_names(visit);
                 }
             }
+            Self::StoredTrait(value) => {
+                for argument in &value.arguments {
+                    argument.visit_nominal_names(visit);
+                }
+            }
             Self::Tuple(items) => {
                 for item in items {
                     item.visit_nominal_names(visit);
@@ -363,6 +383,7 @@ impl IncanType {
         match self {
             Self::SelfType => true,
             Self::Generic { args, .. } | Self::Tuple(args) => args.iter().any(Self::contains_self_type),
+            Self::StoredTrait(value) => value.arguments.iter().any(Self::contains_self_type),
             Self::Function { params, return_type } => {
                 return_type.contains_self_type() || params.iter().any(|parameter| parameter.ty.contains_self_type())
             }
@@ -384,6 +405,10 @@ impl IncanType {
                 true
             }
             Self::Generic { args, .. } | Self::Tuple(args) => args
+                .iter_mut()
+                .fold(false, |bound, argument| argument.bind_self_type(receiver) | bound),
+            Self::StoredTrait(value) => value
+                .arguments
                 .iter_mut()
                 .fold(false, |bound, argument| argument.bind_self_type(receiver) | bound),
             Self::Function { params, return_type } => params
@@ -439,7 +464,7 @@ impl IncanType {
     fn abi_v0_representation(&self) -> AbiV0Representation {
         match self {
             Self::Primitive(_) => AbiV0Representation::BuiltinValue,
-            Self::Named(_) => AbiV0Representation::SourceNominal,
+            Self::Named(_) | Self::StoredTrait(_) => AbiV0Representation::SourceNominal,
             Self::Trait(_) => AbiV0Representation::Unknown,
             Self::Decimal { .. } => AbiV0Representation::BuiltinValue,
             Self::Generic { .. } => AbiV0Representation::GenericInstance,
@@ -573,6 +598,17 @@ impl IncanType {
             Self::Named(name) => f.write_str(nominal(name)),
             Self::TypeVar(name) => f.write_str(name),
             Self::Trait(identity) => write!(f, "{}", identity.declaration_name),
+            Self::StoredTrait(value) => {
+                write!(f, "{}", value.declaration.declaration_name)?;
+                if let Some((first, rest)) = value.arguments.split_first() {
+                    write!(f, "[{}", nested(first))?;
+                    for argument in rest {
+                        write!(f, ", {}", nested(argument))?;
+                    }
+                    write!(f, "]")?;
+                }
+                Ok(())
+            }
             Self::Generic { base, args } => {
                 write!(f, "{}[", nominal(base))?;
                 for (i, arg) in args.iter().enumerate() {

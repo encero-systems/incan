@@ -42,6 +42,7 @@ pub use plan::{
     OpenTraitImplementation, OpenTraitMethod, Plan, PlanExport, StaticCell, ZipCarrier, semantic_type_matches,
 };
 pub use positions::{PositionChange, WirePositions};
+pub mod stored_trait_symbols;
 pub use records::codec::{decode_record_plan, encode_entry_binding, encode_record_plan, restore_record_plan};
 pub use records::function::{
     NamedProduct, PlacedRecord, ProductParts, RestoreApplicability, RestoredSlot, decode_frames, decode_product,

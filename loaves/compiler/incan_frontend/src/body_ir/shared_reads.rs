@@ -910,6 +910,7 @@ fn shared_rvalue(value: &bir::Rvalue, context: &ReadContext<'_>) -> bool {
         bir::Rvalue::IsInstance(payload) => {
             !uses(&payload.value, context) || scalar_projection(&payload.value, context)
         }
+        bir::Rvalue::EraseTrait(erasure) => !uses(&erasure.value, context),
         bir::Rvalue::BinaryOp(operator, left, right) => {
             let comparison = matches!(
                 operator,

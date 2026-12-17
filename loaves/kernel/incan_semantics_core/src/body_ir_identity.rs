@@ -280,6 +280,10 @@ fn is_owner_bound_type(ty: &IncanType, parameters: &[String]) -> bool {
         IncanType::Generic { args, .. } | IncanType::Tuple(args) => {
             args.iter().all(|argument| is_owner_bound_type(argument, parameters))
         }
+        IncanType::StoredTrait(value) => value
+            .arguments
+            .iter()
+            .all(|argument| is_owner_bound_type(argument, parameters)),
         IncanType::Function { params, return_type } => {
             params.iter().all(|param| is_owner_bound_type(&param.ty, parameters))
                 && is_owner_bound_type(return_type, parameters)

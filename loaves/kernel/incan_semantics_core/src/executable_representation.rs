@@ -131,13 +131,11 @@ use crate::body_ir::{
 /// Version 70 retains checked primitive predicates for final-state reconstruction of newtypes.
 /// Version 71 retains checked provider-operation authority.
 /// Version 72 carries checked callable result dependencies in executable declaration frames.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 74;
+/// Version 75 retains owned source trait types and checked adopter erasure.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 75;
 
-/// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
-/// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
-/// views, conditional profiles or the component carrying a view.
-#[cfg(test)]
-const OLDEST_SUPPORTED_VERSION: u32 = EXECUTABLE_REPRESENTATION_VERSION;
+/// Version 74 has the same checked bindings and frames. Its records simply lack the new owned-trait alternatives.
+const OLDEST_SUPPORTED_VERSION: u32 = 74;
 
 /// Required-field witnesses transported separately from the legacy positional nominal layout.
 #[derive(Serialize, Deserialize)]

@@ -244,6 +244,13 @@ impl<'a> PublicationAudit<'a> {
             {
                 Ok(())
             }
+            IncanType::StoredTrait(value) => {
+                self.ty(&IncanType::Trait(value.declaration.clone()))?;
+                for argument in &value.arguments {
+                    self.ty(argument)?;
+                }
+                Ok(())
+            }
             IncanType::RustInteropPath(path) if path == "str" => Ok(()),
             IncanType::Generic { base, args }
                 if matches!(
@@ -590,6 +597,12 @@ impl<'a> PublicationAudit<'a> {
                 if let Some(identity) = &mut payload.target.canonical {
                     self.identity(identity, true)?;
                 }
+            }
+            Rvalue::EraseTrait(erasure) => {
+                self.operand(&mut erasure.value)?;
+                self.ty(&erasure.adopter_type)?;
+                self.identity(&mut erasure.adopter, true)?;
+                self.ty(&IncanType::StoredTrait(Box::new(erasure.target.clone())))?;
             }
             Rvalue::Aggregate(kind, arguments) => {
                 if let AggregateKind::Constructor(target) = kind {

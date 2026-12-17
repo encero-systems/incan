@@ -39,10 +39,10 @@ use incan_semantics_core::body_ir::{
     ProjectedCallableParameter, ProviderActivation, ProviderActivationState, ProviderOperationInput,
     ProviderOperationPlan, RaceArm, ReflectionOperation, ResultVariant, ResultVariantKind, ReturnedView, Rvalue,
     ScopeId, ScopeInfo, SpreadElement, SpreadKind, Statement, StatementKind, StaticDeclaration, StaticInitializer,
-    StringConversionContract, StringConversionSelection, TraitAdoption, TraitFieldImplementation, TraitImplementation,
-    TraitTypeArgument, TryErrorRouting, TypeAliasDeclaration, TypeMetadataOperation, TypeMetadataTarget,
-    TypedNumericConstant, UnOp, UnsafeAcknowledgment, ValidatedConstructor, ValueEnumBacking, ValueEnumDeclaration,
-    ValueEnumVariantDeclaration, ValueEnumVariantTarget,
+    StoredTraitInterface, StoredTraitMethod, StringConversionContract, StringConversionSelection, TraitAdoption,
+    TraitErasure, TraitFieldImplementation, TraitImplementation, TraitTypeArgument, TryErrorRouting,
+    TypeAliasDeclaration, TypeMetadataOperation, TypeMetadataTarget, TypedNumericConstant, UnOp, UnsafeAcknowledgment,
+    ValidatedConstructor, ValueEnumBacking, ValueEnumDeclaration, ValueEnumVariantDeclaration, ValueEnumVariantTarget,
 };
 use incan_semantics_core::record_identity::{CheckedRename, RecordIdentityAbsence, RecordPackageIdentity};
 use incan_semantics_core::{AbiV0RuntimeRequirement, CompilerNodeKind};

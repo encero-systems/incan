@@ -154,6 +154,7 @@ model_with_omissions! { BodyIrModule {
     value_enum_declarations: 0x255b9de843c8,
     trait_declarations: 0x8a47a875cd2e,
     trait_implementations: 0xfaa7a4a577c9,
+    stored_trait_interfaces: 0x8883076872bb,
     bodies: 0x29a71163aa38,
 } default [runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables, inherited_receiver_bodies] }
 
@@ -1074,6 +1075,7 @@ sum! { Rvalue {
     Closure = 0xe90d617d2b55 { params: 0xa20b52fae57c, captured_operands: 0xde6e9b044079, body: 0x230d8358dc8e },
     Generator = 0x1ade60abe93f { source: 0x41cf6794ba42, captured_operands: 0xde6e9b044079, body: 0x230d8358dc8e },
     Match = 0x03c0e806becb { scrutinee: 0x84fa17e0c3ba, arms: 0xd86982d2329a },
+    EraseTrait = 0x55053334add1 (arg0: 0xcc1d0de5a773),
 } }
 
 tuple_record!(ScopeId, 0xcc1d0de5a773);
@@ -1140,6 +1142,20 @@ sum! { StaticInitializer {
     Linked = 0xbfda026e6c59 (arg0: 0xcc1d0de5a773),
 } }
 
+model! { StoredTraitInterface {
+    ty: 0x4f9db7f8e506,
+    methods: 0x3f3867313a9d,
+} }
+
+model! { StoredTraitMethod {
+    trait_arguments: 0xad8f795794aa,
+    canonical: 0x0deeb8fa1dbb,
+    mutable: 0x1da805f3d03b,
+    inputs: 0x32381523e631,
+    output: 0xe0ee8bb50685,
+    is_async: 0x4e13cb86ec33,
+} }
+
 sum! { StringConversionContract {
     Unselected = 0x26118cfc7e5b,
     Inactive = 0xac7c949f1211,
@@ -1175,6 +1191,13 @@ model! { TraitAdoption {
     methods: 0x3f3867313a9d,
     fields: 0xbfe5d697162d,
     primitive_adapter: 0x0fd97be20ef1,
+} }
+
+model! { TraitErasure {
+    value: 0xcd42404d52ad,
+    adopter_type: 0xe8cf1cd63f6e,
+    adopter: 0x287fa9404340,
+    target: 0x34a04005bcaf,
 } }
 
 model! { TraitFieldImplementation {

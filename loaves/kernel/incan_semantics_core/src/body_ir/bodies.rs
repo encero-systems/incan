@@ -658,6 +658,7 @@ fn rvalue_representation_gap(rvalue: &Rvalue, checked_nested: bool) -> Option<(&
         | Rvalue::UnaryOp(..)
         | Rvalue::BinaryOp(..)
         | Rvalue::IsInstance(_)
+        | Rvalue::EraseTrait(_)
         | Rvalue::Aggregate(..)
         | Rvalue::Dict(_)
         | Rvalue::ValueEnumVariant(_)

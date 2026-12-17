@@ -32,6 +32,16 @@ pub fn type_component(ty: &IncanType) -> String {
         IncanType::Primitive(primitive) => primitive_component(primitive),
         IncanType::Named(name) => format!("_named{}", symbol_component(name)),
         IncanType::Trait(identity) => format!("_trait{}", symbol_component(&identity.render_compact())),
+        IncanType::StoredTrait(value) => type_sequence(
+            format!(
+                "_stored_trait{}{}",
+                symbol_component(
+                    &incan_semantics_core::canonical_module_identity(&value.declaration).unwrap_or_default()
+                ),
+                symbol_component(&value.declaration.declaration_name),
+            ),
+            &value.arguments,
+        ),
         IncanType::Generic { base, args } => {
             type_sequence(format!("{}_args_{}", symbol_component(base), args.len()), args)
         }

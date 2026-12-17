@@ -8,6 +8,7 @@ use super::schema_layout_type_records::{
     APPLIED, CLOSURE, EXCLUSIVE_CLOSURE, EXCLUSIVE_CLOSURE_REF, HASHED_ITERATOR, LENDING_CLOSURE, LENDING_CLOSURE_REF,
     NEVER, PARAMETER, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
     SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+    STORED_TRAIT,
 };
 use super::wire_sized_numeric::{read_sized_numeric, wire_sized_numeric};
 use crate::records::prelude::{
@@ -363,6 +364,7 @@ pub(crate) fn wire_checked_type(value: &CheckedType) -> Result<Wire, String> {
             vec![Wire::Boolean(*field0), list(field1, wire_checked_type)?],
         ),
         CheckedType::NativeCChar => unit(b"\xed\x5c1CFF"),
+        CheckedType::StoredTrait(identity, args) => super::wire_stored_trait::write(identity, args)?,
         _ => return Err("native-interface refuses an unsupported CheckedType alternative".to_owned()),
     })
 }
@@ -434,6 +436,7 @@ fn read_checked_type_alternative(
             read_list(&fields[1].value, |item0| read_checked_type(item0, positions))?,
         ),
         b"\xed\x5c1CFF" if fields.is_empty() => CheckedType::NativeCChar,
+        STORED_TRAIT => super::wire_stored_trait::read(fields, positions)?,
         _ => return Err("unknown or incomplete StoredLayoutCheckedType alternative".to_owned()),
     })
 }

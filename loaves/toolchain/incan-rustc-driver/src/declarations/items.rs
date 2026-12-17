@@ -302,7 +302,9 @@ pub(crate) fn model_items(
     }
     let mut declaration = self::model(plan, model, span)?;
     let tuple = model.fields.len() == 1 && model.fields[0].name == "0";
+    let stores_erased_value = model.fields.iter().any(|field| stores_erased_trait(&field.ty));
     let structural_debug = !tuple
+        && !stores_erased_value
         && model
             .derives
             .iter()
@@ -311,7 +313,8 @@ pub(crate) fn model_items(
     for derive in model.derives.iter().filter(|derive| {
         derives::from_str(derive) != Some(DeriveId::Display)
             && !(structural_debug && derives::from_str(derive) == Some(DeriveId::Debug))
-            && !(stores_exclusive_view && derives::from_str(derive) == Some(DeriveId::Clone))
+            && !((stores_exclusive_view || stores_erased_value) && derives::from_str(derive) == Some(DeriveId::Clone))
+            && !(stores_erased_value && derives::from_str(derive) == Some(DeriveId::Debug))
     }) {
         declaration.attrs.push(derive_attribute(generator, derive, span));
     }
@@ -423,6 +426,17 @@ fn stores_exclusive_view(ty: &PlanType) -> bool {
         | PlanType::GeneratorMutRef(..)
         | PlanType::SliceMutRef(..)
         | PlanType::NativeArrayMutRef(..) => true,
+        _ => false,
+    }
+}
+
+/// Automatic structural derives cannot assume an erased adopter implements a protocol absent from its interface.
+fn stores_erased_trait(ty: &PlanType) -> bool {
+    match ty {
+        PlanType::Applied(path, args) => {
+            incan_mir_plan_native::stored_trait_symbols::is_carrier(path) || args.iter().any(stores_erased_trait)
+        }
+        PlanType::List(leaf, _) => stores_erased_trait(&super::list_leaf_type(leaf)),
         _ => false,
     }
 }

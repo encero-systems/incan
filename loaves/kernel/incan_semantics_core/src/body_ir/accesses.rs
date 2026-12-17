@@ -141,6 +141,7 @@ impl Rvalue {
                 read(right, Observe);
             }
             Self::IsInstance(test) => read(&test.value, Observe),
+            Self::EraseTrait(erasure) => read(&erasure.value, Escape),
             Self::Aggregate(_, arguments) => read_arguments(arguments, Escape, read),
             Self::Dict(entries) => {
                 for entry in entries {

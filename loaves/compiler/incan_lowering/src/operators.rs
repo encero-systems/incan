@@ -236,6 +236,7 @@ pub fn scalar_rvalue(
         Rvalue::IsInstance(payload) => {
             lower_union_isinstance(builder, &payload.value, &payload.value_ty, &payload.target.ty, span)
         }
+        Rvalue::EraseTrait(_) => Err("unsupported Body IR trait erasure".into()),
         Rvalue::Aggregate(kind, elements) => checked_aggregate(module, builder, kind, elements, expected, span),
         Rvalue::Dict(_) => Err("unsupported Body IR Dict".into()),
         Rvalue::ValueEnumVariant(target) => {

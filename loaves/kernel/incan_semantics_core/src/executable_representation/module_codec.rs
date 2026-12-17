@@ -3,7 +3,7 @@
 use super::crumb_projection::{self, Kind};
 use super::{
     BTreeSet, BodyIrModule, CanonicalSymbolId, EXECUTABLE_REPRESENTATION_VERSION, ExecutableRepresentationError,
-    NominalDeclaration, Serialize, TraitFieldBindings, malformed,
+    NominalDeclaration, OLDEST_SUPPORTED_VERSION, Serialize, TraitFieldBindings, malformed,
 };
 
 /// Encode an entire checked module for internal round-trip diagnostics through the same Crumb codec as Loaf facts.
@@ -51,9 +51,9 @@ pub fn require_supported_version(bytes: &[u8]) -> Result<(), ExecutableRepresent
     })
 }
 
-/// Only an executable record publication from the current compiler is admitted.
+/// Admit the additive checked frame formats understood by the same reader.
 pub fn supports_version(version: u32) -> bool {
-    version == EXECUTABLE_REPRESENTATION_VERSION
+    (OLDEST_SUPPORTED_VERSION..=EXECUTABLE_REPRESENTATION_VERSION).contains(&version)
 }
 
 /// Borrow the original witnesses instead of copying a nominal layout into its encoded projection.

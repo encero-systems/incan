@@ -28,8 +28,8 @@ use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::body_ir::LifecycleMetadata;
 use incan_semantics_core::{
     CanonicalSymbolId, HirSourceSpan, IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType,
-    IncanType, NumericTypeId, RuntimeBuiltinType, ScopeDiscriminant, SemanticSourceTargetKind, SymbolNamespace,
-    SymbolOrigin,
+    IncanType, NumericTypeId, RuntimeBuiltinType, ScopeDiscriminant, SemanticSourceTargetKind, StoredTraitType,
+    SymbolNamespace, SymbolOrigin,
 };
 
 /// Implement [`Project`] for a one-field tuple wrapper as a record of that field under one member identity.

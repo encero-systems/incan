@@ -102,6 +102,7 @@ mod shared_callables;
 mod signature_lifetimes;
 mod spans;
 mod statics;
+mod stored_trait_items;
 mod terminators;
 mod test_batch;
 mod test_cases;
