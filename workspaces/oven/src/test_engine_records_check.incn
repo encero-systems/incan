@@ -16,7 +16,8 @@ pub def test_records_engine_check_uses_the_build_route_without_codegen() -> Resu
     """
     Records checks produce no native binary and resolve standard imports against the caller's selected sources. A
     successful check keeps the source projections it prepared, so an unchanged check projects and reads no module and
-    an edit projects only the edited module, once (#4572), from the one read its capture made (#4575).
+    an edit projects only the edited module, once (#4572), from the one read its capture made (#4575). A cold check
+    reads each module once: its capture admits the bytes its reach collection read (#4577).
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -55,18 +56,19 @@ def exercise_records_check(binary: str, source: Path, store: Path, project: Path
     Run accepted checks of unchanged and edited sources, then one refused census check, while the caller owns engine
     cleanup.
 
-    1. A cold check projects each module once.
+    1. A cold check reads and projects each module once.
     2. Two unchanged checks project and read no module.
     3. Only the edited module is read and projected, once, then an unchanged check does nothing again.
     4. A refused check still reports its diagnostic and generates no code.
     """
-    # 1. The cold check projects both modules.
+    # 1. The cold check reads and projects both modules once; capture admits the reach collection's read (#4577).
     helper = project.joinpath("helper.incn")
     wait_past_ticks([source, helper])?
     accepted_check(binary, source, store, project, trace)?
     cold = observed_module_sources(trace)?
     for name in ["main.incn", "helper.incn"]:
         assert cold.projections.get(name, 0) == 1, f"the cold check projected {name} {cold.projections.get(name, 0)} times"
+        assert cold.reads.get(name, 0) == 1, f"the cold check read {name} {cold.reads.get(name, 0)} times"
 
     # 2. Unchanged checks carry the projections the cold check published.
     for repeat in range(2):
