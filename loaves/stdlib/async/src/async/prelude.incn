@@ -11,6 +11,7 @@ It re-exports:
 - channel helpers and error types
 - synchronization primitives (`Mutex`, `RwLock`, `Semaphore`, `Barrier`) and `SemaphoreAcquireError`
 - `RaceArm`, `arm`, `race`, and `race_timeout`
+- async source protocols and `ErrorPolicy`
 
 Example:
     from std.async import spawn, sleep, channel
@@ -31,6 +32,9 @@ pub from loaf.async.time import (
 
 # Task spawning
 pub from loaf.async.task import spawn, spawn_blocking, yield_now, JoinHandle, TaskJoinError
+
+# Async iteration
+pub from loaf.async.iter import AsyncFallibleIterator, AsyncIterator, ErrorPolicy
 
 # Channels
 pub from loaf.async.channel import channel, unbounded_channel, oneshot

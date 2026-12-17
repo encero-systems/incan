@@ -12,6 +12,7 @@ pub from loaf.primitives.async.channel import (
     oneshot,
     unbounded_channel,
 )
+pub from loaf.primitives.async.iter import AsyncFallibleIterator, AsyncIterator, ErrorPolicy
 pub from loaf.primitives.async.sync import (
     Barrier,
     Mutex,

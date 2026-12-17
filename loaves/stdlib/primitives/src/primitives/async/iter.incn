@@ -1,0 +1,33 @@
+"""Foundational protocols for single-pass async sources."""
+
+
+pub enum ErrorPolicy:
+    """Choose how a consumer handles a recoverable failure."""
+
+    FailFast
+    CollectAll
+    Ignore
+
+
+pub trait AsyncIterator[infer Item]:
+    """Advance a single-pass source to its next item or to exhaustion."""
+
+    def __aiter__(self) -> Self:
+        """Return the source with its current iteration state."""
+        return self
+
+    async def __anext__(mut self) -> Option[Self.Item]:
+        """Wait for an item, or return None on exhaustion."""
+        ...
+
+
+pub trait AsyncFallibleIterator[infer Item, infer Error]:
+    """Advance a single-pass source that can fail while obtaining its next item."""
+
+    def __aiter__(self) -> Self:
+        """Return the source with its current iteration state."""
+        return self
+
+    async def __anext__(mut self) -> Result[Option[Self.Item], Self.Error]:
+        """Wait for an item, exhaustion, or a terminal source error."""
+        ...

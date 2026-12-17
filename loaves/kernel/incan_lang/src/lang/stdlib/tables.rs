@@ -140,7 +140,7 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
         name: "async",
         package: Some("std/async"),
         facet: Some(facets::ASYNC),
-        submodules: &["time", "task", "channel", "race", "sync", "prelude"],
+        submodules: &["time", "task", "channel", "race", "sync", "iter", "prelude"],
         typechecker_only: false,
     },
     StdlibNamespace {
@@ -394,6 +394,7 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
         submodules: &[
             "async",
             "async.channel",
+            "async.iter",
             "async.sync",
             "async.task",
             "async.time",

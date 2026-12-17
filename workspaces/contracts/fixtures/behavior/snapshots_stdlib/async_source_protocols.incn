@@ -1,0 +1,55 @@
+# behavior: the async iteration facade re-exports the foundational protocols and policy by identity (#4608)
+# expect-stdout:
+#   7
+#   source failed
+#   ignore
+
+from std.async.iter import AsyncFallibleIterator, AsyncIterator, ErrorPolicy
+from std.primitives.async.iter import AsyncFallibleIterator as FoundationalFallibleIterator
+from std.primitives.async.iter import AsyncIterator as FoundationalIterator
+from std.primitives.async.iter import ErrorPolicy as FoundationalErrorPolicy
+
+
+model Numbers with FoundationalIterator[int]:
+    sent: bool
+
+    async def __anext__(mut self) -> Option[int]:
+        if self.sent:
+            return None
+        self.sent = true
+        return Some(7)
+
+
+model FailingSource with AsyncFallibleIterator[int, str]:
+    async def __anext__(mut self) -> Result[Option[int], str]:
+        return Err("source failed")
+
+
+async def read[I with AsyncIterator](mut source: I) -> Option[I.Item]:
+    return await source.__anext__()
+
+
+async def read_fallible[I with FoundationalFallibleIterator](mut source: I) -> Result[Option[I.Item], I.Error]:
+    return await source.__anext__()
+
+
+def show_policy(policy: FoundationalErrorPolicy) -> None:
+    match policy:
+        FoundationalErrorPolicy.FailFast => println("fail fast")
+        FoundationalErrorPolicy.CollectAll => println("collect all")
+        FoundationalErrorPolicy.Ignore => println("ignore")
+
+
+async def main() -> None:
+    mut numbers = Numbers(sent=false).__aiter__()
+    match await read(numbers):
+        Some(value) => println(value)
+        None => println("exhausted")
+
+    mut source = FailingSource().__aiter__()
+    match await read_fallible(source):
+        Ok(Some(value)) => println(value)
+        Ok(None) => println("exhausted")
+        Err(error) => println(error)
+
+    show_policy(ErrorPolicy.Ignore)
