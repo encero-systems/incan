@@ -172,6 +172,8 @@ pub mod rust {
     pub const RUNTIME_FUTURE: &str = "incan_std_primitives::task::RuntimeFuture";
     /// Compatibility path retained by the higher-level async Rust facet.
     pub const LEGACY_RUNTIME_FUTURE: &str = "incan_std_async::task::RuntimeFuture";
+    /// Future accepted by the private same-task callback queue in the async Loaf.
+    pub const SCOPED_CALLBACK_FUTURE: &str = "incan_std_async::__private::callback_queue::ScopedCallbackFuture";
     /// The foundational no-argument callable bridge used by blocking task spawning.
     pub const RUNTIME_FN_ONCE: &str = "incan_std_primitives::task::RuntimeFnOnce";
     /// Compatibility path retained by the higher-level async Rust facet.

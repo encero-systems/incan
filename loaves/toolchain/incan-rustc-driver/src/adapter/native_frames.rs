@@ -187,6 +187,7 @@ impl Readers {
         let stock = closure
             || function.is_async
             || function.future_callee.is_some()
+            || crate::futures::scoped_queue_output(function).is_some()
             || crate::shared_callables::constructor(function).is_some();
         let root = (!stock).then_some(if generator {
             MirKind::GeneratorConstructor

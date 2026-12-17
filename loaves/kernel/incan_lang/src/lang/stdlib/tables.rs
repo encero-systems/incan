@@ -1,8 +1,8 @@
 //! The standard trait method modules and the standard library namespace table.
 
 use super::{
-    DeriveId, STDLIB_BUILTINS, STDLIB_INTEROP, STDLIB_JSON, STDLIB_ROOT, StdlibNamespace, StdlibTraitMethodModule,
-    StdlibTraitMethodOwner, TraitId, facets,
+    DeriveId, STDLIB_ASYNC_LOAF, STDLIB_BUILTINS, STDLIB_INTEROP, STDLIB_JSON, STDLIB_ROOT, StdlibNamespace,
+    StdlibTraitMethodModule, StdlibTraitMethodOwner, TraitId, facets,
 };
 
 pub(super) const STDLIB_DERIVES_COPYING_SEGMENTS: &[&str] = &[STDLIB_ROOT, "derives", "copying"];
@@ -138,7 +138,7 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
     },
     StdlibNamespace {
         name: "async",
-        package: Some("std/async"),
+        package: Some(STDLIB_ASYNC_LOAF),
         facet: Some(facets::ASYNC),
         submodules: &["time", "task", "channel", "race", "sync", "iter", "prelude"],
         typechecker_only: false,

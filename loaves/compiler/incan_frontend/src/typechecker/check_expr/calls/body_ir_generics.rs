@@ -453,6 +453,11 @@ impl TypeChecker {
         if let Expr::Paren(inner) = &expression.node {
             return self.body_ir_argument_type(inner, actual);
         }
+        if self.scoped_callback_invocation == Some(expression.span)
+            && let Some(output) = self.checked_async_callable_output(expression.span)
+        {
+            return ResolvedType::Generic("Awaitable".into(), vec![output.clone()]);
+        }
         let callee_span = match self.type_info.checked_expr_call_target(&expression.node) {
             Some(CheckedCallTarget::Direct(callee)) => callee.span,
             Some(CheckedCallTarget::Method(..)) => expression.span,
@@ -515,6 +520,7 @@ impl TypeChecker {
     ) -> Option<Vec<ResolvedType>> {
         if self.body_ir_runtime_bound_owner(bound, trait_bounds::rust::RUNTIME_FUTURE)
             || self.body_ir_runtime_bound_owner(bound, trait_bounds::rust::LEGACY_RUNTIME_FUTURE)
+            || self.body_ir_runtime_bound_owner(bound, trait_bounds::rust::SCOPED_CALLBACK_FUTURE)
         {
             return self.await_output_type_from_type(actual).map(|output| vec![output]);
         }

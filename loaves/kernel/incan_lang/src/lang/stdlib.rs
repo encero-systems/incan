@@ -203,6 +203,19 @@ pub const STDLIB_THIS: &str = "this";
 
 /// `std.async` module name.
 pub const STDLIB_ASYNC: &str = "async";
+/// Standard Loaf that privately drives concurrent source callbacks.
+pub const STDLIB_ASYNC_LOAF: &str = "std/async";
+/// Declaring module and private function that receive an invocation into the local callback queue.
+pub const ASYNC_ITER_MODULE: &[&str] = &[STDLIB_ROOT, STDLIB_ASYNC, "iter"];
+/// The private standard function that puts an invocation in the queue.
+pub const ASYNC_ITER_QUEUE_CALLBACK: &str = "_queue_callback";
+/// Native carriers for deferred async iterator callbacks.
+pub mod callback_queue {
+    /// The standard async Loaf's scoped storage type.
+    pub const TYPE: &str = "incan_std_async::__private::callback_queue::CallbackQueue";
+    /// The native call that consumes a future with the queue's scope.
+    pub const ENQUEUE: &str = "incan_std_async::__private::callback_queue::enqueue";
+}
 /// `std.interop` module name for import-activated foreign binding vocabularies.
 pub const STDLIB_INTEROP: &str = "interop";
 /// `std.graph` module name.

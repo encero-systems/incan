@@ -11,6 +11,7 @@ pub const RUST_CAPABILITY_BOUNDS: &[&str] = &[
     "RuntimeFuture",
     "RuntimeFnOnce",
     "RuntimeRaceCallback",
+    "ScopedCallbackFuture",
 ];
 
 /// The capability markers that describe a callable: `Fn[Args...]`, `FnMut[Args...]` and `FnOnce[Args...]`.

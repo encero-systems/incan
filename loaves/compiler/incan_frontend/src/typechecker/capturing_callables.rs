@@ -97,18 +97,29 @@ struct ValueReads {
 
 impl TypeChecker {
     /// Decide, before any body is checked, which function-typed parameters and returns of this module's functions and
-    /// methods hold a capturing callable, and record them for lowering ([`CapturingCallables`]).
+    /// methods hold a capturing callable, and record them for lowering ([`CapturingCallables`]). The async Loaf's
+    /// private async functions use the same checked call-only parameter contract as application code.
     pub(super) fn plan_closure_holding_callables(&mut self, program: &Program) {
         self.capturing_callables = CapturingCallables::default();
-        if self.checks_standard_library_source() {
+        let scoped_standard = self.checks_standard_library_source();
+        if scoped_standard
+            && !self
+                .own_standard_package
+                .is_some_and(|policy| policy.package_name == incan_lang::lang::stdlib::STDLIB_ASYNC_LOAF)
+        {
             return;
         }
-        self.plan_closure_holding_callables_from_uses(program, value_reads(program));
+        self.plan_closure_holding_callables_from_uses(program, value_reads(program), scoped_standard);
     }
 
     /// Apply the existing eligibility rules to final source-use membership. Keeping scans outside this operation
     /// lets a record producer replace one contribution without rescanning the other bodies.
-    fn plan_closure_holding_callables_from_uses(&mut self, program: &Program, reads: ValueReads) {
+    fn plan_closure_holding_callables_from_uses(
+        &mut self,
+        program: &Program,
+        reads: ValueReads,
+        scoped_standard: bool,
+    ) {
         let extended_classes = program
             .declarations
             .iter()
@@ -118,6 +129,9 @@ impl TypeChecker {
             })
             .collect::<HashSet<_>>();
         for decl in &program.declarations {
+            if scoped_standard && !matches!(&decl.node, Declaration::Function(function) if function.is_async()) {
+                continue;
+            }
             match &decl.node {
                 Declaration::Function(function) => {
                     let generic = !function.type_params.is_empty();

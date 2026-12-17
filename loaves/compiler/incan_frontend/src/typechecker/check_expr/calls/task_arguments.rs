@@ -10,8 +10,59 @@ use crate::ast::{CallArg, Expr, Spanned};
 use crate::diagnostics::CompileError;
 use crate::diagnostics::errors::{self, TaskArgument};
 use crate::symbols::{CallableParam, ResolvedType, SymbolKind, TypeBoundInfo};
+use incan_lang::lang::stdlib;
+use incan_semantics_core::CanonicalSymbolId;
 
 impl TypeChecker {
+    /// Grant only the physical invocation argument of the async Loaf's private queue function permission to defer.
+    pub(super) fn scoped_callback_argument(
+        &self,
+        callee: Option<&CanonicalSymbolId>,
+        params: &[CallableParam],
+        args: &[CallArg],
+    ) -> Option<crate::ast::Span> {
+        let callee = callee?;
+        if !self.in_async_body
+            || self.own_standard_package?.package_name != stdlib::STDLIB_ASYNC_LOAF
+            || callee.origin != self.symbols.declaration_origin()
+            || callee.declaration_name != stdlib::ASYNC_ITER_QUEUE_CALLBACK
+            || self.standard_declaring_module(callee)?.as_slice() != stdlib::ASYNC_ITER_MODULE
+        {
+            return None;
+        }
+        let invocation_slot = params.get(1)?;
+        let (argument, _) = Self::arguments_with_parameters(params, args)
+            .into_iter()
+            .find(|(_, slot)| slot.is_some_and(|slot| std::ptr::eq(slot, invocation_slot)))?;
+        let mut invocation = argument;
+        while let Expr::Paren(inner) = &invocation.node {
+            invocation = inner;
+        }
+        Some(invocation.span)
+    }
+
+    /// Read the effect and logical result already retained by the held-call binder.
+    pub(super) fn checked_async_callable_output(&self, span: crate::ast::Span) -> Option<&ResolvedType> {
+        self.type_info
+            .calls
+            .body_ir_call_result_types
+            .get(&span)?
+            .async_callable_output()
+    }
+
+    /// Require a checked async invocation at the private queue boundary before generic inference specializes it.
+    pub(super) fn validate_queued_callback(&mut self, invocation: Option<crate::ast::Span>, errors_before: usize) {
+        if let Some(span) = invocation
+            && self.errors.len() == errors_before
+            && self.checked_async_callable_output(span).is_none()
+        {
+            self.errors.push(CompileError::type_error(
+                "The callback queue requires a direct invocation of an async Callable".to_owned(),
+                span,
+            ));
+        }
+    }
+
     /// Refuse the arguments bound to a parameter whose type parameter is bounded by a future capability (#1772).
     ///
     /// `spawn(work)` binds `TaskFuture with RuntimeFuture[T]` to the function `work` instead of to the task `work()`

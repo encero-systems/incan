@@ -655,7 +655,10 @@ impl TypeChecker {
         };
         let async_output = result.async_callable_output();
         let result = async_output.unwrap_or(result);
-        if async_output.is_some() && !self.is_in_await_operand(call.span) {
+        if async_output.is_some()
+            && !self.is_in_await_operand(call.span)
+            && self.scoped_callback_invocation != Some(call.span)
+        {
             self.errors.push(crate::diagnostics::CompileError::type_error(
                 format!("Async callable `{name}` must be invoked with `await`"),
                 call.span,

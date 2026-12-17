@@ -214,8 +214,14 @@ impl TypeChecker {
             &info.type_param_bound_details,
             &seeded_type_bindings,
         );
+        let queued = self.scoped_callback_argument(callee_identity.as_ref(), &contextual_params, args);
+        let previous_queue = self.scoped_callback_invocation;
+        if queued.is_some() {
+            self.scoped_callback_invocation = queued;
+        }
         let arg_types =
             self.check_call_arg_types_binding_closures_last(args, &contextual_params, &seeded_type_bindings);
+        self.validate_queued_callback(queued, errors_before_call);
         let arg_types = self
             .view_argument_types(callee_identity.as_ref(), &contextual_params, args, &arg_types)
             .unwrap_or(arg_types);
@@ -289,7 +295,7 @@ impl TypeChecker {
             &instantiation,
             call_span,
         );
-        self.finish_checked_function_call(FunctionCallCompletion {
+        let result = self.finish_checked_function_call(FunctionCallCompletion {
             func_name,
             info,
             explicit_type_args,
@@ -301,7 +307,9 @@ impl TypeChecker {
             type_bindings,
             instantiation,
             arguments,
-        })
+        });
+        self.scoped_callback_invocation = previous_queue;
+        result
     }
 
     /// The function's signature with any ownership contract's value types in place of its declared modes, or `None`

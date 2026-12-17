@@ -1,7 +1,8 @@
 //! Native future type aliases and explicit construction-time boxing at the plan boundary.
 
 use crate::declarations;
-use crate::plan::{Callee, CalleeKind, Function, PlanType};
+use crate::plan::{Callee, CalleeKind, Function, PlanType, TerminatorKind};
+use incan_lang::lang::stdlib::{ASYNC_ITER_QUEUE_CALLBACK, callback_queue};
 use rustc_ast as ast;
 use rustc_span::{Ident, Span, Symbol};
 use thin_vec::{ThinVec, thin_vec};
@@ -249,12 +250,70 @@ fn scoped_callback(ty: &PlanType) -> Option<&[PlanType]> {
     }
 }
 
+/// Identify the standard Loaf's checked forwarding shim. The native enqueue signature proves the storage's
+/// outlives requirement before accepting the boxed invocation.
+pub(crate) fn scoped_queue_output(function: &Function) -> Option<&PlanType> {
+    if function.is_async || function.return_type != PlanType::Bool || !function.name.contains(ASYNC_ITER_QUEUE_CALLBACK)
+    {
+        return None;
+    }
+    let [queue, invocation] = function.parameters.as_slice() else {
+        return None;
+    };
+    let PlanType::Future(outputs) = &invocation.ty else {
+        return None;
+    };
+    let [output] = outputs.as_slice() else { return None };
+    if !matches!(queue.ty, PlanType::ModelMutRef(..)) {
+        return None;
+    }
+    let mut calls = function.blocks.iter().filter_map(|block| match &block.terminator.kind {
+        TerminatorKind::Call(callee, ..) => Some(&callee.kind),
+        _ => None,
+    });
+    match (calls.next(), calls.next()) {
+        (Some(CalleeKind::Instantiated(path, types)), None)
+            if path == callback_queue::ENQUEUE
+                && matches!(types.as_slice(), [result, future] if result == output && future == &invocation.ty) =>
+        {
+            Some(output)
+        }
+        _ => None,
+    }
+}
+
+/// Spell the exclusive queue loan with the same scope as the invocation it stores.
+fn queue_parameter(output: &PlanType, span: Span) -> Box<ast::Ty> {
+    let mut queue = path(&callback_queue::TYPE.split("::").collect::<Vec<_>>(), span);
+    if let Some(segment) = queue.segments.last_mut() {
+        segment.args = Some(Box::new(ast::GenericArgs::AngleBracketed(ast::AngleBracketedArgs {
+            span,
+            args: thin_vec![
+                ast::AngleBracketedArg::Arg(ast::GenericArg::Lifetime(lifetime("'future", span))),
+                ast::AngleBracketedArg::Arg(ast::GenericArg::Type(declarations::ty(output, span))),
+            ],
+        })));
+    }
+    Box::new(ast::Ty {
+        id: ast::DUMMY_NODE_ID,
+        kind: ast::TyKind::Ref(
+            None,
+            ast::MutTy {
+                ty: crate::ast_build::path_ty(queue, span),
+                mutbl: ast::Mutability::Mut,
+            },
+        ),
+        span,
+        tokens: None,
+    })
+}
+
 /// Give borrowed inputs independent lifetimes. A deferred constructor or forwarder requires each retained loan to
 /// outlive the returned future. A callback's environment outlives the reference to the callable object.
 pub(crate) fn constructor_generics(function: &Function, span: Span) -> ast::Generics {
     let mut generics = ast::Generics::default();
     let borrows = borrows_future_input(function);
-    if borrows {
+    if borrows || scoped_queue_output(function).is_some() {
         generics.params.push(lifetime_parameter("'future", Vec::new(), span));
     }
     for (index, parameter) in function.parameters.iter().enumerate() {
@@ -282,6 +341,14 @@ pub(crate) fn constructor_generics(function: &Function, span: Span) -> ast::Gene
 /// Preserve a borrowed input's storage and distinguish a callable view from the environment its future retains.
 pub(crate) fn constructor_parameter_type(function: &Function, index: usize, span: Span) -> Box<ast::Ty> {
     let parameter = &function.parameters[index].ty;
+    if let Some(output) = scoped_queue_output(function) {
+        if index == 0 {
+            return queue_parameter(output, span);
+        }
+        if let Some(invocation) = scoped_result_ast(parameter, "'future", span) {
+            return invocation;
+        }
+    }
     let name = format!("'capture_{index}");
     if let Some(signature) = scoped_callback(parameter) {
         return declarations::scoped_callback_input_ast(signature, &name, &format!("'environment_{index}"), span);
@@ -398,10 +465,15 @@ fn callee_path(callee: &Callee, span: Span) -> Option<ast::Path> {
     Some(path)
 }
 
-/// Construct a boxed future without running its body; only this boxing shim retains native constructor MIR.
+/// Emit a boxing shim or a checked queue transfer, leaving the native lifetime proof to rustc.
 pub(crate) fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Block>> {
-    let callee = function.future_callee.as_ref()?;
-    let target = expression(ast::ExprKind::Path(None, callee_path(callee, span)?), span);
+    let scope = scoped_queue_output(function).is_some();
+    let callee = if scope {
+        path(&callback_queue::ENQUEUE.split("::").collect::<Vec<_>>(), span)
+    } else {
+        callee_path(function.future_callee.as_ref()?, span)?
+    };
+    let target = expression(ast::ExprKind::Path(None, callee), span);
     let arguments = function
         .parameters
         .iter()
@@ -416,7 +488,7 @@ pub(crate) fn declaration_body(function: &Function, span: Span) -> Option<Box<as
         })
         .collect();
     let mut future = expression(ast::ExprKind::Call(target, arguments), span);
-    if matches!(&callee.kind, CalleeKind::Planned(name)
+    if matches!(function.future_callee.as_ref().map(|callee| &callee.kind), Some(CalleeKind::Planned(name))
         if name.starts_with(incan_lang::lang::stdlib::RESTRICTED_COROUTINE_PREFIX))
     {
         let scope = expression(
@@ -428,15 +500,19 @@ pub(crate) fn declaration_body(function: &Function, span: Span) -> Option<Box<as
         );
         future = expression(ast::ExprKind::Call(scope, thin_vec![future]), span);
     }
-    let pin = expression(
-        ast::ExprKind::Path(None, path(&["std", "boxed", "Box", "pin"], span)),
-        span,
-    );
-    let boxed = expression(ast::ExprKind::Call(pin, thin_vec![future]), span);
+    let output = if scope {
+        future
+    } else {
+        let pin = expression(
+            ast::ExprKind::Path(None, path(&["std", "boxed", "Box", "pin"], span)),
+            span,
+        );
+        expression(ast::ExprKind::Call(pin, thin_vec![future]), span)
+    };
     Some(Box::new(ast::Block {
         stmts: thin_vec![ast::Stmt {
             id: ast::DUMMY_NODE_ID,
-            kind: ast::StmtKind::Expr(boxed),
+            kind: ast::StmtKind::Expr(output),
             span
         }],
         id: ast::DUMMY_NODE_ID,

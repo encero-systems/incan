@@ -14,5 +14,8 @@ pub use incan_std_primitives::{channel, sync, task, time};
 ///
 /// These are **not** part of the user-facing stdlib API and may change alongside the compiler (toolchain-locked).
 pub mod __private {
+    /// The scoped polling boundary for the standard async iterator consumer.
+    pub mod callback_queue;
+
     pub use tokio;
 }

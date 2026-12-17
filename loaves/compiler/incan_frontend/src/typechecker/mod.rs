@@ -756,6 +756,8 @@ pub struct TypeChecker {
     pub in_async_body: bool,
     /// Expression span currently being typechecked as an `await` operand.
     pub await_operand_span: Option<crate::ast::Span>,
+    /// Direct invocation admitted into the standard callback queue while checking its arguments.
+    scoped_callback_invocation: Option<Span>,
     /// Nesting depth for expressions being checked as call arguments.
     pub call_argument_depth: usize,
     /// Nesting depth of explicit `unsafe:` acknowledgment blocks.
