@@ -253,7 +253,8 @@ class SourceProjector:
         Locate owner chunks while attaching consecutive decorators to their following declaration.
 
         Top-level statements start chunks. Inside a top-level conditional block, statements at the block's member
-        indentation start chunks too. A continued callable signature or decorator keeps its original chunk.
+        indentation start chunks too. Every continued statement keeps its original chunk, including a declaration
+        whose initializer closes at the declaration's indentation.
         """
         mut offset = 0
         mut decorated_start = -1
@@ -281,7 +282,7 @@ class SourceProjector:
                     member_indent = indent
                 chunk = indent == member_indent
             decorator = chunk and content.startswith("@")
-            if decorator or (chunk and callable_declaration(content)):
+            if chunk and not content.startswith("#"):
                 continuing = statement.after_line(line)
             if decorator:
                 if decorated_start < 0:

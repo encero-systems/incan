@@ -750,6 +750,13 @@ pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[
     branches = "def result(first: bool, second: bool) -> int:\n    if first:\n        pass\n    else:\n        pass\n    if second:\n        return 1\n    else:\n        return 2\n"
     branch_projection = project_source("package", "src/branches.incn", branches)?
     assert [owner.key.facet for owner in branch_projection.owners] == ["result"]
+    inventory = "pub const INPUTS: FrozenList[str] = [\n    \"first\",\n]\n"
+    initial = project_source("package", "src/inputs.incn", inventory)?
+    revised = project_source("package", "src/inputs.incn", inventory.replace("first", "second"))?
+    assert initial.header.text == "" and revised.header.text == ""
+    assert projected_owner(initial, "const:INPUTS")?.text == inventory.strip()
+    assert initial.declarations.digest() != revised.declarations.digest()
+
     projected_bindings = project_source(
         "package",
         "src/bindings.incn",
