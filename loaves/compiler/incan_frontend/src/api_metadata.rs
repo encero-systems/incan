@@ -85,7 +85,9 @@ pub use type_names::present_checked_api_type_names;
 ///
 /// Version 2 adds the `mut` marker: `is_mut` on a callable parameter and the `MutParam` type reference inside a
 /// function type (#1790).
-pub const CHECKED_API_METADATA_SCHEMA_VERSION: u32 = 2;
+///
+/// Version 3 preserves the names of named enum payload fields (#4613).
+pub const CHECKED_API_METADATA_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckedApiMetadataPackage {
@@ -341,6 +343,9 @@ pub struct ApiEnumVariant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical: Option<CanonicalIdentityExport>,
     pub fields: Vec<TypeRef>,
+    /// Named payload fields in declaration order, or empty for a positional variant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_names: Vec<String>,
     pub value: Option<EnumValueExport>,
 }
 

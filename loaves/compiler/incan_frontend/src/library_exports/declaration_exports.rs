@@ -288,6 +288,11 @@ pub(super) fn checked_enum_export(enum_decl: &EnumDecl, checker: &TypeChecker) -
                 variant.span,
             )),
             fields,
+            field_names: enum_info
+                .variant_field_names
+                .get(&variant.node.name)
+                .cloned()
+                .unwrap_or_default(),
             value: enum_info
                 .value_enum
                 .as_ref()

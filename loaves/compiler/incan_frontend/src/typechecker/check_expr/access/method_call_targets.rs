@@ -588,7 +588,7 @@ impl TypeChecker {
             }
             return Some(result);
         }
-        let (enum_name, identity) = match base_ty {
+        let (enum_name, identity, names) = match base_ty {
             ResolvedType::Named(enum_name) | ResolvedType::Generic(enum_name, _) => {
                 let Some(TypeInfo::Enum(info)) = self.lookup_semantic_type_info(enum_name) else {
                     return None;
@@ -598,7 +598,17 @@ impl TypeChecker {
                 {
                     return None;
                 }
-                (enum_name, info.variant_identities.get(call.method).cloned())
+                (
+                    enum_name,
+                    info.variant_identities.get(call.method).cloned(),
+                    info.variant_field_names
+                        .get(
+                            info.variant_aliases
+                                .get(call.method)
+                                .map_or(call.method, String::as_str),
+                        )
+                        .map(|names| names.join(", ")),
+                )
             }
             _ => return None,
         };
@@ -617,8 +627,12 @@ impl TypeChecker {
             .or(parameters);
         let errors_before_payloads = self.errors.len();
         if let Some(parameters) = parameters {
+            let name = match names {
+                Some(names) => format!("{enum_name}.{}({names})", call.method),
+                None => format!("{enum_name}.{}", call.method),
+            };
             self.validate_callable_arg_bindings(
-                &format!("{enum_name}.{}", call.method),
+                &name,
                 &parameters,
                 call.args,
                 arg_types,

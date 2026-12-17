@@ -1,4 +1,4 @@
-# behavior: API JSON names checked module-qualified types in function signatures, aliases, constants, and fields (#3863)
+# behavior: API JSON names qualified types in public signatures and preserves named enum payload fields (#3863, #4613)
 # cli-commands:
 #   tools metadata api src/main.incn
 # expect-stdout-contains:
@@ -18,7 +18,10 @@
 #                     "name": "Path",
 #                         "declaration_name": "Path",
 #         "module_path": [
-#     "schema_version": 2
+#             "name": "Packet",
+#                 "field_names": [
+#                   "item"
+#     "schema_version": 3
 # expect-stderr:
 # expect-exit: 0
 
@@ -35,6 +38,11 @@ pub type CandidatePath = fs.Path
 pub def open_path(value: fs.Path) -> fs.Path:
     """Return a path."""
     return value
+
+
+pub enum Packet[T]:
+    Value(item: T)
+    Many(list[T])
 
 
 pub model Point:

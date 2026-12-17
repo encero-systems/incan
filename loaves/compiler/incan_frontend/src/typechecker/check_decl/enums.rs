@@ -75,6 +75,7 @@ impl TypeChecker {
                     .rust_native_derive_types
                     .insert(en.name.clone());
             }
+            self.refuse_named_enum_json_derives(en, &native_derives);
             // A derive brings the derives it implies, as a model's does: a derived `Ord` needs `PartialOrd` natively.
             Self::append_implied_derives(&mut native_derives);
             for automatic in Self::enum_automatic_derives(&info).into_iter().map(derives::as_str) {
@@ -104,6 +105,30 @@ impl TypeChecker {
 
         self.current_type_param_bound_details.pop();
         self.symbols.exit_scope();
+    }
+
+    /// Keep named cases on the positional native layout until their JSON encoding is supported.
+    fn refuse_named_enum_json_derives(&mut self, en: &EnumDecl, native: &[String]) {
+        if !native
+            .iter()
+            .any(|name| matches!(name.as_str(), "serde::Serialize" | "serde::Deserialize"))
+        {
+            return;
+        }
+        for variant in &en.variants {
+            if !variant.node.field_names.is_empty() && self.member_binding_is_active(variant.span) {
+                self.errors.push(
+                    crate::diagnostics::CompileError::type_error(
+                        format!(
+                            "Cannot derive JSON for '{}': case '{}' has named payload fields",
+                            en.name, variant.node.name
+                        ),
+                        variant.span,
+                    )
+                    .with_stable_code("INCAN-T0207"),
+                );
+            }
+        }
     }
 
     /// Check explicit enum trait conformance before implied derive adoptions and the nominal Awaitable refusal.

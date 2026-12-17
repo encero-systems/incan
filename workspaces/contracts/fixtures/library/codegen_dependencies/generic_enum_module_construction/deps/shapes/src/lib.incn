@@ -1,7 +1,7 @@
 pub enum Packet[T]:
     """Keep source constructor arguments attached to one provider-owned enum."""
 
-    Value(T)
+    Value(item: T)
     Many(list[T])
     Empty
 

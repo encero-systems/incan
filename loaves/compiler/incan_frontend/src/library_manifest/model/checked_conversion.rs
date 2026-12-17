@@ -643,6 +643,7 @@ pub(super) fn enum_export_from_checked(package_name: &str, export: &CheckedEnumE
                     .as_ref()
                     .and_then(|identity| CanonicalIdentityExport::from_canonical(package_name, identity)),
                 fields: variant.fields.iter().map(type_ref_from_resolved).collect(),
+                field_names: variant.field_names.clone(),
                 value: variant.value.as_ref().map(value_enum_value_from_checked),
             })
             .collect(),

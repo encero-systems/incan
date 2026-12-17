@@ -99,11 +99,12 @@ model! { ApiEnum {
     derives: 0xa88fe6ec6115,
 } }
 
-model! { ApiEnumVariant {
+model_with_empty! { ApiEnumVariant {
     name: 0x82a3537ff0db,
     canonical: 0x0deeb8fa1dbb,
     fields: 0xbfe5d697162d,
     value: 0xcd42404d52ad,
+    ; field_names: 0xc69e6ca1f58e,
 } }
 
 model! { ApiEnumVariantAlias {

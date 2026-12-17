@@ -6,13 +6,101 @@ use internal_models_native::library_fact_values::{
 use serde::{Serialize, de::DeserializeOwned};
 
 /// Store the signature once. A sparse overlay follows only branches with source locations.
-pub(super) fn split<T: Serialize>(signature: &T) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+pub(super) fn split<T: Serialize>(signature: &T) -> Result<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>), String> {
     let mut fields = project(signature)?;
+    let payload_names = take_enum_payload_names(&mut fields)?;
     strip_documentation(&mut fields);
     let locations = take_positions(&mut fields)
         .map(|value| encode_embedded(&value))
         .transpose()?;
-    Ok((encode_embedded(&fields)?, locations))
+    Ok((encode_embedded(&fields)?, locations, payload_names))
+}
+
+/// Extract enum payload names from the existing signature projection into their own typed record.
+fn take_enum_payload_names(fields: &mut Metadata) -> Result<Option<Vec<u8>>, String> {
+    let Some(variants) = enum_variants(fields) else {
+        return Ok(None);
+    };
+    let mut names = Vec::with_capacity(variants.len());
+    for variant in variants {
+        let entry = variant.extract_if(.., |field| field.key == "field_names").next();
+        let fields = match entry {
+            Some(MetadataEntry {
+                value: Metadata::List(names),
+                ..
+            }) => names
+                .into_iter()
+                .map(|value| match value {
+                    Metadata::Text(name) => Ok(name),
+                    _ => Err("invalid named payload field"),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+            _ => return Err("invalid named payload fields".into()),
+        };
+        names.push(fields);
+    }
+    names
+        .iter()
+        .any(|fields| !fields.is_empty())
+        .then(|| internal_models_native::library_enum_payloads::encode(names))
+        .transpose()
+}
+
+/// Access the enum variant inventory of either a root export or a scoped API declaration.
+fn enum_variants(fields: &mut Metadata) -> Option<impl ExactSizeIterator<Item = &mut Vec<MetadataEntry>>> {
+    let Metadata::Map(fields) = fields else { return None };
+    let Metadata::List(variants) = &mut fields.iter_mut().find(|field| field.key == "variants")?.value else {
+        return None;
+    };
+    variants
+        .iter_mut()
+        .map(|variant| match variant {
+            Metadata::Map(fields) => Some(fields),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(Vec::into_iter)
+}
+
+/// Join the names to their checked types only while restoring the in-memory API.
+pub(super) fn decode_enum<T: DeserializeOwned>(
+    signature: Vec<u8>,
+    locations: Option<Vec<u8>>,
+    payload_names: Option<&[u8]>,
+) -> Result<T, String> {
+    let Some(payload_names) = payload_names else {
+        return decode(signature, locations);
+    };
+    let mut fields = read_embedded(signature)?;
+    if let Some(locations) = locations {
+        apply_positions(&mut fields, read_embedded(locations)?)?;
+    }
+    let names = internal_models_native::library_enum_payloads::decode(payload_names)?;
+    let variants = enum_variants(&mut fields).ok_or("missing enum variants")?;
+    if variants.len() != names.len() {
+        return Err("named payload record does not match the variant count".into());
+    }
+    for (fields, names) in variants.zip(names) {
+        if names.is_empty() {
+            continue;
+        }
+        let count = fields.iter().find_map(|field| match (&field.key[..], &field.value) {
+            ("fields", Metadata::List(types)) => Some(types.len()),
+            _ => None,
+        });
+        if count != Some(names.len())
+            || names.iter().any(String::is_empty)
+            || names.iter().collect::<std::collections::BTreeSet<_>>().len() != names.len()
+        {
+            return Err("named payload fields do not match the checked payload".into());
+        }
+        fields.push(MetadataEntry {
+            key: "field_names".into(),
+            value: Metadata::List(names.into_iter().map(Metadata::Text).collect()),
+        });
+    }
+    restore(fields)
 }
 
 /// Keep authored documentation in its own records, including for declarations added to the install directory.

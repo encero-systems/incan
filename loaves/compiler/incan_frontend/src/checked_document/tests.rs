@@ -157,7 +157,10 @@ fn a_loaf_index_lists_public_modules_with_their_members() -> Result<(), Box<dyn 
 
     let package = "words";
     let path = vec!["text".to_owned()];
-    let source = "pub def shout(word: str) -> str:\n    return word\n";
+    let source = concat!(
+        "pub def shout(word: str) -> str:\n    return word\n",
+        "pub enum Packet[T]:\n    Value(item: T)\n    Many(list[T])\n",
+    );
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let declarations = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut provider = TypeChecker::new();
@@ -206,6 +209,18 @@ fn a_loaf_index_lists_public_modules_with_their_members() -> Result<(), Box<dyn 
             .markdown
             .as_deref()
             .is_some_and(|markdown| markdown.contains("shout"))
+    );
+    let packet = module
+        .members
+        .iter()
+        .find(|member| member.name == "Packet")
+        .ok_or("the public enum is missing")?;
+    assert_eq!(packet.kind, MemberKind::Enum);
+    assert!(
+        packet
+            .markdown
+            .as_deref()
+            .is_some_and(|markdown| markdown.contains("Value(item: T)"))
     );
     Ok(())
 }

@@ -146,7 +146,11 @@ def stored_callable_members(declaration: JsonValue) -> Result[str, str]:
 
 def summary(kind: str, name: str, declaration: JsonValue) -> Result[Option[str], str]:
     """The compact signature of a declaration kind without a specialized section."""
-    if kind in ["model", "class", "trait", "enum"]:
+    if kind == "enum":
+        match named_enum_signature(name, declaration)?:
+            Some(signature) => return Ok(Some(signature))
+            None => return Ok(Some(f"pub enum {name}"))
+    if kind in ["model", "class", "trait"]:
         return Ok(Some(f"pub {kind} {name}"))
     if kind == "newtype":
         mut keyword = "newtype"
@@ -166,6 +170,36 @@ def summary(kind: str, name: str, declaration: JsonValue) -> Result[Option[str],
     return Ok(None)
 
 
+def named_enum_signature(name: str, declaration: JsonValue) -> Result[Option[str], str]:
+    """Spell enum cases with their checked field types and any authored names."""
+    cases = items(declaration.get("variants"))?
+    mut named = false
+    for variant in cases:
+        if variant.get("field_names").is_some():
+            named = true
+            break
+    if not named:
+        return Ok(None)
+    mut signatures: list[str] = []
+    for variant in cases:
+        fields = items(variant.get("fields"))?
+        names = texts(variant.get("field_names"))?
+        if len(names) != 0 and len(names) != len(fields):
+            return Err("named enum payload metadata has a different number of names and types")
+        mut payload: list[str] = []
+        for index, field in enumerate(fields):
+            ty = type_name(field)?
+            if len(names) == 0:
+                payload.append(ty)
+            else:
+                payload.append(f"{names[index]}: {ty}")
+        spelling = text_or(variant.get("name"), "")
+        if len(payload) == 0:
+            signatures.append(f"    {spelling}")
+        else:
+            signatures.append(f"    {spelling}({", ".join(payload)})")
+    parameters = type_parameters(declaration)?
+    return Ok(Some(f"pub enum {name}{parameters}:\n{"\n".join(signatures)}"))
 def signature_section(name: str, signature: str) -> str:
     """A declaration heading and its signature in an Incan code block."""
     return f"### `{name}`\n\n```incan\n{signature}\n```\n\n"

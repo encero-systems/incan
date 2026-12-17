@@ -292,6 +292,7 @@ pub(super) fn api_enum(
                 name: variant.name.clone(),
                 canonical: canonical_identity_export(variant.canonical.as_ref()),
                 fields: variant.fields.iter().map(type_ref_from_resolved).collect(),
+                field_names: variant.field_names.clone(),
                 value: variant.value.as_ref().map(|value| match value {
                     crate::symbols::ValueEnumValue::Str(value) => EnumValueExport::Str(value.clone()),
                     crate::symbols::ValueEnumValue::Int(value) => EnumValueExport::Int(*value),

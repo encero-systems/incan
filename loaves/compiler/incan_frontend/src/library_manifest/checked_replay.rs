@@ -252,6 +252,7 @@ fn append_nominal_replay_shapes(
                             .iter()
                             .map(resolved_type_from_manifest_type_ref)
                             .collect(),
+                        field_names: variant.field_names.clone(),
                         value: variant.value.as_ref().map(|value| match value {
                             EnumValueExport::Str(value) => crate::symbols::ValueEnumValue::Str(value.clone()),
                             EnumValueExport::Int(value) => crate::symbols::ValueEnumValue::Int(*value),

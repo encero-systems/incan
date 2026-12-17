@@ -380,6 +380,9 @@ pub struct EnumVariantExport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical: Option<CanonicalIdentityExport>,
     pub fields: Vec<TypeRef>,
+    /// Named payload fields in declaration order, or empty for a positional variant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_names: Vec<String>,
     /// Raw value for RFC 032 value enum variants.
     #[serde(default)]
     pub value: Option<EnumValueExport>,

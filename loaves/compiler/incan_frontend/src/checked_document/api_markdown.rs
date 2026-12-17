@@ -119,6 +119,13 @@ pub fn api_enum_markdown(enum_decl: &ApiEnum) -> String {
     push_docstring_fact(&mut facts, enum_decl.docstring.as_deref());
     push_list_fact(&mut facts, "derives", &enum_decl.derives);
     facts.push(format!("variants: {}", enum_decl.variants.len()));
+    facts.extend(
+        enum_decl
+            .variants
+            .iter()
+            .filter(|variant| !variant.field_names.is_empty())
+            .map(|variant| format!("case `{}({})`", variant.name, enum_payload_fields(variant))),
+    );
     if let Some(value_type) = enum_decl.value_type {
         facts.push(format!("value type: `{}`", enum_value_type_display(value_type)));
     }
@@ -141,15 +148,7 @@ pub fn api_enum_variant_markdown(
 ) -> String {
     let mut facts = Vec::new();
     if !variant.fields.is_empty() {
-        facts.push(format!(
-            "fields: {}",
-            variant
-                .fields
-                .iter()
-                .map(format_type_ref)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        facts.push(format!("fields: {}", enum_payload_fields(variant)));
     }
     if let Some(value_type) = value_type {
         facts.push(format!("value type: `{}`", enum_value_type_display(value_type)));
@@ -162,6 +161,23 @@ pub fn api_enum_variant_markdown(
         "public enum variant",
         facts,
     )
+}
+
+/// Show an enum variant's checked payload types in order, prefixing each authored field name.
+fn enum_payload_fields(variant: &crate::api_metadata::ApiEnumVariant) -> String {
+    variant
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(index, ty)| {
+            let ty = format_type_ref(ty);
+            match variant.field_names.get(index) {
+                Some(name) => format!("{name}: {ty}"),
+                None => ty,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Format a checked public newtype or rusttype preview as hover markdown.

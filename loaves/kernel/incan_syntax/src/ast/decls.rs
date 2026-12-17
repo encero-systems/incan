@@ -384,13 +384,15 @@ pub enum ValueEnumLiteral {
     Int(IntLiteral),
 }
 
-/// A single variant of an enum declaration, with optional tuple fields.
+/// A single variant with positional payload types and optional authored field names.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct VariantDecl {
     pub name: Ident,
     /// Authored rename history of the variant within its enum.
     pub rename: Option<RenameMetadata>,
     pub fields: Vec<Spanned<Type>>,
+    /// Empty for a positional variant, otherwise one name per payload type in declaration order.
+    pub field_names: Vec<Ident>,
     pub value: Option<Spanned<ValueEnumLiteral>>,
 }
 

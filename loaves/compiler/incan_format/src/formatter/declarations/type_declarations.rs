@@ -354,7 +354,7 @@ impl Formatter {
         }
     }
 
-    /// Write an enum variant's name and optional tuple payload types.
+    /// Write a variant's name and its positional or named payload declaration.
     pub(super) fn format_enum_variant(&mut self, variant: &VariantDecl) {
         self.writer.write(&variant.name);
         self.format_declaration_rename(variant.rename.as_ref());
@@ -363,6 +363,10 @@ impl Formatter {
             for (i, field) in variant.fields.iter().enumerate() {
                 if i > 0 {
                     self.writer.write(", ");
+                }
+                if let Some(name) = variant.field_names.get(i) {
+                    self.writer.write(name);
+                    self.writer.write(": ");
                 }
                 self.format_type(&field.node);
             }

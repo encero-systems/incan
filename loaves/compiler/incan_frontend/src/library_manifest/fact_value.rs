@@ -37,7 +37,10 @@ pub(crate) fn decode_named<T: serde::de::DeserializeOwned>(
 ) -> Result<T, LibraryManifestError> {
     if let Some(kind) = LibraryDeclarationKind::from_name(family) {
         let (_, row) = decode_library_declaration_kind(kind, name, bytes).map_err(LibraryManifestError::Parse)?;
-        return super::signature_positions::decode(row.signature, row.signature_positions)
+        let names = (row.language == "incan" && kind == LibraryDeclarationKind::Enum)
+            .then_some(row.storage.as_deref())
+            .flatten();
+        return super::signature_positions::decode_enum(row.signature, row.signature_positions, names)
             .map_err(LibraryManifestError::Parse);
     }
     decode(bytes)
@@ -52,12 +55,16 @@ pub(crate) fn decode_scoped(
     use internal_models_native::library_error_declarations::{decode_error_alias_role, decode_error_case_path};
 
     let row = decode_library_declaration(key, bytes).map_err(LibraryManifestError::Parse)?;
-    let mut declaration = super::signature_positions::decode(row.signature, row.signature_positions)
+    let names = (row.language == "incan" && key.kind == LibraryDeclarationKind::Enum)
+        .then_some(row.storage.as_deref())
+        .flatten();
+    let mut declaration = super::signature_positions::decode_enum(row.signature, row.signature_positions, names)
         .map_err(LibraryManifestError::Parse)?;
     if row.language == "incan"
         && let Some(storage) = row.storage
     {
         match &mut declaration {
+            ApiDeclaration::Enum(_) => {}
             ApiDeclaration::Model(model) => {
                 model.error_path = decode_error_case_path(&storage).map_err(LibraryManifestError::Parse)?;
             }

@@ -448,11 +448,12 @@ mod tests {
     }
 
     /// Downstream uses the restored namespace with an empty provider AST. Only the value the real compiler
-    /// published can supply the callable, its model, the field type and the initializer's ownership proof.
+    /// published can supply the callable, its model, the field type and the initializer's ownership proof. Mixed enum
+    /// cases must round-trip in the same record as declarations with no payload names.
     #[test]
     fn checked_namespace_crumb_installs_for_an_ordinary_consumer() -> Result<(), String> {
         let provider = program(
-            "pub model Order:\n    pub quantity: int\n    pub labels: list[str] = []\n\npub def quantity(order: Order) -> int:\n    return order.quantity\n",
+            "pub model Order:\n    pub quantity: int\n    pub labels: list[str] = []\n\npub def quantity(order: Order) -> int:\n    return order.quantity\n\npub enum Receipt:\n    Item(quantity: int)\n    Other(str)\n    Empty\n\npub enum Status:\n    Ready\n    Known(int)\n",
         )?;
         let path = vec!["domain".to_string()];
         let mut checker = TypeChecker::new();
@@ -498,7 +499,7 @@ mod tests {
         consumer.register_dependency_module_path_segments("domain", path);
         consumer.select_dependency_interfaces(vec![selected.installable()?]);
         let source = program(
-            "from domain import Order, quantity\n\npub def total(seed: Borrowed[int]) -> int:\n    order = Order(quantity=seed)\n    return quantity(order)\n",
+            "from domain import Order, Receipt, Status, quantity\n\npub def total(seed: Borrowed[int]) -> int:\n    order = Order(quantity=seed)\n    return quantity(order)\n\npub def read(receipt: Receipt) -> int:\n    match receipt:\n        Receipt.Item(count) => return count\n        Receipt.Other(_) => return 0\n        Receipt.Empty => return 0\n\npub def default_status() -> Status:\n    return Status.Known(1)\n",
         )?;
         consumer
             .check_with_imports(&source, &[("domain", &program("")?)])

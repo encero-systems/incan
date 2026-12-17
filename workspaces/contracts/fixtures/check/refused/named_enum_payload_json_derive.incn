@@ -1,0 +1,9 @@
+# behavior: An enum with a named payload case refuses the standard JSON derive before choosing a wire layout
+# expect-diagnostic: INCAN-T0207
+
+from std.serde.json import Deserialize
+
+@derive(Deserialize)
+enum Outcome:
+    Done(count: int)
+    Retry(str)

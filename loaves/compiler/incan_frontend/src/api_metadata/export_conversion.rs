@@ -142,6 +142,7 @@ pub fn enum_export_from_api(enum_decl: &ApiEnum) -> EnumExport {
                 name: variant.name.clone(),
                 canonical: variant.canonical.clone(),
                 fields: variant.fields.clone(),
+                field_names: variant.field_names.clone(),
                 value: variant.value.clone(),
             })
             .collect(),

@@ -527,6 +527,11 @@ impl TypeChecker {
                 variants: variants.clone(),
                 variant_identities: variant_identities.clone(),
                 variant_fields: variant_fields.clone(),
+                variant_field_names: active_variants
+                    .iter()
+                    .filter(|variant| !variant.node.field_names.is_empty())
+                    .map(|variant| (variant.node.name.clone(), variant.node.field_names.clone()))
+                    .collect(),
                 variant_aliases: variant_aliases.clone(),
                 value_enum,
                 derives,

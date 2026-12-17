@@ -151,6 +151,8 @@ pub struct EnumInfo {
     pub variant_identities: HashMap<String, CanonicalSymbolId>,
     /// Positional payload fields for each canonical variant name.
     pub variant_fields: HashMap<String, Vec<ResolvedType>>,
+    /// Authored names for named variants, in the same order as their checked payload types.
+    pub variant_field_names: HashMap<String, Vec<String>>,
     /// Variant alias name to canonical variant name.
     pub variant_aliases: HashMap<String, String>,
     pub value_enum: Option<ValueEnumInfo>,

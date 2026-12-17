@@ -578,6 +578,8 @@ pub struct CheckedEnumVariant {
     pub name: String,
     pub canonical: Option<CanonicalSymbolId>,
     pub fields: Vec<ResolvedType>,
+    /// Named payload fields in declaration order, or empty for a positional variant.
+    pub field_names: Vec<String>,
     pub value: Option<ValueEnumValue>,
 }
 

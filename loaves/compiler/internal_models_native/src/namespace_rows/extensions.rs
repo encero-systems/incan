@@ -5,12 +5,15 @@ use internal_models_bindings::{AbsentPolicy, Value, ValueField};
 use super::{NamespaceShape, selector};
 use crate::crumb_rows::field_value;
 use crate::namespace_schema::{
-    ARGUMENT_MODEL_BOUNDS, CALLABLE_RESULT_DEPENDENCY, ERROR_PATH, IS_ERROR_CASE, METHOD_READ_DECORATORS,
+    ARGUMENT_MODEL_BOUNDS, CALLABLE_RESULT_DEPENDENCY, ENUM_PAYLOAD_NAMES, ERROR_PATH, IS_ERROR_CASE,
+    METHOD_READ_DECORATORS,
 };
 
 // These member and alternative selectors come from the checked namespace and callable-publication descriptions.
 const FUNCTION_ALTERNATIVE: &[u8] = b"\xc8\x03\x71\x03\x02\xd5";
 const MODEL_ALTERNATIVE: &[u8] = b"\x5e\x2c\x61\x4c\x23\xf0";
+const ENUM_ALTERNATIVE: &[u8] = b"\x54\x10\x8d\xaf\xaa\xc5";
+const API_ENUM_VARIANTS: &[u8] = b"\xda\xd5\x69\xe1\x01\xad";
 const TYPE_ALIAS_EXPORT: &[u8] = b"\x28\xfc\xea\x90\x7b\x58";
 const ARGUMENT_ZERO: &[u8] = b"\xcc\x1d\x0d\xe5\xa7\x73";
 const PROJECTED_CALLABLE: &[u8] = b"\xc1\x58\x49\xab\x11\xdd";
@@ -23,7 +26,12 @@ const OWNER_TYPE_PARAM_BOUNDS: &[u8] = b"\xd7\x3a\xe8\xbf\xc3\x9e";
 /// A description applies to every record of its type in the row. Supply empty fields to its other records only
 /// when a checked value selected the extension. The Crumb writer encodes those defaults as absent.
 pub(super) fn complete(value: &mut Value, shape: &NamespaceShape) -> Result<(), String> {
-    if shape.result_dependencies || shape.method_reads || shape.argument_models || shape.error_declarations {
+    if shape.result_dependencies
+        || shape.method_reads
+        || shape.argument_models
+        || shape.error_declarations
+        || shape.named_enum_payloads
+    {
         complete_records(value, shape)?;
     }
     Ok(())
@@ -49,6 +57,9 @@ fn complete_records(value: &mut Value, shape: &NamespaceShape) -> Result<(), Str
                 if shape.error_declarations && tag.as_slice() == MODEL_ALTERNATIVE && field.identity == ARGUMENT_ZERO {
                     supply_empty(&mut field.value, ERROR_PATH)?;
                 }
+                if shape.named_enum_payloads && tag.as_slice() == ENUM_ALTERNATIVE && field.identity == ARGUMENT_ZERO {
+                    complete_enum_variants(&mut field.value)?;
+                }
                 complete_type_params(field, shape)?;
                 complete_records(&mut field.value, shape)?;
             }
@@ -64,6 +75,24 @@ fn complete_records(value: &mut Value, shape: &NamespaceShape) -> Result<(), Str
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Give every variant in an extended namespace its name list, preserving any checked names already present.
+fn complete_enum_variants(value: &mut Value) -> Result<(), String> {
+    let Value::Record(fields) = value else {
+        return Err("checked namespace enum requires a record".into());
+    };
+    let Some(Value::List(variants)) = fields
+        .iter_mut()
+        .find(|field| field.identity == API_ENUM_VARIANTS)
+        .map(|field| &mut field.value)
+    else {
+        return Err("checked namespace enum requires its variant list".into());
+    };
+    for variant in variants {
+        supply_empty(variant, ENUM_PAYLOAD_NAMES)?;
     }
     Ok(())
 }

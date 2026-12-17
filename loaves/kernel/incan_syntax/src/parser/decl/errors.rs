@@ -98,7 +98,7 @@ impl<'a> Parser<'a> {
     fn error_case(&mut self) -> Result<ErrorCaseDecl, CompileError> {
         let name = self.identifier_or_keyword()?;
         let fields = if self.match_punct(PunctuationId::LParen) {
-            self.error_fields()?
+            self.named_case_fields(true)?
         } else {
             Vec::new()
         };
@@ -119,16 +119,35 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Reuse checked parameter syntax for types and defaults and admit only ordinary named payload fields.
-    fn error_fields(&mut self) -> Result<Vec<Spanned<FieldDecl>>, CompileError> {
+    /// Parse the shared named case header. Only authored errors may provide field defaults.
+    fn named_case_fields(&mut self, allow_defaults: bool) -> Result<Vec<Spanned<FieldDecl>>, CompileError> {
         let mut fields = Vec::new();
+        let mut names = std::collections::HashSet::new();
         self.skip_newlines();
         while !self.check_punct(PunctuationId::RParen) {
+            if !self.peek_next().kind.is_punctuation(PunctuationId::Colon) {
+                return Err(CompileError::syntax(
+                    "Expected a named payload field".into(),
+                    self.current_span(),
+                ));
+            }
             let parameter = self.param()?;
             let parameter_data = parameter.node;
             if parameter_data.is_mut || parameter_data.kind != ParamKind::Normal {
                 return Err(CompileError::syntax(
-                    "Error payloads require ordinary named fields".into(),
+                    "Case payloads require ordinary named fields".into(),
+                    parameter.span,
+                ));
+            }
+            if !allow_defaults && let Some(default) = &parameter_data.default {
+                return Err(CompileError::syntax(
+                    "Named enum payload fields cannot have defaults".into(),
+                    default.span,
+                ));
+            }
+            if !names.insert(parameter_data.name.clone()) {
+                return Err(CompileError::syntax(
+                    format!("Duplicate payload field '{}'", parameter_data.name),
                     parameter.span,
                 ));
             }
@@ -149,7 +168,7 @@ impl<'a> Parser<'a> {
             self.skip_newlines();
         }
         let closing = self
-            .expect_punct(PunctuationId::RParen, "Expected ')' after error payload")?
+            .expect_punct(PunctuationId::RParen, "Expected ')' after named payload")?
             .span;
         if fields.is_empty() {
             return Err(CompileError::syntax(

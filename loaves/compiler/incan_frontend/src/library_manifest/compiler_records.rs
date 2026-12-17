@@ -629,7 +629,7 @@ fn wrap_declaration<T: Serialize>(
     signature: &T,
     facts: Option<&super::declaration_facts::DeclarationFacts<'_>>,
 ) -> Result<Vec<u8>, LibraryManifestError> {
-    let (canonical, signature_positions) =
+    let (canonical, signature_positions, storage) =
         super::signature_positions::split(signature).map_err(LibraryManifestError::Serialize)?;
     let mut key = LibraryDeclarationKey {
         kind,
@@ -663,7 +663,7 @@ fn wrap_declaration<T: Serialize>(
             exported: kind != LibraryDeclarationKind::MadePrivateType,
             signature: canonical,
             signature_positions,
-            storage: None,
+            storage,
             references,
             body_digest,
         },
@@ -705,9 +705,9 @@ fn authored_record(
         .into_iter()
         .find(|family| family.as_str() == key.kind.name())
         .ok_or_else(|| LibraryManifestError::Invalid("unregistered authored declaration kind".into()))?;
-    let (signature, signature_positions) = match declaration {
+    let (signature, signature_positions, payload_names) = match declaration {
         Some(declaration) => super::signature_positions::split(declaration).map_err(LibraryManifestError::Serialize)?,
-        None => (Vec::new(), None),
+        None => (Vec::new(), None, None),
     };
     let storage = match declaration {
         Some(crate::api_metadata::ApiDeclaration::Model(model)) if !model.error_path.is_empty() => {
@@ -717,7 +717,7 @@ fn authored_record(
             .type_alias
             .is_error_case
             .map(internal_models_native::library_error_declarations::encode_error_alias_role),
-        _ => None,
+        _ => payload_names.map(Ok),
     }
     .transpose()
     .map_err(LibraryManifestError::Serialize)?;

@@ -1,4 +1,4 @@
-# behavior: module-qualified generic enum constructors retain expected and explicit arguments without entering Rust method dispatch (#2518)
+# behavior: Named and unnamed generic enum cases keep positional construction and matching across a Loaf boundary (#2518, #4613)
 # expect-stdout:
 #   module-enum-ok
 

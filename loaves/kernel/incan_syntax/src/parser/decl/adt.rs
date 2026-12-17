@@ -148,18 +148,17 @@ impl<'a> Parser<'a> {
             return Err(errors::enum_variant_type_annotations(self.current_span()));
         }
 
-        let fields = if self.match_punct(PunctuationId::LParen) {
-            let fields = self.type_list()?;
-            self.expect_punct(PunctuationId::RParen, "Expected ')' after variant fields")?;
+        let (fields, field_names) = if self.match_punct(PunctuationId::LParen) {
+            let (fields, field_names) = self.variant_payload()?;
             if value_enum_type.is_some() {
                 return Err(CompileError::syntax(
                     "Value enum variants cannot carry tuple or struct payloads".to_string(),
                     Span::new(start, self.tokens[self.pos - 1].span.end),
                 ));
             }
-            fields
+            (fields, field_names)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let value = if self.check_op(OperatorId::Eq) {
@@ -184,10 +183,45 @@ impl<'a> Parser<'a> {
                 name,
                 rename,
                 fields,
+                field_names,
                 value,
             },
             Span::new(start, end),
         ))
+    }
+
+    /// Select named or positional fields once, preserving the same positional representation for either form.
+    fn variant_payload(&mut self) -> Result<(Vec<Spanned<Type>>, Vec<String>), CompileError> {
+        self.skip_newlines();
+        if self.peek_next().kind.is_punctuation(PunctuationId::Colon) {
+            let named = self.named_case_fields(false)?;
+            let (types, names) = named.into_iter().map(|field| (field.node.ty, field.node.name)).unzip();
+            return Ok((types, names));
+        }
+        let mut fields = Vec::new();
+        while !self.check_punct(PunctuationId::RParen) {
+            let field = self.type_expr()?;
+            if self.check_punct(PunctuationId::Colon) {
+                return Err(CompileError::syntax(
+                    "Cannot mix named and unnamed payload fields".into(),
+                    field.span,
+                ));
+            }
+            fields.push(field);
+            self.skip_newlines();
+            if !self.match_punct(PunctuationId::Comma) {
+                break;
+            }
+            self.skip_newlines();
+            if self.check_punct(PunctuationId::RParen) {
+                return Err(CompileError::syntax(
+                    "Expected a positional payload type".into(),
+                    self.current_span(),
+                ));
+            }
+        }
+        self.expect_punct(PunctuationId::RParen, "Expected ')' after variant fields")?;
+        Ok((fields, Vec::new()))
     }
 
     /// Parse a raw literal for a value enum variant, constrained by the enum backing type.

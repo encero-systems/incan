@@ -384,6 +384,7 @@ impl TypeChecker {
                     variants: en.variants.iter().map(|v| v.node.name.clone()).collect(),
                     variant_identities: HashMap::new(),
                     variant_fields: HashMap::new(),
+                    variant_field_names: HashMap::new(),
                     variant_aliases: en
                         .variant_aliases
                         .iter()

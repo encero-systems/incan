@@ -48,7 +48,7 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
 
 /// Return every shape description of the checked namespace closure, in generated alphabetical order.
 pub fn namespace_descriptions() -> Vec<Description> {
-    namespace_descriptions_for_signature(true, true, true, true, true, true)
+    namespace_descriptions_for_signature(true, true, true, true, true, true, true)
 }
 
 /// Select extended descriptions only for namespaces that publish their additional facts.
@@ -59,6 +59,7 @@ pub(crate) fn namespace_descriptions_for_signature(
     check_known_scalars: bool,
     argument_models: bool,
     error_declarations: bool,
+    named_enum_payloads: bool,
 ) -> Vec<Description> {
     vec![
         shape_access_mode(),
@@ -71,7 +72,7 @@ pub(crate) fn namespace_descriptions_for_signature(
         shape_api_docstring_entry(),
         shape_api_docstring_return(),
         shape_api_enum(),
-        shape_api_enum_variant(),
+        shape_api_enum_variant(named_enum_payloads),
         shape_api_enum_variant_alias(),
         shape_api_function(result_dependencies),
         shape_api_method(method_reads),
@@ -156,6 +157,17 @@ pub(crate) fn namespace_descriptions_for_signature(
 
 /// Field identity of an original error case's authored path.
 pub(crate) const ERROR_PATH: u64 = 0xc0b238885b13;
+
+/// Field identity of the declared names of an enum case's payload fields.
+pub(crate) const ENUM_PAYLOAD_NAMES: u64 = 0xc69e6ca1f58e;
+
+/// Dictionary position of the API enum variant description.
+pub(crate) const API_ENUM_VARIANT_DESCRIPTION: usize = 10;
+
+/// Admit the name list alongside the original positional enum variant description.
+pub(crate) fn named_enum_payload_description() -> Description {
+    shape_api_enum_variant(true)
+}
 
 /// Field identity of the checked role of an error alias.
 pub(crate) const IS_ERROR_CASE: u64 = 0xbd0bf1daecf3;

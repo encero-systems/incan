@@ -6,13 +6,14 @@ use crate::callable_schema::{CALLABLE_PRODUCT, callable_descriptions, callable_r
 use crate::crumb_rows::{field_value, operation_budget, required_value};
 use crate::graph_crumb_fields::{graph_read_budget, graph_read_budget_at_depth, items, text};
 use crate::namespace_schema::{
-    API_METHOD_DESCRIPTION, API_MODEL_DESCRIPTION, ARGUMENT_MODEL_BOUNDS, CALLABLE_RESULT_DEPENDENCY,
-    CHECKED_SCALAR_KEYS, ERROR_PATH, IS_ERROR_CASE, METHOD_READ_DECORATORS, NAMESPACE_MODULE_NAME,
-    NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA, NEWTYPE_CONSTRAINT_KEY_DESCRIPTION, SIGNATURE_PARAM,
-    TYPE_ALIAS_DESCRIPTION, TYPE_PARAM_DESCRIPTION, argument_model_bounds_description,
-    callable_result_api_descriptions, checked_scalar_key_description, decorated_method_description,
-    error_case_model_description, error_type_alias_description, namespace_descriptions_for_signature,
-    namespace_field_is_canonical, namespace_root, rich_type_ref_description,
+    API_ENUM_VARIANT_DESCRIPTION, API_METHOD_DESCRIPTION, API_MODEL_DESCRIPTION, ARGUMENT_MODEL_BOUNDS,
+    CALLABLE_RESULT_DEPENDENCY, CHECKED_SCALAR_KEYS, ENUM_PAYLOAD_NAMES, ERROR_PATH, IS_ERROR_CASE,
+    METHOD_READ_DECORATORS, NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA,
+    NEWTYPE_CONSTRAINT_KEY_DESCRIPTION, SIGNATURE_PARAM, TYPE_ALIAS_DESCRIPTION, TYPE_PARAM_DESCRIPTION,
+    argument_model_bounds_description, callable_result_api_descriptions, checked_scalar_key_description,
+    decorated_method_description, error_case_model_description, error_type_alias_description,
+    named_enum_payload_description, namespace_descriptions_for_signature, namespace_field_is_canonical, namespace_root,
+    rich_type_ref_description,
 };
 use crate::plan_wire_rows::{PreparedWireReader, wire_field, write_wire, write_wire_with_budget};
 use internal_models_bindings::{
@@ -107,6 +108,9 @@ fn fields(values: &[NamespaceField], shape: &mut NamespaceShape) -> Result<Vec<V
             } else if field.identity == IS_ERROR_CASE {
                 shape.error_declarations = true;
                 projected.absent = AbsentPolicy::NoneValue;
+            } else if field.identity == ENUM_PAYLOAD_NAMES {
+                shape.named_enum_payloads = true;
+                projected.absent = AbsentPolicy::Empty;
             }
             Ok(projected)
         })
@@ -127,6 +131,7 @@ struct NamespaceShape {
     check_known_scalars: bool,
     argument_models: bool,
     error_declarations: bool,
+    named_enum_payloads: bool,
 }
 
 /// Detect declared extensions during projection so ordinary namespaces retain their exact byte format.
@@ -319,7 +324,7 @@ pub struct PreparedNamespaceReader {
 crate::incan_debug::incan_debug!(PreparedNamespaceReader { reader });
 
 static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-    let descriptions = namespace_descriptions_for_signature(false, false, false, false, false, false);
+    let descriptions = namespace_descriptions_for_signature(false, false, false, false, false, false, false);
     let mut reader = revision_reader(
         &namespace_root(),
         &descriptions,
@@ -330,13 +335,14 @@ static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::
     .with_revision(NEWTYPE_CONSTRAINT_KEY_DESCRIPTION, checked_scalar_key_description())?
     .with_revision(TYPE_PARAM_DESCRIPTION, argument_model_bounds_description())?
     .with_revision(API_MODEL_DESCRIPTION, error_case_model_description())?
+    .with_revision(API_ENUM_VARIANT_DESCRIPTION, named_enum_payload_description())?
     .with_revision(TYPE_ALIAS_DESCRIPTION, error_type_alias_description())?;
     for (slot, description) in callable_result_api_descriptions() {
         reader = reader.with_revision(slot, description)?;
     }
     Ok(reader)
 });
-static NAMESPACE_WRITERS: [OnceLock<Result<PreparedWireReader, String>>; 64] = [const { OnceLock::new() }; 64];
+static NAMESPACE_WRITERS: [OnceLock<Result<PreparedWireReader, String>>; 128] = [const { OnceLock::new() }; 128];
 
 /// Prepare each of the finite namespace dictionaries once for all writes of that shape.
 fn namespace_writer(shape: &NamespaceShape) -> Result<&'static PreparedWireReader, String> {
@@ -345,7 +351,8 @@ fn namespace_writer(shape: &NamespaceShape) -> Result<&'static PreparedWireReade
         | (usize::from(shape.result_dependencies) << 2)
         | (usize::from(shape.check_known_scalars) << 3)
         | (usize::from(shape.argument_models) << 4)
-        | (usize::from(shape.error_declarations) << 5);
+        | (usize::from(shape.error_declarations) << 5)
+        | (usize::from(shape.named_enum_payloads) << 6);
     if index == 0 {
         return NAMESPACE_WIRE.as_ref().map_err(Clone::clone);
     }
@@ -358,6 +365,7 @@ fn namespace_writer(shape: &NamespaceShape) -> Result<&'static PreparedWireReade
                 shape.check_known_scalars,
                 shape.argument_models,
                 shape.error_declarations,
+                shape.named_enum_payloads,
             );
             PreparedWireReader::create(&namespace_root(), &descriptions, "checked namespace")
         })

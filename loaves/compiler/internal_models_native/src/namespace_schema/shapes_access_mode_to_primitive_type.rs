@@ -294,18 +294,34 @@ fn shape_api_enum() -> Description {
     )
 }
 
-/// The `checked_namespace.ApiEnumVariant` record description: a variant's name, canonical identity, field types and
-/// optional value.
-fn shape_api_enum_variant() -> Description {
-    model_description(
+/// Describe an enum variant with its positionally declared types and the optional namespace extension for payload
+/// names.
+fn shape_api_enum_variant(named_payloads: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+        ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
+        ModelField::new(b"\xbf\xe5\xd6\x97\x16\x2d", "fields", "list<enum@20bf1c617420>"),
+        ModelField::new(b"\xcd\x42\x40\x4d\x52\xad", "value", "option<enum@1b2f920fa3ca>"),
+    ];
+    if named_payloads {
+        fields.push(ModelField::new(
+            &ENUM_PAYLOAD_NAMES.to_be_bytes()[2..],
+            "field_names",
+            "list<string>",
+        ));
+    }
+    crate::crumb_rows::model_description_with(
         b"\xe6\xd8\xdd\xf0\x1b\xb1\x00",
         "checked_namespace.ApiEnumVariant",
-        &[
-            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-            ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
-            ModelField::new(b"\xbf\xe5\xd6\x97\x16\x2d", "fields", "list<enum@20bf1c617420>"),
-            ModelField::new(b"\xcd\x42\x40\x4d\x52\xad", "value", "option<enum@1b2f920fa3ca>"),
-        ],
+        &fields,
+        |field| {
+            let absence = if field.identity == ENUM_PAYLOAD_NAMES.to_be_bytes()[2..] {
+                "empty"
+            } else {
+                "required"
+            };
+            crate::crumb_rows::description_field_with_absence(field, absence)
+        },
     )
 }
 

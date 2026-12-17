@@ -415,6 +415,19 @@ model UserId with From[int]:
         },
     },
     ParseCase {
+        name: "test_parse_named_and_positional_enum_payloads",
+        source: "enum Outcome:\n    Done(count: int, path: str)\n    Retry(int)\n    Pending\n",
+        check: |_source, program| {
+            let en = require_enum_decl(&program.declarations[0])?;
+            assert_eq!(en.variants[0].node.field_names, ["count", "path"]);
+            assert_eq!(en.variants[0].node.fields.len(), 2);
+            assert!(en.variants[1].node.field_names.is_empty());
+            assert_eq!(en.variants[1].node.fields.len(), 1);
+            assert!(en.variants[2].node.fields.is_empty());
+            Ok(())
+        },
+    },
+    ParseCase {
         name: "test_parse_value_enum_with_string_values",
         source: "enum Color(str):\n    Red = \"red\"\n    Blue = \"blue\"\n    Cyan = alias Blue\n",
         check: |_source, program| {
@@ -563,6 +576,41 @@ fn trait_newtype_enum_refusal_cases() {
 }
 
 const TRAIT_NEWTYPE_ENUM_REFUSAL_CASES: &[RefusalCase] = &[
+    RefusalCase {
+        name: "test_enum_payload_rejects_an_unnamed_entry_after_named_fields",
+        source: "enum Outcome:\n    Done(count: int, str)\n",
+        check: |source, err| {
+            assert!(err[0].message.contains("Expected a named payload field"));
+            assert_eq!(&source[err[0].span.start..err[0].span.end], "str");
+        },
+    },
+    RefusalCase {
+        name: "test_enum_payload_rejects_a_named_entry_after_positional_types",
+        source: "enum Outcome:\n    Done(int, path: str)\n",
+        check: |source, err| {
+            assert!(err[0].message.contains("Cannot mix named and unnamed payload fields"));
+            assert_eq!(&source[err[0].span.start..err[0].span.end], "path");
+        },
+    },
+    RefusalCase {
+        name: "test_enum_payload_rejects_a_duplicate_field_name",
+        source: "enum Outcome:\n    Done(count: int, count: int)\n",
+        check: |source, err| {
+            assert!(err[0].message.contains("Duplicate payload field 'count'"));
+            assert_eq!(err[0].span.start, source.rfind("count").map_or(0, |offset| offset));
+        },
+    },
+    RefusalCase {
+        name: "test_enum_payload_rejects_a_field_default",
+        source: "enum Outcome:\n    Done(count: int = 0)\n",
+        check: |_source, err| {
+            assert!(
+                err[0]
+                    .message
+                    .contains("Named enum payload fields cannot have defaults")
+            );
+        },
+    },
     RefusalCase {
         name: "test_parse_duplicate_metadata_key_error",
         source: r#"

@@ -414,6 +414,12 @@ impl TypeChecker {
                     Some((alias.name.clone(), identity))
                 }))
                 .collect(),
+            variant_field_names: export
+                .variants
+                .iter()
+                .filter(|variant| !variant.field_names.is_empty())
+                .map(|variant| (variant.name.clone(), variant.field_names.clone()))
+                .collect(),
             variant_fields: export
                 .variants
                 .iter()
