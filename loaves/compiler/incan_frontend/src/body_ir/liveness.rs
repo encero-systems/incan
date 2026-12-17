@@ -4,7 +4,8 @@
 //! that owner again. The analysis walks the structured statements backward, joins the paths of an `If`, a `Match` and
 //! a race, and iterates a `Loop` to a fixed point, so a value read once on each branch transfers where the textual
 //! countdown copied it. A loop's back edge and exits keep the values those paths need. The pass only turns
-//! candidates into transfers and leaves checked borrows and explicit transfers intact.
+//! candidates into transfers and leaves explicit transfers intact. A writable pattern loan can become a transfer
+//! when its arm has exclusive use of the carrier and no later path needs it.
 //!
 //! The pass is the one source of last-use facts for fields read out of a local model. The builder records
 //! which owner and field may part ([`BodyBuilder::source_place_operand`]) and always copies; the copy becomes a
@@ -20,6 +21,13 @@ type Live = HashSet<bir::LocalId>;
 struct LoopExits {
     after: Live,
     head: Live,
+}
+
+/// Follow accesses that can distinguish a writable pattern loan from an owned payload.
+struct PatternLoan {
+    carrier: bir::LocalId,
+    binding: bir::LocalId,
+    carrier_accessed: bool,
 }
 
 /// One frame's analysis state: the function body itself, or one closure or generator body inside it.
@@ -40,6 +48,8 @@ struct Liveness<'a> {
     facts: &'a TypeCheckInfo,
     /// Enclosing loops of the statement being visited, innermost last.
     loops: Vec<LoopExits>,
+    /// Loans of enclosing arms that might transfer their writable pattern's single payload.
+    pattern_loans: Vec<PatternLoan>,
     /// Locals still read after the frame returns: a closure's captures, since it may run again.
     exit: Live,
     /// Whether facts are rewritten. A loop's fixed-point rounds only compute live sets.
@@ -79,6 +89,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             indexed_alias_sources: &self.indexed_alias_sources,
             facts: self.type_info,
             loops: Vec::new(),
+            pattern_loans: Vec::new(),
             exit: Live::new(),
             apply: true,
         };
@@ -131,7 +142,7 @@ impl Liveness<'_> {
 
     /// A whole-local destination ends the value it replaces. A projected write keeps its owner read: the owner must
     /// still hold a value when the statement stores into it.
-    fn write(&self, kind: &bir::StatementKind, live: &mut Live) {
+    fn write(&mut self, kind: &bir::StatementKind, live: &mut Live) {
         let destination = match kind {
             bir::StatementKind::Assign { place, .. }
             | bir::StatementKind::TryPropagate { destination: place, .. }
@@ -149,6 +160,7 @@ impl Liveness<'_> {
             return;
         };
         if place.projection.is_empty() {
+            self.observe_pattern_access(local);
             live.remove(&local);
         } else {
             self.read_place(place, live);
@@ -217,6 +229,7 @@ impl Liveness<'_> {
             indexed_alias_sources: self.indexed_alias_sources,
             facts: self.facts,
             loops: Vec::new(),
+            pattern_loans: Vec::new(),
             exit,
             apply: self.apply,
         }
@@ -264,10 +277,31 @@ impl Liveness<'_> {
         };
         for arm in arms.iter_mut().rev() {
             let mut selected = after.clone();
+            let candidate = carrier
+                .filter(|_| self.apply && arm.guard.is_none())
+                .and_then(|owner| self.pattern_candidate(&mut arm.pattern).map(|binding| (owner, binding)));
+            let loan = candidate.as_ref().and_then(|(owner, binding)| {
+                (binding.fact == bir::OwnershipFact::MutBorrow && !after.contains(owner)).then_some(PatternLoan {
+                    carrier: *owner,
+                    binding: binding.local,
+                    carrier_accessed: false,
+                })
+            });
+            let watches_loan = loan.is_some();
+            self.pattern_loans.extend(loan);
             self.read(&mut arm.result, &mut selected, &Live::new());
             self.block(&mut arm.body_stmts, &mut selected);
-            if self.apply && carrier.is_some_and(|local| !selected.contains(&local)) && arm.guard.is_none() {
-                self.transfer_pattern_payload(&mut arm.pattern);
+            let loan_can_transfer = watches_loan && self.pattern_loans.pop().is_some_and(|loan| !loan.carrier_accessed);
+            if let Some((owner, binding)) = candidate {
+                let can_transfer = if binding.fact == bir::OwnershipFact::MutBorrow {
+                    loan_can_transfer
+                } else {
+                    !selected.contains(&owner)
+                };
+                if can_transfer {
+                    binding.fact = bir::OwnershipFact::Move;
+                    binding.last_use = true;
+                }
             }
             selected.extend(following.iter().copied());
             if let Some(guard) = &mut arm.guard {
@@ -280,17 +314,21 @@ impl Liveness<'_> {
         }
     }
 
-    /// Transfer the single payload whose checked binding supplied a candidate before lowering the arm body.
-    fn transfer_pattern_payload(&self, pattern: &mut bir::Pattern) {
+    /// Find a single payload whose checked binding supplied a candidate before lowering the arm body.
+    fn pattern_candidate<'pattern>(
+        &self,
+        pattern: &'pattern mut bir::Pattern,
+    ) -> Option<&'pattern mut bir::PatternBinding> {
         let fields = match pattern {
             bir::Pattern::Result { fields, .. } | bir::Pattern::Enum { fields, .. } => fields,
-            _ => return,
+            _ => return None,
         };
         if let [bir::Pattern::Var(binding)] = fields.as_mut_slice()
             && self.patterns.contains(&binding.local)
         {
-            binding.fact = bir::OwnershipFact::Move;
-            binding.last_use = true;
+            Some(binding)
+        } else {
+            None
         }
     }
 
@@ -427,23 +465,38 @@ impl Liveness<'_> {
     }
 
     /// Keep an operand's root and the operands of its projection live.
-    fn read_operand(&self, operand: &bir::Operand, live: &mut Live) {
+    fn read_operand(&mut self, operand: &bir::Operand, live: &mut Live) {
         if let bir::Operand::Place(read) = operand {
             self.read_place(&read.place, live);
         }
     }
 
     /// Keep both the reference local and the original owner when reading through a retained alias.
-    fn read_place(&self, place: &bir::Place, live: &mut Live) {
+    fn read_place(&mut self, place: &bir::Place, live: &mut Live) {
         if let Some(local) = place.local_id() {
             live.insert(local);
             live.extend(self.alias_root(local));
+            self.observe_pattern_access(local);
         }
         self.read_projection(place, live);
     }
 
+    /// A read or replacement through the pattern itself follows the moved payload. An access through the
+    /// carrier or another alias still requires the source storage, even if it is dead after the arm.
+    fn observe_pattern_access(&mut self, local: bir::LocalId) {
+        if self.pattern_loans.is_empty() {
+            return;
+        }
+        let alias_root = self.alias_root(local);
+        for loan in &mut self.pattern_loans {
+            if local != loan.binding && (local == loan.carrier || alias_root == Some(loan.carrier)) {
+                loan.carrier_accessed = true;
+            }
+        }
+    }
+
     /// Keep live the operands a projection evaluates. Fields, members, payloads and dereferences add no operands.
-    fn read_projection(&self, place: &bir::Place, live: &mut Live) {
+    fn read_projection(&mut self, place: &bir::Place, live: &mut Live) {
         for element in &place.projection {
             match element {
                 bir::PlaceElem::Index(index) => self.read_operand(index, live),
