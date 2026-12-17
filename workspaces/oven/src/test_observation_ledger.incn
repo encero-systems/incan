@@ -10,10 +10,83 @@ from rust::std::time import Duration, SystemTime
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from files import make_directory, read_bytes, write
-from observation import FileMetadata, FilesystemTime, Observation, ObservationClock, file_metadata, load_ledger, source_reading
+from observation import (
+    FileMetadata, FilesystemTime, Observation, ObservationClock, PassReads, file_metadata, load_ledger,
+    observed_metadata, source_reading,
+)
 from scratch import scratch_directory, wait_past_tick, wait_past_ticks
 from trace_adapter import count_work, finish_counting
 from pub::incan_platform.error_text import io_result
+
+
+pub def test_unproved_source_is_read_once_per_pass() -> Result[None, str]:
+    """
+    Share an edited source's raw and positioned identities, and a directory's listing, within each pass while their
+    stamps remain unproved, and across the ledgers one command opens for a unit.
+    """
+    scratch = scratch_directory()?
+    source = scratch.path().joinpath("source.incn")
+    receipt = scratch.path().joinpath("ledger.crumb")
+    write(source, "def value() -> int:\n    return 14\n")?
+    mut first = load_ledger(receipt)
+    original = first.digest(source)?
+    first.save()?
+
+    write(source, "# edited\ndef value() -> int:\n    return 15\n")?
+    future = SystemTime.now().checked_add(Duration.from_secs(3600)).ok_or("cannot place a future stamp")?
+    file = File.open(source.0).map_err((error) => str(error))?
+    file.set_times(FileTimes.new().set_modified(future)).map_err((error) => str(error))?
+    metadata = observed_metadata(source)?
+    mut edited = load_ledger(receipt)
+    count_work(source.0)
+    raw = edited.digest_observed(source, metadata)?
+    code = edited.code_digest(source)?
+    work = finish_counting()
+    assert raw.digest != original and code != raw.digest and not raw.settled
+    assert edited.hashed == 1, f"edited pass hashed {edited.hashed} times"
+    assert work.reads == 1 and work.hashes == 1
+    edited.save()?
+
+    mut next = load_ledger(receipt)
+    count_work(source.0)
+    assert next.code_digest(source)? == code
+    assert next.digest(source)? == raw.digest
+    observed = next.digest_observed(source, metadata)?
+    next_work = finish_counting()
+    assert observed.digest == raw.digest and not observed.settled
+    assert next.hashed == 1, f"next pass hashed {next.hashed} times"
+    assert next_work.reads == 1 and next_work.hashes == 1
+
+    # A program's key and replay each walk its sources, so a directory with an unproved stamp is asked for twice.
+    folder = scratch.path().joinpath("folder")
+    make_directory(folder)?
+    write(folder.joinpath("module.incn"), "def module() -> int:\n    return 1\n")?
+    held = File.open(folder.0).map_err((error) => str(error))?
+    held.set_times(FileTimes.new().set_modified(future)).map_err((error) => str(error))?
+    for name in ["listing", "relisting"]:
+        mut walked = load_ledger(receipt)
+        for _ in range(2):
+            assert walked.sources(folder, false)? == [folder.joinpath("module.incn").0]
+        assert walked.listed == 1, f"{name} pass listed the folder {walked.listed} times"
+        walked.save()?
+
+    # One command keys a unit and collects its graph through separate ledgers, raw-only ones first; sharing the pass,
+    # they read and hash the unproved source once and list the folder once.
+    command = PassReads()
+    count_work(source.0)
+    mut graph = load_ledger(scratch.path().joinpath("graph.crumb"), raw_only=true)
+    graph.pass_reads = command.clone()
+    assert graph.digest(source)? == raw.digest
+    assert graph.sources(folder, false)? == [folder.joinpath("module.incn").0]
+    mut keyed = load_ledger(receipt)
+    keyed.pass_reads = command
+    assert keyed.code_digest(source)? == code and keyed.digest(source)? == raw.digest
+    assert keyed.sources(folder, false)? == [folder.joinpath("module.incn").0]
+    command_work = finish_counting()
+    assert graph.hashed + keyed.hashed == 1, f"the command hashed {graph.hashed + keyed.hashed} times"
+    assert command_work.reads == 1 and command_work.hashes == 1
+    assert graph.listed + keyed.listed == 1, f"the command listed the folder {graph.listed + keyed.listed} times"
+    return Ok(None)
 
 
 pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
@@ -36,7 +109,7 @@ pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
     assert first.sources(root, true)? == [source.0]
     digest = first.digest(source)?
     code = first.code_digest(source)?
-    assert first.listed == 1 and first.hashed == 2
+    assert first.listed == 1 and first.hashed == 1
     verify_captured_reading(source, text, digest, scratch.path())?
     first.save()?
     encoded = read_bytes(named)?
@@ -168,8 +241,10 @@ def verify_unproved_receipt(source: Path, ledger: Path) -> Result[None, str]:
     first.save()?
     receipt = file_metadata(ledger)?
     assert receipt is not None
-    mut next = load_ledger(ledger)
+    mut next = load_ledger(ledger, raw_only=true)
     assert next.digest(source)? == digest and next.hashed == 1
+    observed = next.digest_observed(source, observed_metadata(source)?)?
+    assert observed.digest == digest and not observed.settled and next.hashed == 1
     next.save()?
     assert file_metadata(ledger)? == receipt
     return Ok(None)

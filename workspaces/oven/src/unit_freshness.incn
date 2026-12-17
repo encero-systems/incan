@@ -220,10 +220,16 @@ pub def unit_key_and_reach(
             return Err(reason)
 
 
-def source_ledger(unit: UnitDescription) -> Ledger:
-    """Open retained observations and prefer the inputs already read and hashed for this activation."""
-    mut project = load_ledger(unit_ledger(unit.project_root, ledger_name(unit)))
+def source_ledger(unit: UnitDescription, raw_only: bool = false) -> Ledger:
+    """
+    Open retained observations and prefer the inputs already read and hashed for this activation. Every ledger opened
+    for the unit shares its pass, so a source whose stamp cannot be proved is read once per command.
+    """
+    mut project = load_ledger(
+        unit_ledger(unit.project_root, ledger_name(unit)), raw_only=raw_only or unit.kind not in ["program", "test"],
+    )
     project.readings = unit.source_readings
+    project.pass_reads = unit.source_pass
     return project
 
 
@@ -273,7 +279,7 @@ def collected_project_modules(unit: UnitDescription, graph: Option[SourceGraph])
 
 pub def collect_program_reach(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[SourceGraph], str]:
     """Collect the ordinary unit-key graph before a standalone program has a recorded capture."""
-    mut project = source_ledger(unit)
+    mut project = source_ledger(unit, raw_only=true)
     compiler = selected_unit_compiler(unit, toolchain, compiler_fingerprint(toolchain)?)?
     graph = source_graph(unit, toolchain, f"{compiler} {description_digest(unit)?}", project)?
     project.save()?
@@ -285,7 +291,7 @@ pub def graph_imports(unit: UnitDescription, toolchain: Toolchain) -> Result[Opt
     The Rust crate requests recorded with the unit's current source graph under the scope `unit_key` reads, when the
     compiler reported them: the requests `--rust-imports` prints for the same files, compiler and description.
     """
-    mut project = source_ledger(unit)
+    mut project = source_ledger(unit, raw_only=true)
     selected_compiler = selected_unit_compiler(unit, toolchain, compiler_fingerprint(toolchain)?)?
     return recorded_imports(unit, f"{selected_compiler} {description_digest(unit)?}", project)
 

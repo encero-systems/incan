@@ -8,16 +8,20 @@ metadata only. A file whose metadata is unchanged keeps its digest without being
 listed; a changed file is a reason to hash its bytes again, and only a different digest changes what a build is keyed
 on.
 
-An editable observation can vouch for later reuse only when a witness from the same filesystem proves that the stamp's
-timestamp tick ended before the file was read or the directory was listed. An unproved editable observation is read
-again. Frozen inputs retain the identity of their admitted generation.
+An editable observation can vouch for reuse across passes only when a witness from the same filesystem proves that
+the stamp's timestamp tick ended before the file was read or the directory was listed. A pass shares its read of each
+observed file generation and its listing of each observed directory generation even if the stamp could not be proved,
+and every ledger a command opens for one unit belongs to the same pass (`PassReads`). Frozen inputs retain the identity
+of their admitted generation.
 
 `FileMetadata` is the one status query every metadata-first check builds on: the ledgers here and request capture
 (`engine_capture`) alike.
 """
 
 from request_environment import temporary_root
+from rust::std::cell import RefCell
 from rust::std::env::consts import OS
+from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
 from rust::std::sync import Arc
 from rust::std::thread import sleep
@@ -429,12 +433,91 @@ model DirectoryEntry:
     directories: list[str]
 
 
+model PassFile:
+    """
+    One file generation a pass read: the stamp it was observed at, the entry the read produced, and the bytes a
+    positioned digest still needs when a proved read did not compute one.
+    """
+
+    stamp: str
+    entry: FileEntry
+    pending_source: Option[Rc[bytes]] = None
+
+
+model PassListing:
+    """One directory generation a pass listed: the stamp it was observed at and the listing it produced."""
+
+    stamp: str
+    entry: DirectoryEntry
+
+
+model PassState:
+    """A pass's file reads and directory listings, by path."""
+
+    files: Dict[str, PassFile] = {}
+    directories: Dict[str, PassListing] = {}
+
+    pub def file(self, path: str, stamp: str) -> Option[PassFile]:
+        """The pass's read of `path` when it read the generation observed at `stamp`."""
+        if path in self.files and self.files[path].stamp == stamp:
+            return Some(self.files[path])
+        return None
+
+    pub def listing(self, path: str, stamp: str) -> Option[DirectoryEntry]:
+        """The pass's listing of `path` when it listed the generation observed at `stamp`."""
+        if path in self.directories and self.directories[path].stamp == stamp:
+            return Some(self.directories[path].entry)
+        return None
+
+    pub def remember_file(mut self, path: str, read: PassFile) -> None:
+        """Keep a read of `path` for the rest of the pass, replacing any read of an earlier generation."""
+        self.files[path] = read
+
+    pub def remember_listing(mut self, path: str, listed: PassListing) -> None:
+        """Keep a listing of `path` for the rest of the pass, replacing any listing of an earlier generation."""
+        self.directories[path] = listed
+
+
+pub model PassReads:
+    """
+    What one pass read and listed, shared by every ledger that holds the same handle; a clone is the same pass.
+
+    A command gives each source ledger it opens its unit's handle (`UnitDescription.source_pass`), so a source whose
+    stamp cannot be proved is read and hashed once per command rather than once per ledger. Nothing here is saved:
+    only each ledger's observations outlive the pass, under their own proof rule.
+    """
+
+    state: Rc[RefCell[PassState]] = Rc.new(RefCell.new(PassState()))
+
+    pub def file(self, path: str, stamp: str) -> Option[PassFile]:
+        """This pass's read of `path` when it read the generation observed at `stamp`."""
+        held = self.state.as_ref().borrow()
+        return held.deref().file(path, stamp)
+
+    pub def listing(self, path: str, stamp: str) -> Option[DirectoryEntry]:
+        """This pass's listing of `path` when it listed the generation observed at `stamp`."""
+        held = self.state.as_ref().borrow()
+        return held.deref().listing(path, stamp)
+
+    pub def remember_file(self, path: str, read: PassFile) -> None:
+        """Share a read with every ledger of the pass."""
+        mut held = self.state.as_ref().borrow_mut()
+        held.deref_mut().remember_file(path, read)
+
+    pub def remember_listing(self, path: str, listed: PassListing) -> None:
+        """Share a listing with every ledger of the pass."""
+        mut held = self.state.as_ref().borrow_mut()
+        held.deref_mut().remember_listing(path, listed)
+
+
 pub model Ledger:
     """The retained observations of one consumer, saved beside it and reconciled by each pass that asks for digests."""
 
     pub location: Path
     # Which files a listing keeps: those whose names end with this, every file when it is empty.
     pub extension: str = ".incn"
+    # A caller that only needs raw digests releases payload bytes as soon as it hashes them.
+    pub raw_only: bool = false
     # A records request already owns these readings and validates their observations before publication.
     pub readings: Option[Rc[Dict[str, SourceReading]]] = None
     # A native preparation can carry its exact named file proofs to the engine capture that consumes it.
@@ -448,13 +531,15 @@ pub model Ledger:
     changed: bool = false
     files: Dict[str, FileEntry] = {}
     directories: Dict[str, DirectoryEntry] = {}
+    # The pass's reads, listings and pending source bytes; ledgers holding the same handle share one pass.
+    pub pass_reads: PassReads = PassReads()
 
     pub def settle_publication(mut self, written: list[tuple[Path, FileMetadata]]) -> None:
         """Put the ledger's read clock past a caller's completed writes before recording their content."""
         self.clock.settle_publication(written)
 
     pub def digest(mut self, path: Path) -> Result[str, str]:
-        """The digest of `path`'s bytes, read only when its metadata differs from the retained observation."""
+        """The digest of `path`'s bytes, reusing a matching retained observation or current pass read."""
         if let Some(captured) = self.captured_source(path.0):
             return Ok(captured.digest)
         metadata = observed_metadata(path)?
@@ -474,45 +559,64 @@ pub model Ledger:
         return None
 
     pub def digest_observed(mut self, path: Path, metadata: FileMetadata) -> Result[FileDigest, str]:
-        """Digest a caller-observed generation using the ledger's clock. The caller rechecks any multi-file proof."""
-        observed = Observation.editable(path, metadata)
-        if path.0 in self.files and self.files[path.0].stamp == observed.stamp:
-            return Ok(FileDigest(metadata=metadata, digest=self.files[path.0].digest, settled=true))
-        trace(f"hashing {path.0}")
-        stamp = observed.retained(self.clock)
-        content = file_digest(path)?
-        self.hashed += 1
-        mut code = ""
-        if path.0 in self.files and self.files[path.0].digest == content:
-            code = self.files[path.0].code
-        self.remember_file(path.0, FileEntry(stamp=stamp, digest=content, code=code))
-        return Ok(FileDigest(metadata=metadata, digest=content, settled=stamp != ""))
+        """Digest a caller-observed generation. The caller rechecks any multi-file proof."""
+        self.reconcile_file(path, metadata, false)?
+        return Ok(FileDigest(
+            metadata=metadata, digest=self.files[path.0].digest, settled=self.files[path.0].stamp != "",
+        ))
 
     pub def code_digest(mut self, path: Path) -> Result[str, str]:
         """
-        The digest of `path`'s text without its comments, every line and column of code kept; read only when its
-        metadata differs from the retained observation or no code digest was retained. A comment edit that moves no
-        code leaves it unchanged.
+        The digest of `path`'s text without its comments, every line and column of code kept. A comment edit that
+        moves no code leaves it unchanged. A raw digest computed in this pass supplies the bytes for positioning.
         """
         if let Some(captured) = self.captured_source(path.0):
             return Ok(captured.code)
-        observed = observe(path)?
-        if path.0 in self.files and self.files[path.0].stamp == observed.stamp and self.files[path.0].code != "":
-            return Ok(self.files[path.0].code)
+        self.reconcile_file(path, observed_metadata(path)?, true)?
+        return Ok(self.files[path.0].code)
+
+    def reconcile_file(mut self, path: Path, metadata: FileMetadata, positioned: bool) -> Result[None, str]:
+        """
+        1. Reuse an observation proved in an earlier pass for the same metadata.
+        2. Reuse this pass's read of the same metadata, made by this ledger or by another ledger of the pass.
+        3. Read and hash when neither can answer, once for the pass. Retain the stamp only if the clock proves it.
+        """
+        observed = Observation.editable(path, metadata)
+        # 1. A proved observation of this generation answers without its bytes.
+        if path.0 in self.files and self.files[path.0].stamp == observed.stamp:
+            if not positioned or self.files[path.0].code != "":
+                return Ok(None)
+        # 2. The pass already read this generation. Bytes held for positioning are released once they are used.
+        if let Some(read) = self.pass_reads.file(path.0, observed.stamp):
+            mut entry = read.entry.clone()
+            if entry.code == "" and path.0 in self.files and self.files[path.0].digest == entry.digest:
+                entry.code = self.files[path.0].code
+            if entry.code == "" and positioned:
+                if let Some(raw) = read.pending_source:
+                    entry.code = positioned_digest(raw.as_ref(), entry.digest)
+                    self.pass_reads.remember_file(path.0, PassFile(stamp=observed.stamp, entry=entry))
+            if not positioned or entry.code != "":
+                self.remember_file(path.0, entry)
+                return Ok(None)
+        # 3. An unproved read of an Incan source computes both digests, so no later ledger of the pass needs its bytes.
+        #    A proved read holds them only until positioning uses them.
         trace(f"hashing {path.0}")
         stamp = observed.retained(self.clock)
         raw = read_file_bytes(path)?
-        clock = begin()
-        content = hexlify(sha256.digest(raw))
-        record(Operation.FileHash, path.0, clock, len(raw))
-        mut code = content.clone()
-        match raw.decode("utf-8", "strict"):
-            Ok(text) => code = source_reading(text, content).positioned_digest
-            # Bytes that are not text have no positioned reading; their content digest names them instead.
-            Err(_) => pass
+        content = hash_file_bytes(path, raw)
+        mut code = ""
+        if path.0 in self.files and self.files[path.0].digest == content:
+            code = self.files[path.0].code
+        if code == "" and (positioned or (stamp == "" and path.0.endswith(".incn"))):
+            code = positioned_digest(raw, content)
+        entry = FileEntry(stamp=stamp, digest=content, code=code)
+        mut pending: Option[Rc[bytes]] = None
+        if code == "" and not self.raw_only:
+            pending = Some(Rc.new(raw))
+        self.pass_reads.remember_file(path.0, PassFile(stamp=observed.stamp, entry=entry, pending_source=pending))
         self.hashed += 1
-        self.remember_file(path.0, FileEntry(stamp=stamp, digest=content, code=code))
-        return Ok(code)
+        self.remember_file(path.0, entry)
+        return Ok(None)
 
     def captured_source(mut self, path: str) -> Option[FileEntry]:
         """Carry a proved capture's two digests into the ledger without keeping its source text."""
@@ -558,16 +662,20 @@ pub model Ledger:
 
     def listing(mut self, directory: Path) -> Result[DirectoryEntry, str]:
         """
-        A directory's file and directory names, reused only while its proven stamp matches.
+        A directory's file and directory names, reused while its proven stamp matches or this pass listed the same
+        generation.
 
-        1. An unchanged directory keeps the listing it was retained with.
+        1. An unchanged directory keeps the listing it was retained with, or the one this pass took of it.
         2. A changed one is listed for file and candidate directory names. Boundary checks happen while walking.
-        3. The new listing is retained.
+        3. The new listing is retained and shared with the pass; one whose stamp could not be proved is saved unproved.
         """
-        # 1. A directory whose metadata is as recorded is not listed again.
+        # 1. A directory whose metadata is as recorded, or as this pass listed it, is not listed again.
         observed = observe(directory)?
         if directory.0 in self.directories and self.directories[directory.0].stamp == observed.stamp:
             return Ok(self.directories[directory.0])
+        if let Some(listed) = self.pass_reads.listing(directory.0, observed.stamp):
+            self.remember_directory(directory.0, listed)
+            return Ok(listed)
         # 2. Sample the clock before taking a new listing.
         stamp = observed.retained(self.clock)
         found = children(directory, self.extension, include_nested=true)?
@@ -575,10 +683,15 @@ pub model Ledger:
         entry = DirectoryEntry(stamp=stamp, files=found.files, directories=found.directories)
         trace(f"listing {directory.0}")
         self.listed += 1
-        if directory.0 not in self.directories or self.directories[directory.0] != entry:
-            self.directories[directory.0] = entry
-            self.changed = true
+        self.pass_reads.remember_listing(directory.0, PassListing(stamp=observed.stamp, entry=entry))
+        self.remember_directory(directory.0, entry)
         return Ok(entry)
+
+    def remember_directory(mut self, path: str, entry: DirectoryEntry) -> None:
+        """Retain a directory's listing and leave an identical one out of the next write."""
+        if path not in self.directories or self.directories[path] != entry:
+            self.directories[path] = entry
+            self.changed = true
 
     pub def read(mut self) -> Result[None, str]:
         """
@@ -732,10 +845,22 @@ def read_digest(value: Value, optional: bool) -> Result[str, str]:
 pub def file_digest(path: Path) -> Result[str, str]:
     """Hash exact bytes, preserving read failures rather than treating them as unchanged inputs."""
     content = read_file_bytes(path)?
+    return Ok(hash_file_bytes(path, content))
+
+
+def hash_file_bytes(path: Path, content: Borrowed[bytes]) -> str:
+    """Hash bytes already read and attribute the hash to their file."""
     clock = begin()
     result = hexlify(sha256.digest(content))
     record(Operation.FileHash, path.0, clock, len(content))
-    return Ok(result)
+    return result
+
+
+def positioned_digest(raw: Borrowed[bytes], content: str) -> str:
+    """Project positioned source from the read, using the raw digest for bytes that are not UTF-8."""
+    match raw.decode("utf-8", "strict"):
+        Ok(text) => return source_reading(text, content).positioned_digest
+        Err(_) => return content
 
 
 def read_file_bytes(path: Path) -> Result[bytes, str]:
@@ -935,9 +1060,9 @@ pub def settled_since(newest: int, settle: int) -> bool:
         Err(_) => return false
 
 
-pub def load_ledger(location: Path, extension: str = ".incn") -> Ledger:
-    """The ledger saved at `location`; a missing or unreadable one is an empty ledger, since it only saves work."""
-    empty = Ledger(location=location, extension=extension)
+pub def load_ledger(location: Path, extension: str = ".incn", raw_only: bool = false) -> Ledger:
+    """Open saved observations, or start empty. A raw-only pass releases payload bytes as soon as it hashes them."""
+    empty = Ledger(location=location, extension=extension, raw_only=raw_only)
     if not location.is_file():
         return empty
     mut loaded = empty.clone()
