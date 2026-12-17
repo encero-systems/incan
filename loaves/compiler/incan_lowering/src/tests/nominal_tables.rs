@@ -17,6 +17,7 @@ use super::carrier_identities::option_carrier;
 
 fn model(name: &str, offset: usize) -> NominalDeclaration {
     NominalDeclaration {
+        error_diagnostic: None,
         linked_layout_witness: None,
         record_package_identity: None,
         record_identity_absence: None,

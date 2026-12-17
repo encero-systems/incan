@@ -118,6 +118,7 @@ impl TypeChecker {
         let symbol_id = self.symbols.define(Symbol {
             name: model.name.clone(),
             kind: SymbolKind::Type(TypeInfo::Model(ModelInfo {
+                error_path: model.error_case.as_ref().map(|case| case.path.clone()),
                 type_params: model.type_params.iter().map(|tp| tp.name.clone()).collect(),
                 traits: model.traits.iter().map(|t| t.node.name.clone()).collect(),
                 trait_adoptions,

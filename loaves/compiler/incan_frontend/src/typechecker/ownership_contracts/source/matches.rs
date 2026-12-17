@@ -563,7 +563,7 @@ impl Builder<'_> {
                     }
                     Ok(incoming)
                 } else {
-                    self.arm_binding(pattern, false, false, incoming)
+                    self.match_reference_pattern(pattern, *payload, path.through.as_slice(), arm, incoming)
                 }
             }
             MatchSource::Aggregate(path, payload) => {
@@ -571,25 +571,39 @@ impl Builder<'_> {
                     span: pattern.span,
                     reason: "aggregate match payload has no retained source loan".into(),
                 })?;
-                self.match_reference_pattern(pattern, *payload, &[loan], incoming)
+                self.match_reference_pattern(pattern, *payload, &[loan], arm, incoming)
             }
-            MatchSource::Native(loans, payload) => self.match_reference_pattern(pattern, *payload, loans, incoming),
+            MatchSource::Native(loans, payload) => {
+                self.match_reference_pattern(pattern, *payload, loans, arm, incoming)
+            }
         }
     }
 
-    /// Register an arm of a carrier whose payload physically stores the source references.
+    /// Project the returned payload, keeping its source loans through later uses of each bound component.
+    /// The caller has no direct storage path into the owner of the returned reference.
     fn match_reference_pattern(
         &mut self,
         pattern: &Spanned<Pattern>,
         payload: usize,
         loans: &[LoanId],
+        arm: &mut PatternArm,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        let incoming = self.arm_binding(pattern, false, false, incoming)?;
         if let Some((name, span)) = super::super::builtins::carried_view_binding(pattern, payload) {
+            let incoming = self.arm_binding(pattern, false, false, incoming)?;
             self.native_arm_binding(name, span, loans)?;
+            return Ok(incoming);
         }
-        Ok(incoming)
+        let Some(pattern) = super::super::builtins::carried_view_pattern(pattern, payload) else {
+            return self.arm_binding(pattern, false, false, incoming);
+        };
+        let source = PatternProjection {
+            place: None,
+            loans,
+            in_place: false,
+        };
+        let incoming = self.project_pattern(pattern, source, !self.loops.is_empty(), arm, incoming)?;
+        self.bind_pattern_dependencies(arm, incoming)
     }
 
     /// A carried view's body returns the variant holding the view (`Ok` or `Some`, or `Err` for a view carried in the
@@ -1111,9 +1125,8 @@ impl Builder<'_> {
 
     /// Register checked pattern locals as fresh owners after the subject's transfer has been checked. Source enum
     /// constructors use their canonical variant identity, including through imports and aliases; their spelling
-    /// grants no authority. Binding identities and permissions still come from pattern checking. Carrier views
-    /// retain their separate alias/dependency path and flat payload patterns until nested dependency projection is
-    /// available; unsupported patterns never receive guessed access facts.
+    /// grants no authority. Binding identities and permissions still come from pattern checking. Carrier arms
+    /// that do not match the retained slot use only the independent access the checker can prove.
     fn arm_binding(
         &mut self,
         pattern: &Spanned<Pattern>,
@@ -1147,11 +1160,21 @@ impl Builder<'_> {
                 Ok(incoming)
             }
             Pattern::Constructor(name, arguments) => {
-                let checked_variant = self
-                    .checker
-                    .type_info
+                let facts = &self.checker.type_info;
+                let checked_case = name.node.contains("::")
+                    && facts
+                        .expr_type(crate::error_projection::case_pattern_member_site(
+                            pattern.span,
+                            name.span,
+                        ))
+                        .is_some()
+                    && facts
+                        .resolved_identity(name.span)
+                        .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Model);
+                let checked_variant = facts
                     .resolved_identity(name.span)
-                    .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Variant);
+                    .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Variant)
+                    || checked_case;
                 if checked_variant && !independent {
                     return Err(unsupported());
                 }

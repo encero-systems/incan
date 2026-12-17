@@ -285,7 +285,10 @@ impl CheckedInputBody<'_> {
         &self,
         expression: &Spanned<Expr>,
     ) -> Result<Option<(flow::Place, Option<flow::LoanId>)>, &'static str> {
-        if self.facts.immutable_ownership_value(expression) {
+        if self.facts.immutable_ownership_value(expression)
+            || self.facts.is_checked_diagnostic_getter(expression.span)
+            || self.facts.checked_module_field_construction(expression.span).is_some()
+        {
             return Ok(None);
         }
         if super::super::source::call_results::call_result_projection(self.facts, expression).is_some() {

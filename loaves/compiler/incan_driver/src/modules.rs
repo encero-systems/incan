@@ -371,7 +371,9 @@ fn collect_file(
             .parse_source_unprojected(file_path_obj, &source, true)
             .and_then(|unprojected| {
                 let gated = incan_frontend::library_exports::gated_public_exports(&unprojected, &path_segments);
-                session.project_parsed_program(unprojected).map(|ast| (ast, gated))
+                session
+                    .project_parsed_program(unprojected, file_path_obj)
+                    .map(|ast| (ast, gated))
             }) {
             Ok((a, gated)) => {
                 // Surface non-fatal parser warnings immediately, so they reach the user whichever command ran. They

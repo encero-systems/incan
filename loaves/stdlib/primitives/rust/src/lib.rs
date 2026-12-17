@@ -14,6 +14,7 @@ pub mod callable;
 pub mod channel;
 pub mod collections;
 pub mod crumb;
+pub mod error_diagnostics;
 pub mod errors;
 pub mod file;
 pub mod frozen;

@@ -35,7 +35,7 @@ pub use nominal::{
     carrier_position, describe_nominals, is_carrier_index, resolve_nominals, unit_nominals, unresolved_nominal,
 };
 pub use plan::{
-    AttributeArgument, AttributeValue, Carrier, EnumDeclaration, EnumVariant, ExternalFunction,
+    AttributeArgument, AttributeValue, Carrier, EnumDeclaration, EnumVariant, ErrorDiagnosticLayout, ExternalFunction,
     FallibleIteratorMethods, Function, FunctionSlot, GenericEnumDeclaration, GenericEnumVariant, GenericLayoutField,
     GenericLayoutType, GenericLoan, GenericModelDeclaration, IteratorMethods, ModelDeclaration, NativeAttribute,
     NativeTraitAdoption, NativeTraitMethod, OpenBound, OpenOwner, OpenParameter, OpenTrait, OpenTraitField,

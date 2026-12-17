@@ -295,6 +295,9 @@ fn lower_delegated_call(
     let Some(path) = delegation.rust_path() else {
         return Err("the standard library call target has no checked native identity".into());
     };
+    if path == incan_lang::lang::stdlib::diagnostics::FORMAT_ERROR && result == PlanType::String {
+        return crate::error_messages::lower_format_error(builder, parameters, operands, type_arguments, output, span);
+    }
     if let PlanType::Future(outputs) = &result {
         let [output_type] = outputs.as_slice() else {
             return Err("the standard library future requires exactly one output type".into());

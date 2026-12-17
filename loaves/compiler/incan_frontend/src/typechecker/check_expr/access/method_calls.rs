@@ -832,6 +832,10 @@ impl TypeChecker {
             return result;
         }
 
+        if let Some(result) = self.resolve_authored_error_member(call, base_ty, receiver_surface) {
+            return result;
+        }
+
         if let Some(result) = self.resolve_generated_stored_method(call, base_ty, receiver_surface) {
             return result;
         }

@@ -130,6 +130,20 @@ impl BodyIrModule {
         if !Self::nominal_trait_adoptions_are_well_formed(declaration) {
             return false;
         }
+        if declaration.error_diagnostic.as_ref().is_some_and(|diagnostic| {
+            let fields = &diagnostic.upstream_fields;
+            let message = &diagnostic.message;
+            declaration.canonical.kind != SemanticSourceTargetKind::Model
+                || declaration.argument_model_signature.is_some()
+                || message.kind != SemanticSourceTargetKind::Method
+                || message.namespace != SymbolNamespace::Member
+                || message.origin != declaration.canonical.origin
+                || !declares_member(&declaration.canonical, message)
+                || !fields.iter().all(|field| declaration.field_identities.contains(field))
+                || fields.iter().collect::<BTreeSet<_>>().len() != fields.len()
+        }) {
+            return false;
+        }
         if let Some(signature) = &declaration.argument_model_signature {
             return Self::argument_model_layout_matches(declaration, signature);
         }

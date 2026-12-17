@@ -160,6 +160,7 @@ impl ReservedNameWalk {
                 self.methods(&newtype.methods);
                 self.leave_scope();
             }
+            Declaration::Error(error) => self.error_declaration(error, span),
             Declaration::Enum(enum_decl) => {
                 self.check(&enum_decl.name, "enum", span);
                 self.enter_scope();
@@ -191,6 +192,31 @@ impl ReservedNameWalk {
             // A vocabulary block is desugared before the checker runs, and a docstring binds nothing.
             Declaration::VocabBlock(_) | Declaration::Docstring(_) => {}
         }
+    }
+
+    /// Check error family names and their authored members in the scopes the source declares.
+    fn error_declaration(&mut self, error: &crate::ast::ErrorDecl, span: Span) {
+        use crate::ast::{ErrorDefinition, ErrorMemberDecl};
+
+        self.check(&error.name, "error family", span);
+        self.enter_scope();
+        self.type_params(&error.type_params);
+        if let ErrorDefinition::Family { members, methods, .. } = &error.definition {
+            for member in members {
+                match &member.node {
+                    ErrorMemberDecl::Case(case) => {
+                        self.check(&case.name, "error case", member.span);
+                        self.enter_scope();
+                        self.fields(&case.fields);
+                        self.leave_scope();
+                    }
+                    ErrorMemberDecl::Alias(alias) => self.check(&alias.name, "error case alias", member.span),
+                    ErrorMemberDecl::Nested(nested) => self.error_declaration(nested, member.span),
+                }
+            }
+            self.methods(methods);
+        }
+        self.leave_scope();
     }
 
     /// Walk each field name of a model or class and its default value.

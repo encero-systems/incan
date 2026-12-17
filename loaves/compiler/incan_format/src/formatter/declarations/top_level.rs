@@ -92,6 +92,7 @@ impl Formatter {
             Declaration::TypeAlias(alias) => self.format_type_alias(alias),
             Declaration::Newtype(nt) => self.format_newtype(nt),
             Declaration::Enum(en) => self.format_enum(en),
+            Declaration::Error(error) => self.format_error_family(error, true),
             Declaration::Function(func) => self.format_function(func),
             Declaration::TestModule(test_module) => self.format_test_module(test_module),
             Declaration::VocabBlock(vocab_block) => self.format_vocab_declaration(vocab_block),

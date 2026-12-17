@@ -162,6 +162,7 @@ impl CheckedExportReplay {
                 ExportIdentityKind::TypeAlias,
                 CheckedExportKind::TypeAlias(CheckedTypeAliasExport {
                     name: value.name.clone(),
+                    is_error_case: value.is_error_case,
                     type_params: type_params(&value.type_params),
                     target: resolved_type_from_manifest_type_ref(&value.target),
                 }),
@@ -184,6 +185,7 @@ fn append_nominal_replay_shapes(
             ExportIdentityKind::Model,
             CheckedExportKind::Model(CheckedModelExport {
                 name: value.name.clone(),
+                error_path: value.error_path.clone(),
                 type_params: type_params(&value.type_params),
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),

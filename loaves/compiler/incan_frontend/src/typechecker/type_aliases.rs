@@ -1,10 +1,10 @@
 //! Type alias registration and expansion, and public-library nominal canonicalization.
 
 use super::{
-    CallableParam, CanonicalSymbolId, Declaration, HashSet, PUBLIC_LIBRARY_NAMESPACE, ResolvedType, Spanned, Type,
-    TypeAliasDecl, TypeAliasTarget, TypeChecker, UNION_TYPE_NAME, canonical_public_library_type_name,
-    render_resolved_type_as_rust_arg, split_canonical_public_library_type_name, substitute_resolved_type,
-    type_param_subst_map, union_ty,
+    CallableParam, CanonicalSymbolId, Declaration, HashSet, PUBLIC_LIBRARY_NAMESPACE, ResolvedType, Spanned,
+    SymbolKind, Type, TypeAliasDecl, TypeAliasTarget, TypeChecker, TypeInfo, UNION_TYPE_NAME,
+    canonical_public_library_type_name, render_resolved_type_as_rust_arg, split_canonical_public_library_type_name,
+    substitute_resolved_type, type_param_subst_map, union_ty,
 };
 
 impl TypeChecker {
@@ -23,6 +23,85 @@ impl TypeChecker {
             }
         }
         names
+    }
+
+    /// Select a qualified error type only through its bound error namespace. The exact leaf role distinguishes
+    /// compiler-projected cases and nested families from an ordinary dotted binding with the same spelling.
+    pub(super) fn qualified_error_alias(&self, segments: &[String]) -> Option<(String, &TypeAliasTarget)> {
+        let [head, _member, ..] = segments else {
+            return None;
+        };
+        let root = self.lookup_symbol(head)?;
+        if !matches!(root.kind, SymbolKind::Type(TypeInfo::TypeAlias))
+            || self.type_aliases.get(head)?.error_role != Some(crate::ast::ErrorAliasRole::Family)
+        {
+            return None;
+        }
+        let name = segments.join(".");
+        let alias = self.type_aliases.get(&name)?;
+        alias.error_role?;
+        Some((name, alias))
+    }
+
+    /// Identify an imported payload only when its admitted declaration carries the checked case path.
+    pub(super) fn imported_error_case_identity(&self, name: &str) -> Option<CanonicalSymbolId> {
+        let binding = self.public_library_type_identities.get(name)?;
+        let identity = binding.canonical.as_ref()?;
+        let key = crate::library_manifest::declaration_key(identity, None)?;
+        let declaration = self.loaves.scoped_declaration(&binding.dependency_key, &key).ok()??;
+        let crate::api_metadata::ApiDeclaration::Model(model) = declaration.as_ref() else {
+            return None;
+        };
+        (!model.error_path.is_empty()).then(|| identity.clone())
+    }
+
+    /// Identify a closed carrier whose alternatives all supply the authored case message contract.
+    pub(crate) fn is_authored_error_union(&self, ty: &ResolvedType) -> bool {
+        ty.union_members().is_some_and(|members| {
+            !members.is_empty() && members.iter().all(|member| self.is_authored_error_case(member))
+        })
+    }
+
+    /// Identify an exact authored error case locally or through admitted Loaf metadata.
+    pub(crate) fn is_authored_error_case(&self, ty: &ResolvedType) -> bool {
+        let (ResolvedType::Named(name) | ResolvedType::Generic(name, _)) = ty else {
+            return false;
+        };
+        matches!(self.lookup_semantic_type_info(name), Some(TypeInfo::Model(model)) if model.error_path.is_some())
+            || self.imported_error_case_identity(name).is_some()
+    }
+
+    /// Admit defining cases and concrete legacy Error adopters. A payload's shape or a similarly named method
+    /// does not grant the common Error contract to an arbitrary type.
+    pub(super) fn check_error_set_members(&mut self, ty: &ResolvedType, span: crate::ast::Span) {
+        use incan_lang::lang::traits::{self, TraitId};
+
+        let members = ty.union_members().unwrap_or_else(|| std::slice::from_ref(ty));
+        for member in members {
+            let admitted = match member {
+                ResolvedType::Named(name) | ResolvedType::Generic(name, _) => {
+                    let owner = self.lookup_semantic_type_info(name);
+                    self.constructor_surface_type(name)
+                        == Some(incan_lang::lang::surface::types::SurfaceTypeId::ValidationError)
+                        || matches!(owner, Some(TypeInfo::Model(model)) if model.error_path.is_some())
+                        || matches!(
+                            owner,
+                            Some(TypeInfo::Model(_) | TypeInfo::Class(_) | TypeInfo::Enum(_) | TypeInfo::Newtype(_))
+                        ) && self.type_implements_trait(name, traits::as_str(TraitId::Error))
+                }
+                ResolvedType::Unknown => continue,
+                _ => false,
+            };
+            if !admitted {
+                self.errors.push(crate::diagnostics::CompileError::type_error(
+                    format!(
+                        "'{}' does not name a concrete error case or Error adopter",
+                        self.diagnostic_type(member)
+                    ),
+                    span,
+                ));
+            }
+        }
     }
 
     /// Retain the authored annotation only when some leaf or constructor names a transparent type alias.
@@ -78,6 +157,7 @@ impl TypeChecker {
         self.type_aliases.insert(
             alias.name.clone(),
             TypeAliasTarget {
+                error_role: alias.error_role,
                 type_params,
                 target,
                 nominal_identities,

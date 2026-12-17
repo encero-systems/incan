@@ -593,15 +593,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             result_error_type(&operand_result_type),
             result_error_type(&self.owner_return_type),
         ) {
-            (Some(source_error_type), Some(destination_error_type)) if source_error_type == destination_error_type => {
-                bir::TryErrorRouting::SameType {
-                    error_type: source_error_type.clone(),
-                }
-            }
-            (Some(source_error_type), Some(destination_error_type)) => bir::TryErrorRouting::ConversionRequired {
-                source_error_type: source_error_type.clone(),
-                destination_error_type: destination_error_type.clone(),
-            },
+            (Some(source_error_type), Some(destination_error_type)) => self
+                .type_info
+                .checked_try_error_routing(source_error_type, destination_error_type),
             _ => bir::TryErrorRouting::Unresolved,
         };
         // The checked Result already fixes the success type, including when the outer expression has no separate type

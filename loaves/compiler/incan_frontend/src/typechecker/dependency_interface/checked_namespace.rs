@@ -373,6 +373,7 @@ impl CheckedNamespaceInterface {
         let mut symbols = HashMap::new();
         let mut reexports = HashMap::new();
         let mut registry_consts = HashMap::new();
+        let mut error_aliases = HashMap::new();
         let mut symbol_rows = Vec::new();
         let keys = declaration_identity_keys(&self.api.declarations);
         let mut overload_sets = self.overload_sets(&mut converter, &foreign_aliases, &keys)?;
@@ -422,6 +423,27 @@ impl CheckedNamespaceInterface {
                 continue;
             };
             converter.remap_checked_namespace_aliases(&mut kind, &self.nominal_scope, &foreign_aliases);
+            if let crate::api_metadata::ApiDeclaration::TypeAlias(alias) = declaration
+                && let Some(is_case) = alias.type_alias.is_error_case
+            {
+                let mut target =
+                    crate::library_manifest::resolved_type_from_manifest_type_ref(&alias.type_alias.target);
+                TypeChecker::remap_checked_namespace_target(&mut target, &self.nominal_scope, &foreign_aliases);
+                error_aliases.insert(
+                    name.to_owned(),
+                    crate::typechecker::TypeAliasTarget {
+                        error_role: Some(crate::ast::ErrorAliasRole::from_is_case(is_case)),
+                        type_params: alias
+                            .type_alias
+                            .type_params
+                            .iter()
+                            .map(|param| param.name.clone())
+                            .collect(),
+                        target,
+                        nominal_identities: Default::default(),
+                    },
+                );
+            }
             if let Some(members) = self.members.get(name) {
                 members.restore(&mut kind, declaration);
             }
@@ -446,13 +468,14 @@ impl CheckedNamespaceInterface {
         let (transitive_public_types, transitive_public_traits) = provider_transitive_semantics(&symbols, &identities);
         let symbols = Arc::new(symbols);
         let identities = Arc::new(identities);
+        let error_aliases = Arc::new(error_aliases);
         let interface = ModuleDependencyInterface {
             module_name: self.module_name.clone(),
             module_path: self.module_path.clone(),
             public_only: true,
             exports: Arc::from(exports),
             member_symbols: Arc::clone(&symbols),
-            member_type_aliases: Arc::default(),
+            member_type_aliases: Arc::clone(&error_aliases),
             registry_definitions: None,
             registry_consts: Arc::new(registry_consts),
             const_witnesses: Arc::default(),
@@ -464,7 +487,7 @@ impl CheckedNamespaceInterface {
             ),
             member_partial_projections: Arc::default(),
             direct_member_symbols: symbols,
-            direct_member_type_aliases: Arc::default(),
+            direct_member_type_aliases: error_aliases,
             direct_member_identities: identities,
             nominal_type_param_bounds: std::mem::take(&mut converter.nominal_type_param_bounds),
             declaration_nominal_scopes: Arc::new(std::mem::take(&mut converter.declaration_nominal_scopes)),

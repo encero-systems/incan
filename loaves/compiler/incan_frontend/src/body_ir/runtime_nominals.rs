@@ -202,6 +202,7 @@ fn nominal(type_info: &TypeCheckInfo, name: &str) -> Option<bir::NominalDeclarat
         Vec::new()
     };
     Some(bir::NominalDeclaration {
+        error_diagnostic: None,
         linked_layout_witness: None,
         record_package_identity: None,
         record_identity_absence: None,

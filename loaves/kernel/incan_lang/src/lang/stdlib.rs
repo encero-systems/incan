@@ -54,6 +54,41 @@ pub const STDLIB_DATA: &str = "data";
 /// `std.reflection` module name.
 pub const STDLIB_REFLECTION: &str = "reflection";
 
+/// The module that publishes the shared diagnostic readers.
+pub const STDLIB_DIAGNOSTICS: &str = "diagnostics";
+
+/// Checker-selected members of the common Error interface that lend its diagnostic graph.
+pub mod diagnostics {
+    /// Borrow the complete diagnostic report.
+    pub const DIAGNOSTICS: &str = "diagnostics";
+    /// Borrow just the direct upstream relationships.
+    pub const CAUSED_BY: &str = "caused_by";
+    /// The standard report carrier.
+    pub const REPORT: &str = "DiagnosticReport";
+    /// The standard direct-cause cursor.
+    pub const CAUSE_VIEW: &str = "CauseView";
+    /// Exact native identity re-exported as the standard formatter.
+    pub const FORMAT_ERROR: &str = "incan_std_primitives::error_diagnostics::format_error";
+    /// Shared formatter for a borrowed homogeneous group.
+    pub const FORMAT_ERROR_LIST: &str = "incan_std_primitives::error_diagnostics::format_error_list";
+    /// Create a formatted group header when the tuple supplies its size statically.
+    pub const FORMAT_GROUP_HEADER: &str = "incan_std_primitives::error_diagnostics::format_group_header";
+    /// Append the graph of one borrowed error to the formatted group.
+    pub const FORMAT_GROUP_MEMBER: &str = "incan_std_primitives::error_diagnostics::format_group_member";
+
+    /// The standard native readers whose source spelling is a read-only property.
+    pub fn is_native_property(owner: &str, member: &str) -> bool {
+        matches!(
+            (owner, member),
+            ("incan_std_primitives::error_diagnostics::DiagnosticReport", "root")
+                | (
+                    "incan_std_primitives::error_diagnostics::DiagnosticNode",
+                    "message" | "upstream"
+                )
+        )
+    }
+}
+
 /// Owning Loaf of the primitive reflection protocols and carriers.
 pub const STDLIB_PRIMITIVES_LOAF: &str = "std/primitives";
 
@@ -224,6 +259,19 @@ pub const DIVERGING_RUST_ERROR_HELPERS: &[&str] = &[
 pub const STDLIB_BUILTINS: &str = "builtins";
 /// `std.json` module name.
 pub const STDLIB_JSON: &str = "json";
+/// Compiler-owned registration in the standard JSON decode error family.
+pub mod json_diagnostics {
+    /// The standard typed decode error family.
+    pub const DECODE_ERROR: &str = "JsonDecodeError";
+    /// The unit case whose native error occurrence owns the registered members.
+    pub const MULTIPLE: &str = "Multiple";
+    /// Reserved private layout slot for the registered failures.
+    pub const MEMBERS_FIELD: &str = "__incan_diagnostic_members";
+    /// Private source trait that authorizes the decoder's registration factory.
+    pub const REGISTER_TRAIT: &str = "_RegisterDecodeFailures";
+    /// Move the finished typed member list to its owning case.
+    pub const RETAIN_METHOD: &str = "retain";
+}
 /// `std.result` module name.
 pub const STDLIB_RESULT: &str = "result";
 /// `std.serde` module name.

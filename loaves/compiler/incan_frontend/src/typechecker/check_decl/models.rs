@@ -153,10 +153,46 @@ impl TypeChecker {
         self.symbols.resume_scope(scope);
         self.check_model_members(model, index, program);
         self.continue_declaration_owner(index, |checker| {
+            checker.check_error_diagnostic(model);
             checker.complete_model_declaration(model, has_validate);
             checker.symbols.exit_scope();
             checker.record_declared_display_route(&model.name, span);
         });
+    }
+
+    /// Check the authored upstream relationships against the case's retained field layout and error types.
+    fn check_error_diagnostic(&mut self, model: &ModelDecl) {
+        let Some(case) = &model.error_case else { return };
+        let mut selected = HashSet::new();
+        for cause in &case.causes {
+            let field = match &cause.node {
+                crate::ast::Expr::Ident(name) => self.lookup_semantic_type_info(&model.name).and_then(|owner| {
+                    let TypeInfo::Model(owner) = owner else { return None };
+                    let field = owner.fields.get(name)?;
+                    Some((field.identity.clone()?, field.ty.clone()))
+                }),
+                _ => None,
+            };
+            let Some((identity, ty)) = field else {
+                self.errors.push(CompileError::type_error(
+                    "An upstream relationship must name a field of this error case".into(),
+                    cause.span,
+                ));
+                continue;
+            };
+            if !selected.insert(identity.clone()) {
+                self.errors.push(CompileError::type_error(
+                    format!(
+                        "Field '{}' already supplies an upstream relationship",
+                        identity.declaration_name
+                    ),
+                    cause.span,
+                ));
+                continue;
+            }
+            self.check_error_set_members(ty.option_inner_type().unwrap_or(&ty), cause.span);
+            self.type_info.record_resolved_identity(cause.span, identity);
+        }
     }
 
     /// Check each model member in source order against the same prepared nominal scope used by its declaration.

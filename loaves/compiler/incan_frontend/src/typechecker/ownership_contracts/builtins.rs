@@ -157,6 +157,15 @@ pub(crate) fn variant_carries_view(variant: ConstructorId, payload: usize) -> bo
 /// `Err(name)` for payload `1`. In a match on a carried view's call, that arm receives the view; the checker's source
 /// flow and Body IR both select it here.
 pub(crate) fn carried_view_binding(pattern: &Spanned<Pattern>, payload: usize) -> Option<(&str, Span)> {
+    let payload = carried_view_pattern(pattern, payload)?;
+    match &payload.node {
+        Pattern::Binding(binding) | Pattern::MutBinding(binding) => Some((binding.as_str(), payload.span)),
+        _ => None,
+    }
+}
+
+/// The subpattern that matches the returned view, selected by the checked carrier slot.
+pub(super) fn carried_view_pattern(pattern: &Spanned<Pattern>, payload: usize) -> Option<&Spanned<Pattern>> {
     let Pattern::Constructor(name, arguments) = &pattern.node else {
         return None;
     };
@@ -166,10 +175,7 @@ pub(crate) fn carried_view_binding(pattern: &Spanned<Pattern>, payload: usize) -
     let [PatternArg::Positional(payload)] = arguments.as_slice() else {
         return None;
     };
-    match &payload.node {
-        Pattern::Binding(binding) | Pattern::MutBinding(binding) => Some((binding.as_str(), payload.span)),
-        _ => None,
-    }
+    Some(payload)
 }
 
 /// Whether a method call is a supported builtin place operation, and whether it changes its receiver in place:

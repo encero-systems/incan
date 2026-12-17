@@ -43,6 +43,9 @@ pub struct ClassInfo {
 /// Model information
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ModelInfo {
+    /// The authored namespace of a defining error case, when this is its compiler-owned payload model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_path: Option<Vec<String>>,
     pub type_params: Vec<String>,
     pub traits: Vec<String>,
     pub trait_adoptions: Vec<TypeBoundInfo>,

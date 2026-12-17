@@ -541,6 +541,7 @@ pub(crate) fn function_export_from_checked(
 pub(super) fn type_alias_export_from_checked(export: &CheckedTypeAliasExport) -> TypeAliasExport {
     TypeAliasExport {
         name: export.name.clone(),
+        is_error_case: export.is_error_case,
         type_params: export.type_params.iter().map(type_param_from_checked).collect(),
         target: type_ref_from_resolved(&export.target),
     }
@@ -550,6 +551,7 @@ pub(super) fn type_alias_export_from_checked(export: &CheckedTypeAliasExport) ->
 pub(super) fn model_export_from_checked(package_name: &str, export: &CheckedModelExport) -> ModelExport {
     ModelExport {
         name: export.name.clone(),
+        error_path: export.error_path.clone(),
         type_params: export.type_params.iter().map(type_param_from_checked).collect(),
         traits: export.traits.clone(),
         trait_adoptions: export.trait_adoptions.iter().map(type_bound_from_checked).collect(),

@@ -172,8 +172,11 @@ impl TypeChecker {
         }
         self.remap_symbol_kind_through_declaring_module(library, manifest, canonical.as_ref(), &mut kind);
         self.remap_symbol_kind_with_import_aliases(&mut kind, &remapping);
-        if let Some((_, target)) = &mut type_alias {
+        if let Some((_, target, role)) = &mut type_alias {
             Self::remap_resolved_type_with_import_aliases(target, &remapping);
+            if let Some(identity) = canonical.as_ref() {
+                *role = self.published_error_alias_role(library, identity);
+            }
         }
         // A partial's target is spelled as its declaring module spells it, like the member's own signature above.
         let projection_remapping =
@@ -382,11 +385,11 @@ impl TypeChecker {
         manifest: &LibraryManifest,
         source_module_path: &[String],
         declaration: &ApiDeclaration,
-    ) -> Option<(Vec<TypeParamExport>, ResolvedType)> {
+    ) -> Option<(Vec<TypeParamExport>, ResolvedType, Option<crate::ast::ErrorAliasRole>)> {
         if let ApiDeclaration::Alias(alias) = declaration
             && let Some(target) = alias.projected_type.as_ref().filter(|ty| ty.has_native_union())
         {
-            return Some((Vec::new(), resolved_type_from_manifest_type_ref(target)));
+            return Some((Vec::new(), resolved_type_from_manifest_type_ref(target), None));
         }
         let declaration = match declaration {
             ApiDeclaration::Alias(alias) => Self::api_declaration_for_target_path(
@@ -399,6 +402,9 @@ impl TypeChecker {
             ApiDeclaration::TypeAlias(item) => Some((
                 item.type_alias.type_params.clone(),
                 resolved_type_from_manifest_type_ref(&item.type_alias.target),
+                item.type_alias
+                    .is_error_case
+                    .map(crate::ast::ErrorAliasRole::from_is_case),
             )),
             _ => None,
         }
@@ -497,6 +503,74 @@ impl TypeChecker {
         remapping
     }
 
+    /// Bind case aliases published by the exact module that owns the imported error family.
+    fn bind_public_module_error_children(&mut self, library: &str, identity: &CanonicalSymbolId, name: &str) {
+        let SymbolOrigin::Package {
+            library: owner,
+            module_path,
+        } = &identity.origin
+        else {
+            return;
+        };
+        let Some(manifest) = self
+            .loaves
+            .entry(library)
+            .map(|entry| Arc::clone(&entry.artifact.manifest))
+        else {
+            return;
+        };
+        if owner != &manifest.name {
+            return;
+        }
+        let prefix = format!("{}.", identity.declaration_name);
+        let Some(module) = manifest
+            .contract_metadata
+            .api
+            .as_ref()
+            .and_then(|api| api.modules.iter().find(|module| &module.module_path == module_path))
+        else {
+            return;
+        };
+        let remapping = self.public_module_type_remapping(library, &manifest, module_path);
+        let graph = &manifest.contract_metadata.identity_graph;
+        for declaration in &module.declarations {
+            let ApiDeclaration::TypeAlias(alias) = declaration else {
+                continue;
+            };
+            let Some(member) = alias.name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let path = std::iter::once(manifest.name.clone())
+                .chain(module_path.iter().cloned())
+                .chain(std::iter::once(alias.name.clone()))
+                .collect::<Vec<_>>();
+            let Some(role) = graph
+                .canonical_for_public_path(&path)
+                .and_then(|identity| self.published_error_alias_role(library, &identity))
+            else {
+                continue;
+            };
+            let mut target = resolved_type_from_manifest_type_ref(&alias.type_alias.target);
+            Self::remap_resolved_type_with_import_aliases(&mut target, &remapping);
+            let local = format!("{name}.{member}");
+            self.record_dependency_import_type_alias_before_change(&local);
+            self.type_aliases.insert(
+                local,
+                crate::typechecker::TypeAliasTarget {
+                    error_role: Some(role),
+                    type_params: alias
+                        .type_alias
+                        .type_params
+                        .iter()
+                        .map(|parameter| parameter.name.clone())
+                        .collect(),
+                    target,
+                    nominal_identities: Default::default(),
+                },
+            );
+        }
+    }
+
     /// Define one declaration imported through a derived public module namespace, retaining provider identity for
     /// both nominal types and trait types so an imported alias matches its declaring-module signature spelling.
     pub(in crate::typechecker::collect) fn define_pub_module_import_symbol(
@@ -507,13 +581,15 @@ impl TypeChecker {
         member: PublicModuleMember,
         span: Span,
     ) {
-        let type_alias_target = member
-            .type_alias
-            .map(|(type_params, target)| crate::typechecker::TypeAliasTarget {
-                type_params: type_params.iter().map(|param| param.name.clone()).collect(),
-                target,
-                nominal_identities: Default::default(),
-            });
+        let type_alias_target =
+            member.type_alias.map(
+                |(type_params, target, error_role)| crate::typechecker::TypeAliasTarget {
+                    error_role,
+                    type_params: type_params.iter().map(|param| param.name.clone()).collect(),
+                    target,
+                    nominal_identities: Default::default(),
+                },
+            );
         let mut partial_projection = member.partial_projection;
         let canonical = member.canonical;
         let source_module_path = member.source_module_path;
@@ -532,6 +608,12 @@ impl TypeChecker {
         );
         if !self.symbols.is_active_lookup_binding(symbol_id) {
             return;
+        }
+        if let Some(identity) = canonical.as_ref()
+            && type_alias_target.as_ref().and_then(|target| target.error_role)
+                == Some(crate::ast::ErrorAliasRole::Family)
+        {
+            self.bind_public_module_error_children(library, identity, &local_name);
         }
         if let Some(identity) = canonical {
             self.type_info

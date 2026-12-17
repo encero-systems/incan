@@ -112,8 +112,13 @@ impl<'a> DeclarationFacts<'a> {
             .keys()
             .chain(self.executable.into_iter().flat_map(|rows| rows.keys()))
             .filter_map(|identity| {
+                if !matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library == self.library) {
+                    return None;
+                }
                 if roots.contains(identity)
-                    || !matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library == self.library)
+                    && !self
+                        .api_declaration(identity)
+                        .is_some_and(ApiDeclaration::has_error_signature)
                 {
                     return None;
                 }
@@ -184,6 +189,7 @@ impl<'a> DeclarationFacts<'a> {
             let source = if let Some((identity, key)) = authored.get(&(module, name, span)) {
                 if let Some(&(root_kind, root_name)) = roots.get(identity)
                     && root_kind == kind
+                    && !declaration.has_error_signature()
                 {
                     DeclarationSource::Root {
                         kind,

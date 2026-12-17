@@ -1,7 +1,7 @@
 //! Retain every concrete native layout field, checked carrier type and generic instance request without deriving
 //! storage or semantic identities during decoding.
 
-use crate::plan::{EnumDeclaration, ModelDeclaration, ZipCarrier};
+use crate::plan::{EnumDeclaration, ErrorDiagnosticLayout, ModelDeclaration, ZipCarrier};
 use crate::positions::WirePositions;
 use crate::record_types::CheckedType;
 use crate::records::wire_layout_records::{
@@ -14,8 +14,9 @@ use crate::records::wire_layout_type_records::{
 };
 use crate::records::wire_schema::{
     STORED_ARGUMENT_MODEL_INSTANCE_SCHEMA, STORED_ARGUMENT_MODEL_LAYOUT_SCHEMA,
-    STORED_CALLABLE_DEFAULT_INSTANCE_SCHEMA, STORED_INSTANCE_REQUEST_SCHEMA, STORED_LAYOUT_CHECKED_TYPE_SCHEMA,
-    STORED_LAYOUT_ENUM_DECLARATION_SCHEMA, STORED_LAYOUT_MODEL_DECLARATION_SCHEMA, STORED_LAYOUT_ZIP_CARRIER_SCHEMA,
+    STORED_CALLABLE_DEFAULT_INSTANCE_SCHEMA, STORED_ERROR_DIAGNOSTIC_LAYOUT_SCHEMA, STORED_INSTANCE_REQUEST_SCHEMA,
+    STORED_LAYOUT_CHECKED_TYPE_SCHEMA, STORED_LAYOUT_ENUM_DECLARATION_SCHEMA, STORED_LAYOUT_MODEL_DECLARATION_SCHEMA,
+    STORED_LAYOUT_ZIP_CARRIER_SCHEMA,
 };
 use crate::types::SourceSpan;
 use crate::wire::{
@@ -27,6 +28,8 @@ use crate::wire::{
 const MODEL_ROOT: &[u8] = b"\x9c\xff\xb7\x00\xc4\x1f\x00";
 /// The root selector of a model layout with independent key presence.
 const ARGUMENT_MODEL_ROOT: &[u8] = b"\x9a\xaf\x94\x7c\x62\x5c\x00";
+/// The root selector of an authored error layout with a verified diagnostic implementation.
+const ERROR_DIAGNOSTIC_ROOT: &[u8] = b"\x22\x1d\x9c\x0b\x7c\x9a\x00";
 /// The root selector of one enum layout.
 const ENUM_ROOT: &[u8] = b"\x22x[\xf6\xa0\xa6\x00";
 /// The root selector of one zip carrier.
@@ -96,6 +99,9 @@ pub fn encode_models(values: &[ModelDeclaration]) -> Result<Vec<Vec<u8>>, String
         .iter()
         .map(|value| {
             let layout = wire_model_declaration(value)?;
+            if let Some(diagnostic) = &value.error_diagnostic {
+                return encode_error_diagnostic(value, layout, diagnostic);
+            }
             let Some(presence) = &value.argument_model_presence else {
                 return write_wire(MODEL_ROOT, &STORED_LAYOUT_MODEL_DECLARATION_SCHEMA, layout);
             };
@@ -115,7 +121,7 @@ pub fn encode_models(values: &[ModelDeclaration]) -> Result<Vec<Vec<u8>>, String
         .collect()
 }
 
-/// Restore an ordinary or argument-model inventory using its exact respective root.
+/// Restore the inventory using each model's exact layout root.
 pub fn decode_models(values: &[Vec<u8>]) -> Result<Vec<ModelDeclaration>, String> {
     values
         .iter()
@@ -123,7 +129,9 @@ pub fn decode_models(values: &[Vec<u8>]) -> Result<Vec<ModelDeclaration>, String
             if let Ok(row) = read_wire(value, MODEL_ROOT, &STORED_LAYOUT_MODEL_DECLARATION_SCHEMA) {
                 return read_model_declaration(&row, &WirePositions::preserve());
             }
-            let row = read_wire(value, ARGUMENT_MODEL_ROOT, &STORED_ARGUMENT_MODEL_LAYOUT_SCHEMA)?;
+            let Ok(row) = read_wire(value, ARGUMENT_MODEL_ROOT, &STORED_ARGUMENT_MODEL_LAYOUT_SCHEMA) else {
+                return decode_error_diagnostic(value);
+            };
             let fields = wire_fields(&row, 2)?;
             let mut layout = read_model_declaration(&fields[1].value, &WirePositions::preserve())?;
             let presence = read_list(&fields[0].value, boolean_value)?;
@@ -136,6 +144,54 @@ pub fn decode_models(values: &[Vec<u8>]) -> Result<Vec<ModelDeclaration>, String
         .collect()
 }
 
+/// Store the message frame and selected slots on an error-case wrapper, beside the ordinary layout description.
+fn encode_error_diagnostic(
+    model: &ModelDeclaration,
+    layout: Wire,
+    diagnostic: &ErrorDiagnosticLayout,
+) -> Result<Vec<u8>, String> {
+    validate_error_diagnostic(model, diagnostic)?;
+    let upstream = list(&diagnostic.upstream_fields, |slot| Ok(Wire::integer(*slot)))?;
+    write_wire(
+        ERROR_DIAGNOSTIC_ROOT,
+        &STORED_ERROR_DIAGNOSTIC_LAYOUT_SCHEMA,
+        Wire::Record(vec![
+            required(b"\x93\x72\xc4\x70\xee\xad", layout),
+            required(b"\xab\x53\x0a\x13\xe4\x59", Wire::Text(diagnostic.message.clone())),
+            required(b"\xf1\x38\x17\xdd\x0e\x5c", upstream),
+        ]),
+    )
+}
+
+/// Reopen an authored error layout and check every selected slot before handing it to native emission.
+fn decode_error_diagnostic(value: &[u8]) -> Result<ModelDeclaration, String> {
+    let row = read_wire(value, ERROR_DIAGNOSTIC_ROOT, &STORED_ERROR_DIAGNOSTIC_LAYOUT_SCHEMA)?;
+    let fields = wire_fields(&row, 3)?;
+    let mut model = read_model_declaration(&fields[0].value, &WirePositions::preserve())?;
+    let diagnostic = ErrorDiagnosticLayout {
+        message: text(&fields[1].value)?,
+        upstream_fields: read_list(&fields[2].value, number)?,
+    };
+    validate_error_diagnostic(&model, &diagnostic)?;
+    model.error_diagnostic = Some(diagnostic);
+    Ok(model)
+}
+
+/// An error wrapper can only name its own unique storage slots and a concrete message frame.
+fn validate_error_diagnostic(model: &ModelDeclaration, diagnostic: &ErrorDiagnosticLayout) -> Result<(), String> {
+    if model.argument_model_presence.is_some()
+        || !model.library_item.is_empty()
+        || diagnostic.message.is_empty()
+        || diagnostic.upstream_fields.iter().enumerate().any(|(index, slot)| {
+            usize::try_from(*slot).map_or(true, |slot| slot >= model.fields.len())
+                || diagnostic.upstream_fields[..index].contains(slot)
+        })
+    {
+        return Err("invalid authored error diagnostic layout".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -145,7 +201,7 @@ mod tests {
     use crate::record_types::{
         CheckedCallableParam, CheckedCallableParamKind, CheckedInputAccess, CheckedPrimitiveType, CheckedType,
     };
-    use crate::{ModelDeclaration, Parameter, PlanType, source_span};
+    use crate::{ErrorDiagnosticLayout, ModelDeclaration, Parameter, PlanType, source_span};
 
     /// A projected field's key presence round-trips independently of the ordinary model layout.
     #[test]
@@ -167,6 +223,15 @@ mod tests {
         let ordinary_row = ordinary.first().ok_or("missing ordinary model")?;
         read_wire(ordinary_row, MODEL_ROOT, &STORED_LAYOUT_MODEL_DECLARATION_SCHEMA)?;
         assert_eq!(decode_models(&ordinary)?, [model.clone()]);
+
+        model.error_diagnostic = Some(ErrorDiagnosticLayout {
+            message: "case_message".into(),
+            upstream_fields: vec![0],
+        });
+        let error = encode_models(std::slice::from_ref(&model))?;
+        assert_eq!(decode_models(&error)?, [model.clone()]);
+        model.error_diagnostic = None;
+        assert_eq!(encode_models(std::slice::from_ref(&model))?, ordinary);
 
         model.argument_model_presence = Some(vec![false]);
         let projected = encode_models(std::slice::from_ref(&model))?;

@@ -173,6 +173,7 @@ model Boundary:
 
     start: int
     owner: str
+    error_family: str = ""
 
 
 model OwnerMarks:
@@ -297,7 +298,11 @@ class SourceProjector:
                     start = decorated_start
                 else:
                     start = offset
-                self.boundaries.append(Boundary(start=start, owner=declaration_owner(content)))
+                error_family = error_declaration_name(content)
+                owner = match error_family == "":
+                    true => declaration_owner(content)
+                    false => "type_alias:" + error_family
+                self.boundaries.append(Boundary(start=start, owner=owner, error_family=error_family))
                 decorated_start = -1
             offset += len(line)
         if decorated_start >= 0:
@@ -344,6 +349,10 @@ class SourceProjector:
                             owners.append(semantic_record(field, documentation_free(field.text)))
                         for default in field_default_records(boundary.owner, text, boundary.start, self.origin, self.path):
                             owners.append(semantic_record(default, comment_free(default.text)))
+                    if boundary.error_family != "":
+                        mut members = ErrorSourceMembers(origin=self.origin, path=self.path)
+                        members.project(boundary.error_family, text, boundary.start)
+                        owners.extend(members.owners)
                     for owner_index in range(first_owner, len(owners)):
                         record = owners[owner_index]
                         marks.add_scope_binding(record.key.facet)
@@ -850,6 +859,67 @@ def declaration_owner(line: str) -> str:
             if name != "":
                 return kind + ":" + name
     return ""
+
+
+def error_declaration_name(line: str) -> str:
+    """Recognize the contextual error declaration without treating a binding named error as a declaration."""
+    header = line.strip()
+    declaration = match header.startswith("pub "):
+        true => header[4:]
+        false => header
+    if declaration.startswith("error "):
+        return identifier_prefix(declaration[len("error "):].strip())
+    return ""
+
+
+model ErrorSourceMembers:
+    """Project the independently addressable types generated for an authored error family."""
+
+    origin: str
+    path: str
+    owners: list[SourceProjectionRecord] = []
+
+    pub def project(mut self, family: str, source: str, start: int) -> None:
+        """Bound each case, alias, or nested family by its own authored declaration."""
+        starts = direct_member_starts(source)
+        for index in range(len(starts)):
+            relative = starts[index]
+            mut end = len(source)
+            if index + 1 < len(starts):
+                end = starts[index + 1]
+            text = source[relative:end]
+            header = text.split("\n")[0].strip()
+            nested = error_declaration_name(header)
+            if nested != "":
+                qualified = family + "." + nested
+                self.add("type_alias:" + qualified, text, start + relative, start + end)
+                self.project(qualified, text, start + relative)
+            elif let Some(name) = error_case_name(header):
+                qualified = family + "." + name
+                self.add("type_alias:" + qualified, text, start + relative, start + end)
+                if not header[len(name):].strip().startswith("= alias "):
+                    self.add("model:" + error_case_storage_name(qualified), text, start + relative, start + end)
+
+    def add(mut self, facet: str, source: str, start: int, end: int) -> None:
+        """Retain the semantic source and physical bounds under the compiler's declaration facet."""
+        self.owners.append(SourceProjectionRecord(
+            key=source_key(SourceFamily.OwnerSource, self.origin, self.path, facet),
+            text=documentation_free(source), start=start, end=end,
+        ))
+
+
+def error_case_name(header: str) -> Option[str]:
+    """Read the leading identifier of a case while skipping the family's methods and documentation."""
+    name = identifier_prefix(header)
+    if name == "" or name in ["pub", "async", "def", "property"]:
+        return None
+    return Some(name)
+
+
+def error_case_storage_name(path: str) -> str:
+    """Name one defining payload using the compiler's length-prefixed case path."""
+    parts = ["_" + str(len(part.encode("utf-8"))) + "_" + part for part in path.split(".")]
+    return "__IncanErrorCase" + "".join(parts)
 
 
 def type_declaration_owner(declaration: str) -> str:

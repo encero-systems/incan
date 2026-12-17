@@ -92,9 +92,10 @@ pub use callable_values::{
 use callees::render_symbol_path;
 pub use callees::{
     CallableTarget, Callee, CheckedBridgeCall, CheckedBridgeOperation, CheckedForeignCall, ConstructorTarget,
-    LoafTraitCall, LocalCallableTarget, MethodTarget, NamedCallableTarget, ProviderActivation, ProviderActivationState,
-    ProviderOperationInput, ProviderOperationPlan, RaceArm, ReflectionOperation, TypeMetadataOperation,
-    TypeMetadataTarget, callable_slot_owner, is_callable_trait_identity,
+    ERROR_MESSAGE_MEMBER, LoafTraitCall, LocalCallableTarget, MethodTarget, NamedCallableTarget, ProviderActivation,
+    ProviderActivationState, ProviderOperationInput, ProviderOperationPlan, RaceArm, ReflectionOperation,
+    TypeMetadataOperation, TypeMetadataTarget, callable_slot_owner, closed_error_message_identity,
+    error_member_identity, is_callable_trait_identity,
 };
 pub use enum_declarations::{
     CallableRepresentation, ClassMethodImplementation, EnumDeclaration, EnumVariantDeclaration,
@@ -115,11 +116,12 @@ pub use module_declarations::{
 };
 use nominal_declarations::is_rust_identifier;
 pub use nominal_declarations::{
-    ClassInheritance, FieldMetadata, ImplementedTrait, LifecycleMetadata, NOMINAL_CARRIER_KEY_PREFIX, NewtypePredicate,
-    NominalDeclaration, PrimitiveTraitAdapter, TraitAdoption, TraitFieldImplementation, TraitImplementation,
-    TraitTypeArgument, ValidatedConstructor, constructed_rust_field_items, constructed_rust_items, held_rust_items,
-    native_carrier_nominal, native_nominal_item, native_nominal_module, native_opaque_name, native_opaque_nominal,
-    nominal_carrier_key, record_held_rust_items, resolve_constructed_rust_fields, rust_item_identity,
+    ClassInheritance, ERROR_CASE_STORAGE_PREFIX, ErrorDiagnosticDeclaration, FieldMetadata, ImplementedTrait,
+    LifecycleMetadata, NOMINAL_CARRIER_KEY_PREFIX, NewtypePredicate, NominalDeclaration, PrimitiveTraitAdapter,
+    TraitAdoption, TraitFieldImplementation, TraitImplementation, TraitTypeArgument, ValidatedConstructor,
+    constructed_rust_field_items, constructed_rust_items, held_rust_items, native_carrier_nominal, native_nominal_item,
+    native_nominal_module, native_opaque_name, native_opaque_nominal, nominal_carrier_key, physical_error_case_name,
+    record_held_rust_items, resolve_constructed_rust_fields, rust_item_identity,
 };
 use operations::render_type_arguments;
 pub use operations::{

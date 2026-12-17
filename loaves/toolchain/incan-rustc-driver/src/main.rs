@@ -48,6 +48,7 @@ mod declarations;
 mod dependency_report;
 mod derived_display;
 mod error;
+mod error_diagnostics;
 mod fallible_bridges;
 mod field_metadata;
 mod foreign;

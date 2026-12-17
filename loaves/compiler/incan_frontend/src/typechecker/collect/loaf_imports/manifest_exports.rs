@@ -750,7 +750,7 @@ impl TypeChecker {
             .contract_metadata
             .identity_graph
             .canonical_for_public_name(source_name);
-        let Some((mut kind, type_alias_target)) =
+        let Some((mut kind, mut type_alias_target)) =
             self.symbol_kind_for_manifest_export(manifest, export, canonical.as_ref(), imported_type_aliases)
         else {
             return;
@@ -786,6 +786,17 @@ impl TypeChecker {
         if !self.symbols.is_active_lookup_binding(symbol_id) {
             return;
         }
+        if let (Some(identity), Some(target)) = (&canonical, &mut type_alias_target) {
+            self.bind_manifest_error_namespace(
+                library,
+                manifest,
+                source_name,
+                &local_name,
+                identity,
+                target,
+                imported_type_aliases,
+            );
+        }
         if let Some(identity) = canonical {
             self.type_info
                 .declarations
@@ -804,6 +815,79 @@ impl TypeChecker {
         if let Some(projection) = partial_projection {
             self.type_info.record_partial_projection(projection);
         }
+    }
+
+    /// Rebind one root's error namespace using the role retained in each authenticated declaration row.
+    #[allow(clippy::too_many_arguments)] // Provider, source name, local alias and provenance are distinct.
+    fn bind_manifest_error_namespace(
+        &mut self,
+        library: &str,
+        manifest: &LibraryManifest,
+        source_name: &str,
+        local_name: &str,
+        identity: &CanonicalSymbolId,
+        root: &mut crate::typechecker::TypeAliasTarget,
+        imported_type_aliases: &HashMap<String, String>,
+    ) {
+        let prefix = format!("{source_name}.");
+        let mut children = manifest
+            .exports
+            .type_aliases
+            .iter()
+            .filter_map(|alias| Some((alias.name.strip_prefix(&prefix)?, alias)))
+            .peekable();
+        if children.peek().is_none()
+            || self.published_error_alias_role(library, identity) != Some(crate::ast::ErrorAliasRole::Family)
+        {
+            return;
+        }
+        root.error_role = Some(crate::ast::ErrorAliasRole::Family);
+        for (member, alias) in children {
+            let Some(identity) = manifest
+                .contract_metadata
+                .identity_graph
+                .canonical_for_public_name(&alias.name)
+            else {
+                continue;
+            };
+            let Some(error_role) = self.published_error_alias_role(library, &identity) else {
+                continue;
+            };
+            let mut target = resolved_type_from_manifest_type_ref(&alias.target);
+            Self::remap_resolved_type_with_import_aliases(&mut target, imported_type_aliases);
+            let name = format!("{local_name}.{member}");
+            self.record_dependency_import_type_alias_before_change(&name);
+            self.type_aliases.insert(
+                name,
+                crate::typechecker::TypeAliasTarget {
+                    error_role: Some(error_role),
+                    type_params: alias
+                        .type_params
+                        .iter()
+                        .map(|parameter| parameter.name.clone())
+                        .collect(),
+                    target,
+                    nominal_identities: Default::default(),
+                },
+            );
+        }
+    }
+
+    /// Read the role only from the exact published declaration that owns the alias.
+    pub(super) fn published_error_alias_role(
+        &self,
+        library: &str,
+        identity: &CanonicalSymbolId,
+    ) -> Option<crate::ast::ErrorAliasRole> {
+        let key = crate::library_manifest::declaration_key(identity, None)?;
+        let declaration = self.loaves.scoped_declaration(library, &key).ok()??;
+        let ApiDeclaration::TypeAlias(alias) = declaration.as_ref() else {
+            return None;
+        };
+        alias
+            .type_alias
+            .is_error_case
+            .map(crate::ast::ErrorAliasRole::from_is_case)
     }
 
     /// Reconstruct an imported symbol from its checked manifest export before publishing a local binding. Alias
@@ -842,6 +926,7 @@ impl TypeChecker {
                 let mut target = resolved_type_from_manifest_type_ref(&export.target);
                 Self::remap_resolved_type_with_import_aliases(&mut target, imported_type_aliases);
                 type_alias_target = Some(crate::typechecker::TypeAliasTarget {
+                    error_role: export.is_error_case.map(crate::ast::ErrorAliasRole::from_is_case),
                     type_params: export.type_params.iter().map(|param| param.name.clone()).collect(),
                     target,
                     nominal_identities: Default::default(),
@@ -867,6 +952,7 @@ impl TypeChecker {
                     let mut target = resolved_type_from_manifest_type_ref(projected);
                     Self::remap_resolved_type_with_import_aliases(&mut target, imported_type_aliases);
                     type_alias_target = Some(crate::typechecker::TypeAliasTarget {
+                        error_role: None,
                         type_params: Vec::new(),
                         target,
                         nominal_identities: Default::default(),

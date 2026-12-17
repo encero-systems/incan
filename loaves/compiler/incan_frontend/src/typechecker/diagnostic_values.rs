@@ -424,6 +424,7 @@ fn owner_name(declaration: &Spanned<Declaration>) -> (&'static str, Option<Strin
         Declaration::TypeAlias(item) => ("type", Some(item.name.clone())),
         Declaration::Newtype(item) => ("newtype", Some(item.name.clone())),
         Declaration::Enum(item) => ("enum", Some(item.name.clone())),
+        Declaration::Error(item) => (incan_lang::lang::keywords::ERROR_FAMILY, Some(item.name.clone())),
         Declaration::Function(item) => ("def", Some(item.name.clone())),
         Declaration::TestModule(item) => ("tests", Some(item.name.clone())),
         Declaration::VocabBlock(item) => ("vocab", Some(item.keyword.clone())),

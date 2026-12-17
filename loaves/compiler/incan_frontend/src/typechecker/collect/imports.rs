@@ -574,6 +574,9 @@ impl TypeChecker {
         if matches!(kind, SymbolKind::Type(TypeInfo::TypeAlias))
             && let Some(target) = self.dependency_member_type_alias_for_path(resolved_module, &item.name)
         {
+            if target.error_role == Some(crate::ast::ErrorAliasRole::Family) {
+                self.bind_dependency_error_namespace(resolved_module, &item.name, &local_name);
+            }
             self.record_dependency_import_type_alias_before_change(&local_name);
             self.type_aliases.insert(local_name.clone(), target);
         }

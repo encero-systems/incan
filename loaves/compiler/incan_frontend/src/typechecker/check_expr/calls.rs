@@ -39,6 +39,7 @@ mod c_raw_calls;
 mod constructors;
 mod declared_direct_calls;
 mod direct_calls;
+mod error_cases;
 mod function_overloads;
 mod generic_bounds;
 mod module_calls;

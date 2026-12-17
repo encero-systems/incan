@@ -177,6 +177,9 @@ pub fn collect_declaration_import_aliases(declarations: &[Spanned<Declaration>])
             Declaration::Enum(item) => {
                 occupied.insert(item.name.clone());
             }
+            Declaration::Error(item) => {
+                occupied.insert(item.name.clone());
+            }
             Declaration::Function(item) => {
                 occupied.insert(item.name.clone());
             }

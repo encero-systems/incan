@@ -87,8 +87,11 @@ impl TypeChecker {
         args: &[CallArg],
         call_span: Span,
     ) -> ResolvedType {
-        // v0.1: only named args for model/class constructors (stable field ordering not guaranteed).
-        if args.iter().any(|a| matches!(a, CallArg::Positional(_))) {
+        // Ordinary models and classes require named arguments. A checked error case retains its payload order.
+        if args.iter().any(|arg| matches!(arg, CallArg::Positional(_)))
+            && !matches!(self.lookup_semantic_type_info(type_name), Some(TypeInfo::Model(model)) if model.error_path.is_some())
+            && self.imported_error_case_identity(type_name).is_none()
+        {
             // Typecheck argument expressions regardless, so type errors in expressions still show up.
             self.check_call_args(args);
             self.errors.push(errors::positional_constructor_args_not_supported(
@@ -107,13 +110,31 @@ impl TypeChecker {
         // Canonical field bound by each written argument, in written source order, for #1158's Body IR binding fact.
         // `None` marks an argument this check already rejected, which keeps the recorded binding fail-closed.
         let mut bound_fields: Vec<Option<String>> = Vec::with_capacity(args.len());
-        for arg in args {
-            let CallArg::Named(field_name, expr) = arg else {
-                // Positional arguments already returned above, so this is a `*`/`**` spread: a written argument that
-                // resolves to no single field. Recording `None` keeps `bound_fields` aligned with `args` and makes
-                // the fail-closed guard below actually fire, rather than silently recording a shorter binding.
-                bound_fields.push(None);
-                continue;
+        let mut started_named = false;
+        for (index, arg) in args.iter().enumerate() {
+            let positional_field;
+            let (field_name, expr) = match arg {
+                CallArg::Named(field_name, expr) => {
+                    started_named = true;
+                    (field_name, expr)
+                }
+                CallArg::Positional(expr) => {
+                    let Some(field) = field_order.get(index).filter(|_| !started_named) else {
+                        self.check_expr(expr);
+                        self.errors.push(crate::diagnostics::CompileError::type_error(
+                            format!("Unexpected positional argument to '{display_name}'"),
+                            expr.span,
+                        ));
+                        bound_fields.push(None);
+                        continue;
+                    };
+                    positional_field = Spanned::new(field.clone(), expr.span);
+                    (&positional_field, expr)
+                }
+                CallArg::PositionalUnpack(_) | CallArg::KeywordUnpack(_) => {
+                    bound_fields.push(None);
+                    continue;
+                }
             };
 
             let Some((canonical_name, field_info)) = self.resolve_field_info(fields, &field_name.node, true, true)

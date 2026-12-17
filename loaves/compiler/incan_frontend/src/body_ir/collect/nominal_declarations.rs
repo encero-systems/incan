@@ -151,7 +151,25 @@ pub(in crate::body_ir) fn collect_local_nominal_declarations(
                 .collect::<Option<Vec<_>>>()?;
             let validated_constructor = validated_constructor(&declaration.node, &canonical, type_info);
             let field_types = nominal_field_types(fields, class_layout, &type_parameters, type_info);
+            let error_diagnostic = match &declaration.node {
+                ast::Declaration::Model(model) if let Some(case) = &model.error_case => {
+                    Some(bir::ErrorDiagnosticDeclaration {
+                        message: type_info
+                            .declarations
+                            .member_declaration_identities
+                            .get(&case.message_span)?
+                            .clone(),
+                        upstream_fields: case
+                            .causes
+                            .iter()
+                            .map(|field| type_info.resolved_identity(field.span).cloned())
+                            .collect::<Option<Vec<_>>>()?,
+                    })
+                }
+                _ => None,
+            };
             let retained = bir::NominalDeclaration {
+                error_diagnostic,
                 linked_layout_witness: None,
                 record_package_identity: if matches!(&declaration.node, ast::Declaration::Model(_)) {
                     type_info.declarations.record_package_identity.clone()
@@ -532,6 +550,7 @@ pub(super) fn collect_plain_newtype(
     let newtype_string_conversion =
         super::newtype_string_conversion::automatic_candidate(newtype, &canonical, type_info);
     Some(bir::NominalDeclaration {
+        error_diagnostic: None,
         linked_layout_witness: None,
         record_package_identity: None,
         record_identity_absence: None,

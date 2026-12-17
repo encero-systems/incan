@@ -7,10 +7,117 @@ use super::{
     magic_methods, result_methods, substitute_resolved_type, surface_accepts_unknown_methods, surface_types,
     trait_bounds,
 };
+use crate::ownership_metadata::{AccessMode, OwnershipContract, ResultDependency, SourceSlot, TypeComponent};
 use crate::typechecker::check_expr::uncallable_values::callee_spelling;
-use incan_semantics_core::body_ir::TraitImplementation;
+use incan_lang::lang::stdlib::{self, diagnostics};
+use incan_lang::lang::types::ownership::OwnershipMode;
+use incan_semantics_core::SymbolOrigin;
+use incan_semantics_core::body_ir::{ERROR_MESSAGE_MEMBER, TraitImplementation, error_member_identity};
 
 impl TypeChecker {
+    /// Select compiler-provided common readers only for a checked authored error identity.
+    pub(super) fn resolve_authored_error_member(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        receiver: &ResolvedType,
+        surface: MemberBindingSurface,
+    ) -> Option<ResolvedType> {
+        if surface != MemberBindingSurface::Instance {
+            return None;
+        }
+        let receiver = match receiver {
+            ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => inner,
+            receiver => receiver,
+        };
+        let authored_union = self.is_authored_error_union(receiver);
+        let carrier = match call.method {
+            ERROR_MESSAGE_MEMBER if authored_union => None,
+            diagnostics::DIAGNOSTICS if authored_union || self.is_authored_error_case(receiver) => {
+                Some(diagnostics::REPORT)
+            }
+            diagnostics::CAUSED_BY if authored_union || self.is_authored_error_case(receiver) => {
+                Some(diagnostics::CAUSE_VIEW)
+            }
+            _ => return None,
+        };
+        self.check_call_args(call.args);
+        if !call.args.is_empty() || !call.type_args.is_empty() {
+            self.errors.push(CompileError::type_error(
+                format!("Error.{} takes no arguments or type arguments", call.method),
+                call.span,
+            ));
+            return Some(ResolvedType::Unknown);
+        }
+        let identity = error_member_identity(call.method);
+        self.type_info.record_resolved_identity(call.span, identity.clone());
+        let Some(carrier) = carrier else {
+            self.record_selected_method_input_call(
+                Some(&identity),
+                Some(crate::ast::Receiver::Immutable),
+                &[],
+                None,
+                call.span,
+            );
+            return Some(ResolvedType::Str);
+        };
+        let Some(result) = self.diagnostic_carrier(carrier) else {
+            self.errors.push(CompileError::type_error(
+                format!("Error.{} requires the standard diagnostics module", call.method),
+                call.span,
+            ));
+            return Some(ResolvedType::Unknown);
+        };
+        self.type_info.declarations.ownership_contracts.insert(
+            identity.clone(),
+            OwnershipContract {
+                schema_version: 1,
+                modes: vec![AccessMode {
+                    mode: OwnershipMode::Owned,
+                    component: TypeComponent {
+                        parameter: None,
+                        children: Vec::new(),
+                    },
+                    underlying: result.clone(),
+                }],
+                result_source: Some(ResultDependency {
+                    slot: SourceSlot::Receiver,
+                    fields: Vec::new(),
+                    aggregate: true,
+                }),
+            },
+        );
+        self.record_selected_method_input_call(
+            Some(&identity),
+            Some(crate::ast::Receiver::Immutable),
+            &[],
+            None,
+            call.span,
+        );
+        Some(result)
+    }
+
+    /// Retain the standard declaration's owner without introducing a bare type binding into the caller.
+    fn diagnostic_carrier(&mut self, name: &str) -> Option<ResolvedType> {
+        let module = vec![stdlib::STDLIB_ROOT.to_owned(), stdlib::STDLIB_DIAGNOSTICS.to_owned()];
+        let identity = self.loaf_member_identity(&module, name)?;
+        let SymbolOrigin::Package { library, module_path } = &identity.origin else {
+            return None;
+        };
+        if library != stdlib::STDLIB_PRIMITIVES_LOAF || module_path.as_slice() != [stdlib::STDLIB_DIAGNOSTICS] {
+            return None;
+        }
+        let carrier = crate::typechecker::canonical_public_library_type_name(
+            library,
+            &format!("{}::{}", stdlib::STDLIB_DIAGNOSTICS, identity.declaration_name),
+        );
+        self.cache_transitive_pub_export_semantics(stdlib::STDLIB_PRIMITIVES_LOAF);
+        self.type_info
+            .declarations
+            .body_ir_native_type_identities
+            .insert(carrier.clone(), identity);
+        Some(ResolvedType::Named(carrier))
+    }
+
     /// Resolve the receiver's declared methods and carry the selected declaration into missing-method checking.
     ///
     /// Local bindings and imported layout keys reach the same semantic declaration lookup. An unresolved, open runtime

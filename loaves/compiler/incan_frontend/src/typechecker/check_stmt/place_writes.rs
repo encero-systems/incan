@@ -161,6 +161,20 @@ impl TypeChecker {
         while let ResolvedType::RefMut(inner) = obj_ty {
             obj_ty = inner;
         }
+        if let ResolvedType::Named(name) | ResolvedType::Generic(name, _) = obj_ty
+            && let Some(crate::symbols::TypeInfo::Model(model)) = self.lookup_semantic_type_info(name)
+            && (model.error_path.is_some()
+                || (self.type_implements_trait(
+                    name,
+                    incan_lang::lang::traits::as_str(incan_lang::lang::traits::TraitId::Error),
+                ) && self.imported_error_case_identity(name).is_some()))
+        {
+            self.errors.push(crate::diagnostics::CompileError::type_error(
+                format!("Error payload field '{}' is immutable", field_assign.field),
+                field_assign.target_span,
+            ));
+            return;
+        }
         self.refuse_write_through_read_only_binding(&field_assign.object, field_assign.target_span);
         self.note_mut_param_write(&field_assign.object);
         self.refuse_mut_param_held_by(&field_assign.value);

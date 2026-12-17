@@ -12,7 +12,7 @@ use incan_semantics_core::{IncanPrimitiveType, IncanType, generic};
 use crate::frame::{Builder, drop_all_owned, forget_owned, read_place, temporary, terminate_call, track_rvalue_moves};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
-use crate::options::{propagate_result, result_layout, retain_carrier};
+use crate::options::{result_layout, retain_carrier};
 use crate::plan_indices::plan_index;
 use crate::string_conversion_contracts::{conversion_name, conversion_trait};
 use crate::string_input::owned_string_frame;
@@ -119,7 +119,7 @@ fn conversion_function(
             span,
         );
         builder.owned.push(parsed.local);
-        propagate_result(&mut builder, parsed, payload.clone(), span)?;
+        crate::result_propagation::propagate_result(&mut builder, parsed, payload.clone(), None, span)?;
     }
     let owner = PlanType::Model(plan_index(index), declaration.name.clone());
     let wrapped = temporary(&mut builder, owner, span);

@@ -60,6 +60,9 @@ pub fn module_type_scopes(
         .map(|module| {
             let mut names = BTreeMap::new();
             for declaration in &module.declarations {
+                if declaration.is_qualified_error_member() {
+                    continue;
+                }
                 let spelling = declaration.name();
                 let Some((declaring, declared)) = nominal_declaration_path(api, package, &module.module_path, spelling)
                 else {

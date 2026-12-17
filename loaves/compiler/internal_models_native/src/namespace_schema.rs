@@ -48,7 +48,7 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
 
 /// Return every shape description of the checked namespace closure, in generated alphabetical order.
 pub fn namespace_descriptions() -> Vec<Description> {
-    namespace_descriptions_for_signature(true, true, true, true, true)
+    namespace_descriptions_for_signature(true, true, true, true, true, true)
 }
 
 /// Select extended descriptions only for namespaces that publish their additional facts.
@@ -58,6 +58,7 @@ pub(crate) fn namespace_descriptions_for_signature(
     result_dependencies: bool,
     check_known_scalars: bool,
     argument_models: bool,
+    error_declarations: bool,
 ) -> Vec<Description> {
     vec![
         shape_access_mode(),
@@ -74,7 +75,7 @@ pub(crate) fn namespace_descriptions_for_signature(
         shape_api_enum_variant_alias(),
         shape_api_function(result_dependencies),
         shape_api_method(method_reads),
-        shape_api_model(),
+        shape_api_model(error_declarations),
         shape_api_newtype(),
         shape_api_partial(),
         shape_api_projected_function(),
@@ -145,12 +146,34 @@ pub(crate) fn namespace_descriptions_for_signature(
         shape_source_slot(),
         shape_symbol_namespace(),
         shape_symbol_origin(),
-        shape_type_alias_export(),
+        shape_type_alias_export(error_declarations),
         shape_type_bound_export(),
         shape_type_component(),
         shape_type_param_export(argument_models),
         shape_type_ref(rich),
     ]
+}
+
+/// Field identity of an original error case's authored path.
+pub(crate) const ERROR_PATH: u64 = 0xc0b238885b13;
+
+/// Field identity of the checked role of an error alias.
+pub(crate) const IS_ERROR_CASE: u64 = 0xbd0bf1daecf3;
+
+/// Dictionary position of the API model description.
+pub(crate) const API_MODEL_DESCRIPTION: usize = 14;
+
+/// Dictionary position of the checked type-alias description.
+pub(crate) const TYPE_ALIAS_DESCRIPTION: usize = 85;
+
+/// Admit an authored error case path alongside the ordinary model record.
+pub(crate) fn error_case_model_description() -> Description {
+    shape_api_model(true)
+}
+
+/// Admit the authored error namespace role alongside the ordinary type alias.
+pub(crate) fn error_type_alias_description() -> Description {
+    shape_type_alias_export(true)
 }
 
 /// The namespace dictionary slot for the ordered bounds of a constrained primitive.

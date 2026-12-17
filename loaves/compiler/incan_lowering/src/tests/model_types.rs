@@ -69,6 +69,7 @@ pub(super) fn nominal(
         .map(|(key, identity)| ((*key).to_owned(), (*identity).clone()))
         .collect();
     NominalDeclaration {
+        error_diagnostic: None,
         linked_layout_witness: None,
         record_package_identity: None,
         record_identity_absence: None,

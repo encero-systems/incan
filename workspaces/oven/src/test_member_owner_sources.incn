@@ -65,6 +65,28 @@ pub def test_members_select_their_exact_declaring_source() -> Result[None, str]:
     for projected, changed in [(unrelated, false), (edited, true)]:
         owner = compiled_owner_source(projected, "shapes", "perimeter", identity)?
         assert (signature_record(owner).digest() != signature_record(original).digest()) == changed
+
+    errors = """
+pub error ReadError:
+    Invalid(path: str) = path
+    OldInvalid = alias Invalid
+
+    pub error Storage:
+        Missing = "missing"
+
+error PublicReadError = ReadError.Storage.Missing | ReadError.Invalid
+"""
+    error_projection = project_source("member_source_app", path, errors)?
+    for alias in ["ReadError", "ReadError.OldInvalid", "ReadError.Storage", "PublicReadError"]:
+        owner = compiled_owner_source(error_projection, "shapes", alias, f"type_alias:shapes::{alias}")?
+        assert owner.key.facet == f"type_alias:{alias}"
+    payload = "__IncanErrorCase_9_ReadError_7_Storage_7_Missing"
+    message = f"member/method:shapes::message#in(model:shapes::{payload})[0]"
+    original_message = compiled_owner_source(error_projection, "shapes", "message", message)?
+    assert original_message.key.facet == f"model:{payload}"
+    edited_errors = project_source("member_source_app", path, errors.replace("= path", "= f\"Invalid {path}\""))?
+    owner = compiled_owner_source(edited_errors, "shapes", "message", message)?
+    assert signature_record(owner).digest() == signature_record(original_message).digest()
     return Ok(None)
 
 

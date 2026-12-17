@@ -815,7 +815,22 @@ impl<'a> PublicationAudit<'a> {
                 self.operand(operand)?;
                 match error_routing {
                     TryErrorRouting::SameType { error_type } => self.ty(error_type)?,
-                    TryErrorRouting::ConversionRequired { .. } | TryErrorRouting::Unresolved => {
+                    TryErrorRouting::ClosedSetWidening {
+                        source_error_type,
+                        destination_error_type,
+                        destination_members,
+                    } if TryErrorRouting::valid_closed_set_widening(
+                        source_error_type,
+                        destination_error_type,
+                        destination_members,
+                    ) =>
+                    {
+                        self.ty(source_error_type)?;
+                        self.ty(destination_error_type)?;
+                    }
+                    TryErrorRouting::ClosedSetWidening { .. }
+                    | TryErrorRouting::ConversionRequired { .. }
+                    | TryErrorRouting::Unresolved => {
                         return Err(CoverageReason::UnsupportedConstruct);
                     }
                 }

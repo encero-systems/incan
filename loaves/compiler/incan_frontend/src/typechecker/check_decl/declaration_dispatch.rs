@@ -76,6 +76,10 @@ impl TypeChecker {
                 self.check_enum(en, program);
                 self.record_declared_display_route(&en.name, decl.span);
             }
+            Declaration::Error(error) => self.errors.push(CompileError::syntax(
+                format!("Error family '{}' has no checked declaration", error.name),
+                decl.span,
+            )),
             Declaration::Function(func) => {
                 self.validate_protected_type_param_bindings(&func.type_params, decl.span);
                 self.check_function(func, decl.span);
@@ -300,7 +304,11 @@ impl TypeChecker {
                 name: &alias.name,
             },
         );
-        let _ = self.resolve_alias_annotation(&alias.target);
+        let target = self.resolve_alias_annotation(&alias.target);
+        if alias.error_role.is_some() {
+            let target = self.expand_type_aliases(target);
+            self.check_error_set_members(&target, alias.target.span);
+        }
         self.current_type_param_bound_details.pop();
         self.symbols.exit_scope();
     }

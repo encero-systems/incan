@@ -326,6 +326,7 @@ impl Builder<'_> {
     ) -> Result<Option<(Vec<usize>, Path)>, Unavailable> {
         match &expression.node {
             Expr::Paren(inner) => self.projected_view_place(inner, incoming),
+            Expr::Field(..) if self.checker.type_info.is_checked_diagnostic_getter(expression.span) => Ok(None),
             Expr::Field(base, _) => {
                 let Some((incoming, mut path)) = self.projected_view_place(base, incoming)? else {
                     return Ok(None);
@@ -528,7 +529,14 @@ impl Builder<'_> {
         let mut root = expression;
         let mut projected = false;
         loop {
-            if self.checker.type_info.immutable_ownership_value(root) {
+            if self.checker.type_info.immutable_ownership_value(root)
+                || self.checker.type_info.is_checked_diagnostic_getter(root.span)
+                || self
+                    .checker
+                    .type_info
+                    .checked_module_field_construction(root.span)
+                    .is_some()
+            {
                 return Ok(None);
             }
             if matches!(root.node, Expr::Field(..)) && self.module_static(root.span) {

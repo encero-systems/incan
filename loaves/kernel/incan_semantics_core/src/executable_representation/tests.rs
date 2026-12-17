@@ -183,6 +183,7 @@ fn generic_holder_declaration(
     field: CanonicalSymbolId,
 ) -> crate::body_ir::NominalDeclaration {
     crate::body_ir::NominalDeclaration {
+        error_diagnostic: None,
         linked_layout_witness: None,
         record_package_identity: None,
         record_identity_absence: None,

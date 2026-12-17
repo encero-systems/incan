@@ -62,6 +62,7 @@ pub(super) fn native_bridge_items(plan: &Plan, span: rustc_span::Span) -> Result
     items.extend(crate::panic_hooks::items(plan, span)?);
     items.extend(crate::field_metadata::items(plan, span)?);
     items.extend(crate::comparison_bridges::items(plan, span)?);
+    items.extend(crate::error_diagnostics::items(plan, span)?);
     items.extend(crate::fallible_bridges::items(plan, span)?);
     items.extend(crate::fallible_bridges::ordinary_items(plan, span)?);
     items.extend(crate::callable_bridges::items(plan, span)?);

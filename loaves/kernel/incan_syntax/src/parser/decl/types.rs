@@ -67,6 +67,7 @@ impl<'a> Parser<'a> {
                 name,
                 type_params,
                 target,
+                error_role: None,
             }))
         }
     }

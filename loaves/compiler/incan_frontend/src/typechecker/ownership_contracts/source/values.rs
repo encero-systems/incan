@@ -94,8 +94,9 @@ impl Builder<'_> {
     pub(super) fn retaining_call_projection(&self, expression: &Spanned<Expr>) -> bool {
         let expression = super::super::builtins::view_call(expression);
         self.projection_holds_dependency(expression)
-            && super::call_results::call_result_projection(&self.checker.type_info, expression)
-                .is_some_and(|projection| projection.retains_source)
+            && (self.checker.type_info.is_checked_diagnostic_getter(expression.span)
+                || super::call_results::call_result_projection(&self.checker.type_info, expression)
+                    .is_some_and(|projection| projection.retains_source))
     }
 
     /// Evaluate index operands before the projection reads the base's retained sources.
@@ -204,13 +205,18 @@ impl Builder<'_> {
     /// arguments substituted; a newtype yields its substituted underlying type. `None` without a checked nominal owner
     /// or field binding.
     fn constructor_argument_types(&self, span: Span) -> Option<Vec<ResolvedType>> {
-        let ty = self.checker.type_info.expr_type(span)?;
+        let facts = &self.checker.type_info;
+        let ty = facts
+            .calls
+            .body_ir_constructor_types
+            .get(&span)
+            .or_else(|| facts.expr_type(span))?;
         let (owner, arguments) = match ty {
             ResolvedType::Named(owner) => (owner, &[][..]),
             ResolvedType::Generic(owner, arguments) => (owner, arguments.as_slice()),
             _ => return None,
         };
-        let (parameters, fields, order) = match self.checker.lookup_type_info(owner)? {
+        let (parameters, fields, order) = match self.checker.lookup_semantic_type_info(owner)? {
             TypeInfo::Model(info) => (&info.type_params, &info.fields, &info.field_order),
             TypeInfo::Class(info) => (&info.type_params, &info.fields, &info.field_order),
             TypeInfo::Newtype(info) => {
@@ -640,14 +646,20 @@ impl Builder<'_> {
                 loans: Vec::new(),
             });
         }
-        let owner = if self.prospective || projected {
+        let qualified = !matches!(callee.node, Expr::Ident(_));
+        let module_owner = qualified
+            .then(|| facts.checked_module_field_construction(span))
+            .flatten();
+        let owner = if let Some(owner) = module_owner {
+            Some(owner)
+        } else if self.prospective || projected {
             facts
                 .resolved_identity(span)
                 .or_else(|| facts.resolved_identity(callee.span))
         } else {
             facts.resolved_identity(callee.span)
         };
-        if (!self.prospective && !projected && !matches!(callee.node, Expr::Ident(_)))
+        if (!self.prospective && !projected && qualified && module_owner.is_none())
             || owner.is_none_or(|owner| {
                 !matches!(
                     owner.kind,
@@ -1032,6 +1044,15 @@ impl Builder<'_> {
         }
         match &value.node {
             Expr::Literal(_) | Expr::FString(_) | Expr::List(_) => true,
+            Expr::Field(_, _)
+                if self
+                    .checker
+                    .type_info
+                    .checked_module_field_construction(value.span)
+                    .is_some() =>
+            {
+                true
+            }
             Expr::Ident(_) | Expr::Field(_, _) => {
                 self.checker
                     .type_info
@@ -1069,10 +1090,12 @@ impl Builder<'_> {
                         })
             }
             Expr::MethodCall(..) => {
-                self.checker
-                    .type_info
-                    .expr_type(value.span)
-                    .is_some_and(super::call_results::plain_result)
+                self.selected_constructor_fields(value.span).is_some()
+                    || self
+                        .checker
+                        .type_info
+                        .expr_type(value.span)
+                        .is_some_and(super::call_results::plain_result)
                     || self.checked_clone_call(value.span)
                     || self
                         .checker

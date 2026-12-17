@@ -147,6 +147,7 @@ pub(super) fn api_model(
     let docstring = model.docstring.clone();
     ApiModel {
         name: export.name.clone(),
+        error_path: export.error_path.clone(),
         anchor: anchor(module_path, &export.name, span),
         docstring_sections: parse_docstring(docstring.as_deref()),
         docstring,
@@ -374,6 +375,7 @@ pub(super) fn api_type_alias(
         anchor: anchor(module_path, &alias.name, span),
         type_alias: TypeAliasExport {
             name: export.name.clone(),
+            is_error_case: export.is_error_case,
             type_params: type_params(&export.type_params),
             target: type_ref_from_resolved(&export.target),
         },

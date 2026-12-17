@@ -121,6 +121,9 @@ impl TypeChecker {
         for module in &api.modules {
             let mut scope = BTreeMap::new();
             for declaration in &module.declarations {
+                if declaration.is_qualified_error_member() {
+                    continue;
+                }
                 let name = Self::api_declaration_name(declaration);
                 let Some((declaring_module, declared_name)) =
                     self.api_nominal_declaration_path(library, api, &module.module_path, name)
@@ -391,6 +394,7 @@ impl TypeChecker {
             self.type_aliases.insert(
                 key,
                 crate::typechecker::TypeAliasTarget {
+                    error_role: None,
                     nominal_identities: Default::default(),
                     type_params: declared.type_params.iter().map(|param| param.name.clone()).collect(),
                     target,

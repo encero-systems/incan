@@ -49,6 +49,7 @@ fn carrier(name: &str, arguments: Vec<IncanType>) -> NominalDeclaration {
         (1000, 1200),
     );
     NominalDeclaration {
+        error_diagnostic: None,
         linked_layout_witness: None,
         record_package_identity: None,
         record_identity_absence: None,

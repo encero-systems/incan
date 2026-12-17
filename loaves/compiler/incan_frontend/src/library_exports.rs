@@ -518,6 +518,8 @@ pub enum CheckedPresetValue {
 #[derive(Debug, Clone)]
 pub struct CheckedTypeAliasExport {
     pub name: String,
+    /// Whether a checked error alias selects one case. Ordinary type aliases omit this fact.
+    pub is_error_case: Option<bool>,
     pub type_params: Vec<CheckedTypeParam>,
     pub target: ResolvedType,
 }
@@ -534,6 +536,8 @@ pub struct CheckedAliasExport {
 #[derive(Debug, Clone)]
 pub struct CheckedModelExport {
     pub name: String,
+    /// The authored case path of a compiler-owned payload model.
+    pub error_path: Vec<String>,
     pub type_params: Vec<CheckedTypeParam>,
     pub traits: Vec<String>,
     pub trait_adoptions: Vec<CheckedTypeBound>,

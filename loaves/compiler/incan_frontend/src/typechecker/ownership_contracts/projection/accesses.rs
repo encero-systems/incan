@@ -477,6 +477,15 @@ impl SourceAccesses<'_, '_> {
         }
         match &expression.node {
             _ if self.proof.facts.immutable_ownership_value(expression) => {}
+            Expr::Field(receiver, _) if self.proof.facts.is_checked_diagnostic_getter(expression.span) => {
+                self.method_access(expression, receiver, &[], consume)?
+            }
+            Expr::Field(..)
+                if self
+                    .proof
+                    .facts
+                    .checked_module_field_construction(expression.span)
+                    .is_some() => {}
             Expr::Ident(_) | Expr::SelfExpr | Expr::Field(_, _) | Expr::Index(_, _) => {
                 self.stored_place_access(expression, consume)?
             }
@@ -645,6 +654,14 @@ impl SourceAccesses<'_, '_> {
         if self
             .proof
             .facts
+            .checked_module_field_construction(expression.span)
+            .is_some()
+        {
+            return self.constructor_accesses(arguments);
+        }
+        if self
+            .proof
+            .facts
             .resolved_identity(expression.span)
             .is_some_and(|identity| identity.kind == incan_semantics_core::SemanticSourceTargetKind::Variant)
         {
@@ -721,7 +738,7 @@ impl SourceAccesses<'_, '_> {
             .get(&expression.span)
             .ok_or("source access method call has no checked invocation")?;
         if invocation.receiver_owned {
-            self.expression(receiver, true)?;
+            self.owned_method_receiver_access(receiver, invocation)?;
             return self.invocation_arguments(expression.span, Some(receiver), invocation, arguments);
         }
         if invocation.receiver.is_none() {
@@ -732,6 +749,22 @@ impl SourceAccesses<'_, '_> {
         }
         self.fresh_method_receiver(receiver, invocation)?;
         self.invocation_arguments(expression.span, Some(receiver), invocation, arguments)
+    }
+
+    /// Authenticate the moved native receiver's source before reapplying its ownership constraint in replay.
+    fn owned_method_receiver_access(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        invocation: &flow::Invocation,
+    ) -> Result<(), &'static str> {
+        let source = self.place(receiver)?.map(|(place, _)| place);
+        if source != invocation.receiver_source {
+            return Err("owned method receiver differs from its checked source place");
+        }
+        if let Some(source) = source {
+            self.constrained.insert(source.root);
+        }
+        self.expression(receiver, true)
     }
 
     /// Claim a builtin access over a computed receiver only when the graph ties it to that exact temporary or to a
@@ -867,26 +900,37 @@ impl SourceAccesses<'_, '_> {
             return self.invocation_arguments(expression.span, None, invocation, arguments);
         }
         let carrier = super::super::builtins::carrier_constructor(self.proof.facts, callee).is_some();
-        let construction = self.proof.facts.constructor_field_binding(expression.span).is_some();
+        if !carrier && self.proof.facts.constructor_field_binding(expression.span).is_some() {
+            return self.constructor_accesses(arguments);
+        }
         for argument in arguments {
             let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
                 return Err("source access needs fixed call arguments");
             };
             if carrier {
                 self.retained_source(value, false)?;
-                continue;
+            } else {
+                self.expression(value, false)?;
             }
-            let consume = construction
-                && self.place(value)?.is_some_and(|(place, through)| {
-                    through.is_none()
-                        && self
-                            .proof
-                            .graph
-                            .permissions
-                            .get(&place.root)
-                            .is_some_and(|permission| permission.transferable)
-                })
-                && !self.copy_value(value)?
+        }
+        Ok(())
+    }
+
+    /// Visit the owned fields of an authenticated lexical or qualified nominal constructor in written order.
+    fn constructor_accesses(&mut self, arguments: &[CallArg]) -> Result<(), &'static str> {
+        for argument in arguments {
+            let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
+                return Err("source access needs fixed construction field arguments");
+            };
+            let consume = self.place(value)?.is_some_and(|(place, through)| {
+                through.is_none()
+                    && self
+                        .proof
+                        .graph
+                        .permissions
+                        .get(&place.root)
+                        .is_some_and(|permission| permission.transferable)
+            }) && !self.copy_value(value)?
                 && !self.fresh_loop_constructor_materialization(value)?;
             if consume && let Some((place, _)) = self.place(value)? {
                 self.constrained.insert(place.root);

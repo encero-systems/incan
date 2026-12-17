@@ -261,6 +261,9 @@ pub struct LoopContext {
 /// Resolved target for a source-level `type Alias = Target` declaration.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TypeAliasTarget {
+    /// Compiler-generated namespace role for a case or family declared by `error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_role: Option<crate::ast::ErrorAliasRole>,
     pub type_params: Vec<String>,
     pub target: ResolvedType,
     /// Nominal leaves accepted in the alias's declaring scope. Importing the alias retains these owners even when
@@ -1188,6 +1191,7 @@ pub(crate) fn is_public_decl(decl: &Spanned<Declaration>) -> bool {
         Declaration::Model(m) => matches!(m.visibility, Visibility::Public),
         Declaration::Class(c) => matches!(c.visibility, Visibility::Public),
         Declaration::Enum(e) => matches!(e.visibility, Visibility::Public),
+        Declaration::Error(e) => matches!(e.visibility, Visibility::Public),
         Declaration::Alias(a) => matches!(a.visibility, Visibility::Public),
         Declaration::TypeAlias(a) => matches!(a.visibility, Visibility::Public),
         Declaration::Newtype(n) => matches!(n.visibility, Visibility::Public),
@@ -1210,6 +1214,7 @@ pub(crate) fn declaration_name(decl: &Spanned<Declaration>) -> Option<&str> {
         Declaration::Model(m) => Some(m.name.as_str()),
         Declaration::Class(c) => Some(c.name.as_str()),
         Declaration::Enum(e) => Some(e.name.as_str()),
+        Declaration::Error(e) => Some(e.name.as_str()),
         Declaration::Alias(a) => Some(a.name.as_str()),
         Declaration::TypeAlias(a) => Some(a.name.as_str()),
         Declaration::Newtype(n) => Some(n.name.as_str()),

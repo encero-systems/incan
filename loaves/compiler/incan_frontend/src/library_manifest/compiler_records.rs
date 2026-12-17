@@ -709,6 +709,18 @@ fn authored_record(
         Some(declaration) => super::signature_positions::split(declaration).map_err(LibraryManifestError::Serialize)?,
         None => (Vec::new(), None),
     };
+    let storage = match declaration {
+        Some(crate::api_metadata::ApiDeclaration::Model(model)) if !model.error_path.is_empty() => {
+            Some(internal_models_native::library_error_declarations::encode_error_case_path(&model.error_path))
+        }
+        Some(crate::api_metadata::ApiDeclaration::TypeAlias(alias)) => alias
+            .type_alias
+            .is_error_case
+            .map(internal_models_native::library_error_declarations::encode_error_alias_role),
+        _ => None,
+    }
+    .transpose()
+    .map_err(LibraryManifestError::Serialize)?;
     let value = encode_library_declaration(
         &key,
         LibraryDeclarationRow {
@@ -717,7 +729,7 @@ fn authored_record(
             exported,
             signature,
             signature_positions,
-            storage: None,
+            storage,
             references,
             body_digest,
         },

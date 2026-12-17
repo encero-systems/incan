@@ -81,6 +81,7 @@ pub(super) fn property_export_from_api(property: &ApiProperty) -> PropertyExport
 pub fn model_export_from_api(model: &ApiModel) -> ModelExport {
     ModelExport {
         name: model.name.clone(),
+        error_path: model.error_path.clone(),
         type_params: model.type_params.clone(),
         traits: model.traits.clone(),
         trait_adoptions: model.trait_adoptions.clone(),

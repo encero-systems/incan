@@ -258,10 +258,19 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 local.ty.collection(),
                 Some((CollectionTypeId::Option | CollectionTypeId::Result, _))
             )
-            && let [tuple @ bir::Pattern::Tuple(_)] = fields.as_mut_slice()
+            && let [payload] = fields.as_mut_slice()
         {
-            self.transfer_temporary_tuple_bindings(tuple);
-            return;
+            match payload {
+                bir::Pattern::Tuple(_) => {
+                    self.transfer_temporary_tuple_bindings(payload);
+                    return;
+                }
+                bir::Pattern::UnionMember { fields, .. } => {
+                    self.transfer_temporary_error_bindings(fields);
+                    return;
+                }
+                _ => {}
+            }
         }
         let [bir::Pattern::Var(binding)] = fields.as_mut_slice() else {
             return;
@@ -281,6 +290,32 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             self.pattern_transfer_candidates.insert(binding.local);
             self.native_enum_payload_bindings.insert(binding.local);
+        }
+    }
+
+    /// Mark owned fields bound from the selected case of a fresh carrier. The enclosing Result gives up its
+    /// payload only after the arm's pattern has matched, and borrowed components retain their original owner.
+    fn transfer_temporary_error_bindings(&mut self, payload: &mut [bir::Pattern]) {
+        let [bir::Pattern::Nominal { target, fields }] = payload else {
+            return;
+        };
+        if !target
+            .canonical
+            .declaration_name
+            .starts_with(bir::ERROR_CASE_STORAGE_PREFIX)
+        {
+            return;
+        }
+        for (_, field) in fields {
+            if let bir::Pattern::Var(binding) = field
+                && self.locals.get(binding.local.index()).is_some_and(|local| {
+                    !matches!(local.ty, IncanType::Ref(_) | IncanType::RefMut(_)) && !self.reads_as_copy(&local.ty)
+                })
+            {
+                binding.fact = bir::OwnershipFact::Move;
+                binding.last_use = true;
+                self.native_enum_payload_bindings.insert(binding.local);
+            }
         }
     }
 

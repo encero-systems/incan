@@ -415,32 +415,48 @@ fn shape_api_method(reads: bool) -> Description {
 
 /// The `checked_namespace.ApiModel` record description: a model's name, anchor, noncanonical docstring and sections,
 /// decorators, type parameters, traits and adoptions, derives, fields, properties and methods.
-fn shape_api_model() -> Description {
-    model_description(
+fn shape_api_model(error_declarations: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+        ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
+        ModelField::non_canonical(b"\x6e\x50\xd9\x8d\x24\x31", "docstring", "option<string>"),
+        ModelField::non_canonical(
+            b"\xf7\xea\x2f\x6a\xdd\xd6",
+            "docstring_sections",
+            "option<record@fefefb4a64ba>",
+        ),
+        ModelField::new(b"\x4c\xc3\x59\x9f\x82\x5d", "decorators", "list<record@3681cf30afc4>"),
+        ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
+        ModelField::new(b"\x9e\x27\x94\x08\x61\xd7", "traits", "list<string>"),
+        ModelField::new(
+            b"\x81\x2f\xff\x9c\x3c\xf4",
+            "trait_adoptions",
+            "list<record@520b906148ca>",
+        ),
+        ModelField::new(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>"),
+        ModelField::new(b"\xbf\xe5\xd6\x97\x16\x2d", "fields", "list<record@54738c6fe61a>"),
+        ModelField::new(b"\x96\xad\xb9\x24\x52\x86", "properties", "list<record@65a8153729b5>"),
+        ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
+    ];
+    if error_declarations {
+        fields.push(ModelField::new(
+            &ERROR_PATH.to_be_bytes()[2..],
+            "error_path",
+            "list<string>",
+        ));
+    }
+    crate::crumb_rows::model_description_with(
         b"\xc9\xf3\xa3\x4a\xd8\x9f\x00",
         "checked_namespace.ApiModel",
-        &[
-            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-            ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
-            ModelField::non_canonical(b"\x6e\x50\xd9\x8d\x24\x31", "docstring", "option<string>"),
-            ModelField::non_canonical(
-                b"\xf7\xea\x2f\x6a\xdd\xd6",
-                "docstring_sections",
-                "option<record@fefefb4a64ba>",
-            ),
-            ModelField::new(b"\x4c\xc3\x59\x9f\x82\x5d", "decorators", "list<record@3681cf30afc4>"),
-            ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
-            ModelField::new(b"\x9e\x27\x94\x08\x61\xd7", "traits", "list<string>"),
-            ModelField::new(
-                b"\x81\x2f\xff\x9c\x3c\xf4",
-                "trait_adoptions",
-                "list<record@520b906148ca>",
-            ),
-            ModelField::new(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>"),
-            ModelField::new(b"\xbf\xe5\xd6\x97\x16\x2d", "fields", "list<record@54738c6fe61a>"),
-            ModelField::new(b"\x96\xad\xb9\x24\x52\x86", "properties", "list<record@65a8153729b5>"),
-            ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
-        ],
+        &fields,
+        |field| {
+            let absence = if field.identity == ERROR_PATH.to_be_bytes()[2..] {
+                "empty"
+            } else {
+                "required"
+            };
+            crate::crumb_rows::description_field_with_absence(field, absence)
+        },
     )
 }
 

@@ -1214,6 +1214,7 @@ def describe_try_error_routing() -> Description:
         variant_schema(b"\x0c\x3b\x7e\x50\xd1\x5d", "SameType", [ModelField(identity=b"\xe5\xbd\xba\x7c\x7b\xee", name="error_type", storage="enum@b0e0f36c4c22", canonical=true)]),
         variant_schema(b"\x85\x77\xfb\x80\xe8\xd0", "ConversionRequired", [ModelField(identity=b"\xe6\x35\xed\xd7\xd1\xe1", name="source_error_type", storage="enum@b0e0f36c4c22", canonical=true), ModelField(identity=b"\x71\x75\x5d\xcb\x33\x4f", name="destination_error_type", storage="enum@b0e0f36c4c22", canonical=true)]),
         variant_schema(b"\x36\xaf\xca\x80\x2c\x4d", "Unresolved", []),
+        variant_schema(b"\x27\xc8\x1d\xbc\x10\xfe", "ClosedSetWidening", [ModelField(identity=b"\xe6\x35\xed\xd7\xd1\xe1", name="source_error_type", storage="enum@b0e0f36c4c22", canonical=true), ModelField(identity=b"\x71\x75\x5d\xcb\x33\x4f", name="destination_error_type", storage="enum@b0e0f36c4c22", canonical=true), ModelField(identity=b"\xba\xb0\xce\x80\x5a\xdc", name="destination_members", storage="list<u64>", canonical=true)]),
     ])
 
 def describe_type_metadata_operation() -> Description:

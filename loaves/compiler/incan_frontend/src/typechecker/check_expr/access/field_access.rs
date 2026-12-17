@@ -2,8 +2,8 @@
 
 use super::{
     CallableParam, CanonicalSymbolId, CompileError, EnumInfo, Expr, GenericPartialTarget, IdentKind, ResolvedType,
-    RustItemInfo, RustItemKind, SemanticSourceTargetKind, Span, Spanned, SymbolKind, TypeBoundInfo, TypeChecker,
-    TypeInfo, VariantInfo, Visibility, canonical_public_library_type_name, conventions, errors,
+    RustItemInfo, RustItemKind, RustPathMethodCall, SemanticSourceTargetKind, Span, Spanned, SymbolKind, TypeBoundInfo,
+    TypeChecker, TypeInfo, VariantInfo, Visibility, canonical_public_library_type_name, conventions, errors,
     substitute_resolved_type, surface_types, type_param_subst_map,
 };
 use crate::ast::ImportPath;
@@ -420,6 +420,37 @@ impl TypeChecker {
         None
     }
 
+    /// Select a standard diagnostic getter from its retained native owner and method signature.
+    fn checked_diagnostic_property(
+        &mut self,
+        base: &Spanned<Expr>,
+        ty: &ResolvedType,
+        field: &str,
+        span: Span,
+    ) -> Option<ResolvedType> {
+        if !matches!(field, "root" | "message" | "upstream") {
+            return None;
+        }
+        let path = self.rust_canonical_path_for_receiver_type(ty)?;
+        if !incan_lang::lang::stdlib::diagnostics::is_native_property(&path, field) {
+            return None;
+        }
+        let metadata = self.rust_item_metadata_for_path(&path)?;
+        self.resolve_rust_path_method_call(RustPathMethodCall {
+            rust_path: &path,
+            method: field,
+            receiver_metadata: Some(&metadata),
+            receiver_binding: None,
+            receiver_expr: base,
+            type_args: &[],
+            args: &[],
+            arg_types: &[],
+            receiver_span: base.span,
+            expected_return_ty: None,
+            span,
+        })
+    }
+
     /// Type-check a field access against its retained value owner before consulting source-facing inference. Foreign
     /// collection elements keep their declaring fields. A payload-free enum variant can obtain its closed owner only
     /// from a receiver application or a destination naming an instantiation of that same declaration.
@@ -430,6 +461,9 @@ impl TypeChecker {
         span: Span,
         expected: Option<&ResolvedType>,
     ) -> ResolvedType {
+        if let Some(result) = self.check_error_case_value(base, field, span, expected) {
+            return result;
+        }
         if let Some(result) = self.check_c_binding_enum_constant(base, field, span) {
             return result;
         }
@@ -454,6 +488,9 @@ impl TypeChecker {
         }
         if let Some(callable) = Self::argument_model_callable(base_ty) {
             return self.check_argument_model_field(base_ty, callable, field, span);
+        }
+        if let Some(result) = self.checked_diagnostic_property(base, base_ty, field, span) {
+            return result;
         }
         if let Some(result) = self.resolve_checked_extractor_field(base, base_ty, field, span) {
             return result;

@@ -7,6 +7,29 @@ use super::{
 };
 use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 
+/// The common Error message member, shared by authored families and their concrete cases.
+pub const ERROR_MESSAGE_MEMBER: &str = "message";
+
+/// The standard message dispatch that only checking a closed authored error carrier may select.
+pub fn closed_error_message_identity() -> CanonicalSymbolId {
+    error_member_identity(ERROR_MESSAGE_MEMBER)
+}
+
+/// Identify only members selected by checking the common error contract.
+pub fn error_member_identity(member: &str) -> CanonicalSymbolId {
+    use crate::{SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
+    use incan_lang::lang::traits::{TraitId, as_str};
+
+    CanonicalSymbolId {
+        namespace: SymbolNamespace::Member,
+        origin: SymbolOrigin::Builtin,
+        declaration_name: format!("{}.{member}", as_str(TraitId::Error)),
+        kind: SemanticSourceTargetKind::Method,
+        scope_discriminant: None,
+        declaration_span: HirSourceSpan::new(0, 0),
+    }
+}
+
 /// Call target for a [`StatementKind::Call`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Callee {

@@ -1,0 +1,20 @@
+# behavior: An authored error case keeps its immutable named payload and message through Result propagation
+# expect-stdout:
+#   Missing configuration settings.json
+
+error ConfigurationError:
+    Missing(path: str) = f"Missing configuration {path}"
+
+
+def read_config() -> Result[int, ConfigurationError.Missing]:
+    return Err(ConfigurationError.Missing("settings.json"))
+
+
+def load_config() -> Result[int, ConfigurationError]:
+    return Ok(read_config()?)
+
+
+def main() -> None:
+    match load_config():
+        Ok(_) => assert false
+        Err(failure) => println(failure.message())

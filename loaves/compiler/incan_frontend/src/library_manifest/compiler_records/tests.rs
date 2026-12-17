@@ -19,7 +19,8 @@ use std::{fs, path::Path, sync::Arc};
 /// The manifest a library publishing `source` as version `version` would carry, with its checked API.
 fn manifest(source: &str, version: &str) -> Result<LibraryManifest, String> {
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
-    let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    crate::error_projection::project_error_declarations(&mut program).map_err(|error| error.message)?;
     let mut checker = typechecker::TypeChecker::new();
     checker.set_current_package_identity(Some("prices".to_owned()));
     checker.set_current_module_path(Some(vec!["prices".to_owned()]));
@@ -58,6 +59,84 @@ fn digests(source: &str, version: &str, manifest_digest: &str) -> Result<FactDig
         .compiler_records(manifest_digest)
         .map_err(|error| error.to_string())?;
     Ok(set.digests)
+}
+
+/// Keep qualified error members in the declaration records while publishing the ordinary Loaf install scope.
+#[test]
+fn authored_error_members_publish_typed_loaf_records() -> Result<(), Box<dyn std::error::Error>> {
+    let producer = "pub error PriceError:\n    Invalid(path: str) = path\n";
+    for (consumer_module, mut manifest, origin) in [
+        ("pub::pricing", manifest(producer, "0.1.0")?, vec!["prices".to_owned()]),
+        (
+            "pub::pricing.money",
+            namespaced(producer)?,
+            vec!["prices".to_owned(), "money".to_owned()],
+        ),
+    ] {
+        let install = typechecker::TypeChecker::new().loaf_install_record("prices", &manifest);
+        let prepared = manifest.prepare_install_record(&install, false)?;
+        let publication = manifest.publication_header()?;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("prices.incnlib");
+        fs::write(&path, &publication)?;
+        manifest.write_test_loaf_facts(&path.with_extension("incnfacts"), &publication, Some(prepared))?;
+        assert!(
+            install
+                .modules
+                .iter()
+                .all(|module| !module.type_scope.contains_key("PriceError.Invalid"))
+        );
+
+        let mut consumer = typechecker::TypeChecker::new();
+        consumer.loaves = Arc::new(LoafIndex::deferred([(
+            "pricing".into(),
+            "prices".into(),
+            root.path().to_owned(),
+            false,
+        )])?);
+        let graph = &manifest.contract_metadata.identity_graph;
+        for (name, expected_role) in [("PriceError", false), ("PriceError.Invalid", true)] {
+            let public_path = origin
+                .iter()
+                .cloned()
+                .chain(std::iter::once(name.to_owned()))
+                .collect::<Vec<_>>();
+            let identity = graph
+                .canonical_for_public_path(&public_path)
+                .ok_or_else(|| format!("missing identity {name}"))?;
+            let key = crate::library_manifest::declaration_key(&identity, None).ok_or("missing typed alias key")?;
+            let declaration = consumer
+                .loaves
+                .scoped_declaration("pricing", &key)?
+                .ok_or_else(|| format!("missing declaration {name}"))?;
+            let crate::api_metadata::ApiDeclaration::TypeAlias(alias) = declaration.as_ref() else {
+                return Err(format!("invalid typed alias {declaration:?}").into());
+            };
+            assert_eq!(alias.type_alias.is_error_case, Some(expected_role), "{name}");
+        }
+        let source = format!(
+            r#"
+from {consumer_module} import PriceError as PricingFailure
+
+def fail() -> Result[int, PricingFailure]:
+    return Err(PricingFailure.Invalid("cents"))
+
+def reason(error: PricingFailure) -> str:
+    match error:
+        PricingFailure.Invalid(path) => return path
+"#
+        );
+        let tokens = lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+        let caller = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let result = consumer.check_test_program(&caller);
+        let imported = consumer
+            .type_aliases
+            .get("PricingFailure.Invalid")
+            .ok_or_else(|| format!("missing imported case alias: {result:?}"))?;
+        assert_eq!(imported.error_role, Some(crate::ast::ErrorAliasRole::Case));
+        result.map_err(|errors| format!("{}: {errors:?}", imported.target))?;
+    }
+    Ok(())
 }
 
 const PRICE: &str = "pub def price() -> int:\n    \"\"\"The list price.\"\"\"\n    return 1999\n";
@@ -633,7 +712,8 @@ fn declaration_rows_keep_defaults_and_layout_with_the_signature() -> Result<(), 
 /// declaration identities materialized as an installed Loaf carries them.
 fn namespaced(source: &str) -> Result<LibraryManifest, String> {
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
-    let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    crate::error_projection::project_error_declarations(&mut program).map_err(|error| error.message)?;
     let module = vec!["money".to_owned()];
     let mut checker = typechecker::TypeChecker::new();
     checker.set_current_package_identity(Some("prices".into()));

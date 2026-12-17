@@ -116,6 +116,30 @@ impl TypeChecker {
             .body_ir_nominal_pattern_owners
             .remove(&name.span);
         let (subject_ty, borrow) = borrowed_pattern_subject(expected_ty);
+        if let Some(case) = self.error_pattern_carrier(&name.node)
+            && let Some((case_name, _)) = crate::typechecker::union_member_identity::nominal_parts(&case)
+        {
+            let selected = self.union_pattern_target_type(subject_ty, &name.node);
+            if (selected.is_some() || self.match_union_member_matches(subject_ty, &case))
+                && self.check_nominal_constructor_pattern(name, case_name, sub_patterns, &case, borrow)
+            {
+                if let Some(owner) = self.imported_error_case_identity(case_name) {
+                    self.type_info.record_resolved_identity(name.span, owner);
+                }
+                let site = crate::error_projection::case_pattern_member_site(pattern_span, name.span);
+                self.record_expr_type(site, selected.unwrap_or(case));
+            } else {
+                self.errors.push(crate::diagnostics::CompileError::type_error(
+                    format!(
+                        "Error case '{}' is outside the matched error set",
+                        name.node.replace("::", ".")
+                    ),
+                    name.span,
+                ));
+            }
+            return;
+        }
+
         let (enum_qualifier_opt, ctor_name) = Self::split_pattern_constructor_name(name.node.as_str());
         if enum_qualifier_opt.is_none()
             && self.check_union_constructor_pattern(name, ctor_name, sub_patterns, expected_ty)
@@ -226,44 +250,64 @@ impl TypeChecker {
         borrow: Option<PatternBorrow>,
     ) {
         let mut provided = HashSet::new();
-        for arg in patterns {
-            match arg {
-                PatternArg::Positional(pattern) => {
-                    self.errors.push(errors::positional_pattern_not_supported(
-                        self.diagnostic_nominal_name(type_name),
-                        pattern.span,
-                    ));
+        let mut started_named = false;
+        for (index, argument) in patterns.iter().enumerate() {
+            let positional_field;
+            let (field_name, pattern) = match argument {
+                PatternArg::Named(field, pattern) => {
+                    started_named = true;
+                    (field, pattern)
                 }
-                PatternArg::Named(field_name, pattern) => {
-                    let Some((canonical_name, info)) = self.resolve_field_info(fields, &field_name.node, true, true)
-                    else {
-                        self.errors.push(errors::missing_field(
-                            self.diagnostic_nominal_name(type_name),
-                            &field_name.node,
-                            field_name.span,
-                        ));
-                        continue;
+                PatternArg::Positional(pattern) => {
+                    let field = match self.lookup_semantic_type_info(type_name) {
+                        Some(TypeInfo::Model(model))
+                            if !started_named
+                                && (model.error_path.is_some()
+                                    || self.imported_error_case_identity(type_name).is_some()) =>
+                        {
+                            model.field_order.get(index).cloned()
+                        }
+                        _ => None,
                     };
-                    if let Some(identity) = info.identity.clone() {
-                        self.record_nominal_member_identity(type_name, field_name.span, identity);
-                    }
-                    if self.private_field_is_inaccessible(type_name, info) {
-                        self.errors
-                            .push(self.private_field_error(type_name, info, &field_name.node, field_name.span));
-                        continue;
-                    }
-                    if !provided.insert(canonical_name.clone()) {
-                        self.errors.push(errors::duplicate_pattern_field(
+                    let Some(field) = field else {
+                        self.errors.push(errors::positional_pattern_not_supported(
                             self.diagnostic_nominal_name(type_name),
-                            canonical_name.as_str(),
                             pattern.span,
                         ));
                         continue;
-                    }
-                    let field_ty = substitute_resolved_type(&info.ty, substitutions);
-                    self.check_pattern(pattern, &borrowed_pattern_payload(field_ty, borrow));
+                    };
+                    positional_field = Spanned::new(field, pattern.span);
+                    (&positional_field, pattern)
                 }
+            };
+            let Some((canonical_name, info)) = self.resolve_field_info(fields, &field_name.node, true, true) else {
+                self.errors.push(errors::missing_field(
+                    self.diagnostic_nominal_name(type_name),
+                    &field_name.node,
+                    field_name.span,
+                ));
+                continue;
+            };
+            if matches!(argument, PatternArg::Named(_, _))
+                && let Some(identity) = info.identity.clone()
+            {
+                self.record_nominal_member_identity(type_name, field_name.span, identity);
             }
+            if self.private_field_is_inaccessible(type_name, info) {
+                self.errors
+                    .push(self.private_field_error(type_name, info, &field_name.node, field_name.span));
+                continue;
+            }
+            if !provided.insert(canonical_name.clone()) {
+                self.errors.push(errors::duplicate_pattern_field(
+                    self.diagnostic_nominal_name(type_name),
+                    canonical_name.as_str(),
+                    pattern.span,
+                ));
+                continue;
+            }
+            let field_ty = substitute_resolved_type(&info.ty, substitutions);
+            self.check_pattern(pattern, &borrowed_pattern_payload(field_ty, borrow));
         }
     }
 

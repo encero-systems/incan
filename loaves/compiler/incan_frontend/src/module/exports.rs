@@ -62,6 +62,11 @@ pub fn exported_symbols(ast: &Program) -> Vec<ExportedSymbol> {
                     exports.push(ExportedSymbol::Reexported(a.name.clone()));
                 }
             }
+            Declaration::Error(error) => {
+                if matches!(error.visibility, Visibility::Public) {
+                    exports.push(ExportedSymbol::Type(error.name.clone()));
+                }
+            }
             Declaration::Newtype(n) => {
                 if matches!(n.visibility, Visibility::Public) {
                     exports.push(ExportedSymbol::Type(n.name.clone()));

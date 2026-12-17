@@ -253,6 +253,7 @@ mod tests {
         });
         manifest.exports.models.push(ModelExport {
             name: "Value".into(),
+            error_path: Vec::new(),
             type_params: Vec::new(),
             traits: Vec::new(),
             trait_adoptions: Vec::new(),

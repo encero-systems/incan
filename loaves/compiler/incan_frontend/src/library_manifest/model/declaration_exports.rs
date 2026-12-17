@@ -259,6 +259,9 @@ pub struct FunctionExport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeAliasExport {
     pub name: String,
+    /// Whether a checked error alias selects one case. Ordinary type aliases omit this fact.
+    #[serde(skip)]
+    pub is_error_case: Option<bool>,
     pub type_params: Vec<TypeParamExport>,
     pub target: TypeRef,
 }
@@ -267,6 +270,9 @@ pub struct TypeAliasExport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelExport {
     pub name: String,
+    /// The authored path of a generated error case model.
+    #[serde(skip)]
+    pub error_path: Vec<String>,
     pub type_params: Vec<TypeParamExport>,
     /// Traits implemented by the model.
     pub traits: Vec<String>,

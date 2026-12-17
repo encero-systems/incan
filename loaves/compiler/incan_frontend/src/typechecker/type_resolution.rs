@@ -480,6 +480,9 @@ impl TypeChecker {
     /// The proof was recorded by [`Self::resolve_qualified_type_annotations`]; an unproven spelling stays `None` so
     /// the resolver yields `Unknown` and the validation walk reports it.
     pub(super) fn qualified_type_annotation_resolved_type(&self, segments: &[String]) -> Option<ResolvedType> {
+        if let Some((name, _)) = self.qualified_error_alias(segments) {
+            return Some(ResolvedType::Named(name));
+        }
         self.type_info
             .qualified_type_reference(&segments.join("."))
             .map(|reference| self.qualified_reference_member_spelling(reference.resolved.clone(), &reference.identity))
@@ -721,7 +724,9 @@ impl TypeChecker {
             return;
         }
         let spelling = segments.join(".");
-        if self.type_info.qualified_type_reference(&spelling).is_some() {
+        if self.type_info.qualified_type_reference(&spelling).is_some()
+            || self.qualified_error_alias(segments).is_some()
+        {
             return;
         }
         if self

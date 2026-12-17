@@ -1,0 +1,20 @@
+"""Borrowed inspection of an error and its relationships."""
+
+from rust::incan_std_primitives::error_diagnostics import AggregateView as NativeAggregateView
+from rust::incan_std_primitives::error_diagnostics import CauseView as NativeCauseView
+from rust::incan_std_primitives::error_diagnostics import DiagnosticNode as NativeDiagnosticNode
+from rust::incan_std_primitives::error_diagnostics import DiagnosticReport as NativeDiagnosticReport
+pub from rust::incan_std_primitives::error_diagnostics import format_error
+
+
+pub type DiagnosticReport = rusttype NativeDiagnosticReport:
+    """A read-only report borrowed from the error that owns it."""
+
+pub type DiagnosticNode = rusttype NativeDiagnosticNode:
+    """One retained error occurrence with its direct causes and aggregate members."""
+
+pub type CauseView = rusttype NativeCauseView:
+    """A read-only traversal of direct causes in declaration order."""
+
+pub type AggregateView = rusttype NativeAggregateView:
+    """A read-only traversal of registered aggregate members in operation order."""

@@ -33,6 +33,7 @@ pub trait Visitor {
             Declaration::TypeAlias(a) => self.visit_type_alias(a),
             Declaration::Newtype(n) => self.visit_newtype(n),
             Declaration::Enum(e) => self.visit_enum(e),
+            Declaration::Error(e) => self.visit_error_family(e),
             Declaration::Function(f) => self.visit_function(f),
             Declaration::TestModule(t) => self.visit_test_module(t),
             Declaration::VocabBlock(v) => self.visit_vocab_block(v),
@@ -56,6 +57,8 @@ pub trait Visitor {
     fn visit_type_alias(&mut self, _alias: &TypeAliasDecl) {}
     fn visit_newtype(&mut self, _newtype: &NewtypeDecl) {}
     fn visit_enum(&mut self, _enum: &EnumDecl) {}
+    /// Visit an authored closed error family or composition.
+    fn visit_error_family(&mut self, _error: &super::ErrorDecl) {}
     fn visit_function(&mut self, _func: &FunctionDecl) {}
     /// Visit an inline test module declaration in the AST.
     fn visit_test_module(&mut self, _test_module: &TestModuleDecl) {}

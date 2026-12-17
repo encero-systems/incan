@@ -67,7 +67,35 @@ pub fn evaluator_name(module: &BodyIrModule, body: &Body) -> String {
     if is_program_entry(module, body) && body.return_type == IncanType::Primitive(IncanPrimitiveType::Int) {
         return format!("__incan_integer_{name}");
     }
+    if is_program_entry(module, body) && has_diagnostic_result(module, body) {
+        return format!("__incan_diagnostic_body_{name}");
+    }
     name
+}
+
+/// Select a private entry evaluator when the checked failure type is an authored case or a closed family of them.
+fn has_diagnostic_result(module: &BodyIrModule, body: &Body) -> bool {
+    use incan_lang::lang::types::collections::CollectionTypeId;
+    let Some([_, error]) = body.return_type.collection_arguments(CollectionTypeId::Result) else {
+        return false;
+    };
+    match error.union_members() {
+        Some(cases) => !cases.is_empty() && cases.iter().all(|case| is_diagnostic_entry_case(module, body, case)),
+        None => is_diagnostic_entry_case(module, body, error),
+    }
+}
+
+/// Match a checked error case to its exact source or authenticated library declaration before the native plan exists.
+fn is_diagnostic_entry_case(module: &BodyIrModule, body: &Body, ty: &IncanType) -> bool {
+    let IncanType::Named(name) = ty else { return false };
+    let identity = body.named_type_identities.get(name);
+    module.nominal_declarations.iter().any(|declaration| {
+        crate::error_messages::is_diagnostic_declaration(declaration)
+            && match identity {
+                Some(identity) => identity == &declaration.canonical,
+                None => declaration.carrier_name() == *name,
+            }
+    })
 }
 
 /// The synchronous function that drives one async test's coroutine for the native test harness.
@@ -271,7 +299,7 @@ pub fn await_future(builder: &mut Builder, future: Place, destination: Place, sp
 /// Return the coroutine's checked output through the native function `entry_name`, preserving Result termination
 /// after executor setup: `main` for a program, the test wrapper for an async test.
 pub fn async_entry(
-    _module: &BodyIrModule,
+    module: &BodyIrModule,
     body: &Function,
     intrinsics: &mut Vec<EnumDeclaration>,
     entry_name: &str,
@@ -286,6 +314,7 @@ pub fn async_entry(
         span.clone(),
     )?;
     let mut path = "incan_native_runtime::run_future_entry";
+    let mut return_type = body.return_type.clone();
     let mut arguments = vec![future.clone()];
     if body.return_type != PlanType::Unit {
         let PlanType::Enum(owner, _) = &body.return_type else {
@@ -304,6 +333,10 @@ pub fn async_entry(
         }
         arguments = vec![errors[0].clone(), future.clone()];
         path = "incan_native_runtime::run_result_future_entry";
+        if diagnostic_result_error(module, &body.return_type, intrinsics).is_some() {
+            path = "incan_native_runtime::run_diagnostic_future_entry";
+            return_type = PlanType::Unit;
+        }
     }
     let call = |kind: CalleeKind, operands, destination: i64, target: i64| {
         TerminatorKind::Call(
@@ -337,7 +370,7 @@ pub fn async_entry(
     ];
     let locals = vec![
         Local {
-            ty: body.return_type.clone(),
+            ty: return_type.clone(),
             span: span.clone(),
         },
         Local {
@@ -348,7 +381,7 @@ pub fn async_entry(
     let entry = Function::new(
         entry_name.to_string(),
         Vec::new(),
-        body.return_type.clone(),
+        return_type.clone(),
         locals,
         blocks,
         span.clone(),
@@ -357,10 +390,96 @@ pub fn async_entry(
         path: path.into(),
         type_arguments: arguments,
         parameters: vec![future],
-        return_type: body.return_type.clone(),
+        return_type,
         span: span.clone(),
     };
     Ok((entry, constructor, external))
+}
+
+/// Read the authored diagnostic payload in a checked entry's native Result carrier.
+pub(crate) fn diagnostic_result_error<'a>(
+    module: &BodyIrModule,
+    ty: &PlanType,
+    intrinsics: &'a [EnumDeclaration],
+) -> Option<&'a PlanType> {
+    let PlanType::Enum(result, _) = ty else { return None };
+    let layout = intrinsics.get(usize::try_from(carrier_position(*result)).ok()?)?;
+    let [_, failure] = layout.variants.as_slice() else {
+        return None;
+    };
+    let [error] = failure.fields.as_slice() else {
+        return None;
+    };
+    if layout.carrier != Carrier::Result {
+        return None;
+    }
+    let nominals = &module.nominal_declarations;
+    match error {
+        PlanType::Enum(owner, _) if crate::error_messages::is_diagnostic_union(nominals, intrinsics, *owner) => {
+            Some(error)
+        }
+        _ => crate::error_messages::is_diagnostic_case(nominals, error).then_some(error),
+    }
+}
+
+/// Run the checked synchronous entry and report its original error through the common diagnostic traversal.
+pub(crate) fn diagnostic_entry(body: &Function, entry_name: String, error: PlanType) -> (Function, ExternalFunction) {
+    let path = "incan_native_runtime::report_entry_error";
+    let span = &body.span;
+    let call = |kind, arguments, destination, next| {
+        TerminatorKind::Call(
+            Callee {
+                kind,
+                span: span.clone(),
+            },
+            arguments,
+            plan_place(destination, span),
+            next,
+            Unwind::Continue,
+        )
+    };
+    let wrapper = Function::new(
+        entry_name,
+        Vec::new(),
+        PlanType::Unit,
+        vec![
+            Local {
+                ty: PlanType::Unit,
+                span: span.clone(),
+            },
+            Local {
+                ty: body.return_type.clone(),
+                span: span.clone(),
+            },
+        ],
+        vec![
+            plan_block(
+                Vec::new(),
+                call(CalleeKind::Planned(body.name.clone()), Vec::new(), 1, 1),
+                span,
+            ),
+            plan_block(
+                Vec::new(),
+                call(
+                    CalleeKind::Instantiated(path.into(), vec![error.clone()]),
+                    vec![read_place(plan_place(1, span), true, span)],
+                    0,
+                    2,
+                ),
+                span,
+            ),
+            plan_block(Vec::new(), TerminatorKind::Return, span),
+        ],
+        span.clone(),
+    );
+    let report = ExternalFunction {
+        path: path.into(),
+        type_arguments: vec![error],
+        parameters: vec![body.return_type.clone()],
+        return_type: PlanType::Unit,
+        span: span.clone(),
+    };
+    (wrapper, report)
 }
 
 /// Use the same retained output ABI for source and SDK futures; construction identity stays with the call.

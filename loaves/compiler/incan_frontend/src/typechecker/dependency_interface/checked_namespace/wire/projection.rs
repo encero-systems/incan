@@ -148,7 +148,7 @@ model_with_empty! { ApiMethod {
     ; read_decorators: 0xdd455b3cb6fd,
 } }
 
-model! { ApiModel {
+model_with_empty! { ApiModel {
     name: 0x82a3537ff0db,
     anchor: 0x79bfb0e2ba76,
     docstring: 0x6e50d98d2431,
@@ -161,6 +161,7 @@ model! { ApiModel {
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
+    ; error_path: 0xc0b238885b13,
 } }
 
 model! { ApiNewtype {
@@ -741,10 +742,11 @@ sum! { SymbolOrigin {
     Builtin = 0xa6a56071a42b,
 } }
 
-model! { TypeAliasExport {
+model_with_empty! { TypeAliasExport {
     name: 0x82a3537ff0db,
     type_params: 0x75e7e9dead7e,
     target: 0x34a04005bcaf,
+    ; is_error_case: 0xbd0bf1daecf3,
 } }
 
 model! { TypeBoundExport {

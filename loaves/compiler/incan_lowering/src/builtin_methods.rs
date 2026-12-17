@@ -54,6 +54,21 @@ pub fn lower_builtin_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if target.canonical.as_ref() == Some(&incan_semantics_core::body_ir::closed_error_message_identity()) {
+        return crate::error_messages::lower_closed_error_message(builder, arguments, destination, span);
+    }
+    let error_reader = match target.name.as_str() {
+        incan_lang::lang::stdlib::diagnostics::DIAGNOSTICS => {
+            Some("incan_std_primitives::error_diagnostics::diagnostics")
+        }
+        incan_lang::lang::stdlib::diagnostics::CAUSED_BY => Some("incan_std_primitives::error_diagnostics::caused_by"),
+        _ => None,
+    };
+    if let Some(path) = error_reader
+        && target.canonical.as_ref() == Some(&incan_semantics_core::body_ir::error_member_identity(&target.name))
+    {
+        return crate::error_messages::lower_error_reader(builder, path, arguments, destination, span);
+    }
     if target.has_builtin_selection() {
         if !target.has_valid_builtin_selection() {
             return Err("unsupported Body IR builtin method operation without matching canonical provenance".into());

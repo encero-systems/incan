@@ -349,8 +349,8 @@ impl TypeCheckInfo {
     }
 
     /// Authenticate an ordinary invocation from its canonical source declaration and checked call-site header.
-    /// The current executable proof also requires its admitted declaration shape. The compiler-owned clone and
-    /// error-mapping operations authenticate their respective builtin selections.
+    /// The current executable proof also requires its admitted declaration shape. Compiler-owned operations
+    /// authenticate their exact checked selections.
     fn ordinary_input_contract(
         &self,
         call: &InputCall,
@@ -378,6 +378,19 @@ impl TypeCheckInfo {
                 ));
         if selected_result_map_err {
             self.require_builtin_map_err_surface(call, contract)?;
+            return Ok(None);
+        }
+        if call.callee.origin == incan_semantics_core::SymbolOrigin::Builtin
+            && call.callee == incan_semantics_core::body_ir::closed_error_message_identity()
+        {
+            if self.resolved_identity(call.site) != Some(&call.callee)
+                || call.receiver != Some(crate::ast::Receiver::Immutable)
+                || call.owner.is_none()
+                || !call.parameters.is_empty()
+                || contract.is_some()
+            {
+                return Err("closed error message needs its checked immutable receiver");
+            }
             return Ok(None);
         }
         if prospective && call.prospective_only && call.parameters.is_empty() {

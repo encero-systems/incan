@@ -14,7 +14,7 @@ use incan_lang::lang::stdlib;
 
 use crate::diagnostics::CliDiagnosticFailure;
 use crate::error::{CliError, CliResult};
-use crate::modules::SourceModuleImports;
+use crate::modules::{SourceModuleImports, entry_module_segments};
 pub use crate::typecheck::receiver_inheritance::ReceiverSelection;
 use crate::typecheck::receiver_inheritance::{SourceReceivers, has_extension};
 use crate::typecheck::{TypecheckedModules, typecheck_modules};
@@ -828,7 +828,7 @@ impl CompilationSession {
         materialize_models: bool,
     ) -> Result<Program, Vec<diagnostics::CompileError>> {
         let parsed = self.parse_source_unprojected(file_path, source, materialize_models)?;
-        self.project_parsed_program(parsed)
+        self.project_parsed_program(parsed, file_path)
     }
 
     /// Parse and desugar one source file while retaining inactive compile-time feature declarations for tooling.
@@ -888,9 +888,22 @@ impl CompilationSession {
     }
 
     /// Validate and project one already-parsed source program through this session's active package features.
-    pub fn project_parsed_program(&self, parsed: Program) -> Result<Program, Vec<diagnostics::CompileError>> {
+    pub fn project_parsed_program(
+        &self,
+        parsed: Program,
+        file_path: &Path,
+    ) -> Result<Program, Vec<diagnostics::CompileError>> {
         self.validate_parsed_program_features(&parsed)?;
-        Ok(parsed.projected_for_features(&self.active_features))
+        let mut active = parsed.projected_for_features(&self.active_features);
+        incan_frontend::error_projection::project_error_declarations(&mut active).map_err(|error| vec![error])?;
+        if self
+            .own_standard_package
+            .is_some_and(|policy| policy.package_name == incan_lang::lang::stdlib::STDLIB_DATA_LOAF)
+            && entry_module_segments(self, file_path).as_slice() == [incan_lang::lang::stdlib::STDLIB_JSON]
+        {
+            incan_frontend::error_projection::register_standard_json_aggregate(&mut active);
+        }
+        Ok(active)
     }
 
     /// Validate compile-time feature names while retaining the complete unprojected source program.

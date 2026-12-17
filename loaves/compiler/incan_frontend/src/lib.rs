@@ -28,6 +28,7 @@ pub mod contract_metadata;
 pub mod declaration_interface;
 pub mod decorator_resolution;
 mod documentation;
+pub mod error_projection;
 pub mod executable_resolution;
 pub mod hir;
 pub mod library_exports;

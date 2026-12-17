@@ -10,7 +10,7 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
 
-use crate::async_::{evaluator_name, future_type, integer_entry, is_future};
+use crate::async_::{diagnostic_entry, diagnostic_result_error, evaluator_name, future_type, integer_entry, is_future};
 use crate::attributes::native_attributes;
 use crate::builtin_calls::validate_exact_float;
 use crate::call_arguments::{lacks_exclusive_parameter, owned_collection, stored_parameter_type};
@@ -187,6 +187,17 @@ pub fn lower_function(
     if is_program_entry(module, body) && return_type == PlanType::Int {
         let entry = integer_entry(&function, function_name(module, body));
         builder.synthesized.push(entry);
+    } else if !body.is_async
+        && is_program_entry(module, body)
+        && let Some(error) = diagnostic_result_error(module, &return_type, intrinsics)
+    {
+        let name = function_name(module, body);
+        if function.name == name {
+            return Err("diagnostic entry evaluator has no distinct checked name".into());
+        }
+        let (entry, report) = diagnostic_entry(&function, name, error.clone());
+        builder.synthesized.push(entry);
+        builder.externals.push(report);
     }
     Ok((function, builder.externals, builder.instances, builder.synthesized))
 }

@@ -16,6 +16,7 @@ pub def descriptions() -> list[Description]:
         describe_decorated_binding(),
         describe_decorated_initialization(),
         describe_entrypoint_effect(),
+        describe_error_diagnostic_declaration(),
         describe_enum_declaration(),
         describe_enum_variant_declaration(),
         describe_field_metadata(),
@@ -255,6 +256,13 @@ def describe_newtype_predicate() -> Description:
         ModelField(identity=b"\xc9\x04\x6f\x7a\x37\xad", name="description", storage="string", canonical=true),
     ])
 
+def describe_error_diagnostic_declaration() -> Description:
+    """Describe the exact generated message and the checked upstream field identities of a case."""
+    return model_description(b"\x90\xee\x0a\xf9\xd4\xee\x00", "incan.graph.executable/1/ErrorDiagnosticDeclaration", [
+        ModelField(identity=b"\xab\x53\x0a\x13\xe4\x59", name="message", storage="record@28cdd429f7ec", canonical=true),
+        ModelField(identity=b"\xf1\x38\x17\xdd\x0e\x5c", name="upstream_fields", storage="list<record@28cdd429f7ec>", canonical=true),
+    ])
+
 def describe_nominal_declaration() -> Description:
     """Describe a nominal type's fields, inheritance, trait adoptions, and checked construction metadata."""
     return model_description(b"\xc9\x6a\xbe\x55\x3d\xe7\x00", "incan.graph.executable/1/NominalDeclaration", [
@@ -268,6 +276,7 @@ def describe_nominal_declaration() -> Description:
             storage="option<enum@9797389886b2>", canonical=true,
         ),
         ModelField(identity=b"\x81\x2f\xff\x9c\x3c\xf4", name="trait_adoptions", storage="list<record@862d3e1c410e>", canonical=true),
+        ModelField(identity=b"\xa3\x7c\x7a\xec\xaf\xb9", name="error_diagnostic", storage="option<record@90ee0af9d4ee>", canonical=true),
         ModelField(identity=b"\xf1\x2f\xd2\xa7\x0b\x90", name="native_item", storage="string", canonical=true),
         ModelField(identity=b"\xa9\x79\xb0\x14\x16\x76", name="class_inheritance", storage="option<record@f6c9780384b9>", canonical=true),
         ModelField(identity=b"\xd2\xeb\x5c\x55\xaf\x3e", name="native_type_arguments", storage="list<enum@b0e0f36c4c22>", canonical=true),

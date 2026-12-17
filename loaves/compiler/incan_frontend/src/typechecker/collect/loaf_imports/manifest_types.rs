@@ -20,6 +20,7 @@ impl TypeChecker {
         let methods = self.methods_from_manifest(&export.methods, Some(&export.name));
         let method_overloads = self.method_overloads_from_manifest(&export.methods, Some(&export.name));
         ModelInfo {
+            error_path: (!export.error_path.is_empty()).then(|| export.error_path.clone()),
             type_params: export.type_params.iter().map(|param| param.name.clone()).collect(),
             traits: export.traits.clone(),
             trait_adoptions: Self::trait_adoptions_from_manifest(&export.traits, &export.trait_adoptions),

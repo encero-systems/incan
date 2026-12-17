@@ -23,15 +23,13 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType, OPTIONAL_CALLABLE_INPUT
 
 use crate::body_index::BodyIndex;
 use crate::callable_optionals::optional_input;
-use crate::carrier_operands::boundary_plan_operand;
 use crate::carrier_reads::{CarrierRead, visit_carrier_reads};
 use crate::checked_values::scalar_place;
 use crate::compiler_record_adapters::{authored_plan_checked_type, native_checked_type};
 use crate::enums::validate_payload_patterns;
-use crate::formatting::display_plan_value;
 use crate::frame::{
-    Builder, cleanup_exit, dereferenced_place, drop_all_owned, drop_owned, forget_owned, place_type, read_place,
-    temporary, terminate_call, track_rvalue_moves, variant_payload_place,
+    Builder, cleanup_exit, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary,
+    terminate_call, track_rvalue_moves, variant_payload_place,
 };
 use crate::frozen_plan::frozen_observation_type;
 use crate::layout_types::{mutable_receiver_type, native_source_type};
@@ -954,67 +952,6 @@ pub fn result_layout(builder: &Builder, ty: &PlanType) -> Result<(i64, EnumDecla
         }
     }
     Err("unsupported Body IR TryPropagate outside Result".into())
-}
-
-/// Move the selected payload once; error returns drop every other initialized owner before returning. A `const` str
-/// error becomes the owned text the enclosing `Result[T, str]` carries, as at any other owned text boundary; any other
-/// differing error type is refused. A kept payload whose storage differs from the destination's, such as a native
-/// `Option[list[u8]]` kept as `Option[bytes]`, converts at the destination as a pattern binding's payload does.
-pub fn propagate_result(
-    builder: &mut Builder,
-    source: Place,
-    destination: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let (_, input) = result_layout(builder, &place_type(&builder.locals, &source))?;
-    let output_type = builder.locals[0].ty.clone();
-    let (output_owner, output) = result_layout(builder, &output_type)?;
-    let owns_text = input.variants[1].fields.as_slice() == [PlanType::FrozenStr]
-        && output.variants[1].fields.as_slice() == [PlanType::String];
-    if input.variants[1].fields != output.variants[1].fields && !owns_text {
-        return Err("unsupported Body IR TryPropagate error conversion without retained conversion target".into());
-    }
-    let failure = builder.new_block(span);
-    let success = builder.new_block(span);
-    let condition = variant_condition(builder, &source, 0, span);
-    builder.finish(TerminatorKind::SwitchBool(condition, failure, success), span);
-    // The carrier has one active payload. Both edges move it, so neither drops the emptied carrier.
-    forget_owned(builder, source.local);
-    let owners = builder.owned.clone();
-    builder.select(failure);
-    let error_type = input.variants[1].fields[0].clone();
-    let error = variant_payload_place(&source, 1, 0, error_type, span)?;
-    let mut propagated = read_place(error.clone(), true, span);
-    if owns_text {
-        let text = display_plan_value(builder, read_place(error, false, span), span, false)?;
-        propagated = read_place(text, true, span);
-    }
-    builder.emit(plan_assign(
-        plan_place(0, span),
-        RvalueKind::Enum(output_owner, 1, vec![propagated]),
-        span,
-    ));
-    drop_all_owned(builder, span);
-    builder.finish(TerminatorKind::Return, span);
-    builder.select(success);
-    builder.owned = owners;
-    let value_type = input.variants[0].fields[0].clone();
-    let value = variant_payload_place(&source, 0, 0, value_type.clone(), span)?;
-    let local = destination.local;
-    let destination_type = place_type(&builder.locals, &destination);
-    let mut kept = read_place(value, true, span);
-    if value_type != destination_type {
-        kept = boundary_plan_operand(builder, kept, &destination_type, span)?;
-        track_rvalue_moves(builder, &RvalueKind::Use(kept.clone()));
-    }
-    builder.emit(plan_assign(destination, RvalueKind::Use(kept), span));
-    if matches!(
-        destination_type,
-        PlanType::ValidationError | PlanType::String | PlanType::Enum(..) | PlanType::Model(..) | PlanType::List(..)
-    ) {
-        builder.owned.push(local);
-    }
-    Ok(())
 }
 
 /// Resolve only a retained standard carrier, keeping source enums on their existing canonical path.

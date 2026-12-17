@@ -241,6 +241,7 @@ mod tests {
         checker.type_aliases.insert(
             "Alias".into(),
             TypeAliasTarget {
+                error_role: None,
                 type_params: vec![],
                 target: ResolvedType::Named("Item".into()),
                 nominal_identities: BTreeMap::from([("Item".into(), identity.clone())]),

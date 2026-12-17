@@ -118,6 +118,7 @@ pub(super) fn declarations(
                     method_partials: Vec::new(),
                     properties: Vec::new(),
                     methods: Vec::new(),
+                    error_case: None,
                 }),
                 DeclarationKind::Const(ty, expr) => ast::Declaration::Const(ast::ConstDecl {
                     visibility,

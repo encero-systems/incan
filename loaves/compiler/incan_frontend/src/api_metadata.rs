@@ -189,6 +189,20 @@ pub enum ApiDeclaration {
 }
 
 impl ApiDeclaration {
+    /// A source error needs the typed adjunct retained by its scoped declaration row.
+    pub(crate) fn has_error_signature(&self) -> bool {
+        match self {
+            Self::Model(model) => !model.error_path.is_empty(),
+            Self::TypeAlias(alias) => alias.type_alias.is_error_case.is_some(),
+            _ => false,
+        }
+    }
+
+    /// A qualified error namespace member has its own declaration record and no flat lexical scope key.
+    pub(crate) fn is_qualified_error_member(&self) -> bool {
+        matches!(self, Self::TypeAlias(alias) if alias.type_alias.is_error_case.is_some() && alias.name.contains('.'))
+    }
+
     /// The declaration's source spelling.
     pub fn name(&self) -> &str {
         match self {
@@ -236,6 +250,9 @@ pub struct ApiFunction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiModel {
     pub name: String,
+    /// The authored path of a generated error case model.
+    #[serde(skip)]
+    pub error_path: Vec<String>,
     pub anchor: SourceAnchor,
     pub docstring: Option<String>,
     /// Parsed structured docstring sections, when a docstring is present.

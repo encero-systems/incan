@@ -30,6 +30,7 @@ fn type_declaration_name(declaration: &Declaration) -> Option<&str> {
         Declaration::Class(class) => Some(class.name.as_str()),
         Declaration::Trait(tr) => Some(tr.name.as_str()),
         Declaration::Enum(en) => Some(en.name.as_str()),
+        Declaration::Error(error) => Some(error.name.as_str()),
         Declaration::Newtype(nt) => Some(nt.name.as_str()),
         Declaration::TypeAlias(alias) => Some(alias.name.as_str()),
         _ => None,

@@ -13,6 +13,7 @@ use incan_syntax::ast::{
 use super::{Formatter, RFC053_METHOD_BLANK_LINES};
 
 mod callables;
+mod error_families;
 mod top_level;
 mod type_declarations;
 

@@ -6,9 +6,8 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, Carrier, EnumDeclaration, EventPosition, EventReference, ExternalFunction,
-    Function, FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference, Plan,
-    PlanExport, PlanType, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span,
-    unresolved_nominal,
+    Function, FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, NominalReference, Plan, PlanExport,
+    PlanType, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
@@ -47,7 +46,7 @@ use crate::scalar_store::{
 };
 use crate::trace_channel::{emit, frame_product, tracing_products};
 use crate::traits::is_lazy_method_body;
-use crate::type_parameters::{Instance, merge_instance_requests, request_instance};
+use crate::type_parameters::{Instance, merge_instance_requests};
 
 #[path = "program_modules.rs"]
 pub(crate) mod modules;
@@ -1271,26 +1270,4 @@ pub fn ordinary_body(context: &BodyIrModule, body: &Body, emitted_frames: &Emitt
         return false;
     }
     context.program_entrypoints.is_empty() || function_name(context, body) != "main"
-}
-
-/// Schedule the lazy method bodies that native comparison bridges call.
-pub fn comparison_bridge_instances(
-    context: &BodyIrModule,
-    models: &[ModelDeclaration],
-    enums: &[EnumDeclaration],
-) -> Vec<Instance> {
-    let mut bridge_bodies: Vec<String> = Vec::new();
-    for declaration in models {
-        bridge_bodies.extend(declaration.comparison_methods.iter().cloned());
-    }
-    for declaration in enums {
-        bridge_bodies.extend(declaration.comparison_methods.iter().cloned());
-    }
-    let mut instances = Vec::new();
-    for body in &context.bodies {
-        if is_lazy_method_body(context, body) && bridge_bodies.contains(&function_name(context, body)) {
-            request_instance(&mut instances, body, Vec::new(), Vec::new(), false);
-        }
-    }
-    instances
 }

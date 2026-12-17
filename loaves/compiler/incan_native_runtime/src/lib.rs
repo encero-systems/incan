@@ -18,6 +18,7 @@ mod checked_json;
 mod collections;
 mod decimals;
 mod diverging_errors;
+mod error_entry;
 mod frozen_collections;
 mod frozen_text;
 mod generators;
@@ -41,7 +42,7 @@ mod validation_errors;
 
 use std::io::Write;
 
-pub use async_::{run_async_entry, run_future_entry, run_result_future_entry};
+pub use async_::{run_async_entry, run_diagnostic_future_entry, run_future_entry, run_result_future_entry};
 pub use builtins::{
     absolute_int, boolean_and, boolean_or, maximum_bool, maximum_float, maximum_int, maximum_text, minimum_bool,
     minimum_float, minimum_int, minimum_text, power_f32, power_f64, power_i64, read_file_text, sum_bool, sum_int,
@@ -60,6 +61,7 @@ pub use decimals::{
     less_equal_decimal, unequal_decimal,
 };
 pub use diverging_errors::raise_value_error;
+pub use error_entry::report_entry_error;
 pub use frozen_collections::{
     borrow_frozen_dict, borrow_frozen_dict_by, borrow_frozen_list, borrow_indexed_frozen_dict,
     borrow_indexed_frozen_dict_by, freeze_list, frozen_dict_byte_keys, frozen_dict_contains, frozen_dict_contains_by,
@@ -88,6 +90,10 @@ pub use generic_decorators::{callable_name, initialize_binding, register_callabl
 pub use incan_std_primitives::authority::{
     authority_scope_text, enter_capability_scope, initialize_invocation, poll_with_capability_scope, provider_refusal,
     restriction_specification,
+};
+pub use incan_std_primitives::error_diagnostics::{
+    DiagnosticError, DiagnosticNode, DiagnosticReport, diagnostic_case_message, diagnostics, format_error,
+    format_errors, optional_node, registered_diagnostic_member,
 };
 pub use incan_std_primitives::frozen::{FrozenBytes as FrozenBytesCarrier, FrozenStr as FrozenCarrier};
 pub use incan_std_primitives::num::Decimal128 as DecimalCarrier;

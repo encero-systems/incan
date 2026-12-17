@@ -152,7 +152,8 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                     self.collect_declaration_body_records(module, module_id, owner_id, nested, degraded);
                 }
             }
-            Declaration::Import(_)
+            Declaration::Error(_)
+            | Declaration::Import(_)
             | Declaration::Alias(_)
             | Declaration::Partial(_)
             | Declaration::TypeAlias(_)

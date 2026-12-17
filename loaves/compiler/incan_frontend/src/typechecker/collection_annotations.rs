@@ -98,6 +98,9 @@ impl TypeChecker {
                 Declaration::Enum(enum_decl) => {
                     names.insert(enum_decl.name.clone());
                 }
+                Declaration::Error(error) => {
+                    names.insert(error.name.clone());
+                }
                 Declaration::Newtype(newtype) => {
                     names.insert(newtype.name.clone());
                 }

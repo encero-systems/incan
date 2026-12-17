@@ -103,6 +103,32 @@ where
     any_expr_in_body_impl(body, &mut |expr, span| span.is_some_and(|span| pred(expr, span)))
 }
 
+/// Visit source-authored error expressions in their defining family, including nested families.
+fn error_has_expr<F>(decl: &crate::ast::ErrorDecl, pred: &mut F) -> bool
+where
+    F: FnMut(&Expr, Option<Span>) -> bool,
+{
+    use crate::ast::{ErrorDefinition, ErrorMemberDecl};
+
+    decorators_have_expr(&decl.decorators, pred)
+        || match &decl.definition {
+            ErrorDefinition::Composition(_) => false,
+            ErrorDefinition::Family { members, methods, .. } => {
+                members.iter().any(|member| match &member.node {
+                    ErrorMemberDecl::Case(case) => case
+                        .fields
+                        .iter()
+                        .filter_map(|field| field.node.default.as_ref())
+                        .chain(case.message.iter())
+                        .chain(case.causes.iter())
+                        .any(|value| spanned_expr_has(value, pred)),
+                    ErrorMemberDecl::Alias(_) => false,
+                    ErrorMemberDecl::Nested(nested) => error_has_expr(nested, pred),
+                }) || methods.iter().any(|method| method_has_expr(&method.node, pred))
+            }
+        }
+}
+
 /// Checks whether a top-level declaration contains any matching expression.
 ///
 /// This helper is responsible for declaration-specific expression slots (for example defaults, decorators, and
@@ -118,6 +144,7 @@ where
         | Declaration::TypeAlias(_)
         | Declaration::Capability(_)
         | Declaration::Docstring(_) => false,
+        Declaration::Error(error) => error_has_expr(error, pred),
         Declaration::VocabBlock(block) => any_expr_in_body_impl(&block.body, pred),
         Declaration::Const(c) => spanned_expr_has(&c.value, pred),
         Declaration::Static(s) => spanned_expr_has(&s.value, pred),

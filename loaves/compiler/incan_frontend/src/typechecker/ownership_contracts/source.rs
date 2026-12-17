@@ -537,6 +537,20 @@ impl<'a> Builder<'a> {
         if self.checker.type_info.immutable_ownership_value(expression) {
             return Ok(incoming);
         }
+        if let Expr::Field(receiver, getter) = &expression.node
+            && self.checker.type_info.is_checked_diagnostic_getter(expression.span)
+        {
+            return self.method_call_expression(expression, receiver, getter, &[], incoming);
+        }
+        if matches!(expression.node, Expr::Field(..))
+            && self
+                .checker
+                .type_info
+                .checked_module_field_construction(expression.span)
+                .is_some()
+        {
+            return self.model_construction(expression, &[], expression.span, incoming);
+        }
         self.require_operator_call_access(expression)?;
         if let Some(projection) = call_results::call_result_projection(&self.checker.type_info, expression) {
             return self

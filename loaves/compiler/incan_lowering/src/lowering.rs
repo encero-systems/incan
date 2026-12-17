@@ -32,6 +32,7 @@ use crate::frame_instances::{lower_instances, merge_externals};
 use crate::generic_enums::generic_enums;
 use crate::generic_layouts::{generic_models, referenced_templates};
 use crate::instance_products::{InstanceProducts, instance_transport};
+use crate::native_traits::native_bridge_instances;
 use crate::native_type_identity::{
     ConstructorIndex, constructor_index_with_packages as index_constructors, extend_constructor_authority,
     extend_constructor_index, extend_generic_constructor_arities, with_generic_constructor_arities,
@@ -42,7 +43,7 @@ use crate::plan_indices::plan_index;
 use crate::plan_modules::PlanAdmissions;
 use crate::program_context::{ProgramContext, extend_program_context};
 use crate::program_entries::{
-    EmittedFrames, PlanEntries, comparison_bridge_instances, loaf_exports, lower_ordinary_bodies, no_emitted_frames,
+    EmittedFrames, PlanEntries, loaf_exports, lower_ordinary_bodies, no_emitted_frames,
     validate_program_entry_selection,
 };
 use crate::project::{project_context, project_context_parallel};
@@ -679,7 +680,7 @@ pub fn initial_plan_roots(
     inventories.externals.extend(checked_runtime);
     merge_externals(&mut inventories.externals, conversion_runtime)?;
     merge_instance_requests(&mut inventories.instances, &checked_instances);
-    let bridges = comparison_bridge_instances(context, &inventories.models, &inventories.enums);
+    let bridges = native_bridge_instances(context, &inventories.models, &inventories.enums);
     merge_instance_requests(&mut inventories.instances, &bridges);
     Ok(program)
 }
@@ -743,7 +744,7 @@ fn resume_plan_roots(
     inventories.externals.extend(checked_runtime);
     merge_externals(&mut inventories.externals, conversion_runtime)?;
     merge_instance_requests(&mut inventories.instances, &checked_instances);
-    let bridges = comparison_bridge_instances(context, &new_models, &[]);
+    let bridges = native_bridge_instances(context, &new_models, &[]);
     merge_instance_requests(&mut inventories.instances, &bridges);
     inventories.models.extend(new_models);
     Ok(())

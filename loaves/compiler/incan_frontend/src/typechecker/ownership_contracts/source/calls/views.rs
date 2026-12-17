@@ -245,7 +245,9 @@ impl Builder<'_> {
         expression: &Spanned<Expr>,
     ) -> Result<Option<native::NativeResultDependencies>, Unavailable> {
         let expression = builtins::view_call(expression);
-        if !matches!(expression.node, Expr::Call(..) | Expr::MethodCall(..)) {
+        if !matches!(expression.node, Expr::Call(..) | Expr::MethodCall(..))
+            && !self.checker.type_info.is_checked_diagnostic_getter(expression.span)
+        {
             return Ok(None);
         }
         let is_native = self
@@ -450,6 +452,11 @@ impl Builder<'_> {
         incoming: Vec<usize>,
         missing_callee: &'static str,
     ) -> Result<Vec<usize>, Unavailable> {
+        if let Expr::Field(receiver, _) = &expression.node
+            && self.checker.type_info.is_checked_diagnostic_getter(expression.span)
+        {
+            return self.apply_call(Some(receiver), &[], expression.span, incoming);
+        }
         let unavailable = || Unavailable {
             span: expression.span,
             reason: missing_callee.into(),

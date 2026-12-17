@@ -126,6 +126,7 @@ pub enum Declaration {
     TypeAlias(super::TypeAliasDecl),
     Newtype(super::NewtypeDecl),
     Enum(super::EnumDecl),
+    Error(Box<super::ErrorDecl>),
     Function(super::FunctionDecl),
     TestModule(super::TestModuleDecl),
     /// A top-level import-activated vocabulary declaration awaiting generic desugaring.

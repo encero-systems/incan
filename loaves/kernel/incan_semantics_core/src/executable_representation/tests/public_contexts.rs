@@ -35,6 +35,7 @@ fn result_type_identities_are_rebased_and_private_identity_payloads_are_not_publ
     });
     let mut input = module(vec![exported]);
     input.nominal_declarations.push(crate::body_ir::NominalDeclaration {
+        error_diagnostic: None,
         linked_layout_witness: None,
         record_package_identity: None,
         record_identity_absence: None,
@@ -511,6 +512,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
             exported.return_type = IncanType::Named("Record".into());
             let mut module = module(vec![exported]);
             module.nominal_declarations.push(crate::body_ir::NominalDeclaration {
+                error_diagnostic: None,
                 linked_layout_witness: None,
                 record_package_identity: None,
                 record_identity_absence: None,

@@ -464,6 +464,7 @@ impl TypeChecker {
 
     /// Retain the exact owner beside the checker's shared nominal projection. Alias targets and native builtin storage
     /// remain checker facts; an unencoded conflicting owner refuses instead of overwriting another signature's proof.
+    /// A union's normalized storage key uses the qualified members that the source call frame also retains.
     fn qualify_rust_storage(
         &self,
         ty: &mut IncanType,
@@ -532,9 +533,10 @@ impl TypeChecker {
                     return;
                 };
                 *base = name;
-                for argument in args {
+                for argument in &mut *args {
                     self.qualify_rust_storage(argument, parameters, identities);
                 }
+                crate::body_ir::normalize_union_storage(base, args);
             }
             IncanType::Tuple(fields) => {
                 for field in fields {

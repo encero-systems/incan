@@ -20,7 +20,7 @@ use crate::layout_types::stored_field_type;
 use crate::library_model_arguments::{library_model_arguments, local_generic_item};
 use crate::marker_traits::validate_marker_traits;
 use crate::native_arguments::native_argument_names;
-use crate::native_traits::native_trait_adoptions;
+use crate::native_traits::{error_diagnostic_layout, native_trait_adoptions};
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::plan_indices::plan_index;
@@ -241,6 +241,9 @@ fn lower_model_declaration(
     model.string_conversion_root = string_conversion_root;
     model.string_conversion_trait = string_conversion_trait;
     model.native_trait_adoptions = native_trait_adoptions(module, owner)?;
+    if model.library_item.is_empty() {
+        model.error_diagnostic = error_diagnostic_layout(module, declaration)?;
+    }
     model.unavailable_native_fields = unavailable_fields.iter().map(|slot| plan_index(*slot)).collect();
     Ok(model)
 }

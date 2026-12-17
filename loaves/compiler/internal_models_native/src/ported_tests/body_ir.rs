@@ -91,6 +91,7 @@ fn nominal(
 ) -> CompilerNominalDeclaration {
     CompilerNominalDeclaration {
         trait_adoptions: adoptions,
+        error_diagnostic: None,
         native_item: String::new(),
         class_inheritance: None,
         native_type_arguments: Vec::new(),

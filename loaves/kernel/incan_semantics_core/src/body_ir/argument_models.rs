@@ -153,6 +153,7 @@ impl ArgumentModelSignature {
         let count = fields.len();
         let module = crate::canonical_module_identity(&canonical).ok_or("argument model has no canonical module")?;
         Ok(NominalDeclaration {
+            error_diagnostic: None,
             linked_layout_witness: None,
             record_package_identity: None,
             record_identity_absence: None,

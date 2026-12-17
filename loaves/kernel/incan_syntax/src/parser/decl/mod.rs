@@ -16,4 +16,5 @@ include!("models.rs");
 include!("rename_metadata.rs");
 include!("types.rs");
 include!("adt.rs");
+include!("errors.rs");
 include!("functions.rs");

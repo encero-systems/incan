@@ -98,6 +98,7 @@ fn test_exported_symbols_model() -> Result<(), Box<dyn std::error::Error>> {
         method_partials: vec![],
         properties: vec![],
         methods: vec![],
+        error_case: None,
     };
     let program = Program {
         declarations: vec![make_spanned(Declaration::Model(model))],
@@ -488,6 +489,7 @@ fn test_exported_symbols_multiple_declarations() {
         method_partials: vec![],
         properties: vec![],
         methods: vec![],
+        error_case: None,
     };
     let func = FunctionDecl {
         visibility: Visibility::Public,

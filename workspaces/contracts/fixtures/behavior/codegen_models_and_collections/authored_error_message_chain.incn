@@ -1,0 +1,51 @@
+# behavior: Borrowed diagnostics and unhandled errors read the active case and its upstream messages after an absent optional cause
+# expect-exit: 1
+# expect-stderr:
+#   Tool could not start.
+#     Could not read settings.json.
+#       Invalid input.
+
+from std.diagnostics import DiagnosticReport, format_error
+
+
+error InputError:
+    Invalid = "Invalid input."
+
+error ReadError:
+    Failed(path: str, cause: InputError.Invalid):
+        message = f"Could not read {path}."
+        caused_by = cause
+
+error StartupError:
+    Failed(optional: Option[InputError.Invalid], actual: ReadError.Failed):
+        message = "Tool could not start."
+        caused_by = optional, actual
+
+error StartupIssue = StartupError | InputError
+
+def notice() -> StartupIssue:
+    return InputError.Invalid
+
+def main() -> Result[None, StartupError]:
+    assert notice().message() == "Invalid input."
+    failure = ReadError.Failed("settings.json", InputError.Invalid)
+    wrapped = StartupError.Failed(None, failure)
+    roots = (InputError.Invalid, ReadError.Failed("profile.json", InputError.Invalid))
+    assert format_error(roots) == "2 failures:\n  Invalid input.\n  Could not read profile.json.\n    Invalid input."
+    failures = [InputError.Invalid, InputError.Invalid]
+    assert format_error(failures) == "2 failures:\n  Invalid input.\n  Invalid input."
+    assert len(failures) == 2
+    report: DiagnosticReport = wrapped.diagnostics()
+    assert report.root.message == "Tool could not start."
+    assert format_error(wrapped) == report.render()
+    mut seen = 0
+    for cause_node in report.root.upstream:
+        assert cause_node.message == "Could not read settings.json."
+        seen += 1
+    assert seen == 1
+    mut upstream = wrapped.caused_by()
+    match upstream.next():
+        Some(cause) => assert cause.message() == "Could not read settings.json."
+        _ => assert false
+    assert upstream.next().is_none()
+    return Err(wrapped)

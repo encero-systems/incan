@@ -187,7 +187,7 @@ pub fn callable_descriptions(
             ModelField::new(b"produc", "product", "record@37214867b828"),
         ],
     );
-    let mut descriptions = namespace_descriptions_for_signature(rich, false, false, false, argument_models);
+    let mut descriptions = namespace_descriptions_for_signature(rich, false, false, false, argument_models, false);
     let type_ref = descriptions.len() - 1;
     descriptions.extend([
         envelope,

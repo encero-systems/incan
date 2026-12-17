@@ -674,10 +674,8 @@ fn conflicting_external_signatures(retained: &ExternalFunction, external: &Exter
     )
 }
 
-/// Report whether a native main's result is a `Result` with a unit success, which Rust's entry point reports itself.
-///
-/// The error side must be text or a type an SDK crate owns: legacy's entry point reports an error through its Debug,
-/// which both have.
+/// Admit a native main's unit-success `Result` if its failure has a checked diagnostic reporter or Rust's ordinary
+/// entrypoint can report it through `Debug`.
 pub fn entry_result(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDeclaration]) -> bool {
     let PlanType::Enum(owner, _) = ty else {
         return false;
@@ -693,10 +691,10 @@ pub fn entry_result(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDecl
     if failure.len() != 1 || (!success.is_empty() && success.as_slice() != [PlanType::Unit]) {
         return false;
     }
-    entry_error(module, &failure[0])
+    crate::async_::diagnostic_result_error(module, ty, intrinsics).is_some() || entry_error(module, &failure[0])
 }
 
-/// Report whether an entry result's error is text or an SDK crate's model or enum.
+/// Admit the text and SDK-owned error values reported by the ordinary Rust entrypoint.
 fn entry_error(module: &BodyIrModule, ty: &PlanType) -> bool {
     match ty {
         PlanType::String => true,

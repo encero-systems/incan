@@ -429,6 +429,7 @@ impl Formatter {
             | Declaration::Class(_)
             | Declaration::Trait(_)
             | Declaration::Enum(_)
+            | Declaration::Error(_)
             | Declaration::Function(_)
             | Declaration::TestModule(_)
             | Declaration::VocabBlock(_) => DeclSpacingClass::BodyBearing,

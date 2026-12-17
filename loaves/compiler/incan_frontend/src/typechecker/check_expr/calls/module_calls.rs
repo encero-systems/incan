@@ -18,6 +18,9 @@ impl TypeChecker {
         call: ResolvedCallSite<'_>,
         subscript: Option<&Spanned<Expr>>,
     ) -> Option<ResolvedType> {
+        if let Some(result) = self.check_error_case(base, member, call, true) {
+            return Some(result);
+        }
         let (module_name, module_path) = self.imported_module_for_expr(base)?;
         self.record_module_namespace_reference(base.span, &module_path);
         if let Some((head, head_span)) = Self::dotted_namespace_head(base) {

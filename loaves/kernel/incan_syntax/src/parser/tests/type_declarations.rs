@@ -10,6 +10,7 @@ use super::{
     run_parse_cases, run_refusal_cases, test_failure,
 };
 
+mod error_families;
 mod methods_models_and_properties;
 mod traits_newtypes_and_enums;
 

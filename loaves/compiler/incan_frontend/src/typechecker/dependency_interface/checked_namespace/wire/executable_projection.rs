@@ -444,6 +444,11 @@ model! { EnumVariantTarget {
     binding: 0x80f70afeef3c,
 } }
 
+model! { ErrorDiagnosticDeclaration {
+    message: 0xab530a13e459,
+    upstream_fields: 0xf13817dd0e5c,
+} }
+
 sum! { ErrorKind {
     AssertionError = 0x16b0fd395786,
     ValueError = 0xb6276ba72bbc,
@@ -821,6 +826,7 @@ model_with_omissions! { NominalDeclaration {
     record_package_identity: 0x64508989d4cc,
     record_identity_absence: 0xcf8d49c7b510,
     trait_adoptions: 0x812fff9c3cf4,
+    error_diagnostic: 0xa37c7aecafb9,
     native_item: 0xf12fd2a70b90,
     class_inheritance: 0xa979b0141676,
     native_type_arguments: 0xd2eb5c55af3e,
@@ -1199,6 +1205,7 @@ sum! { TryErrorRouting {
     SameType = 0x0c3b7e50d15d { error_type: 0xe5bdba7c7bee },
     ConversionRequired = 0x8577fb80e8d0 { source_error_type: 0xe635edd7d1e1, destination_error_type: 0x71755dcb334f },
     Unresolved = 0x36afca802c4d,
+    ClosedSetWidening = 0x27c81dbc10fe { source_error_type: 0xe635edd7d1e1, destination_error_type: 0x71755dcb334f, destination_members: 0xbab0ce805adc },
 } }
 
 model! { TypeAliasDeclaration {

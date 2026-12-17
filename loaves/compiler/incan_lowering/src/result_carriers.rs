@@ -29,9 +29,7 @@ use crate::list_methods::{argument_place, call_destination};
 use crate::list_values::{indexed_read, value_operand};
 use crate::lists::is_exclusive_borrow;
 use crate::model_lists::structural_prefix;
-use crate::options::{
-    carrier_layout, lower_carrier_method_plan, none_operand, propagate_result, replace_owned_destination,
-};
+use crate::options::{carrier_layout, lower_carrier_method_plan, none_operand, replace_owned_destination};
 use crate::plan_indices::{plan_index, table_position};
 use crate::statements::{carrier_payload, is_nominal_type};
 use crate::static_observations::StaticObservation;
@@ -228,9 +226,8 @@ pub(crate) fn native_copy_type(builder: &Builder, ty: &PlanType) -> bool {
     }
 }
 
-/// Materialize the checked Result read before consuming its selected payload on either propagation edge. The only
-/// error conversion the propagation performs is the owned text a `const` str error becomes; it decides that from the
-/// concrete carriers.
+/// Materialize the checked Result read before consuming its selected payload on either propagation edge. Pass the
+/// retained error remap so native lowering can check the selected cases against its concrete carriers.
 pub fn lower_try_propagation(
     builder: &mut Builder,
     destination: &SourcePlace,
@@ -240,7 +237,9 @@ pub fn lower_try_propagation(
 ) -> Result<(), String> {
     if !matches!(
         routing,
-        TryErrorRouting::SameType { .. } | TryErrorRouting::ConversionRequired { .. }
+        TryErrorRouting::SameType { .. }
+            | TryErrorRouting::ConversionRequired { .. }
+            | TryErrorRouting::ClosedSetWidening { .. }
     ) {
         return Err("unsupported Body IR unresolved TryPropagate error routing".into());
     }
@@ -251,7 +250,7 @@ pub fn lower_try_propagation(
     builder.emit(plan_assign(source.clone(), RvalueKind::Use(value), span));
     builder.owned.push(source.local);
     let target = assignment_place(builder, destination, span)?;
-    propagate_result(builder, source, target, span)
+    crate::result_propagation::propagate_result(builder, source, target, Some(routing), span)
 }
 
 /// Construct the checker-selected Result variant in its concrete standard carrier.

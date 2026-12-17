@@ -6,6 +6,7 @@ use incan_std_async::runtime::{RuntimeInitError, block_on};
 use incan_std_primitives::task::RuntimeFuture;
 
 use crate::panic_hook::initialize_panic_hook;
+use crate::{DiagnosticError, report_entry_error};
 
 /// Run a native entry callback inside the canonical executor.
 pub fn run_async_entry(entry: fn()) {
@@ -27,6 +28,11 @@ pub fn run_result_future_entry<E, F: RuntimeFuture<Result<(), E>>>(future: F) ->
         Ok(value) => value,
         Err(error) => std::process::exit(report_runtime_error(&error)),
     }
+}
+
+/// Run an async entry and report its returned authored case through the ordinary diagnostic traversal.
+pub fn run_diagnostic_future_entry<E: DiagnosticError, F: RuntimeFuture<Result<(), E>>>(future: F) {
+    report_entry_error(run_result_future_entry(future));
 }
 
 /// Write the initialization error once and supply its failure exit status.

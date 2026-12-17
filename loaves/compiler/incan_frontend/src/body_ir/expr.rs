@@ -594,6 +594,19 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if self.type_info.is_checked_diagnostic_getter(expr.span)
+            && let Some(value) = self.lower_checked_rust_call(Some(base), &[], expr.span, scope, out)
+        {
+            return value;
+        }
+        if self.type_info.body_ir_constructor_field_binding(expr.span).is_some()
+            && self
+                .type_info
+                .resolved_identity(expr.span)
+                .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Model)
+        {
+            return self.lower_nominal_construction(name, &[], expr.span, expr.span, scope, out);
+        }
         if let Some(super::CompoundPlaceRead::Projection(place)) = self.take_compound_place_read(expr.span) {
             let ty = self.resolve_ty(expr.span);
             return self.source_place_operand(place, &ty, span);
@@ -793,9 +806,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 // `Color.Red` used where a place is needed (a method receiver, say) is a variant value, not a field of
                 // a value named `Color`, and a computed property read is a getter call: materialize either like any
                 // other non-place operand.
-                if self
-                    .local_fieldless_enum_variant_target(base, name, expr.span)
-                    .is_some()
+                if self.type_info.is_checked_diagnostic_getter(expr.span)
+                    || self
+                        .local_fieldless_enum_variant_target(base, name, expr.span)
+                        .is_some()
                     || self.local_value_enum_variant_target(base, expr.span).is_some()
                     || self.checked_enum_variant_target(base, name, expr.span).is_some()
                 {

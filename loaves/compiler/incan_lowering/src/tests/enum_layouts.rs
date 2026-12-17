@@ -51,6 +51,7 @@ fn source_enum(name: &str, parameters: &[&str], fields: Vec<IncanType>) -> EnumD
 /// A model whose one field has type `field`.
 fn holder(field: IncanType) -> NominalDeclaration {
     let mut declaration = NominalDeclaration {
+        error_diagnostic: None,
         linked_layout_witness: None,
         record_package_identity: None,
         record_identity_absence: None,

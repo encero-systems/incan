@@ -340,6 +340,11 @@ fn display_structured_place(
 ) -> Result<Option<Place>, String> {
     let text = match ty {
         PlanType::Model(..) => display_model_place(builder, source.clone(), span)?,
+        PlanType::EnumRef(owner, _) | PlanType::EnumMutRef(owner, _)
+            if crate::error_messages::is_error_union_layout(builder, *owner) =>
+        {
+            crate::error_messages::render_closed_error_message(builder, source.clone(), span)?
+        }
         PlanType::Enum(owner, name) => return display_enum_storage(builder, source, *owner, name, whole, span),
         PlanType::EnumRef(owner, _) if native_enum_owner(builder, *owner) => {
             native_format_text(builder, read_place(source.clone(), false, span), false, span)?
@@ -392,6 +397,13 @@ fn display_enum_storage(
     whole: Option<OwnershipFact>,
     span: &SourceSpan,
 ) -> Result<Option<Place>, String> {
+    if crate::error_messages::is_error_union_layout(builder, owner) {
+        let result = crate::error_messages::render_closed_error_message(builder, source.clone(), span)?;
+        if whole == Some(OwnershipFact::Move) {
+            drop_owned(builder, source.local, span);
+        }
+        return Ok(Some(result));
+    }
     if let Some(text) = display_enum_place(builder, source, owner, name, span)? {
         return Ok(Some(text));
     }

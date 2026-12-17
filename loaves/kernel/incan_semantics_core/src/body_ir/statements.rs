@@ -724,9 +724,40 @@ pub enum TryErrorRouting {
     },
     /// Lowering did not retain enough checked Result type information to describe error routing honestly.
     Unresolved,
+    /// The checked source cases all have exact destinations in this wider closed carrier.
+    ClosedSetWidening {
+        /// The source channel owns these cases, in its checked member order.
+        source_error_type: IncanType,
+        /// The enclosing Result admits these and any additional destination-only cases.
+        destination_error_type: IncanType,
+        /// Destination member ordinals in source member order. Native layout ordinals may differ.
+        destination_members: Vec<u64>,
+    },
 }
 
 impl TryErrorRouting {
+    /// Return the checked member sequence of either a closed union or a single-case channel.
+    pub fn closed_members(channel: &IncanType) -> &[IncanType] {
+        channel.union_members().unwrap_or_else(|| std::slice::from_ref(channel))
+    }
+
+    /// Check total and exact inclusion independently of the checker when admitting a stored remap.
+    pub fn valid_closed_set_widening(source: &IncanType, destination: &IncanType, remap: &[u64]) -> bool {
+        let source_members = Self::closed_members(source);
+        let Some(destination_members) = destination.union_members() else {
+            return false;
+        };
+        source != destination
+            && !source_members.is_empty()
+            && source_members.len() == remap.len()
+            && source_members.iter().zip(remap).all(|(member, index)| {
+                usize::try_from(*index)
+                    .ok()
+                    .and_then(|index| destination_members.get(index))
+                    == Some(member)
+            })
+    }
+
     /// Stable maintainer-facing rendering paired with the `try?` snapshot line.
     pub(super) fn render_snapshot(&self) -> String {
         match self {
@@ -736,6 +767,11 @@ impl TryErrorRouting {
                 destination_error_type,
             } => format!("error_conversion={source_error_type}->{destination_error_type}"),
             Self::Unresolved => "error_routing=unresolved".to_string(),
+            Self::ClosedSetWidening {
+                source_error_type,
+                destination_error_type,
+                destination_members,
+            } => format!("error_widening={source_error_type}->{destination_error_type} {destination_members:?}"),
         }
     }
 }

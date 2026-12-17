@@ -298,6 +298,7 @@ impl TypeChecker {
             Declaration::Model(model) => Some(Symbol {
                 name: model.name.clone(),
                 kind: SymbolKind::Type(TypeInfo::Model(ModelInfo {
+                    error_path: model.error_case.as_ref().map(|case| case.path.clone()),
                     type_params: model.type_params.iter().map(|tp| tp.name.clone()).collect(),
                     traits: Vec::new(),
                     trait_adoptions: Vec::new(),

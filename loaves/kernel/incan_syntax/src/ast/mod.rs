@@ -6,6 +6,7 @@
 
 mod core;
 mod decls;
+mod error_decls;
 mod exprs;
 mod imports;
 mod stmts;
@@ -22,6 +23,7 @@ pub use decls::{
     Receiver, RenameMetadata, ResultSource, SurfaceModifier, TestModuleDecl, TraitBound, TraitDecl, TypeAliasDecl,
     TypeParam, ValueEnumLiteral, ValueEnumType, VariantDecl,
 };
+pub use error_decls::{ErrorAliasRole, ErrorCaseDecl, ErrorCaseModel, ErrorDecl, ErrorDefinition, ErrorMemberDecl};
 pub use exprs::{
     BinaryOp, CallArg, ComprehensionClause, DecimalLiteral, DictComp, DictEntry, EmbeddedAttr, EmbeddedDeclaration,
     EmbeddedElement, EmbeddedFragmentExpr, EmbeddedNode, EmbeddedOwnership, EmbeddedStyleRule, EmbeddedTypeShape,

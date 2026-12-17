@@ -91,7 +91,7 @@ pub(in crate::typechecker::collect) struct PublicModuleMember {
     canonical: Option<CanonicalSymbolId>,
     source_module_path: Vec<String>,
     source_name: String,
-    type_alias: Option<(Vec<TypeParamExport>, ResolvedType)>,
+    type_alias: Option<(Vec<TypeParamExport>, ResolvedType, Option<crate::ast::ErrorAliasRole>)>,
     partial_projection: Option<PartialProjectionInfo>,
 }
 

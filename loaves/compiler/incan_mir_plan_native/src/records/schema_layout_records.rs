@@ -140,6 +140,16 @@ pub(crate) static SHAPE_LAYOUT_RECORDS_STORED_ARGUMENT_MODEL_LAYOUT: Shape = Sha
     ]),
 };
 
+pub(crate) static SHAPE_LAYOUT_RECORDS_STORED_ERROR_DIAGNOSTIC_LAYOUT: Shape = Shape {
+    selector: b"\x22\x1d\x9c\x0b\x7c\x9a\x00",
+    path: "incan.native-plan/5.layout_records.StoredErrorDiagnosticLayout",
+    body: ShapeBody::Record(&[
+        field(b"\x93\x72\xc4\x70\xee\xad", "model", "record@9cffb700c41f"),
+        field(b"\xab\x53\x0a\x13\xe4\x59", "message", "string"),
+        field(b"\xf1\x38\x17\xdd\x0e\x5c", "upstream_fields", "list<i64>"),
+    ]),
+};
+
 pub(crate) static SHAPE_LAYOUT_RECORDS_STORED_LAYOUT_NATIVE_TRAIT_ADOPTION: Shape = Shape {
     selector: b"\xff\xf9y+\xdf\x5c\x00",
     path: "incan.native-plan/5.layout_records.StoredLayoutNativeTraitAdoption",

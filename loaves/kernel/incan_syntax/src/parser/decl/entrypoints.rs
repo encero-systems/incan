@@ -151,6 +151,8 @@ impl<'a> Parser<'a> {
             }
         } else if self.check_keyword(KeywordId::Enum) {
             Declaration::Enum(self.enum_decl(decorators, visibility)?)
+        } else if self.starts_error_family() {
+            Declaration::Error(Box::new(self.error_family(decorators, visibility)?))
         } else if self.starts_surface_function_decl() {
             Declaration::Function(self.function_decl(decorators, visibility)?)
         } else if self.starts_implicit_derives_decl() {

@@ -44,10 +44,33 @@ pub(crate) fn decode_named<T: serde::de::DeserializeOwned>(
 }
 
 /// Admit the scoped declaration's identity and restore its selected typed signature.
-pub(crate) fn decode_scoped<T: serde::de::DeserializeOwned>(
+pub(crate) fn decode_scoped(
     key: &LibraryDeclarationKey,
     bytes: &[u8],
-) -> Result<T, LibraryManifestError> {
+) -> Result<crate::api_metadata::ApiDeclaration, LibraryManifestError> {
+    use crate::api_metadata::ApiDeclaration;
+    use internal_models_native::library_error_declarations::{decode_error_alias_role, decode_error_case_path};
+
     let row = decode_library_declaration(key, bytes).map_err(LibraryManifestError::Parse)?;
-    super::signature_positions::decode(row.signature, row.signature_positions).map_err(LibraryManifestError::Parse)
+    let mut declaration = super::signature_positions::decode(row.signature, row.signature_positions)
+        .map_err(LibraryManifestError::Parse)?;
+    if row.language == "incan"
+        && let Some(storage) = row.storage
+    {
+        match &mut declaration {
+            ApiDeclaration::Model(model) => {
+                model.error_path = decode_error_case_path(&storage).map_err(LibraryManifestError::Parse)?;
+            }
+            ApiDeclaration::TypeAlias(alias) => {
+                alias.type_alias.is_error_case =
+                    Some(decode_error_alias_role(&storage).map_err(LibraryManifestError::Parse)?);
+            }
+            _ => {
+                return Err(LibraryManifestError::Parse(
+                    "unexpected authored declaration adjunct".into(),
+                ));
+            }
+        }
+    }
+    Ok(declaration)
 }

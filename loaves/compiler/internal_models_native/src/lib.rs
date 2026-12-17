@@ -32,6 +32,7 @@ pub mod library_declaration_cells;
 pub mod library_declaration_index;
 pub mod library_declaration_rows;
 pub mod library_documentation;
+pub mod library_error_declarations;
 pub mod library_fact_archive;
 pub mod library_fact_families;
 pub mod library_fact_values;

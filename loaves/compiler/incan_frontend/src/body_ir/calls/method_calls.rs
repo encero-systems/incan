@@ -74,6 +74,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if self.type_info.body_ir_constructor_field_binding(span).is_some()
+            && self
+                .type_info
+                .resolved_identity(span)
+                .is_some_and(|identity| identity.kind == incan_semantics_core::SemanticSourceTargetKind::Model)
+        {
+            return self.lower_nominal_construction(name, args, span, span, scope, out);
+        }
         if let Some(value) = self.lower_signature_reflection(span, scope, out) {
             return value;
         }

@@ -301,6 +301,7 @@ pub(crate) fn read_model_declaration(value: &Wire, positions: &WirePositions) ->
         source_name: text(&fields[3].value)?,
         library_item: text(&fields[12].value)?,
         library_type_arguments: read_list(&fields[4].value, |item0| read_plan_type(item0, positions))?,
+        error_diagnostic: None,
         field_serde_names: read_list(&fields[7].value, text)?,
         argument_model_presence: None,
         checked_deserialize: text(&fields[1].value)?,

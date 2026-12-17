@@ -19,6 +19,14 @@ impl TypeChecker {
         }
     }
 
+    /// Follow a checked qualified case alias to the type of its original payload.
+    pub(super) fn error_pattern_carrier(&self, name: &str) -> Option<ResolvedType> {
+        let segments = name.split("::").map(str::to_owned).collect::<Vec<_>>();
+        let (_, alias) = self.qualified_error_alias(&segments)?;
+        (alias.error_role == Some(crate::ast::ErrorAliasRole::Case))
+            .then(|| self.expand_type_aliases(alias.target.clone()))
+    }
+
     /// Whether a type spelled `written` in a pattern names the subject's type `subject_name`.
     ///
     /// The spellings agree, or they are two spellings of one compiled-library declaration: a consumer's import of the
@@ -80,9 +88,10 @@ impl TypeChecker {
     /// A constructor pattern over a union may name either one concrete member (`A(value)`) or a transparent alias whose
     /// expanded union members are a subset of the scrutinee union (`Base(value)` where `Input = Union[Base, int]`).
     pub(super) fn union_pattern_target_type(&self, expected_ty: &ResolvedType, name: &str) -> Option<ResolvedType> {
-        let target_ty = self.union_member_target_spelling(
-            self.expand_type_aliases(resolve_type(&Type::Simple(name.to_string()), &self.symbols)),
-        );
+        let target_ty =
+            self.union_member_target_spelling(self.error_pattern_carrier(name).unwrap_or_else(|| {
+                self.expand_type_aliases(resolve_type(&Type::Simple(name.to_string()), &self.symbols))
+            }));
         let members = Self::expected_union_members(expected_ty)?;
 
         if let Some(target_members) = target_ty.union_members()
@@ -307,7 +316,21 @@ impl TypeChecker {
                         .zip(right_args)
                         .all(|(left, right)| self.match_union_member_matches(left, right));
             }
-            (Some(_), None) | (None, Some(_)) => return false,
+            (Some(_), None) | (None, Some(_)) => {
+                use crate::typechecker::union_member_identity::nominal_parts;
+
+                let (Some((left, left_args)), Some((right, right_args))) =
+                    (nominal_parts(member), nominal_parts(target))
+                else {
+                    return false;
+                };
+                return self.source_type_names_same_declaration(left, right)
+                    && left_args.len() == right_args.len()
+                    && left_args
+                        .iter()
+                        .zip(right_args)
+                        .all(|(left, right)| self.match_union_member_matches(left, right));
+            }
             (None, None) => {}
         }
         match (member, target) {
@@ -349,6 +372,19 @@ impl TypeChecker {
     ) {
         match &pattern.node {
             Pattern::Constructor(name, sub_patterns) => {
+                if self.error_pattern_carrier(&name.node).is_some() {
+                    if sub_patterns.iter().all(|argument| {
+                        let (PatternArg::Positional(pattern) | PatternArg::Named(_, pattern)) = argument;
+                        matches!(
+                            pattern.node,
+                            Pattern::Wildcard | Pattern::Binding(_) | Pattern::MutBinding(_)
+                        )
+                    }) && let Some(selected) = self.union_pattern_target_type(subject_ty, &name.node)
+                    {
+                        remaining.retain(|member| !self.match_union_member_matches(member, &selected));
+                    }
+                    return;
+                }
                 let (enum_qualifier_opt, ctor_name) = Self::split_pattern_constructor_name(name.node.as_str());
                 if enum_qualifier_opt.is_none()
                     && let Some(member_ty) = self.union_pattern_target_type(subject_ty, ctor_name)

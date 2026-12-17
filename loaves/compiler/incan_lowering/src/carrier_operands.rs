@@ -32,7 +32,7 @@ use crate::lists::exclusive_reference;
 use crate::lists::is_exclusive_borrow;
 use crate::lists::is_list;
 use crate::matches::{
-    bind_enum_payload, bind_structural_pattern, enum_payload_read, move_pattern_place, pattern_tuple_moves,
+    bind_enum_payload, bind_structural_pattern, enum_payload_read, move_pattern_place, pattern_payload_moves,
 };
 use crate::numerics::numeric_carrier;
 use crate::operators::enum_comparison_tag;
@@ -663,11 +663,14 @@ fn bind_nested_payload(
     let mut projection = FieldProjection::new(plan_index(slot), types[slot].clone());
     projection.variant = variant;
     let payload = appended_field(source, projection, span)?;
-    if pattern_tuple_moves(pattern) && source.projection == Projection::Whole {
-        // The checked move transfers the whole tuple out of this carrier's single payload slot.
+    if pattern_payload_moves(pattern) && source.projection == Projection::Whole {
+        if types.len() != 1 {
+            return Err("a transferred structural pattern needs a single payload".into());
+        }
+        // The selected carrier gives up its entire payload so remaining fields keep their owners.
         forget_owned(builder, source.local);
-        let tuple = move_pattern_place(builder, &payload, span);
-        return bind_structural_pattern(builder, &tuple, pattern, span);
+        let owned = move_pattern_place(builder, &payload, span);
+        return bind_structural_pattern(builder, &owned, pattern, span);
     }
     match place_type(&builder.locals, &payload) {
         PlanType::Enum(nested_owner, _) => {

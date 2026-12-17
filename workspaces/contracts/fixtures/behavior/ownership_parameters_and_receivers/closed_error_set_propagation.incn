@@ -1,0 +1,56 @@
+# behavior: Result propagation into a wider closed error set keeps both original payloads and the success value
+# expect-stdout:
+#   Failed parsing query
+#   Failed reading limit
+#   42
+
+from std.traits.error import Error
+
+
+model ParseFailure with Error:
+    pub path: str
+
+    def message(self) -> str:
+        return f"Failed parsing {self.path}"
+
+
+model ReadFailure with Error:
+    pub path: str
+
+    def message(self) -> str:
+        return f"Failed reading {self.path}"
+
+
+model MissingField with Error:
+    pub path: str
+
+    def message(self) -> str:
+        return f"Missing {self.path}"
+
+
+type ReaderFailures = ParseFailure | ReadFailure
+type DecoderFailures = ReaderFailures | MissingField
+
+
+def read_document(test: int) -> Result[int, ReaderFailures]:
+    if test == 0:
+        return Err(ParseFailure(path="query"))
+    if test == 1:
+        return Err(ReadFailure(path="limit"))
+    return Ok(41)
+
+
+def decode_document(test: int) -> Result[int, DecoderFailures]:
+    value = read_document(test)?
+    return Ok(value + 1)
+
+
+def main() -> None:
+    for test in [0, 1, 2]:
+        match decode_document(test):
+            Ok(value) => println(value)
+            Err(error) =>
+                match error:
+                    ParseFailure(failure) => println(failure.message())
+                    ReadFailure(failure) => println(failure.message())
+                    MissingField(_) => assert false

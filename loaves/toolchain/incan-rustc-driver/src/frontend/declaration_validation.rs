@@ -122,6 +122,7 @@ pub(super) fn validate_declarations(
                 }
                 continue;
             }
+            Declaration::Error(error) => return Err(format!("missing checked error family {}", error.name)),
             Declaration::Enum(value) => {
                 if !incan_frontend::body_ir::is_direct_native_enum(value) {
                     return Err(format!("unsupported source Enum {} on the native route", value.name));

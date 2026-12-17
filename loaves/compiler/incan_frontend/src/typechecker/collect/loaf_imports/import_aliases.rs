@@ -63,6 +63,15 @@ impl TypeChecker {
         self.remap_symbol_kind_with_import_aliases(kind, &CheckedNamespaceAliases { scope, foreign });
     }
 
+    /// Resolve a checked alias target against the same namespace as nominal and callable declarations.
+    pub(in crate::typechecker) fn remap_checked_namespace_target(
+        ty: &mut ResolvedType,
+        scope: &std::collections::BTreeMap<String, CanonicalSymbolId>,
+        foreign: &HashMap<String, String>,
+    ) {
+        Self::remap_resolved_type_with_import_aliases(ty, &CheckedNamespaceAliases { scope, foreign });
+    }
+
     /// Rewrite imported semantic type references through type aliases from the source library manifest.
     pub(in crate::typechecker) fn remap_symbol_kind_with_import_aliases(
         &self,

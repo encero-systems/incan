@@ -952,15 +952,31 @@ fn shape_symbol_origin() -> Description {
 }
 
 /// The `checked_namespace.TypeAliasExport` record description: an alias's name, type parameters and target type.
-fn shape_type_alias_export() -> Description {
-    model_description(
+fn shape_type_alias_export(error_declarations: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+        ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
+        ModelField::new(b"\x34\xa0\x40\x05\xbc\xaf", "target", "enum@20bf1c617420"),
+    ];
+    if error_declarations {
+        fields.push(ModelField::new(
+            &IS_ERROR_CASE.to_be_bytes()[2..],
+            "is_error_case",
+            "option<boolean>",
+        ));
+    }
+    crate::crumb_rows::model_description_with(
         b"\x2f\xa9\x68\xc7\x01\xa3\x00",
         "checked_namespace.TypeAliasExport",
-        &[
-            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-            ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
-            ModelField::new(b"\x34\xa0\x40\x05\xbc\xaf", "target", "enum@20bf1c617420"),
-        ],
+        &fields,
+        |field| {
+            let absence = if field.identity == IS_ERROR_CASE.to_be_bytes()[2..] {
+                "none"
+            } else {
+                "required"
+            };
+            crate::crumb_rows::description_field_with_absence(field, absence)
+        },
     )
 }
 

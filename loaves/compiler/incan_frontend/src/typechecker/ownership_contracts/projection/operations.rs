@@ -235,6 +235,9 @@ impl CheckedInputBody<'_> {
         }
         match &expression.node {
             Expr::Ident(_) | Expr::SelfExpr | Expr::Literal(_) => {}
+            Expr::Field(receiver, _) if self.facts.is_checked_diagnostic_getter(expression.span) => {
+                self.visit_method_operation(expression, receiver, &[], parameters, execution, seen)?;
+            }
             // `?` evaluates its carrier; the propagating path leaves the body without a further operation.
             Expr::Paren(inner) | Expr::Unary(_, inner) | Expr::Field(inner, _) | Expr::Try(inner) => {
                 self.visit_operation_expression(inner, parameters, execution, seen)?;
@@ -410,7 +413,10 @@ impl CheckedInputBody<'_> {
             self.visit_operation_expression(receiver, parameters, execution, seen)?;
             return self.require_operation(expression.span, &[receiver], parameters, execution, seen);
         }
-        self.visit_operation_expression(receiver, parameters, execution, seen)?;
+        let construction = self.facts.checked_module_field_construction(expression.span).is_some();
+        if !construction {
+            self.visit_operation_expression(receiver, parameters, execution, seen)?;
+        }
         let retained = super::super::builtins::retained_iterator_method(self.facts, expression.span).is_some();
         let place_method = super::super::builtins::builtin_place_method_writes(self.facts, expression.span).is_some();
         let view = super::super::builtins::byte_slice_view(self.facts, expression).is_some();
@@ -438,7 +444,7 @@ impl CheckedInputBody<'_> {
         {
             return Ok(());
         }
-        if retained || place_method {
+        if retained || place_method || construction {
             return Ok(());
         }
         if self

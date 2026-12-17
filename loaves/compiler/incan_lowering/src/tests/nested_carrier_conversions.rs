@@ -219,7 +219,7 @@ fn try_propagation_converts_the_payload_it_keeps() -> Result<(), String> {
         projection: Projection::Whole,
         span: span.clone(),
     };
-    propagate_result(&mut builder, source, destination, &span)?;
+    crate::result_propagation::propagate_result(&mut builder, source, destination, None, &span)?;
     check_places(&builder)?;
     let stored = builder
         .blocks

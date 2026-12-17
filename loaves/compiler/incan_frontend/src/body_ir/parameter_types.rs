@@ -253,6 +253,14 @@ fn refuse_runtime_conflicts(ty: IncanType, conflicts: &std::collections::BTreeSe
     }
 }
 
+/// Order a semantic union by its retained member types after their owner identities have been projected.
+/// Foreign signatures and source frames must select the same carrier without changing published payload positions.
+pub(crate) fn normalize_union_storage(base: &str, members: &mut [IncanType]) {
+    if base == crate::symbols::UNION_TYPE_NAME {
+        members.sort_by_cached_key(ToString::to_string);
+    }
+}
+
 /// Normalize nested nominal spellings, checked runtime storage and structural union order at the Body IR boundary.
 /// Imported metadata may list an equivalent union in another order; retaining one order keeps nested return and
 /// parameter positions on the same layout without changing the legacy checker's representation.
@@ -304,9 +312,7 @@ fn retain_checked_nominal_names(ty: IncanType, facts: &TypeCheckInfo) -> IncanTy
                 .into_iter()
                 .map(|ty| retain_checked_nominal_names(ty, facts))
                 .collect();
-            if base == crate::symbols::UNION_TYPE_NAME {
-                args.sort_by_cached_key(ToString::to_string);
-            }
+            normalize_union_storage(&base, &mut args);
             IncanType::Generic { base, args }
         }
         IncanType::Tuple(elements) => IncanType::Tuple(

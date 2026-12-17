@@ -160,10 +160,25 @@ crate::incan_debug::incan_debug!(CompilerBody {
     native_attributes
 });
 
-/// All 29 live NominalDeclaration fields, including validation, adoption and owned-callable facts.
+/// The retained message and upstream field identities on an authored error case.
+#[derive(Clone)]
+pub struct CompilerErrorDiagnosticDeclaration {
+    /// Generated message accessor of the defining case.
+    pub message: CanonicalSymbolId,
+    /// Direct upstream relationships in written order.
+    pub upstream_fields: Vec<CanonicalSymbolId>,
+}
+crate::incan_debug::incan_debug!(CompilerErrorDiagnosticDeclaration {
+    message,
+    upstream_fields
+});
+
+/// NominalDeclaration fields, including validation, adoption and owned-callable facts.
 #[derive(Clone)]
 pub struct CompilerNominalDeclaration {
     pub trait_adoptions: Vec<CompilerTraitAdoption>,
+    /// Checked message and direct upstream identities on an authored error case.
+    pub error_diagnostic: Option<CompilerErrorDiagnosticDeclaration>,
     pub native_item: String,
     pub class_inheritance: Option<ClassInheritance>,
     pub native_type_arguments: Vec<CheckedType>,
@@ -198,6 +213,7 @@ pub struct CompilerNominalDeclaration {
 }
 crate::incan_debug::incan_debug!(CompilerNominalDeclaration {
     trait_adoptions,
+    error_diagnostic,
     native_item,
     class_inheritance,
     native_type_arguments,
@@ -340,6 +356,13 @@ pub fn valid_nominal_declaration(decl: &CompilerNominalDeclaration) -> bool {
         && valid_optional_body(&decl.field_default_body)
         && (!decl.has_field_defaults || decl.field_default_body.len() == 1)
         && decl.owned_callable_fields.iter().all(in_range)
+        && decl.error_diagnostic.as_ref().is_none_or(|diagnostic| {
+            let fields = &diagnostic.upstream_fields;
+            fields
+                .iter()
+                .enumerate()
+                .all(|(index, field)| decl.field_identities.contains(field) && !fields[..index].contains(field))
+        })
         && decl.validated_constructor.as_ref().is_none_or(|c| {
             c.required_fields.iter().all(in_range) && c.required_fields.windows(2).all(|pair| pair[0] < pair[1])
         })

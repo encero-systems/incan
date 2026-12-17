@@ -93,6 +93,16 @@ impl TypeCheckInfo {
         self.expressions.computed_property_accesses.get(&span)
     }
 
+    /// Identify a standard diagnostic property by its selected native getter and receiver.
+    pub(crate) fn is_checked_diagnostic_getter(&self, span: Span) -> bool {
+        self.rust.checked_calls.get(&span).is_some_and(|call| {
+            call.has_receiver
+                && call.path.rsplit_once("::").is_some_and(|(owner, method)| {
+                    incan_lang::lang::stdlib::diagnostics::is_native_property(owner, method)
+                })
+        })
+    }
+
     /// Record that a field-access expression resolved to a computed property read.
     pub fn record_computed_property_access(&mut self, span: Span, owner_type: &str, property: &str) {
         self.expressions.computed_property_accesses.insert(
@@ -377,6 +387,25 @@ impl TypeCheckInfo {
                     .get(&span)
                     .map(|(_, binding)| binding)
             })
+    }
+
+    /// Authenticate a qualified field constructor through the selected source owner and its checked nominal type.
+    pub(crate) fn checked_module_field_construction(&self, span: Span) -> Option<&CanonicalSymbolId> {
+        use incan_semantics_core::SymbolOrigin;
+
+        let owner = self.resolved_identity(span)?;
+        if !matches!(
+            owner.kind,
+            SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class | SemanticSourceTargetKind::Newtype
+        ) || !matches!(owner.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+        {
+            return None;
+        }
+        let ty = self.calls.body_ir_constructor_types.get(&span)?;
+        let (name, _) = crate::typechecker::union_member_identity::nominal_parts(ty)?;
+        (self.declarations.named_type_identities.get(name) == Some(owner)
+            && self.body_ir_constructor_field_binding(span).is_some())
+        .then_some(owner)
     }
 
     /// The exact foreign owner checked for a native surface construction; ordinary source calls retain their

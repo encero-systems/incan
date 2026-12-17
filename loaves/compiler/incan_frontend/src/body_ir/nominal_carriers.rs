@@ -137,6 +137,7 @@ fn qualify_type(ty: &mut IncanType, checked: Option<&IncanType>, identities: &dy
 /// Qualify types in place and give authored shared borrows inside nominal storage the same representation as
 /// shared references already projected by returned-view and call lowering. Declaration ownership modes remain
 /// in checked callable metadata; this pass selects the concrete storage seen by all users of a nominal instance.
+/// Normalize union keys after substituting owner-qualified leaves so a local use selects the published carrier.
 fn qualify_type_storage(
     ty: &mut IncanType,
     checked: Option<&IncanType>,
@@ -181,6 +182,7 @@ fn qualify_type_storage(
                     storage,
                 );
             }
+            super::normalize_union_storage(base, args);
             if nominal_storage
                 && ownership_mode(base) == Some(OwnershipMode::Borrowed)
                 && let [value] = args.as_mut_slice()
@@ -604,6 +606,11 @@ fn retain_statements(statements: &mut [bir::Statement], identities: &dyn Nominal
                 bir::TryErrorRouting::ConversionRequired {
                     source_error_type,
                     destination_error_type,
+                }
+                | bir::TryErrorRouting::ClosedSetWidening {
+                    source_error_type,
+                    destination_error_type,
+                    ..
                 } => {
                     qualify_type(source_error_type, None, identities);
                     qualify_type(destination_error_type, None, identities);

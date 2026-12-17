@@ -491,6 +491,7 @@ impl TypeChecker {
                 Declaration::TypeAlias(decl) => Some(decl.name.clone()),
                 Declaration::Newtype(decl) => Some(decl.name.clone()),
                 Declaration::Enum(decl) => Some(decl.name.clone()),
+                Declaration::Error(decl) => Some(decl.name.clone()),
                 Declaration::Function(decl) => Some(decl.name.clone()),
                 Declaration::Capability(decl) => Some(decl.name.clone()),
                 Declaration::Import(_)
@@ -637,6 +638,26 @@ impl TypeChecker {
         self.dependency_module_entry_for_path(module, &self.dependency_member_type_aliases)?
             .get(item_name)
             .cloned()
+    }
+
+    /// Install the exported child paths of a source-imported error family under its local spelling.
+    pub(super) fn bind_dependency_error_namespace(&mut self, module: &ImportPath, source_name: &str, local_name: &str) {
+        let Some(members) = self.dependency_module_entry_for_path(module, &self.dependency_member_type_aliases) else {
+            return;
+        };
+        let prefix = format!("{source_name}.");
+        let local_members: Vec<_> = members
+            .iter()
+            .filter_map(|(name, target)| {
+                target.error_role?;
+                let member = name.strip_prefix(&prefix)?;
+                Some((format!("{local_name}.{member}"), target.clone()))
+            })
+            .collect();
+        for (name, target) in local_members {
+            self.record_dependency_import_type_alias_before_change(&name);
+            self.type_aliases.insert(name, target);
+        }
     }
 
     /// Return one dependency type alias target relative to a dependency module that is being collected or refreshed.

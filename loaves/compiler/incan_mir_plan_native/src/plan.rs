@@ -510,6 +510,15 @@ pub struct NativeTraitAdoption {
     pub methods: Vec<NativeTraitMethod>,
 }
 
+/// Native frame and field slots selected for one authored error case.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ErrorDiagnosticLayout {
+    /// Generated source message frame with a shared receiver.
+    pub message: String,
+    /// Stored upstream field slots in written order.
+    pub upstream_fields: Vec<i64>,
+}
+
 /// Checked field layout and implicit derives for one concrete source nominal layout.
 ///
 /// A newtype has exactly one field named `0`, emitted as a tuple slot. Validated newtypes keep this slot private.
@@ -532,6 +541,9 @@ pub struct ModelDeclaration {
     pub library_item: String,
     /// A closed SDK alias keeps the checked arguments of its declaring model's type parameters.
     pub library_type_arguments: Vec<PlanType>,
+    /// Verified diagnostic implementation of this source-owned case, if present.
+    #[serde(default)]
+    pub error_diagnostic: Option<ErrorDiagnosticLayout>,
     /// Per field, the name a serde form uses where a checked alias renames it; an empty entry keeps the field name,
     /// and no entries means no field is renamed.
     pub field_serde_names: Vec<String>,
@@ -585,6 +597,7 @@ impl ModelDeclaration {
             source_name: String::new(),
             library_item: String::new(),
             library_type_arguments: Vec::new(),
+            error_diagnostic: None,
             field_serde_names: Vec::new(),
             argument_model_presence: None,
             checked_deserialize: String::new(),
@@ -756,6 +769,7 @@ crate::structural_debug!(IteratorMethods, "IteratorMethods", item, next);
 crate::structural_debug!(FallibleIteratorMethods, "FallibleIteratorMethods", item, error, next);
 crate::structural_debug!(NativeTraitMethod, "NativeTraitMethod", name, function);
 crate::structural_debug!(NativeTraitAdoption, "NativeTraitAdoption", path, methods);
+crate::structural_debug!(ErrorDiagnosticLayout, "ErrorDiagnosticLayout", message, upstream_fields);
 crate::structural_debug!(
     ModelDeclaration,
     "ModelDeclaration",
@@ -769,6 +783,7 @@ crate::structural_debug!(
     source_name,
     library_item,
     library_type_arguments,
+    error_diagnostic,
     field_serde_names,
     argument_model_presence,
     checked_deserialize,

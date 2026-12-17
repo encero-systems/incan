@@ -79,6 +79,7 @@ mod binding_facts;
 mod c_abi_facts;
 mod call_facts;
 mod declaration_artifacts;
+mod error_widening;
 mod fact_accessors;
 mod registry_and_layout_facts;
 mod rust_interop_facts;

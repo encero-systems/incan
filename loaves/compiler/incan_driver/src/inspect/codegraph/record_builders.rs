@@ -273,6 +273,17 @@ pub(super) fn declaration_summary(declaration: &Declaration) -> Option<Declarati
             type_params: type_param_names(&decl.type_params),
             signature: Some(format_type_decl_signature("enum", &decl.name, &decl.type_params)),
         }),
+        Declaration::Error(decl) => Some(DeclarationSummary {
+            kind: incan_lang::lang::keywords::ERROR_FAMILY.into(),
+            name: decl.name.clone(),
+            visibility: decl.visibility,
+            type_params: type_param_names(&decl.type_params),
+            signature: Some(format_type_decl_signature(
+                incan_lang::lang::keywords::ERROR_FAMILY,
+                &decl.name,
+                &decl.type_params,
+            )),
+        }),
         Declaration::Function(decl) => Some(DeclarationSummary {
             kind: "function".to_string(),
             name: decl.name.clone(),

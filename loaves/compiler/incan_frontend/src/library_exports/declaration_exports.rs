@@ -133,6 +133,7 @@ pub(super) fn checked_type_alias_export(
     let checked = checker.declaration_view().alias(&alias.name)?;
     Some(CheckedTypeAliasExport {
         name: alias.name.clone(),
+        is_error_case: checked.error_role.map(crate::ast::ErrorAliasRole::is_case),
         type_params: checked_type_params(&alias.type_params, checker)?,
         target: checked.target.clone(),
     })
@@ -169,6 +170,11 @@ pub(super) fn checked_model_export(model: &ModelDecl, checker: &TypeChecker) -> 
         .collect();
     Some(CheckedModelExport {
         name: model.name.clone(),
+        error_path: model
+            .error_case
+            .as_ref()
+            .map(|case| case.path.clone())
+            .unwrap_or_default(),
         type_params: checked_type_params(&model.type_params, checker)?,
         traits: sorted_vec(traits.to_vec()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, owner_type_params, checker),

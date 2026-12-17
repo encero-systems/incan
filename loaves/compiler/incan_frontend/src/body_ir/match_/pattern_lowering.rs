@@ -282,23 +282,43 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> Option<bir::Pattern> {
         // Pattern checking records the selected union member at the constructor span. Keep that fact separate
         // from generic enum spelling.
-        let mut target_ty = self.resolve_ty(name.span);
+        let member_site = crate::error_projection::case_pattern_member_site(pattern.span, name.span);
+        let mut target_ty = self.resolve_ty(member_site);
         if self.retain_nominal_carriers {
             super::nominal_carriers::retain_checked_site_type(&mut target_ty, name.span, self.type_info);
         }
-        let subject_ty = self.resolve_ty(pattern.span);
+        let subject = self.resolve_ty(pattern.span);
+        let mut subject_ty = &subject;
+        while let IncanType::Ref(inner) | IncanType::RefMut(inner) = subject_ty {
+            subject_ty = inner;
+        }
         // A member pattern over an optional union (`int | str | None`) selects `Some` first, then the member
         // of its union payload.
-        let optional_union = is_optional_union(&subject_ty);
-        if (subject_ty.union_members().is_some() || optional_union)
-            && !matches!(target_ty, IncanType::Unknown)
-            && args.iter().all(|arg| matches!(arg, ast::PatternArg::Positional(_)))
-        {
+        let optional_union = is_optional_union(subject_ty);
+        if (subject_ty.union_members().is_some() || optional_union) && !matches!(target_ty, IncanType::Unknown) {
             let mut union_place = place.clone();
             if optional_union {
                 union_place
                     .projection
                     .push(bir::PlaceElem::structural_field("0".to_string()));
+            }
+            if name.node.contains("::") {
+                let mut payload_place = union_place.clone();
+                payload_place
+                    .projection
+                    .push(bir::PlaceElem::UnionMember { ty: target_ty.clone() });
+                if let Some(nominal) =
+                    self.lower_nominal_pattern(name, args, &payload_place, arm_scope, seen, saved_bindings)
+                {
+                    let member = bir::Pattern::UnionMember {
+                        ty: target_ty,
+                        fields: vec![nominal],
+                    };
+                    return Some(union_pattern_carrier(member, optional_union));
+                }
+            }
+            if args.iter().any(|arg| matches!(arg, ast::PatternArg::Named(_, _))) {
+                return None;
             }
             let mut fields = Vec::new();
             for arg in args {
@@ -318,17 +338,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 }
             }
             let member = bir::Pattern::UnionMember { ty: target_ty, fields };
-            if optional_union {
-                return Some(bir::Pattern::Enum {
-                    canonical: Some(crate::symbols::canonical_builtin_constructor_identity(
-                        constructors::ConstructorId::Some,
-                    )),
-                    name: String::new(),
-                    variant: constructors::as_str(constructors::ConstructorId::Some).to_string(),
-                    fields: vec![member],
-                });
-            }
-            return Some(member);
+            return Some(union_pattern_carrier(member, optional_union));
         }
         None
     }
@@ -358,34 +368,40 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .local_nominal_declarations
             .values()
             .find(|declaration| selected == Some(&declaration.canonical))
-            && args.iter().all(|arg| matches!(arg, ast::PatternArg::Named(_, _)))
-            && selected == Some(&declaration.canonical)
         {
             let fields = args
                 .iter()
-                .filter_map(|arg| match arg {
-                    ast::PatternArg::Named(field, pat) => {
-                        let identity = self.type_info.resolved_identity(field.span).cloned();
-                        let name = canonical_pattern_field(declaration, identity.as_ref(), &field.node);
-                        let mut field_place = place.clone();
-                        field_place
-                            .projection
-                            .push(bir::PlaceElem::field(name.clone(), identity));
-                        Some((
-                            name,
-                            self.lower_match_pattern(
-                                pat,
-                                &IncanType::Unknown,
-                                &field_place,
-                                arm_scope,
-                                seen,
-                                saved_bindings,
-                            ),
-                        ))
-                    }
-                    ast::PatternArg::Positional(_) => None,
+                .enumerate()
+                .map(|(index, argument)| {
+                    let (name, identity, pattern) = match argument {
+                        ast::PatternArg::Named(field, pattern) => {
+                            let identity = self.type_info.resolved_identity(field.span).cloned();
+                            let name = canonical_pattern_field(declaration, identity.as_ref(), &field.node);
+                            (name, identity, pattern)
+                        }
+                        ast::PatternArg::Positional(pattern) => {
+                            let name = declaration.fields.get(index)?.clone();
+                            let identity = declaration.field_identities.get(index)?.clone();
+                            (name, Some(identity), pattern)
+                        }
+                    };
+                    let mut field_place = place.clone();
+                    field_place
+                        .projection
+                        .push(bir::PlaceElem::field(name.clone(), identity));
+                    Some((
+                        name,
+                        self.lower_match_pattern(
+                            pattern,
+                            &IncanType::Unknown,
+                            &field_place,
+                            arm_scope,
+                            seen,
+                            saved_bindings,
+                        ),
+                    ))
                 })
-                .collect();
+                .collect::<Option<_>>()?;
             return Some(bir::Pattern::Nominal {
                 target: bir::NominalPatternTarget {
                     direct_declaration_id: declaration.direct_declaration_id.clone(),
@@ -609,5 +625,21 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             variant: constructors::as_str(constructor).to_string(),
             fields,
         })
+    }
+}
+
+/// Keep a union member's discriminant beneath Some when the checked union lives inside an Option.
+fn union_pattern_carrier(member: bir::Pattern, optional: bool) -> bir::Pattern {
+    if optional {
+        bir::Pattern::Enum {
+            canonical: Some(crate::symbols::canonical_builtin_constructor_identity(
+                constructors::ConstructorId::Some,
+            )),
+            name: String::new(),
+            variant: constructors::as_str(constructors::ConstructorId::Some).to_string(),
+            fields: vec![member],
+        }
+    } else {
+        member
     }
 }

@@ -82,7 +82,10 @@ impl TypeChecker {
                 self.validate_root_namespace(&cap.name, decl.span);
                 self.collect_capability(cap, decl.span);
             }
-            Declaration::Docstring(_) | Declaration::TestModule(_) | Declaration::VocabBlock(_) => {}
+            Declaration::Error(_)
+            | Declaration::Docstring(_)
+            | Declaration::TestModule(_)
+            | Declaration::VocabBlock(_) => {}
         }
     }
 

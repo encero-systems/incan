@@ -9,9 +9,9 @@
 use crate::body::{Callee, FieldMetadata, FieldProjection, ForeignFunction};
 use crate::nominal::{NominalReference, NominalRemap, ProductNominal, UnitNominals};
 use crate::plan::{
-    Carrier, EnumDeclaration, ExternalFunction, FallibleIteratorMethods, Function, GenericEnumDeclaration, GenericLoan,
-    GenericModelDeclaration, IteratorMethods, ModelDeclaration, NativeAttribute, NativeTraitAdoption, OpenOwner,
-    OpenParameter, OpenTrait, Plan, PlanExport, StaticCell, ZipCarrier,
+    Carrier, EnumDeclaration, ErrorDiagnosticLayout, ExternalFunction, FallibleIteratorMethods, Function,
+    GenericEnumDeclaration, GenericLoan, GenericModelDeclaration, IteratorMethods, ModelDeclaration, NativeAttribute,
+    NativeTraitAdoption, OpenOwner, OpenParameter, OpenTrait, Plan, PlanExport, StaticCell, ZipCarrier,
 };
 use crate::positions::{PositionChange, WirePositions};
 use crate::record_types::CheckedType;
@@ -77,6 +77,7 @@ published_defaults!(ModelDeclaration {
     __incan_default_source_name -> String = String::new(),
     __incan_default_library_item -> String = String::new(),
     __incan_default_library_type_arguments -> Vec<PlanType> = Vec::new(),
+    __incan_default_error_diagnostic -> Option<ErrorDiagnosticLayout> = None,
     __incan_default_field_serde_names -> Vec<String> = Vec::new(),
     __incan_default_argument_model_presence -> Option<Vec<bool>> = None,
     __incan_default_checked_deserialize -> String = String::new(),

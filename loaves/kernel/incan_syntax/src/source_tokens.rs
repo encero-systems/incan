@@ -130,6 +130,7 @@ pub fn declaration_binding_keyword(declaration: &Declaration) -> Option<&'static
         Declaration::Trait(_) => Some("trait"),
         Declaration::TypeAlias(_) | Declaration::Newtype(_) => Some("type"),
         Declaration::Enum(_) => Some("enum"),
+        Declaration::Error(_) => Some(incan_lang::lang::keywords::ERROR_FAMILY),
         Declaration::Function(_) => Some("def"),
         Declaration::TestModule(_) => Some("test"),
         Declaration::Import(_)

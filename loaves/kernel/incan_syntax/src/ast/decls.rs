@@ -28,6 +28,9 @@ pub struct ModelDecl {
     pub method_partials: Vec<Spanned<MethodPartialDecl>>,
     pub properties: Vec<Spanned<PropertyDecl>>,
     pub methods: Vec<Spanned<MethodDecl>>,
+    /// Compiler-owned case metadata, present only on the payload of an authored error case.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_case: Option<super::ErrorCaseModel>,
 }
 
 /// Optional compiler-known metadata on a model or class field.
@@ -253,6 +256,9 @@ pub struct TypeAliasDecl {
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
     pub target: Spanned<Type>,
+    /// The namespace role selected by the authored error declaration, if this alias represents one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_role: Option<super::ErrorAliasRole>,
 }
 
 // ============================================================================

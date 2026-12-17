@@ -25,6 +25,7 @@ fn known_stdlib_modules_cover_existing_surface_paths() {
             [
                 "registry",
                 "reflection",
+                "diagnostics",
                 "result",
                 "derives",
                 "traits",

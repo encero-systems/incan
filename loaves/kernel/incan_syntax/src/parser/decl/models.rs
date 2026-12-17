@@ -72,6 +72,7 @@ impl<'a> Parser<'a> {
             method_partials,
             properties,
             methods,
+            error_case: None,
         })
     }
 

@@ -5,8 +5,8 @@ use incan_mir_plan_native::{
     assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
-    BodyIrModule, GlobalPlace, MatchArm, Operand as SourceOperand, OwnershipFact, Pattern, Place as SourcePlace,
-    PlaceElem,
+    BodyIrModule, ERROR_CASE_STORAGE_PREFIX, GlobalPlace, MatchArm, NominalPatternTarget, Operand as SourceOperand,
+    OwnershipFact, Pattern, Place as SourcePlace, PlaceElem,
 };
 
 use crate::builtins::list_call;
@@ -18,8 +18,8 @@ use crate::decorator_caches::{binding_accessor_name, builder_signature, validate
 use crate::element_borrows::shared_iteration_place;
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{
-    Builder, bind_read_value, dereferenced_place, drop_owned, finish_fallthrough, place_type, read_place, temporary,
-    terminate_call, track_rvalue_moves,
+    Builder, bind_read_value, dereferenced_place, drop_owned, finish_fallthrough, forget_owned, place_type, read_place,
+    temporary, terminate_call, track_rvalue_moves,
 };
 use crate::hashed_collections::cloned_collection;
 use crate::layout_types::shared_receiver_type;
@@ -825,13 +825,20 @@ pub fn bind_structural_pattern(
             bind_matched_tuple(builder, source, items, span)?;
         }
         Pattern::Nominal { target, fields } => {
+            if pattern_payload_moves(pattern) {
+                return bind_moved_error_fields(builder, source, target, fields, span);
+            }
             for (name, field_pattern) in fields {
                 let field = nominal_field(builder, source, target, name, span)?;
-                // A field binding reads out of the borrowed scrutinee, so it may only copy the value or clone text.
-                if let Pattern::Var(_) = field_pattern
-                    && !structural_binding_carrier(&place_type(&builder.locals, &field))
-                {
-                    return Err("unsupported Body IR owned model field pattern binding".into());
+                if let Pattern::Var(binding) = field_pattern {
+                    let ty = place_type(&builder.locals, &field);
+                    let local = builder.plan_local(binding.local);
+                    let destination = &builder.locals[table_position(local)].ty;
+                    if !structural_binding_carrier(&ty)
+                        && !shared_receiver_type(ty).is_ok_and(|reference| *destination == reference)
+                    {
+                        return Err("unsupported Body IR owned model field pattern binding".into());
+                    }
                 }
                 bind_structural_pattern(builder, &field, field_pattern, span)?;
             }
@@ -852,6 +859,51 @@ pub fn bind_structural_pattern(
                 let slot = carrier_pattern_slot(builder, owner, pattern)?;
                 return bind_enum_payload(builder, &carrier, slot, pattern, span);
             }
+        }
+    }
+    Ok(())
+}
+
+/// Destructure a whole owned error case after its variant test. Any field still owning storage gets its own
+/// arm-local drop entry, including fields the source pattern leaves unused.
+fn bind_moved_error_fields(
+    builder: &mut Builder,
+    source: &Place,
+    target: &NominalPatternTarget,
+    patterns: &[(String, Pattern)],
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let PlanType::Model(owner, _) = place_type(&builder.locals, source) else {
+        return Err("invalid Body IR moved error pattern carrier".into());
+    };
+    if source.projection != Projection::Whole || !builder.owned.contains(&source.local) {
+        return Err("a moved error pattern needs its own case storage".into());
+    }
+    let fields = builder.nominals()[table_position(owner)]
+        .fields
+        .iter()
+        .map(|name| {
+            let place = nominal_field(builder, source, target, name, span)?;
+            let pattern = patterns
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, pattern)| pattern);
+            Ok((place, pattern))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    forget_owned(builder, source.local);
+    for (field, pattern) in fields {
+        let directly_moved = matches!(pattern, Some(Pattern::Var(binding)) if binding.fact == OwnershipFact::Move);
+        let ty = place_type(&builder.locals, &field);
+        let held = if !directly_moved
+            && (ty == PlanType::String || owned_carrier(&ty) || is_owned_collection(&ty) || tuple_has_owners(&ty))
+        {
+            move_pattern_place(builder, &field, span)
+        } else {
+            field
+        };
+        if let Some(pattern) = pattern {
+            bind_structural_pattern(builder, &held, pattern, span)?;
         }
     }
     Ok(())
@@ -888,19 +940,28 @@ fn bind_matched_tuple(
     Ok(())
 }
 
-/// Whether destructuring this tuple transfers one of its fields, including a field of a nested tuple.
-pub(crate) fn pattern_tuple_moves(pattern: &Pattern) -> bool {
-    let Pattern::Tuple(items) = pattern else {
-        return false;
-    };
-    items.iter().any(pattern_moves)
+/// Whether checked destructuring transfers an owned payload field through its enclosing carrier.
+pub(crate) fn pattern_payload_moves(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Tuple(items) => items.iter().any(pattern_moves),
+        Pattern::UnionMember { fields, .. } => fields.iter().any(pattern_payload_moves),
+        Pattern::Nominal { target, fields }
+            if target.canonical.declaration_name.starts_with(ERROR_CASE_STORAGE_PREFIX) =>
+        {
+            fields
+                .iter()
+                .any(|(_, field)| matches!(field, Pattern::Var(binding) if binding.fact == OwnershipFact::Move))
+        }
+        _ => false,
+    }
 }
 
 /// Whether one pattern field transfers its stored value by itself or through its tuple elements.
 fn pattern_moves(item: &Pattern) -> bool {
     match item {
         Pattern::Var(binding) => binding.fact == OwnershipFact::Move,
-        nested => pattern_tuple_moves(nested),
+        nested @ Pattern::Tuple(_) => pattern_payload_moves(nested),
+        _ => false,
     }
 }
 
@@ -911,9 +972,11 @@ pub(crate) fn move_pattern_place(builder: &mut Builder, source: &Place, span: &S
     local
 }
 
-/// Report whether a binding copies its matched value or clones it as text.
+/// Report whether a binding can materialize its matched scalar, text or static immutable value.
 fn structural_binding_carrier(ty: &PlanType) -> bool {
-    numeric_carrier(ty) || matches!(ty, PlanType::Bool | PlanType::Unit | PlanType::String)
+    numeric_carrier(ty)
+        || frozen_observation_type(ty)
+        || matches!(ty, PlanType::Bool | PlanType::Unit | PlanType::String)
 }
 
 /// Borrow the retained arm's statements and stop once its control flow terminates.

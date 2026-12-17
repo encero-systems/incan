@@ -131,6 +131,7 @@ fn hir_visibility(decl: &Declaration) -> DeclarationVisibility {
         Declaration::TypeAlias(decl) => decl.visibility,
         Declaration::Newtype(decl) => decl.visibility,
         Declaration::Enum(decl) => decl.visibility,
+        Declaration::Error(decl) => decl.visibility,
         Declaration::Function(decl) => decl.visibility,
         Declaration::TestModule(_) | Declaration::VocabBlock(_) | Declaration::Docstring(_) => {
             return DeclarationVisibility::Private;
@@ -173,6 +174,7 @@ fn hir_decl_kind(decl: &Declaration) -> HirDeclarationKind {
             }
         }
         Declaration::Enum(_) => HirDeclarationKind::Enum,
+        Declaration::Error(_) => HirDeclarationKind::TypeAlias,
         Declaration::Function(_) => HirDeclarationKind::Function,
         Declaration::TestModule(_) => HirDeclarationKind::TestModule,
         Declaration::VocabBlock(_) | Declaration::Docstring(_) => HirDeclarationKind::Docstring,
@@ -194,6 +196,7 @@ fn hir_decl_name(decl: &Declaration) -> Option<&str> {
         Declaration::TypeAlias(decl) => Some(&decl.name),
         Declaration::Newtype(decl) => Some(&decl.name),
         Declaration::Enum(decl) => Some(&decl.name),
+        Declaration::Error(decl) => Some(&decl.name),
         Declaration::Function(decl) => Some(&decl.name),
         Declaration::TestModule(decl) => Some(&decl.name),
     }

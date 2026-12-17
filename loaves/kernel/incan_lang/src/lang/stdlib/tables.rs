@@ -179,6 +179,13 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
         typechecker_only: false,
     },
     StdlibNamespace {
+        name: super::STDLIB_DIAGNOSTICS,
+        package: Some(super::STDLIB_PRIMITIVES_LOAF),
+        facet: None,
+        submodules: &[],
+        typechecker_only: false,
+    },
+    StdlibNamespace {
         name: "reflection",
         package: Some(super::STDLIB_PRIMITIVES_LOAF),
         facet: None,

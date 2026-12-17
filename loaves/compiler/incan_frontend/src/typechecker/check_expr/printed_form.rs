@@ -147,8 +147,8 @@ impl TypeChecker {
 
     /// Classify a value type with no printed form, or return `None` when every display position renders it.
     ///
-    /// A union value, a generator, a function, `bytes` or `FrozenBytes` (#1838: the two share one display contract),
-    /// and a model, class, enum or newtype that provides no `Display` have none.
+    /// An ordinary union, a generator, a function, `bytes` or `FrozenBytes` (#1838: the two share one display
+    /// contract), and a model, class, enum or newtype that provides no `Display` have none.
     fn unprintable_value<'ty>(&'ty self, ty: &'ty ResolvedType) -> Option<UnprintableValue<'ty>> {
         // Only a type parameter the enclosing declaration binds is judged by its bounds; a callee's type parameter that
         // inference left open is not a value type the program wrote.
@@ -157,7 +157,7 @@ impl TypeChecker {
                 .then_some(UnprintableValue::TypeParameter { name: type_param });
         }
         match ty {
-            _ if ty.is_union() => Some(UnprintableValue::Union),
+            _ if ty.is_union() => (!self.is_authored_error_union(ty)).then_some(UnprintableValue::Union),
             ResolvedType::Generic(name, _)
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::Generator) =>
             {

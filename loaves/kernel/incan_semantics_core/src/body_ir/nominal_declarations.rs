@@ -99,6 +99,30 @@ pub struct TraitFieldImplementation {
     pub implementation: CanonicalSymbolId,
 }
 
+/// Checked source members that supply an authored case's common diagnostic contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorDiagnosticDeclaration {
+    /// The generated message accessor on this defining case.
+    pub message: CanonicalSymbolId,
+    /// The retained direct upstream fields in written order.
+    pub upstream_fields: Vec<CanonicalSymbolId>,
+}
+
+/// Length-prefix the declaring path so error cases never share a layout name through spelling alone.
+pub fn physical_error_case_name(path: &[impl AsRef<str>]) -> String {
+    use std::fmt::Write as _;
+
+    let mut name = ERROR_CASE_STORAGE_PREFIX.to_owned();
+    for segment in path {
+        let segment = segment.as_ref();
+        let _ = write!(name, "_{}_{segment}", segment.len());
+    }
+    name
+}
+
+/// Prefix shared by the compiler's checked physical storage names for authored error cases.
+pub const ERROR_CASE_STORAGE_PREFIX: &str = "__IncanErrorCase";
+
 /// Inert lifecycle labels checked at their source declaration and retained across publication.
 ///
 /// No label is an identity, a callable reference or authorization to load code.
@@ -190,6 +214,9 @@ pub struct NominalDeclaration {
     /// Checked explicit and derive-expanded adoptions; an absent older fact grants no native trait authority.
     #[serde(default)]
     pub trait_adoptions: Vec<TraitAdoption>,
+    /// The checked diagnostic members of an authored error case. Ordinary models carry none.
+    #[serde(default)]
+    pub error_diagnostic: Option<ErrorDiagnosticDeclaration>,
     /// The compiled item that owns this layout: a linked Loaf's item (DD-0007) or a foreign runtime item the
     /// direct-route bridge selects. Empty for a layout this compilation declares; consumers validate a nonempty
     /// item against its retained canonical owner before linking it.
@@ -347,6 +374,7 @@ pub fn native_carrier_nominal(identity: &CanonicalSymbolId) -> Option<NominalDec
     let module = native_nominal_module(identity)?;
     let derives = ["Debug", "Clone", "PartialEq", "Eq"].map(str::to_owned).to_vec();
     Some(NominalDeclaration {
+        error_diagnostic: None,
         linked_layout_witness: None,
         record_package_identity: None,
         record_identity_absence: None,
@@ -405,6 +433,7 @@ pub fn native_opaque_nominal(identity: &CanonicalSymbolId, arity: usize) -> Opti
     let module = native_nominal_module(identity)?;
     let type_parameters = (0..arity).map(|index| format!("T{index}")).collect::<Vec<_>>();
     Some(NominalDeclaration {
+        error_diagnostic: None,
         linked_layout_witness: None,
         record_package_identity: None,
         record_identity_absence: None,
