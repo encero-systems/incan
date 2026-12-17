@@ -102,9 +102,9 @@ pub use lists::{
     set_list, slice_list, slice_list_view, sorted_float, sorted_list, swap_list, unequal_list,
 };
 pub use model_values::{
-    debug_model, debug_value, deserialize_model, display_type_parameter, display_value, equal_model,
-    greater_equal_model, greater_model, less_equal_model, less_model, serialize_bool, serialize_float, serialize_int,
-    serialize_model, serialize_string, unequal_model,
+    debug_model, debug_value, deserialize_model, deserialize_present_argument, display_type_parameter, display_value,
+    equal_model, greater_equal_model, greater_model, less_equal_model, less_model, serialize_bool, serialize_float,
+    serialize_int, serialize_model, serialize_string, unequal_model,
 };
 pub use newtype_hooks::{
     add_newtype_sum, checked_newtype_field_result, checked_newtype_result, checked_sum_result, parse_newtype_int,

@@ -535,6 +535,8 @@ pub struct ModelDeclaration {
     /// Per field, the name a serde form uses where a checked alias renames it; an empty entry keeps the field name,
     /// and no entries means no field is renamed.
     pub field_serde_names: Vec<String>,
+    /// One omission flag per argument-model field. Ordinary layouts have no presence record.
+    pub argument_model_presence: Vec<bool>,
     /// A checked Deserialize forwards std String ingress to this exact planned root; empty keeps ordinary derives.
     pub checked_deserialize: String,
     /// None grants no generated hook; an empty list is an authorized empty metadata surface.
@@ -584,6 +586,7 @@ impl ModelDeclaration {
             library_item: String::new(),
             library_type_arguments: Vec::new(),
             field_serde_names: Vec::new(),
+            argument_model_presence: Vec::new(),
             checked_deserialize: String::new(),
             reflection_metadata: None,
             field_metadata_carrier: false,
@@ -767,6 +770,7 @@ crate::structural_debug!(
     library_item,
     library_type_arguments,
     field_serde_names,
+    argument_model_presence,
     checked_deserialize,
     reflection_metadata,
     field_metadata_carrier,

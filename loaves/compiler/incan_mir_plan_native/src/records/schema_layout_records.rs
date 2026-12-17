@@ -128,6 +128,7 @@ pub(crate) static SHAPE_LAYOUT_RECORDS_STORED_LAYOUT_MODEL_DECLARATION: Shape = 
             "list<record@fff9792bdf5c>",
         ),
         field(b"\x99\xc6EI\x8d\x81", "unavailable_native_fields", "list<i64>"),
+        field(b"\x3c\xc5\x9c\x82\x59\x64", "argument_model_presence", "list<boolean>"),
     ]),
 };
 

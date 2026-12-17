@@ -575,6 +575,14 @@ pub(super) fn model_tokens(
         if let Some(serde_name) = model.field_serde_names.get(slot).filter(|name| !name.is_empty()) {
             fields.extend(serde_rename_tokens(serde_name, span));
         }
+        if let Some(&omittable) = model.argument_model_presence.get(slot)
+            && model
+                .derives
+                .iter()
+                .any(|derive| matches!(derive.as_str(), "serde::Serialize" | "serde::Deserialize"))
+        {
+            fields.extend(serde_argument_presence_tokens(omittable, span));
+        }
         if *public {
             fields.push(keyword_token("pub", span));
         }
@@ -643,14 +651,48 @@ pub(super) fn model_tokens(
 ///
 /// The attribute exists only for serde's derive, which reads it as its helper; the injected AST field needs none.
 pub(crate) fn serde_rename_tokens(name: &str, span: Span) -> Vec<ast::tokenstream::AttrTokenTree> {
+    serde_field_tokens(&[("rename", Some(name))], span)
+}
+
+/// Keep key presence in the object layer while letting the field's payload decoder handle null.
+fn serde_argument_presence_tokens(omittable: bool, span: Span) -> Vec<ast::tokenstream::AttrTokenTree> {
+    if omittable {
+        serde_field_tokens(
+            &[
+                ("default", None),
+                (
+                    "deserialize_with",
+                    Some("incan_native_runtime::deserialize_present_argument"),
+                ),
+                ("skip_serializing_if", Some("core::option::Option::is_none")),
+            ],
+            span,
+        )
+    } else {
+        serde_field_tokens(&[("deserialize_with", Some("serde::Deserialize::deserialize"))], span)
+    }
+}
+
+/// Supply the checked field attributes to serde's derive input.
+fn serde_field_tokens(options: &[(&str, Option<&str>)], span: Span) -> Vec<ast::tokenstream::AttrTokenTree> {
     use ast::token::{Delimiter, Lit, LitKind, Token, TokenKind};
     use ast::tokenstream::{AttrTokenStream, AttrTokenTree, DelimSpacing, DelimSpan, Spacing};
-    let literal = Lit::new(LitKind::Str, Symbol::intern(&name.escape_default().to_string()), None);
-    let arguments = AttrTokenStream::new(vec![
-        name_token("rename", span),
-        AttrTokenTree::Token(Token::new(TokenKind::Eq, span), Spacing::Alone),
-        AttrTokenTree::Token(Token::new(TokenKind::Literal(literal), span), Spacing::Alone),
-    ]);
+    let mut arguments = Vec::new();
+    for (index, (name, value)) in options.iter().enumerate() {
+        if index != 0 {
+            arguments.push(AttrTokenTree::Token(Token::new(TokenKind::Comma, span), Spacing::Alone));
+        }
+        arguments.push(name_token(name, span));
+        if let Some(value) = value {
+            let literal = Lit::new(LitKind::Str, Symbol::intern(&value.escape_default().to_string()), None);
+            arguments.push(AttrTokenTree::Token(Token::new(TokenKind::Eq, span), Spacing::Alone));
+            arguments.push(AttrTokenTree::Token(
+                Token::new(TokenKind::Literal(literal), span),
+                Spacing::Alone,
+            ));
+        }
+    }
+    let arguments = AttrTokenStream::new(arguments);
     vec![
         AttrTokenTree::Token(Token::new(TokenKind::Pound, span), Spacing::JointHidden),
         AttrTokenTree::Delimited(
