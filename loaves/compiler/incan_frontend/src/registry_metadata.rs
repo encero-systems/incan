@@ -18,6 +18,9 @@ use incan_semantics_core::{SemanticRegistrySubjectKind, SemanticRegistryValue};
 /// Wire-schema version for the checked-registry package projection.
 pub const CHECKED_REGISTRY_METADATA_SCHEMA_VERSION: u32 = 1;
 
+/// Module name used for the library entrypoint in the published registry projection.
+pub const LIBRARY_REGISTRY_ENTRY_MODULE: &str = "lib";
+
 /// Checked registry metadata embedded in a source inspection result or `.incnlib` artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckedRegistryMetadataPackage {
@@ -485,6 +488,18 @@ impl From<SemanticRegistrySubjectKind> for CheckedRegistrySubjectKind {
             SemanticRegistrySubjectKind::Method => Self::Method,
             SemanticRegistrySubjectKind::CompilationUnit => Self::CompilationUnit,
             SemanticRegistrySubjectKind::Package => Self::Package,
+        }
+    }
+}
+
+impl From<CheckedRegistrySubjectKind> for SemanticRegistrySubjectKind {
+    /// Recover the subject kind of a checked definition imported from a compiled Loaf.
+    fn from(kind: CheckedRegistrySubjectKind) -> Self {
+        match kind {
+            CheckedRegistrySubjectKind::Function => Self::Function,
+            CheckedRegistrySubjectKind::Method => Self::Method,
+            CheckedRegistrySubjectKind::CompilationUnit => Self::CompilationUnit,
+            CheckedRegistrySubjectKind::Package => Self::Package,
         }
     }
 }

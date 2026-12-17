@@ -75,13 +75,23 @@ pub(crate) fn entry(key: &str, value: Metadata) -> MetadataEntry {
 
 /// Build one complete referenced Crumb model description in declaration order.
 pub fn model_description(selector: &[u8], path: &str, fields: &[ModelField]) -> Description {
+    model_description_with(selector, path, fields, description_field)
+}
+
+/// Describe a model with a checked field projection that supplies its exceptional absence policies.
+pub(crate) fn model_description_with(
+    selector: &[u8],
+    path: &str,
+    fields: &[ModelField],
+    describe: impl FnMut(&ModelField) -> Metadata,
+) -> Description {
     Description {
         metadata: Metadata::Map(vec![
             entry("kind", Metadata::Text("Record".into())),
             entry("nominal", Metadata::Binary(selector.to_vec())),
             entry("path", Metadata::Text(path.to_owned())),
             entry("properties", Metadata::Map(Vec::new())),
-            entry("fields", Metadata::List(fields.iter().map(description_field).collect())),
+            entry("fields", Metadata::List(fields.iter().map(describe).collect())),
         ]),
         mode: DescriptionMode::Reference,
     }
@@ -165,12 +175,17 @@ fn materialize_rows(rows: &RowSet, budget: &mut Budget) -> Result<Vec<RowRecord>
 
 /// Encode one required field's complete metadata.
 pub fn description_field(field: &ModelField) -> Metadata {
+    description_field_with_absence(field, "required")
+}
+
+/// Describe the field using the format's required or empty-collection absence rule.
+pub(crate) fn description_field_with_absence(field: &ModelField, absent: &str) -> Metadata {
     Metadata::Map(vec![
         entry("id", Metadata::Binary(field.identity.clone())),
         entry("name", Metadata::Text(field.name.clone())),
         entry("type", Metadata::Text(field.storage.clone())),
         entry("canonical", Metadata::Boolean(field.canonical)),
-        entry("absent", Metadata::Text("required".into())),
+        entry("absent", Metadata::Text(absent.into())),
         entry("properties", Metadata::Map(Vec::new())),
     ])
 }

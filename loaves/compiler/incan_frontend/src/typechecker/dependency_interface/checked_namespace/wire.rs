@@ -376,6 +376,35 @@ macro_rules! model { ($ty:ty { $($f:ident : $id:literal),* $(,)? }) => {impl Pro
     /// Restore the model from a record cell carrying exactly its member identities, in any order.
     fn restore(value: Cell) -> Result<Self,String> { let Cell::Record(fields)=value else{return Err(concat!("expected namespace model ",stringify!($ty)).into())}; let [$($f),*]=read_fields(fields,[$($id),*])?; Ok(Self{$($f:Project::restore($f)?),*}) }
 }}; }
+/// Project the required fields and emit the collection extension only when it has checked values.
+macro_rules! model_with_empty {
+    ($ty:ty { $($f:ident : $id:literal),* $(,)? ; $extra:ident : $extra_id:literal $(,)? }) => {
+        impl Project for $ty {
+            fn project(&self) -> Cell {
+                let Self { $($f),*, $extra } = self;
+                let mut fields = vec![$(($id, $f.project())),*];
+                if !$extra.is_empty() {
+                    fields.push(($extra_id, $extra.project()));
+                }
+                Cell::Record(fields)
+            }
+
+            fn restore(value: Cell) -> Result<Self, String> {
+                let Cell::Record(mut fields) = value else {
+                    return Err(concat!("expected namespace model ", stringify!($ty)).into());
+                };
+                let $extra = fields
+                    .iter()
+                    .position(|(id, _)| *id == $extra_id)
+                    .map(|index| Project::restore(fields.swap_remove(index).1))
+                    .transpose()?
+                    .unwrap_or_default();
+                let [$($f),*] = read_fields(fields, [$($id),*])?;
+                Ok(Self { $($f: Project::restore($f)?),*, $extra })
+            }
+        }
+    };
+}
 /// Implement [`Project`] for a sum type: each variant is a tagged `Cell::Variant` whose payload fields, positional
 /// or named, travel under fixed member identities.
 ///

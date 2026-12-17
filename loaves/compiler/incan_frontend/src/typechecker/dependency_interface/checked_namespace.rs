@@ -13,9 +13,10 @@ use super::{CompileError, ResolvedType};
 use crate::loaf_index::LoafIdentity;
 use crate::numeric_conversions::table_position;
 use crate::typechecker::PUBLIC_LIBRARY_NAMESPACE;
-use incan_semantics_core::SemanticRegistryValue;
+use incan_semantics_core::{SemanticRegistrySubjectKind, SemanticRegistryValue};
 
 mod member_identities;
+mod registry_subjects;
 mod wire;
 use member_identities::NamespaceMemberIdentities;
 pub use wire::executable_frames;
@@ -55,6 +56,8 @@ pub struct CheckedNamespaceInterface {
     compiled_libraries: BTreeSet<String>,
     compiled_providers: Vec<LoafIdentity>,
     compiled_types: BTreeMap<String, NamespaceCompiledType>,
+    /// Allowed subject kinds of checked public registry statics, in binding order. The API owns their static types.
+    registry_subjects: Vec<(String, Vec<SemanticRegistrySubjectKind>)>,
 }
 
 /// One checked binding into the compiled Loaf environment already admitted by the unit.
@@ -165,6 +168,15 @@ impl CheckedNamespaceInterface {
         let compiled_libraries = checker.cached_pub_libraries.iter().cloned().collect();
         let (compiled_providers, compiled_types) =
             Self::capture_compiled_types(checker, &nominal_scope).map_err(CheckedNamespaceError::Invalid)?;
+        let mut registry_subjects: Vec<_> = checker
+            .type_info()
+            .registry
+            .definitions
+            .iter()
+            .filter(|(_, definition)| definition.is_public)
+            .map(|(name, definition)| (name.clone(), definition.subjects.clone()))
+            .collect();
+        registry_subjects.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         let retained = Self {
             schema: Self::SCHEMA,
             constructor_defaults,
@@ -178,6 +190,7 @@ impl CheckedNamespaceInterface {
             compiled_libraries,
             compiled_providers,
             compiled_types,
+            registry_subjects,
         };
         // A partial ownership projection cannot replace the ordinary provider. Compare the projected contracts
         // with the completed source check before this namespace is made available for future builds.
@@ -444,6 +457,7 @@ impl CheckedNamespaceInterface {
         identities.retain(|name, _| !reexports.contains_key(name));
         self.retain_interface_nominal_scope(&mut converter, &symbols, &identities);
         let (transitive_public_types, transitive_public_traits) = provider_transitive_semantics(&symbols, &identities);
+        let registry_definitions = self.restore_registry_definitions(&symbols)?;
         let symbols = Arc::new(symbols);
         let identities = Arc::new(identities);
         let interface = ModuleDependencyInterface {
@@ -453,7 +467,7 @@ impl CheckedNamespaceInterface {
             exports: Arc::from(exports),
             member_symbols: Arc::clone(&symbols),
             member_type_aliases: Arc::default(),
-            registry_definitions: None,
+            registry_definitions,
             registry_consts: Arc::new(registry_consts),
             const_witnesses: Arc::default(),
             member_keys: Arc::new(

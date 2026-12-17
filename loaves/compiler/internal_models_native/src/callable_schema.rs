@@ -4,7 +4,7 @@
 //! storage spellings are unchanged.
 
 use crate::crumb_rows::{ModelField, model_description};
-use crate::namespace_schema::namespace_descriptions;
+use crate::namespace_schema::namespace_descriptions_with_registries;
 use crate::plan_wire_rows::{enum_schema, variant_schema};
 use internal_models_bindings::Description;
 
@@ -177,7 +177,7 @@ pub fn callable_descriptions() -> Vec<Description> {
             ModelField::new(b"produc", "product", "record@37214867b828"),
         ],
     );
-    let mut descriptions = namespace_descriptions();
+    let mut descriptions = namespace_descriptions_with_registries(false);
     descriptions.extend([
         envelope,
         shape_location(),

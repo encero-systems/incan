@@ -47,25 +47,16 @@ impl TypeChecker {
                 ));
                 continue;
             };
-            let Some((key_type, descriptor_type)) = Self::registry_type_arguments(&static_info.ty) else {
-                self.errors.push(CompileError::type_error(
-                    format!("@describe registry `{registry_name}` must have type Registry[K, T]"),
-                    registry.span,
-                ));
+            let Some((definition, canonical_registry)) = self.registry_definition_for_description(
+                registry_name,
+                &static_info.ty,
+                static_info.is_imported,
+                registry.span,
+            ) else {
                 continue;
             };
-            let Some((definition, canonical_registry)) =
-                self.registry_definition_for_description(registry_name, registry.span)
-            else {
-                continue;
-            };
-            if definition.key_type != *key_type || definition.descriptor_type != *descriptor_type {
-                self.errors.push(CompileError::type_error(
-                    format!("@describe registry `{registry_name}` has inconsistent Registry.define type arguments"),
-                    registry.span,
-                ));
-                continue;
-            }
+            let key_type = &definition.key_type;
+            let descriptor_type = &definition.descriptor_type;
             if !definition.subjects.contains(&subject_kind) {
                 self.errors.push(CompileError::type_error(
                     format!("@describe cannot attach a {subject_kind} to registry `{registry_name}` because SubjectKind.{subject_kind} is not enabled"),
@@ -116,6 +107,15 @@ impl TypeChecker {
                 continue;
             }
             let owner_types = self.registry_value_types(&definition);
+            if static_info.is_imported
+                && let Some(identity) = self
+                    .symbols
+                    .lookup(registry_name)
+                    .and_then(|id| self.symbols.identity_of(id))
+            {
+                self.type_info.record_resolved_identity(registry.span, identity.clone());
+                self.record_expr_type(registry.span, static_info.ty);
+            }
             self.type_info.registry.descriptions.push(RegistryDescriptionInfo {
                 owner_types,
                 registry_name: registry_name.clone(),
@@ -137,9 +137,11 @@ impl TypeChecker {
     pub(super) fn registry_definition_for_description(
         &mut self,
         name: &str,
+        ty: &ResolvedType,
+        is_imported: bool,
         span: Span,
     ) -> Option<(RegistryDefinitionInfo, RegistryDescriptionRegistry)> {
-        if let Some(definition) = self.type_info.registry.definitions.get(name).cloned() {
+        if !is_imported && let Some(definition) = self.type_info.registry.definitions.get(name).cloned() {
             return Some((
                 definition,
                 RegistryDescriptionRegistry::Local {
@@ -147,7 +149,7 @@ impl TypeChecker {
                 },
             ));
         }
-        if let Some(imported) = self.type_info.registry.imported_definitions.get(name).cloned() {
+        if is_imported && let Some(imported) = self.imported_registry_definition(name, ty) {
             let public = imported.definition.is_public;
             return Some((
                 imported.definition,
@@ -158,10 +160,12 @@ impl TypeChecker {
                 },
             ));
         }
-        self.errors.push(CompileError::type_error(
-            format!("@describe registry `{name}` must be initialized by Registry.define(...) before it is described"),
-            span,
-        ));
+        let message = if Self::registry_type_arguments(ty).is_some() {
+            format!("@describe registry `{name}` must be initialized by Registry.define(...) before it is described")
+        } else {
+            format!("@describe registry `{name}` must have type Registry[K, T]")
+        };
+        self.errors.push(CompileError::type_error(message, span));
         None
     }
 

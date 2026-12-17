@@ -1,0 +1,12 @@
+from std.registry import Registry, SubjectKind
+
+@derive(Clone, Eq)
+pub type FunctionId = newtype str
+
+@derive(Descriptor)
+pub model FunctionSpec:
+    values: Option[int]
+
+static functions: Registry[FunctionId, FunctionSpec] = Registry.define(
+    subjects=[SubjectKind.Function],
+)

@@ -1,0 +1,13 @@
+# behavior: a declaration cannot attach to a private registry in an imported source module (#4603)
+# expect-diagnostic: INCAN-I0001
+# expect-diagnostic: INCAN-T0001
+
+from std.registry import describe
+from catalog import functions, FunctionId, FunctionSpec
+
+@describe(functions, FunctionId("local"), FunctionSpec(values=None))
+def probe() -> int:
+    return 17
+
+def main() -> None:
+    println(probe())

@@ -1,8 +1,8 @@
-# behavior: a registry descriptor records an imported structural const as its value, and an imported Descriptor model whose fields have an imported newtype and enum type is a valid descriptor type (#2605)
+# behavior: a registry descriptor records an imported structural const as its value, and an imported Descriptor model whose fields have an imported newtype and enum type is a valid descriptor type (#2605). A public registry can also be attached through an import alias (#4603)
 # expect-accepted:
 
-from std.registry import Registry, RegistryEntry, RegistrySubject, SubjectKind
-from catalog import FORMS, ProbeDescriptor, ProbeId, ProbeKind, SUMMARY
+from std.registry import Registry, RegistryEntry, RegistrySubject, SubjectKind, describe
+from catalog import FORMS, ProbeDescriptor, ProbeId, ProbeKind, SUMMARY, imported_probes as external_probes
 
 
 @derive(Descriptor)
@@ -23,6 +23,15 @@ pub static probe: RegistryEntry[str, ProbeDescriptor] = probes.entry(
     subject=RegistrySubject.current_unit(),
     descriptor=ProbeDescriptor(id=ProbeId("probe"), kind=ProbeKind.Stable, summary=SUMMARY),
 )
+
+
+@describe(
+    external_probes,
+    ProbeId("checked"),
+    ProbeDescriptor(id=ProbeId("checked"), kind=ProbeKind.Stable, summary=SUMMARY),
+)
+def imported_probe() -> int:
+    return 17
 
 
 def main() -> None:

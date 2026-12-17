@@ -67,3 +67,26 @@ macro_rules! tuple_model {
 }
 
 include!("projection.rs");
+
+impl Project for incan_semantics_core::SemanticRegistrySubjectKind {
+    /// Keep a stable discriminator for each checked subject kind.
+    fn project(&self) -> Cell {
+        Cell::Unsigned(match self {
+            Self::Function => 0,
+            Self::Method => 1,
+            Self::CompilationUnit => 2,
+            Self::Package => 3,
+        })
+    }
+
+    /// Refuse a discriminator this compiler does not recognize.
+    fn restore(cell: Cell) -> Result<Self, String> {
+        match cell {
+            Cell::Unsigned(0) => Ok(Self::Function),
+            Cell::Unsigned(1) => Ok(Self::Method),
+            Cell::Unsigned(2) => Ok(Self::CompilationUnit),
+            Cell::Unsigned(3) => Ok(Self::Package),
+            _ => Err("unknown checked namespace registry subject".to_owned()),
+        }
+    }
+}
