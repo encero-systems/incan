@@ -473,6 +473,7 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
         pending.unit_options,
         pending.records,
         pending.origin,
+        pending.capture.readings,
     )
     frame_reads = finish_frame_reads()
     end_request_reads()
