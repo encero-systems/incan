@@ -1,3 +1,75 @@
 """Async iteration protocols and the consumption policy shared with their foundational definitions."""
 
 pub from std.primitives.async.iter import AsyncFallibleIterator, AsyncIterator, ErrorPolicy
+
+from rust::incan_std_async::__private::callback_queue import CallbackQueue, ScopedCallbackFuture, enqueue
+
+
+def _queue_callback[R, F with ScopedCallbackFuture[R]](
+    mut queue: BorrowedMut[CallbackQueue[R]], invocation: F,
+) -> bool:
+    """Keep the checked invocation in a free slot until the consumer polls it on its own task."""
+    return enqueue(queue, invocation)
+
+
+module tests:
+    from rust::incan_std_async::__private::callback_queue import poll_next
+    from rust::std::sync import Arc
+    from rust::std::sync::atomic import AtomicUsize, Ordering
+    from std.primitives.async.task import yield_now
+
+
+    model CallbackObservation:
+        """Record start order and overlap without consulting a clock."""
+
+        started: Arc[AtomicUsize]
+        active: Arc[AtomicUsize]
+
+        async def observe(self, ordinal: int) -> int:
+            """Finish the third invocation while the first two are suspended."""
+            let started: Borrowed[AtomicUsize] = self.started.as_ref()
+            let active: Borrowed[AtomicUsize] = self.active.as_ref()
+            assert int(started.fetch_add(1usize, Ordering.SeqCst)) == ordinal
+            active.fetch_add(1usize, Ordering.SeqCst)
+            if ordinal < 2:
+                await yield_now()
+            else:
+                assert active.load(Ordering.SeqCst) == 3usize
+            active.fetch_sub(1usize, Ordering.SeqCst)
+            return ordinal
+
+
+    async def _observe_queue(callback: Callable[async (int) -> int]) -> Result[None, str]:
+        """Fill the queue in source order and observe its completion order."""
+        mut owner = CallbackQueue.new[int](3)
+        match owner.as_mut():
+            None => return Err("positive queue limit refused")
+            Some(queue) =>
+                assert queue.has_slot()
+                assert _queue_callback(queue, callback(0))
+                assert _queue_callback(queue, callback(1))
+                assert _queue_callback(queue, callback(2))
+                assert not queue.has_slot()
+                first = await poll_next(queue)
+                assert first == Some(2)
+                assert queue.has_slot()
+                second = await poll_next(queue)
+                third = await poll_next(queue)
+                assert second == Some(0)
+                assert third == Some(1)
+                assert await poll_next(queue) == None
+                return Ok(None)
+
+
+    async def test_three_callbacks_overlap_on_the_consumer_task() -> Result[None, str]:
+        """A bound callback reaches three active invocations and completes out of source order."""
+        observations = CallbackObservation(
+            started=Arc.new(AtomicUsize.new(0usize)),
+            active=Arc.new(AtomicUsize.new(0usize)),
+        )
+        await _observe_queue(observations.observe)?
+        let started: Borrowed[AtomicUsize] = observations.started.as_ref()
+        let active: Borrowed[AtomicUsize] = observations.active.as_ref()
+        assert started.load(Ordering.SeqCst) == 3usize
+        assert active.load(Ordering.SeqCst) == 0usize
+        return Ok(None)
