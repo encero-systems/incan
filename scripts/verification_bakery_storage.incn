@@ -1,19 +1,63 @@
-"""Reclaim obsolete layouts in the private installed-verification Bakery."""
+"""Return unused installed-verification payloads through Oven's collector."""
 
+from rust::std::mem import drop
 from std.fs import Path
-from pub::incan_platform.store.collection import collect_layouts
-from pub::incan_platform.store.disk import root as disk_root
-from release_support import append_bytes
+from check_support import io_result
+from release_residents import ReleaseResidents
+from release_support import Step, require_step
 
 
-pub def reclaim_verification_layouts(home: Path, evidence: Path, gate: str) -> Result[None, str]:
+pub def verification_bakery_barrier(home: Path) -> Path:
+    """The private home's gate lock, shared until each phase finishes using its residents."""
+    return home.joinpath("verification-bakery")
+
+
+pub def collect_verification_phase(
+    home: Path, evidence: Path, phase: str, timeout_seconds: int, retire_residents: bool,
+) -> Result[None, str]:
     """
-    Return superseded store layouts between installed gates. The store's collector follows current views and
-    active readers under its publication lock, so another gate may still be using the same store. Preserve every
-    reusable unit, binding, payload and staging directory, including units a later test has yet to select.
+    Return a finished phase's storage. When the home is idle, give back its private residents before collection
+    so an engine's old snapshot does not keep the completed workers' payloads live. A concurrent phase retains
+    its resident and lease. The caller preserves residents reserved for a later phase.
     """
     bakery = home.joinpath("bakery")
+    if bakery.is_symlink():
+        return Err(f"installed verification Bakery changed location: {bakery.0}")
     if not bakery.joinpath("CURRENT").is_file():
         return Ok(None)
-    reclaimed = collect_layouts(disk_root(bakery.0)).map_err((error) => error.message())?
-    return append_bytes(evidence, f"reclaimed/bakery-layouts/{gate}", reclaimed.bytes)
+    idle = io_result(verification_bakery_barrier(home).try_lock_exclusive())?
+    if idle.is_some() and retire_residents:
+        residents = ReleaseResidents(
+            oven=home.joinpath("bin/oven"), home=home, bakery=bakery.0, compilers_only=true,
+        )
+        residents.retire()?
+    collected = collect_verification_bakery(home, bakery, evidence, phase, timeout_seconds)
+    drop(idle)
+    return collected
+
+
+def collect_verification_bakery(
+    home: Path, bakery: Path, evidence: Path, phase: str, timeout_seconds: int,
+) -> Result[None, str]:
+    """
+    Collect the installed home's private Bakery after a gate. The completed test workers have already retired
+    their private projects. Oven retains units reached by live projects, native selections, installed libraries
+    and active readers. The builder's Bakery can belong to the outer release and is outside this collection.
+
+    Expiring unit roots and reclaiming their bytes use separate passes. The first collection can still hold
+    the earlier snapshot, so the second pass runs after that command exits and releases its leases.
+    """
+    for pass_kind in ["roots", "payloads"]:
+        require_step(
+            Step(
+                name=f"bakery collection after {phase} ({pass_kind})",
+                executable=home.joinpath("bin/oven").0,
+                arguments=["bakery", "gc"],
+                environment={"INCAN_HOME": home.0, "INCAN_BAKERY": bakery.0},
+                remove_environment=[],
+                directory=Some(evidence),
+                log=evidence.joinpath(f"bakery-collection-{phase}-{pass_kind}.log"),
+                timeout_seconds=timeout_seconds,
+            ),
+        )?
+    return Ok(None)
