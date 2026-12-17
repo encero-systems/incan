@@ -14,7 +14,7 @@ from bakery import bakery
 from core_process import executable, service_inputs
 from compiler_worker import collect_console, relay_console
 from engine_channel import Channel, SendOutcome
-from engine_endpoint import connect, connect_with, engine_gone, owner_uid
+from engine_endpoint import connect, connect_with, engine_ending, owner_uid
 from engine_environment import EnvironmentReply, encode_entries
 from engine_epochs import probe_submit
 from engine_messages import BindingOutcome, Complete, CompletionStatus, Message, Release, Submit
@@ -637,11 +637,11 @@ pub model Answered:
 
 pub class RequestDelivery:
     """
-    Deliver one request to the store's engine and await its completion. When that engine is gone under the request,
-    its stream ended without an answer and its lifetime lock free, the request is submitted once more to a fresh
-    engine: a request commits whole or rolls back, so it cannot apply twice. Each resubmission is named on standard
-    error, traced, counted, and recorded in `journal`, which a release's installed verification refuses to find. A
-    refusal, an engine still running, or a second loss ends the command.
+    Deliver one request to the store's engine and await its completion. When that engine ends under the request, its
+    stream ended without an answer and its lifetime lock released within `engine_ending`'s bound, the request is
+    submitted once more to a fresh engine: a request commits whole or rolls back, so it cannot apply twice. Each
+    resubmission is named on standard error, traced, counted, and recorded in `journal`, which a release's installed
+    verification refuses to find. A refusal, an engine still running, or a second loss ends the command.
     """
 
     pub store: Path
@@ -651,11 +651,11 @@ pub class RequestDelivery:
     pub resubmissions: int = 0
 
     pub def answered(mut self, submit: Submit, first: Channel) -> Result[Answered, str]:
-        """The request's completion through `first`, or once more through a fresh engine when `first`'s is gone."""
+        """The request's completion through `first`, or once more through a fresh engine when `first`'s is ending."""
         match self.attempt(submit, first):
             Ok(done) => return Ok(done)
             Err(lost) =>
-                if not lost.transport or not engine_gone(self.store, self.identity).map_err(detail)?:
+                if not lost.transport or not engine_ending(self.store, self.identity).map_err(detail)?:
                     return Err(lost.detail)
                 self.note_resubmission(lost.detail)?
                 fresh = connect_with(self.store, self.identity, self.executable).map_err(detail)?
