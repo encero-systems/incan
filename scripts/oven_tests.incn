@@ -89,7 +89,7 @@ const PASSED: str = "^test_[A-Za-z0-9_]+[.]incn::test_[A-Za-z0-9_]+ PASSED$"
 const FAILED: str = "^test_[A-Za-z0-9_]+[.]incn::test_[A-Za-z0-9_]+ (FAILED|XPASS)( |$)"
 # These read the installed toolchain and require it unchanged, which another invocation's first use of a native crate can
 # break, so they run after the others have finished; only their compilation runs beside the others.
-const NEEDS_SETTLED_INSTALLATION: FrozenList[str] = ["test_engine_protocol.incn"]
+const NEEDS_SETTLED_INSTALLATION: FrozenList[str] = ["test_engine_protocol.incn", "test_engine_records_check.incn"]
 # How long a running invocation's observed process tree stands before it is probed again: each probe starts `ps`.
 pub const CUSTODY_INTERVAL_MS: int = 1000
 const OPENING_INVOCATIONS: int = 4

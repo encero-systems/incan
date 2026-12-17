@@ -402,7 +402,9 @@ def stage_source_input(
             return Ok((reading.text, reading.positioned_digest))
 
     # An uncaptured projection still uses filesystem text semantics, derived from the same byte read as the witness.
+    reading = begin_work()
     content = read_bytes(path)?
+    record_work(Operation.FileRead, path.0, reading, len(content))
     digest = hexlify(sha256.digest(content))
     if digest != input.digest:
         return Err(f"captured source {path.0}: file bytes differ from their input digest")

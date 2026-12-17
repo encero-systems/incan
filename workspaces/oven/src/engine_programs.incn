@@ -12,13 +12,13 @@ from bakery_records import Fact
 from bakery_roots import register_root
 from check_pages import check_page_directory, keep_check_pages
 from compiler_body_publication import LoweringDemandWork, PreparedSourceInputs, source_origin
-from compiler_body_values import body_owners_reading
+from compiler_body_values import reached_body_owners
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import SourceProjection
 from compiler_worker import relay_preparation_console
 from compiler_graph_records import (
     EditCutoff, EditReaders, InputReaders, ReceiptProjectionCache,
-    retire_compiler_versions, retire_executable_predecessors, supersede_outputs,
+    retire_compiler_versions, retire_executable_predecessors, select_edit_readers, supersede_outputs,
 )
 from compiler_owner_retirement import retire_stale_readers
 from graph_read_demands import note_graph_demand
@@ -70,6 +70,7 @@ from shared_link import development_link, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.records import RecordKey
 from engine_lowering_evidence import LoweringWork
 from trace_adapter import request_label
 from pub::incan_platform.path_components import names_no_entry
@@ -97,6 +98,28 @@ pub model CheckOutcome:
     # Pages the check wrote for its view, and restored pages the compiler decoded itself.
     pub body_page_writes: int = 0
     pub body_page_decodes: int = 0
+    # The source projections a successful check staged, published with its capture so the next check reuses them.
+    pub projections: Option[CheckProjections] = None
+
+
+pub model GraphReconciliation:
+    """
+    How graph writes a request staged meet the evaluations they leave stale. Writes staged against the shared graph
+    keep the snapshot they were staged from and the direct readers of their changed records; the ordered publication
+    retires those readers against the graph it commits to, after any move. A request-owned view retires them first.
+    """
+
+    pub base: Option[Snapshot] = None
+    pub readers: list[InputReaders] = []
+    pub retired: int = 0
+
+
+pub model CheckProjections:
+    """The source projections a successful check staged, the records they change and how publication reconciles them."""
+
+    pub transaction: Transaction
+    pub changed: list[RecordKey] = []
+    pub reconciliation: GraphReconciliation = GraphReconciliation()
 
 
 model ProgramHome:
@@ -177,13 +200,20 @@ pub def check_program(
     if ready.graph_rust_cache != "":
         key.descriptor = descriptor_digest(ready)?
     # Only the owners this request's edit reaches change between keystrokes; the view's pages are kept for the rest.
+    # One walk of the changed records' readers selects those owners and the evaluations publication retires.
     reading = body_reading(admission, view, ready, epoch.inputs, record_writer)?
     invalidating = begin_work()
-    invalid = body_owners_reading(reading.graph, reading.projected.keys, CHECKER_PROFILE)?
+    reached = select_edit_readers(reading.graph, reading.projected.keys, [CHECKER_PROFILE, LOWERING_PROFILE], false)?
+    invalid = reached_body_owners(reached.direct, CHECKER_PROFILE).checking
     record_work(Operation.EngineSelect, "invalid-owners", invalidating)
     directory = check_page_directory(store, view, ready)
     pages = keep_check_pages(reading.graph, source_origin(ready), invalid, ready, directory)?
     checked = check_prepared(ready, toolchain, format, Some(pages.directory), is_editor_view(view), keyed=Some(key))?
+    # A successful check keeps the projections it prepared, as a build does, so the next check projects nothing again.
+    # An editor's view stays on the saved source its save or build published: each keystroke is checked against it.
+    mut projections: Option[CheckProjections] = None
+    if checked.code == 0 and not is_editor_view(view):
+        projections = check_projections(reading.graph, reading.projected, reached.direct)?
     return Ok(
         CheckOutcome(
             code=checked.code,
@@ -192,8 +222,41 @@ pub def check_program(
             body_reuses=checked.bodies.reused,
             body_page_writes=pages.written,
             body_page_decodes=checked.bodies.decoded,
+            projections=projections,
         ),
     )
+
+
+def check_projections(
+    graph: Snapshot, projected: PreparedSourceInputs, readers: list[InputReaders],
+) -> Result[Option[CheckProjections], str]:
+    """
+    The projections a check staged, ready for publication, or nothing when every selected projection was current. A
+    check writes no evaluation of its own, so every evaluation that read a changed record is stale.
+    """
+    if len(projected.transaction.writes) == 0 and len(projected.transaction.payloads) == 0:
+        return Ok(None)
+    # As a build's staging does, copy the transaction out of the reading; the copy shares its write and payload handles.
+    mut transaction = projected.transaction.clone()
+    kept: set[str] = set()
+    reconciliation = reconcile_staged_graph(graph, transaction, readers, kept)?
+    changed = projected.keys.clone()
+    return Ok(Some(CheckProjections(transaction=transaction, changed=changed, reconciliation=reconciliation)))
+
+
+pub def reconcile_staged_graph(
+    graph: Snapshot, mut transaction: Transaction, readers: list[InputReaders], kept: Borrowed[set[str]],
+) -> Result[GraphReconciliation, str]:
+    """
+    Prepare graph writes staged against `graph` for publication. Against the shared graph only the ordered publication
+    knows which source changes it applies, so it retires the stale readers; a request-owned view retires them now.
+    """
+    if graph.view == HOME_VIEW:
+        transaction.compared = Some(graph.index)
+        return Ok(GraphReconciliation(base=Some(graph), readers=readers))
+    unchanged_sources: set[str] = set()
+    retired = retire_stale_readers(graph, transaction, readers, kept, unchanged_sources)?
+    return Ok(GraphReconciliation(retired=retired))
 
 
 def prepared_for(
@@ -508,17 +571,7 @@ def settle_record_program(
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
     supersede_outputs(graph, request_transaction, selected.plan_reads)?
     kept_bodies = [body.identity for body in selected.bodies]
-    mut retired = 0
-    mut graph_readers: list[InputReaders] = []
-    mut shared_base: Option[Snapshot] = None
-    if shared_graph:
-        # Retire readers only when the ordered publication knows which source changes it is applying.
-        request_transaction.compared = Some(graph.index)
-        shared_base = Some(graph.clone())
-        graph_readers = reached.direct
-    else:
-        unchanged_sources: set[str] = set()
-        retired = retire_stale_readers(graph, request_transaction, reached.direct, set(kept_bodies), unchanged_sources)?
+    reconciliation = reconcile_staged_graph(graph, request_transaction, reached.direct, set(kept_bodies))?
     mut validations = 0
     if unmarked:
         stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
@@ -559,12 +612,12 @@ def settle_record_program(
             view_transaction=view_records,
             claim=produced.claim,
             prepared_warnings=produced.prepared_warnings,
-            stale_readers_retired=retired,
+            stale_readers_retired=reconciliation.retired,
             unit_validations=validations,
-            graph_base=shared_base,
+            graph_base=reconciliation.base,
             changed_records=projected.keys.clone(),
             kept_bodies=kept_bodies,
-            graph_readers=graph_readers,
+            graph_readers=reconciliation.readers,
             sealed=sealed,
         ),
     )
