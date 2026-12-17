@@ -1,0 +1,100 @@
+"""Verify release memory admission against Linux cgroup layouts created on the test host."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, write
+from pub::incan_platform.probes import CgroupMemoryLimit, find_cgroup_memory_limit
+
+
+def test_unified_headroom_uses_the_ancestor_that_limits_the_group() -> Result[None, str]:
+    """A tighter parent's unified counters apply even if the leaf has its own limit."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    parent = root.joinpath("unified/jobs")
+    leaf = parent.joinpath("worker")
+    make_directory(leaf)?
+    write(leaf.joinpath("memory.max"), "12000\n")?
+    write(leaf.joinpath("memory.stat"), "anon 1\nkernel 2\nshmem 3\n")?
+    write(leaf.joinpath("memory.swap.current"), "4\n")?
+    write(parent.joinpath("memory.max"), "9000\n")?
+    write(parent.joinpath("memory.stat"), "anon 1000\nfile 5000\nkernel 200\nshmem 300\n")?
+    write(parent.joinpath("memory.swap.current"), "400\n")?
+    limit = memory_limit(root, "0::/jobs/worker\n")?
+    usage = limit.read_usage()?
+    assert limit.file.0 == parent.joinpath("memory.max").0
+    assert usage.limit == 9000
+    assert usage.anonymous == 1000
+    assert usage.kernel == 200
+    assert usage.shared == 300
+    assert usage.swapped == 400
+    assert usage.headroom(8000) == 6100
+    return Ok(None)
+
+
+def test_legacy_headroom_reads_hierarchical_counters() -> Result[None, str]:
+    """A memory-only legacy layout reports total charges and reads kernel bytes from the same directory."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    legacy_group(root.joinpath("legacy/jobs"))?
+    limit = memory_limit(root, "5:memory:/jobs\n")?
+    return assert_legacy_usage(limit)
+
+
+def test_hybrid_headroom_uses_legacy_counters_beside_an_empty_unified_mount() -> Result[None, str]:
+    """A unified membership line cannot supply counters for a limit held by a legacy memory controller."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    make_directory(root.joinpath("unified"))?
+    legacy_group(root.joinpath("legacy/jobs"))?
+    limit = memory_limit(root, "5:cpu,memory:/jobs\n0::/\n")?
+    return assert_legacy_usage(limit)
+
+
+def test_missing_memory_stat_names_the_counter_hierarchy_and_limit_file() -> Result[None, str]:
+    """A finite limit whose counters cannot be read refuses with the source of the required reading."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    directory = root.joinpath("legacy/jobs")
+    make_directory(directory)?
+    limit_file = directory.joinpath("memory.limit_in_bytes")
+    write(limit_file, "8192\n")?
+    limit = memory_limit(root, "5:memory:/jobs\n0::/\n")?
+    match limit.read_usage():
+        Ok(_) => return Err("accepted a cgroup memory limit without memory.stat")
+        Err(reason) =>
+            assert directory.joinpath("memory.stat").0 in reason, reason
+            assert "cgroup v1" in reason, reason
+            assert limit_file.0 in reason, reason
+    return Ok(None)
+
+
+def memory_limit(root: Path, membership: str) -> Result[CgroupMemoryLimit, str]:
+    """Write the process membership and ask the platform to locate its limit in the supplied mounts."""
+    file = root.joinpath("self.cgroup")
+    write(file, membership)?
+    if let Some(limit) = find_cgroup_memory_limit(file, root.joinpath("unified"), root.joinpath("legacy"))?:
+        return Ok(limit)
+    return Err("expected a finite cgroup memory limit")
+
+
+def legacy_group(directory: Path) -> Result[None, str]:
+    """Make the legacy memory files, including local counters distinct from their hierarchical totals."""
+    make_directory(directory)?
+    write(directory.joinpath("memory.limit_in_bytes"), "14338273280\n")?
+    write(
+        directory.joinpath("memory.stat"),
+        "rss 100\nshmem 200\nswap 300\ntotal_rss 1000\ntotal_shmem 2000\ntotal_swap 3000\n",
+    )?
+    return write(directory.joinpath("memory.kmem.usage_in_bytes"), "4000\n")
+
+
+def assert_legacy_usage(limit: CgroupMemoryLimit) -> Result[None, str]:
+    """Check all four counters and headroom against the effective capacity of the legacy group."""
+    usage = limit.read_usage()?
+    assert usage.limit == 14338273280
+    assert usage.anonymous == 1000
+    assert usage.kernel == 4000
+    assert usage.shared == 2000
+    assert usage.swapped == 3000
+    assert usage.headroom(15000000000) == 14338263280
+    return Ok(None)
