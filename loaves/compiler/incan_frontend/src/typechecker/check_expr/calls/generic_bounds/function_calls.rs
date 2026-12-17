@@ -26,6 +26,7 @@ impl TypeChecker {
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
         let identity = method_info.identity.clone();
+        let is_async = method_info.is_async;
         let receiver = method_info.receiver;
         let declared_params = method_info.params.clone();
         let generic_result_source = if receiver.is_some() {
@@ -56,7 +57,11 @@ impl TypeChecker {
             expected_return_ty,
         );
         let site = call_site_span;
+        self.type_info.calls.body_ir_async_call_targets.remove(&site);
         if self.errors.len() == first_error {
+            if is_async && let Some(target) = self.type_info.resolved_identity(site).or(identity.as_ref()).cloned() {
+                self.type_info.calls.body_ir_async_call_targets.insert(site, target);
+            }
             self.record_selected_method_input_call(
                 identity.as_ref(),
                 receiver,

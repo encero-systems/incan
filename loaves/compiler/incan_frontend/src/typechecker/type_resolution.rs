@@ -480,6 +480,9 @@ impl TypeChecker {
     /// The proof was recorded by [`Self::resolve_qualified_type_annotations`]; an unproven spelling stays `None` so
     /// the resolver yields `Unknown` and the validation walk reports it.
     pub(super) fn qualified_type_annotation_resolved_type(&self, segments: &[String]) -> Option<ResolvedType> {
+        if let Some(projection) = self.inferred_member_projection(segments) {
+            return projection.ok();
+        }
         self.type_info
             .qualified_type_reference(&segments.join("."))
             .map(|reference| self.qualified_reference_member_spelling(reference.resolved.clone(), &reference.identity))
@@ -708,6 +711,12 @@ impl TypeChecker {
     /// that namespace's marker type. Those spellings are accepted here exactly as they were before qualified module
     /// types resolved, so a safe facade over a binding keeps checking.
     pub(super) fn validate_source_dotted_type_annotation(&mut self, segments: &[String], span: Span) {
+        if let Some(projection) = self.inferred_member_projection(segments) {
+            if let Err(message) = projection {
+                self.errors.push(CompileError::type_error(message, span));
+            }
+            return;
+        }
         let Some(root) = segments.first() else {
             return;
         };

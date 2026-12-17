@@ -213,7 +213,7 @@ model! { ApiStatic {
     ty: 0x4f9db7f8e506,
 } }
 
-model! { ApiTrait {
+model_with_empty! { ApiTrait {
     name: 0x82a3537ff0db,
     anchor: 0x79bfb0e2ba76,
     docstring: 0x6e50d98d2431,
@@ -223,6 +223,7 @@ model! { ApiTrait {
     supertraits: 0x4b4a86416d45,
     requires: 0xb9014eaab626,
     methods: 0x3f3867313a9d,
+    ; inferred_member_count: 0x11544c237342,
 } }
 
 model! { ApiTypeAlias {

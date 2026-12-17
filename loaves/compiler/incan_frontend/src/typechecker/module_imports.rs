@@ -337,6 +337,7 @@ impl TypeChecker {
                 name: tr.name.clone(),
                 kind: SymbolKind::Trait(TraitInfo {
                     type_params: tr.type_params.iter().map(|tp| tp.name.clone()).collect(),
+                    inferred_member_count: tr.type_params.iter().filter(|param| param.inferred).count(),
                     methods: HashMap::new(),
                     method_aliases: HashMap::new(),
                     properties: HashMap::new(),

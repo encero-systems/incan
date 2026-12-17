@@ -231,6 +231,7 @@ impl TypeChecker {
             .count_layout_build(&export.name);
         TraitInfo {
             type_params: export.type_params.iter().map(|param| param.name.clone()).collect(),
+            inferred_member_count: usize::try_from(export.inferred_member_count.unwrap_or(0)).unwrap_or_default(),
             supertraits: export
                 .supertraits
                 .iter()

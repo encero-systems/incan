@@ -83,9 +83,8 @@ pub use type_names::present_checked_api_type_names;
 
 /// Schema version of checked API metadata packages and modules.
 ///
-/// Version 2 adds the `mut` marker: `is_mut` on a callable parameter and the `MutParam` type reference inside a
-/// function type (#1790).
-pub const CHECKED_API_METADATA_SCHEMA_VERSION: u32 = 2;
+/// Version 3 retains the role of implementation-chosen members in native trait headers.
+pub const CHECKED_API_METADATA_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckedApiMetadataPackage {
@@ -291,6 +290,9 @@ pub struct ApiTrait {
     pub docstring_sections: Option<ApiDocstring>,
     pub decorators: Vec<DecoratorMetadata>,
     pub type_params: Vec<TypeParamExport>,
+    /// Length of the inferred suffix of the checked trait header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_member_count: Option<u64>,
     pub supertraits: Vec<TypeBoundExport>,
     pub requires: Vec<FieldExport>,
     pub methods: Vec<ApiMethod>,

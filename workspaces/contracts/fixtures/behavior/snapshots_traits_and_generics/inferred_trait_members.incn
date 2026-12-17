@@ -1,0 +1,30 @@
+# behavior: an implementation chooses the item type read through an async trait default and a generic signature (#4611)
+# expect-stdout:
+#   seven
+#   7
+
+trait Reader[infer Item]:
+    async def read(self) -> Self.Item: ...
+
+    async def read_one(self) -> Self.Item:
+        return await self.read()
+
+
+model WordReader with Reader[str]:
+    async def read(self) -> str:
+        return "seven"
+
+
+model NumberReader with Reader[int]:
+    async def read(self) -> int:
+        return 7
+
+
+async def read_one[I with Reader](reader: I) -> I.Item:
+    item: I.Item = await reader.read_one()
+    return item
+
+
+async def main() -> None:
+    println(await read_one(WordReader()))
+    println(await read_one(NumberReader()))

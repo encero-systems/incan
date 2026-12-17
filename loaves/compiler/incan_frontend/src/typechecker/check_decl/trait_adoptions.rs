@@ -455,6 +455,7 @@ impl TypeChecker {
         let subst = type_param_subst_map(&trait_info.type_params, args);
         TraitInfo {
             type_params: trait_info.type_params.clone(),
+            inferred_member_count: trait_info.inferred_member_count,
             supertraits: trait_info
                 .supertraits
                 .iter()
@@ -502,18 +503,13 @@ impl TypeChecker {
             };
             return Some((trait_info, args));
         }
-        if bound.type_args.is_empty() {
+        if bound.type_args.is_empty() && trait_info.inferred_member_count == 0 {
             return Some((trait_info, Vec::new()));
         }
 
         let resolved_args = self.resolve_trait_application_arguments(trait_name, bound, adoption_span);
         if resolved_args.len() != trait_info.type_params.len() {
-            self.errors.push(errors::trait_adoption_bound_arity_mismatch(
-                trait_name,
-                trait_info.type_params.len(),
-                resolved_args.len(),
-                adoption_span,
-            ));
+            self.report_trait_adoption_arity(trait_name, &trait_info, resolved_args.len(), adoption_span);
             return None;
         }
 
@@ -529,12 +525,7 @@ impl TypeChecker {
     ) -> Option<ResolvedTraitAdoption> {
         let trait_info = self.lookup_trait_info(&adoption.name)?.clone();
         if adoption.type_args.len() != trait_info.type_params.len() {
-            self.errors.push(errors::trait_adoption_bound_arity_mismatch(
-                &adoption.name,
-                trait_info.type_params.len(),
-                adoption.type_args.len(),
-                adoption_span,
-            ));
+            self.report_trait_adoption_arity(&adoption.name, &trait_info, adoption.type_args.len(), adoption_span);
             return None;
         }
         let info = if adoption.type_args.is_empty() {
@@ -549,6 +540,18 @@ impl TypeChecker {
             module_path: adoption.module_path.clone(),
             span: adoption_span,
         })
+    }
+
+    /// Name each absent inferred choice when all ordinary inputs were supplied.
+    fn report_trait_adoption_arity(&mut self, name: &str, info: &TraitInfo, found: usize, span: Span) {
+        let ordinary = info.ordinary_type_param_count();
+        let expected = info.type_params.len();
+        let error = if (ordinary..expected).contains(&found) {
+            errors::missing_inferred_trait_members(name, &info.inferred_members()[found - ordinary..], span)
+        } else {
+            errors::trait_adoption_bound_arity_mismatch(name, expected, found, span)
+        };
+        self.errors.push(error);
     }
 
     /// Add each RFC 024 trait adoption and retain its default slots for the same nominal owner.

@@ -8,6 +8,7 @@ use crate::library_manifest::{
     EnumValueExport, EnumValueTypeExport, FieldExport, MemberVisibilityExport, ParamExport, ParamKindExport,
     ReceiverExport, TypeBoundExport, TypeParamExport, TypeRef,
 };
+use crate::symbols::ResolvedType;
 
 /// Format a checked public function preview as hover markdown.
 pub fn api_function_markdown(function: &ApiFunction) -> String {
@@ -106,7 +107,10 @@ pub fn api_trait_markdown(trait_decl: &ApiTrait) -> String {
         format!(
             "pub trait {}{}",
             trait_decl.name,
-            format_type_params(&trait_decl.type_params)
+            format_parameters_with_members(
+                &trait_decl.type_params,
+                usize::try_from(trait_decl.inferred_member_count.unwrap_or(0)).unwrap_or_default(),
+            )
         ),
         "public trait",
         facts,
@@ -381,6 +385,11 @@ pub fn format_result_source(
 
 /// Format checked API type parameters in Incan source-like syntax.
 pub fn format_type_params(type_params: &[TypeParamExport]) -> String {
+    format_parameters_with_members(type_params, 0)
+}
+
+/// Render the inferred suffix of a trait in its authored parameter order.
+fn format_parameters_with_members(type_params: &[TypeParamExport], inferred: usize) -> String {
     if type_params.is_empty() {
         return String::new();
     }
@@ -388,13 +397,19 @@ pub fn format_type_params(type_params: &[TypeParamExport]) -> String {
         "[{}]",
         type_params
             .iter()
-            .map(|param| {
-                if param.bounds.is_empty() {
+            .enumerate()
+            .map(|(index, param)| {
+                let name = if index >= type_params.len().saturating_sub(inferred) {
+                    format!("infer {}", param.name)
+                } else {
                     param.name.clone()
+                };
+                if param.bounds.is_empty() {
+                    name
                 } else {
                     format!(
                         "{} with {}",
-                        param.name,
+                        name,
                         param
                             .bounds
                             .iter()
@@ -540,7 +555,8 @@ pub fn format_type_ref(ty: &TypeRef) -> String {
                 elements.iter().map(format_type_ref).collect::<Vec<_>>().join(", ")
             )
         }
-        TypeRef::TypeParam { name } => name.clone(),
+        TypeRef::TypeParam { name } => ResolvedType::inferred_member_path(name)
+            .map_or_else(|| name.clone(), |(owner, member)| format!("{owner}.{member}")),
         TypeRef::SelfType => "Self".to_string(),
         // RFC 164: a native reference reads as `Borrowed[T]` in every tool.
         TypeRef::Ref { inner } => format!(

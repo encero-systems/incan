@@ -563,6 +563,8 @@ pub struct CheckedTraitExport {
     pub name: String,
     pub source_name: String,
     pub type_params: Vec<CheckedTypeParam>,
+    /// Length of the implementation-chosen suffix, absent when every binder is ordinary.
+    pub inferred_member_count: Option<u64>,
     /// Direct supertraits after typechecking (RFC 042), including resolved owner module metadata.
     pub supertraits: Vec<CheckedTypeBound>,
     pub requires: Vec<(String, ResolvedType)>,

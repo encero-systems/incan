@@ -4,10 +4,14 @@ use internal_models_bindings::{AbsentPolicy, Value, ValueField};
 
 use super::{NamespaceShape, selector};
 use crate::crumb_rows::field_value;
-use crate::namespace_schema::{ARGUMENT_MODEL_BOUNDS, CALLABLE_RESULT_DEPENDENCY, METHOD_READ_DECORATORS};
+use crate::namespace_schema::{
+    ARGUMENT_MODEL_BOUNDS, CALLABLE_RESULT_DEPENDENCY, INFERRED_MEMBER_COUNT, METHOD_READ_DECORATORS,
+};
 
 // These member and alternative selectors come from the checked namespace and callable-publication descriptions.
 const FUNCTION_ALTERNATIVE: &[u8] = b"\xc8\x03\x71\x03\x02\xd5";
+const TRAIT_DECLARATION: &[u8] = b"\x28\xe3\xe4\x79\xe0\x87";
+const SUPERTRAITS: &[u8] = b"\x4b\x4a\x86\x41\x6d\x45";
 const ARGUMENT_ZERO: &[u8] = b"\xcc\x1d\x0d\xe5\xa7\x73";
 const PROJECTED_CALLABLE: &[u8] = b"\xc1\x58\x49\xab\x11\xdd";
 const DECORATED_CALLABLE: &[u8] = b"\x80\xb1\x8c\x02\x9f\xb2";
@@ -19,7 +23,7 @@ const OWNER_TYPE_PARAM_BOUNDS: &[u8] = b"\xd7\x3a\xe8\xbf\xc3\x9e";
 /// A description applies to every record of its type in the row. Supply empty fields to its other records only
 /// when a checked value selected the extension. The Crumb writer encodes those defaults as absent.
 pub(super) fn complete(value: &mut Value, shape: &NamespaceShape) -> Result<(), String> {
-    if shape.result_dependencies || shape.method_reads || shape.argument_models {
+    if shape.result_dependencies || shape.method_reads || shape.argument_models || shape.inferred_members {
         complete_records(value, shape)?;
     }
     Ok(())
@@ -41,6 +45,18 @@ fn complete_records(value: &mut Value, shape: &NamespaceShape) -> Result<(), Str
                     && field.identity == ARGUMENT_ZERO
                 {
                     supply_empty(&mut field.value, CALLABLE_RESULT_DEPENDENCY)?;
+                }
+                if shape.inferred_members
+                    && tag.as_slice() == TRAIT_DECLARATION
+                    && field.identity == ARGUMENT_ZERO
+                    && matches!(&field.value, Value::Record(members) if members.iter().any(|member| member.identity == SUPERTRAITS))
+                {
+                    supply_absent(
+                        &mut field.value,
+                        INFERRED_MEMBER_COUNT,
+                        AbsentPolicy::NoneValue,
+                        Value::NoneValue,
+                    )?;
                 }
                 complete_type_params(field, shape)?;
                 complete_records(&mut field.value, shape)?;

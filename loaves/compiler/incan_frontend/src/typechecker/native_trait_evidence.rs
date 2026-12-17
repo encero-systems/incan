@@ -63,6 +63,8 @@ impl TypeChecker {
             checker: self,
             value,
             visiting: HashSet::new(),
+            settled: HashMap::new(),
+            cycle_cuts: 0,
             missing: None,
         };
         let proof = evidence.prove_reference(ty, path, arguments, &[]);
@@ -140,6 +142,8 @@ struct TraitEvidence<'checker> {
     checker: &'checker TypeChecker,
     value: Option<&'checker Spanned<Expr>>,
     visiting: HashSet<TraitQuery>,
+    settled: HashMap<TraitQuery, Option<bool>>,
+    cycle_cuts: usize,
     missing: Option<String>,
 }
 
@@ -166,7 +170,8 @@ impl TraitEvidence<'_> {
         self.prove_reference(ty, path, &[], &[])
     }
 
-    /// Guard recursive blanket templates while retaining the outcome for the enclosing predicate.
+    /// Share settled subgoals across templates in this proof. A cycle-dependent unknown may be resolved when
+    /// approached from another branch, so only conclusive answers and cycle-free unknowns can be reused.
     fn prove_reference(
         &mut self,
         ty: &ResolvedType,
@@ -180,11 +185,19 @@ impl TraitEvidence<'_> {
             arguments: arguments.to_vec(),
             equalities: equalities.to_vec(),
         };
+        if let Some(answer) = self.settled.get(&query) {
+            return *answer;
+        }
         if !self.visiting.insert(query.clone()) {
+            self.cycle_cuts += 1;
             return None;
         }
+        let cycle_cuts = self.cycle_cuts;
         let answer = self.prove_type(&query, path);
         self.visiting.remove(&query);
+        if !self.visiting.is_empty() && (answer.is_some() || self.cycle_cuts == cycle_cuts) {
+            self.settled.insert(query, answer);
+        }
         answer
     }
 

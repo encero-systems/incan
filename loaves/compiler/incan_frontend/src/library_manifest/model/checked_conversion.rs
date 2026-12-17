@@ -605,6 +605,7 @@ pub(super) fn trait_export_from_checked(package_name: &str, export: &CheckedTrai
         name: export.name.clone(),
         source_name: (export.source_name != export.name).then(|| export.source_name.clone()),
         type_params: export.type_params.iter().map(type_param_from_checked).collect(),
+        inferred_member_count: export.inferred_member_count,
         supertraits: export.supertraits.iter().map(type_bound_from_checked).collect(),
         requires: export
             .requires

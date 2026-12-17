@@ -576,13 +576,16 @@ impl Formatter {
 
     // ---- Type parameters and trait bounds ----
 
-    /// Write type parameters and their optional bounds in declaration order.
+    /// Write type parameters and inferred trait members with their bounds in declaration order.
     pub(super) fn format_type_params(&mut self, params: &[TypeParam]) {
         if !params.is_empty() {
             self.writer.write("[");
             for (i, param) in params.iter().enumerate() {
                 if i > 0 {
                     self.writer.write(", ");
+                }
+                if param.inferred {
+                    self.writer.write("infer ");
                 }
                 self.writer.write(&param.name);
                 self.format_type_param_bounds(&param.bounds);

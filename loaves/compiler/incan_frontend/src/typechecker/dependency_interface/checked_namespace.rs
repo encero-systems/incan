@@ -691,6 +691,15 @@ impl CheckedNamespaceInterface {
             let Some(name) = namespace_declaration_name(declaration) else {
                 return Err("checked namespace interface contains an unsupported declaration".into());
             };
+            if let crate::api_metadata::ApiDeclaration::Trait(trait_decl) = declaration
+                && trait_decl.inferred_member_count.is_some_and(|count| {
+                    usize::try_from(count).map_or(true, |count| count == 0 || count > trait_decl.type_params.len())
+                })
+            {
+                return Err(format!(
+                    "checked namespace trait `{name}` has an invalid inferred member count"
+                ));
+            }
             let Some(identity) = self.identities.get(&key) else {
                 return Err("checked namespace interface is missing a declaration identity".into());
             };

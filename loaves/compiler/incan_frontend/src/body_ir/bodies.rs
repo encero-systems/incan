@@ -295,7 +295,15 @@ pub(super) fn lower_function_body(
         .declarations
         .function_bindings_by_span
         .get(&decl_span);
-    let type_parameters = crate::body_ir_parameter_names::source_parameter_names(&function.type_params);
+    let mut type_parameters = crate::body_ir_parameter_names::source_parameter_names(&function.type_params);
+    if let Some(projected) = lowering_facts
+        .type_info
+        .declarations
+        .projected_member_binders
+        .get(&decl_span)
+    {
+        type_parameters.extend(projected.iter().cloned());
+    }
     let shared_method_chain = shared_method_chain(lowering_facts, decl_span);
     let mut owner_return_type = function_return_type(binding, &type_parameters, shared_method_chain, lowering_facts);
     lowering_facts.retain_stored_return(

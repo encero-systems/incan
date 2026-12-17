@@ -99,6 +99,7 @@ pub use ownership_contracts::CallableInputCheck;
 pub(crate) use ownership_contracts::lending::{LendingPlaces, LendingSlot};
 pub(crate) use ownership_contracts::{CallInputOverlaps, OverlapRepair, settled_call_access};
 pub use stored_callable_contracts::{StoredCallableContracts, StoredCallableEvidence};
+mod associated_types;
 mod program_check;
 mod rust_metadata;
 mod rust_record_reads;
@@ -787,6 +788,8 @@ pub struct TypeChecker {
     pub current_trait_properties: Option<HashMap<String, PropertyInfo>>,
     /// Active trait name for default method diagnostics.
     pub current_trait_name: Option<String>,
+    /// Implementation-chosen members visible while collecting a trait's signatures before installing its symbol.
+    collecting_inferred_members: Vec<String>,
     /// Active nominal owner while checking a method body.
     pub current_method_owner: Option<String>,
     /// Active `@classmethod` owner type exposed to the method body as `cls`.

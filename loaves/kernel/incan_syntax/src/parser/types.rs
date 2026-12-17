@@ -24,13 +24,34 @@ impl<'a> Parser<'a> {
     /// bound      = IDENT [ "[" type_args "]" ] ;
     /// ```
     fn type_params(&mut self) -> Result<Vec<TypeParam>, CompileError> {
+        self.type_parameter_list(false)
+    }
+
+    /// Parse a declaration header, permitting a suffix of implementation-chosen members on traits.
+    fn type_parameter_list(&mut self, allow_inferred: bool) -> Result<Vec<TypeParam>, CompileError> {
         if self.match_token(&TokenKind::Punctuation(PunctuationId::LBracket)) {
-            let mut params = Vec::new();
+            let mut params: Vec<TypeParam> = Vec::new();
             loop {
+                let inferred = allow_inferred
+                    && matches!(self.peek_next().kind, TokenKind::Ident(_))
+                    && self.match_ident_text("infer");
                 let name = self.identifier_spanned()?;
+                if !inferred && params.last().is_some_and(|param| param.inferred) {
+                    return Err(CompileError::syntax(
+                        "Ordinary trait parameters must precede inferred members".to_owned(),
+                        name.span,
+                    ));
+                }
+                if inferred && params.iter().any(|param| param.name == name.node) {
+                    return Err(CompileError::syntax(
+                        format!("Inferred trait member `{}` is already declared", name.node),
+                        name.span,
+                    ));
+                }
                 let bounds = self.type_param_bounds()?;
                 params.push(TypeParam {
                     name: name.node,
+                    inferred,
                     bounds,
                     projected_bounds: Vec::new(),
                     span: name.span,
@@ -278,7 +299,7 @@ impl<'a> Parser<'a> {
         let name = self.identifier()?;
 
         // Check for Self type (refers to the implementing type in traits)
-        if name == "Self" {
+        if name == "Self" && !self.check(&TokenKind::Punctuation(PunctuationId::Dot)) {
             let end = self.tokens[self.pos - 1].span.end;
             return Ok(Spanned::new(Type::SelfType, Span::new(start, end)));
         }

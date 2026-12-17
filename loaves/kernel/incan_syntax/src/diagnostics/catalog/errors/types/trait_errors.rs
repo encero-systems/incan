@@ -207,6 +207,31 @@ pub fn duplicate_callable_adoption(first_span: Span, span: Span) -> CompileError
         .with_hint("Keep one Callable signature for the declaration's __call__")
 }
 
+/// Report competing selections of implementation-chosen members on one trait adoption key.
+pub fn conflicting_inferred_trait_members(
+    trait_name: &str,
+    first: &str,
+    second: &str,
+    first_span: Span,
+    span: Span,
+) -> CompileError {
+    CompileError::type_error(
+        format!("Trait '{trait_name}' has conflicting inferred members [{first}] and [{second}]"),
+        span,
+    )
+    .with_related_span(first_span, "First choice of inferred trait members")
+}
+
+/// Report the inferred member choices absent from a concrete adoption.
+pub fn missing_inferred_trait_members(trait_name: &str, members: &[String], span: Span) -> CompileError {
+    CompileError::type_error(
+        format!(
+            "Trait '{trait_name}' requires choices for inferred members [{}]",
+            members.join(", ")
+        ),
+        span,
+    )
+}
 /// Report `@rust.derive` attached to a declaration kind that cannot carry Rust derive attributes.
 pub fn rust_derive_unsupported_attachment(kind: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("@rust.derive is not supported on {kind} declarations"), span)

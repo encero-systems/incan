@@ -525,6 +525,7 @@ impl TypeChecker {
             item,
             SymbolKind::Trait(TraitInfo {
                 type_params: vec![],
+                inferred_member_count: 0,
                 methods: HashMap::new(),
                 method_aliases: HashMap::new(),
                 properties: HashMap::new(),

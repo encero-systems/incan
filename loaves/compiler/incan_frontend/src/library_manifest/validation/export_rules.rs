@@ -32,6 +32,14 @@ pub(super) fn validate_callable_param_exports(exports: &RawLibraryExports) -> Re
         }
     }
     for trait_export in &exports.traits {
+        if trait_export.inferred_member_count.is_some_and(|count| {
+            usize::try_from(count).map_or(true, |count| count == 0 || count > trait_export.type_params.len())
+        }) {
+            return Err(LibraryManifestError::Invalid(format!(
+                "trait `{}` has an invalid inferred member count",
+                trait_export.name
+            )));
+        }
         for method in &trait_export.methods {
             validate_callable_params(
                 &format!("trait `{}` method `{}`", trait_export.name, method.name),

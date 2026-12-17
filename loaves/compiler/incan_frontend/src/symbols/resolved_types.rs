@@ -231,6 +231,19 @@ pub enum ResolvedType {
 }
 
 impl ResolvedType {
+    /// Form a private specialization binder for a member in a checked bound's argument list.
+    pub(crate) fn inferred_member_parameter(owner: &str, bound_slot: usize, member: &str) -> Self {
+        Self::TypeVar(format!("$member:{owner}:{bound_slot}:{member}"))
+    }
+
+    /// Recover the lexical owner and member spelling of a projected binder for scope lookup and display.
+    /// The checked bound already retains the selected trait declaration and ordinary argument values.
+    pub(crate) fn inferred_member_path(name: &str) -> Option<(&str, &str)> {
+        let (owner, selected) = name.strip_prefix("$member:")?.split_once(':')?;
+        let (_, member) = selected.split_once(':')?;
+        Some((owner, member))
+    }
+
     /// Form a callable signature with the declared effect and payload, preserving ordinary slot binding.
     pub(crate) fn callable_signature(params: Vec<CallableParam>, output: Self, is_async: bool) -> Self {
         let result = if is_async {
@@ -617,6 +630,14 @@ impl std::fmt::Display for DisplayType<'_> {
                     write!(f, "{}", self.nested(e))?;
                 }
                 write!(f, ")")
+            }
+            ResolvedType::TypeVar(name)
+                if matches!(
+                    self.style,
+                    TypeNameStyle::Diagnostic(_) | TypeNameStyle::SourceDiagnostic(_)
+                ) && let Some((owner, member)) = ResolvedType::inferred_member_path(name) =>
+            {
+                write!(f, "{owner}.{member}")
             }
             ResolvedType::TypeVar(name) => write!(f, "{}", name),
             ResolvedType::SelfType => write!(f, "Self"),

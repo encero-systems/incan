@@ -138,7 +138,7 @@ impl<'a> Parser<'a> {
     ) -> Result<TraitDecl, CompileError> {
         self.expect_keyword(KeywordId::Trait, "Expected 'trait'")?;
         let name = self.identifier()?;
-        let type_params = self.type_params()?;
+        let type_params = self.type_parameter_list(true)?;
         let traits = if self.match_keyword(KeywordId::With) {
             self.trait_supertrait_list_spanned()?
         } else {

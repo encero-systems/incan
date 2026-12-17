@@ -16,8 +16,17 @@ impl TypeChecker {
 
         let route = self.result_route(&func.params, &func.return_type, func.result_source.as_ref());
         let explicit_borrows = self.signature_keeps_explicit_borrows(&func.params, &route.result, route.source);
+        let projected_members = super::super::associated_types::projected_member_binders(&type_param_bound_details);
+        self.current_type_param_bound_details.push(type_param_bound_details);
         let params = self.collected_function_params(func, explicit_borrows);
         let return_type = self.resolve_type_checked(&route.result);
+        let type_param_bound_details = self.current_type_param_bound_details.pop().unwrap_or_default();
+        if !projected_members.is_empty() {
+            self.type_info
+                .declarations
+                .projected_member_binders
+                .insert(span, projected_members);
+        }
         let result_dependency = super::callable_results::callable_result_dependency(func, &params, &return_type);
         if !result_dependency.is_unknown() {
             self.type_info
@@ -192,7 +201,7 @@ impl TypeChecker {
                 )
             })
             .collect();
-        let mut type_param_bound_details: HashMap<_, _> = params
+        let mut type_param_bound_details: HashMap<_, Vec<TypeBoundInfo>> = params
             .iter()
             .map(|tp| {
                 (
@@ -225,6 +234,9 @@ impl TypeChecker {
             })
             .collect();
         for parameter in params {
+            if let Some(bounds) = type_param_bound_details.get_mut(&parameter.name) {
+                self.complete_inferred_trait_bounds(parameter, bounds, false);
+            }
             let projected = self.resolve_argument_model_bounds(parameter);
             if !projected.is_empty() {
                 type_param_bound_details.insert(

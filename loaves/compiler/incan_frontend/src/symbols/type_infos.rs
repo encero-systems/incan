@@ -211,7 +211,10 @@ impl ValueEnumValue {
 /// Trait information
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TraitInfo {
+    /// Ordered binders used to substitute the trait's member signatures.
     pub type_params: Vec<String>,
+    /// Number of implementation-chosen members at the end of `type_params`.
+    pub inferred_member_count: usize,
     /// Direct supertraits from `with Trait, Other[T]` (RFC 042), after resolving type arguments.
     ///
     /// Each entry is `(trait_name, type_arguments)`; use an empty `type_arguments` list for a non-generic supertrait.
@@ -220,6 +223,18 @@ pub struct TraitInfo {
     pub method_aliases: HashMap<String, String>,
     pub properties: HashMap<String, PropertyInfo>,
     pub requires: Vec<(String, ResolvedType)>, // Required fields
+}
+
+impl TraitInfo {
+    /// The prefix of ordinary arguments identifies an implementation independently of its inferred outputs.
+    pub fn ordinary_type_param_count(&self) -> usize {
+        self.type_params.len() - self.inferred_member_count
+    }
+
+    /// The trait-owned type members in declaration order.
+    pub fn inferred_members(&self) -> &[String] {
+        &self.type_params[self.ordinary_type_param_count()..]
+    }
 }
 
 /// A `capability` declaration's collected shape (RFC 104).

@@ -3,10 +3,10 @@
 use incan_lang::lang::surface::methods::clone_methods::{self, CloneMethodId};
 
 use super::{
-    BindingRegistration, FieldDecl, HashMap, HashSet, MemberBindingSurface, MethodDecl, MethodInfo, MethodPartialDecl,
-    PropertyInfo, ResolvedTraitAdoption, ResolvedType, Span, Spanned, TraitId, TraitInfo, TraitMethodEntry,
-    TypeChecker, TypeInfo, builtin_traits, errors, method_infos_identical, property_infos_identical, register_binding,
-    substitute_method_info, substitute_property_info, type_param_subst_map,
+    FieldDecl, HashMap, HashSet, MemberBindingSurface, MethodDecl, MethodInfo, MethodPartialDecl, PropertyInfo,
+    ResolvedTraitAdoption, ResolvedType, Span, Spanned, TraitId, TraitInfo, TraitMethodEntry, TypeChecker, TypeInfo,
+    builtin_traits, errors, method_infos_identical, property_infos_identical, substitute_method_info,
+    substitute_property_info, type_param_subst_map,
 };
 
 impl TypeChecker {
@@ -524,26 +524,38 @@ impl TypeChecker {
             .join(", ")
     }
 
-    /// Reject an identical generic trait instantiation adopted more than once.
+    /// Reject duplicate implementation keys and distinguish identical adoptions from competing member choices.
     pub(super) fn validate_duplicate_trait_instantiations(&mut self, adoptions: &[ResolvedTraitAdoption]) {
-        let mut seen: HashMap<(String, String), Span> = HashMap::new();
+        let mut seen = HashMap::new();
         for adoption in adoptions {
-            let args_key = Self::trait_args_key(&adoption.args);
-            let key = (adoption.name.clone(), args_key);
-            if let BindingRegistration::Collision { existing } = register_binding(&mut seen, key, adoption.span) {
-                let arguments = adoption
-                    .args
-                    .iter()
-                    .map(|ty| self.diagnostic_type(ty))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                self.errors.push(errors::duplicate_trait_instantiation(
-                    &adoption.name,
-                    &arguments,
-                    existing,
-                    adoption.span,
-                ));
+            let prefix = adoption.info.ordinary_type_param_count().min(adoption.args.len());
+            let (ordinary, inferred) = adoption.args.split_at(prefix);
+            let canonical = self.trait_identity_named(&adoption.name);
+            let spelling = canonical.is_none().then_some(adoption.name.as_str());
+            let key = (canonical, spelling, Self::trait_args_key(ordinary));
+            let first = seen.entry(key).or_insert((inferred, adoption.span));
+            if first.1 == adoption.span {
+                continue;
             }
+            let display = |arguments: &[ResolvedType]| {
+                arguments
+                    .iter()
+                    .map(|ty| self.diagnostic_source_type(ty))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let error = if first.0 == inferred {
+                errors::duplicate_trait_instantiation(&adoption.name, &display(&adoption.args), first.1, adoption.span)
+            } else {
+                errors::conflicting_inferred_trait_members(
+                    &adoption.name,
+                    &display(first.0),
+                    &display(inferred),
+                    first.1,
+                    adoption.span,
+                )
+            };
+            self.errors.push(error);
         }
     }
 

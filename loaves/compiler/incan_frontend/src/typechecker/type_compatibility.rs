@@ -381,6 +381,15 @@ impl TypeChecker {
         match (actual, expected) {
             (ResolvedType::Never, _) => true,
             (ResolvedType::Unknown, _) | (_, ResolvedType::Unknown) => true,
+            (actual, expected) if let Some(member) = self.rigid_inferred_member(expected) => {
+                match self.rigid_inferred_member(actual) {
+                    Some(actual_member) => member == actual_member,
+                    None => self.value_is_rigid_type_param(actual, member),
+                }
+            }
+            (actual, expected) if let Some(member) = self.rigid_inferred_member(actual) => {
+                self.rigid_type_param_value_fits(member, actual, expected)
+            }
             (actual, expected) if let Some(type_param) = self.rigid_type_param_name(expected) => {
                 self.value_is_rigid_type_param(actual, type_param)
             }

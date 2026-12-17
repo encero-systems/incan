@@ -1,0 +1,12 @@
+pub trait Reader[infer Item]:
+    def read(self) -> Self.Item: ...
+
+
+pub model WordReader with Reader[str]:
+    def read(self) -> str:
+        return "seven"
+
+
+pub def read_one[I with Reader](reader: I) -> I.Item:
+    item: I.Item = reader.read()
+    return item

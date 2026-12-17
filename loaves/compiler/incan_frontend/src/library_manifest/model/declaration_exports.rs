@@ -313,6 +313,9 @@ pub struct TraitExport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_name: Option<String>,
     pub type_params: Vec<TypeParamExport>,
+    /// Length of the inferred suffix of the checked trait header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_member_count: Option<u64>,
     /// Direct supertraits from the trait's `with` clause (RFC 042).
     #[serde(default)]
     pub supertraits: Vec<TypeBoundExport>,

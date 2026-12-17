@@ -224,6 +224,7 @@ pub(super) fn api_trait(
         docstring,
         decorators: decorators_metadata(&trait_decl.decorators, checker, None),
         type_params: type_params(&export.type_params),
+        inferred_member_count: export.inferred_member_count,
         supertraits: export.supertraits.iter().map(type_bound).collect(),
         requires: export
             .requires

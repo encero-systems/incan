@@ -127,6 +127,7 @@ impl TypeChecker {
         // checked facts. Only a signature naming a native template, such as `FrozenList<T>`, needs the closed facts
         // below (#2447).
         if written_type_arguments
+            && names.len() == info.type_params.len()
             && std::iter::once(&info.return_type)
                 .chain(info.params.iter().map(|parameter| &parameter.ty))
                 .all(|ty| normalized(ty, &names, self) == *ty)
@@ -552,14 +553,18 @@ pub(super) fn body_ir_type_parameter_names(
     parameters: &[String],
     bound_details: &HashMap<String, Vec<TypeBoundInfo>>,
 ) -> Vec<String> {
-    crate::body_ir_parameter_names::parameter_names(parameters.iter().map(|name| {
+    let mut names = crate::body_ir_parameter_names::parameter_names(parameters.iter().map(|name| {
         let bounds = bound_details.get(name);
         (
             name.as_str(),
             bounds.is_some_and(|bounds| !bounds.is_empty()),
             bounds.is_some_and(|bounds| bounds.iter().any(|bound| is_rust_capability_bound(&bound.name))),
         )
-    }))
+    }));
+    names.extend(crate::typechecker::associated_types::projected_member_binders(
+        bound_details,
+    ));
+    names
 }
 
 /// Normalize checked aliases and declared binders in the accepting checker; SDK projection keeps its lexical scope.

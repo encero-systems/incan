@@ -156,6 +156,7 @@ impl SymbolTable {
                 name: info.canonical.to_string(),
                 kind: SymbolKind::Trait(TraitInfo {
                     type_params,
+                    inferred_member_count: 0,
                     methods: HashMap::new(),
                     method_aliases: HashMap::new(),
                     properties: HashMap::new(),

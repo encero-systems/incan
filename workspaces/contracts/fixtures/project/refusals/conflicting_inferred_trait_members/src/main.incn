@@ -1,0 +1,22 @@
+# behavior: an inferred member has one implementation choice and the generic consumer cannot assign it a type (#4611)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Trait 'Reader' has conflicting inferred members [str] and [int]
+#   Return type mismatch: expected 'I.Item'
+
+trait Reader[infer Item]:
+    pass
+
+
+model ConflictingReader with Reader[str], Reader[int]:
+    value: int
+
+
+def fabricated[I with Reader](reader: I) -> I.Item:
+    return 7
+
+
+def main() -> None:
+    pass

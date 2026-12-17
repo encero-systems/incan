@@ -1,0 +1,17 @@
+# behavior: a compiled Loaf publishes the inferred member used by both imported and local generic consumers (#4611)
+# expect-stdout:
+#   seven
+#   seven
+
+from pub::readers import Reader, WordReader, read_one
+
+
+def local_read[R with Reader](source: R) -> R.Item:
+    item: R.Item = source.read()
+    return item
+
+
+def main() -> None:
+    value: WordReader.Item = read_one(WordReader())
+    println(value)
+    println(local_read(WordReader()))

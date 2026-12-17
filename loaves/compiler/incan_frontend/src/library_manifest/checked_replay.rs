@@ -217,6 +217,7 @@ fn append_nominal_replay_shapes(
                 name: value.name.clone(),
                 source_name: value.source_name.clone().unwrap_or_else(|| value.name.clone()),
                 type_params: type_params(&value.type_params),
+                inferred_member_count: value.inferred_member_count,
                 supertraits: bounds(&value.supertraits),
                 requires: value
                     .requires

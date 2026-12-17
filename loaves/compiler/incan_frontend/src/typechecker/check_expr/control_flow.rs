@@ -101,7 +101,8 @@ impl TypeChecker {
 
     /// Recognize the same checked async call under grouping and propagation that a task argument or await admits.
     pub(in crate::typechecker::check_expr) fn expr_is_async_call_realization(&mut self, expr: &Spanned<Expr>) -> bool {
-        if self.type_info.rust.async_call_realizations.contains(&expr.span)
+        if self.type_info.calls.body_ir_async_call_targets.contains_key(&expr.span)
+            || self.type_info.rust.async_call_realizations.contains(&expr.span)
             || self
                 .type_info
                 .calls

@@ -170,6 +170,8 @@ pub struct DeclarationArtifacts {
     pub capabilities: BTreeMap<CanonicalSymbolId, CapabilityDeclarationInfo>,
     /// Module-local function declarations keyed by declaration span, preserving same-name overloads.
     pub function_bindings_by_span: HashMap<crate::ast::Span, FunctionBindingInfo>,
+    /// Implementation-chosen members that the checked callable receives from its concrete caller.
+    pub projected_member_binders: HashMap<crate::ast::Span, Vec<String>>,
     /// Checked method signatures keyed by revision-local declaration span (#1121).
     ///
     /// This distinguishes same-name methods on different owners and same-owner overloads, mirroring

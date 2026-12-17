@@ -217,7 +217,7 @@ fn method_info_from_decl(
             )
         })
         .collect();
-    let type_param_bound_details: HashMap<String, Vec<TypeBoundInfo>> = method
+    let mut type_param_bound_details: HashMap<String, Vec<TypeBoundInfo>> = method
         .node
         .type_params
         .iter()
@@ -244,6 +244,12 @@ fn method_info_from_decl(
             )
         })
         .collect();
+    for parameter in &method.node.type_params {
+        if let Some(bounds) = type_param_bound_details.get_mut(&parameter.name) {
+            checker.complete_inferred_trait_bounds(parameter, bounds, false);
+        }
+    }
+    checker.current_type_param_bound_details.push(type_param_bound_details);
     // A trait slot (collected without an owner) declares its borrows as explicit input obligations its
     // implementations inherit.
     let route = checker.result_route(
@@ -270,6 +276,7 @@ fn method_info_from_decl(
         })
         .collect();
     let return_type = resolve_declared_type(checker, &route.result, &active_type_params, owner_name, owner_self_ty);
+    let type_param_bound_details = checker.current_type_param_bound_details.pop().unwrap_or_default();
     let trait_target = method.node.trait_target.as_ref().map(|target| TypeBoundInfo {
         name: checker.resolve_trait_bound_name(&target.node.name, target.span),
         source_name: checker.trait_bound_source_name(&target.node.name),

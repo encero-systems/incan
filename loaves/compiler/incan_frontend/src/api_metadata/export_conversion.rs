@@ -112,6 +112,7 @@ pub fn trait_export_from_api(trait_decl: &ApiTrait) -> TraitExport {
         name: trait_decl.name.clone(),
         source_name: None,
         type_params: trait_decl.type_params.clone(),
+        inferred_member_count: trait_decl.inferred_member_count,
         supertraits: trait_decl.supertraits.clone(),
         requires: trait_decl
             .requires

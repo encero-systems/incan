@@ -560,6 +560,8 @@ pub enum DecoratorArgValue {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TypeParam {
     pub name: Ident,
+    /// An implementation-chosen member of a native trait header.
+    pub inferred: bool,
     pub bounds: Vec<TraitBound>,
     /// Bounds written on a type operation over this binder in the parameter list's `where` clause.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -573,6 +575,7 @@ impl TypeParam {
     pub fn bare(name: Ident) -> Self {
         Self {
             name,
+            inferred: false,
             bounds: Vec::new(),
             projected_bounds: Vec::new(),
             span: Span::default(),

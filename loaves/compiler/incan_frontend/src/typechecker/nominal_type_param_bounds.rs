@@ -141,11 +141,13 @@ impl TypeChecker {
     /// Check generic bounds in scope after binding the declaration's type parameters.
     /// Bound heads use the generic bound namespace, and their arguments use ordinary checked type resolution.
     pub(super) fn resolve_written_type_param_bounds(&mut self, param: &TypeParam) -> Vec<TypeBoundInfo> {
-        param
+        let mut bounds: Vec<_> = param
             .bounds
             .iter()
             .map(|bound| self.resolve_written_type_bound(bound))
-            .collect()
+            .collect();
+        self.complete_inferred_trait_bounds(param, &mut bounds, self.validate_source_type_names);
+        bounds
     }
 
     /// Resolve a checked trait bound within its declaration's scope.

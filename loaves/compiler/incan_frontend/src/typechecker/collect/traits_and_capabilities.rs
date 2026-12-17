@@ -10,6 +10,14 @@ use super::{
 impl TypeChecker {
     /// Register a trait declaration with its method signatures, supertraits, and requirements.
     pub(super) fn collect_trait(&mut self, tr: &TraitDecl, span: Span) {
+        let members: Vec<_> = tr
+            .type_params
+            .iter()
+            .filter(|param| param.inferred)
+            .map(|param| param.name.clone())
+            .collect();
+        let member_count = members.len();
+        let outer_members = std::mem::replace(&mut self.collecting_inferred_members, members);
         let mut method_overloads = collect_method_overloads(&tr.methods, self, None, &tr.type_params, false);
         // A method declared in a trait takes the trait's visibility: public for a `pub` trait, and otherwise the
         // trait's module, the only one that can name it (#2570).
@@ -18,6 +26,7 @@ impl TypeChecker {
         }
         let mut methods = collect_methods_from_overloads(&method_overloads);
         let properties = collect_properties(&tr.properties, self, None, &tr.type_params);
+        self.collecting_inferred_members = outer_members;
         let method_aliases = collect_method_aliases(&tr.method_aliases, self, &mut methods, &mut method_overloads);
         self.collect_method_partials(&tr.name, &tr.method_partials, &mut methods, &mut method_overloads);
         let requires = self.extract_requires(&tr.decorators);
@@ -25,6 +34,7 @@ impl TypeChecker {
             name: tr.name.clone(),
             kind: SymbolKind::Trait(TraitInfo {
                 type_params: tr.type_params.iter().map(|tp| tp.name.clone()).collect(),
+                inferred_member_count: member_count,
                 supertraits: Vec::new(),
                 methods,
                 method_aliases,

@@ -234,6 +234,7 @@ pub(super) fn checked_trait_export(trait_decl: &TraitDecl, checker: &TypeChecker
         requires,
         methods,
         supertraits,
+        inferred_member_count,
         ..
     }) = &symbol.kind
     else {
@@ -247,6 +248,7 @@ pub(super) fn checked_trait_export(trait_decl: &TraitDecl, checker: &TypeChecker
         name: trait_decl.name.clone(),
         source_name: trait_decl.name.clone(),
         type_params: checked_type_params(&trait_decl.type_params, checker)?,
+        inferred_member_count: u64::try_from(*inferred_member_count).ok().filter(|count| *count > 0),
         supertraits: sorted_type_bounds(
             trait_decl
                 .traits

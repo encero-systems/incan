@@ -48,7 +48,7 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
 
 /// Return every shape description of the checked namespace closure, in generated alphabetical order.
 pub fn namespace_descriptions() -> Vec<Description> {
-    namespace_descriptions_for_signature(true, true, true, true, true)
+    namespace_descriptions_for_signature(true, true, true, true, true, true)
 }
 
 /// Select extended descriptions only for namespaces that publish their additional facts.
@@ -58,6 +58,7 @@ pub(crate) fn namespace_descriptions_for_signature(
     result_dependencies: bool,
     check_known_scalars: bool,
     argument_models: bool,
+    inferred_members: bool,
 ) -> Vec<Description> {
     vec![
         shape_access_mode(),
@@ -80,7 +81,7 @@ pub(crate) fn namespace_descriptions_for_signature(
         shape_api_projected_function(),
         shape_api_property(),
         shape_api_static(),
-        shape_api_trait(),
+        shape_api_trait(inferred_members),
         shape_api_type_alias(),
         shape_canonical_identity_export(),
         shape_canonical_identity_namespace_export(),
@@ -165,6 +166,17 @@ pub(crate) const TYPE_PARAM_DESCRIPTION: usize = 88;
 /// Admit the optional argument-model requirement beside the original type-parameter description.
 pub(crate) fn argument_model_bounds_description() -> Description {
     shape_type_param_export(true)
+}
+
+/// Member identity of the checked trait header's inferred suffix length.
+pub(crate) const INFERRED_MEMBER_COUNT: u64 = 0x11544c237342;
+
+/// The trait declaration's dictionary slot in checked namespace descriptions.
+pub(crate) const API_TRAIT_DESCRIPTION: usize = 20;
+
+/// Admit the trait header description that records implementation-chosen members.
+pub(crate) fn inferred_trait_description() -> Description {
+    shape_api_trait(true)
 }
 
 /// Canonical bound keys that also require checking known scalar values at conversion.
