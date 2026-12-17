@@ -162,6 +162,22 @@ pub def record_verified_payload(
     )
 
 
+pub def record_imported_payload(
+    path: Path, identity: str, payload: str, observation: str, provenance: list[str],
+) -> Result[None, str]:
+    """Keep a verified native relocation in the requesting home, preserving transported source origins."""
+    if observe(path)?.stamp != observation:
+        return Err(f"{path.0}: verified payload changed before admission")
+    verify_watched_payload(path, observation)
+    mut proof = PayloadAdmission(identity=identity, payload=payload, observation=observation, provenance=provenance)
+    if record_path(path).is_file():
+        transported = read_evidence(record_path(path), path)?
+        if transported.identity == identity and transported.payload == payload:
+            proof.provenance = transported.provenance
+            proof.facts = transported.facts
+    return write_imported(path, proof)
+
+
 pub def source_origins(path: Path) -> Result[list[str], str]:
     """Read a payload's original source provenance for relocating its retained dependency evidence."""
     if not record_path(path).is_file():

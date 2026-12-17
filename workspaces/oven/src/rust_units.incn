@@ -21,7 +21,8 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from view_lock import read_view_lock
 from codegen import macro_link_arguments, remap_arguments, rust_incremental_arguments, rust_metadata
-from files import json_text, read
+from files import json_text, make_directory, read
+from home_paths import installed_native_state
 from home import dependency_artifact_dir, standard_artifact_dir, standard_packages
 from intake import library_source, ManifestReader
 from native_closure_input import NativeClosureInput
@@ -35,17 +36,17 @@ from rust_activation import DependencyDomain
 from rust_target import target_configuration
 from toml_fields import read_manifest, required_string
 from toolchain import NativeCrate, Toolchain
-from unit_freshness import Key, artifact_identity, fingerprint, record, reusable, staleness
+from unit_freshness import Key, fingerprint, record, reusable, staleness
 from rust_freshness import (
     compilation_observations,
     dependency_arguments,
     dependency_inputs,
-    graph_arguments,
     inputs_unchanged,
     relocate_dependencies,
     session_environment_arguments,
 )
-from rust_library_identity import installed_symbols, recorded_symbols, rust_library_producer_key
+from rust_graph_refresh import retain_rust_library_graph
+from rust_library_identity import installed_symbols, rust_library_producer_key
 pub from rust_library_identity import rust_library_graph_key
 from rust_library_items import graph_members, publish_rust_graph, record_graph_observation
 from rust_portable import portable_reusable, record_portable
@@ -713,7 +714,9 @@ def installed_rust_library(
         )
     # 2. A filename selects a candidate; only the complete producer proof authorizes its reuse.
     directory = artifact.parent()
-    reading = directory.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
+    state = installed_native_state(directory)?
+    make_directory(state)?
+    reading = state.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
     arguments = library_compile_arguments(
         facet,
         declared,
@@ -727,19 +730,18 @@ def installed_rust_library(
     environment = package_environment(facet.project, declared, declared.crate_name)
     symbols = installed_symbols(directory)?
     key = rust_library_producer_key(
-        facet, directory, arguments, environment, request, toolchain, symbols,
+        facet, directory, arguments, environment, request, toolchain, symbols, Some(state),
     ).map_err(
         (error) => f"installed native {declared.crate_name} has no current producer proof: {error}",
     )?
     graph = directory.joinpath(f"{declared.crate_name}.incngraph")
     dependencies = directory.joinpath("library.d")
     outputs = [artifact] + graph_members(graph) + [dependencies]
-    stamp = directory.joinpath("library.oven-inputs")
-    why = staleness(outputs, stamp, key)?
-    mut relocation: Option[Key] = None
+    stamp = state.joinpath("library.oven-inputs")
+    graph_stamp = state.joinpath("installed.graph-inputs")
+    why = staleness(outputs, installed_stamp(directory, stamp), key)?
     if why != "":
-        portable = key
-        if not portable_reusable(directory, portable, outputs)?:
+        if not portable_reusable(directory, key, outputs, Some(state))?:
             source = Path(declared.library)
             if not source.is_file():
                 return Err(
@@ -754,27 +756,28 @@ def installed_rust_library(
                 return Ok(None)
             return Err(f"installed native {declared.crate_name} is stale: {why}; rebuild its support generation")
         current = rust_library_producer_key(
-            facet, directory, arguments, environment, request, toolchain, symbols,
+            facet, directory, arguments, environment, request, toolchain, symbols, Some(state),
         )?
         if current.digest != key.digest:
             return Err(f"installed native {declared.crate_name} inputs changed while verifying relocation")
-        record(stamp, key, outputs)?
-        # The portable proof covered the graph's exact bytes too, so it is kept for this key rather than rebuilt from
-        # the producer's original checkout.
-        graph_stamp = directory.joinpath("library.graph-inputs")
+        # Keep the relocated proof and graph observation together before authorizing subsequent reuse.
         record_graph_observation(graph_stamp, rust_library_graph_key(key, toolchain.driver)?, graph)?
-        relocation = Some(portable)
-    written = retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, key)?
-    portable = match relocation:
-        Some(selected) => selected
-        None => key
-
-    proof_outputs = [artifact] + graph_members(graph) + [dependencies]
-    record_portable(directory, portable, proof_outputs, Some(written))?
+        record(stamp, key, outputs, borrowed=outputs)?
+        trace(f"unit {declared.crate_name} rust: validated installed producer relocation")
+    _ = retain_rust_library_graph(
+        facet, declared, artifact, arguments, environment, request, toolchain, key, Some(state),
+    )?
     # 3. Consumers search the same graph-selected native closure as the installed producer.
     select_compiler_observations(key.compiler_observations)?
     trace(f"unit {declared.crate_name} rust: reused installed producer identity={key.digest}")
     return Ok(Some(prebuilt_unit(facet, declared, artifact, built)?))
+
+
+def installed_stamp(directory: Path, local: Path) -> Path:
+    """Use a requesting home's physical freshness stamp once relocation has been proved."""
+    if local.is_file():
+        return local
+    return directory.joinpath(local.name())
 
 
 def prebuilt_unit(
@@ -836,65 +839,6 @@ def selected_producer_profile(requested: str, producer: str) -> str:
     if producer != "":
         return producer
     return requested
-
-
-def retain_rust_library_graph(
-    facet: LocalFacet,
-    declared: RustFacet,
-    artifact: Path,
-    arguments: list[str],
-    environment: Dict[str, str],
-    request: RustBuild,
-    toolchain: Toolchain,
-    native: Key,
-) -> Result[list[str], str]:
-    """Keep a current graph or return the graph written by a refresh of a validated native producer.
-
-    1. Reuse a graph from the current driver generation.
-    2. Analyze unchanged native inputs without code generation or dependency-file replacement.
-    3. Require unchanged native outputs, inputs and graph producer before replacing the graph and reporting the write.
-    """
-    # 1. The caller holds the producer directory lock across validation and graph publication.
-    directory = artifact.parent()
-    graph = directory.joinpath(f"{declared.crate_name}.incngraph")
-    graph_stamp = directory.joinpath("library.graph-inputs")
-    selected = rust_library_graph_key(native, toolchain.driver)?
-    if reusable(graph_members(graph), graph_stamp, selected)?:
-        return Ok([])
-    # 2. Graph observation stops after analysis; only its pending graph may be written.
-    dependencies = directory.joinpath("library.d")
-    native_output = artifact_identity(artifact)?
-    dependency_output = artifact_identity(dependencies)?
-    observations = compilation_observations(
-        Path(facet.project),
-        dependencies,
-        arguments,
-        extern_artifacts(arguments),
-        toolchain,
-    )?
-    pending = directory.joinpath(f"{declared.crate_name}.incngraph.{id()}.checking.pending")
-    inspected = ["--rust-codegraph", pending.0, facet.project, "--sysroot", toolchain.sysroot] + graph_arguments(
-        materialized_arguments(arguments, native),
-    )
-    invoke_rustc(toolchain.driver, inspected, environment, false, declared.crate_name, Some(toolchain))?
-    # 3. A new graph cannot vouch for stale source, a changed native artifact or another observer generation.
-    current = rust_library_producer_key(
-        facet, directory, arguments, environment, request, toolchain, Some(recorded_symbols(native.parts)?),
-    )?
-    if (
-        current.digest != native.digest
-        or not inputs_unchanged(dependencies, observations, Some(Path(facet.project)), arguments)?
-    ):
-        return Err(f"Rust producer inputs changed while refreshing {declared.crate_name}'s graph")
-    if artifact_identity(artifact)? != native_output or artifact_identity(dependencies)? != dependency_output:
-        return Err(f"Rust producer outputs changed while refreshing {declared.crate_name}'s graph")
-    if rust_library_graph_key(native, toolchain.driver)?.digest != selected.digest:
-        return Err(f"Rust graph producer changed while refreshing {declared.crate_name}")
-    publish_rust_graph(pending, graph)?
-    members = graph_members(graph)
-    record(directory.joinpath("library.oven-inputs"), native, [artifact] + members + [dependencies])?
-    record_graph_observation(graph_stamp, selected, graph)?
-    return Ok([member.0 for member in members])
 
 
 def compile_local_rust_library(

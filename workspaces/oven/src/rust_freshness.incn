@@ -34,10 +34,12 @@ pub def library_key(
     toolchain: Toolchain,
     compiler: str = "",
     content_symbols: bool = false,
+    state: Option[Path] = None,
 ) -> Result[Key, str]:
     """Identify admitted Rust inputs, or explicitly refuse portable identity while allowing an uncached local bake."""
     match observed_library_key(
-        project, directory, dependencies, arguments, environment, linked, toolchain, compiler, content_symbols,
+        project, directory, dependencies, arguments, environment, linked, toolchain,
+        compiler, content_symbols, state.unwrap_or(directory),
     ):
         Ok(key) => return Ok(key)
         Err(reason) =>
@@ -56,6 +58,7 @@ def observed_library_key(
     toolchain: Toolchain,
     compiler: str,
     content_symbols: bool,
+    state: Path,
 ) -> Result[Key, str]:
     """
     Key the actual compiler inputs; unavailable dependency evidence prevents reuse.
@@ -70,7 +73,7 @@ def observed_library_key(
     text = read(dependencies)?
     paths, variables = dependency_inputs(text)?
     selected = source_paths(project, dependencies, arguments, paths)?
-    mut ledger = load_ledger(directory.joinpath("observations.crumb"), raw_only=true)
+    mut ledger = load_ledger(state.joinpath("observations.crumb"), raw_only=true)
     mut selected_compiler = compiler.clone()
     if selected_compiler == "":
         selected_compiler = compiler_fingerprint(toolchain)?
