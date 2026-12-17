@@ -146,6 +146,8 @@ pub struct PublicationFacts {
     rust_declarations: BTreeMap<String, NativeDeclaration>,
     /// The unit-wide extraction is shared by all checked modules and contributes its storage records once.
     retained_thread_safety: bool,
+    /// Storage owners already visited through the library's Rust re-exports.
+    reexported_storage_owners: BTreeSet<String>,
 }
 
 impl PublicationFacts {
@@ -161,6 +163,7 @@ impl PublicationFacts {
             rust_items: BTreeMap::new(),
             rust_declarations: BTreeMap::new(),
             retained_thread_safety: false,
+            reexported_storage_owners: BTreeSet::new(),
             inspection: false,
             readable_api: false,
         }
@@ -262,6 +265,10 @@ impl PublicationFacts {
                 paths.insert(canonical);
             }
         }
+        paths.extend(checker.loaves.reexported_thread_safety_paths(
+            public_paths.iter().map(String::as_str),
+            &mut self.reexported_storage_owners,
+        ));
         for path in paths {
             // The installed toolchain already supplies these complete ABI caches; copying them into every Loaf
             // inflates manifests without adding a dependency-owned fact.
