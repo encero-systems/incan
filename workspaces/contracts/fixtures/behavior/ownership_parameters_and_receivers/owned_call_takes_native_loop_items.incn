@@ -1,9 +1,11 @@
-# behavior: An owned call can take a native move-only item from a loop that owns its list (#3923).
+# behavior: An owned call can take a native move-only item from a loop or a suspended callback that owns it.
 # expect-stdout:
+#   true
 #   true
 #   done
 
 from rust::std::sync import Mutex
+from std.async.task import yield_now
 
 
 def many() -> list[Mutex[int]]:
@@ -14,8 +16,25 @@ def keep(value: Owned[Mutex[int]]) -> None:
     println(not value.is_poisoned())
 
 
-def main() -> None:
+async def forward(value: Owned[Mutex[int]]) -> None:
+    """Keep the input across suspension, then transfer it to its next owner."""
+    await yield_now()
+    keep(value)
+
+
+async def invoke(callback: Callable[async (Owned[Mutex[int]]) -> None], value: Mutex[int]) -> None:
+    """Transfer the input through a checked async callable slot."""
+    await callback(value)
+
+
+def transfer_loop_items() -> None:
+    """Transfer each move-only loop item to the callee."""
     xs = many()
     for x in xs:
         keep(x)
+
+
+async def main() -> None:
+    transfer_loop_items()
+    await invoke(forward, Mutex.new(2))
     println("done")

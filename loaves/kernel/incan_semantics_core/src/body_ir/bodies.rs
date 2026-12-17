@@ -457,10 +457,9 @@ impl Body {
             .is_some_and(CheckedInputProfile::includes_nested_callables)
     }
 
-    /// Missing or mismatched source authority cannot be replaced by parameter ABI inference. The initial profile
-    /// admits synchronous source-function and method frames, including retained generic binders and representable
-    /// source defaults, with a method's receiver keeping its ordinary borrowed slot; deferred and native boundaries
-    /// remain staged.
+    /// Validate the checker's ownership authority for source functions and methods, including coroutines. An
+    /// async frame owns its transferred inputs across suspension and must honor the same checked transfers as a
+    /// synchronous frame. Native attributes and generator frames need their own authority.
     pub fn input_profile_gap(&self) -> Option<&'static str> {
         let explicit = self
             .params
@@ -535,8 +534,7 @@ impl Body {
         if !matches!(
             profile.owner.kind,
             crate::SemanticSourceTargetKind::Function | crate::SemanticSourceTargetKind::Method
-        ) || self.is_async
-            || self.is_generator()
+        ) || self.is_generator()
             || !self.native_attributes.is_empty()
         {
             return Some("explicit input profile does not admit this callable boundary");
