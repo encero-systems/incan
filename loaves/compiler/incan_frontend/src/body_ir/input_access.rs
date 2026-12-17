@@ -161,6 +161,8 @@ mod tests {
                 params: vec![direct.clone(), partial],
                 captured_operands: Vec::new(),
                 body: Box::new(bir::ClosureBody {
+                    argument_presence: false,
+                    argument_expansion: None,
                     native_storage: None,
                     original_callable: None,
                     function_item: false,

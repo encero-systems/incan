@@ -62,6 +62,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let ty = self.resolve_ty(span);
         Some(self.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+                argument_models: Vec::new(),
                 receiver_type: None,
                 trait_arguments: None,
                 name: display_name,
@@ -102,6 +103,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             let value = self.lower_checked_rust_call(Some(receiver), &[], span, scope, out)?;
             return Some(self.push_call_temp(
                 bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+                    argument_models: Vec::new(),
                     name: "int".into(),
                     direct_call_id: None,
                     builtin: Some(BuiltinFnId::Int),

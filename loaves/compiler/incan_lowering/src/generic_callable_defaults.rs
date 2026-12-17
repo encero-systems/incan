@@ -65,6 +65,10 @@ pub(crate) fn named_default_suppliers(
         let Some((source, input_count)) = argument_supplier(builder, argument) else {
             continue;
         };
+        if source.original {
+            // A projected decorator receives the original through its owned optional-input adapter.
+            continue;
+        }
         let omitted = omission_demand(
             module,
             &builder.program.body_indices,
@@ -308,7 +312,7 @@ fn omitted_slots(binding: &ArgumentBinding, input_count: usize) -> Option<Vec<us
             arguments,
             defaulted_slots,
         } => (arguments, defaulted_slots),
-        ArgumentBinding::UnresolvedPositional => return None,
+        ArgumentBinding::UnresolvedPositional | ArgumentBinding::ForwardedModel { .. } => return None,
     };
     let required_count = arguments.len() + defaulted.len();
     if input_count < required_count {
@@ -416,6 +420,7 @@ pub(crate) fn restore_supplier(
             .collect::<Result<_, _>>()
             .ok()?,
         provider_item: record.provider_item,
+        original: false,
     };
     let omitted: Vec<usize> = record
         .omitted
@@ -534,6 +539,7 @@ fn default_target(module: &BodyIrModule, source: &ItemDefaultSource) -> Result<(
     };
     Ok((
         NamedCallableTarget {
+            argument_models: Vec::new(),
             name,
             direct_call_id,
             builtin: None,

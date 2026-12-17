@@ -75,6 +75,8 @@ fn model(name: &str, start: usize, fields: &[(&str, IncanType)]) -> NominalDecla
             .map(|(slot, (field, _))| identity(field, SemanticSourceTargetKind::Field, start + 1 + slot))
             .collect(),
         field_aliases: vec![None; fields.len()],
+        argument_model_presence: Vec::new(),
+        argument_model_signature: None,
         field_types: fields.iter().map(|(_, ty)| ty.clone()).collect(),
         owned_callable_fields: Vec::new(),
         field_public: vec![true; fields.len()],

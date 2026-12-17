@@ -1,0 +1,129 @@
+"""Typed records for callable argument models in frozen executable bodies."""
+
+from std.primitives.crumb.descriptions import Description
+from crumb_rows import ModelField, model_description
+from plan_wire_rows import enum_schema, variant_schema
+
+
+pub def descriptions() -> list[Description]:
+    """Return the argument projection shape closure."""
+    return [
+        describe_argument_model_binding(),
+        describe_argument_model_inheritance(),
+        describe_argument_model_input(),
+        describe_argument_model_wrapper(),
+        describe_argument_parameter_documentation(),
+        describe_argument_model_signature(),
+        describe_argument_model_source(),
+        describe_argument_parameter_expansion(),
+        describe_param_kind(),
+        describe_projected_callable_parameter(),
+    ]
+
+
+def describe_argument_model_binding() -> Description:
+    """Retain the selected signature and checked metadata for one concrete binder."""
+    return model_description(b"\xa3\xdf\xf8\x71\x2e\xac\x00", "incan.graph.executable/1/ArgumentModelBinding", [
+        ModelField(identity=b"\xb5\xe5\xdd\x90\x9a\x23", name="binder", storage="string", canonical=true),
+        ModelField(identity=b"\x1a\x2f\xc2\x6d\xc7\xea", name="signature", storage="record@5a00be03df9c", canonical=true),
+        ModelField(identity=b"\xa2\x0a\x74\x96\x58\x93", name="descriptions", storage="list<option<string>>", canonical=true),
+        ModelField(identity=b"\xa8\x8f\xe6\xec\x61\x15", name="derives", storage="list<string>", canonical=true),
+    ])
+
+
+def describe_argument_model_inheritance() -> Description:
+    """Bind a callee projection to the surrounding callable binder."""
+    return model_description(b"\x53\x6c\x1e\xab\xd9\x5d\x00", "incan.graph.executable/1/ArgumentModelInheritance", [
+        ModelField(
+            identity=b"\xb5\xe5\xdd\x90\x9a\x23", name="binder",
+            storage="string", canonical=true,
+        ),
+        ModelField(
+            identity=b"\x41\xcf\x67\x94\xba\x42", name="source",
+            storage="string", canonical=true,
+        ),
+        ModelField(
+            identity=b"\xa6\x22\xb1\x0d\xdc\x23", name="wrapper",
+            storage="option<record@b5070581668f>", canonical=true,
+        ),
+        ModelField(
+            identity=b"\xa8\x8f\xe6\xec\x61\x15", name="derives",
+            storage="list<string>", canonical=true,
+        ),
+    ])
+
+def describe_argument_model_input() -> Description:
+    """Distinguish a closed proof from an enclosing binder input."""
+    return enum_schema(b"\xa1\xbd\x10\xae\x48\x37\x00", "incan.graph.executable/1/ArgumentModelInput", [
+        variant_schema(b"\xc2\x1e\xad\x06\x14\xe7", "Closed", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@a3dff8712eac", canonical=true)]),
+        variant_schema(b"\x34\x5f\x2a\xab\x2b\xc2", "Inherited", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@536c1eabd95d", canonical=true)]),
+    ])
+
+def describe_argument_model_wrapper() -> Description:
+    """Retain the wrapper declaration, result and explicit parameter descriptions."""
+    return model_description(b"\xb5\x07\x05\x81\x66\x8f\x00", "incan.graph.executable/1/ArgumentModelWrapper", [
+        ModelField(
+            identity=b"\xab\xcd\x0e\xe1\xfc\x2c", name="declaration",
+            storage="string", canonical=true,
+        ),
+        ModelField(
+            identity=b"\xf6\xa2\x14\xf7\xa5\xfc", name="result",
+            storage="enum@b0e0f36c4c22", canonical=true,
+        ),
+        ModelField(
+            identity=b"\xca\xf9\xf9\x06\xb1\x6a", name="documentation",
+            storage="list<record@9be8fa26e33d>", canonical=true,
+        ),
+    ])
+
+def describe_argument_parameter_documentation() -> Description:
+    """Retain one parsed parameter description."""
+    return model_description(b"\x9b\xe8\xfa\x26\xe3\x3d\x00", "incan.graph.executable/1/ArgumentParameterDocumentation", [
+        ModelField(
+            identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name",
+            storage="string", canonical=true,
+        ),
+        ModelField(
+            identity=b"\xc9\x04\x6f\x7a\x37\xad", name="description",
+            storage="string", canonical=true,
+        ),
+    ])
+
+def describe_argument_model_signature() -> Description:
+    """Retain the checked callable identity and caller-facing signature."""
+    return model_description(b"\x5a\x00\xbe\x03\xdf\x9c\x00", "incan.graph.executable/1/ArgumentModelSignature", [
+        ModelField(identity=b"\xab\xcd\x0e\xe1\xfc\x2c", name="declaration", storage="option<string>", canonical=true),
+        ModelField(identity=b"\xf5\x28\x21\x2a\x49\x6d", name="parameters", storage="list<record@d9247e3f0ccc>", canonical=true),
+        ModelField(identity=b"\xf6\xa2\x14\xf7\xa5\xfc", name="result", storage="enum@b0e0f36c4c22", canonical=true),
+    ])
+
+def describe_argument_model_source() -> Description:
+    """Retain either a lexical binder or a checked closed signature."""
+    return enum_schema(b"\x9d\x84\xcd\x65\x59\x94\x00", "incan.graph.executable/1/ArgumentModelSource", [
+        variant_schema(b"\xa1\x8a\x36\xd2\x47\x49", "Binder", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="string", canonical=true)]),
+        variant_schema(b"\xf1\xa7\x3e\x22\x04\xa1", "Signature", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@5a00be03df9c", canonical=true)]),
+    ])
+
+def describe_argument_parameter_expansion() -> Description:
+    """Bind the checked parameter expansion to the wrapper model local."""
+    return model_description(b"\xb3\x62\x7b\xbb\x84\xae\x00", "incan.graph.executable/1/ArgumentParameterExpansion", [
+        ModelField(identity=b"\x93\x72\xc4\x70\xee\xad", name="model", storage="record@41bbcf7a3323", canonical=true),
+        ModelField(identity=b"\x41\xcf\x67\x94\xba\x42", name="source", storage="enum@9d84cd655994", canonical=true),
+    ])
+
+def describe_param_kind() -> Description:
+    """Keep the source parameter role distinct from the native passing convention."""
+    return enum_schema(b"\x8b\xb4\x67\x55\x93\x61\x00", "incan.graph.executable/1/ParamKind", [
+        variant_schema(b"\xa7\x24\x8e\xeb\x45\xeb", "Normal", []),
+        variant_schema(b"\xed\xe4\x21\xe1\x68\xfb", "RestPositional", []),
+        variant_schema(b"\xff\xad\x05\x37\x44\x21", "RestKeyword", []),
+        variant_schema(b"\x2a\x3c\xdf\x89\xa8\x27", "PositionalOnly", []),
+        variant_schema(b"\xb1\xe2\x20\x79\xbb\x0c", "KeywordOnly", []),
+    ])
+
+def describe_projected_callable_parameter() -> Description:
+    """Retain the source role beside the checked callable parameter."""
+    return model_description(b"\xd9\x24\x7e\x3f\x0c\xcc\x00", "incan.graph.executable/1/ProjectedCallableParameter", [
+        ModelField(identity=b"\x63\x90\x36\x1d\xfd\xff", name="parameter", storage="record@1a386ae738bb", canonical=true),
+        ModelField(identity=b"\x4b\x16\x8d\x88\xdc\x87", name="role", storage="enum@8bb467559361", canonical=true),
+    ])

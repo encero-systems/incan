@@ -998,15 +998,31 @@ fn shape_type_component() -> Description {
     )
 }
 
-/// The `checked_namespace.TypeParamExport` record description: a type parameter's name and trait bounds.
-fn shape_type_param_export() -> Description {
-    model_description(
+/// Describe a checked type parameter and the separate obligations on its projected argument model.
+fn shape_type_param_export(argument_models: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+        ModelField::new(b"\x6b\xa9\x23\x48\x98\xef", "bounds", "list<record@520b906148ca>"),
+    ];
+    if argument_models {
+        fields.push(ModelField::new(
+            b"\xed\xcb\x54\x0d\xb7\x3c",
+            "argument_model_bounds",
+            "option<list<record@520b906148ca>>",
+        ));
+    }
+    crate::crumb_rows::model_description_with(
         b"\x80\x54\x9e\x0e\xb4\x90\x00",
         "checked_namespace.TypeParamExport",
-        &[
-            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-            ModelField::new(b"\x6b\xa9\x23\x48\x98\xef", "bounds", "list<record@520b906148ca>"),
-        ],
+        &fields,
+        |field| {
+            let absence = if field.identity == ARGUMENT_MODEL_BOUNDS.to_be_bytes()[2..] {
+                "none"
+            } else {
+                "required"
+            };
+            crate::crumb_rows::description_field_with_absence(field, absence)
+        },
     )
 }
 

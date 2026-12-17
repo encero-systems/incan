@@ -86,7 +86,7 @@ class ProjectionRenderer:
                 return Err("checked-namespace scope requires exactly its positional value")
             return Ok(["tuple_model!(ScopeDiscriminant, " + declarations[0][7:] + ");"])
         fields = self.members(metadata, "fields")?
-        if len(fields) > 0 and self.text_property(fields[-1], "absent")? == "empty":
+        if len(fields) > 0 and self.text_property(fields[-1], "absent")? in ["empty", "none"]:
             mut result = ["model_with_empty! { " + scoped_type(name) + " {"]
             for declaration in declarations[:-1]:
                 result.append("    " + declaration + ",")

@@ -391,6 +391,7 @@ impl TypeChecker {
                 method: target.method,
                 mutable,
                 owned_receiver,
+                argument_presence: false,
                 undecorated: decorated.as_ref().map(|_| signature.clone()),
                 read_decorators,
             },

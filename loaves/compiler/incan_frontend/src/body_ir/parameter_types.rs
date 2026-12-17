@@ -29,7 +29,8 @@ pub(super) fn source_parameter_kind(kind: ast::ParamKind) -> IncanCallableParamK
 /// Only checker-minted canonical bindings authorize this projection. Distinct checked owners sharing a source name
 /// retain separate identity-encoded carrier keys instead of collapsing their imported aliases.
 pub(super) fn checked_semantic_type(ty: &crate::symbols::ResolvedType, facts: &TypeCheckInfo) -> IncanType {
-    let ty = expand_rusttype_aliases(ty, facts);
+    let ty = expand_argument_model_layouts(ty, facts);
+    let ty = expand_rusttype_aliases(&ty, facts);
     retain_checked_nominal_names(
         super::runtime_nominals::project_type(facts.semantic_type(&ty), facts),
         facts,
@@ -38,7 +39,8 @@ pub(super) fn checked_semantic_type(ty: &crate::symbols::ResolvedType, facts: &T
 
 /// Preserve the checked owned ABI of an imported native collection before storage projection erases its provenance.
 pub(super) fn native_collection_parameter(ty: &ResolvedType, facts: &TypeCheckInfo) -> bool {
-    let ty = expand_rusttype_aliases(ty, facts);
+    let ty = expand_argument_model_layouts(ty, facts);
+    let ty = expand_rusttype_aliases(&ty, facts);
     super::runtime_nominals::native_collection_parameter(&semantic_type_from_resolved(&ty), facts)
 }
 
@@ -50,7 +52,8 @@ pub(super) fn checked_parameter_type(
     facts: &TypeCheckInfo,
     parameters: &[String],
 ) -> IncanType {
-    let ty = expand_rusttype_aliases(ty, facts);
+    let ty = expand_argument_model_layouts(ty, facts);
+    let ty = expand_rusttype_aliases(&ty, facts);
     retain_checked_nominal_names(
         retain_parameter_type(
             super::runtime_nominals::project_type(
@@ -61,6 +64,22 @@ pub(super) fn checked_parameter_type(
         ),
         facts,
     )
+}
+
+/// Use the checker-selected model identity without discarding the source callable shape in the checker.
+fn expand_argument_model_layouts<'a>(
+    ty: &'a ResolvedType,
+    facts: &TypeCheckInfo,
+) -> std::borrow::Cow<'a, ResolvedType> {
+    let layouts = &facts.declarations.argument_model_layouts;
+    if layouts.is_empty() {
+        return std::borrow::Cow::Borrowed(ty);
+    }
+    std::borrow::Cow::Owned(map_resolved_type_leaves(ty, &|node| {
+        let model = layouts.get(node)?;
+        let key = incan_semantics_core::body_ir::nominal_carrier_key(&model.canonical)?;
+        Some(ResolvedType::Named(key))
+    }))
 }
 
 /// Substitute a transparent native alias before nominal source names enter Body IR. These declarations add no

@@ -1,10 +1,9 @@
 //! Checked fields, properties, methods and method defaults, and manifest-qualified defaults.
 
-use super::declaration_exports::map_type_bound_infos;
 use super::{
     CheckedField, CheckedMethod, CheckedParamDefault, CheckedParamDefaultArg, CheckedParamDefaultCallSignature,
-    CheckedProperty, CheckedTypeParam, DefaultPathContext, Expr, FieldInfo, HashMap, MethodInfo, PropertyInfo,
-    SemanticSourceTargetKind, Spanned, SymbolOrigin, TypeChecker, Visibility, checked_param_default, resolve_type,
+    CheckedProperty, DefaultPathContext, Expr, FieldInfo, HashMap, MethodInfo, PropertyInfo, SemanticSourceTargetKind,
+    Spanned, SymbolOrigin, TypeChecker, Visibility, checked_param_default, resolve_type,
 };
 use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 
@@ -294,17 +293,14 @@ pub(super) fn is_registry_description_method(info: &MethodInfo) -> bool {
 
 /// Convert one semantic method entry into the checked export shape.
 pub(super) fn checked_method_from_info(name: &str, info: &MethodInfo) -> CheckedMethod {
-    let parameter = |name: &String| CheckedTypeParam {
-        name: name.clone(),
-        bounds: info
-            .type_param_bound_details
-            .get(name)
-            .map_or_else(Vec::new, |bounds| map_type_bound_infos(bounds)),
-    };
     let mut owner_binders = info
         .type_param_bound_details
         .keys()
-        .filter(|name| !info.type_params.contains(name))
+        .filter(|name| {
+            !info.type_params.contains(name)
+                && !crate::typechecker::signature_projections::is_argument_model_bound_key(name)
+        })
+        .cloned()
         .collect::<Vec<_>>();
     owner_binders.sort_unstable();
     CheckedMethod {
@@ -314,8 +310,14 @@ pub(super) fn checked_method_from_info(name: &str, info: &MethodInfo) -> Checked
         canonical: info.identity.clone(),
         visibility: info.scope.published_visibility(),
         alias_of: info.alias_of.clone(),
-        type_params: info.type_params.iter().map(parameter).collect(),
-        owner_type_param_bounds: owner_binders.into_iter().map(parameter).collect(),
+        type_params: super::declaration_exports::checked_callable_type_params(
+            &info.type_params,
+            &info.type_param_bound_details,
+        ),
+        owner_type_param_bounds: super::declaration_exports::checked_callable_type_params(
+            &owner_binders,
+            &info.type_param_bound_details,
+        ),
         receiver: info.receiver,
         params: info.params.clone(),
         param_defaults: vec![None; info.params.len()],
@@ -341,6 +343,17 @@ pub(super) fn attach_method_defaults(
             .and_then(|identity| checker.type_info().declarations.method_read_decorators.get(identity))
         {
             entry.read_decorators = chain.clone();
+        }
+        if let Some(identity) = &entry.canonical
+            && checker
+                .type_info()
+                .declarations
+                .method_bindings_by_span
+                .get(&identity.declaration_span)
+                .is_some_and(|binding| TypeChecker::forwarding_parameter_source(&binding.params).is_some())
+        {
+            entry.param_defaults.clear();
+            continue;
         }
         let Some(idx) = matching_ast_method_index(entry, ast_methods, &used, checker) else {
             continue;

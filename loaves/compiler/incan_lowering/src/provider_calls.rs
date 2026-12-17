@@ -99,6 +99,7 @@ pub(super) fn lower_provider_call(
         .unique(&plan.operation)
         .map(|index| module.bodies[index].direct_call_id.clone());
     let target = NamedCallableTarget {
+        argument_models: Vec::new(),
         name: plan.operation.declaration_name.clone(),
         direct_call_id,
         builtin: None,

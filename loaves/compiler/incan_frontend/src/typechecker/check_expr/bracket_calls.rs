@@ -18,6 +18,9 @@ impl TypeChecker {
         expected: Option<&ResolvedType>,
     ) -> Option<ResolvedType> {
         let (subscript, head) = callee.bracket_callee()?;
+        if let Some(model) = self.check_argument_model_construction(subscript, args, span) {
+            return Some(model);
+        }
         let call = ResolvedCallSite {
             callee_span: Some(head.span),
             type_args: types,

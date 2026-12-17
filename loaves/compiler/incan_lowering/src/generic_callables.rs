@@ -77,12 +77,25 @@ fn owned_slots_for_bindings(
             let storage = argument_storage(builder, &arguments[index + receiver_slots]);
             match &storage {
                 Some(PlanType::Closure(signature) | PlanType::BorrowingClosure(signature)) => {
+                    let input = &closed.params[slot].ty;
+                    let projected = if matches!(input, IncanType::Function { .. })
+                        && closed.argument_model_bindings.iter().any(|model| {
+                            model.binder == *binder
+                                && model.signature.parameters.iter().any(|slot| slot.parameter.has_default)
+                        }) {
+                        Some(generic(
+                            incan_semantics_core::OWNED_CALLABLE_STORAGE.to_owned(),
+                            vec![input.clone()],
+                        ))
+                    } else {
+                        None
+                    };
                     let expected = native_source_type(
                         builder.constructors(),
                         builder.nominals(),
                         builder.enums(),
                         &builder.unions,
-                        &closed.params[slot].ty,
+                        projected.as_ref().unwrap_or(input),
                         &builder.intrinsics,
                         "",
                     )?;

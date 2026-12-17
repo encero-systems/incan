@@ -17,6 +17,7 @@ use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_semantics_core::SymbolOrigin;
 
 mod argument_binding;
+mod argument_models;
 mod builtin_calls;
 mod construction;
 mod method_calls;

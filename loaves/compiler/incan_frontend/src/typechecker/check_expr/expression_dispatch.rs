@@ -65,6 +65,7 @@ impl TypeChecker {
             Expr::Match(subject, arms) => self.check_match(subject, arms, expr.span, None),
             Expr::If(if_expr) => self.check_if_expr(if_expr, expr.span),
             Expr::Loop(loop_expr) => self.check_loop_expr(loop_expr, None, expr.span),
+            Expr::ForwardingSuite(suite) => self.check_forwarding_suite(suite),
             Expr::Generator(generator) => self.check_generator_expr(generator, expr.span),
             Expr::ListComp(comp) => self.check_list_comp(comp, expr.span, None),
             Expr::DictComp(comp) => self.check_dict_comp(comp, expr.span),

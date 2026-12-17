@@ -40,7 +40,10 @@ use crate::signature_lifetimes::{
     SignatureLayouts, SignatureLoan, generic_loan_occurrences, plan_signature_loans, stored_signature_lifetimes,
 };
 use crate::type_parameters::merge_instance_requests;
-use crate::type_parameters::{Instance, callable_storage_arguments, enqueue_instances, instance_queue, instantiate};
+use crate::type_parameters::{
+    Instance, callable_storage_arguments, enqueue_instances, instance_queue, instantiate,
+    instantiate_with_argument_models,
+};
 use crate::unions::collect_unions;
 
 /// Drain checked instances through an explicit mutable loan and append native layouts in place.
@@ -88,7 +91,12 @@ pub fn lower_instances(
     let source_indexes = owners.iter().map(String::as_str).zip(0..).collect();
     enqueue_instances(&mut queue, instances);
     while let Some(request) = queue.pending.pop_front() {
-        let mut body = instantiate(&request.body, &request.arguments, &request.owned_callable_slots)?;
+        let mut body = instantiate_with_argument_models(
+            &request.body,
+            &request.arguments,
+            &request.owned_callable_slots,
+            std::sync::Arc::clone(&request.argument_models),
+        )?;
         name_default_instance(&mut body, &request.callable_defaults)?;
         specialize_default_calls(context, &program.body_indices, &mut body, &request.callable_defaults)?;
         let storage_arguments =
@@ -200,7 +208,11 @@ fn prepare_instance_carriers(
     runtime_unions: &mut Vec<IncanType>,
     intrinsics: &mut Vec<EnumDeclaration>,
 ) -> Result<(DecoratorFrame, usize), crate::LoweringError> {
-    let declarations = retain_frame_nominals(template_constructors, context, templates, body, nominal_instances)?;
+    let mut declarations = retain_frame_nominals(template_constructors, context, templates, body, nominal_instances)?;
+    declarations.extend(crate::argument_models::new_instance_model_layouts(
+        body,
+        &program.constructors,
+    )?);
     if !declarations.is_empty() {
         context.nominal_declarations.extend(declarations);
         *runtime_unions = collect_unions(context);

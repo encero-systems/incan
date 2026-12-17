@@ -85,6 +85,12 @@ impl TypeChecker {
             span,
             expected_return_ty,
         };
+        if let Some(result) = self.check_argument_model_construction(callee, args, span) {
+            return result;
+        }
+        if let Some(result) = self.check_argument_model_forwarding(&call) {
+            return result;
+        }
         if let Some(result) = self.check_compiler_known_direct_call(&call) {
             return result;
         }
@@ -102,6 +108,87 @@ impl TypeChecker {
             return result;
         }
         self.check_remaining_direct_call(&call)
+    }
+
+    /// Check the argument-model form before an open callable would require a concrete positional binding.
+    fn check_argument_model_forwarding(&mut self, call: &DirectCallSite<'_>) -> Option<ResolvedType> {
+        let source = self.forwarded_argument_model(call.args)?;
+        let target = self.check_expr(call.callee);
+        Some(self.check_forwarded_argument_call(&source, &target, call.type_args, call.span))
+    }
+
+    /// Check a sole model operand whose declared result already establishes the forwarding form. Regular mappings
+    /// keep the ordinary contextual unpacking path and are not checked speculatively.
+    pub(in crate::typechecker::check_expr) fn forwarded_argument_model(
+        &mut self,
+        args: &[CallArg],
+    ) -> Option<ResolvedType> {
+        let [CallArg::KeywordUnpack(arguments)] = args else {
+            return None;
+        };
+        self.argument_model_expression_type(arguments)?;
+        let ty = self.check_expr(arguments);
+        Self::argument_model_callable(&ty).cloned()
+    }
+
+    /// Read the declaration's result kind without performing a second inference pass on an ordinary spread.
+    fn argument_model_expression_type(&self, expression: &Spanned<Expr>) -> Option<&ResolvedType> {
+        let ty = match &expression.node {
+            Expr::Paren(inner) => return self.argument_model_expression_type(inner),
+            Expr::Ident(name) => {
+                let SymbolKind::Variable(value) = &self.lookup_symbol(name)?.kind else {
+                    return None;
+                };
+                &value.ty
+            }
+            Expr::Call(callee, _, _) => {
+                let Expr::Ident(name) = &callee.node else { return None };
+                let SymbolKind::Function(function) = &self.lookup_symbol(name)?.kind else {
+                    return None;
+                };
+                &function.return_type
+            }
+            _ => return None,
+        };
+        Self::argument_model_callable(ty).map(|_| ty)
+    }
+
+    /// Apply the same checked compatibility relation to callable values and bound member calls.
+    pub(in crate::typechecker::check_expr) fn check_forwarded_argument_call(
+        &mut self,
+        source: &ResolvedType,
+        target: &ResolvedType,
+        type_args: &[Spanned<Type>],
+        span: Span,
+    ) -> ResolvedType {
+        if !type_args.is_empty() {
+            self.errors
+                .push(errors::explicit_call_site_type_args_not_supported(span));
+            return ResolvedType::Unknown;
+        }
+        let source_shape = self.projected_callable_signature(source);
+        let target_shape = self.projected_callable_signature(target);
+        let accepts = match (source_shape.as_deref(), target_shape.as_deref()) {
+            (Some(ResolvedType::Function(source, _)), Some(ResolvedType::Function(target, result))) => {
+                self.callable_signature_covers(target, result, source, result)
+            }
+            (None, _) => self.active_type_param_name(source).is_some(),
+            (_, None) => self.active_type_param_name(source).is_some() && self.active_type_param_name(target).is_some(),
+            _ => false,
+        };
+        if accepts && let Some(result) = self.forwarded_callable_result(target) {
+            if let Some(ResolvedType::Function(parameters, _)) = target_shape.as_deref() {
+                self.type_info.record_call_site_callable_params_exact(span, parameters);
+            }
+            self.demand_argument_model_binder(source);
+            self.demand_argument_model_binder(target);
+            return result;
+        }
+        self.errors.push(crate::diagnostics::CompileError::type_error(
+            "Cannot forward an argument model to a callable that does not accept its checked signature".to_owned(),
+            span,
+        ));
+        ResolvedType::Unknown
     }
 
     /// Check C ABI and explicit builtin syntax before general receiver evaluation or declaration lookup.

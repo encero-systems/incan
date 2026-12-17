@@ -471,6 +471,7 @@ impl Rewrite<'_> {
                 }
             }
             ast::Expr::Loop(loop_expr) => self.statement_list(&mut loop_expr.body),
+            ast::Expr::ForwardingSuite(suite) => self.statement_list(&mut suite.body),
             ast::Expr::ListComp(comp) => {
                 self.expr(&mut comp.expr);
                 self.expr(&mut comp.iter);

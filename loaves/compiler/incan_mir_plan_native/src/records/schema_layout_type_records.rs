@@ -43,6 +43,37 @@ pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_CALLABLE_DEFAULT_SOURCE: Shap
     ]),
 };
 
+pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_ARGUMENT_MODEL_BINDING: Shape = Shape {
+    selector: b"\x45\x48\x85\x1f\xb8\x69\x00",
+    path: "incan.native-plan/5.layout_type_records.StoredArgumentModelBinding",
+    body: ShapeBody::Record(&[
+        field(b"\xb5\xe5\xdd\x90\x9a\x23", "binder", "string"),
+        field(b"\x41\xcf\x67\x94\xba\x42", "source", "option<string>"),
+        field(b"\x1a\x2f\xc2\x6d\xc7\xea", "signature", "enum@d306f4a06aec"),
+        field(b"\x66\xcf\x55\x13\xb3\x74", "roles", "list<u64>"),
+        field(b"\xa2\x0a\x74\x96\x58\x93", "descriptions", "list<option<string>>"),
+        field(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>"),
+    ]),
+};
+
+pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_ARGUMENT_MODEL_INSTANCE: Shape = Shape {
+    selector: b"\x3f\x08\xe4\x48\xbd\x66\x00",
+    path: "incan.native-plan/5.layout_type_records.StoredArgumentModelInstance",
+    body: ShapeBody::Record(&[
+        field(b"\x5e\x8c\x03\xa9\x4c\x78", "instance", "record@7818c1b26b0b"),
+        field(
+            b"\x03\x38\xc7\xb5\x82\xb1",
+            "default_sources",
+            "list<record@a05702a9e344>",
+        ),
+        field(
+            b"\x48\x2a\x21\xc1\xec\x1f",
+            "argument_models",
+            "list<record@4548851fb869>",
+        ),
+    ]),
+};
+
 pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CARRIER: Shape = Shape {
     selector: b".\x04\x85d\xff\xe2\x00",
     path: "incan.native-plan/5.layout_type_records.StoredLayoutCarrier",

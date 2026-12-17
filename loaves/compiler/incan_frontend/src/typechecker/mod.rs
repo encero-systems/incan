@@ -119,6 +119,7 @@ mod record_identities;
 mod rename_history;
 pub use rename_history::declaration_rename_conflicts;
 mod reserved_names;
+pub(crate) mod signature_projections;
 pub(crate) mod signature_reflection;
 mod source_signatures;
 pub use declaration_views::{CheckEnvironmentView, CheckedBindingView, DeclarationView, VisibilityPoint};

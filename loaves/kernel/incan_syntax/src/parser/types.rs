@@ -32,6 +32,7 @@ impl<'a> Parser<'a> {
                 params.push(TypeParam {
                     name: name.node,
                     bounds,
+                    projected_bounds: Vec::new(),
                     span: name.span,
                 });
                 if !self.match_token(&TokenKind::Punctuation(PunctuationId::Comma)) {
@@ -42,6 +43,9 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+            if self.match_ident_text("where") {
+                self.projected_type_bounds(&mut params)?;
+            }
             self.expect(
                 &TokenKind::Punctuation(PunctuationId::RBracket),
                 "Expected ']' after type parameters",
@@ -49,6 +53,45 @@ impl<'a> Parser<'a> {
             Ok(params)
         } else {
             Ok(Vec::new())
+        }
+    }
+
+    /// Retain the projected bounds with their own binders. Trait and constructor resolution occurs after imports.
+    fn projected_type_bounds(&mut self, params: &mut [TypeParam]) -> Result<(), CompileError> {
+        loop {
+            let target = self.type_expr()?;
+            let arguments = match &target.node {
+                Type::Generic(_, arguments) | Type::DottedGeneric(_, arguments) => arguments.as_slice(),
+                _ => &[],
+            };
+            let binder = match arguments {
+                [argument] => match &argument.node {
+                    Type::Simple(name) => params.iter_mut().find(|parameter| parameter.name == *name),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(binder) = binder else {
+                return Err(CompileError::syntax(
+                    "Expected a type operation on a parameter declared in this list".to_owned(),
+                    target.span,
+                ));
+            };
+            let bounds = self.type_param_bounds()?;
+            if bounds.is_empty() {
+                return Err(CompileError::syntax(
+                    "Expected 'with' and a trait bound after the type operation".to_owned(),
+                    self.current_span(),
+                ));
+            }
+            binder
+                .projected_bounds
+                .push(crate::ast::ProjectedTypeBound { target, bounds });
+            if !self.match_token(&TokenKind::Punctuation(PunctuationId::Comma))
+                || self.check(&TokenKind::Punctuation(PunctuationId::RBracket))
+            {
+                return Ok(());
+            }
         }
     }
 

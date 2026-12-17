@@ -388,6 +388,9 @@ impl<'a> CarrierPass<'a> {
 
     /// Retain a frame's result, local and statement carrier inputs in their native layout order.
     fn retain_body(&mut self, body: &'a Body, recorded: Option<&'a RecordedLayouts>) -> Result<(), String> {
+        if let Some(invocation) = crate::argument_models::declaration_invocation_type(body)? {
+            self.retain(&invocation)?;
+        }
         self.retain(&body.return_type)
             .map_err(|reason| format!("{reason} in {} return carrier", body.name))?;
         for (index, local) in body.locals.iter().enumerate() {
@@ -561,6 +564,34 @@ pub fn retain_carrier(
         file,
         &mut CarrierInventory::default(),
     )
+}
+
+/// Admit a projected invocation's complete concrete signature under the caller's existing carrier inventory.
+pub(crate) fn retain_projected_call_carriers(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: &Body,
+) -> Result<(), String> {
+    let mut pass = CarrierPass::new(
+        &builder.program.constructors,
+        module,
+        &mut builder.intrinsics,
+        &builder.file,
+        None,
+        None,
+    );
+    if let Some(invocation) = crate::argument_models::declaration_invocation_type(target)? {
+        pass.retain(&invocation)?;
+    }
+    for ty in target
+        .params
+        .iter()
+        .map(|parameter| &parameter.ty)
+        .chain([&target.return_type])
+    {
+        pass.retain(ty)?;
+    }
+    Ok(())
 }
 
 /// Retain nested layouts in order, sharing the current pass's validated prefix as declarations are appended.

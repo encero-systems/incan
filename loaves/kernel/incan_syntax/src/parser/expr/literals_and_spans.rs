@@ -153,7 +153,7 @@ impl<'a> Parser<'a> {
             Expr::If(if_expr) => {
                 self.shift_spanned_expr(&mut if_expr.condition, offset);
             }
-            Expr::Loop(_) => {}
+            Expr::Loop(_) | Expr::ForwardingSuite(_) => {}
             Expr::Generator(generator) => {
                 self.shift_spanned_expr(&mut generator.expr, offset);
                 for clause in &mut generator.clauses {

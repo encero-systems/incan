@@ -114,7 +114,7 @@ fn value_token(expression: &Expr, span: Span, source: &str) -> Option<Span> {
 }
 
 /// Render names and omission from the checked parameter model, using source spellings for resolved types.
-fn signature_label(
+pub(super) fn signature_label(
     parameters: &[CallableParam],
     result: &ResolvedType,
     types: &TypeCheckInfo,

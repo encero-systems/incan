@@ -17,7 +17,9 @@ use incan_semantics_core::body_ir::{
 
 use crate::builtins::list_call;
 use crate::call_arguments::call_argument_operand;
-use crate::frame::{Builder, drop_owned, forget_owned, literal, read_place, temporary, track_rvalue_moves};
+use crate::frame::{
+    Builder, drop_owned, forget_owned, literal, read_place, temporary, track_rvalue_moves, variant_payload_place,
+};
 use crate::list_values::list_borrow;
 use crate::lists::{list_element, list_parameter_type};
 use crate::plan_indices::table_position;
@@ -198,6 +200,72 @@ pub fn bind_defaulted_parameter(
     ty: PlanType,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let owned = ty == PlanType::String;
+    let input = DefaultInput {
+        present: read_place(plan_place(flag_slot, span), false, span),
+        value: plan_place(flag_slot + 1, span),
+        ty,
+        owned,
+        owns_supplied_list: false,
+        unused: owned.then_some(flag_slot + 1),
+    };
+    bind_selected_default(module, lifted, parameter, destination, input, span)
+}
+
+/// Bind a checked optional input directly. The absent case has no payload to initialize or discard.
+pub(crate) fn bind_presence_parameter(
+    module: &BodyIrModule,
+    lifted: &mut Builder,
+    parameter: &CallableParam,
+    destination: i64,
+    slot: i64,
+    stored: &PlanType,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let (_, payload) = crate::callable_optionals::optional_slot(lifted, stored)
+        .ok_or("bound callable default requires a checked presence carrier")?;
+    let carrier = plan_place(slot, span);
+    let input = DefaultInput {
+        present: crate::options::variant_condition(lifted, &carrier, 1, span),
+        value: variant_payload_place(&carrier, 1, 0, payload.clone(), span)?,
+        ty: list_parameter_type(&payload, false),
+        owned: payload == PlanType::String
+            || crate::statements::is_nominal_type(&payload)
+            || crate::statements::is_owned_callable(&payload)
+            || (crate::collections::is_owned_collection(&payload) && !matches!(&payload, PlanType::List(..))),
+        owns_supplied_list: matches!(&payload, PlanType::List(..)),
+        unused: None,
+    };
+    bind_selected_default(module, lifted, parameter, destination, input, span)
+}
+
+/// A checked caller's presence test, supplied payload and any legacy placeholder it initialized.
+struct DefaultInput {
+    present: Operand,
+    value: Place,
+    ty: PlanType,
+    owned: bool,
+    owns_supplied_list: bool,
+    unused: Option<i64>,
+}
+
+/// Bind the supplied value or evaluate its source default in the closure, then join with one initialized input.
+fn bind_selected_default(
+    module: &BodyIrModule,
+    lifted: &mut Builder,
+    parameter: &CallableParam,
+    destination: i64,
+    input: DefaultInput,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let DefaultInput {
+        present,
+        value,
+        ty,
+        owned,
+        owns_supplied_list,
+        unused,
+    } = input;
     let slot = table_position(destination);
     if list_parameter_type(&lifted.locals[slot].ty, false) != ty {
         return Err(format!(
@@ -213,12 +281,20 @@ pub fn bind_defaulted_parameter(
     let supplied = lifted.new_block(span);
     let omitted = lifted.new_block(span);
     let joined = lifted.new_block(span);
-    let flag = read_place(plan_place(flag_slot, span), false, span);
-    lifted.finish(TerminatorKind::SwitchBool(flag, omitted, supplied), span);
+    lifted.finish(TerminatorKind::SwitchBool(present, omitted, supplied), span);
     let incoming = lifted.owned.clone();
     lifted.select(supplied);
-    let owned = ty == PlanType::String;
-    let passed = read_place(plan_place(flag_slot + 1, span), owned, span);
+    let passed = if owns_supplied_list && holder >= 0 {
+        let holder = plan_place(holder, span);
+        lifted.emit(plan_assign(
+            holder.clone(),
+            RvalueKind::Use(read_place(value, true, span)),
+            span,
+        ));
+        list_borrow(lifted, holder, false, span)?
+    } else {
+        read_place(value, owned, span)
+    };
     lifted.emit(plan_assign(
         plan_place(destination, span),
         RvalueKind::Use(passed),
@@ -226,15 +302,16 @@ pub fn bind_defaulted_parameter(
     ));
     if let PlanType::ListRef(leaf, depth) = &ty
         && holder >= 0
+        && !owns_supplied_list
     {
         empty_list(lifted, &plan_place(holder, span), leaf, *depth, span);
     }
     lifted.finish(TerminatorKind::Goto(joined), span);
     lifted.select(omitted);
     lifted.owned = incoming.clone();
-    if owned {
-        lifted.owned.push(flag_slot + 1);
-        drop_owned(lifted, flag_slot + 1, span);
+    if let Some(unused) = unused {
+        lifted.owned.push(unused);
+        drop_owned(lifted, unused, span);
     }
     let value = default_value(module, lifted, parameter, &ty, span)?;
     // The preset's copy or the computed default moves into the parameter, so it needs no drop of its own.

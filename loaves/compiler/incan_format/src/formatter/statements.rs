@@ -26,6 +26,19 @@ impl Formatter {
                 self.writer.newline();
             }
             Statement::Assert(assert_stmt) => self.format_assert(assert_stmt),
+            Statement::Assignment(assignment)
+                if let Expr::Closure(parameters, body) = &assignment.value.node
+                    && let Expr::ForwardingSuite(suite) = &body.node =>
+            {
+                self.writer.write("def ");
+                self.writer.write(&assignment.name);
+                self.writer.write("(");
+                self.format_params(parameters);
+                self.writer.write(") -> ");
+                self.format_type(&suite.result.node);
+                self.writer.writeln(":");
+                self.format_forwarding_suite(suite);
+            }
             Statement::Assignment(_)
             | Statement::FieldAssignment(_)
             | Statement::IndexAssignment(_)
@@ -105,6 +118,15 @@ impl Formatter {
                 self.writer.newline();
             }
         }
+    }
+
+    /// Write the statement body of a nested forwarding declaration.
+    pub(super) fn format_forwarding_suite(&mut self, suite: &incan_syntax::ast::ForwardingSuite) {
+        self.writer.indent();
+        for statement in &suite.body {
+            self.format_statement(statement);
+        }
+        self.writer.dedent();
     }
 
     /// Format an ordinary or parser-desugared compound assignment value.

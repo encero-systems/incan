@@ -3,7 +3,7 @@
 //! This module implements comprehensions, generator expressions, and closure expressions, introducing local bindings
 //! and type-checking the generated element/value expressions in a nested scope.
 
-use crate::ast::{ComprehensionClause, DictComp, Expr, GeneratorExpr, ListComp, Param, Span, Spanned};
+use crate::ast::{ComprehensionClause, DictComp, Expr, ForwardingSuite, GeneratorExpr, ListComp, Param, Span, Spanned};
 use crate::diagnostics::errors::{self, HashedCollectionRole};
 use crate::symbols::{CallableParam, ResolvedType, ScopeKind, Symbol, SymbolKind, VariableInfo};
 use crate::typechecker::helpers::{dict_ty, generator_ty, list_ty};
@@ -11,6 +11,16 @@ use crate::typechecker::helpers::{dict_ty, generator_ty, list_ty};
 use super::TypeChecker;
 
 impl TypeChecker {
+    /// Check a forwarding declaration's suite inside the closure's lexical return scope.
+    pub(super) fn check_forwarding_suite(&mut self, suite: &ForwardingSuite) -> ResolvedType {
+        let result = self.resolve_type_checked(&suite.result);
+        self.symbols.set_return_type(result.clone());
+        for statement in &suite.body {
+            self.check_statement(statement);
+        }
+        result
+    }
+
     /// Return whether contextual callable output still contains a method-level type variable to infer.
     fn closure_output_needs_inference(ty: &ResolvedType) -> bool {
         match ty {
@@ -170,6 +180,17 @@ impl TypeChecker {
         body: &Spanned<Expr>,
         span: Span,
     ) -> ResolvedType {
+        if matches!(body.node, Expr::ForwardingSuite(_))
+            && !matches!(params, [parameter]
+                if matches!(self.callable_type_application(&parameter.node.ty.node),
+                    Some((incan_lang::lang::stdlib::signature::Operation::Arguments, _))))
+        {
+            self.errors.push(crate::diagnostics::CompileError::type_error(
+                "A nested forwarding declaration requires an ArgumentsOf parameter".to_owned(),
+                span,
+            ));
+            return ResolvedType::Unknown;
+        }
         self.note_closure_captures(params, body, span);
         self.symbols.enter_scope(ScopeKind::Function);
 

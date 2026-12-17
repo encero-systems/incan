@@ -95,6 +95,7 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         instances: Vec::new(),
         type_parameters: Vec::new(),
         type_arguments: Vec::new(),
+        argument_model_bindings: Default::default(),
         callable_type_arguments: Vec::new(),
         trait_environment: None,
         function_pointer_locals: Vec::new(),

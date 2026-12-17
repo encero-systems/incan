@@ -144,27 +144,30 @@ impl TypeChecker {
         param
             .bounds
             .iter()
-            .map(|bound| {
-                let name = self.resolve_generic_bound_name(&bound.name, bound.name_span);
-                let known = name.starts_with("::")
-                    || builtin_traits::from_str(&name).is_some()
-                    || self.builtin_derive_bound(&name).is_some()
-                    || ResolvedType::builtin_simple(&name).is_some()
-                    || self.lookup_symbol(&name).is_some();
-                if !known {
-                    self.errors.push(errors::unknown_symbol(&bound.name, bound.name_span));
-                }
-                let resolved_args = self.resolve_trait_application_arguments(&name, bound, bound.name_span);
-                TypeBoundInfo {
-                    name,
-                    source_name: self.trait_bound_source_name(&bound.name),
-                    type_args: resolved_args,
-                    module_path: self.trait_bound_module_path(&bound.name),
-                    implementation_type_params: Vec::new(),
-                    inferred: false,
-                }
-            })
+            .map(|bound| self.resolve_written_type_bound(bound))
             .collect()
+    }
+
+    /// Resolve a checked trait bound within its declaration's scope.
+    pub(super) fn resolve_written_type_bound(&mut self, bound: &crate::ast::TraitBound) -> TypeBoundInfo {
+        let name = self.resolve_generic_bound_name(&bound.name, bound.name_span);
+        let known = name.starts_with("::")
+            || builtin_traits::from_str(&name).is_some()
+            || self.builtin_derive_bound(&name).is_some()
+            || ResolvedType::builtin_simple(&name).is_some()
+            || self.lookup_symbol(&name).is_some();
+        if !known {
+            self.errors.push(errors::unknown_symbol(&bound.name, bound.name_span));
+        }
+        let resolved_args = self.resolve_trait_application_arguments(&name, bound, bound.name_span);
+        TypeBoundInfo {
+            name,
+            source_name: self.trait_bound_source_name(&bound.name),
+            type_args: resolved_args,
+            module_path: self.trait_bound_module_path(&bound.name),
+            implementation_type_params: Vec::new(),
+            inferred: false,
+        }
     }
 
     /// Keep a type declaration's checked bounds for its methods and checked API export within this module check.

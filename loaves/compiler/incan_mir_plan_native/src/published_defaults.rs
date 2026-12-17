@@ -78,7 +78,7 @@ published_defaults!(ModelDeclaration {
     __incan_default_library_item -> String = String::new(),
     __incan_default_library_type_arguments -> Vec<PlanType> = Vec::new(),
     __incan_default_field_serde_names -> Vec<String> = Vec::new(),
-    __incan_default_argument_model_presence -> Vec<bool> = Vec::new(),
+    __incan_default_argument_model_presence -> Option<Vec<bool>> = None,
     __incan_default_checked_deserialize -> String = String::new(),
     __incan_default_reflection_metadata -> Option<Vec<FieldMetadata>> = None,
     __incan_default_field_metadata_carrier -> bool = false,

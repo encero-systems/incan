@@ -489,30 +489,37 @@ impl TypeChecker {
         &self,
         type_params: &[TypeParamExport],
     ) -> std::collections::HashMap<String, Vec<TypeBoundInfo>> {
-        type_params
+        let mut checked = std::collections::HashMap::new();
+        for parameter in type_params {
+            checked.insert(
+                parameter.name.clone(),
+                Self::retained_manifest_bounds(&parameter.bounds),
+            );
+            if let Some(requirements) = &parameter.argument_model_bounds {
+                let key = crate::typechecker::signature_projections::argument_model_bound_key(&parameter.name);
+                checked.insert(key, Self::retained_manifest_bounds(requirements));
+            }
+        }
+        checked
+    }
+
+    /// Restore ordinary and projected requirements through the same trait identity conversion.
+    fn retained_manifest_bounds(bounds: &[TypeBoundExport]) -> Vec<TypeBoundInfo> {
+        bounds
             .iter()
-            .map(|param| {
-                (
-                    param.name.clone(),
-                    param
-                        .bounds
-                        .iter()
-                        .map(|bound| TypeBoundInfo {
-                            name: bound.name.clone(),
-                            source_name: bound.source_name.clone(),
-                            type_args: bound
-                                .type_args
-                                .iter()
-                                .map(resolved_type_from_manifest_type_ref)
-                                .collect(),
-                            module_path: bound.module_path.clone(),
-                            implementation_type_params: Self::implementation_type_params_from_manifest(
-                                &bound.implementation_type_params,
-                            ),
-                            inferred: bound.inferred,
-                        })
-                        .collect(),
-                )
+            .map(|bound| TypeBoundInfo {
+                name: bound.name.clone(),
+                source_name: bound.source_name.clone(),
+                type_args: bound
+                    .type_args
+                    .iter()
+                    .map(resolved_type_from_manifest_type_ref)
+                    .collect(),
+                module_path: bound.module_path.clone(),
+                implementation_type_params: Self::implementation_type_params_from_manifest(
+                    &bound.implementation_type_params,
+                ),
+                inferred: bound.inferred,
             })
             .collect()
     }

@@ -23,6 +23,26 @@ Primitive type-argument names such as `T.__class_name__()` for `T=int`, `T=float
 
 ## Types
 
+### Callable type operations
+
+```incan
+from std.reflection import ArgumentsOf, ReturnOf, SignatureOf
+```
+
+| Operation | Checked result |
+| --- | --- |
+| `SignatureOf[F]` | The caller-facing signature, including parameter types, names, kinds, omission and access. Use `Callable[SignatureOf[F]]` for a callable value. |
+| `ReturnOf[F]` | The declared result type of that signature. |
+| `ArgumentsOf[F]` | A model of the caller-facing parameters, in declaration order. |
+
+`F` must identify one function signature or `Callable[S]` contract. A generic projection resolves when that signature is known. These operations produce compile-time types. `__signature__()` returns a metadata value, and `Type[T]` provides type-token dispatch.
+
+An `ArgumentsOf[F]` field has the parameter's name and type. Positional variadics use `list[T]` and keyword variadics use `dict[str, T]`. An omittable parameter uses `Option[T]`, with `None` for omission. The bound receiver is excluded. Unnamed and `mut` parameters are refused.
+
+Each callable declaration has a distinct argument model. Its `__fields__()` reports parameter descriptions and `has_default`. A standalone `Callable[S]` contract has no parameter descriptions. A `with` obligation on an argument model derives the requested trait when every field supports that derive. JSON uses the [argument-model mapping](../derives/serialization.md#argument-models).
+
+`handler(**args)` forwards a checked argument model to a callable that accepts its source signature. Omitted fields leave the default to the called implementation. A declaration using `**args: ArgumentsOf[F]` as its sole caller-facing parameter has the parameter list of `F` and collects supplied inputs into `args`. It keeps `F`'s descriptions unless the wrapper documents those parameters.
+
 ### `SignatureInfo`
 
 `value.__signature__()` returns this read-only record. The reflection types are available from `std.reflection` by explicit import.

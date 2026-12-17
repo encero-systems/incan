@@ -19,6 +19,13 @@ pub(super) fn format_function_signature(func: &incan_syntax::ast::FunctionDecl, 
 
     sig.push_str("def ");
     sig.push_str(&func.name);
+    if func
+        .type_params
+        .iter()
+        .any(|binder| !binder.projected_bounds.is_empty())
+    {
+        sig.push_str(&format_projected_binders(&func.type_params));
+    }
     sig.push('(');
 
     let params = format_parameter_surface(
@@ -41,6 +48,51 @@ pub(super) fn format_function_signature(func: &incan_syntax::ast::FunctionDecl, 
     }
 
     incan_syntax::source_security::escape_bidirectional_controls(&sig).into_owned()
+}
+
+/// Keep projected obligations on the binder that supplies their checked callable.
+fn format_projected_binders(params: &[incan_syntax::ast::TypeParam]) -> String {
+    let binders = params
+        .iter()
+        .map(|binder| format!("{}{}", binder.name, format_signature_bounds(&binder.bounds)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let projected = params
+        .iter()
+        .flat_map(|binder| &binder.projected_bounds)
+        .map(|bound| {
+            format!(
+                "{}{}",
+                format_type(&bound.target.node),
+                format_signature_bounds(&bound.bounds)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{binders} where {projected}]")
+}
+
+/// Render one signature's source trait applications in the same order used for checking.
+fn format_signature_bounds(bounds: &[incan_syntax::ast::TraitBound]) -> String {
+    let labels = bounds
+        .iter()
+        .map(|bound| {
+            if bound.type_args.is_empty() {
+                return bound.name.clone();
+            }
+            let arguments = bound
+                .type_args
+                .iter()
+                .map(|argument| format_type(&argument.node))
+                .collect::<Vec<_>>();
+            format!("{}[{}]", bound.name, arguments.join(", "))
+        })
+        .collect::<Vec<_>>();
+    match labels.as_slice() {
+        [] => String::new(),
+        [bound] => format!(" with {bound}"),
+        _ => format!(" with ({})", labels.join(", ")),
+    }
 }
 
 /// Format a module-level partial declaration for hover, completion detail, and document symbols.
@@ -322,6 +374,7 @@ pub(super) fn local_signature_in_expr(
                     .and_then(|body| local_signature_in_statements(body, ast, source, offset))
             }),
         Expr::Loop(loop_expr) => local_signature_in_statements(&loop_expr.body, ast, source, offset),
+        Expr::ForwardingSuite(suite) => local_signature_in_statements(&suite.body, ast, source, offset),
         Expr::ListComp(list_comp) => local_signature_in_expr(&list_comp.expr, ast, source, offset)
             .or_else(|| local_signature_in_expr(&list_comp.iter, ast, source, offset))
             .or_else(|| {

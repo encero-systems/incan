@@ -1,4 +1,4 @@
-# behavior: a consumer binds keywords and reflects the same callable signatures across the package boundary
+# behavior: a consumer reflects, wraps, and forwards checked callable arguments across the package boundary
 # expect-stdout:
 #   hel
 #   he
@@ -18,13 +18,31 @@
 #   1 T
 #   false 1
 #   int int
+#   evaluated argument default
+#   1:1:true:1
+#   1:0:false:0
+#   6
+#   6
+#   evaluated argument default
+#   1:0:true:0
+#   1:0:false:0
+#   6
+#   6
 
 from pub::formatters import Counter, Holder, count_through, render_default, render_through, slice_published
-from std.reflection import SignatureInfo
+from pub::formatters import check_wrapper_documentation, decoded, forward_inline, read_arguments, round_trip, wrapped
+from std.reflection import ArgumentsOf, SignatureInfo
+from std.serde.json import Deserialize
 
 
 def slice(text: str, /, *, limit: int = 4) -> str:
     """Limit a local string."""
+    return text[:limit]
+
+
+@wrapped
+def decorated_slice(text: str, /, *, limit: int = 4) -> str:
+    """Exercise the imported wrapper through decorator initialization."""
     return text[:limit]
 
 
@@ -97,6 +115,141 @@ def check_method(signature: SignatureInfo, access: str) -> None:
         assert false, "expected a bound receiver"
 
 
+def fallback() -> Option[int]:
+    """Show when the supplying callable evaluates its default."""
+    println("evaluated argument default")
+    return Some(7)
+
+
+def show(value: int, /, *extra: int, limit: Option[int] = fallback(), **options: int) -> str:
+    """Report the arguments the call actually supplied."""
+    return f"{value}:{len(extra)}:{limit.is_some()}:{len(options)}"
+
+
+model Scaler with Callable[(value: int) -> int]:
+    factor: int
+
+    def scale(self, value: int) -> int:
+        return self.factor * value
+
+    def scale_default(self, value: int = 2) -> int:
+        return self.factor * value
+
+    def __call__(self, value: int) -> int:
+        return self.scale(value)
+
+
+def nullable(value: Option[int]) -> bool:
+    """Accept a required key with a nullable payload."""
+    return value.is_some()
+
+
+def nullable_default(value: Option[int] = Some(1)) -> bool:
+    """Keep distinct model values for omitted and supplied null."""
+    return value.is_some()
+
+
+def echo(value: int = 1) -> int:
+    """
+    Echo a value.
+
+    Args:
+        value: Echoed value.
+    """
+    return value
+
+
+def double_default(value: int = 2) -> int:
+    """
+    Double a value.
+
+    Args:
+        value: Doubled value.
+    """
+    return value * 2
+
+
+def check_descriptions[F](handler: F, expected: str) -> None:
+    """Read the selected declaration's field description and omission rule."""
+    fields = ArgumentsOf[F].__fields__()
+    assert len(fields) == 1
+    assert fields[0].has_default
+    if let Some(description) = fields[0].description:
+        assert str(description) == expected
+    else:
+        assert false, "expected a declaration description"
+
+
+type EchoContract = Callable[(value: int = ...) -> int]
+type EchoArguments = ArgumentsOf[EchoContract]
+type ScaleArguments = ArgumentsOf[Callable[(value: int) -> int]]
+type ScaleDefaultArguments = ArgumentsOf[Callable[(value: int = ...) -> int]]
+
+
+def check_undocumented(handler: EchoContract) -> None:
+    """A signature contract has no declaring docstring."""
+    fields = EchoArguments.__fields__()
+    assert fields[0].description.is_none()
+    assert fields[0].has_default
+
+
+def forward_to_double[F where ArgumentsOf[F] with Deserialize](handler: F, source: str) -> Result[int, str]:
+    """Forward an argument model from a different declaration with the same shape."""
+    args = ArgumentsOf[F].from_json(source)?
+    return Ok(double_default(**args))
+
+
+def print_result[T with Display](result: Result[T, str]) -> None:
+    """Print a decoded call's successful result or its error."""
+    match result:
+        Ok(value) => println(value)
+        Err(error) => println(error)
+
+
+def check_forwarding() -> None:
+    """1. Call the imported wrapper. 2. Call through the imported decoder. 3. Check field metadata."""
+    # 1. Keep the receiver bound and use the supplier's omission rules.
+    call = wrapped(show)
+    println(call(1, 2, color=3))
+    println(call(1, limit=None))
+    scaler = Scaler(factor=3)
+    println(wrapped(scaler.scale)(2))
+    println(wrapped(scaler)(2))
+    bound_arguments = ScaleArguments(value=2)
+    assert scaler.scale(**bound_arguments) == 6
+    omitted_bound_argument = ScaleDefaultArguments()
+    assert scaler.scale_default(**omitted_bound_argument) == 6
+    assert wrapped(scaler.scale_default)() == 6
+    assert decorated_slice("hello") == "hell"
+    assert decorated_slice("hello", limit=2) == "he"
+    # 2. Keep the object's key presence distinct from payload nullability.
+    print_result(decoded(show, '{"value":1,"extra":[],"options":{}}'))
+    print_result(decoded(show, '{"value":1,"extra":[],"limit":null,"options":{}}'))
+    print_result(decoded(scaler.scale, '{"value":2}'))
+    print_result(decoded(scaler, '{"value":2}'))
+    assert round_trip(nullable_default, "{}") == Ok("{}")
+    assert round_trip(nullable_default, '{"value":null}') == Ok('{"value":null}')
+    assert round_trip(nullable, '{"value":null}') == Ok('{"value":null}')
+    assert decoded(nullable, "{}").is_err()
+    assert decoded(nullable, '{"value":null}') == Ok(false)
+    assert decoded(echo, '{"value":null}').is_err()
+    # 3. Read declaration docs and forward arguments across distinct identities.
+    check_descriptions(echo, "Echoed value.")
+    check_descriptions(double_default, "Doubled value.")
+    check_undocumented(echo)
+    check_wrapper_documentation(slice_published)
+    assert forward_inline("hello") == "he"
+    assert forward_inline("hello", limit=3) == "hel"
+    assert forward_to_double(echo, "{}") == Ok(4)
+    match read_arguments(echo, '{"value":3}'):
+        Ok(args) => assert double_default(**args) == 6
+        Err(error) => assert false, error
+    omitted = EchoArguments()
+    supplied = EchoArguments(value=Some(3))
+    assert echo(**omitted) == 1
+    assert double_default(**supplied) == 6
+
+
 def main() -> None:
     println(render_through(slice))
     holder = Holder(render=slice)
@@ -119,3 +272,4 @@ def main() -> None:
     describe_generic(2, double)
     check_method(counter.kind.__signature__(), "read")
     check_method(make_formatter().format.__signature__(), "mutate")
+    check_forwarding()

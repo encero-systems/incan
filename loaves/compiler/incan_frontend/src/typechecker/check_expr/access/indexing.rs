@@ -66,7 +66,14 @@ impl TypeChecker {
         // unknown forward. See #1494, where it surfaced as a string literal reaching a `String` parameter
         // unconverted -- the literal was correct for the element type it had been given.
         match self.type_arguments_from_index_expression(index) {
-            Some(args) if !args.is_empty() => Some(ResolvedType::Generic(name.clone(), args)),
+            Some(args) if !args.is_empty() => {
+                let application = ResolvedType::Generic(name.clone(), args);
+                Some(if self.callable_type_operation(name).is_some() {
+                    self.expand_type_aliases(application)
+                } else {
+                    application
+                })
+            }
             _ => Some(base_ty.clone()),
         }
     }
@@ -141,6 +148,9 @@ impl TypeChecker {
     ) -> ResolvedType {
         let mut base_ty = self.check_type_receiver_expr(base);
         if let Some(ty) = self.resolve_type_index_expression(&base_ty, base, index) {
+            if Self::argument_model_callable(&ty).is_some() {
+                self.type_info.expressions.ident_kinds.insert(span, IdentKind::TypeName);
+            }
             return ty;
         }
         while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = base_ty {

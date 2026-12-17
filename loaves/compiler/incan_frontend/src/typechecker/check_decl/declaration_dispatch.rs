@@ -300,7 +300,7 @@ impl TypeChecker {
                 name: &alias.name,
             },
         );
-        let _ = self.resolve_type_checked(&alias.target);
+        let _ = self.resolve_alias_annotation(&alias.target);
         self.current_type_param_bound_details.pop();
         self.symbols.exit_scope();
     }

@@ -264,6 +264,11 @@ impl Project for incan_semantics_core::body_ir::CallableResultDependency {
 }
 
 impl<T: Project> Project for Option<T> {
+    /// Only a missing option can omit an extension field. A present empty payload still carries a fact.
+    fn is_empty_extension(&self) -> bool {
+        self.is_none()
+    }
+
     /// Project `None` as the none cell and a present value as a some cell around its projection.
     fn project(&self) -> Cell {
         self.as_ref()
@@ -414,7 +419,7 @@ macro_rules! model { ($ty:ty { $($f:ident : $id:literal),* $(,)? }) => {impl Pro
     fn restore(value: Cell) -> Result<Self,String> { let Cell::Record(fields)=value else{return Err(concat!("expected namespace model ",stringify!($ty)).into())}; let [$($f),*]=read_fields(fields,[$($id),*])?; Ok(Self{$($f:Project::restore($f)?),*}) }
 }}; }
 
-/// Project the required fields and emit the collection extension only when it has checked values.
+/// Project the required fields and emit the defaulted extension only when it has checked values.
 macro_rules! model_with_empty {
     ($ty:ty { $($f:ident : $id:literal),* $(,)? ; $extra:ident : $extra_id:literal $(,)? }) => {
         impl Project for $ty {

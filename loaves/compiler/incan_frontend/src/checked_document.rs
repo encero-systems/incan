@@ -251,6 +251,7 @@ fn checked_previews(module: &ParsedModule, checker: &TypeChecker) -> Vec<Preview
     let mut previews = api_previews
         .chain(registry_previews)
         .chain(c_previews)
+        .chain(callable_projection_previews(module, type_info))
         .collect::<Vec<_>>();
     previews.sort_by(|left, right| {
         (left.span, left.kind, left.target, &left.markdown).cmp(&(
@@ -261,4 +262,50 @@ fn checked_previews(module: &ParsedModule, checker: &TypeChecker) -> Vec<Preview
         ))
     });
     previews
+}
+
+/// Render checked callable projections at their authored spans using the same reductions as diagnostics and export.
+fn callable_projection_previews<'a>(
+    module: &'a ParsedModule,
+    facts: &'a TypeCheckInfo,
+) -> impl Iterator<Item = Preview> + 'a {
+    use crate::typechecker::signature_projections::CallableProjectionOutput;
+
+    facts
+        .declarations
+        .callable_projections
+        .iter()
+        .filter_map(move |(span, projection)| {
+            let written = module.source.get(span.start..span.end)?;
+            let describe = |ty| facts.checked_signature_type_name(ty);
+            let result = match &projection.output {
+                CallableProjectionOutput::Pending => {
+                    format!(
+                        "Pending a checked callable signature for `{}`.",
+                        describe(&projection.input)
+                    )
+                }
+                CallableProjectionOutput::Signature(parameters, result) => {
+                    let (signature, _) = callable_surfaces::signature_label(parameters, result, facts);
+                    format!("Checked signature component `{signature}`.")
+                }
+                CallableProjectionOutput::Return(ty) => format!("Checked result type `{}`.", describe(ty)),
+                CallableProjectionOutput::Arguments(fields) if fields.is_empty() => {
+                    "Checked argument model with no caller-facing fields.".to_owned()
+                }
+                CallableProjectionOutput::Arguments(fields) => {
+                    let fields = fields
+                        .iter()
+                        .map(|(name, ty)| format!("{name}: {}", describe(ty)))
+                        .collect::<Vec<_>>();
+                    format!("Checked argument model fields\n\n```incan\n{}\n```", fields.join("\n"))
+                }
+            };
+            Some(Preview {
+                kind: PreviewKind::CallableProjection,
+                span: *span,
+                target: None,
+                markdown: format!("```incan\n{written}\n```\n\n{result}"),
+            })
+        })
 }

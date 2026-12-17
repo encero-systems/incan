@@ -4,11 +4,11 @@ use incan_mir_plan_native::{
     Callee, CalleeKind, Function, Local, Operand, OperandKind, Parameter, Place, PlanType, Projection, RvalueKind,
     SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
+use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    Block, BodyIrModule, CallableParam, CallableParamDefault, Callee as SourceCallee, GeneratorBody, LocalId,
-    NativeClosureStorage, Operand as SourceOperand, OwnershipFact, Statement, StatementKind,
+    Block, BodyIrModule, CallableParam, Callee as SourceCallee, GeneratorBody, LocalId, NativeClosureStorage,
+    Operand as SourceOperand, OwnershipFact, Statement, StatementKind,
 };
-use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess};
 
 use crate::builtins::list_call;
 use crate::callable_values::{callable_object, owned_callable_value};
@@ -16,7 +16,7 @@ use crate::carrier_operands::copied_native_scalar_referent;
 use crate::checked_values::{partial_flags, scalar_place, target_read};
 use crate::closures::{
     borrowed_capture, callable_signature, closure_arguments, closure_capture_type, closure_constructor,
-    exclusive_capture, function_assignment, packed_input, reference_capture,
+    exclusive_capture, function_assignment, reference_capture,
 };
 use crate::collections::is_owned_collection;
 use crate::dictionary_key_text::is_dictionary_key_formatter;
@@ -35,8 +35,8 @@ use crate::layout_types::shared_receiver_type;
 use crate::list_iteration::frozen_list_snapshot;
 use crate::list_methods::borrowed_list_generator_call;
 use crate::list_values::{list_borrow, value_operand};
-use crate::lists::{is_exclusive_borrow, is_owned_list, list_element, list_shape, parameter_storage_type};
-use crate::partial_callables::{bind_defaulted_parameter, default_flags, record_partial, with_supplied_flags};
+use crate::lists::{is_exclusive_borrow, is_owned_list, list_element, list_shape};
+use crate::partial_callables::{default_flags, record_partial, with_supplied_flags};
 use crate::plan_indices::{plan_index, table_position};
 use crate::shared_callables::{record_scalar_closure, scalar_capture};
 use crate::slice_inputs::vector_input_item;
@@ -45,6 +45,9 @@ use crate::text_plan::clone_text;
 use crate::tuple_iterators::clone_zip;
 use crate::tuples::tuple_has_owners;
 use crate::type_parameters::merge_instance_requests;
+
+mod parameter_bindings;
+use parameter_bindings::bind_closure_parameters;
 
 /// Store a Copy callable with its retained item type or the source-required function-pointer coercion.
 ///
@@ -239,6 +242,10 @@ pub fn synthesize(builder: &mut Builder, function: Function) {
 /// The checked parts of one closure expression.
 pub struct ClosureExpression<'a> {
     pub parameters: &'a [CallableParam],
+    /// The checked parameter expansion of a forwarding closure.
+    pub argument_expansion: Option<&'a incan_semantics_core::body_ir::ArgumentParameterExpansion>,
+    /// Defaults consume the checked stored callable's presence carriers.
+    pub argument_presence: bool,
     pub captures: &'a [SourceOperand],
     pub capture_locals: &'a [LocalId],
     pub statements: &'a [Statement],
@@ -268,7 +275,11 @@ pub fn lower_closure(
     if closure.captures.len() != closure.capture_locals.len() {
         return Err("invalid Body IR closure capture layout".into());
     }
-    let flags = default_flags(closure.parameters);
+    let flags = if closure.argument_presence {
+        Vec::new()
+    } else {
+        default_flags(closure.parameters)
+    };
     let target_type = place_type(&builder.locals, &target);
     let mut signature = callable_signature(&target_type)?;
     if flags.contains(&true) {
@@ -491,8 +502,17 @@ fn lift_closure(
     owned_receiver: Option<&PlanType>,
     span: &SourceSpan,
 ) -> Result<Function, String> {
-    let supplied_flags = default_flags(closure.parameters).iter().filter(|flag| **flag).count();
-    if closure.parameters.len() + supplied_flags + 1 != signature.len() {
+    let expected = if let Some(expansion) = closure.argument_expansion {
+        crate::argument_models::closed_source(&builder.argument_model_bindings, &expansion.source)?
+            .parameters
+            .len()
+    } else if closure.argument_presence {
+        closure.parameters.len()
+    } else {
+        let supplied_flags = default_flags(closure.parameters).iter().filter(|flag| **flag).count();
+        closure.parameters.len() + supplied_flags
+    };
+    if expected + 1 != signature.len() {
         return Err("invalid Body IR closure parameter count".into());
     }
     let Some((result, inputs)) = signature.split_last() else {
@@ -543,15 +563,20 @@ fn lift_closure(
             span,
         )?;
     }
-    bind_closure_parameters(
-        module,
-        &mut lifted,
-        closure.parameters,
-        &arguments,
-        captures.len(),
-        count,
-        span,
-    )?;
+    if let Some(expansion) = closure.argument_expansion {
+        crate::argument_models::collect_argument_model(&mut lifted, expansion, inputs, captures.len(), span)?;
+    } else {
+        bind_closure_parameters(
+            module,
+            &mut lifted,
+            closure.parameters,
+            &arguments,
+            captures.len(),
+            count,
+            closure.argument_presence,
+            span,
+        )?;
+    }
     for statement in closure.statements {
         lower_statement(module, &mut lifted, statement)?;
     }
@@ -570,7 +595,7 @@ fn lift_closure(
         }
         synthesize(builder, function);
     }
-    adopt_lifted(builder, &lifted);
+    adopt_lifted(builder, &mut lifted)?;
     Ok(Function::new(
         name.to_owned(),
         lifted_parameters,
@@ -658,70 +683,6 @@ fn guarded_methods(lifted: &Builder) -> std::collections::BTreeSet<String> {
             }
         })
         .collect()
-}
-
-/// Bind closure parameters after captures, preserving rest packs and reading supplied flags before defaulted inputs.
-/// An inferred scalar parameter copies its value through a shared loan that the checked callable supplies.
-fn bind_closure_parameters(
-    module: &BodyIrModule,
-    lifted: &mut Builder,
-    parameters: &[CallableParam],
-    arguments: &[PlanType],
-    start: usize,
-    count: i64,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let mut position = start;
-    for parameter in parameters {
-        let destination = i64::from(parameter.local.0) + 1 + count;
-        if let CallableParamDefault::Required = parameter.default {
-            let declared = lifted.locals[table_position(destination)].ty.clone();
-            // A closure checked against a callable type whose input is `mut` takes that input as the borrow too.
-            let mutable = parameter.mutable || parameter_storage_type(&declared, true) == arguments[position];
-            let mut storage = parameter_storage_type(&declared, mutable);
-            if parameter.kind != IncanCallableParamKind::Normal
-                || parameter.native_owned
-                || parameter.input_access != IncanInputAccess::Inferred
-            {
-                storage = packed_input(
-                    declared,
-                    parameter.kind,
-                    parameter.mutable,
-                    parameter.native_owned,
-                    parameter.input_access,
-                )?;
-            }
-            let argument = plan_index(position) + 1;
-            let supplied = &arguments[position];
-            if parameter.kind == IncanCallableParamKind::Normal
-                && parameter.input_access == IncanInputAccess::Inferred
-                && !parameter.mutable
-                && parameter.ty.abi_v0_facts().ownership.is_trivially_copy()
-                && matches!(supplied, PlanType::ScalarRef(elements) if elements.as_slice() == std::slice::from_ref(&storage))
-            {
-                let source = Place {
-                    local: argument,
-                    projection: Projection::Deref(storage),
-                    span: span.clone(),
-                };
-                lifted.emit(plan_assign(
-                    plan_place(destination, span),
-                    RvalueKind::Use(read_place(source, false, span)),
-                    span,
-                ));
-            } else {
-                bind_closure_input(lifted, destination, argument, supplied, &storage, span)?;
-            }
-            position += 1;
-        } else {
-            // The supplied flag comes first, then the value it describes.
-            let value_type = arguments[position + 1].clone();
-            let flag_slot = plan_index(position) + 1;
-            bind_defaulted_parameter(module, lifted, parameter, destination, flag_slot, value_type, span)?;
-            position += 2;
-        }
-    }
-    Ok(())
 }
 
 /// Name a lifted function's arguments in order.
@@ -821,6 +782,7 @@ pub fn lifted_frame(
         instances: Vec::new(),
         type_parameters: builder.type_parameters.clone(),
         type_arguments: builder.type_arguments.clone(),
+        argument_model_bindings: std::sync::Arc::clone(&builder.argument_model_bindings),
         callable_type_arguments: Vec::new(),
         trait_environment: builder.trait_environment.clone(),
         function_pointer_locals: pointer_locals,
@@ -854,14 +816,20 @@ pub fn lifted_frame(
     lifted
 }
 
-/// Borrow a lifted frame while carrying only its runtime signatures and checked instantiations into the enclosing
-/// plan.
-pub fn adopt_lifted(builder: &mut Builder, lifted: &Builder) {
+/// Adopt a lifted frame's appended carrier slots, external references and scheduled callable work.
+pub fn adopt_lifted(builder: &mut Builder, lifted: &mut Builder) -> Result<(), String> {
+    if lifted.intrinsics.len() < builder.intrinsics.len() {
+        return Err("lifted frame withdrew existing carrier slots".into());
+    }
+    builder
+        .intrinsics
+        .extend(lifted.intrinsics.drain(builder.intrinsics.len()..));
     builder.externals.extend(lifted.externals.iter().cloned());
     merge_instance_requests(&mut builder.instances, &lifted.instances);
     builder
         .optional_adapters
         .extend(lifted.optional_adapters.iter().cloned());
+    Ok(())
 }
 
 /// Build a generator expression as legacy's lazy adapter chain over its eagerly evaluated first source.
@@ -1051,7 +1019,7 @@ fn lift_generator_step(
     for function in std::mem::take(&mut lifted.synthesized) {
         synthesize(builder, function);
     }
-    adopt_lifted(builder, &lifted);
+    adopt_lifted(builder, &mut lifted)?;
     Ok(Function::new(
         step.name.to_owned(),
         parameters,

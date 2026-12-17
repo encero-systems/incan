@@ -61,6 +61,11 @@ pub(super) fn build_module_seed_observed(
         fieldless_enum_declarations,
         value_enum_declarations,
     } = collect_declaration_skeletons(program, &module_identity, type_info);
+    let signature_docstrings = signature_reflection::source_docstrings(program, type_info);
+    nominal_declarations.extend(super::argument_models::argument_model_layouts(
+        type_info,
+        &signature_docstrings,
+    ));
     if let Some(contracts) = stored_callable_contracts {
         contracts.retain_field_storage(&mut nominal_declarations);
     }
@@ -91,7 +96,6 @@ pub(super) fn build_module_seed_observed(
     let published_methods = published_methods::collect(context);
     let runtime_type_conflicts = parameter_types::runtime_name_conflicts(context);
     let model_constants = model_constants::collect(program, type_info, &local_nominal_declarations);
-    let signature_docstrings = signature_reflection::source_docstrings(program, type_info);
     let lowering_facts = BodyIrLoweringFacts {
         stored_callable_contracts,
         model_constants: &model_constants,

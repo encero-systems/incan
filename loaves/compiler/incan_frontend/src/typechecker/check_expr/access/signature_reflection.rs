@@ -63,7 +63,7 @@ impl TypeChecker {
     }
 
     /// Read the checked function, adoption, or signature promised by the current binder.
-    fn reflected_signature(
+    pub(in crate::typechecker) fn reflected_signature(
         &mut self,
         expression: &Spanned<Expr>,
         receiver: &ResolvedType,

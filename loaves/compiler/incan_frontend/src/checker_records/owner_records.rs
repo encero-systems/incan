@@ -55,6 +55,14 @@ pub(super) fn checked_callable_record_outputs<'a>(
         dependencies: incan_semantics_core::dependencies::CheckedDependencyGraph::from_fact_stores([&facts]),
         stable_contexts: stable_dependency_contexts(&facts),
         identities_by_name,
+        projected_model_origins: checker
+            .type_info()
+            .declarations
+            .argument_model_layouts
+            .values()
+            .filter(|layout| layout.argument_model_signature.is_some())
+            .map(|layout| &layout.canonical.origin)
+            .collect(),
     };
     owners
         .into_iter()
@@ -70,6 +78,8 @@ struct OwnerRecordContext<'f> {
     stable_contexts:
         BTreeMap<incan_semantics_core::CanonicalSymbolId, incan_semantics_core::CanonicalStableDeclarationContext>,
     identities_by_name: BTreeMap<&'f str, BTreeSet<&'f incan_semantics_core::CanonicalSymbolId>>,
+    /// Generated layouts and their members share an authenticated origin without an independent source module.
+    projected_model_origins: BTreeSet<&'f incan_semantics_core::SymbolOrigin>,
 }
 
 impl OwnerRecordContext<'_> {
@@ -186,7 +196,10 @@ impl OwnerRecordContext<'_> {
             .into_iter()
             .flat_map(|owner| self.dependencies.direct_dependencies_from([owner.clone()]))
         {
-            if &dependency.target == canonical || !projectable_source_dependency(&dependency.target) {
+            if &dependency.target == canonical
+                || !projectable_source_dependency(&dependency.target)
+                || self.projected_model_origins.contains(&dependency.target.origin)
+            {
                 continue;
             }
             let (package, module_path) = match &dependency.target.origin {

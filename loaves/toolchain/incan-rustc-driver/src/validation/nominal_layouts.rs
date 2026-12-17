@@ -148,9 +148,10 @@ pub(super) fn validate_models(plan: &Plan, borrowed_aliases: &BorrowedAliasInven
     for declaration in &plan.models {
         span(&declaration.span)?;
         let tuple = declaration.fields.len() == 1 && declaration.fields[0].name == "0";
+        let argument_model = declaration.argument_model_presence.is_some();
         // A native Copy capability is verified against the linked type; no derives are synthesized on its alias.
         let derives_valid = if declaration.library_item.is_empty() {
-            valid_nominal_derives(&declaration.derives, tuple)
+            valid_nominal_derives(&declaration.derives, tuple, argument_model)
         } else {
             declaration.derives.is_empty() || declaration.derives == [derives::as_str(DeriveId::Copy)]
         };
@@ -162,6 +163,7 @@ pub(super) fn validate_models(plan: &Plan, borrowed_aliases: &BorrowedAliasInven
                 && !names.insert(crate::declarations::model_module_name(declaration)))
             || declaration.fields.len() != declaration.field_public.len()
             || !valid_serde_names(declaration, tuple)
+            || !valid_argument_model_presence(plan, declaration, tuple)
             || !derives_valid
             || !valid_library_item(&declaration.library_item)
             || (declaration.library_item.is_empty() && !declaration.library_type_arguments.is_empty())
@@ -241,6 +243,21 @@ pub(super) fn validate_models(plan: &Plan, borrowed_aliases: &BorrowedAliasInven
         }
     }
     Ok(())
+}
+
+/// Only an owned named model may carry key presence, and each omittable key needs a distinct outer Option.
+fn valid_argument_model_presence(plan: &Plan, model: &crate::plan::ModelDeclaration, tuple: bool) -> bool {
+    let Some(presence) = &model.argument_model_presence else {
+        return true;
+    };
+    !tuple
+        && model.library_item.is_empty()
+        && model.fields.len() == presence.len()
+        && model.fields.iter().zip(presence).all(|(field, omittable)| {
+            !omittable
+                || matches!(&field.ty, PlanType::Enum(owner, _)
+                    if enum_declaration(plan, *owner).is_some_and(|layout| layout.carrier == Carrier::Option))
+        })
 }
 
 /// Only a native layout keeps opaque field slots, each named once, within its fields and with a unit placeholder.

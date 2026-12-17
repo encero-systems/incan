@@ -22,12 +22,59 @@ sum! { ArgumentBinding {
     UnresolvedPositional = 0x34275abcabbf,
     Resolved = 0x5be3c2c8354e { arguments: 0xb192017da47f, defaulted_slots: 0xcca3dfdda803 },
     ResolvedDeclarationOrder = 0x3dc029d522aa { arguments: 0xb192017da47f, defaulted_slots: 0xcca3dfdda803 },
+    ForwardedModel = 0x23f0fc8581ac { source: 0x41cf6794ba42, target: 0x34a04005bcaf },
 } }
 
 sum! { ArgumentElement {
     One = 0x8b12507783d5 (arg0: 0xcc1d0de5a773),
     Named = 0x8605605ae026 { name: 0x82a3537ff0db, operand: 0x0b081d24f7f5 },
     Spread = 0xb11fb1f593a8 (arg0: 0xcc1d0de5a773),
+} }
+
+model! { ArgumentModelBinding {
+    binder: 0xb5e5dd909a23,
+    signature: 0x1a2fc26dc7ea,
+    descriptions: 0xa20a74965893,
+    derives: 0xa88fe6ec6115,
+} }
+
+model! { ArgumentModelInheritance {
+    binder: 0xb5e5dd909a23,
+    source: 0x41cf6794ba42,
+    wrapper: 0xa622b10ddc23,
+    derives: 0xa88fe6ec6115,
+} }
+
+sum! { ArgumentModelInput {
+    Closed = 0xc21ead0614e7 (arg0: 0xcc1d0de5a773),
+    Inherited = 0x345f2aab2bc2 (arg0: 0xcc1d0de5a773),
+} }
+
+model! { ArgumentModelSignature {
+    declaration: 0xabcd0ee1fc2c,
+    parameters: 0xf528212a496d,
+    result: 0xf6a214f7a5fc,
+} }
+
+sum! { ArgumentModelSource {
+    Binder = 0xa18a36d24749 (arg0: 0xcc1d0de5a773),
+    Signature = 0xf1a73e2204a1 (arg0: 0xcc1d0de5a773),
+} }
+
+model! { ArgumentModelWrapper {
+    declaration: 0xabcd0ee1fc2c,
+    result: 0xf6a214f7a5fc,
+    documentation: 0xcaf9f906b16a,
+} }
+
+model! { ArgumentParameterDocumentation {
+    name: 0x82a3537ff0db,
+    description: 0xc9046f7a37ad,
+} }
+
+model! { ArgumentParameterExpansion {
+    model: 0x9372c470eead,
+    source: 0x41cf6794ba42,
 } }
 
 sum! { AssertionKind {
@@ -88,7 +135,8 @@ model_with_omissions! { Body {
     runtime_requirements: 0x679751f43980,
     panic_facts: 0xd807d228f129,
     is_async: 0x4e13cb86ec33,
-} default [nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes] }
+    argument_expansion: 0xa9898fc5606e,
+} default [nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes, argument_model_bindings] }
 
 model_with_omissions! { BodyIrModule {
     decorated_bindings: 0x68a753a71d25,
@@ -285,6 +333,8 @@ model! { ClosureBody {
     capture_locals: 0xb60aecd27639,
     stmts: 0xbabf02d55ffe,
     result: 0xf6a214f7a5fc,
+    argument_expansion: 0xa9898fc5606e,
+    argument_presence: 0x328ca983ffb2,
 } }
 
 sum! { CompilerNodeKind {
@@ -727,6 +777,7 @@ model! { NamedCallableTarget {
     canonical: 0x0deeb8fa1dbb,
     receiver_type: 0x58e4421134ca,
     trait_arguments: 0xad8f795794aa,
+    argument_models: 0x482a21c1ec1f,
 } }
 
 model! { NativeCallableParameter {
@@ -797,6 +848,8 @@ model_with_omissions! { NominalDeclaration {
     named_type_identities: 0x1e61b087a864,
     type_parameters: 0xa1c4e8ba64bd,
     type_parameter_count: 0xe794f9dcef77,
+    argument_model_presence: 0x3cc59c825964,
+    argument_model_signature: 0x5d5802fc7e5c,
 } default [linked_layout_witness, owned_callable_fields] }
 
 model! { NominalPatternTarget {
@@ -852,6 +905,14 @@ sum! { PanicReason {
     HelperMayPanic = 0x723f9ac4ffe2 (arg0: 0xcc1d0de5a773),
 } }
 
+sum! { ParamKind {
+    Normal = 0xa7248eeb45eb,
+    RestPositional = 0xede421e168fb,
+    RestKeyword = 0xffad05374421,
+    PositionalOnly = 0x2a3cdf89a827,
+    KeywordOnly = 0xb1e22079bb0c,
+} }
+
 sum! { Pattern {
     Wildcard = 0xd073b0d3cb4c,
     Var = 0x60529803e0f9 (arg0: 0xcc1d0de5a773),
@@ -902,6 +963,11 @@ model! { PrimitiveTraitAdapter {
     payload_field: 0x911e80a2d76f,
     decode_slot: 0xe4e882d27a32,
     decoded_value: 0xd56e2b5c6324,
+} }
+
+model! { ProjectedCallableParameter {
+    parameter: 0x6390361dfdff,
+    role: 0x4b168d88dc87,
 } }
 
 model! { ProviderActivation {

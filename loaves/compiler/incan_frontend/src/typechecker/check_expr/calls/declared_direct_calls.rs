@@ -9,6 +9,84 @@ use super::{
 use crate::typechecker::undetermined_type_params::{OpenConstruction, written_arguments, written_expression};
 
 impl TypeChecker {
+    /// Construct a closed argument model through ordinary named model field binding.
+    pub(in crate::typechecker::check_expr) fn check_argument_model_construction(
+        &mut self,
+        callee: &Spanned<Expr>,
+        args: &[CallArg],
+        span: Span,
+    ) -> Option<ResolvedType> {
+        match &callee.node {
+            Expr::Ident(name) => {
+                let alias = self.type_aliases.get(name)?;
+                Self::argument_model_callable(&alias.target)?;
+            }
+            Expr::Index(base, _) => {
+                let Expr::Ident(name) = &base.node else { return None };
+                if self.callable_type_operation(name)? != stdlib::signature::Operation::Arguments {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let receiver = self.check_type_receiver_expr(callee);
+        let callable = Self::argument_model_callable(&receiver)?;
+        self.retain_closed_argument_model(&receiver, callee.span);
+        let Some(layout) = self.type_info.declarations.argument_model_layouts.get(&receiver) else {
+            self.check_call_args(args);
+            self.errors.push(crate::diagnostics::CompileError::type_error(
+                "Constructing an argument model requires a resolved callable layout".to_owned(),
+                callee.span,
+            ));
+            return Some(ResolvedType::Unknown);
+        };
+        let owner = layout.canonical.clone();
+        let field_order = layout.fields.clone();
+        let layout_identities = layout.field_identities.clone();
+        let signature = self.projected_callable_signature(callable)?;
+        let ResolvedType::Function(parameters, _) = signature.as_ref() else {
+            return None;
+        };
+        let fields = field_order
+            .iter()
+            .zip(parameters)
+            .zip(layout_identities)
+            .map(|((name, parameter), identity)| {
+                (
+                    name.clone(),
+                    FieldInfo {
+                        identity: Some(identity),
+                        record_identity: incan_semantics_core::record_identity::record_member_identity(name).to_vec(),
+                        record_canonical: true,
+                        renamed_from: Vec::new(),
+                        renamed_from_lifecycle: None,
+                        default_is_empty: false,
+                        ty: Self::argument_model_field_type(parameter),
+                        surface_type_name: None,
+                        visibility: crate::ast::Visibility::Public,
+                        is_type_private: false,
+                        owner: Some(owner.declaration_name.clone()),
+                        has_default: parameter.has_default,
+                        alias: None,
+                        description: None,
+                        made_private: None,
+                    },
+                )
+            })
+            .collect();
+
+        self.type_info.record_resolved_identity(callee.span, owner.clone());
+        self.check_model_or_class_constructor_call(
+            &owner.declaration_name,
+            "ArgumentsOf",
+            &fields,
+            &field_order,
+            args,
+            span,
+        );
+        Some(receiver)
+    }
+
     /// Check construction hooks and surface constructors before contextual nominal construction.
     pub(super) fn check_declared_type_direct_call(
         &mut self,
@@ -478,6 +556,16 @@ impl TypeChecker {
             return result;
         }
         let callee_ty = self.check_expr(callee);
+        if let Some(callable) = Self::argument_model_callable(&callee_ty)
+            && self.active_type_param_name(callable).is_some()
+        {
+            self.check_call_args(args);
+            self.errors.push(crate::diagnostics::CompileError::type_error(
+                "Constructing an argument model requires a resolved callable layout".to_owned(),
+                callee.span,
+            ));
+            return ResolvedType::Unknown;
+        }
         if let Some(never) = Self::never_after_operands([&callee_ty]) {
             self.check_call_args(args);
             return never;

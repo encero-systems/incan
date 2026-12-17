@@ -215,6 +215,9 @@ pub fn ordered_slot_operands(
         return Err("invalid Body IR argument input access count".into());
     }
     match binding {
+        ArgumentBinding::ForwardedModel { source, target } => {
+            crate::argument_models::forwarded_operands(builder, source, target, elements, types, span, policy)
+        }
         ArgumentBinding::Resolved {
             arguments,
             defaulted_slots,

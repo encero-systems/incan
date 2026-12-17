@@ -334,7 +334,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let saved_input_body = std::mem::replace(&mut self.input_body, checked_body);
         let result = match self.input_body {
             Err(reason) => self.unsupported_operand(reason.into(), closure_scope, hir_span_value, &mut body_stmts),
-            Ok(_) => self.lower_expr_to_operand(body_expr, closure_scope, &mut body_stmts),
+            Ok(_) => self.lower_closure_result(body_expr, closure_scope, &mut body_stmts),
         };
         self.input_body = saved_input_body;
         self.restore_local_bindings(saved_bindings);
@@ -343,7 +343,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
         let takes_zip =
             consumes_zip_environment(&mut captured_operands, &capture_locals, &mut body_stmts, &result, out);
+        let argument_expansion = match self.type_info.expr_type(expr_span) {
+            Some(crate::symbols::ResolvedType::Function(parameters, _))
+                if matches!(body_expr.node, ast::Expr::ForwardingSuite(_)) =>
+            {
+                let locals: Vec<_> = closure_params.iter().map(|parameter| parameter.local).collect();
+                super::argument_models::parameter_expansion(self.type_info, parameters, &locals, &self.type_parameters)
+            }
+            _ => None,
+        };
         let closure_body = bir::ClosureBody {
+            argument_presence: false,
+            argument_expansion,
             native_storage: self.type_info.rust.closure_storage.get(&expr_span).cloned(),
             original_callable: None,
             function_item: false,
@@ -364,6 +375,22 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             hir_span_value,
             out,
         )
+    }
+
+    /// Lower either an expression or a forwarding suite using the same lexical capture frame.
+    fn lower_closure_result(
+        &mut self,
+        body: &ast::Spanned<ast::Expr>,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let ast::Expr::ForwardingSuite(suite) = &body.node else {
+            return self.lower_expr_to_operand(body, scope, out);
+        };
+        let outer_view = self.returned_view.take();
+        self.lower_block_into(&suite.body, scope, out);
+        self.returned_view = outer_view;
+        bir::Operand::Constant(bir::Constant::Unit)
     }
 
     /// Resolve one free name to the enclosing place and checked ownership fact the closure captures.

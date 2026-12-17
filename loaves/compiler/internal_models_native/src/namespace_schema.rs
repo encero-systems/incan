@@ -48,7 +48,7 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
 
 /// Return every shape description of the checked namespace closure, in generated alphabetical order.
 pub fn namespace_descriptions() -> Vec<Description> {
-    namespace_descriptions_for_signature(true, true, true, true)
+    namespace_descriptions_for_signature(true, true, true, true, true)
 }
 
 /// Select extended descriptions only for namespaces that publish their additional facts.
@@ -57,6 +57,7 @@ pub(crate) fn namespace_descriptions_for_signature(
     method_reads: bool,
     result_dependencies: bool,
     check_known_scalars: bool,
+    argument_models: bool,
 ) -> Vec<Description> {
     vec![
         shape_access_mode(),
@@ -147,13 +148,24 @@ pub(crate) fn namespace_descriptions_for_signature(
         shape_type_alias_export(),
         shape_type_bound_export(),
         shape_type_component(),
-        shape_type_param_export(),
+        shape_type_param_export(argument_models),
         shape_type_ref(rich),
     ]
 }
 
 /// The namespace dictionary slot for the ordered bounds of a constrained primitive.
 pub(crate) const NEWTYPE_CONSTRAINT_KEY_DESCRIPTION: usize = 58;
+
+/// Selector of a checked generic parameter's separate argument-model requirement.
+pub(crate) const ARGUMENT_MODEL_BOUNDS: u64 = 0xedcb540db73c;
+
+/// The shared namespace and callable dictionaries' position for a checked type-parameter description.
+pub(crate) const TYPE_PARAM_DESCRIPTION: usize = 88;
+
+/// Admit the optional argument-model requirement beside the original type-parameter description.
+pub(crate) fn argument_model_bounds_description() -> Description {
+    shape_type_param_export(true)
+}
 
 /// Canonical bound keys that also require checking known scalar values at conversion.
 pub(crate) const CHECKED_SCALAR_KEYS: [(&[u8], &str); 4] = [

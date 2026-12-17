@@ -27,10 +27,13 @@ impl BodyBuilder<'_, '_> {
             .resolved_identity(expression.span)
             .filter(|identity| identity.kind == SemanticSourceTargetKind::Method)
             .cloned()?;
-        let ty = selected.undecorated.as_ref().map_or_else(
+        let mut ty = selected.undecorated.as_ref().map_or_else(
             || self.resolve_ty(expression.span),
             |original| self.checked_type(original),
         );
+        if selected.argument_presence && matches!(&ty, IncanType::Function { .. }) {
+            ty = incan_semantics_core::generic(incan_semantics_core::OWNED_CALLABLE_STORAGE.to_owned(), vec![ty]);
+        }
         let IncanType::Function { params, return_type } = ty.callable_view_signature() else {
             return None;
         };
@@ -143,6 +146,8 @@ impl BodyBuilder<'_, '_> {
                 params: parameters,
                 captured_operands: vec![captured],
                 body: Box::new(bir::ClosureBody {
+                    argument_presence: selected.argument_presence,
+                    argument_expansion: None,
                     native_storage: None,
                     original_callable: None,
                     function_item: false,
@@ -176,6 +181,7 @@ impl BodyBuilder<'_, '_> {
                 == Some(self.module_identity))
             .then(|| CompilerNodeId::declaration_at(self.module_identity, identity.declaration_span));
             let target = bir::NamedCallableTarget {
+                argument_models: Vec::new(),
                 name: identity.declaration_name.clone(),
                 direct_call_id,
                 builtin: None,

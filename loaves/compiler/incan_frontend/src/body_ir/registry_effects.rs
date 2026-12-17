@@ -472,6 +472,7 @@ pub(super) fn subject(
     let ty = builder.resolve_ty(expression.span);
     Some(builder.push_call_temp(
         bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+            argument_models: Vec::new(),
             name: identity.declaration_name.clone(),
             direct_call_id: None,
             builtin: None,

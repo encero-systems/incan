@@ -585,23 +585,36 @@ impl Formatter {
                     self.writer.write(", ");
                 }
                 self.writer.write(&param.name);
-                if !param.bounds.is_empty() {
-                    self.writer.write(" with ");
-                    if param.bounds.len() == 1 {
-                        self.format_trait_bound(&param.bounds[0]);
-                    } else {
-                        self.writer.write("(");
-                        for (j, bound) in param.bounds.iter().enumerate() {
-                            if j > 0 {
-                                self.writer.write(", ");
-                            }
-                            self.format_trait_bound(bound);
-                        }
-                        self.writer.write(")");
-                    }
-                }
+                self.format_type_param_bounds(&param.bounds);
+            }
+            let projected = params.iter().flat_map(|param| &param.projected_bounds);
+            for (index, obligation) in projected.enumerate() {
+                self.writer.write(if index == 0 { " where " } else { ", " });
+                self.format_type(&obligation.target.node);
+                self.format_type_param_bounds(&obligation.bounds);
             }
             self.writer.write("]");
+        }
+    }
+
+    /// Write one `with` clause for either a binder or a type operation over a binder.
+    fn format_type_param_bounds(&mut self, bounds: &[TraitBound]) {
+        match bounds {
+            [] => {}
+            [bound] => {
+                self.writer.write(" with ");
+                self.format_trait_bound(bound);
+            }
+            bounds => {
+                self.writer.write(" with (");
+                for (index, bound) in bounds.iter().enumerate() {
+                    if index > 0 {
+                        self.writer.write(", ");
+                    }
+                    self.format_trait_bound(bound);
+                }
+                self.writer.write(")");
+            }
         }
     }
 

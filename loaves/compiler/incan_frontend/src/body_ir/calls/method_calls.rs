@@ -77,6 +77,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(value) = self.lower_signature_reflection(span, scope, out) {
             return value;
         }
+        if matches!(args, [ast::CallArg::KeywordUnpack(_)])
+            && self.type_info.expressions.argument_model_members.contains_key(&span)
+        {
+            let callee = ast::Spanned::new(ast::Expr::Field(Box::new(recv.clone()), name.to_owned()), span);
+            if let Some(value) = self.lower_argument_model_call(&callee, args, span, scope, out) {
+                return value;
+            }
+        }
         let call = CallLoweringSite {
             type_args,
             args,
@@ -444,7 +452,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     .map(|params| params.iter().map(DeclaredSlot::from_checked_param).collect())
             })
             .or_else(|| {
-                retained_binding.map(|binding| binding.params.iter().map(DeclaredSlot::from_checked_param).collect())
+                let parameters = &retained_binding?.params;
+                let invocation = if crate::typechecker::TypeChecker::forwarding_parameter_source(parameters).is_some() {
+                    self.type_info.call_site_callable_params(span)?
+                } else {
+                    parameters
+                };
+                Some(invocation.iter().map(DeclaredSlot::from_checked_param).collect())
             })
             .or_else(|| native_member.as_ref().map(|_| Vec::new()));
         let retained_method = self.retained_alias_method(recv, name, type_args, args, span);
@@ -849,6 +863,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let ty = self.resolve_ty(span);
         self.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+                argument_models: Vec::new(),
                 receiver_type,
                 trait_arguments: self
                     .checked_trait_arguments(self.type_info.resolved_method_call(span).map(|call| &call.dispatch)),

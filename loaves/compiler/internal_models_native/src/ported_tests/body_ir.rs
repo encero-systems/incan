@@ -103,6 +103,7 @@ fn nominal(
         owned_callable_fields: Vec::new(),
         field_public: vec![false],
         field_aliases: vec![None],
+        argument_model_presence: Vec::new(),
         reflection_fields: None,
         reflection_metadata: None,
         comparison_equality: None,

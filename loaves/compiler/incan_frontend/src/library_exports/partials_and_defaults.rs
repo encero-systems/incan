@@ -2,9 +2,9 @@
 
 use super::{
     CheckedParamDefault, CheckedParamDefaultArg, CheckedParamDefaultCallSignature, CheckedPartialExport,
-    CheckedPartialPreset, CheckedPartialTargetKind, CheckedPresetValue, CheckedTypeParam, DefaultPathContext,
-    DictEntry, Expr, ListEntry, Literal, PartialDecl, PartialProjectionTargetKind, ResolvedType, Spanned, SymbolKind,
-    TypeChecker, TypeInfo, UnaryOp, VariableInfo, map_type_bound_infos,
+    CheckedPartialPreset, CheckedPartialTargetKind, CheckedPresetValue, DefaultPathContext, DictEntry, Expr, ListEntry,
+    Literal, PartialDecl, PartialProjectionTargetKind, ResolvedType, Spanned, SymbolKind, TypeChecker, TypeInfo,
+    UnaryOp, VariableInfo,
 };
 
 /// Build checked export metadata for a public partial callable preset.
@@ -40,17 +40,10 @@ pub(super) fn checked_partial_export(partial: &PartialDecl, checker: &TypeChecke
             |projection| checked_partial_target_kind_from_projection(projection.target_kind),
         ),
         presets,
-        type_params: info
-            .type_params
-            .iter()
-            .map(|name| CheckedTypeParam {
-                name: name.clone(),
-                bounds: info
-                    .type_param_bound_details
-                    .get(name)
-                    .map_or_else(Vec::new, |bounds| map_type_bound_infos(bounds)),
-            })
-            .collect(),
+        type_params: super::declaration_exports::checked_callable_type_params(
+            &info.type_params,
+            &info.type_param_bound_details,
+        ),
         params: info.params.clone(),
         return_type: info.return_type.clone(),
         is_async: info.is_async,

@@ -41,7 +41,8 @@ use crate::statements::is_nominal_type;
 use crate::string_conversion::string_conversion_callee;
 use crate::traits::{close_trait_dispatch_arguments, instantiate_type, instantiated_for_adoption, is_lazy_method_body};
 use crate::type_parameters::{
-    indexed_associated_type_arguments, instantiate, request_instance, request_instance_with_defaults, substitute,
+    indexed_associated_type_arguments, instantiate_with_argument_models, request_instance, request_projected_instance,
+    substitute,
 };
 use crate::validated_constructors::lower_validated_constructor;
 use crate::value_enum_methods::{lower_value_enum_from_value, lower_value_enum_ordinal_encoding};
@@ -83,7 +84,8 @@ fn close_type_arguments(builder: &Builder, arguments: &[IncanType]) -> Result<Ve
     retained
         .iter()
         .map(|argument| {
-            substitute(argument, &builder.type_parameters, &builder.type_arguments)
+            let projected = crate::argument_models::close_projected_type(argument, &builder.argument_model_bindings)?;
+            substitute(&projected, &builder.type_parameters, &builder.type_arguments)
                 .map_err(|reason| format!("{reason} in checked call arguments of {}", builder.name))
         })
         .collect()
@@ -223,13 +225,39 @@ fn lower_type_parameter_call(
     static_receiver_owner(builder, module, target)?;
     let mut closed = indexed_associated_type_arguments(builder.constructors(), target.receiver_type.as_ref(), &[])?;
     closed.extend(close_type_arguments(builder, &target.type_args)?);
-    let typed_body = instantiate(body, &closed, &[])?;
-    let owned = owned_callable_slots(builder, body, &typed_body, arguments, &target.binding, 0, &mut closed)?;
+    let models = crate::argument_models::close_argument_model_inputs(builder, &target.argument_models)?;
+    let typed_body = instantiate_with_argument_models(body, &closed, &[], std::sync::Arc::clone(&models))?;
+    let mut owned = owned_callable_slots(builder, body, &typed_body, arguments, &target.binding, 0, &mut closed)?;
+    for (index, parameter) in body.params.iter().enumerate() {
+        let IncanType::TypeVar(binder) = &parameter.ty else {
+            continue;
+        };
+        let Some(model) = models.iter().find(|model| model.binder == *binder) else {
+            continue;
+        };
+        let Some(argument) = body.type_parameters.iter().position(|name| name == binder) else {
+            continue;
+        };
+        if matches!(closed[argument].callable_view_signature(), IncanType::Function { .. })
+            && model.signature.parameters.iter().any(|slot| slot.parameter.has_default)
+        {
+            let slot = plan_index(index);
+            if !owned.contains(&slot) {
+                owned.push(slot);
+            }
+        }
+    }
+    if !models.is_empty() {
+        owned.sort_unstable();
+    }
     let mut concrete_body = if owned.is_empty() {
         typed_body
     } else {
-        instantiate(body, &closed, &owned)?
+        instantiate_with_argument_models(body, &closed, &owned, std::sync::Arc::clone(&models))?
     };
+    if !models.is_empty() {
+        crate::options::retain_projected_call_carriers(module, builder, &concrete_body)?;
+    }
     let callable_defaults = named_default_suppliers(module, builder, body, arguments, &target.binding)?;
     name_default_instance(&mut concrete_body, &callable_defaults)?;
     if let Some(path) = body
@@ -253,7 +281,15 @@ fn lower_type_parameter_call(
             span,
         );
     }
-    request_instance_with_defaults(&mut builder.instances, body, closed, owned, false, callable_defaults);
+    request_projected_instance(
+        &mut builder.instances,
+        body,
+        closed,
+        owned,
+        false,
+        callable_defaults,
+        models,
+    );
     lower_local_call(module, builder, target, &concrete_body, arguments, destination, span)
 }
 

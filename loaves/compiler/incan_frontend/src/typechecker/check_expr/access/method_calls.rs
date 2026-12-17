@@ -667,6 +667,22 @@ impl TypeChecker {
             expected_return_ty,
         } = call;
         self.type_info.traits.inferred_method_identities.remove(&span);
+        if subscript.is_none()
+            && let Some(source) = self.forwarded_argument_model(args)
+        {
+            let target = self.check_field(base, method, span, None);
+            let result = self.check_forwarded_argument_call(&source, &target, type_args, span);
+            if self
+                .type_info
+                .call_site_callable_params(span)
+                .is_some_and(|parameters| parameters.iter().any(|parameter| parameter.has_default))
+                && let Some(method) = self.type_info.expressions.bound_method_values.get_mut(&span)
+            {
+                method.argument_presence = true;
+            }
+            self.type_info.expressions.argument_model_members.insert(span, target);
+            return result;
+        }
 
         // ---- Receiver and declaration-selected forms ----
         if let Some(result) = self.check_compiler_known_method_call(&call) {

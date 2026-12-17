@@ -38,6 +38,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         span: ast::Span,
         owner: &CanonicalSymbolId,
     ) -> Option<IncanType> {
+        if let Some(ty) = self.type_info.expr_type(receiver.span)
+            && crate::typechecker::TypeChecker::argument_model_callable(ty).is_some()
+        {
+            return Some(self.checked_type(ty));
+        }
         if let Some(ty) = self.static_receiver_type(receiver, span) {
             return (self.type_info.resolved_identity(receiver.span) == Some(owner)).then_some(ty);
         }
@@ -47,6 +52,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             _ => return None,
         };
         (parameter_types::retained_nominal_identity(name, self.type_info) == Some(owner)).then_some(ty)
+    }
+
+    /// A projected type is checked before it has an independent runtime declaration binding.
+    fn metadata_static_receiver(&self, receiver: &ast::Spanned<ast::Expr>, span: ast::Span) -> bool {
+        matches!(
+            self.type_info.ident_kind(receiver.span),
+            Some(crate::typechecker::IdentKind::TypeName)
+        ) || self.static_receiver_type(receiver, span).is_some()
     }
 
     /// Emit a generated class name or field table, keeping type receivers pure through generic closure and evaluating
@@ -69,7 +82,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             _ => return None,
         };
         let target = self.checked_type_metadata_target(receiver, span, operation)?;
-        if self.static_receiver_type(receiver, span).is_none() {
+        if !self.metadata_static_receiver(receiver, span) {
             self.lower_expr_to_operand(receiver, scope, out);
         }
         Some(self.push_call_temp(
@@ -105,7 +118,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return None;
         }
         let target = self.checked_type_metadata_target(receiver, table.span, bir::TypeMetadataOperation::FieldCount)?;
-        if self.static_receiver_type(receiver, table.span).is_none() {
+        if !self.metadata_static_receiver(receiver, table.span) {
             self.lower_expr_to_operand(receiver, scope, out);
         }
         Some(self.push_call_temp(

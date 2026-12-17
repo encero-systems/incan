@@ -130,6 +130,12 @@ impl BodyIrModule {
         if !Self::nominal_trait_adoptions_are_well_formed(declaration) {
             return false;
         }
+        if let Some(signature) = &declaration.argument_model_signature {
+            return Self::argument_model_layout_matches(declaration, signature);
+        }
+        if !declaration.argument_model_presence.is_empty() {
+            return false;
+        }
         if !Self::nominal_reflection_metadata_matches_fields(declaration) {
             return false;
         }
@@ -234,6 +240,30 @@ impl BodyIrModule {
                             || parent.is_some_and(|parent| parent.field_identities.get(index) == Some(identity)))
                         && identity.declaration_name == *name
                 })
+    }
+
+    /// Validate a generated nominal against the checked source supplying its storage and its reflected fields.
+    fn argument_model_layout_matches(
+        declaration: &NominalDeclaration,
+        signature: &crate::body_ir::ArgumentModelSignature,
+    ) -> bool {
+        let descriptions = declaration
+            .reflection_metadata
+            .as_ref()
+            .map(|metadata| {
+                metadata
+                    .iter()
+                    .map(|field| field.description.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        signature
+            .nominal(
+                std::sync::Arc::clone(&declaration.named_type_identities),
+                &descriptions,
+                declaration.derives.clone(),
+            )
+            .is_ok_and(|expected| &expected == declaration)
     }
 
     /// Whether a newtype retains its own public `0` field, without field aliases, field defaults or inheritance.

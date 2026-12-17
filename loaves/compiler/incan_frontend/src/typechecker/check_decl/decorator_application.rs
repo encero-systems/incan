@@ -568,7 +568,27 @@ impl TypeChecker {
                 .generic_identity_decorator_applications
                 .insert(span);
         }
-        let result_ty = substitute_resolved_type(ret, &type_bindings);
+        let mut retained_callable = None;
+        let result_ty = if let [parameter] = params.as_slice()
+            && let ResolvedType::Named(binder) | ResolvedType::TypeVar(binder) = &parameter.ty
+            && crate::typechecker::signature_projections::demands_argument_projection(ret, binder)
+            && let Some(supply) = type_bindings.get(binder)
+        {
+            let original = self
+                .symbols
+                .lookup(binding_name)
+                .and_then(|id| self.symbols.identity_of(id))
+                .cloned();
+            self.retain_argument_model_signature(binder, supply, original.as_ref(), &[], span);
+            let result = self.close_argument_model_result(ret, &type_bindings, span);
+            retained_callable = Some(ResolvedType::Function(
+                Self::substitute_callable_params(params, &type_bindings),
+                Box::new(result.clone()),
+            ));
+            result
+        } else {
+            substitute_resolved_type(ret, &type_bindings)
+        };
         let result_signature = result_ty.stored_callable_signature().unwrap_or(&result_ty);
         if !matches!(result_signature, ResolvedType::Function(_, _) | ResolvedType::Unknown) {
             self.errors.push(errors::decorator_result_not_callable(display, span));
@@ -577,7 +597,7 @@ impl TypeChecker {
         self.type_info.declarations.body_ir_decorator_applications.insert(
             key,
             BodyIrDecoratorApplication {
-                callable_type: callable_ty,
+                callable_type: retained_callable.unwrap_or(callable_ty),
                 type_bindings,
                 factory_type_args,
             },

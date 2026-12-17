@@ -144,6 +144,7 @@ def describe_argument_binding() -> Description:
         variant_schema(b"\x34\x27\x5a\xbc\xab\xbf", "UnresolvedPositional", []),
         variant_schema(b"\x5b\xe3\xc2\xc8\x35\x4e", "Resolved", [ModelField(identity=b"\xb1\x92\x01\x7d\xa4\x7f", name="arguments", storage="list<record@9bbdbaf0a025>", canonical=true), ModelField(identity=b"\xcc\xa3\xdf\xdd\xa8\x03", name="defaulted_slots", storage="list<u64>", canonical=true)]),
         variant_schema(b"\x3d\xc0\x29\xd5\x22\xaa", "ResolvedDeclarationOrder", [ModelField(identity=b"\xb1\x92\x01\x7d\xa4\x7f", name="arguments", storage="list<record@9bbdbaf0a025>", canonical=true), ModelField(identity=b"\xcc\xa3\xdf\xdd\xa8\x03", name="defaulted_slots", storage="list<u64>", canonical=true)]),
+        variant_schema(b"\x23\xf0\xfc\x85\x81\xac", "ForwardedModel", [ModelField(identity=b"\x41\xcf\x67\x94\xba\x42", name="source", storage="enum@9d84cd655994", canonical=true), ModelField(identity=b"\x34\xa0\x40\x05\xbc\xaf", name="target", storage="enum@9d84cd655994", canonical=true)]),
     ])
 
 def describe_argument_element() -> Description:
@@ -220,6 +221,7 @@ def describe_body() -> Description:
         ModelField(identity=b"\x67\x97\x51\xf4\x39\x80", name="runtime_requirements", storage="list<enum@97274300c903>", canonical=true),
         ModelField(identity=b"\xd8\x07\xd2\x28\xf1\x29", name="panic_facts", storage="list<record@55db15398566>", canonical=true),
         ModelField(identity=b"\x4e\x13\xcb\x86\xec\x33", name="is_async", storage="boolean", canonical=true),
+        ModelField(identity=b"\xa9\x89\x8f\xc5\x60\x6e", name="argument_expansion", storage="option<record@b3627bbb84ae>", canonical=true),
     ])
 
 def describe_bound_argument() -> Description:
@@ -415,6 +417,8 @@ def describe_closure_body() -> Description:
         ModelField(identity=b"\xb6\x0a\xec\xd2\x76\x39", name="capture_locals", storage="list<record@41bbcf7a3323>", canonical=true),
         ModelField(identity=b"\xba\xbf\x02\xd5\x5f\xfe", name="stmts", storage="list<record@b17cd373d0cc>", canonical=true),
         ModelField(identity=b"\xf6\xa2\x14\xf7\xa5\xfc", name="result", storage="enum@ff6ff3cd7413", canonical=true),
+        ModelField(identity=b"\xa9\x89\x8f\xc5\x60\x6e", name="argument_expansion", storage="option<record@b3627bbb84ae>", canonical=true),
+        ModelField(identity=b"\x32\x8c\xa9\x83\xff\xb2", name="argument_presence", storage="boolean", canonical=true),
     ])
 
 def describe_compiler_node_id() -> Description:
@@ -854,6 +858,10 @@ def describe_named_callable_target() -> Description:
             name="trait_arguments",
             storage="option<list<enum@b0e0f36c4c22>>",
             canonical=true,
+        ),
+        ModelField(
+            identity=b"\x48\x2a\x21\xc1\xec\x1f", name="argument_models",
+            storage="list<enum@a1bd10ae4837>", canonical=true,
         ),
     ])
 

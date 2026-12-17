@@ -12,6 +12,7 @@ use crate::api_metadata::{ApiDocstring, function_docstring, parse_docstring};
 use crate::symbols::ResolvedType;
 use crate::typechecker::TypeCheckInfo;
 use crate::typechecker::canonical_nodes::nominal_methods;
+use crate::typechecker::signature_projections::CheckedArgumentModelSource;
 use crate::typechecker::signature_reflection::{
     CheckedSignatureReflection, ReflectedDocumentation, ReflectedParameter, ReflectedType,
 };
@@ -28,7 +29,19 @@ pub(super) fn source_docstrings(program: &ast::Program, facts: &TypeCheckInfo) -
         .expressions
         .signature_reflections
         .values()
-        .filter_map(|signature| match &signature.doc {
+        .map(|signature| &signature.doc)
+        .chain(
+            facts
+                .declarations
+                .argument_model_calls
+                .values()
+                .flatten()
+                .filter_map(|model| match &model.source {
+                    CheckedArgumentModelSource::Closed { doc, .. } => Some(doc),
+                    CheckedArgumentModelSource::Inherited { .. } => None,
+                }),
+        )
+        .filter_map(|doc| match doc {
             ReflectedDocumentation::Source(identity) => Some(identity),
             _ => None,
         })

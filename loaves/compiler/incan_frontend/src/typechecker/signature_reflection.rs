@@ -12,6 +12,10 @@ use crate::resolved_type_subst::map_resolved_type_leaves;
 use crate::symbols::ResolvedType;
 use crate::typechecker::{TypeCheckInfo, TypeChecker};
 
+#[cfg(test)]
+#[path = "signature_projection_tests.rs"]
+mod projection_tests;
+
 /// One requested signature projection. The typechecker selects the callable before formatting these fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CheckedSignatureReflection {
@@ -70,6 +74,18 @@ impl TypeCheckInfo {
             .signature_reflections
             .values()
             .filter_map(|signature| signature.published_read.as_ref())
+            .chain(
+                self.declarations
+                    .argument_model_calls
+                    .values()
+                    .flatten()
+                    .filter_map(|model| match &model.source {
+                        super::signature_projections::CheckedArgumentModelSource::Closed { published_read, .. } => {
+                            published_read.as_ref()
+                        }
+                        super::signature_projections::CheckedArgumentModelSource::Inherited { .. } => None,
+                    }),
+            )
     }
 
     /// Render a checked type for both editor and reflected callable descriptions.

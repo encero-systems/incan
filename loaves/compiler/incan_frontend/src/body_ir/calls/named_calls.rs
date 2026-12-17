@@ -37,6 +37,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if let Some(value) = self.lower_argument_model_call(callee, args, span, scope, out) {
+            return value;
+        }
         if let Some(attributes) = self.lower_restriction_arguments(args, span, scope, out) {
             return self.push_call_temp(
                 bir::Callee::Helper(bir::HelperOp::BuildRestriction),
@@ -169,6 +172,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let (type_args, args, span, scope) = (call.type_args, call.args, call.span, call.scope);
         if let Some(value) = self.lower_diverging_error_helper(callee, type_args, args, span, scope, out) {
             return Some(value);
+        }
+        if let Some(ty) = self.type_info.expr_type(callee.span)
+            && let Some(declaration) = self.type_info.declarations.argument_model_layouts.get(ty)
+            && self.type_info.resolved_identity(callee.span) == Some(&declaration.canonical)
+        {
+            let name = declaration.name.clone();
+            return Some(self.lower_nominal_construction(&name, args, span, callee.span, scope, out));
         }
         if let Some(owner) = self.type_info.body_ir_native_constructor_identity(span)
             && incan_semantics_core::body_ir::native_nominal_item(owner)
@@ -696,8 +706,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         // The checked expression type is the eventual output for immediately awaited source calls. Body IR
         // represents construction and awaiting separately, so their intervening local must own the future.
         let checked_return = self.resolve_ty(span);
-        // A published signature may refine an open carrier, but it cannot override a checked provenance refusal.
-        let returned = if matches!(checked_return, IncanType::Unsupported(_)) {
+        let argument_models = self.checked_argument_models(span);
+        // The projection retains its precise model identity from the caller's checked instantiation. An imported
+        // generic declaration's result still refers to its own type binder.
+        let returned = if !argument_models.is_empty() || matches!(checked_return, IncanType::Unsupported(_)) {
             checked_return
         } else {
             bound
@@ -717,6 +729,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             returned
         };
         let target = bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+            argument_models,
             receiver_type: self.checked_nominal_factory_owner(callee_span, span),
             trait_arguments: None,
             name: bound.name,

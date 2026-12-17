@@ -545,6 +545,8 @@ const RENDERING_BODY_CASES: &[MutRow<Body, String>] = &[
                                 false,
                             )],
                             body: Box::new(ClosureBody {
+                                argument_presence: false,
+                                argument_expansion: None,
                                 native_storage: None,
                                 original_callable: None,
                                 function_item: false,

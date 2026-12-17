@@ -13,6 +13,12 @@ pub(super) fn parameter_storage_type(ty: IncanType, kind: ast::ParamKind) -> Inc
             base: "List".to_string(),
             args: vec![ty],
         },
+        ast::ParamKind::RestKeyword
+            if matches!(&ty, IncanType::Generic { base, .. }
+                if base == incan_lang::lang::callables::ARGUMENTS_PROJECTION) =>
+        {
+            ty
+        }
         ast::ParamKind::RestKeyword => IncanType::Generic {
             base: "Dict".to_string(),
             args: vec![IncanType::Primitive(IncanPrimitiveType::Str), ty],

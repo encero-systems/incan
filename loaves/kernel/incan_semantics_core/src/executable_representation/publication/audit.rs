@@ -7,7 +7,11 @@ use super::{
     PublicationAudit, Rvalue, Statement, StatementKind, SymbolOrigin, TryErrorRouting, binder_belongs_to,
     declaration_id, generic_metadata_belongs_to, is_well_formed_source_binding,
 };
-use crate::{CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, body_ir::ConstructorTarget};
+use crate::{
+    CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace,
+    body_ir::{ArgumentBinding, ArgumentModelInput, ArgumentModelSignature, ArgumentModelSource, ConstructorTarget},
+};
+use incan_lang::lang::callables;
 
 impl<'a> PublicationAudit<'a> {
     /// Preserve a checked fragment-local reflection binder without admitting it as a callable package dependency.
@@ -158,6 +162,7 @@ impl<'a> PublicationAudit<'a> {
                 .map(|declaration| (declaration.name, declaration.canonical))
                 .collect(),
             used_nominal_types: BTreeMap::new(),
+            projected_model: None,
             requirements: BTreeSet::new(),
             native_calls: Vec::new(),
             local_slots: BTreeSet::new(),
@@ -243,11 +248,25 @@ impl<'a> PublicationAudit<'a> {
             IncanType::Generic { base, args }
                 if matches!(
                     base.as_str(),
+                    callables::ARGUMENTS_PROJECTION | callables::SIGNATURE_PROJECTION | callables::RESULT_PROJECTION
+                ) =>
+            {
+                match args.as_slice() {
+                    [IncanType::TypeVar(binder)] => self.argument_model_binder(binder),
+                    _ => Err(CoverageReason::UnresolvedReference),
+                }
+            }
+            IncanType::Generic { base, args }
+                if matches!(
+                    base.as_str(),
                     crate::OWNED_CALLABLE_STORAGE | crate::MUTABLE_CALLABLE_STORAGE
                 ) =>
             {
                 match args.as_slice() {
                     [signature @ IncanType::Function { .. }] => self.ty(signature),
+                    [signature @ IncanType::Generic { base, .. }] if base == callables::SIGNATURE_PROJECTION => {
+                        self.ty(signature)
+                    }
                     _ => Err(CoverageReason::UnresolvedReference),
                 }
             }
@@ -311,9 +330,54 @@ impl<'a> PublicationAudit<'a> {
         }
     }
 
+    /// An open model or callable projection may refer only to a declared binder in the frozen frame.
+    fn argument_model_binder(&self, binder: &str) -> Result<(), CoverageReason> {
+        if self.type_parameters.contains(binder) {
+            Ok(())
+        } else {
+            Err(CoverageReason::UnresolvedReference)
+        }
+    }
+
+    /// Retain the checked type dependencies of a projected caller-facing signature.
+    fn argument_model_signature(&mut self, signature: &ArgumentModelSignature) -> Result<(), CoverageReason> {
+        for slot in &signature.parameters {
+            self.ty(&slot.parameter.ty)?;
+        }
+        self.ty(&signature.result)
+    }
+
+    /// Authenticate either an open forwarding binder or the exact checked source and target slots.
+    pub(super) fn argument_model_source(&mut self, source: &ArgumentModelSource) -> Result<(), CoverageReason> {
+        match source {
+            ArgumentModelSource::Binder(binder) => self.argument_model_binder(binder),
+            ArgumentModelSource::Signature(signature) => self.argument_model_signature(signature),
+        }
+    }
+
+    /// A concrete expansion names its synthetic layout without exporting a private source declaration.
+    pub(super) fn argument_parameter_expansion(
+        &mut self,
+        expansion: &crate::body_ir::ArgumentParameterExpansion,
+    ) -> Result<(), CoverageReason> {
+        self.argument_model_source(&expansion.source)?;
+        if let ArgumentModelSource::Signature(signature) = &expansion.source {
+            let identity = signature.identity().map_err(|_| CoverageReason::UnresolvedReference)?;
+            let key = crate::body_ir::nominal_carrier_key(&identity).ok_or(CoverageReason::UnresolvedReference)?;
+            self.projected_model = Some((key, identity));
+        }
+        Ok(())
+    }
+
     /// Retain a named model or trait only when local declarations and checker bindings agree on its identity, or
     /// select an exact native identity already present in the executable storage inventory.
     pub(super) fn named_type(&mut self, name: &str) -> Result<(), CoverageReason> {
+        if let Some((key, identity)) = &self.projected_model
+            && name == key
+        {
+            self.used_nominal_types.insert(name.to_owned(), identity.clone());
+            return Ok(());
+        }
         let local = self.nominal_types.get(name);
         let checked = self.checked_nominal_types.binding(name);
         if matches!((local, checked), (Some(local), Some(checked)) if local != checked) {
@@ -582,6 +646,9 @@ impl<'a> PublicationAudit<'a> {
                 captured_operands,
                 body,
             } => {
+                if let Some(expansion) = &body.argument_expansion {
+                    self.argument_model_source(&expansion.source)?;
+                }
                 if let Some(identity) = &mut body.original_callable {
                     if !self.original_callables.contains(identity) || self.current_callable.as_ref() != Some(identity) {
                         return Err(CoverageReason::UnresolvedReference);
@@ -781,6 +848,19 @@ impl<'a> PublicationAudit<'a> {
                 for ty in target.type_args.iter().chain(target.trait_arguments.iter().flatten()) {
                     self.ty(ty)?;
                 }
+                for projection in &target.argument_models {
+                    match projection {
+                        ArgumentModelInput::Closed(projection) => {
+                            self.argument_model_signature(&projection.signature)?
+                        }
+                        ArgumentModelInput::Inherited(projection) => {
+                            self.argument_model_binder(&projection.source)?;
+                            if let Some(wrapper) = &projection.wrapper {
+                                self.ty(&wrapper.result)?;
+                            }
+                        }
+                    }
+                }
                 if target.builtin.is_none() {
                     let identity = target.canonical.as_mut().ok_or(CoverageReason::UnresolvedReference)?;
                     self.identity(identity, true)?;
@@ -793,7 +873,13 @@ impl<'a> PublicationAudit<'a> {
                     target.direct_call_id = None;
                 }
             }
-            Callee::Function(CallableTarget::Local(target)) => self.place(&mut target.operand.place)?,
+            Callee::Function(CallableTarget::Local(target)) => {
+                self.place(&mut target.operand.place)?;
+                if let ArgumentBinding::ForwardedModel { source, target } = &target.binding {
+                    self.argument_model_source(source)?;
+                    self.argument_model_source(target)?;
+                }
+            }
             Callee::Method(target) => {
                 if !target.has_valid_builtin_selection() {
                     return Err(CoverageReason::UnsupportedConstruct);

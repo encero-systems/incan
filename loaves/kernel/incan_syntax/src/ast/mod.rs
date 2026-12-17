@@ -18,16 +18,16 @@ pub use decls::{
     AliasDecl, AssociatedTypeDecl, CapabilityDecl, CapabilityScopeDim, ClassDecl, Decorator, DecoratorArg,
     DecoratorArgValue, EnumDecl, EnumVariantAliasDecl, FieldDecl, FieldMetadata, FunctionDecl, InteropAdapterKind,
     InteropDirection, InteropEdgeDecl, LifecycleMetadata, MadePrivateMetadata, MethodAliasDecl, MethodDecl,
-    MethodPartialDecl, ModelDecl, NewtypeDecl, Param, PartialDecl, PropertyDecl, RebindingDecl, Receiver,
-    RenameMetadata, ResultSource, SurfaceModifier, TestModuleDecl, TraitBound, TraitDecl, TypeAliasDecl, TypeParam,
-    ValueEnumLiteral, ValueEnumType, VariantDecl,
+    MethodPartialDecl, ModelDecl, NewtypeDecl, Param, PartialDecl, ProjectedTypeBound, PropertyDecl, RebindingDecl,
+    Receiver, RenameMetadata, ResultSource, SurfaceModifier, TestModuleDecl, TraitBound, TraitDecl, TypeAliasDecl,
+    TypeParam, ValueEnumLiteral, ValueEnumType, VariantDecl,
 };
 pub use exprs::{
     BinaryOp, CallArg, ComprehensionClause, DecimalLiteral, DictComp, DictEntry, EmbeddedAttr, EmbeddedDeclaration,
     EmbeddedElement, EmbeddedFragmentExpr, EmbeddedNode, EmbeddedOwnership, EmbeddedStyleRule, EmbeddedTypeShape,
-    EmbeddedValue, Expr, FStringFormat, FStringPart, FloatLiteral, GeneratorExpr, IfExpr, IntLiteral, ListComp,
-    ListEntry, Literal, LoopExpr, MatchArm, MatchBody, PartialArg, PartialExpr, Pattern, PatternArg, RaceForArm,
-    RaceForBody, RaceForExpr, ScopedSurfaceOwner, SliceExpr, SurfaceExpr, SurfaceExprPayload, UnaryOp,
+    EmbeddedValue, Expr, FStringFormat, FStringPart, FloatLiteral, ForwardingSuite, GeneratorExpr, IfExpr, IntLiteral,
+    ListComp, ListEntry, Literal, LoopExpr, MatchArm, MatchBody, PartialArg, PartialExpr, Pattern, PatternArg,
+    RaceForArm, RaceForBody, RaceForExpr, ScopedSurfaceOwner, SliceExpr, SurfaceExpr, SurfaceExprPayload, UnaryOp,
 };
 pub use imports::{ConstDecl, ImportDecl, ImportItem, ImportKind, ImportPath, StaticDecl};
 pub use incan_lang::lang::callables::ParamKind;

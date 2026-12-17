@@ -299,6 +299,12 @@ impl DefaultComputation {
 /// own parameters and captures show up in the ordinary `locals:` listing like any other local.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClosureBody {
+    /// Deferred caller-facing parameters supplied by an enclosing checked callable binder.
+    #[serde(default)]
+    pub argument_expansion: Option<super::ArgumentParameterExpansion>,
+    /// A projected callable uses optional input slots for defaults, including the original supplied to a decorator.
+    #[serde(default)]
+    pub argument_presence: bool,
     /// Native callback storage checked against the callee's retained bounds. Absent storage grants no auto traits.
     #[serde(default)]
     pub native_storage: Option<NativeClosureStorage>,

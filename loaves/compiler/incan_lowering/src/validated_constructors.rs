@@ -157,6 +157,9 @@ fn validated_required_operands(
     span: &SourceSpan,
 ) -> Result<Vec<Operand>, String> {
     match binding {
+        ArgumentBinding::ForwardedModel { .. } => {
+            Err("a validated constructor has no checked callable forwarding slot".into())
+        }
         ArgumentBinding::Resolved {
             arguments: bindings,
             defaulted_slots,

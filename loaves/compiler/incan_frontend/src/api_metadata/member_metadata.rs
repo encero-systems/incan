@@ -246,6 +246,10 @@ pub(super) fn type_params(type_params: &[CheckedTypeParam]) -> Vec<TypeParamExpo
         .map(|type_param| TypeParamExport {
             name: type_param.name.clone(),
             bounds: type_param.bounds.iter().map(type_bound).collect(),
+            argument_model_bounds: type_param
+                .argument_model_bounds
+                .as_ref()
+                .map(|bounds| bounds.iter().map(type_bound).collect()),
         })
         .collect()
 }

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use incan_mir_plan_native::{
     NominalKind, NominalReference, decode_instance_request, describe_nominals, encode_instance_request,
 };
-use incan_semantics_core::body_ir::{BodyIrModule, CallableParam, CallableParamDefault, LocalId};
+use incan_semantics_core::body_ir::{
+    ArgumentModelBinding, ArgumentModelSignature, BodyIrModule, CallableParam, CallableParamDefault, LocalId,
+};
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType,
     IncanType, SemanticSourceTargetKind, SymbolOrigin,
@@ -21,7 +23,7 @@ use crate::nominal_instances::retain_frame_nominals;
 use crate::nominal_records::{PlanDependencySource, product_nominal_table, sync_product_models, unit_product_nominals};
 use crate::program_context::{retain_nominal_tables, synthetic_program_context};
 use crate::symbols::model_symbol;
-use crate::type_parameters::Instance;
+use crate::type_parameters::{Instance, merge_instance_requests};
 
 fn function_identity(name: &str, start: usize, end: usize) -> CanonicalSymbolId {
     CanonicalSymbolId::module_declaration(
@@ -39,6 +41,7 @@ fn instance(body: incan_semantics_core::body_ir::Body) -> Instance {
         owned_callable_slots: Vec::new(),
         original_callable: false,
         callable_defaults: Vec::new(),
+        argument_models: Default::default(),
     }
 }
 
@@ -189,6 +192,7 @@ fn generic_instance_requests_select_the_exact_overload() -> Result<(), String> {
         restore_requests(&[old.clone()], &module, None).is_none(),
         "an ambiguous legacy request was accepted"
     );
+    verify_projected_instance_requests(&one)?;
     module.bodies = vec![one];
     assert!(
         restore_requests(&[old], &module, None).is_some(),
@@ -200,6 +204,37 @@ fn generic_instance_requests_select_the_exact_overload() -> Result<(), String> {
         "two current bodies had the same signed identity"
     );
     verify_frozen_member()
+}
+
+/// Merging compiled frames keeps declaration-owned argument models distinct and reuses their exact evidence.
+fn verify_projected_instance_requests(body: &incan_semantics_core::body_ir::Body) -> Result<(), String> {
+    let result = IncanType::Primitive(IncanPrimitiveType::Int);
+    let request = |supplier: &str| {
+        let mut request = instance(body.clone());
+        request.arguments = vec![incan_semantics_core::function_type(Vec::new(), result.clone())];
+        request.argument_models = Arc::from(vec![ArgumentModelBinding {
+            binder: "T".into(),
+            signature: ArgumentModelSignature {
+                declaration: Some(supplier.into()),
+                parameters: Vec::new(),
+                result: result.clone(),
+            },
+            descriptions: Vec::new(),
+            derives: Vec::new(),
+        }]);
+        request
+    };
+    let first = request("first");
+    let second = request("second");
+    let mut merged = Vec::new();
+    merge_instance_requests(&mut merged, &[first.clone(), second.clone(), first.clone()]);
+    let [retained_first, retained_second] = merged.as_slice() else {
+        return Err("expected one request per checked argument-model identity".into());
+    };
+    assert!(Arc::ptr_eq(&retained_first.argument_models, &first.argument_models));
+    assert!(Arc::ptr_eq(&retained_second.argument_models, &second.argument_models));
+    assert_ne!(request_identity(retained_first)?, request_identity(retained_second)?);
+    Ok(())
 }
 
 /// A checked dependency retains a method closed over its own parameters or over its receiver's parameters.

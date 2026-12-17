@@ -288,6 +288,7 @@ fn method_info_from_decl(
             .symbols
             .member_declaration_identity(&method.node.name, SemanticSourceTargetKind::Method, method.span);
     checker.record_caller_visible_mut_params(Some(&identity), &method.node.params, &params);
+    let params = checker.forwarding_declaration_parameters(&params).unwrap_or(params);
     MethodInfo {
         read_decorators: Vec::new(),
         identity: Some(identity),

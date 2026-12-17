@@ -9,6 +9,16 @@ use super::{
 /// Declaration-level binding rewrites and visibility facts consumed by lowering.
 #[derive(Debug, Default, Clone)]
 pub struct DeclarationArtifacts {
+    /// Closed argument-model layouts selected by checked annotations and type-owned operations.
+    pub(crate) argument_model_layouts: HashMap<ResolvedType, incan_semantics_core::body_ir::NominalDeclaration>,
+    /// Closed argument-model binders selected by a checked call before that call enters executable Body IR.
+    pub(crate) argument_model_calls: HashMap<Span, Vec<super::super::signature_projections::CheckedArgumentModel>>,
+    /// Checked declaration metadata of named forwarding closures, before callable storage erases the binding.
+    pub(crate) forwarding_wrappers: HashMap<CanonicalSymbolId, incan_semantics_core::body_ir::ArgumentModelWrapper>,
+    /// Declaration spans of lexical binders whose checked bodies require an argument-model layout.
+    pub(crate) argument_model_demands: HashSet<Span>,
+    /// Checked reductions and pending obligations at authored callable type-operation spans.
+    pub(crate) callable_projections: HashMap<Span, super::super::signature_projections::CheckedCallableProjection>,
     /// Declaration-owned callable result proofs, keyed by the exact source function header.
     pub(crate) callable_result_dependencies:
         HashMap<crate::ast::Span, incan_semantics_core::body_ir::CallableResultDependency>,

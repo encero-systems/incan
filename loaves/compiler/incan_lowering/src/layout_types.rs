@@ -249,10 +249,18 @@ fn generic_source_type(
         OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE | incan_semantics_core::BORROWING_CALLABLE_STORAGE
     ) && let [contract] = arguments
     {
-        let IncanType::Function { params, .. } = contract else {
+        let checked = if let IncanType::Generic { base, args } = contract
+            && base == callables::SIGNATURE_PROJECTION
+            && let [receiver] = args.as_slice()
+        {
+            callable_source_signature(constructors, nominals, receiver)?
+        } else {
+            std::borrow::Cow::Borrowed(contract)
+        };
+        let IncanType::Function { params, .. } = checked.as_ref() else {
             return Err("invalid owned callable storage signature".into());
         };
-        let PlanType::FunctionPointer(mut signature) = resolve(contract)? else {
+        let PlanType::FunctionPointer(mut signature) = resolve(&checked)? else {
             return Err("invalid native owned callable storage signature".into());
         };
         for (physical, parameter) in signature.iter_mut().zip(params) {
@@ -271,6 +279,12 @@ fn generic_source_type(
         && let [receiver] = arguments
     {
         return resolve(&callable_result(constructors, nominals, receiver)?).map(Some);
+    }
+    if base == callables::SIGNATURE_PROJECTION
+        && let [receiver] = arguments
+    {
+        let checked = callable_source_signature(constructors, nominals, receiver)?;
+        return resolve(checked.as_ref()).map(Some);
     }
     if base == "[]" && arguments.len() == 1 {
         return Ok(Some(PlanType::NativeSlice(vec![resolve(&arguments[0])?])));
@@ -335,30 +349,45 @@ fn callable_result(
     declarations: &[NominalDeclaration],
     receiver: &IncanType,
 ) -> Result<IncanType, String> {
-    let (name, arguments) = match receiver.callable_view_signature() {
-        IncanType::Function { return_type, .. } => return Ok(return_type.as_ref().clone()),
-        IncanType::Ref(inner) | IncanType::RefMut(inner) => return callable_result(constructors, declarations, inner),
+    let checked = callable_source_signature(constructors, declarations, receiver)?;
+    let IncanType::Function { return_type, .. } = checked.as_ref() else {
+        return Err(format!("invalid Body IR callable result receiver {receiver}"));
+    };
+    Ok(return_type.as_ref().clone())
+}
+
+/// Select the existing checked callable signature, closing a nominal adoption against its declared owner binders.
+fn callable_source_signature<'a>(
+    constructors: &ConstructorIndex,
+    declarations: &[NominalDeclaration],
+    receiver: &'a IncanType,
+) -> Result<std::borrow::Cow<'a, IncanType>, String> {
+    let checked = receiver.callable_view_signature();
+    let (name, arguments) = match checked {
+        IncanType::Function { .. } => return Ok(std::borrow::Cow::Borrowed(checked)),
+        IncanType::Ref(inner) | IncanType::RefMut(inner) => {
+            return callable_source_signature(constructors, declarations, inner);
+        }
         IncanType::Named(name) => (name, &[][..]),
         IncanType::Generic { base, args } => (base, args.as_slice()),
-        _ => return Err(format!("invalid Body IR callable result receiver {receiver}")),
+        _ => return Err(format!("invalid Body IR callable projection receiver {receiver}")),
     };
     let declaration = constructors
         .owners
         .get(name)
         .and_then(|position| declarations.get(*position))
-        .ok_or_else(|| format!("unsupported Body IR unretained callable result receiver {receiver}"))?;
-    let result = declaration
-        .trait_adoptions
-        .iter()
-        .find_map(|adoption| {
-            let [IncanType::Function { return_type, .. }] = adoption.arguments.as_slice() else {
-                return None;
-            };
-            incan_semantics_core::body_ir::is_callable_trait_identity(&adoption.trait_identity)
-                .then_some(return_type.as_ref())
-        })
-        .ok_or_else(|| format!("unsupported Body IR callable result without checked adoption on {receiver}"))?;
-    crate::type_parameters::substitute(result, &declaration.type_parameters, arguments)
+        .ok_or_else(|| format!("unsupported Body IR unretained callable projection receiver {receiver}"))?;
+    let mut signatures = declaration.trait_adoptions.iter().filter_map(|adoption| {
+        let [signature @ IncanType::Function { .. }] = adoption.arguments.as_slice() else {
+            return None;
+        };
+        incan_semantics_core::body_ir::is_callable_trait_identity(&adoption.trait_identity).then_some(signature)
+    });
+    let signature = signatures
+        .next()
+        .filter(|first| signatures.all(|other| other == *first))
+        .ok_or_else(|| format!("unsupported Body IR callable projection without one checked adoption on {receiver}"))?;
+    crate::type_parameters::substitute(signature, &declaration.type_parameters, arguments).map(std::borrow::Cow::Owned)
 }
 
 /// Lower one complete callable signature through the same retained nominal and input-access context.

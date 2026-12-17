@@ -78,6 +78,7 @@ fn callback_storage(
             Some(argument) => Ok(argument_storage(builder, argument)),
             None => Err("invalid Body IR native callback argument position".into()),
         },
+        ArgumentBinding::ForwardedModel { .. } => Err("native callback slot has a deferred argument model".into()),
     }
 }
 

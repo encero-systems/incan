@@ -176,6 +176,8 @@ pub(in crate::body_ir) fn collect_local_nominal_declarations(
                 owned_callable_fields: Vec::new(),
                 field_public: field_publicity(name, fields, class_layout, type_info)?,
                 field_aliases: fields.iter().map(|field| field.node.metadata.alias.clone()).collect(),
+                argument_model_presence: Vec::new(),
+                argument_model_signature: None,
                 comparison_equality: None,
                 reflection_metadata: if class_layout.is_none() {
                     collect_field_metadata(fields, type_info)
@@ -547,6 +549,8 @@ pub(super) fn collect_plain_newtype(
         owned_callable_fields: Vec::new(),
         field_public: vec![true],
         field_aliases: vec![None],
+        argument_model_presence: Vec::new(),
+        argument_model_signature: None,
         reflection_fields: None,
         reflection_metadata: None,
         comparison_equality: None,

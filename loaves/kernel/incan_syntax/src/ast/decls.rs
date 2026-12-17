@@ -561,6 +561,9 @@ pub enum DecoratorArgValue {
 pub struct TypeParam {
     pub name: Ident,
     pub bounds: Vec<TraitBound>,
+    /// Bounds written on a type operation over this binder in the parameter list's `where` clause.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub projected_bounds: Vec<ProjectedTypeBound>,
     /// Exact declaration-token span used by canonical identity and collision diagnostics.
     pub span: Span,
 }
@@ -571,9 +574,19 @@ impl TypeParam {
         Self {
             name,
             bounds: Vec::new(),
+            projected_bounds: Vec::new(),
             span: Span::default(),
         }
     }
+}
+
+/// One trait obligation on a compile-time type operation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ProjectedTypeBound {
+    /// The authored type application, retaining the imported constructor and binder spelling.
+    pub target: Spanned<Type>,
+    /// The required traits, in authored order.
+    pub bounds: Vec<TraitBound>,
 }
 
 /// A trait bound in a type parameter's `with` clause.

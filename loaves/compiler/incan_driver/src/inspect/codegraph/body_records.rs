@@ -416,6 +416,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                 }
             }
             Expr::Loop(loop_expr) => self.collect_statements(module, module_id, owner_id, &loop_expr.body, degraded),
+            Expr::ForwardingSuite(suite) => self.collect_statements(module, module_id, owner_id, &suite.body, degraded),
             Expr::ListComp(comp) => {
                 self.collect_expr(module, module_id, owner_id, &comp.expr, degraded);
                 self.collect_comprehension_clauses(module, module_id, owner_id, &comp.clauses, degraded);

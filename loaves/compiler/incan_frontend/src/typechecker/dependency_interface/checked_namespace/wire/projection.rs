@@ -761,9 +761,10 @@ model! { TypeComponent {
     children: 0x10910087de24,
 } }
 
-model! { TypeParamExport {
+model_with_empty! { TypeParamExport {
     name: 0x82a3537ff0db,
     bounds: 0x6ba9234898ef,
+    ; argument_model_bounds: 0xedcb540db73c,
 } }
 
 sum! { TypeRef {

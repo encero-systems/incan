@@ -811,6 +811,19 @@ pub fn method_ordinary_operands(
     body: &Body,
     span: &SourceSpan,
 ) -> Result<Vec<Operand>, String> {
+    if let Some(inputs) = crate::argument_models::declaration_invocation_inputs(
+        builder.constructors(),
+        module,
+        body,
+        &builder.intrinsics,
+        &builder.file,
+    )? {
+        let binding = SlotPolicy {
+            offset: 1,
+            ..SlotPolicy::default()
+        };
+        return ordered_slot_operands(builder, &target.binding, arguments, &inputs, span, &binding);
+    }
     // A selected body with only its receiver proves there are no ordinary slots to bind. Keep every resolved binding
     // on the normal validation path, so malformed slot/default records still refuse.
     if body.params.len() == 1 && arguments.len() == 1 && matches!(target.binding, ArgumentBinding::UnresolvedPositional)

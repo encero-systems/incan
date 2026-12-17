@@ -7,6 +7,9 @@ use super::{BTreeMap, CanonicalIdentityExport, Deserialize, ParamDefaultExport, 
 pub struct TypeParamExport {
     pub name: String,
     pub bounds: Vec<TypeBoundExport>,
+    /// Checked argument-model demand, including any derivation obligations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_model_bounds: Option<Vec<TypeBoundExport>>,
 }
 
 /// One exported generic bound attached to a type parameter.

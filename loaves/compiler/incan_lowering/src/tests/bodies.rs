@@ -35,6 +35,8 @@ pub fn empty_body(name: &str) -> Body {
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: false,
+        argument_expansion: None,
+        argument_model_bindings: Default::default(),
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
     }

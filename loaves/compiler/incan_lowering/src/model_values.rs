@@ -280,7 +280,7 @@ pub fn serialize_model_operand(
 }
 
 /// Whether an identity is the serde JSON protocol member `name` in source or in the compiled standard data Loaf.
-fn is_json_protocol_member(identity: Option<&CanonicalSymbolId>, name: &str) -> bool {
+pub(crate) fn is_json_protocol_member(identity: Option<&CanonicalSymbolId>, name: &str) -> bool {
     let Some(identity) = identity else {
         return false;
     };
@@ -402,7 +402,8 @@ fn static_receiver_type(builder: &Builder, target: &NamedCallableTarget) -> Resu
     let Some(ty) = &target.receiver_type else {
         return Err("unsupported Body IR from_json without a receiver type".into());
     };
-    let closed = substitute(ty, &builder.type_parameters, &builder.type_arguments)?;
+    let projected = crate::argument_models::close_projected_type(ty, &builder.argument_model_bindings)?;
+    let closed = substitute(&projected, &builder.type_parameters, &builder.type_arguments)?;
     native_source_type(
         builder.constructors(),
         builder.nominals(),

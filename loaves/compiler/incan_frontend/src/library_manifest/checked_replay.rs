@@ -555,6 +555,7 @@ fn type_params(values: &[TypeParamExport]) -> Vec<CheckedTypeParam> {
         .map(|value| CheckedTypeParam {
             name: value.name.clone(),
             bounds: bounds(&value.bounds),
+            argument_model_bounds: value.argument_model_bounds.as_deref().map(bounds),
         })
         .collect()
 }
@@ -643,8 +644,12 @@ fn function(value: &FunctionExport) -> Result<CheckedFunctionExport, LibraryMani
     })
 }
 
-/// Reconstruct declared defaults recursively, refusing malformed floating-point spellings.
+/// Reconstruct materializable defaults. If the signature alone carries omission, keep its flags authoritative
+/// across re-export and replay instead of replacing their authority with an empty set of default expressions.
 fn defaults(values: &[ParamExport]) -> Result<Vec<Option<CheckedParamDefault>>, LibraryManifestError> {
+    if values.iter().any(|value| value.has_default) && values.iter().all(|value| value.default.is_none()) {
+        return Ok(Vec::new());
+    }
     values
         .iter()
         .map(|value| value.default.as_ref().map(default_value).transpose())

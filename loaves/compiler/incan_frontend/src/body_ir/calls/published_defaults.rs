@@ -35,6 +35,7 @@ impl BodyBuilder<'_, '_> {
         for (index, (slot, path, ty)) in defaults.into_iter().enumerate() {
             let canonical = bir::rust_item_identity(&path).ok_or_else(|| format!("unnamed native default `{path}`"))?;
             let target = bir::NamedCallableTarget {
+                argument_models: Vec::new(),
                 name: path,
                 direct_call_id: None,
                 builtin: None,

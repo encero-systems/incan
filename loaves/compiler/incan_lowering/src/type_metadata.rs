@@ -34,7 +34,9 @@ pub fn lower_type_metadata(
     ) {
         return Err("unsupported Body IR type metadata owner".into());
     }
-    let closed = substitute(&target.receiver_type, &builder.type_parameters, &builder.type_arguments)?;
+    let projected =
+        crate::argument_models::close_projected_type(&target.receiver_type, &builder.argument_model_bindings)?;
+    let closed = substitute(&projected, &builder.type_parameters, &builder.type_arguments)?;
     if let Some(class_name) = primitive_class_name(target, &closed) {
         let name = owned_literal(builder, &class_name, span);
         return store_metadata(

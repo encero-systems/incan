@@ -56,6 +56,7 @@ use crate::{
 };
 
 mod accesses;
+mod argument_models;
 mod bodies;
 mod callable_values;
 mod callees;
@@ -72,6 +73,11 @@ mod statements;
 mod values;
 
 pub use accesses::{OperandAccess, OperandUse, StorageAccess};
+pub use argument_models::{
+    ArgumentFieldPresence, ArgumentModelBinding, ArgumentModelField, ArgumentModelInheritance, ArgumentModelInput,
+    ArgumentModelParameterError, ArgumentModelSignature, ArgumentModelSource, ArgumentModelWrapper,
+    ArgumentParameterDocumentation, ArgumentParameterExpansion, ProjectedCallableParameter,
+};
 use bodies::render_runtime_requirement;
 pub use bodies::{
     Body, CheckedInputParameter, CheckedInputProfile, CheckedOwnedInitializer, ExplicitInputBinding, NativeAttribute,

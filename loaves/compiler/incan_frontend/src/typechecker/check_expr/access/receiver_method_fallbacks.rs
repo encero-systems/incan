@@ -188,6 +188,56 @@ impl TypeChecker {
         while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver {
             receiver = inner.as_ref();
         }
+        if let Some(callable) = Self::argument_model_callable(receiver) {
+            if let Some(incan_lang::lang::magic_methods::MagicMethodId::Fields) = magic_methods::from_str(call.method) {
+                self.validate_reflection_magic_call(call.method, call.type_args, call.args, call.span);
+                let concrete = self
+                    .type_info
+                    .declarations
+                    .argument_model_layouts
+                    .get(receiver)
+                    .map(|layout| layout.canonical.clone());
+                let owner = concrete.or_else(|| {
+                    let binder = self.active_type_param_name(callable)?;
+                    self.symbols.identity_of(self.symbols.lookup(binder)?).cloned()
+                });
+                if let Some(owner) = owner {
+                    self.demand_argument_model_binder(callable);
+                    let member =
+                        owner.generated_member(call.method, incan_semantics_core::SemanticSourceTargetKind::Method);
+                    self.type_info
+                        .record_resolved_member_identity(call.span, member.clone(), owner.clone());
+                    self.type_info.record_compiler_generated_member_identity(member, owner);
+                }
+                return Some(self.reflection_metadata_type());
+            }
+            if let Some(binder) = self.active_type_param_name(callable) {
+                let model = crate::typechecker::signature_projections::argument_model_bound_key(binder);
+                return Some(
+                    self.resolve_generic_placeholder_method(
+                        &model,
+                        call.method,
+                        call.type_args,
+                        call.args,
+                        arg_types,
+                        call.span,
+                        base_ty,
+                        call.expected_return_ty,
+                        false,
+                    )
+                    .unwrap_or_else(|| {
+                        self.errors.push(crate::diagnostics::CompileError::type_error(
+                            format!(
+                                "ArgumentsOf has no checked '{}' member under its declared bounds",
+                                call.method
+                            ),
+                            call.span,
+                        ));
+                        ResolvedType::Unknown
+                    }),
+                );
+            }
+        }
         if !self.is_generic_placeholder_type(receiver) {
             return None;
         }

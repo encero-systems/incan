@@ -128,6 +128,14 @@ pub(crate) static SHAPE_LAYOUT_RECORDS_STORED_LAYOUT_MODEL_DECLARATION: Shape = 
             "list<record@fff9792bdf5c>",
         ),
         field(b"\x99\xc6EI\x8d\x81", "unavailable_native_fields", "list<i64>"),
+    ]),
+};
+
+pub(crate) static SHAPE_LAYOUT_RECORDS_STORED_ARGUMENT_MODEL_LAYOUT: Shape = Shape {
+    selector: b"\x9a\xaf\x94\x7c\x62\x5c\x00",
+    path: "incan.native-plan/5.layout_records.StoredArgumentModelLayout",
+    body: ShapeBody::Record(&[
+        field(b"\x93\x72\xc4\x70\xee\xad", "model", "record@9cffb700c41f"),
         field(b"\x3c\xc5\x9c\x82\x59\x64", "argument_model_presence", "list<boolean>"),
     ]),
 };

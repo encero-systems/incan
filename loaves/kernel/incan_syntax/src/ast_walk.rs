@@ -372,6 +372,7 @@ where
                     .is_some_and(|else_body| any_expr_in_body_impl(else_body, pred))
         }
         Expr::Loop(loop_expr) => any_expr_in_body_impl(&loop_expr.body, pred),
+        Expr::ForwardingSuite(suite) => any_expr_in_body_impl(&suite.body, pred),
         Expr::Generator(generator) => {
             spanned_expr_has(&generator.expr, pred)
                 || generator.clauses.iter().any(|clause| match clause {

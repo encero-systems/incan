@@ -273,6 +273,9 @@ pub struct NamedCallableTarget {
     /// Resolved explicit call-site type arguments, in declared type-parameter order. Empty when the call site wrote
     /// none.
     pub type_args: Vec<IncanType>,
+    /// Checked callable facts for projections used by this generic call, including enclosing binder dependencies.
+    #[serde(default)]
+    pub argument_models: Vec<super::ArgumentModelInput>,
     /// Resolved binding of the surrounding [`StatementKind::Call::args`] to this function's declared parameters.
     pub binding: ArgumentBinding,
     /// RFC 120 canonical identity of the declaration this call selected, independent of the call site's spelling.

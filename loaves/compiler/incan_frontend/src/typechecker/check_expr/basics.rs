@@ -328,6 +328,11 @@ impl TypeChecker {
         }
         let ty = if matches!(info, TypeInfo::Builtin) && sym.scope > 0 {
             ResolvedType::TypeVar(name.to_string())
+        } else if let Some(alias) = self.type_aliases.get(name)
+            && alias.type_params.is_empty()
+            && Self::argument_model_callable(&alias.target).is_some()
+        {
+            alias.target.clone()
         } else {
             ResolvedType::Named(name.to_string())
         };

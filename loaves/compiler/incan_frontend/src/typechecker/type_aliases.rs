@@ -71,7 +71,7 @@ impl TypeChecker {
             .iter()
             .map(|param| param.name.clone())
             .collect::<Vec<_>>();
-        let target = self.resolve_type_checked(&alias.target);
+        let target = self.resolve_alias_annotation(&alias.target);
         let target = self.callable_value_annotation(target, &alias.target.node, false);
         let mut nominal_identities = std::collections::BTreeMap::new();
         self.retain_alias_nominal_identities(&target, &mut nominal_identities);
@@ -146,6 +146,15 @@ impl TypeChecker {
                     .into_iter()
                     .map(|arg| self.expand_type_aliases_inner(arg, expanding))
                     .collect::<Vec<_>>();
+                if let Some(operation) =
+                    Self::retained_callable_type_operation(&name).or_else(|| self.callable_type_operation(&name))
+                {
+                    return self
+                        .reduce_callable_type_operation(operation, &expanded_args)
+                        .unwrap_or_else(|| {
+                            ResolvedType::Generic(operation.pending_constructor().to_owned(), expanded_args)
+                        });
+                }
                 self.expand_named_type_alias(name.clone(), expanded_args.clone(), expanding)
                     .unwrap_or_else(|| {
                         if name == UNION_TYPE_NAME {

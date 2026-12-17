@@ -40,6 +40,8 @@ pub struct Instance {
     pub original_callable: bool,
     /// Declaration defaults selected by direct invocations of immutable named callable arguments.
     pub(crate) callable_defaults: Vec<GenericCallableDefault>,
+    /// Exact model projections supplied by the checked caller.
+    pub(crate) argument_models: std::sync::Arc<[incan_semantics_core::body_ir::ArgumentModelBinding]>,
 }
 
 /// A request's locals and the independently checked receiver and adoption bindings. Two receiver instantiations
@@ -48,6 +50,7 @@ type InstanceShape = (
     Vec<LocalDecl>,
     Vec<TraitTypeArgument>,
     Option<TraitDefaultInstantiation>,
+    std::sync::Arc<[incan_semantics_core::body_ir::ArgumentModelBinding]>,
 );
 
 /// Drain executable requests while retaining only their exact checked equivalence shapes after processing.
@@ -74,6 +77,7 @@ impl InstanceQueue {
             request.body.locals.clone(),
             request.body.nominal_instantiation.clone(),
             request.body.trait_default_instantiation.clone(),
+            std::sync::Arc::clone(&request.argument_models),
         );
         if let Some(shapes) = self.seen.get(&key)
             && shapes.contains(&shape)
@@ -105,28 +109,31 @@ pub fn request_instance(
     owned_callable_slots: Vec<i64>,
     original_callable: bool,
 ) {
-    request_instance_with_defaults(
+    request_projected_instance(
         instances,
         body,
         arguments,
         owned_callable_slots,
         original_callable,
         Vec::new(),
+        Default::default(),
     );
 }
 
-/// Retain a checked frame and the exact callable defaults its own body can invoke.
-pub(crate) fn request_instance_with_defaults(
+/// Schedule a checked instance with its caller's exact projected argument models.
+pub(crate) fn request_projected_instance(
     instances: &mut Vec<Instance>,
     body: &Body,
     arguments: Vec<IncanType>,
     owned_callable_slots: Vec<i64>,
     original_callable: bool,
     callable_defaults: Vec<GenericCallableDefault>,
+    argument_models: std::sync::Arc<[incan_semantics_core::body_ir::ArgumentModelBinding]>,
 ) {
     if instances.iter().any(|retained| {
         instance_matches(retained, body, &arguments, &owned_callable_slots, original_callable)
             && retained.callable_defaults == callable_defaults
+            && retained.argument_models == argument_models
     }) {
         return;
     }
@@ -136,19 +143,21 @@ pub(crate) fn request_instance_with_defaults(
         owned_callable_slots,
         original_callable,
         callable_defaults,
+        argument_models,
     });
 }
 
 /// Merge independent request lists in first-occurrence order, retaining each checked frame once.
 pub fn merge_instance_requests(instances: &mut Vec<Instance>, additions: &[Instance]) {
     for added in additions {
-        request_instance_with_defaults(
+        request_projected_instance(
             instances,
             &added.body,
             added.arguments.clone(),
             added.owned_callable_slots.clone(),
             added.original_callable,
             added.callable_defaults.clone(),
+            std::sync::Arc::clone(&added.argument_models),
         );
     }
 }
@@ -272,19 +281,44 @@ fn validate_instantiation(body: &Body, arguments: &[IncanType]) -> Result<(), St
 
 /// Close checked types and preserve the value ABI of captured callables passed to original generic parameters.
 pub fn instantiate(body: &Body, arguments: &[IncanType], owned_callable_slots: &[i64]) -> Result<Body, String> {
+    instantiate_with_argument_models(body, arguments, owned_callable_slots, Default::default())
+}
+
+/// Close a generic frame and name it by the same model evidence as the invocation that scheduled it.
+pub(crate) fn instantiate_with_argument_models(
+    body: &Body,
+    arguments: &[IncanType],
+    owned_callable_slots: &[i64],
+    models: std::sync::Arc<[incan_semantics_core::body_ir::ArgumentModelBinding]>,
+) -> Result<Body, String> {
     validate_instantiation(body, arguments)?;
     let names = &body.type_parameters;
     let storage = callable_storage_arguments(body, arguments, owned_callable_slots)?;
     let mut result = retain_owned_callable_storage(body, owned_callable_slots, &storage)?;
     result.trait_default_instantiation = close_trait_environment(&body.trait_default_instantiation, names, arguments)?;
     for local in &mut result.locals {
-        local.ty = instantiated_local_type(body, &local.ty, &storage)?;
+        let projected = crate::argument_models::close_projected_type(&local.ty, &models)?;
+        local.ty = instantiated_local_type(body, &projected, &storage)?;
     }
     for parameter in &mut result.params {
+        parameter.ty = crate::argument_models::close_projected_type(&parameter.ty, &models)?.into_owned();
         *parameter = instantiate_parameter(parameter, names, &storage)?;
         parameter.ty = source_nominal_storage(&body.named_type_identities, &parameter.ty)?;
     }
-    result.return_type = instantiated_result_type(body, &storage)?;
+    let projected_result = crate::argument_models::close_projected_type(&body.return_type, &models)?;
+    let concrete_result = substitute(&projected_result, &body.type_parameters, &storage)?;
+    let concrete_result = if matches!(&body.return_type, IncanType::Generic { base, .. }
+        if base == incan_lang::lang::callables::SIGNATURE_PROJECTION)
+        && matches!(&concrete_result, IncanType::Function { .. })
+    {
+        generic(
+            incan_semantics_core::OWNED_CALLABLE_STORAGE.to_owned(),
+            vec![concrete_result],
+        )
+    } else {
+        concrete_result
+    };
+    result.return_type = source_nominal_storage(&body.named_type_identities, &concrete_result)?;
     if crate::generic_callables::borrowed_callable_return_slot(&result).is_some()
         && let IncanType::Function { .. } = result.return_type.callable_view_signature()
     {
@@ -301,6 +335,13 @@ pub fn instantiate(body: &Body, arguments: &[IncanType], owned_callable_slots: &
     for slot in owned_callable_slots {
         name.push_str(&format!("__owned_callable_{slot}"));
     }
+    if !models.is_empty() {
+        let digest = incan_semantics_core::semantic_digest::semantic_digest(&models.as_ref())
+            .map_err(|error| error.to_string())?;
+        name.push_str("__argument_models_");
+        name.push_str(digest.trim_start_matches("sha256:"));
+    }
+    result.argument_model_bindings = models;
     result.name = name;
     Ok(result)
 }

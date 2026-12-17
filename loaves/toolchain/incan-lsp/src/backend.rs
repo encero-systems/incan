@@ -137,7 +137,7 @@ pub struct DocumentState {
     /// For `rusttype` newtypes: maps the Incan type name to the canonical Rust path of the underlying type (e.g.
     /// `"Name"` -> `"std::string::String"`).
     rusttype_info: HashMap<String, String>,
-    /// The checked API, registry and C binding previews of a module that checked cleanly; none after an error.
+    /// Previews published for this source revision by its successful check.
     previews: Vec<Preview>,
     /// What the parser activates for the document, from its last engine document.
     parse_context: ParseContext,

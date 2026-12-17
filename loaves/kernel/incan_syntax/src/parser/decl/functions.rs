@@ -49,6 +49,60 @@ impl ParameterModes {
 }
 
 impl<'a> Parser<'a> {
+    /// Parse a nested forwarding declaration as an immutable binding of a lexical closure.
+    ///
+    /// The checker authenticates the argument model in the sole keyword-rest parameter.
+    fn forwarding_closure_statement(&mut self) -> Result<Statement, CompileError> {
+        let start = self.current_span().start;
+        self.expect_keyword(KeywordId::Def, "Expected 'def'")?;
+        let name = self.identifier_spanned()?;
+        self.expect_punct(PunctuationId::LParen, "Expected '(' after forwarding declaration name")?;
+        let params = self.params()?;
+        self.expect_punct(PunctuationId::RParen, "Expected ')' after parameters")?;
+        if !matches!(params.as_slice(), [parameter]
+            if parameter.node.kind == ParamKind::RestKeyword
+                && matches!(parameter.node.ty.node, Type::Generic(..) | Type::DottedGeneric(..)))
+        {
+            return Err(CompileError::syntax(
+                "A nested def requires a single forwarding parameter '**args: ArgumentsOf[F]'".to_owned(),
+                name.span,
+            ));
+        }
+        self.expect_punct(PunctuationId::Arrow, "Expected '->' before return type")?;
+        let result = self.type_expr()?;
+        self.expect_punct(PunctuationId::Colon, "Expected ':' after return type")?;
+        if !self.match_token(&TokenKind::Newline) {
+            return Err(CompileError::syntax(
+                "Expected newline after ':'".to_owned(),
+                self.current_span(),
+            ));
+        }
+        self.expect_suite_indent("Expected indented block")?;
+        let body = self.block()?;
+        if !self.match_token(&TokenKind::Dedent) {
+            return Err(CompileError::syntax(
+                "Expected dedent after forwarding body".to_owned(),
+                self.current_span(),
+            ));
+        }
+        let end = self.tokens[self.pos.saturating_sub(1)].span.end;
+        let suite = crate::ast::ForwardingSuite { result, body };
+        let closure = Expr::Closure(
+            params,
+            Box::new(Spanned::new(
+                Expr::ForwardingSuite(Box::new(suite)),
+                Span::new(start, end),
+            )),
+        );
+        Ok(Statement::Assignment(AssignmentStmt {
+            binding: BindingKind::Let,
+            name: name.node,
+            name_span: name.span,
+            ty: None,
+            value: Spanned::new(closure, Span::new(start, end)),
+        }))
+    }
+
     /// Parse a function declaration.
     fn function_decl(
         &mut self,

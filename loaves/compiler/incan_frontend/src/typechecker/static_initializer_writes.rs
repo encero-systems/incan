@@ -114,7 +114,7 @@ impl TypeChecker {
             Expr::DictComp(dict_comp) => {
                 self.collect_static_initializer_dict_comp_writes(dict_comp, current_static, visiting_functions);
             }
-            Expr::Closure(_, _) => {}
+            Expr::Closure(_, _) | Expr::ForwardingSuite(_) => {}
             Expr::Surface(surface) => {
                 self.collect_static_initializer_surface_writes(&surface.payload, current_static, visiting_functions)
             }

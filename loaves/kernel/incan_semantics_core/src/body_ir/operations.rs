@@ -368,6 +368,13 @@ pub enum ArgumentBinding {
         /// Omitted declared slots, in ascending order, without an evaluated operand or ownership fact.
         defaulted_slots: Vec<usize>,
     },
+    /// One checked argument-model operand, to be projected against the selected callable after closing its signature.
+    ForwardedModel {
+        /// Checked source of the model's field order, types, and presence.
+        source: super::ArgumentModelSource,
+        /// Checked source of the selected target's caller-facing slots.
+        target: super::ArgumentModelSource,
+    },
 }
 
 impl ArgumentBinding {
@@ -396,7 +403,7 @@ impl ArgumentBinding {
     pub fn slot_arguments(&self) -> Option<&[BoundArgument]> {
         match self {
             Self::Resolved { arguments, .. } | Self::ResolvedDeclarationOrder { arguments, .. } => Some(arguments),
-            Self::UnresolvedPositional => None,
+            Self::UnresolvedPositional | Self::ForwardedModel { .. } => None,
         }
     }
 
@@ -417,6 +424,7 @@ impl ArgumentBinding {
                 defaulted_slots,
             } => (arguments, defaulted_slots, true),
             Self::UnresolvedPositional => return " unbound".to_string(),
+            Self::ForwardedModel { .. } => return " forwarded_model".to_string(),
         };
         let mut out = String::new();
         if declaration_order {

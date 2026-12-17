@@ -431,6 +431,13 @@ fn schedule_frame<'a>(
                 target
             }
         });
+        if matches!(call.receiver, Some(IncanType::Generic { base, .. })
+            if base == incan_lang::lang::callables::ARGUMENTS_PROJECTION)
+            && crate::model_values::is_json_protocol_member(target, "from_json")
+        {
+            // The checked JSON derive belongs to the argument model selected at the call's instantiation.
+            return Ok(());
+        }
         let associated;
         let type_args = if call.receiver.is_some() {
             associated = indexed_associated_type_arguments(constructors, call.receiver, call.arguments)?;

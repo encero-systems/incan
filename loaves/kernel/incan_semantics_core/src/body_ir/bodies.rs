@@ -77,6 +77,13 @@ pub struct Body {
     /// preset, or must refuse because v0 cannot evaluate the source default. A target must consume this field rather
     /// than reconstructing defaults from AST/HIR/typechecker state.
     pub params: Vec<CallableParam>,
+    /// Deferred caller-facing parameters of a checked forwarding declaration.
+    #[serde(default)]
+    pub argument_expansion: Option<super::ArgumentParameterExpansion>,
+    /// Closed argument-model binders of a native instance. Frozen generic bodies retain the expansion and call
+    /// bindings, while the requesting call supplies these concrete facts.
+    #[serde(skip)]
+    pub argument_model_bindings: Arc<[super::ArgumentModelBinding]>,
     /// Locals bound to this body's parameters, in parameter order.
     ///
     /// Kept as a compatibility projection for pre-#1172 consumers that only support required arguments. New

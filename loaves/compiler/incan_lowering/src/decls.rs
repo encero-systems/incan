@@ -226,6 +226,10 @@ fn lower_model_declaration(
     model.library_item = item;
     model.library_type_arguments = library_arguments;
     model.field_serde_names = serde_names;
+    model.argument_model_presence = declaration
+        .argument_model_signature
+        .as_ref()
+        .map(|_| declaration.argument_model_presence.clone());
     model.checked_deserialize = checked_deserialize;
     model.reflection_metadata = planned_field_metadata(module, constructors, declaration);
     model.field_metadata_carrier = is_field_metadata_carrier(declaration);

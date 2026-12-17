@@ -18,6 +18,7 @@ pub mod reuse_proof;
 
 pub use defaults::default_parameter_docs;
 
+mod argument_models;
 mod array_views;
 mod assertions;
 mod assignments;

@@ -298,6 +298,13 @@ def describe_nominal_declaration() -> Description:
         ModelField(identity=b"\x1e\x61\xb0\x87\xa8\x64", name="named_type_identities", storage="map<string,record@28cdd429f7ec>", canonical=true),
         ModelField(identity=b"\xa1\xc4\xe8\xba\x64\xbd", name="type_parameters", storage="list<string>", canonical=true),
         ModelField(identity=b"\xe7\x94\xf9\xdc\xef\x77", name="type_parameter_count", storage="u64", canonical=true),
+        ModelField(
+            identity=b"\x3c\xc5\x9c\x82\x59\x64", name="argument_model_presence", storage="list<boolean>", canonical=true,
+        ),
+        ModelField(
+            identity=b"\x5d\x58\x02\xfc\x7e\x5c", name="argument_model_signature",
+            storage="option<record@5a00be03df9c>", canonical=true,
+        ),
     ])
 
 def describe_primitive_trait_adapter() -> Description:

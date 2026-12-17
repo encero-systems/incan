@@ -4,8 +4,8 @@ use incan_mir_plan_native::{
     CalleeKind, Carrier, Function, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign,
     carrier_position, is_carrier_index, place,
 };
-use incan_semantics_core::body_ir::BodyIrModule;
-use incan_semantics_core::{IncanType, OPTIONAL_CALLABLE_INPUT, generic};
+use incan_semantics_core::body_ir::{BodyIrModule, OwnershipFact};
+use incan_semantics_core::{IncanInputAccess, IncanType, OPTIONAL_CALLABLE_INPUT, generic};
 use internal_models_native::checked_types::CheckedType;
 
 use crate::callable_calls::lower_callable_result;
@@ -13,6 +13,7 @@ use crate::callable_values::callable_storage;
 use crate::closure_lifting::{adopt_lifted, argument_parameters, lifted_frame, synthesize};
 use crate::closures::closure_constructor;
 use crate::collections::is_owned_collection;
+use crate::explicit_arguments::{explicit_place_argument, reference_contract};
 use crate::frame::{
     Builder, forget_owned, read_place, temporary, terminate_call, track_rvalue_moves, variant_payload_place,
 };
@@ -189,6 +190,17 @@ fn lower_optional_adapter(
     for (index, input) in inputs.iter().enumerate() {
         let operand = match caller_inputs.get(index) {
             Some(caller) if caller == input => read_place(place(plan_index(index) + 1, span), true, span),
+            // A stored callable can receive an owned value that its real implementation only borrows.
+            Some(caller) if reference_contract(input).is_ok_and(|(referent, write)| !write && &referent == caller) => {
+                explicit_place_argument(
+                    &mut lifted,
+                    place(plan_index(index) + 1, span),
+                    OwnershipFact::Borrow,
+                    input,
+                    IncanInputAccess::Shared,
+                    span,
+                )?
+            }
             Some(caller) => choose_optional_input(module, &mut lifted, &defaults, index, input, caller, span)?,
             None => defaults.evaluate(module, &mut lifted, index, input, span)?,
         };
@@ -206,7 +218,7 @@ fn lower_optional_adapter(
     for nested in std::mem::take(&mut lifted.synthesized) {
         synthesize(builder, nested);
     }
-    adopt_lifted(builder, &lifted);
+    adopt_lifted(builder, &mut lifted)?;
     Ok(Function::new(
         adapter.name.clone(),
         argument_parameters(caller_inputs, span),
@@ -228,7 +240,9 @@ fn choose_optional_input(
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     let Some((_, payload)) = optional_slot(builder, caller) else {
-        return Err("unsupported native callable adapter input representation".into());
+        return Err(format!(
+            "unsupported native callable adapter input {slot}: {caller:?} for {input:?}"
+        ));
     };
     if payload != *input {
         return Err("unsupported native callable adapter with a differently passed optional payload".into());

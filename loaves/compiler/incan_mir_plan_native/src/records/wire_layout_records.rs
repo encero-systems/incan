@@ -284,49 +284,43 @@ pub(crate) fn wire_model_declaration(value: &ModelDeclaration) -> Result<Wire, S
             b"\x99\xc6EI\x8d\x81",
             list(&value.unavailable_native_fields, |item0| Ok(Wire::integer(*item0)))?,
         ),
-        required(
-            b"\x3c\xc5\x9c\x82\x59\x64",
-            list(&value.argument_model_presence, |omittable| {
-                Ok(Wire::Boolean(*omittable))
-            })?,
-        ),
     ]))
 }
 
 /// Read one `StoredLayoutModelDeclaration` record in its identity-ordered field slots.
 pub(crate) fn read_model_declaration(value: &Wire, positions: &WirePositions) -> Result<ModelDeclaration, String> {
-    let fields = wire_fields(value, 24)?;
+    let fields = wire_fields(value, 23)?;
     Ok(ModelDeclaration {
-        name: text(&fields[12].value)?,
-        public: boolean_value(&fields[23].value)?,
-        fields: read_list(&fields[18].value, |item0| read_parameter(item0, positions))?,
+        name: text(&fields[11].value)?,
+        public: boolean_value(&fields[22].value)?,
+        fields: read_list(&fields[17].value, |item0| read_parameter(item0, positions))?,
         field_public: read_list(&fields[0].value, boolean_value)?,
-        derives: read_list(&fields[16].value, text)?,
+        derives: read_list(&fields[15].value, text)?,
         span: read_source_span(&fields[5].value, positions)?,
-        view_lifetime_count: number(&fields[10].value)?,
+        view_lifetime_count: number(&fields[9].value)?,
         source_name: text(&fields[3].value)?,
-        library_item: text(&fields[13].value)?,
+        library_item: text(&fields[12].value)?,
         library_type_arguments: read_list(&fields[4].value, |item0| read_plan_type(item0, positions))?,
-        field_serde_names: read_list(&fields[8].value, text)?,
+        field_serde_names: read_list(&fields[7].value, text)?,
+        argument_model_presence: None,
         checked_deserialize: text(&fields[1].value)?,
         reflection_metadata: read_optional(&fields[2].value, |children| {
             read_list(&children[0], |item1| read_field_metadata(item1, positions))
         })?,
-        field_metadata_carrier: boolean_value(&fields[11].value)?,
+        field_metadata_carrier: boolean_value(&fields[10].value)?,
         comparison_methods: read_list(&fields[6].value, text)?,
-        fallible_iterator: read_optional(&fields[17].value, |children| {
+        fallible_iterator: read_optional(&fields[16].value, |children| {
             read_fallible_iterator_methods(&children[0], positions)
         })?,
-        iterator: read_optional(&fields[22].value, |children| {
+        iterator: read_optional(&fields[21].value, |children| {
             read_iterator_methods(&children[0], positions)
         })?,
-        callable_method: text(&fields[20].value)?,
-        callable_signature: read_list(&fields[9].value, |item0| read_plan_type(item0, positions))?,
-        string_conversion_root: text(&fields[21].value)?,
-        string_conversion_trait: text(&fields[15].value)?,
-        native_trait_adoptions: read_list(&fields[19].value, |item0| read_native_trait_adoption(item0, positions))?,
-        unavailable_native_fields: read_list(&fields[14].value, number)?,
-        argument_model_presence: read_list(&fields[7].value, boolean_value)?,
+        callable_method: text(&fields[19].value)?,
+        callable_signature: read_list(&fields[8].value, |item0| read_plan_type(item0, positions))?,
+        string_conversion_root: text(&fields[20].value)?,
+        string_conversion_trait: text(&fields[14].value)?,
+        native_trait_adoptions: read_list(&fields[18].value, |item0| read_native_trait_adoption(item0, positions))?,
+        unavailable_native_fields: read_list(&fields[13].value, number)?,
     })
 }
 

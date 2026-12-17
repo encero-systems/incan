@@ -9,7 +9,10 @@ const PREFIX: str = "incan.graph.executable/1/"
 const HEADER: str = "// Generated from the Incan executable shapes by scripts/generate_executable_projection.incn."
 # The invocation-only fields each native projection initializes explicitly, by model name.
 const OMITTED_FIELDS: FrozenDict[str, str] = {
-    "Body": "nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes",
+    "Body": (
+        "nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes, "
+        + "argument_model_bindings"
+    ),
     "BodyIrModule": (
         "runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables, "
         + "inherited_receiver_bodies"
@@ -174,7 +177,11 @@ def projections(source: str) -> Result[Dict[str, list[str]], str]:
 def run(root: Path, check: bool) -> Result[None, str]:
     """Regenerate the Rust projections or check their complete bytes."""
     schemas = root.joinpath("loaves/compiler/internal_models/src")
-    source = read(schemas.joinpath("executable_body_shapes.incn"))? + read(schemas.joinpath("executable_declaration_shapes.incn"))?
+    source = (
+        read(schemas.joinpath("executable_body_shapes.incn"))?
+        + read(schemas.joinpath("executable_argument_model_shapes.incn"))?
+        + read(schemas.joinpath("executable_declaration_shapes.incn"))?
+    )
     generated = projections(source)?
     mut lines = [str(HEADER), ""]
     for name in sorted([name for name in generated.keys()]):

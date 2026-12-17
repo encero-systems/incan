@@ -191,6 +191,7 @@ impl BodyBuilder<'_, '_> {
         let hook_name = identity.declaration_name.clone();
         self.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+                argument_models: Vec::new(),
                 receiver_type: Some(ty.clone()),
                 trait_arguments: None,
                 name: format!("{owner}.{hook_name}"),

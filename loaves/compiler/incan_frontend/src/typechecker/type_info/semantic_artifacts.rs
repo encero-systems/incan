@@ -224,6 +224,8 @@ pub struct ExpressionArtifacts {
     pub local_partial_method_targets: HashMap<crate::ast::Span, String>,
     /// Methods read from already evaluated nominal values, with the receiver access their declaration requires.
     pub bound_method_values: HashMap<crate::ast::Span, BoundMethodValue>,
+    /// The bound callable type used by a member call whose single operand is an argument model.
+    pub(crate) argument_model_members: HashMap<crate::ast::Span, ResolvedType>,
     /// Callable descriptions selected by compiler-known signature queries.
     pub(crate) signature_reflections:
         HashMap<crate::ast::Span, crate::typechecker::signature_reflection::CheckedSignatureReflection>,
@@ -238,6 +240,8 @@ pub struct BoundMethodValue {
     pub mutable: bool,
     /// Whether the receiver is a temporary the bound value owns, as in `make().send`, instead of a place it lends.
     pub owned_receiver: bool,
+    /// Invocation takes checked presence slots for defaults when the read supplies an argument model.
+    pub(crate) argument_presence: bool,
     /// The original signature retained when the read result has a decorator's caller-facing signature.
     pub(crate) undecorated: Option<ResolvedType>,
     /// Checked decorator applications specialized to this read's receiver and signature.

@@ -530,7 +530,11 @@ impl std::fmt::Display for DisplayType<'_> {
                 if let Some(signature) = self.ty.stored_callable_signature() {
                     return write!(f, "{}[{}]", incan_lang::lang::callables::NAME, self.nested(signature));
                 }
-                write_type_name(f, name, self.style)?;
+                if let Some(operation) = crate::typechecker::TypeChecker::retained_callable_type_operation(name) {
+                    f.write_str(operation.declaration())?;
+                } else {
+                    write_type_name(f, name, self.style)?;
+                }
                 write!(f, "[")?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {

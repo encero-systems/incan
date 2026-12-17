@@ -28,3 +28,9 @@ pub from loaf.primitives.reflection import (
     byte_view,
     text_view,
 )
+
+# The compiler reduces these declarations by their checked identity.
+
+pub type ArgumentsOf[F] = F
+pub type SignatureOf[F] = F
+pub type ReturnOf[F] = F

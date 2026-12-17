@@ -151,11 +151,11 @@ pub fn lower_function(
     initialize_body_frame(module, body, &mut builder, &parameters, &declared_type, &span)?;
     lower_frame_block(module, &mut builder, body)?;
     finish_body_frame(&mut builder, &return_type, &span)?;
-    // A reached stored reconstruction can introduce nested result carriers in its checked codec calls.
-    intrinsics.extend(builder.intrinsics.drain(intrinsics.len()..));
 
     // 3. Retain the completed frame and any producer or program entry wrappers.
     crate::callable_optionals::retain_optional_adapters(module, &mut builder)?;
+    // The adapters still need the exact carrier slots admitted while lowering the caller's checked body.
+    intrinsics.extend(builder.intrinsics.drain(intrinsics.len()..));
     let mut function = Function::new(
         builder.name.clone(),
         parameters,
@@ -363,8 +363,8 @@ fn body_builder(
     };
     let mut selected_unions = unions.to_vec();
     retain_body_unions(&mut selected_unions, &program.union_types, body);
-    let (scoped_locals, scope_parents) = frame_scopes(body);
-    let locals = frame_locals(
+    let (mut scoped_locals, scope_parents) = frame_scopes(body);
+    let mut locals = frame_locals(
         &program.constructors,
         module,
         body,
@@ -375,7 +375,32 @@ fn body_builder(
         intrinsics,
     )?;
     let module_identity = body_module_identity(body)?;
-    let reference_values = reference_value_storage(body, &names, &bindings)?;
+    let mut reference_values = reference_value_storage(body, &names, &bindings)?;
+    let mut function_pointer_locals = function_pointer_storage(body);
+    let mut iteration_locals = list_iterator_locals(&body.block);
+    let local_offset = if body.argument_expansion.is_some() {
+        let count = plan_index(start.parameters.len());
+        locals.splice(
+            1..1,
+            start.parameters.iter().map(|parameter| Local {
+                ty: parameter.ty.clone(),
+                span: parameter.span.clone(),
+            }),
+        );
+        for (local, _) in &mut scoped_locals {
+            *local += count;
+        }
+        for local in reference_values
+            .iter_mut()
+            .chain(&mut function_pointer_locals)
+            .chain(&mut iteration_locals)
+        {
+            *local += count;
+        }
+        count
+    } else {
+        0
+    };
     let callable_name_dynamic_profile = callable_name_profile(module, &module_identity)?;
     Ok(Builder {
         program: program.clone(),
@@ -408,22 +433,23 @@ fn body_builder(
         unproven_closures: Vec::new(),
         closure_drop: Vec::new(),
         unions: selected_unions,
-        local_offset: 0,
+        local_offset,
         consuming_closure_frame: false,
         intrinsics: intrinsics.to_vec(),
         generator_handle: -1,
         instances: Vec::new(),
         type_parameters: names,
         type_arguments: bindings,
+        argument_model_bindings: std::sync::Arc::clone(&body.argument_model_bindings),
         callable_type_arguments: type_arguments.to_vec(),
         trait_environment: body.trait_default_instantiation.clone(),
-        function_pointer_locals: function_pointer_storage(body),
+        function_pointer_locals,
         name: start.selected_name,
         synthesized: Vec::new(),
         materialized_closures: Vec::new(),
         step_element: None,
         anchor: None,
-        iteration_locals: list_iterator_locals(&body.block),
+        iteration_locals,
         step_bindings: Vec::new(),
         step_clauses: Vec::new(),
         scoped_locals,
@@ -476,6 +502,31 @@ fn initialize_body_frame(
         {
             builder.owned.push(plan_index(index) + 1);
         }
+    }
+    if let Some(expansion) = &body.argument_expansion {
+        let (model_parameter, receivers) = body
+            .params
+            .split_last()
+            .ok_or("forwarding frame has no model parameter")?;
+        if model_parameter.local != expansion.model || receivers.len() > parameters.len() {
+            return Err("forwarding frame has an invalid lexical parameter layout".into());
+        }
+        for (slot, (receiver, input)) in receivers.iter().zip(parameters).enumerate() {
+            let local = builder.plan_local(receiver.local);
+            crate::closure_lifting::bind_closure_input(
+                builder,
+                local,
+                plan_index(slot) + 1,
+                &input.ty,
+                &input.ty,
+                span,
+            )?;
+        }
+        let inputs = parameters[receivers.len()..]
+            .iter()
+            .map(|parameter| parameter.ty.clone())
+            .collect::<Vec<_>>();
+        crate::argument_models::collect_argument_model(builder, expansion, &inputs, receivers.len(), span)?;
     }
     let entry = is_program_entry(module, body);
     if entry {
@@ -671,7 +722,12 @@ fn frame_locals(
             ty = iterator_storage(ty)?;
         }
         for parameter in &body.params {
-            if parameter.local == local.id {
+            if parameter.local == local.id
+                && body
+                    .argument_expansion
+                    .as_ref()
+                    .is_none_or(|expansion| expansion.model != local.id)
+            {
                 let represented = parameter_representation(body, local.id.index(), ty)?;
                 ty = stored_parameter_type(body, parameter, represented)?;
             }
@@ -785,6 +841,13 @@ pub fn frame_parameters(
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
     for parameter in &body.params {
+        if body
+            .argument_expansion
+            .as_ref()
+            .is_some_and(|expansion| expansion.model == parameter.local)
+        {
+            continue;
+        }
         let ty = frame_parameter_type_for_frame(
             constructors,
             nominals,
@@ -808,6 +871,24 @@ pub fn frame_parameters(
             ty,
             span: indexed_location(&starts, &parameter.span, file),
         });
+    }
+    if let Some(expansion) = &body.argument_expansion
+        && let Some(inputs) =
+            crate::argument_models::declaration_invocation_inputs(constructors, module, body, intrinsics, file)?
+    {
+        let signature = crate::argument_models::closed_source(&body.argument_model_bindings, &expansion.source)?;
+        for (slot, ty) in signature.parameters.iter().zip(inputs) {
+            let name = slot
+                .parameter
+                .name
+                .clone()
+                .ok_or("forwarding invocation has an unnamed parameter")?;
+            parameters.push(Parameter {
+                name,
+                ty,
+                span: indexed_location(&starts, &body.span, file),
+            });
+        }
     }
     Ok(parameters)
 }

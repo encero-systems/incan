@@ -33,7 +33,7 @@ use crate::plan_product_inputs::{
 use crate::program_context::ProgramContext;
 use crate::scalar_store::{ProductEvent, report_scalar, report_scalar_refusal, reported, retained_scalar};
 use crate::trace_channel::frame_product;
-use crate::type_parameters::{Instance, request_instance_with_defaults};
+use crate::type_parameters::{Instance, request_projected_instance};
 
 /// Separates a closed instance's request identity from its generic body's checked witness in the product key.
 const INSTANCE_FUNCTION: &str = "incan.instance-function/2";
@@ -106,7 +106,7 @@ fn encode_named_request(request: &Instance, declaration: &str) -> Result<Vec<u8>
         }
         arguments.push(argument);
     }
-    if request.callable_defaults.is_empty() {
+    if request.callable_defaults.is_empty() && request.argument_models.is_empty() {
         return encode_instance_request(
             declaration,
             &arguments,
@@ -120,6 +120,11 @@ fn encode_named_request(request: &Instance, declaration: &str) -> Result<Vec<u8>
         owned_callable_slots: request.owned_callable_slots.clone(),
         original_callable: request.original_callable,
         default_sources: request.callable_defaults.iter().map(encode_supplier).collect(),
+        argument_models: request
+            .argument_models
+            .iter()
+            .map(crate::argument_models::encode_model_binding)
+            .collect::<Result<_, _>>()?,
     })
 }
 
@@ -286,8 +291,10 @@ pub fn restore_requests(
 ) -> Option<Vec<Instance>> {
     let mut restored = Vec::new();
     for row in encoded {
-        let (declaration, authored, slots, original, defaults) = match decode_instance_request(row) {
-            Ok((declaration, authored, slots, original)) => (declaration, authored, slots, original, Vec::new()),
+        let (declaration, authored, slots, original, defaults, models) = match decode_instance_request(row) {
+            Ok((declaration, authored, slots, original)) => {
+                (declaration, authored, slots, original, Vec::new(), Vec::new())
+            }
             Err(_) => {
                 let record = decode_callable_default_instance(row).ok()?;
                 let defaults = record
@@ -304,6 +311,12 @@ pub fn restore_requests(
                     record.owned_callable_slots,
                     record.original_callable,
                     defaults,
+                    record
+                        .argument_models
+                        .into_iter()
+                        .map(crate::argument_models::restore_model_binding)
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()?,
                 )
             }
         };
@@ -334,7 +347,10 @@ pub fn restore_requests(
                 return None;
             }
         }
-        request_instance_with_defaults(&mut restored, body, arguments, slots, original, defaults);
+        if models.iter().any(|model| !body.type_parameters.contains(&model.binder)) {
+            return None;
+        }
+        request_projected_instance(&mut restored, body, arguments, slots, original, defaults, models.into());
     }
     Some(restored)
 }

@@ -178,7 +178,7 @@ impl TypeChecker {
     }
 
     /// Apply type bindings to callable parameters while preserving names, default markers, and parameter kind.
-    pub(in crate::typechecker::check_expr) fn substitute_callable_params(
+    pub(in crate::typechecker) fn substitute_callable_params(
         params: &[CallableParam],
         bindings: &std::collections::HashMap<String, ResolvedType>,
     ) -> Vec<CallableParam> {

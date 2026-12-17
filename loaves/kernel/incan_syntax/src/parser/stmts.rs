@@ -108,7 +108,9 @@ impl<'a> Parser<'a> {
         let start = self.current_span().start;
 
         // `return` and `assert` are read before vocab block keywords, so an imported vocab cannot claim them.
-        let stmt = if self.check_keyword(KeywordId::If) {
+        let stmt = if self.check_keyword(KeywordId::Def) {
+            self.forwarding_closure_statement()?
+        } else if self.check_keyword(KeywordId::If) {
             self.if_stmt()?
         } else if self.check_keyword(KeywordId::With) {
             self.with_stmt()?

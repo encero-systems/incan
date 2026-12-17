@@ -309,6 +309,7 @@ mod tests {
                     kind: bir::StatementKind::Call {
                         destination: None,
                         callee: bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+                            argument_models: Vec::new(),
                             name: target.declaration_name.clone(),
                             direct_call_id: None,
                             builtin: None,
@@ -357,6 +358,8 @@ mod tests {
             runtime_requirements: Vec::new(),
             panic_facts: Vec::new(),
             is_async: false,
+            argument_expansion: None,
+            argument_model_bindings: Default::default(),
             retired_rust_facade_wire: None,
             native_attributes: Vec::new(),
         }

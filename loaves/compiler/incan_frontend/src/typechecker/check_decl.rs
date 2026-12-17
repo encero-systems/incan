@@ -135,6 +135,7 @@ fn local_type_for_param(kind: ParamKind, ty: ResolvedType) -> ResolvedType {
     match kind {
         ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => ty,
         ParamKind::RestPositional => list_ty(ty),
+        ParamKind::RestKeyword if TypeChecker::argument_model_callable(&ty).is_some() => ty,
         ParamKind::RestKeyword => dict_ty(ResolvedType::Str, ty),
     }
 }

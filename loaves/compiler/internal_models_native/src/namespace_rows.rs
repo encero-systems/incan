@@ -6,9 +6,10 @@ use crate::callable_schema::{CALLABLE_PRODUCT, callable_descriptions, callable_r
 use crate::crumb_rows::{field_value, operation_budget, required_value};
 use crate::graph_crumb_fields::{graph_read_budget, graph_read_budget_at_depth, items, text};
 use crate::namespace_schema::{
-    API_METHOD_DESCRIPTION, CALLABLE_RESULT_DEPENDENCY, CHECKED_SCALAR_KEYS, METHOD_READ_DECORATORS,
-    NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA, NEWTYPE_CONSTRAINT_KEY_DESCRIPTION,
-    SIGNATURE_PARAM, callable_result_api_descriptions, checked_scalar_key_description, decorated_method_description,
+    API_METHOD_DESCRIPTION, ARGUMENT_MODEL_BOUNDS, CALLABLE_RESULT_DEPENDENCY, CHECKED_SCALAR_KEYS,
+    METHOD_READ_DECORATORS, NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA,
+    NEWTYPE_CONSTRAINT_KEY_DESCRIPTION, SIGNATURE_PARAM, TYPE_PARAM_DESCRIPTION, argument_model_bounds_description,
+    callable_result_api_descriptions, checked_scalar_key_description, decorated_method_description,
     namespace_descriptions_for_signature, namespace_field_is_canonical, namespace_root, rich_type_ref_description,
 };
 use crate::plan_wire_rows::{PreparedWireReader, wire_field, write_wire, write_wire_with_budget};
@@ -95,6 +96,9 @@ fn fields(values: &[NamespaceField], shape: &mut NamespaceShape) -> Result<Vec<V
             } else if field.identity == CALLABLE_RESULT_DEPENDENCY {
                 shape.result_dependencies = true;
                 projected.absent = AbsentPolicy::Empty;
+            } else if field.identity == ARGUMENT_MODEL_BOUNDS {
+                shape.argument_models = true;
+                projected.absent = AbsentPolicy::NoneValue;
             }
             Ok(projected)
         })
@@ -113,6 +117,7 @@ struct NamespaceShape {
     method_reads: bool,
     result_dependencies: bool,
     check_known_scalars: bool,
+    argument_models: bool,
 }
 
 /// Detect declared extensions during projection so ordinary namespaces retain their exact byte format.
@@ -305,7 +310,7 @@ pub struct PreparedNamespaceReader {
 crate::incan_debug::incan_debug!(PreparedNamespaceReader { reader });
 
 static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-    let descriptions = namespace_descriptions_for_signature(false, false, false, false);
+    let descriptions = namespace_descriptions_for_signature(false, false, false, false, false);
     let mut reader = revision_reader(
         &namespace_root(),
         &descriptions,
@@ -313,20 +318,22 @@ static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::
         "checked namespace",
     )?
     .with_revision(API_METHOD_DESCRIPTION, decorated_method_description())?
-    .with_revision(NEWTYPE_CONSTRAINT_KEY_DESCRIPTION, checked_scalar_key_description())?;
+    .with_revision(NEWTYPE_CONSTRAINT_KEY_DESCRIPTION, checked_scalar_key_description())?
+    .with_revision(TYPE_PARAM_DESCRIPTION, argument_model_bounds_description())?;
     for (slot, description) in callable_result_api_descriptions() {
         reader = reader.with_revision(slot, description)?;
     }
     Ok(reader)
 });
-static NAMESPACE_WRITERS: [OnceLock<Result<PreparedWireReader, String>>; 16] = [const { OnceLock::new() }; 16];
+static NAMESPACE_WRITERS: [OnceLock<Result<PreparedWireReader, String>>; 32] = [const { OnceLock::new() }; 32];
 
 /// Prepare each of the finite namespace dictionaries once for all writes of that shape.
 fn namespace_writer(shape: &NamespaceShape) -> Result<&'static PreparedWireReader, String> {
     let index = usize::from(shape.rich)
         | (usize::from(shape.method_reads) << 1)
         | (usize::from(shape.result_dependencies) << 2)
-        | (usize::from(shape.check_known_scalars) << 3);
+        | (usize::from(shape.check_known_scalars) << 3)
+        | (usize::from(shape.argument_models) << 4);
     if index == 0 {
         return NAMESPACE_WIRE.as_ref().map_err(Clone::clone);
     }
@@ -337,6 +344,7 @@ fn namespace_writer(shape: &NamespaceShape) -> Result<&'static PreparedWireReade
                 shape.method_reads,
                 shape.result_dependencies,
                 shape.check_known_scalars,
+                shape.argument_models,
             );
             PreparedWireReader::create(&namespace_root(), &descriptions, "checked namespace")
         })
@@ -608,15 +616,16 @@ pub fn encode_callable_inventory(root: &NamespaceAtom) -> Result<Vec<u8>, String
         required_value(b"digest", Value::Binary(checksum.digest)),
         required_value(b"produc", value),
     ]);
-    let (descriptions, _) = callable_descriptions(shape.rich, shape.result_dependencies);
+    let (descriptions, _) = callable_descriptions(shape.rich, shape.result_dependencies, shape.argument_models);
     write_wire(CALLABLE_PRODUCT, &descriptions, envelope)
 }
 
 /// Authenticate all fields, including the current source positions, before rebuilding any callable.
 pub fn decode_callable_inventory(encoded: &[u8]) -> Result<NamespaceAtom, String> {
-    let (descriptions, type_ref) = callable_descriptions(false, false);
+    let (descriptions, type_ref) = callable_descriptions(false, false, false);
     let reader = revision_reader(CALLABLE_PRODUCT, &descriptions, type_ref, "callable publication")?
-        .with_revision(descriptions.len() - 2, callable_result_export_description())?;
+        .with_revision(descriptions.len() - 2, callable_result_export_description())?
+        .with_revision(TYPE_PARAM_DESCRIPTION, argument_model_bounds_description())?;
     let mut budget = graph_read_budget()?;
     let row = reader.admit(encoded, &mut budget, &mut Vec::new())?;
     let (bytes, elements) = codec_allowance(&budget);

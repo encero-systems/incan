@@ -200,6 +200,9 @@ impl TypeChecker {
         let seeded_type_bindings =
             self.seed_function_type_bindings(func_name, info, explicit_type_args, expected_return_ty, call_span);
         let params_with_explicit = Self::substitute_callable_params(&info.params, &seeded_type_bindings);
+        let params_with_explicit = self
+            .forwarding_declaration_parameters(&params_with_explicit)
+            .unwrap_or(params_with_explicit);
         let contextual_params = self.contextualize_source_callable_params(
             &params_with_explicit,
             args,
@@ -372,6 +375,40 @@ impl TypeChecker {
         }
     }
 
+    /// Keep a projection's callable source before argument conversion discards its declaration identity.
+    fn retain_checked_argument_projections(
+        &mut self,
+        info: &FunctionInfo,
+        args: &[CallArg],
+        bindings: &std::collections::HashMap<String, ResolvedType>,
+        span: Span,
+    ) {
+        use crate::typechecker::signature_projections::{argument_model_bound_key, demands_argument_projection};
+
+        for binder in &info.type_params {
+            let bounds = info.type_param_bound_details.get(&argument_model_bound_key(binder));
+            let forwarding_binder = matches!(
+                Self::forwarding_parameter_source(&info.params),
+                Some(ResolvedType::Named(name) | ResolvedType::TypeVar(name)) if name == binder
+            );
+            if bounds.is_none() && !forwarding_binder && !demands_argument_projection(&info.return_type, binder) {
+                continue;
+            }
+            let Some(source) = bindings.get(binder) else { continue };
+            let args = Self::arguments_with_parameter_types(&info.params, args);
+            let expression = args.iter().find_map(|(expression, parameter)| {
+                matches!(parameter, ResolvedType::Named(name) | ResolvedType::TypeVar(name) if name == binder)
+                    .then_some(*expression)
+            });
+            let bounds: &[crate::symbols::TypeBoundInfo] = bounds.map_or(&[], Vec::as_slice);
+            if forwarding_binder {
+                self.retain_argument_model_signature(binder, source, None, bounds, span);
+            } else if let Some(expression) = expression {
+                self.retain_argument_model_binding(binder, expression, source, bounds, span);
+            }
+        }
+    }
+
     /// Publish a checked function call's parameter, bound, constructor and result facts in their established order.
     /// Conditional facts use the validator's original diagnostic checkpoint, including explicit arity refusals.
     pub(super) fn finish_checked_function_call(&mut self, completion: FunctionCallCompletion<'_>) -> ResolvedType {
@@ -417,6 +454,12 @@ impl TypeChecker {
             Self::type_argument_origin(explicit_type_args),
             call_span,
         );
+        self.check_argument_model_obligations(
+            &info.type_params,
+            &info.type_param_bound_details,
+            &type_bindings,
+            call_span,
+        );
         if info.is_async {
             self.warn_if_unawaited_async_call(func_name, call_span);
         }
@@ -449,6 +492,7 @@ impl TypeChecker {
         // Written type arguments seed the same bindings inference closes, and their call publishes the same closed
         // executable result: a native template such as `FrozenList<T>` is substituted only here (#2447).
         if explicit_arity_ok && self.errors.len() == errors_before_call {
+            self.retain_checked_argument_projections(info, args, &type_bindings, call_span);
             self.retain_body_ir_call_arguments(
                 info,
                 args,
@@ -490,12 +534,30 @@ impl TypeChecker {
             self.record_explicit_input_call(callee_identity.as_ref(), &resolved_params, None, source, call_span);
         }
         // Expression checking reads a closed native frozen result through its source frozen view.
-        self.type_info
+        if info.type_params.iter().any(|binder| {
+            crate::typechecker::signature_projections::demands_argument_projection(&info.return_type, binder)
+        }) {
+            // The projected header is the public result contract. Inferred body storage can still describe a
+            // wrapper's deferred lexical parameter, which has no place in the caller's frame.
+            let result = self.close_argument_model_result(&info.return_type, &type_bindings, call_span);
+            self.type_info
+                .calls
+                .inferred_call_result_types
+                .insert(call_span, result.clone());
+            self.type_info
+                .calls
+                .body_ir_call_result_types
+                .insert(call_span, result.clone());
+            return result;
+        }
+        let result = self
+            .type_info
             .calls
             .body_ir_call_result_types
             .get(&call_span)
             .or_else(|| self.type_info.calls.inferred_call_result_types.get(&call_span))
             .map(crate::typechecker::native_storage::source_frozen_view)
-            .unwrap_or_else(|| substitute_resolved_type(&info.return_type, &type_bindings))
+            .unwrap_or_else(|| substitute_resolved_type(&info.return_type, &type_bindings));
+        self.expand_type_aliases(result)
     }
 }

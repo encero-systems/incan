@@ -130,6 +130,8 @@ impl BodyBuilder<'_, '_> {
                 params: parameters,
                 captured_operands: vec![supplier],
                 body: Box::new(bir::ClosureBody {
+                    argument_presence: false,
+                    argument_expansion: None,
                     native_storage: None,
                     function_item: false,
                     consumes_environment: false,
@@ -195,6 +197,7 @@ impl BodyBuilder<'_, '_> {
         );
         let result = self.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+                argument_models: Vec::new(),
                 name: target.name,
                 direct_call_id: target.direct_call_id,
                 builtin: None,
@@ -216,6 +219,8 @@ impl BodyBuilder<'_, '_> {
                 params: parameters,
                 captured_operands: Vec::new(),
                 body: Box::new(bir::ClosureBody {
+                    argument_presence: false,
+                    argument_expansion: None,
                     native_storage: None,
                     function_item: false,
                     consumes_environment: false,
@@ -668,6 +673,7 @@ impl BodyBuilder<'_, '_> {
 
         // ---- Checked function forwarding ----
         let callee = bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+            argument_models: Vec::new(),
             receiver_type: None,
             trait_arguments: None,
             name: target.name,
@@ -715,6 +721,8 @@ impl BodyBuilder<'_, '_> {
                 params: frame.parameters,
                 captured_operands: frame.captured_operands,
                 body: Box::new(bir::ClosureBody {
+                    argument_presence: false,
+                    argument_expansion: None,
                     native_storage: None,
                     function_item: false,
                     consumes_environment: false,

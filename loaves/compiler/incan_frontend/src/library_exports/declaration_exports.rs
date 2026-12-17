@@ -57,18 +57,34 @@ pub(crate) fn checked_function_export(
         ));
     }
 
-    let default_context = DefaultPathContext::for_callable_parameters(checker);
-    export.param_defaults = function
-        .params
-        .iter()
-        .map(|param| {
-            param
-                .node
-                .default
-                .as_ref()
-                .map(|default| checked_param_default(default, default_context))
-        })
-        .collect();
+    let forwarding = checker
+        .type_info()
+        .declarations
+        .function_bindings_by_span
+        .get(&span)
+        .is_some_and(|binding| TypeChecker::forwarding_parameter_source(&binding.params).is_some())
+        || function.decorators.first().is_some_and(|decorator| {
+            !decorator.node.is_call
+                && checker
+                    .type_info()
+                    .declarations
+                    .argument_model_calls
+                    .contains_key(&decorator.span)
+        });
+    if !forwarding {
+        let default_context = DefaultPathContext::for_callable_parameters(checker);
+        export.param_defaults = function
+            .params
+            .iter()
+            .map(|param| {
+                param
+                    .node
+                    .default
+                    .as_ref()
+                    .map(|default| checked_param_default(default, default_context))
+            })
+            .collect();
+    }
     Some(export)
 }
 
@@ -89,7 +105,7 @@ pub(super) fn checked_function_export_from_info(name: &str, info: &FunctionInfo)
 }
 
 /// Publish declared callable binders in source order using the type arguments already resolved for each bound.
-fn checked_callable_type_params(
+pub(super) fn checked_callable_type_params(
     names: &[String],
     bounds: &std::collections::HashMap<String, Vec<TypeBoundInfo>>,
 ) -> Vec<CheckedTypeParam> {
@@ -100,6 +116,11 @@ fn checked_callable_type_params(
             bounds: bounds
                 .get(name)
                 .map_or_else(Vec::new, |bounds| map_type_bound_infos(bounds)),
+            argument_model_bounds: bounds
+                .get(&crate::typechecker::signature_projections::argument_model_bound_key(
+                    name,
+                ))
+                .map(|bounds| map_type_bound_infos(bounds)),
         })
         .collect()
 }
@@ -359,6 +380,7 @@ fn checked_type_params(type_params: &[TypeParam], checker: &TypeChecker) -> Opti
             Some(CheckedTypeParam {
                 name: type_param.name.clone(),
                 bounds: map_type_bound_infos(checked),
+                argument_model_bounds: None,
             })
         })
         .collect()

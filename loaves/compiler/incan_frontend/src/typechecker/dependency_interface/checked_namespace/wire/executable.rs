@@ -3,6 +3,7 @@
 use super::{Cell, CheckedNamespaceError, NamespaceCell, Project, read_fields};
 use incan_lang::errors::ErrorKind;
 use incan_lang::lang::builtins::{BuiltinFnId, BuiltinMethodId};
+use incan_lang::lang::callables::ParamKind;
 use incan_lang::lang::surface::methods::bytes_methods::BytesMethodId;
 use incan_lang::lang::surface::methods::clone_methods::CloneMethodId;
 use incan_lang::lang::surface::methods::dict_methods::DictMethodId;
@@ -20,25 +21,28 @@ use incan_lang::lang::surface::methods::string_methods::StringMethodId;
 use incan_lang::lang::types::numerics::{IntegerHelperFamily, IntegerHelperOperation, NumericResizeMethodId};
 use incan_semantics_core::CompilerNodeId;
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentBinding, ArgumentElement, AssertionKind, BinOp, Block, Body, BodyIrModule, BoundArgument,
-    CallableParam, CallableParamDefault, CallableRepresentation, CallableTarget, Callee, CheckedBridgeCall,
-    CheckedBridgeOperation, CheckedForeignCall, CheckedInputParameter, CheckedInputProfile, CheckedOwnedInitializer,
-    ClassInheritance, ClassMethodImplementation, ClosureBody, Constant, ConstantDeclaration, ConstructorTarget,
-    DecoratedBinding, DecoratedInitialization, DefaultComputation, DictEntry, EntrypointEffect, EnumDeclaration,
-    EnumVariantDeclaration, EnumVariantTarget, ExplicitInputBinding, FieldMetadata, FieldlessEnumDeclaration,
-    FieldlessEnumVariantDeclaration, FieldlessEnumVariantTarget, FormatPart, FormatStyle, GeneratorBody, GlobalPlace,
-    GlobalWritePolicy, HelperOp, ImplementedTrait, IsInstanceRvalue, IsInstanceTarget, IterProtocol,
-    LinkedStaticAccessors, LinkedStaticGuardAccessors, LoafCallable, LoafTraitCall, LocalCallableTarget, LocalDecl,
-    LocalId, LocalOrigin, MatchArm, MethodPartialDefaults, MethodTarget, NamedCallableTarget, NativeCallableParameter,
-    NativeClosureStorage, NativeUnionDeclaration, NewtypeDeserialize, NewtypePredicate, NewtypeStringConversion,
-    NominalDeclaration, NominalPatternTarget, NumericNewtypeConstant, Operand, OwnershipFact, PanicFact, PanicReason,
-    Pattern, PatternBinding, Place, PlaceElem, PlaceOperand, PlaceRoot, PrimitiveTraitAdapter, ProviderActivation,
-    ProviderActivationState, ProviderOperationInput, ProviderOperationPlan, RaceArm, ReflectionOperation,
-    ResultVariant, ResultVariantKind, ReturnedView, Rvalue, ScopeId, ScopeInfo, SpreadElement, SpreadKind, Statement,
-    StatementKind, StaticDeclaration, StaticInitializer, StringConversionContract, StringConversionSelection,
-    TraitAdoption, TraitFieldImplementation, TraitImplementation, TraitTypeArgument, TryErrorRouting,
-    TypeAliasDeclaration, TypeMetadataOperation, TypeMetadataTarget, TypedNumericConstant, UnOp, UnsafeAcknowledgment,
-    ValidatedConstructor, ValueEnumBacking, ValueEnumDeclaration, ValueEnumVariantDeclaration, ValueEnumVariantTarget,
+    AggregateKind, ArgumentBinding, ArgumentElement, ArgumentModelBinding, ArgumentModelInheritance,
+    ArgumentModelInput, ArgumentModelSignature, ArgumentModelSource, ArgumentModelWrapper,
+    ArgumentParameterDocumentation, ArgumentParameterExpansion, AssertionKind, BinOp, Block, Body, BodyIrModule,
+    BoundArgument, CallableParam, CallableParamDefault, CallableRepresentation, CallableTarget, Callee,
+    CheckedBridgeCall, CheckedBridgeOperation, CheckedForeignCall, CheckedInputParameter, CheckedInputProfile,
+    CheckedOwnedInitializer, ClassInheritance, ClassMethodImplementation, ClosureBody, Constant, ConstantDeclaration,
+    ConstructorTarget, DecoratedBinding, DecoratedInitialization, DefaultComputation, DictEntry, EntrypointEffect,
+    EnumDeclaration, EnumVariantDeclaration, EnumVariantTarget, ExplicitInputBinding, FieldMetadata,
+    FieldlessEnumDeclaration, FieldlessEnumVariantDeclaration, FieldlessEnumVariantTarget, FormatPart, FormatStyle,
+    GeneratorBody, GlobalPlace, GlobalWritePolicy, HelperOp, ImplementedTrait, IsInstanceRvalue, IsInstanceTarget,
+    IterProtocol, LinkedStaticAccessors, LinkedStaticGuardAccessors, LoafCallable, LoafTraitCall, LocalCallableTarget,
+    LocalDecl, LocalId, LocalOrigin, MatchArm, MethodPartialDefaults, MethodTarget, NamedCallableTarget,
+    NativeCallableParameter, NativeClosureStorage, NativeUnionDeclaration, NewtypeDeserialize, NewtypePredicate,
+    NewtypeStringConversion, NominalDeclaration, NominalPatternTarget, NumericNewtypeConstant, Operand, OwnershipFact,
+    PanicFact, PanicReason, Pattern, PatternBinding, Place, PlaceElem, PlaceOperand, PlaceRoot, PrimitiveTraitAdapter,
+    ProjectedCallableParameter, ProviderActivation, ProviderActivationState, ProviderOperationInput,
+    ProviderOperationPlan, RaceArm, ReflectionOperation, ResultVariant, ResultVariantKind, ReturnedView, Rvalue,
+    ScopeId, ScopeInfo, SpreadElement, SpreadKind, Statement, StatementKind, StaticDeclaration, StaticInitializer,
+    StringConversionContract, StringConversionSelection, TraitAdoption, TraitFieldImplementation, TraitImplementation,
+    TraitTypeArgument, TryErrorRouting, TypeAliasDeclaration, TypeMetadataOperation, TypeMetadataTarget,
+    TypedNumericConstant, UnOp, UnsafeAcknowledgment, ValidatedConstructor, ValueEnumBacking, ValueEnumDeclaration,
+    ValueEnumVariantDeclaration, ValueEnumVariantTarget,
 };
 use incan_semantics_core::record_identity::{CheckedRename, RecordIdentityAbsence, RecordPackageIdentity};
 use incan_semantics_core::{AbiV0RuntimeRequirement, CompilerNodeKind};

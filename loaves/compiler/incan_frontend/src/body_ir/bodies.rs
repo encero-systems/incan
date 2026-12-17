@@ -271,6 +271,8 @@ pub(super) fn finish_static_initializer_body(
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: false,
+        argument_expansion: None,
+        argument_model_bindings: Default::default(),
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
     }
@@ -352,6 +354,14 @@ pub(super) fn lower_function_body(
         lowering_facts.type_info,
     ));
     let returned_view = result_dependency(&builder);
+    let argument_expansion = binding.and_then(|binding| {
+        super::argument_models::parameter_expansion(
+            lowering_facts.type_info,
+            &binding.params,
+            &param_locals,
+            &builder.type_parameters,
+        )
+    });
     bir::Body {
         type_parameters: builder.type_parameters,
         trait_default_instantiation: None,
@@ -400,6 +410,8 @@ pub(super) fn lower_function_body(
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: function.is_async(),
+        argument_expansion,
+        argument_model_bindings: Default::default(),
         retired_rust_facade_wire: None,
         native_attributes: native_attributes(lowering_facts, decl_span),
     }
@@ -516,6 +528,14 @@ pub(super) fn lower_method_body(
     for (slot, template) in self_parameters {
         params[slot].ty = template;
     }
+    let argument_expansion = binding.and_then(|binding| {
+        super::argument_models::parameter_expansion(
+            lowering_facts.type_info,
+            &binding.params,
+            &param_locals,
+            &builder.type_parameters,
+        )
+    });
     Some(bir::Body {
         trait_default_instantiation: None,
         nominal_instantiation: Vec::new(),
@@ -550,6 +570,8 @@ pub(super) fn lower_method_body(
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: method.is_async(),
+        argument_expansion,
+        argument_model_bindings: Default::default(),
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
     })

@@ -104,7 +104,7 @@ fn race_callback(
     for nested in std::mem::take(&mut lifted.synthesized) {
         synthesize(builder, nested);
     }
-    adopt_lifted(builder, &lifted);
+    adopt_lifted(builder, &mut lifted)?;
     let function = Function::new(
         name.clone(),
         vec![Parameter {

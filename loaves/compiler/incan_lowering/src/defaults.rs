@@ -69,6 +69,13 @@ pub fn model_default_arguments(
     }
     let mut operands = written_operands(builder, binding, elements, &types, span, true, &[])?;
     for slot in omitted_slots(binding, types.len())? {
+        if declaration.argument_model_signature.is_some() {
+            if declaration.argument_model_presence.get(slot) != Some(&true) {
+                return Err("unsupported omission of a required argument-model field".into());
+            }
+            operands[slot] = crate::options::none_operand(builder, &types[slot], span)?;
+            continue;
+        }
         let body = field_default_frame(program.nominals.as_slice(), declaration, slot)?
             .ok_or_else(|| format!("unsupported Body IR unavailable field default on {}", declaration.name))?;
         operands[slot] = evaluate_default(module, builder, body, slot, &types[slot], span, true)?;

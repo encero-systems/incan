@@ -110,6 +110,8 @@ pub(super) fn lower_getter_body(
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: false,
+        argument_expansion: None,
+        argument_model_bindings: Default::default(),
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
     })

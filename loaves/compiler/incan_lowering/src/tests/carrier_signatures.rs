@@ -93,6 +93,7 @@ fn a_named_carrier_demand_visits_only_its_ordered_signatures() -> Result<(), Str
     let text = IncanType::Primitive(IncanPrimitiveType::Str);
     let boolean = IncanType::Primitive(IncanPrimitiveType::Bool);
     let target = NamedCallableTarget {
+        argument_models: Vec::new(),
         name: "renamed_select".into(),
         direct_call_id: None,
         builtin: None,

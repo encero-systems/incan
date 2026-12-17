@@ -605,6 +605,7 @@ mod newtype_ingress;
 mod newtype_sum;
 mod validation_errors;
 
+mod argument_models;
 mod bound_method_values;
 mod closures;
 mod conditional_inputs;

@@ -112,6 +112,8 @@ fn body(name: &str, ordinal: usize) -> Body {
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: false,
+        argument_expansion: None,
+        argument_model_bindings: Default::default(),
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
     }
@@ -159,6 +161,7 @@ fn call(target: CanonicalSymbolId) -> Statement {
         kind: StatementKind::Call {
             destination: None,
             callee: Callee::Function(CallableTarget::Named(NamedCallableTarget {
+                argument_models: Vec::new(),
                 receiver_type: None,
                 trait_arguments: None,
                 name: "arbitrary_alias".into(),
@@ -194,6 +197,8 @@ fn generic_holder_declaration(
         fields: vec!["value".into()],
         field_identities: vec![field],
         field_aliases: Vec::new(),
+        argument_model_presence: Vec::new(),
+        argument_model_signature: None,
         field_types: vec![IncanType::TypeVar("T".into())],
         owned_callable_fields: Vec::new(),
         field_public: vec![true],

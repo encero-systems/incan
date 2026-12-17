@@ -257,6 +257,7 @@ fn forward_partial(
     let result = match target {
         PartialTarget::Function(target) => builder.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+                argument_models: Vec::new(),
                 receiver_type: None,
                 trait_arguments: None,
                 name: target.name,
@@ -395,6 +396,8 @@ pub(super) fn lower_source_partial(
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: false,
+        argument_expansion: None,
+        argument_model_bindings: Default::default(),
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
         // No checked callable facts are recorded for a synthesized partial; callable signatures refuse by name.

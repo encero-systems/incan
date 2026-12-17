@@ -115,6 +115,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         recv: &ast::Spanned<ast::Expr>,
         call_span: ast::Span,
     ) -> Option<IncanType> {
+        if self.type_info.ident_kind(recv.span) == Some(IdentKind::TypeName)
+            && let Some(ty) = self.type_info.expr_type(recv.span)
+            && crate::typechecker::TypeChecker::argument_model_callable(ty).is_some()
+        {
+            return Some(self.checked_type(ty));
+        }
         if let Some(owner) = self
             .type_info
             .calls
@@ -539,7 +545,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             };
             return Ok(DirectCallDeclaration {
                 is_async: binding.is_async,
-                slots: Some(binding.params.iter().map(DeclaredSlot::from_checked_param).collect()),
+                slots: Some(self.checked_declaration_slots(&binding.params, call_span)?),
                 direct_call_id: Some(CompilerNodeId::declaration_at(self.module_identity, *selected_span)),
                 builtin: None,
                 // The identity anchors to the declaration span, so the selected overload is as nameable as any other
@@ -568,13 +574,29 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
         Ok(DirectCallDeclaration {
             is_async: binding.is_async,
-            slots: Some(binding.params.iter().map(DeclaredSlot::from_checked_param).collect()),
+            slots: Some(self.checked_declaration_slots(&binding.params, call_span)?),
             direct_call_id: Some(CompilerNodeId::declaration_at(self.module_identity, *declaration_span)),
             builtin: None,
             // Consumed from the declaration's checked binding — minted once by the typechecker at the declaration
             // site, never re-derived here from module path plus spelling.
             canonical,
         })
+    }
+
+    /// Bind an expanded declaration with the same caller-facing slots the call already checked.
+    fn checked_declaration_slots(
+        &self,
+        parameters: &[crate::symbols::CallableParam],
+        call_span: ast::Span,
+    ) -> Result<Vec<DeclaredSlot>, String> {
+        let parameters = if crate::typechecker::TypeChecker::forwarding_parameter_source(parameters).is_some() {
+            self.type_info
+                .call_site_callable_params(call_span)
+                .ok_or("checked call does not retain the forwarding declaration's invocation slots")?
+        } else {
+            parameters
+        };
+        Ok(parameters.iter().map(DeclaredSlot::from_checked_param).collect())
     }
 
     /// Refuse factory calls whose legacy parameter-order evaluation differs from Body IR's written-order facts.

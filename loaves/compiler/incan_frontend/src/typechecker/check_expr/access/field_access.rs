@@ -18,6 +18,31 @@ fn encloses_member(owner: &CanonicalSymbolId, member: &CanonicalSymbolId) -> boo
 }
 
 impl TypeChecker {
+    /// A projected field is visible after the source signature has supplied its concrete checked slots.
+    fn check_argument_model_field(
+        &mut self,
+        model: &ResolvedType,
+        callable: &ResolvedType,
+        field: &str,
+        span: Span,
+    ) -> ResolvedType {
+        if let Some(layout) = self.type_info.declarations.argument_model_layouts.get(model)
+            && let Some(slot) = layout.fields.iter().position(|name| name == field)
+            && let Some(signature) = self.projected_callable_signature(callable)
+            && let ResolvedType::Function(parameters, _) = signature.as_ref()
+            && let Some(parameter) = parameters.get(slot)
+            && let Some(identity) = layout.field_identities.get(slot)
+        {
+            let ty = Self::argument_model_field_type(parameter);
+            self.type_info
+                .record_resolved_member_identity(span, identity.clone(), layout.canonical.clone());
+            return ty;
+        }
+        self.errors
+            .push(errors::missing_field(&self.diagnostic_type(model), field, span));
+        ResolvedType::Unknown
+    }
+
     /// Resolve a declared field on a nominal user-defined type, applying generic substitutions when available.
     ///
     /// This keeps field access on `Named(Type)` and `Generic(Type[...])` owners on the same path instead of letting
@@ -426,6 +451,9 @@ impl TypeChecker {
         }
         if let Some(never) = Self::never_after_operands([base_ty]) {
             return never;
+        }
+        if let Some(callable) = Self::argument_model_callable(base_ty) {
+            return self.check_argument_model_field(base_ty, callable, field, span);
         }
         if let Some(result) = self.resolve_checked_extractor_field(base, base_ty, field, span) {
             return result;

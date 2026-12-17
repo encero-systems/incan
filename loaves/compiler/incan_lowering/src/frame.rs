@@ -103,6 +103,8 @@ pub struct Builder {
     pub instances: Vec<Instance>,
     pub type_parameters: Vec<String>,
     pub type_arguments: Vec<IncanType>,
+    /// The caller's checked concrete argument-model facts, shared with each lifted callback.
+    pub(crate) argument_model_bindings: std::sync::Arc<[incan_semantics_core::body_ir::ArgumentModelBinding]>,
     pub callable_type_arguments: Vec<IncanType>,
     pub trait_environment: Option<TraitDefaultInstantiation>,
     pub function_pointer_locals: Vec<i64>,

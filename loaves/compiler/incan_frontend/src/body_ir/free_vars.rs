@@ -218,6 +218,10 @@ fn collect_free_vars_in_scoped_expr(expr: &ast::Expr, bound: &mut HashSet<String
             let mut loop_bound = bound.clone();
             collect_free_vars_in_stmts(&loop_expr.body, &mut loop_bound, free);
         }
+        ast::Expr::ForwardingSuite(suite) => {
+            let mut closure_bound = bound.clone();
+            collect_free_vars_in_stmts(&suite.body, &mut closure_bound, free);
+        }
         ast::Expr::ListComp(comp) => {
             collect_free_vars_in_expr(&comp.iter.node, bound, free);
             let mut inner_bound = bound.clone();

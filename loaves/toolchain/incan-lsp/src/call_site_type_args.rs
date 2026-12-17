@@ -225,6 +225,7 @@ fn call_site_type_in_expr(expr: &Spanned<Expr>, offset: usize) -> Option<&Spanne
             None
         }
         Expr::Loop(loop_expr) => call_site_types_in_stmts(&loop_expr.body, offset),
+        Expr::ForwardingSuite(suite) => call_site_types_in_stmts(&suite.body, offset),
         Expr::Generator(generator) => call_site_type_in_expr(&generator.expr, offset).or_else(|| {
             generator.clauses.iter().find_map(|clause| match clause {
                 incan_syntax::ast::ComprehensionClause::For { iter, .. } => call_site_type_in_expr(iter, offset),

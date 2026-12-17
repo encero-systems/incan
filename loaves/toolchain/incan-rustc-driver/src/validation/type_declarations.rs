@@ -537,20 +537,16 @@ fn validate_frozen_value(
 
 /// Validate the shape-specific derive vocabulary without accepting duplicate selections or reflection on tuples.
 /// A tuple newtype carries only the automatic derives its checker proved for the underlying value; owning a native
-/// non-Clone value never requires a Clone selection. Debug follows the checker's selection, including private native
-/// adapters and callable fields that omit it; the adapter never reconstructs that policy. Serde and Copy selections fit
-/// either shape and remain subject to rustc's trait checks. Qualified macro paths are checked selections from native
-/// dependency facts; rustc validates their derive namespace and expands them on the real type.
-pub(super) fn valid_nominal_derives(derives: &[String], tuple: bool) -> bool {
-    let required = [
-        derives::as_str(DeriveId::Clone),
-        derives::FIELD_INFO_DERIVE_NAME,
-        derives::INCAN_CLASS_DERIVE_NAME,
-    ];
+/// non-Clone value never requires a Clone selection. Argument-model payload traits are selected by checking the
+/// projection's bounds. Every named model still supplies both metadata markers. Qualified macro paths are checked
+/// selections from native dependency facts and rustc validates each selected macro on the real type.
+pub(super) fn valid_nominal_derives(derives: &[String], tuple: bool, argument_model: bool) -> bool {
+    let required = [derives::FIELD_INFO_DERIVE_NAME, derives::INCAN_CLASS_DERIVE_NAME];
     (tuple
-        || required
+        || (required
             .iter()
-            .all(|required| derives.iter().any(|derive| derive == required)))
+            .all(|required| derives.iter().any(|derive| derive == required))
+            && (argument_model || derives.iter().any(|derive| derive == derives::as_str(DeriveId::Clone)))))
         && derives.iter().all(|derive| match derives::from_str(derive) {
             Some(
                 DeriveId::Debug

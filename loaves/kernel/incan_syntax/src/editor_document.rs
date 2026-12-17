@@ -142,6 +142,8 @@ pub enum PreviewKind {
     CBinding,
     /// A stored callable's inferred invocation guarantee.
     StoredCallable,
+    /// A callable type operation's checked result or pending callable requirement.
+    CallableProjection,
 }
 
 /// One rendered preview at the span it is shown on.

@@ -264,6 +264,7 @@ impl TypeChecker {
             | Expr::Match(_, _)
             | Expr::If(_)
             | Expr::Loop(_)
+            | Expr::ForwardingSuite(_)
             | Expr::Closure(_, _)
             | Expr::Yield(_)
             | Expr::Range { .. }

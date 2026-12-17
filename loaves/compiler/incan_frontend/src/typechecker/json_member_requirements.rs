@@ -157,6 +157,15 @@ impl TypeChecker {
         }
     }
 
+    /// Check an argument-model payload as a field of an ordinary serde-derived model.
+    pub(super) fn argument_model_payload_has_json_form(&self, ty: &ResolvedType, protocol: StdlibJsonTraitId) -> bool {
+        !matches!(ty, ResolvedType::Function(..))
+            && ty.stored_callable_signature().is_none()
+            && self
+                .member_type_without_json_form(ty, protocol, &mut Vec::new())
+                .is_none()
+    }
+
     /// The nominal case of [`Self::member_type_without_json_form`]: the nominal itself, then its type arguments.
     fn nominal_member_without_json_form(
         &self,

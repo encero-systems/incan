@@ -230,19 +230,31 @@ fn lower_delegated_call(
             &builder.file,
         )
     };
-    let mut parameters = Vec::with_capacity(delegation.parameters.len());
-    for parameter in &delegation.parameters {
-        let instantiated = substitute(parameter, &signature_names, &signature_arguments)?;
-        require_native_union_signature(&instantiated, &builder.intrinsics, checked_rust)?;
-        parameters.push(resolve(builder, &instantiated)?);
-    }
-    if let Some(frame) = delegation.declaration_frame() {
-        validate_source_input_call(module, builder, frame)?;
-        parameters = Vec::with_capacity(frame.params.len());
-        for parameter in &frame.params {
-            parameters.push(call_parameter_type(builder, frame, parameter)?);
+    let frame = delegation.declaration_frame();
+    let expanded = match frame {
+        Some(frame) => crate::argument_models::admit_declaration_invocation(module, builder, frame)?,
+        None => None,
+    };
+    let mut parameters = match expanded {
+        Some(parameters) => parameters,
+        None => {
+            let mut parameters = Vec::with_capacity(delegation.parameters.len());
+            for parameter in &delegation.parameters {
+                let instantiated = substitute(parameter, &signature_names, &signature_arguments)?;
+                require_native_union_signature(&instantiated, &builder.intrinsics, checked_rust)?;
+                parameters.push(resolve(builder, &instantiated)?);
+            }
+            if let Some(frame) = frame {
+                validate_source_input_call(module, builder, frame)?;
+                parameters = frame
+                    .params
+                    .iter()
+                    .map(|parameter| call_parameter_type(builder, frame, parameter))
+                    .collect::<Result<_, _>>()?;
+            }
+            parameters
         }
-    }
+    };
     let returned = substitute(&delegation.return_type, &signature_names, &signature_arguments)?;
     require_native_union_signature(&returned, &builder.intrinsics, checked_rust)?;
     let mut result = resolve(builder, &returned)?;
@@ -365,11 +377,25 @@ pub fn library_call_operands(
     offset: usize,
     positional: bool,
 ) -> Result<Vec<Operand>, String> {
+    let frame = delegation.declaration_frame();
+    if let Some(frame) = frame
+        && frame.argument_expansion.is_some()
+    {
+        if frame.canonical.as_ref() != Some(&delegation.canonical) {
+            return Err("invalid Body IR argument declaration frame identity".into());
+        }
+        let policy = SlotPolicy {
+            offset,
+            positional,
+            ..SlotPolicy::default()
+        };
+        return ordered_slot_operands(builder, binding, arguments, types, span, &policy);
+    }
     if has_defaulted_slots(binding) {
         let written = &arguments[offset.min(arguments.len())..];
         return library_default_arguments(module, builder, delegation, binding, written, types, span, offset);
     }
-    if let Some(frame) = delegation.declaration_frame() {
+    if let Some(frame) = frame {
         if frame.canonical.as_ref() != Some(&delegation.canonical) {
             return Err("invalid Body IR argument declaration frame identity".into());
         }
@@ -430,7 +456,15 @@ pub fn ordered_arguments(
     body: &Body,
     span: &SourceSpan,
 ) -> Result<Vec<Operand>, String> {
-    let _ = module;
+    if let Some(inputs) = crate::argument_models::declaration_invocation_inputs(
+        builder.constructors(),
+        module,
+        body,
+        &builder.intrinsics,
+        &builder.file,
+    )? {
+        return ordered_slot_operands(builder, binding, elements, &inputs, span, &SlotPolicy::default());
+    }
     // Legacy evaluates permuted generator calls in declaration order, after Body IR has evaluated written order.
     if builder.program.recorded.is_generator(body)?
         && let ArgumentBinding::Resolved { arguments, .. } = binding

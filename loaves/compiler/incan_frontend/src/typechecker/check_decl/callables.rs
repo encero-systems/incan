@@ -76,6 +76,20 @@ impl TypeChecker {
 
     /// Enforce source-language ordering and default rules for `*args` / `**kwargs` declarations.
     pub(super) fn validate_callable_rest_params(&mut self, params: &[Spanned<Param>]) {
+        for parameter in params {
+            if parameter.node.kind == ParamKind::RestKeyword
+                && matches!(
+                    self.callable_type_application(&parameter.node.ty.node),
+                    Some((incan_lang::lang::stdlib::signature::Operation::Arguments, _))
+                )
+                && (params.len() != 1 || parameter.node.is_mut)
+            {
+                self.errors.push(crate::diagnostics::CompileError::type_error(
+                    "A forwarding declaration requires one immutable caller-facing ArgumentsOf parameter".to_owned(),
+                    parameter.span,
+                ));
+            }
+        }
         self.validate_callable_param_order(params.iter().map(|param| {
             (
                 param.node.kind,
@@ -482,6 +496,7 @@ impl TypeChecker {
         span: Span,
         index: usize,
     ) {
+        self.retain_argument_model_demands(function, span);
         if function
             .decorators
             .iter()
@@ -490,6 +505,36 @@ impl TypeChecker {
             self.continue_declaration_owner(index, |checker| {
                 checker.apply_user_defined_function_decorators(function, span)
             });
+        }
+    }
+
+    /// Retain the checked body's model requirements on its exact function export and subsequent calls.
+    fn retain_argument_model_demands(&mut self, function: &FunctionDecl, span: Span) {
+        let demands = &self.type_info.declarations.argument_model_demands;
+        let Some(symbol) = self
+            .current_module_function_symbols
+            .get(&function.name)
+            .and_then(|id| self.symbols.get_mut(*id))
+        else {
+            return;
+        };
+        let info = match &mut symbol.kind {
+            SymbolKind::Function(info) if symbol.span == span => info,
+            SymbolKind::FunctionOverloads(overloads) => {
+                let Some(overload) = overloads.iter_mut().find(|candidate| candidate.span == span) else {
+                    return;
+                };
+                &mut overload.info
+            }
+            _ => return,
+        };
+        for binder in function
+            .type_params
+            .iter()
+            .filter(|binder| demands.contains(&binder.span))
+        {
+            let key = crate::typechecker::signature_projections::argument_model_bound_key(&binder.name);
+            info.type_param_bound_details.entry(key).or_default();
         }
     }
 
@@ -759,10 +804,21 @@ impl TypeChecker {
         &mut self,
         type_params: &[TypeParam],
     ) -> HashMap<String, Vec<TypeBoundInfo>> {
-        type_params
-            .iter()
-            .map(|param| (param.name.clone(), self.resolve_written_type_param_bounds(param)))
-            .collect()
+        let mut bounds = HashMap::new();
+        for parameter in type_params {
+            bounds.insert(
+                parameter.name.clone(),
+                self.resolve_written_type_param_bounds(parameter),
+            );
+            let projected = self.resolve_argument_model_bounds(parameter);
+            if !projected.is_empty() {
+                bounds.insert(
+                    super::super::signature_projections::argument_model_bound_key(&parameter.name),
+                    projected,
+                );
+            }
+        }
+        bounds
     }
 
     /// Return the first trait leaf stored inside a field annotation, including nested collection positions.

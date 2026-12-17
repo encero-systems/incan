@@ -2,10 +2,10 @@
 //! token by the lowest occurrence priority there, and Loaf completion and hover from the engine's Loaf index.
 
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
-use incan_syntax::editor_document::Occurrence;
+use incan_syntax::editor_document::{Occurrence, PreviewKind};
 use incan_syntax::editor_loaves::{EditorLoaf, EditorLoaves, LoafMember, LoafModule, MemberKind};
 
-use super::{CheckedIdentitySnapshot, checked_identity_at_offset, engine_overlay, loaves};
+use super::{CheckedIdentitySnapshot, checked_identity_at_offset, engine_overlay, loaves, preview_at};
 
 /// A checked identity of `main`, declared at `start..end`.
 fn identity(name: &str, start: usize, end: usize) -> CanonicalSymbolId {
@@ -17,21 +17,28 @@ fn identity(name: &str, start: usize, end: usize) -> CanonicalSymbolId {
     )
 }
 
-/// An answer's document is the editor's only when it describes the bytes the answer's diagnostics were checked from.
+/// A checked hover preview belongs to the exact source bytes the engine checked.
 #[test]
-fn a_document_of_other_bytes_is_not_installed() {
+fn a_document_of_other_bytes_is_not_installed() -> Result<(), String> {
     let document = serde_json::json!({
-        "schema": "incan.editor-document/1", "state": "authored", "module_path": ["main"], "source_sha256": "ab12",
+        "schema": "incan.editor-document/1", "state": "checked", "module_path": ["main"], "source_sha256": "ab12",
         "active_features": [], "parse_context": {"vocab": {}, "dsl_surfaces": {}}, "sources": [],
         "loaves_digest": "d", "occurrences": [], "values": [], "consts": {}, "rusttypes": {}, "rust_symbols": [],
-        "rust_calls": [], "previews": [],
+        "rust_calls": [], "previews": [{
+            "kind": "callable_projection", "span": {"start": 4, "end": 15},
+            "markdown": "Checked result type `int`."
+        }],
     });
     let answer = |digest: &str| serde_json::json!({"source_sha256": digest, "document": document.clone()});
-    assert!(engine_overlay::answered_document(&answer("ab12")).is_some());
+    let checked = engine_overlay::answered_document(&answer("ab12")).ok_or("missing checked document")?;
+    let preview = preview_at(&checked.previews, PreviewKind::CallableProjection, 4).ok_or("missing projection")?;
+    assert_eq!(preview.markdown, "Checked result type `int`.");
+    assert!(preview_at(&checked.previews, PreviewKind::CallableProjection, 15).is_none());
     assert!(engine_overlay::answered_document(&answer("cd34")).is_none());
     assert!(
         engine_overlay::answered_document(&serde_json::json!({"source_sha256": "ab12", "document": null})).is_none()
     );
+    Ok(())
 }
 
 /// The token under the cursor takes its lowest-priority occurrence; a token without one has no identity.

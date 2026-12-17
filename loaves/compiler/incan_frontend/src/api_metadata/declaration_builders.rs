@@ -98,6 +98,11 @@ pub(super) fn api_function(
     defaults: ParameterDefaults,
 ) -> ApiFunction {
     let docstring = function_docstring(&function.body);
+    let parameters = if TypeChecker::forwarding_parameter_source(&signature.params).is_some() {
+        &export.params
+    } else {
+        &signature.params
+    };
     let mut callable = ApiCallableMetadata {
         result_dependency: export.result_dependency,
         ownership: checked_api_ownership(export.ownership.as_ref(), checker),
@@ -105,7 +110,7 @@ pub(super) fn api_function(
         anchor: anchor(module_path, &export.name, span),
         type_params: type_params(&export.type_params),
         receiver: None,
-        params: defaults.project(&signature.params, &export.param_defaults),
+        params: defaults.project(parameters, &export.param_defaults),
         return_type: type_ref_from_resolved(&signature.return_type),
         is_async: signature.is_async,
     };

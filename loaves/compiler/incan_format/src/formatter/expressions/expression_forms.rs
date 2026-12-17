@@ -78,6 +78,7 @@ impl Formatter {
             Expr::Match(value, arms) => self.format_match_expression(value, arms),
             Expr::If(if_expr) => self.format_if_expression(if_expr),
             Expr::Loop(loop_expr) => self.format_loop_expression(loop_expr),
+            Expr::ForwardingSuite(suite) => self.format_forwarding_suite(suite),
             Expr::Generator(generator) => self.format_generator_expression(generator),
             Expr::Closure(params, body) => {
                 self.writer.write("(");

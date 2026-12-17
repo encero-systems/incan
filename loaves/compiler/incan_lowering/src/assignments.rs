@@ -195,6 +195,8 @@ pub fn lower_local_assignment(
         } => {
             let closure = ClosureExpression {
                 parameters: params,
+                argument_expansion: body.argument_expansion.as_ref(),
+                argument_presence: body.argument_presence,
                 captures: captured_operands,
                 capture_locals: &body.capture_locals,
                 statements: &body.stmts,

@@ -338,6 +338,8 @@ fn required_body(name: &str, ty: IncanType, identities: BTreeMap<String, Canonic
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: false,
+        argument_expansion: None,
+        argument_model_bindings: Default::default(),
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
     }

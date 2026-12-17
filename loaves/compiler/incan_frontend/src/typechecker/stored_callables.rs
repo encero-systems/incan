@@ -388,37 +388,41 @@ impl TypeChecker {
         boundary: StoredBoundary<'_>,
     ) -> bool {
         let expected_signature = expected.stored_callable_signature().unwrap_or(expected);
-        let ResolvedType::Function(inputs, output) = expected_signature else {
-            return false;
-        };
         let Some((signature, receiver)) = self.stored_callable_carrier(expression, actual) else {
             return false;
         };
         let ResolvedType::Function(parameters, result) = signature.as_ref() else {
             return false;
         };
-        if !self.callable_signature_covers(parameters, result, inputs, output) {
-            return false;
-        }
-        if let Some(projection) = crate::symbols::callable_slot_projection(parameters, inputs)
-            && crate::symbols::projection_changes_layout(parameters, inputs, &projection)
-        {
-            self.type_info
-                .expressions
-                .value_destination_types
-                .insert(expression.span, expected.clone());
-            if matches!(signature, Cow::Owned(_)) {
-                let base = if receiver == CallableReceiver::Mutable {
-                    incan_semantics_core::MUTABLE_CALLABLE_STORAGE
-                } else {
-                    incan_semantics_core::OWNED_CALLABLE_STORAGE
-                };
-                self.type_info.expressions.nominal_callable_projections.insert(
-                    expression.span,
-                    ResolvedType::Generic(base.to_owned(), vec![signature.into_owned()]),
-                );
+        let inputs = if let ResolvedType::Function(inputs, output) = expected_signature {
+            if !self.callable_signature_covers(parameters, result, inputs, output) {
+                return false;
             }
-        }
+            if let Some(projection) = crate::symbols::callable_slot_projection(parameters, inputs)
+                && crate::symbols::projection_changes_layout(parameters, inputs, &projection)
+            {
+                self.type_info
+                    .expressions
+                    .value_destination_types
+                    .insert(expression.span, expected.clone());
+                if matches!(signature, Cow::Owned(_)) {
+                    let base = if receiver == CallableReceiver::Mutable {
+                        incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+                    } else {
+                        incan_semantics_core::OWNED_CALLABLE_STORAGE
+                    };
+                    self.type_info.expressions.nominal_callable_projections.insert(
+                        expression.span,
+                        ResolvedType::Generic(base.to_owned(), vec![signature.into_owned()]),
+                    );
+                }
+            }
+            inputs
+        } else if self.forwarding_wrapper_matches(signature.as_ref(), expected_signature) {
+            parameters
+        } else {
+            return false;
+        };
         if matches!(boundary, StoredBoundary::Returned)
             && let Some(capture) = self.untracked_returned_capture(expression)
         {
@@ -786,7 +790,7 @@ impl TypeChecker {
     }
 
     /// Read the nominal adoption and receiver from the canonical declaration, including imported adopters.
-    fn adopted_callable_signature(&self, actual: &ResolvedType) -> Option<(ResolvedType, CallableReceiver)> {
+    pub(super) fn adopted_callable_signature(&self, actual: &ResolvedType) -> Option<(ResolvedType, CallableReceiver)> {
         let (name, arguments) = match actual {
             ResolvedType::Named(name) => (name, &[][..]),
             ResolvedType::Generic(name, arguments) => (name, arguments.as_slice()),

@@ -12,6 +12,8 @@ This page specifies JSON serialization: the `json` derive, `Serialize` and `Dese
 
 After `from std.serde import json`, the traits are also named `json.Serialize` and `json.Deserialize`. Each spelling applies to a `model`, `class`, `enum` or `newtype`.
 
+A bound on `ArgumentsOf[F]` can derive `Serialize` or `Deserialize` when every field supports it. The checked model uses the [argument-model mapping](#argument-models).
+
 ## Serialize
 
 - **Provides**: `value.to_json() -> str`, `json_stringify(value) -> str`, and `T with Serialize` bounds.
@@ -124,6 +126,19 @@ def main() -> None:
 - A `dict` key whose JSON form is not a string, a number or a `bool`, such as a model, a tuple or an enum variant with a payload, raises `TypeError` when the value is serialized.
 - A newtype with a `from_underlying` hook or constraints deserializes through them: a value they refuse returns `Err`.
 - An `enum` or `newtype` that a serializing `model` or `class` names as a field type serializes the same way, without its own derive.
+
+### Argument models
+
+`ArgumentsOf[F]` maps to a JSON object with the callable's caller-facing parameter names as keys. The bound receiver has no key. A required parameter must have a key, even when its payload type allows `null`.
+
+| Parameter | Key or payload | Decoded field |
+| --- | --- | --- |
+| Required `T` | Present, with a value accepted by `T` | The decoded `T` |
+| Required `T` | Missing | Decode error |
+| Omittable `T` | Present, with a value accepted by `T` | `Some(decoded_value)` |
+| Omittable `T` | Missing | `None` |
+
+A present key containing `null` is decoded by the payload type. An omittable `Option[T]` field holds `Some(None)` for that key. Encoding writes `null` for `Some(None)` and omits the key for an outer `None`. A payload that rejects `null` produces a decode error. Decoding evaluates no callable defaults.
 
 ## See also
 

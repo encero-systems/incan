@@ -6,6 +6,7 @@ use super::{
     resolve_type, resolve_type_with_rust_arg_renderer, runtime_errors, written_tuple_elements,
 };
 use incan_lang::lang::callables;
+use incan_lang::lang::stdlib::signature::Operation;
 
 impl TypeChecker {
     /// Resolve a type annotation and emit diagnostics for reserved or invalid type spellings.
@@ -277,6 +278,12 @@ impl TypeChecker {
         self.resolve_annotation(ty, |_| false, false, signature_component)
     }
 
+    /// Alias targets may name a signature component without giving it a value representation.
+    pub(super) fn resolve_alias_annotation(&mut self, ty: &Spanned<Type>) -> ResolvedType {
+        let signature = self.is_projected_signature_annotation(&ty.node);
+        self.resolve_annotation(ty, |_| false, false, signature)
+    }
+
     /// Resolve the written type, checking a signature component's parameters and result as value annotations.
     fn resolve_annotation(
         &mut self,
@@ -353,6 +360,7 @@ impl TypeChecker {
             self.refuse_written_type_bounds(ty, &resolved);
         }
         let resolved = self.expand_type_aliases(resolved);
+        self.retain_closed_argument_model(&resolved, ty.span);
         // Only the checking pass sees every declaration's derives; collection may resolve a name declared further on.
         if self.validate_source_type_names {
             self.refuse_unhashable_collection_keys(ty, Some(&resolved));
@@ -403,7 +411,10 @@ impl TypeChecker {
 
     /// Retain the callable view at a value boundary, including the receiver it permits the body to invoke.
     pub(super) fn callable_value_annotation(&self, ty: ResolvedType, annotation: &Type, mutable: bool) -> ResolvedType {
-        if matches!(ty, ResolvedType::Function(..)) && self.is_callable_view_annotation(annotation) {
+        if (matches!(ty, ResolvedType::Function(..))
+            || matches!(&ty, ResolvedType::Generic(name, _) if name == Operation::Signature.pending_constructor()))
+            && self.is_callable_view_annotation(annotation)
+        {
             let carrier = if mutable {
                 incan_semantics_core::MUTABLE_CALLABLE_STORAGE
             } else {
@@ -534,7 +545,13 @@ impl TypeChecker {
     /// Keep a Loaf's proven binding so exports retain its exact artifact and declaration. Source module declarations
     /// use their canonical carrier, which also distinguishes local declarations that share a name.
     fn retain_qualified_nominal(&self, segments: &[String], resolved: ResolvedType) -> ResolvedType {
-        let Some(reference) = self.type_info.qualified_type_reference(&segments.join(".")) else {
+        let spelling = segments.join(".");
+        if self.callable_type_operation(&spelling).is_some()
+            && let ResolvedType::Generic(_, args) = resolved
+        {
+            return ResolvedType::Generic(spelling, args);
+        }
+        let Some(reference) = self.type_info.qualified_type_reference(&spelling) else {
             return resolved;
         };
         if let ResolvedType::Named(binding) | ResolvedType::Generic(binding, _) = &resolved
@@ -559,12 +576,27 @@ impl TypeChecker {
 
     /// Validate source type names and the position of signature components after collection.
     fn validate_source_type_annotation(&mut self, ty: &Type, span: Span, signature_component: bool) {
+        if let Some((operation, arguments)) = self.callable_type_application(ty) {
+            if operation == Operation::Signature && !signature_component {
+                self.errors.push(errors::bare_callable_signature(ty, span));
+            }
+            for argument in arguments {
+                self.validate_source_type_annotation(&argument.node, argument.span, true);
+            }
+            self.validate_callable_type_operation(operation, arguments, span);
+            return;
+        }
         match ty {
             Type::Simple(name) => {
                 if self.is_std_callable_annotation(name) {
                     self.errors.push(errors::invalid_callable_signature(&[], span));
+                } else if let Some(operation) = self.callable_type_operation(name) {
+                    self.validate_callable_type_operation(operation, &[], span);
                 } else {
                     self.validate_source_type_annotation_name(name, span);
+                    if !signature_component && self.is_projected_signature_annotation(ty) {
+                        self.errors.push(errors::bare_callable_signature(ty, span));
+                    }
                 }
             }
             Type::Generic(name, args) => {
@@ -583,8 +615,13 @@ impl TypeChecker {
             Type::Dotted(segments) => {
                 if self.is_std_callable_annotation(&segments.join(".")) {
                     self.errors.push(errors::invalid_callable_signature(&[], span));
+                } else if let Some(operation) = self.callable_type_operation(&segments.join(".")) {
+                    self.validate_callable_type_operation(operation, &[], span);
                 } else {
                     self.validate_source_dotted_type_annotation(segments, span);
+                    if !signature_component && self.is_projected_signature_annotation(ty) {
+                        self.errors.push(errors::bare_callable_signature(ty, span));
+                    }
                 }
             }
             Type::DottedGeneric(segments, args) => {
@@ -643,6 +680,7 @@ impl TypeChecker {
     /// An async arrow is syntactically a signature even when its effect cannot yet be checked.
     fn valid_callable_signature_argument(&self, arguments: &[Spanned<Type>]) -> bool {
         matches!(arguments, [signature] if matches!(signature.node, Type::AsyncFunction(_))
+            || self.is_projected_signature_annotation(&signature.node)
             || (!self.is_callable_view_annotation(&signature.node)
                 && matches!(self.resolve_known_annotation(&signature.node), ResolvedType::Function(..))))
     }

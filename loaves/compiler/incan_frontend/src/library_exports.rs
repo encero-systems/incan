@@ -247,6 +247,8 @@ fn path_is_already_absolute(path: &[String]) -> bool {
 pub struct CheckedTypeParam {
     pub name: String,
     pub bounds: Vec<CheckedTypeBound>,
+    /// Trait obligations on the binder's projected argument model.
+    pub argument_model_bounds: Option<Vec<CheckedTypeBound>>,
 }
 
 /// Resolved generic obligation, preserving owner provenance and implementation-only requirements for exact replay.

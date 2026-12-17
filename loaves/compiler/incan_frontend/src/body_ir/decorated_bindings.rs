@@ -282,7 +282,8 @@ fn retain_binding(
         initial: bir::StaticInitializer::Computed(Box::new(initializer)),
     };
     let original_body = body.clone();
-    if let Some(wrapper) = wrapper(&original_body, &replacement) {
+    let projected = projected_decorator_signature(decorators, facts);
+    if let Some(wrapper) = wrapper(&original_body, &replacement, projected) {
         *body = wrapper;
         let initializer = if original_body.type_parameters.is_empty() {
             None
@@ -307,6 +308,31 @@ fn retain_binding(
     }
 }
 
+/// Recover the signature the direct decorator accepted from this original before it was erased into storage.
+fn projected_decorator_signature<'a>(
+    decorators: &[ast::Spanned<ast::Decorator>],
+    facts: &'a BodyIrLoweringFacts<'_, '_>,
+) -> Option<&'a bir::ArgumentModelSignature> {
+    use crate::typechecker::signature_projections::CheckedArgumentModelSource;
+    let decorator = decorators.first()?;
+    if decorator.node.is_call {
+        return None;
+    }
+    let [model] = facts
+        .type_info
+        .declarations
+        .argument_model_calls
+        .get(&decorator.span)?
+        .as_slice()
+    else {
+        return None;
+    };
+    let CheckedArgumentModelSource::Closed { signature, .. } = &model.source else {
+        return None;
+    };
+    Some(signature)
+}
+
 /// Compute a decorator chain bottom-up from an explicitly identified original callable, without rechecking source.
 fn initializer(
     decorators: &[ast::Spanned<ast::Decorator>],
@@ -324,6 +350,14 @@ fn initializer(
         .is_some_and(|local| matches!(local.origin, bir::LocalOrigin::Receiver { mutable: false }));
     let scope = builder.new_scope(None, hir_span(span));
     let mut statements = Vec::new();
+    let projected_original = decorators.iter().any(|decorator| {
+        !decorator.node.is_call
+            && facts
+                .type_info
+                .declarations
+                .argument_model_calls
+                .contains_key(&decorator.span)
+    });
 
     // ---- Context: the original callable with its checked passing parameters ----
     let mut parameters = original.params.clone();
@@ -348,6 +382,8 @@ fn initializer(
             params: parameters,
             captured_operands: Vec::new(),
             body: Box::new(bir::ClosureBody {
+                argument_presence: projected_original,
+                argument_expansion: None,
                 native_storage: None,
                 original_callable: original.canonical.clone(),
                 function_item: true,
@@ -431,6 +467,15 @@ fn lower_application(
     scope: bir::ScopeId,
     statements: &mut Vec<bir::Statement>,
 ) -> Option<bir::Operand> {
+    if !decorator.node.is_call
+        && builder
+            .type_info
+            .declarations
+            .argument_model_calls
+            .contains_key(&decorator.span)
+    {
+        return lower_projected_application(builder, decorator.span, value, scope, statements);
+    }
     let Some(path) = decorator_expression(decorator) else {
         builder.push_unsupported_stmt(
             "decorator factory arguments".to_string(),
@@ -489,6 +534,64 @@ fn lower_application(
         result_type,
         scope,
         hir_span(decorator.span),
+        false,
+        statements,
+    ))
+}
+
+/// Apply a projected decorator through the checked named generic call, using the original as its evaluated input.
+fn lower_projected_application(
+    builder: &mut BodyBuilder<'_, '_>,
+    span: ast::Span,
+    original: bir::Operand,
+    scope: bir::ScopeId,
+    statements: &mut Vec<bir::Statement>,
+) -> Option<bir::Operand> {
+    let application = builder
+        .type_info
+        .declarations
+        .body_ir_decorator_applications
+        .get(&span)?;
+    let identity = builder.type_info.resolved_identity(span)?.clone();
+    let direct_call_id = (incan_semantics_core::canonical_module_identity(&identity).as_deref()
+        == Some(builder.module_identity))
+    .then(|| incan_semantics_core::CompilerNodeId::declaration_at(builder.module_identity, identity.declaration_span));
+    let ResolvedType::Function(_, result) = &application.callable_type else {
+        return None;
+    };
+    let result = builder.checked_type(result);
+    let result = if matches!(&result, IncanType::Function { .. }) {
+        incan_semantics_core::generic(incan_semantics_core::OWNED_CALLABLE_STORAGE.to_owned(), vec![result])
+    } else {
+        result
+    };
+    let type_args = application
+        .factory_type_args
+        .iter()
+        .map(|argument| {
+            builder.checked_type(&crate::resolved_type_subst::substitute_resolved_type(
+                argument,
+                &application.type_bindings,
+            ))
+        })
+        .collect();
+    let callee = bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+        name: identity.declaration_name.clone(),
+        direct_call_id,
+        builtin: None,
+        type_args,
+        argument_models: builder.checked_argument_models(span),
+        binding: bir::ArgumentBinding::resolved_positional(1),
+        canonical: Some(identity),
+        receiver_type: None,
+        trait_arguments: None,
+    }));
+    Some(builder.push_call_temp(
+        callee,
+        fixed_elements(vec![original]),
+        result,
+        scope,
+        hir_span(span),
         false,
         statements,
     ))
@@ -557,7 +660,11 @@ fn forwarded_arguments(body: &bir::Body) -> Vec<bir::Operand> {
 }
 
 /// Build the visible callable with the final checked signature; every invocation reads the initialized replacement.
-fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option<bir::Body> {
+fn wrapper(
+    original: &bir::Body,
+    replacement: &bir::StaticDeclaration,
+    projected: Option<&bir::ArgumentModelSignature>,
+) -> Option<bir::Body> {
     let IncanType::Function { params, return_type } = replacement.ty.callable_view_signature() else {
         return None;
     };
@@ -586,6 +693,14 @@ fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option
         body.locals[parameter.local.index()].ty = parameter.ty.clone();
     }
     let scope = body.block.scope;
+    let (argument_values, binding) = if let Some(signature) = projected {
+        projected_wrapper_arguments(&mut body, signature)?
+    } else {
+        (
+            forwarded_arguments(&body),
+            bir::ArgumentBinding::resolved_positional(body.params.len()),
+        )
+    };
     let callable = bir::LocalId(body.locals.len().try_into().ok()?);
     body.locals.push(bir::LocalDecl {
         id: callable,
@@ -611,8 +726,7 @@ fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option
         ty: replacement.ty.clone(),
         write_policy: bir::GlobalWritePolicy::ReadOnly,
     };
-    let argument_values = forwarded_arguments(&body);
-    let stmts = wrapper_statements(&body, callable, result, global, argument_values);
+    let stmts = wrapper_statements(&body, callable, result, global, binding, argument_values);
     body.block = bir::Block { scope, stmts }.into();
     body.callable_representation = Some(bir::CallableRepresentation {
         callable_result_dependency: Default::default(),
@@ -628,12 +742,58 @@ fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option
     Some(body)
 }
 
+/// Collect a projected replacement's supplied inputs and retain omissions until its original supplier runs.
+fn projected_wrapper_arguments(
+    body: &mut bir::Body,
+    signature: &bir::ArgumentModelSignature,
+) -> Option<(Vec<bir::Operand>, bir::ArgumentBinding)> {
+    let identity = signature.identity().ok()?;
+    let ty = IncanType::Named(bir::nominal_carrier_key(&identity)?);
+    let local = bir::LocalId(0);
+    let name = "arguments".to_owned();
+    body.locals = vec![bir::LocalDecl {
+        id: local,
+        name: Some(name.clone()),
+        identity: None,
+        ty: ty.clone(),
+        origin: bir::LocalOrigin::Parameter,
+        scope: body.block.scope,
+        span: body.span,
+    }];
+    body.params = vec![bir::CallableParam {
+        local,
+        name,
+        ty,
+        kind: IncanCallableParamKind::RestKeyword,
+        span: body.span,
+        default: bir::CallableParamDefault::Required,
+        mutable: false,
+        native_owned: false,
+        input_access: Default::default(),
+    }];
+    body.param_locals = vec![local];
+    let source = bir::ArgumentModelSource::Signature(Box::new(signature.clone()));
+    body.argument_expansion = Some(bir::ArgumentParameterExpansion {
+        model: local,
+        source: source.clone(),
+    });
+    let argument = bir::Operand::place(bir::Place::from_local(local), bir::OwnershipFact::Move, true);
+    Some((
+        vec![argument],
+        bir::ArgumentBinding::ForwardedModel {
+            target: source.clone(),
+            source,
+        },
+    ))
+}
+
 /// Invoke the replacement with the wrapper frame and return its result without re-evaluating arguments.
 fn wrapper_statements(
     body: &bir::Body,
     callable: bir::LocalId,
     result: bir::LocalId,
     global: bir::GlobalPlace,
+    binding: bir::ArgumentBinding,
     argument_values: Vec<bir::Operand>,
 ) -> Vec<bir::Statement> {
     vec![
@@ -657,7 +817,7 @@ fn wrapper_statements(
                         fact: bir::OwnershipFact::Copy,
                         last_use: true,
                     },
-                    binding: bir::ArgumentBinding::resolved_positional(body.params.len()),
+                    binding,
                 })),
                 args: fixed_elements(argument_values),
                 may_panic: false,

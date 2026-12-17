@@ -397,6 +397,8 @@ impl BodyBuilder<'_, '_> {
                 params: parameters,
                 captured_operands: Vec::new(),
                 body: Box::new(bir::ClosureBody {
+                    argument_presence: false,
+                    argument_expansion: None,
                     native_storage: None,
                     function_item: true,
                     consumes_environment: false,
@@ -504,6 +506,7 @@ impl BodyBuilder<'_, '_> {
         let result = storage.return_type.clone();
         Some(self.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+                argument_models: Vec::new(),
                 name: call.path.clone(),
                 direct_call_id: None,
                 builtin: None,
@@ -613,7 +616,7 @@ fn prepend_receiver_binding(binding: &mut bir::ArgumentBinding) -> Result<(), St
             arguments,
             defaulted_slots,
         } => (arguments, defaulted_slots),
-        bir::ArgumentBinding::UnresolvedPositional => {
+        bir::ArgumentBinding::UnresolvedPositional | bir::ArgumentBinding::ForwardedModel { .. } => {
             return Err("native adjusted call without a resolved binding".into());
         }
     };

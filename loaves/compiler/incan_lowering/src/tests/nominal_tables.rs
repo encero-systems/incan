@@ -36,6 +36,8 @@ fn model(name: &str, offset: usize) -> NominalDeclaration {
         fields: Vec::new(),
         field_identities: Vec::new(),
         field_aliases: Vec::new(),
+        argument_model_presence: Vec::new(),
+        argument_model_signature: None,
         field_types: Vec::new(),
         owned_callable_fields: Vec::new(),
         field_public: Vec::new(),

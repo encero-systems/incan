@@ -369,6 +369,7 @@ pub(super) fn scoped_symbol_context_in_expr(expr: &Spanned<Expr>, offset: usize,
             }
         }
         Expr::Loop(loop_expr) => scoped_symbol_context_in_statements(&loop_expr.body, offset, context),
+        Expr::ForwardingSuite(suite) => scoped_symbol_context_in_statements(&suite.body, offset, context),
         Expr::ListComp(comp) => {
             scoped_symbol_context_in_expr(&comp.expr, offset, context);
             scoped_symbol_context_in_expr(&comp.iter, offset, context);

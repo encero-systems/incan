@@ -1,5 +1,6 @@
 //! Declaration-owned proofs for direct callable results, available before checking their callers.
 
+use incan_lang::lang::callables;
 use incan_semantics_core::body_ir::CallableResultDependency;
 
 use crate::ast::{BindingKind, Expr, FunctionDecl, Spanned, Statement};
@@ -18,10 +19,7 @@ pub(super) fn callable_result_dependency(
         || function.is_async()
         || function.result_source.is_some()
         || !function.decorators.is_empty()
-        || !matches!(
-            result.stored_callable_signature().unwrap_or(result),
-            ResolvedType::Function(..)
-        )
+        || !has_callable_result_shape(result)
     {
         return CallableResultDependency::Unknown;
     }
@@ -35,6 +33,15 @@ pub(super) fn callable_result_dependency(
         return CallableResultDependency::Unknown;
     }
     classify_result(value, prefix, params)
+}
+
+/// A checked signature projection remains a callable result while its signature binder is open.
+fn has_callable_result_shape(result: &ResolvedType) -> bool {
+    match result.stored_callable_signature().unwrap_or(result) {
+        ResolvedType::Function(..) => true,
+        ResolvedType::Generic(base, generics) => base == callables::SIGNATURE_PROJECTION && generics.len() == 1,
+        _ => false,
+    }
 }
 
 /// Reject control flow that could bypass the final return or rebind a selected local through another route.

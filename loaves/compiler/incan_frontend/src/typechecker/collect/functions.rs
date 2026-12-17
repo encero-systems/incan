@@ -36,9 +36,10 @@ impl TypeChecker {
             )),
         };
         self.record_caller_visible_mut_params(binding.identity.as_ref(), &func.params, &params);
+        let call_parameters = self.forwarding_declaration_parameters(&params).unwrap_or(params);
         let mut info = FunctionInfo {
             result_dependency,
-            params,
+            params: call_parameters,
             return_type,
             is_async: func.is_async(),
             type_params,
@@ -191,7 +192,7 @@ impl TypeChecker {
                 )
             })
             .collect();
-        let type_param_bound_details = params
+        let mut type_param_bound_details: HashMap<_, _> = params
             .iter()
             .map(|tp| {
                 (
@@ -223,6 +224,15 @@ impl TypeChecker {
                 )
             })
             .collect();
+        for parameter in params {
+            let projected = self.resolve_argument_model_bounds(parameter);
+            if !projected.is_empty() {
+                type_param_bound_details.insert(
+                    super::super::signature_projections::argument_model_bound_key(&parameter.name),
+                    projected,
+                );
+            }
+        }
 
         (type_param_bounds, type_param_bound_details)
     }

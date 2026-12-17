@@ -175,6 +175,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             name: name.to_string(),
             result: self.checked_type(&result),
             callee: bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+                argument_models: Vec::new(),
                 receiver_type: None,
                 trait_arguments: None,
                 name: name.to_string(),
@@ -266,6 +267,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 params,
                 captured_operands: frame.operands,
                 body: Box::new(bir::ClosureBody {
+                    argument_presence: false,
+                    argument_expansion: None,
                     native_storage: None,
                     original_callable: None,
                     consumes_environment: false,

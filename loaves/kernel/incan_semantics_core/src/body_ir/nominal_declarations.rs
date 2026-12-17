@@ -230,6 +230,12 @@ pub struct NominalDeclaration {
     /// aliased field by its alias, as legacy's `#[serde(rename)]` does. Older artifacts carry no aliases.
     #[serde(default)]
     pub field_aliases: Vec<Option<String>>,
+    /// Presence of the argument model's JSON keys, in checked field order. An ordinary nominal has no such slots.
+    #[serde(default)]
+    pub argument_model_presence: Vec<bool>,
+    /// The checked callable selecting a synthetic argument-model layout. Ordinary nominal declarations omit it.
+    #[serde(default)]
+    pub argument_model_signature: Option<Box<super::ArgumentModelSignature>>,
     /// Checked reflection-visible field slots in declaration order. None cannot authorize reflection; ordinary
     /// private fields of a private model remain visible, while type-private fields are excluded.
     #[serde(default)]
@@ -358,6 +364,8 @@ pub fn native_carrier_nominal(identity: &CanonicalSymbolId) -> Option<NominalDec
         owned_callable_fields: Vec::new(),
         field_public: Vec::new(),
         field_aliases: Vec::new(),
+        argument_model_presence: Vec::new(),
+        argument_model_signature: None,
         reflection_fields: None,
         reflection_metadata: None,
         comparison_equality: None,
@@ -414,6 +422,8 @@ pub fn native_opaque_nominal(identity: &CanonicalSymbolId, arity: usize) -> Opti
         owned_callable_fields: Vec::new(),
         field_public: Vec::new(),
         field_aliases: Vec::new(),
+        argument_model_presence: Vec::new(),
+        argument_model_signature: None,
         reflection_fields: None,
         reflection_metadata: None,
         comparison_equality: None,

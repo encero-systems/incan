@@ -100,15 +100,17 @@ impl BodyIrModule {
             _ => false,
         };
         original.canonical.as_ref() == Some(&replacement.canonical)
-            && matches!(replacement.canonical.kind, SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method)
+            && matches!(
+                replacement.canonical.kind,
+                SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
+            )
             && original.type_parameters.is_empty()
             && self.body_has_canonical_direct_call_id(original)
             && initializer_matches
             && modules.iter().flat_map(Self::callable_declaration_frames).any(|body| {
                 body.canonical == original.canonical
                     && matches!(replacement.ty.callable_view_signature(), IncanType::Function { params, return_type }
-                        if params.len() == body.params.len()
-                            && params.iter().zip(&body.params).all(|(left, right)| decorated_parameter_matches(body, left, right))
+                        if decorated_parameters_match(body, params)
                             && **return_type == body.return_type)
             })
     }
@@ -506,4 +508,30 @@ impl BodyIrModule {
                 .chain(&value.slot_arguments)
                 .all(is_closed_type)
     }
+}
+
+/// Verify a decorative replacement against the wrapper's caller slots. A projected frame's single lexical local
+/// owns the argument model, while its authenticated signature still describes each exposed parameter.
+fn decorated_parameters_match(body: &Body, params: &[crate::IncanCallableParam]) -> bool {
+    let Some(expansion) = &body.argument_expansion else {
+        return params.len() == body.params.len()
+            && params
+                .iter()
+                .zip(&body.params)
+                .all(|(left, right)| decorated_parameter_matches(body, left, right));
+    };
+    let [model] = body.params.as_slice() else { return false };
+    let crate::body_ir::ArgumentModelSource::Signature(signature) = &expansion.source else {
+        return false;
+    };
+    let Ok(identity) = signature.identity() else {
+        return false;
+    };
+    model.local == expansion.model
+        && matches!(&model.ty, IncanType::Named(key) if crate::body_ir::nominal_carrier_key(&identity).as_ref() == Some(key))
+        && params.len() == signature.parameters.len()
+        && params
+            .iter()
+            .zip(&signature.parameters)
+            .all(|(parameter, slot)| *parameter == slot.parameter)
 }

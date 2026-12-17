@@ -313,6 +313,10 @@ pub(super) fn type_param_from_checked(type_param: &CheckedTypeParam) -> TypePara
     TypeParamExport {
         name: type_param.name.clone(),
         bounds: type_param.bounds.iter().map(type_bound_from_checked).collect(),
+        argument_model_bounds: type_param
+            .argument_model_bounds
+            .as_ref()
+            .map(|bounds| bounds.iter().map(type_bound_from_checked).collect()),
     }
 }
 

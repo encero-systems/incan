@@ -179,6 +179,9 @@ pub(super) fn project_compiled_frame(
             parameter.ty.bind_self_type(receiver);
         }
     }
+    if let Some(expansion) = &source.argument_expansion {
+        audit.argument_parameter_expansion(expansion)?;
+    }
     audit.ty(&return_type)?;
     audit.parameters(&mut params)?;
     let retained_slots = audit
@@ -240,6 +243,8 @@ pub(super) fn project_compiled_frame(
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: source.is_async,
+        argument_expansion: source.argument_expansion.clone(),
+        argument_model_bindings: Default::default(),
         retired_rust_facade_wire: source.retired_rust_facade_wire.clone(),
         native_attributes: source.native_attributes.clone(),
     };
@@ -381,6 +386,9 @@ fn project_body_at(
     }
     body.decl_id = declaration_id(canonical)?;
     body.direct_call_id = body.decl_id.clone();
+    if let Some(expansion) = &body.argument_expansion {
+        audit.argument_parameter_expansion(expansion)?;
+    }
     audit.ty(&body.return_type)?;
     for local in &mut body.locals {
         match (local.origin, &mut local.identity) {
@@ -702,6 +710,8 @@ struct PublicationAudit<'a> {
     trait_declarations: &'a [CanonicalSymbolId],
     /// Metadata-selected native storage uses the same item inventory as executable layout planning.
     native_types: BTreeMap<String, CanonicalSymbolId>,
+    /// The lexical model layout authenticated by this frame's concrete parameter expansion.
+    projected_model: Option<(String, CanonicalSymbolId)>,
     used_nominal_types: BTreeMap<String, CanonicalSymbolId>,
     requirements: BTreeSet<CanonicalSymbolId>,
     /// Native references need their checker-produced callable records rather than an Incan fragment.

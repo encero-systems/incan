@@ -32,6 +32,8 @@ pub(crate) struct ItemDefaultSource {
     pub(crate) declaration: CanonicalSymbolId,
     pub(crate) arguments: Vec<IncanType>,
     pub(crate) provider_item: Option<String>,
+    /// The initializer's original body owns its defaults even after its visible declaration has been decorated.
+    pub(crate) original: bool,
 }
 
 /// One verified declaration supplies every omitted slot of a named item.
@@ -55,12 +57,21 @@ impl<'a> ItemDefaults<'a> {
                 .ok_or("missing provider function item default source")?;
             return Ok(Self::Provider(declaration));
         }
-        let position = builder
-            .program
-            .body_indices
-            .unique(&source.declaration)
-            .ok_or("missing checked function item default frame")?;
-        let body = &module.bodies[position];
+        let body = if source.original {
+            module
+                .decorated_bindings
+                .iter()
+                .find(|binding| binding.original_body.canonical.as_ref() == Some(&source.declaration))
+                .map(|binding| &binding.original_body)
+                .ok_or("missing checked original callable defaults")?
+        } else {
+            let position = builder
+                .program
+                .body_indices
+                .unique(&source.declaration)
+                .ok_or("missing checked function item default frame")?;
+            &module.bodies[position]
+        };
         let body = if source.arguments.is_empty() {
             Cow::Borrowed(body)
         } else {
@@ -181,6 +192,29 @@ pub fn source_function_item(
             return Err("unsupported Body IR unretained original callable".into());
         };
         let (name, ty) = original_function_item(module, builder, &inputs, binding, span)?;
+        if body.argument_presence
+            && binding
+                .original_body
+                .params
+                .iter()
+                .any(|parameter| !matches!(parameter.default, CallableParamDefault::Required))
+        {
+            let arguments = if binding.initialization == DecoratedInitialization::PerInstantiation {
+                builder.type_arguments.clone()
+            } else {
+                Vec::new()
+            };
+            save_item_defaults(
+                builder,
+                &name,
+                ItemDefaultSource {
+                    declaration: identity.clone(),
+                    arguments,
+                    provider_item: None,
+                    original: true,
+                },
+            )?;
+        }
         return Ok(Some((name, ty, identity.declaration_name.to_string())));
     }
     if !captured_operands.is_empty() || !body.capture_locals.is_empty() || body.stmts.len() != 1 {
@@ -299,6 +333,7 @@ fn function_item_identity(
                     declaration: identity.clone(),
                     arguments: Vec::new(),
                     provider_item: Some(declaration.item.clone()),
+                    original: false,
                 },
             )?;
         }
@@ -345,6 +380,7 @@ fn instantiated_item_signature(
                 declaration,
                 arguments,
                 provider_item: None,
+                original: false,
             },
         )?;
     }
@@ -467,6 +503,31 @@ fn item_signature(
     span: &SourceSpan,
     selected_name: Option<String>,
 ) -> Result<(String, PlanType), String> {
+    if let Some(expansion) = &body.argument_expansion
+        && let Some(inputs) = crate::argument_models::declaration_invocation_inputs(
+            builder.constructors(),
+            module,
+            body,
+            &builder.intrinsics,
+            &builder.file,
+        )?
+    {
+        let mut signature = Vec::with_capacity(parameters.len() + 1);
+        for receiver in body
+            .params
+            .iter()
+            .filter(|parameter| parameter.local != expansion.model)
+        {
+            signature.push(crate::call_arguments::call_parameter_type(builder, body, receiver)?);
+        }
+        signature.extend(inputs);
+        if signature.len() != parameters.len() || body.is_async || body.is_generator() {
+            return Err("checked forwarding item has an incompatible invocation shape".into());
+        }
+        signature.push(item_result(builder, &body.return_type)?);
+        let name = selected_name.unwrap_or_else(|| evaluator_name(module, body));
+        return Ok((name.clone(), PlanType::FunctionItem(name, signature)));
+    }
     if parameters.len() != body.params.len() {
         return Err("invalid Body IR function-item parameter count".into());
     }

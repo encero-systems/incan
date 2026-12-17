@@ -62,6 +62,8 @@ pub enum Expr {
     Generator(Box<GeneratorExpr>),
     /// Closure: `(x, y) => expr`
     Closure(Vec<Spanned<Param>>, Box<Spanned<Expr>>),
+    /// The authored statement body and result of a nested forwarding closure.
+    ForwardingSuite(Box<ForwardingSuite>),
     /// Tuple: `(a, b)`
     Tuple(Vec<Spanned<Expr>>),
     /// List literal: `[a, *b, c]`
@@ -813,6 +815,15 @@ pub struct IfExpr {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct LoopExpr {
     /// Statements that execute for each loop iteration until a `break` exits the loop.
+    pub body: Vec<Spanned<Statement>>,
+}
+
+/// A nested forwarding declaration shares lexical closure capture with an expression-bodied closure.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ForwardingSuite {
+    /// Authored result of the nested declaration.
+    pub result: Spanned<Type>,
+    /// Statements that run on each invocation, with returns local to this closure.
     pub body: Vec<Spanned<Statement>>,
 }
 

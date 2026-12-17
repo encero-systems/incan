@@ -8,6 +8,16 @@ pub(crate) fn published_prelude(
     module: &str,
     directory: &std::path::Path,
 ) -> Result<std::sync::Arc<crate::loaf_index::LoafIndex>, Box<dyn std::error::Error>> {
+    published_prelude_with_modules(source, module, &[], directory)
+}
+
+/// Publish additional explicit-import modules in the prelude's Loaf without re-exporting them in the prelude.
+pub(crate) fn published_prelude_with_modules(
+    source: &str,
+    module: &str,
+    explicit_modules: &[(&str, &str)],
+    directory: &std::path::Path,
+) -> Result<std::sync::Arc<crate::loaf_index::LoafIndex>, Box<dyn std::error::Error>> {
     use crate::api_metadata::{
         CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
         materialize_checked_api_public_namespaces,
@@ -50,19 +60,32 @@ pub(crate) fn published_prelude(
         .map_err(|errors| format!("{errors:?}"))?;
     let prelude_api = collect_checked_api_metadata(&exports, &facade, prelude.clone());
     let prelude_exports = collect_checked_public_exports(&exports, &facade);
+    let mut modules = vec![protocol_api, prelude_api];
+    let mut module_exports = vec![(path, protocol_exports), (prelude, prelude_exports)];
+    for (module, source) in explicit_modules {
+        let path: Vec<String> = module.split('.').map(str::to_owned).collect();
+        let program = parse(source)?;
+        let mut checker = TypeChecker::new();
+        checker.set_current_package_identity(Some(package.to_owned()));
+        checker.set_current_module_path(Some(path.clone()));
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        modules.push(collect_checked_api_metadata(&program, &checker, path.clone()));
+        module_exports.push((path, collect_checked_public_exports(&program, &checker)));
+    }
     let mut api = CheckedApiMetadataPackage {
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
-        modules: vec![protocol_api, prelude_api],
+        modules,
         public_namespaces: Vec::new(),
     };
     materialize_checked_api_public_namespaces(&mut api)?;
     let mut manifest = LibraryManifest::new(package, "0.6.0");
-    manifest.contract_metadata.identity_graph.extend_checked_api_exports(
-        package,
-        &api,
-        &[(path, protocol_exports), (prelude, prelude_exports)],
-    )?;
+    manifest
+        .contract_metadata
+        .identity_graph
+        .extend_checked_api_exports(package, &api, &module_exports)?;
     manifest.contract_metadata.api = Some(api);
     let stem = incan_loaf_names::artifact_stem(package);
     manifest.write_checked_interface(&directory.join(format!("{stem}.incnlib")))?;

@@ -174,7 +174,11 @@ pub(crate) fn callable_result_export_description() -> Description {
 }
 
 /// The closed description closure of a checked callable publication and the TypeRef slot it inherits.
-pub fn callable_descriptions(rich: bool, result_dependencies: bool) -> (Vec<Description>, usize) {
+pub fn callable_descriptions(
+    rich: bool,
+    result_dependencies: bool,
+    argument_models: bool,
+) -> (Vec<Description>, usize) {
     let envelope = model_description(
         CALLABLE_PRODUCT,
         "callable_products.Publication",
@@ -183,7 +187,7 @@ pub fn callable_descriptions(rich: bool, result_dependencies: bool) -> (Vec<Desc
             ModelField::new(b"produc", "product", "record@37214867b828"),
         ],
     );
-    let mut descriptions = namespace_descriptions_for_signature(rich, false, false, false);
+    let mut descriptions = namespace_descriptions_for_signature(rich, false, false, false, argument_models);
     let type_ref = descriptions.len() - 1;
     descriptions.extend([
         envelope,

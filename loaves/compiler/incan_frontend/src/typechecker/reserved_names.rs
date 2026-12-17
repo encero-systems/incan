@@ -510,6 +510,7 @@ impl ReservedNameWalk {
                 }
             }
             Expr::Loop(loop_expr) => self.block(&loop_expr.body),
+            Expr::ForwardingSuite(suite) => self.block(&suite.body),
             Expr::Binary(left, _, right) | Expr::Index(left, right) => {
                 self.expr(left);
                 self.expr(right);

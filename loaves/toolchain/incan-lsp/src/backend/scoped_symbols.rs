@@ -407,6 +407,7 @@ pub(super) fn scoped_symbol_in_expr<'a>(
             }
         }
         Expr::Loop(loop_expr) => scoped_symbol_in_statements(&loop_expr.body, ident, symbol_span, surfaces, found),
+        Expr::ForwardingSuite(suite) => scoped_symbol_in_statements(&suite.body, ident, symbol_span, surfaces, found),
         Expr::ListComp(comp) => {
             scoped_symbol_in_expr(&comp.expr, ident, symbol_span, surfaces, found);
             scoped_symbol_in_expr(&comp.iter, ident, symbol_span, surfaces, found);

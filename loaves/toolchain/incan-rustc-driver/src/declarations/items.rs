@@ -575,7 +575,10 @@ pub(super) fn model_tokens(
         if let Some(serde_name) = model.field_serde_names.get(slot).filter(|name| !name.is_empty()) {
             fields.extend(serde_rename_tokens(serde_name, span));
         }
-        if let Some(&omittable) = model.argument_model_presence.get(slot)
+        if let Some(&omittable) = model
+            .argument_model_presence
+            .as_ref()
+            .and_then(|presence| presence.get(slot))
             && model
                 .derives
                 .iter()

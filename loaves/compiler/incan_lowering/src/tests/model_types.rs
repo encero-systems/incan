@@ -86,6 +86,8 @@ pub(super) fn nominal(
         owned_callable_fields: Vec::new(),
         field_public: Vec::new(),
         field_aliases: Vec::new(),
+        argument_model_presence: Vec::new(),
+        argument_model_signature: None,
         reflection_fields: None,
         reflection_metadata: None,
         comparison_equality: None,

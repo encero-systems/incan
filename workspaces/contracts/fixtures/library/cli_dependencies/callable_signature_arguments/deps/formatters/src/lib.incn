@@ -1,4 +1,63 @@
+from std.reflection import ArgumentsOf, ReturnOf, SignatureOf
+from std.serde.json import Deserialize, Serialize
+
+
+pub def wrapped[F](handler: F) -> Callable[SignatureOf[F]]:
+    """Keep the supplied callable's caller-facing signature."""
+    def invoke(**args: ArgumentsOf[F]) -> ReturnOf[F]:
+        return handler(**args)
+    return invoke
+
+
+pub def decoded[F where ArgumentsOf[F] with Deserialize](handler: F, source: str) -> Result[ReturnOf[F], str]:
+    """Decode and forward one set of supplied arguments."""
+    args = ArgumentsOf[F].from_json(source)?
+    return Ok(handler(**args))
+
+
+pub def round_trip[F where ArgumentsOf[F] with (Deserialize, Serialize)](handler: F, source: str) -> Result[str, str]:
+    """Encode the supplied keys of a decoded argument model."""
+    args = ArgumentsOf[F].from_json(source)?
+    return Ok(args.to_json())
+
+
+pub def read_arguments[F where ArgumentsOf[F] with Deserialize](handler: F, source: str) -> Result[ArgumentsOf[F], str]:
+    """Decode an argument model as a value the caller can keep or forward."""
+    return ArgumentsOf[F].from_json(source)
+
+
+def check_wrapper_fields[F](handler: F) -> None:
+    """Read both descriptions from the wrapper declaration before erasing it."""
+    fields = ArgumentsOf[F].__fields__()
+    if let Some(inherited) = fields[0].description:
+        assert str(inherited) == "Input text."
+    else:
+        assert false, "expected an inherited parameter description"
+    if let Some(override) = fields[1].description:
+        assert str(override) == "Maximum length selected by the wrapper."
+    else:
+        assert false, "expected a wrapper parameter description"
+
+
+pub def check_wrapper_documentation[F](handler: F) -> None:
+    """A forwarding wrapper can replace one parameter description."""
+    def invoke(**args: ArgumentsOf[F]) -> ReturnOf[F]:
+        """
+        Invoke the supplied callable.
+
+        Args:
+            limit: Maximum length selected by the wrapper.
+        """
+        return handler(**args)
+    check_wrapper_fields(invoke)
+
+
 pub type Renderer = Callable[(text: str, /, *, limit: int = ...) -> str]
+
+
+pub def forward_inline(**args: ArgumentsOf[Renderer]) -> str:
+    """Forward the concrete declaration's own positional and keyword slots."""
+    return slice_published(**args)
 
 
 pub model Holder:

@@ -180,7 +180,7 @@ impl TypeChecker {
             Expr::Generator(_) | Expr::ListComp(_) | Expr::DictComp(_) => {
                 self.collect_comprehension_static_dependencies(expr, deps, visiting_functions);
             }
-            Expr::Closure(_, _) => {}
+            Expr::Closure(_, _) | Expr::ForwardingSuite(_) => {}
             Expr::Tuple(items) | Expr::Set(items) => {
                 for item in items {
                     self.collect_static_dependencies_from_expr(&item.node, deps, visiting_functions);

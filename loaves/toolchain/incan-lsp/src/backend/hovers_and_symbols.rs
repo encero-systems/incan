@@ -100,8 +100,8 @@ pub(super) fn source_markdown_hover(source: &str, markdown: String, span: Option
     }
 }
 
-/// Select ownership, registry, C binding, decorator and Loaf import hovers in their established priority. Embedded
-/// DSL ownership must win before source-text name lookup; expression holes continue to ordinary Incan hover paths.
+/// Select source and checked previews before ordinary symbol lookup. Embedded DSL ownership has priority;
+/// expression holes continue to ordinary Incan hover paths.
 pub(super) fn source_surface_hover(
     doc: &DocumentState,
     ast: &Program,
@@ -123,6 +123,13 @@ pub(super) fn source_surface_hover(
         ));
     }
     if let Some(preview) = preview_at(&doc.previews, PreviewKind::CBinding, offset) {
+        return Some(source_markdown_hover(
+            &doc.source,
+            preview.markdown.clone(),
+            Some(preview.span),
+        ));
+    }
+    if let Some(preview) = preview_at(&doc.previews, PreviewKind::CallableProjection, offset) {
         return Some(source_markdown_hover(
             &doc.source,
             preview.markdown.clone(),

@@ -90,6 +90,8 @@ fn visit_statement<'a, E>(
     match kind {
         StatementKind::Call { callee, args, .. } => {
             if let Callee::Function(CallableTarget::Named(call)) = callee
+                // Projected calls admit the actual signature when their checked callable witness is bound.
+                && call.argument_models.is_empty()
                 && let Some(target) = call
                     .canonical
                     .as_ref()
