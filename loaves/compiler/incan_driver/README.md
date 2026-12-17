@@ -10,7 +10,7 @@ Owns compilation sessions, module graphs, checking and Loaf publication. Oven ow
 - `loaves/compiler/incan_driver/src/session.rs` — compilation sessions
 - `loaves/compiler/incan_frontend/src/parsed_module.rs` — parsed-module data consumed by the driver
 - `loaves/compiler/incan_driver/src/loaf_publication.rs` — checked Loaf publication
-- `loaves/compiler/incan_frontend/src/compiler_stack.rs` — shared frontend stack configuration
+- `loaves/kernel/incan_syntax/src/compiler_stack.rs` — shared compiler stack configuration, re-exported by `incan_frontend`
 - `loaves/compiler/incan_driver/src/check.rs` — unit checking
 
 ## May depend on
