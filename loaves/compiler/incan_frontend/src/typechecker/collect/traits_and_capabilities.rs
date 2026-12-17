@@ -1,8 +1,8 @@
 //! Collection of traits and capabilities, and the supertrait graph.
 
 use super::{
-    CapabilityDecl, CapabilityInfo, CapabilityRequirement, HashMap, HashSet, ResolvedType, Span, Spanned, Symbol,
-    SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeChecker, Visibility, capability_description_text,
+    CapabilityDecl, CapabilityInfo, CapabilityRequirement, HashMap, HashSet, ResolvedType, ScopeKind, Span, Spanned,
+    Symbol, SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeChecker, Visibility, capability_description_text,
     collect_method_aliases, collect_method_overloads, collect_methods_from_overloads, collect_properties,
     dotted_path_segments, errors, substitute_resolved_type, type_param_subst_map,
 };
@@ -10,14 +10,18 @@ use super::{
 impl TypeChecker {
     /// Register a trait declaration with its method signatures, supertraits, and requirements.
     pub(super) fn collect_trait(&mut self, tr: &TraitDecl, span: Span) {
-        let mut method_overloads = collect_method_overloads(&tr.methods, self, None, &tr.type_params, false);
+        let (mut method_overloads, properties) =
+            self.with_signature_binders(ScopeKind::Trait, &tr.type_params, |checker| {
+                let methods = collect_method_overloads(&tr.methods, checker, None, &tr.type_params, false);
+                let properties = collect_properties(&tr.properties, checker, None, &tr.type_params);
+                (methods, properties)
+            });
         // A method declared in a trait takes the trait's visibility: public for a `pub` trait, and otherwise the
         // trait's module, the only one that can name it (#2570).
         for method in method_overloads.values_mut().flatten() {
             method.scope = super::method_visibility::trait_method_scope(tr.visibility);
         }
         let mut methods = collect_methods_from_overloads(&method_overloads);
-        let properties = collect_properties(&tr.properties, self, None, &tr.type_params);
         let method_aliases = collect_method_aliases(&tr.method_aliases, self, &mut methods, &mut method_overloads);
         self.collect_method_partials(&tr.name, &tr.method_partials, &mut methods, &mut method_overloads);
         let requires = self.extract_requires(&tr.decorators);

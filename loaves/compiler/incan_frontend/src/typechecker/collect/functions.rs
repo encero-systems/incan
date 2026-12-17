@@ -2,8 +2,8 @@
 
 use super::{
     CallableParam, FunctionBindingInfo, FunctionDecl, FunctionInfo, FunctionOverloadInfo, HashMap, ResolvedType,
-    SemanticSourceTargetKind, Span, Symbol, SymbolId, SymbolKind, TypeBoundInfo, TypeChecker, TypeParam, errors,
-    overloaded_function_emitted_name,
+    ScopeKind, SemanticSourceTargetKind, Span, Symbol, SymbolId, SymbolKind, TypeBoundInfo, TypeChecker, TypeParam,
+    errors, overloaded_function_emitted_name,
 };
 
 impl TypeChecker {
@@ -11,12 +11,16 @@ impl TypeChecker {
     pub(super) fn collect_function(&mut self, func: &FunctionDecl, span: Span) {
         let existing_module_function_id = self.current_module_function_symbols.get(&func.name).copied();
         let type_params: Vec<String> = func.type_params.iter().map(|tp| tp.name.clone()).collect();
-        let (type_param_bounds, type_param_bound_details) = self.collect_function_type_param_bounds(&func.type_params);
-
-        let route = self.result_route(&func.params, &func.return_type, func.result_source.as_ref());
-        let explicit_borrows = self.signature_keeps_explicit_borrows(&func.params, &route.result, route.source);
-        let params = self.collected_function_params(func, explicit_borrows);
-        let return_type = self.resolve_type_checked(&route.result);
+        let ((type_param_bounds, type_param_bound_details), params, return_type) =
+            self.with_signature_binders(ScopeKind::Function, &func.type_params, |checker| {
+                let bounds = checker.collect_function_type_param_bounds(&func.type_params);
+                let route = checker.result_route(&func.params, &func.return_type, func.result_source.as_ref());
+                let explicit_borrows =
+                    checker.signature_keeps_explicit_borrows(&func.params, &route.result, route.source);
+                let params = checker.collected_function_params(func, explicit_borrows);
+                let return_type = checker.resolve_type_checked(&route.result);
+                (bounds, params, return_type)
+            });
         let binding = FunctionBindingInfo {
             is_async: func.is_async(),
             params: params.clone(),

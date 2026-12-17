@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{FieldDecl, Ident, MethodAliasDecl, MethodDecl, ParamKind, PropertyDecl, Spanned, Type, TypeParam};
-use crate::symbols::{CallableParam, FieldInfo, MethodInfo, MethodScope, PropertyInfo, ResolvedType, TypeBoundInfo};
+use crate::symbols::{
+    CallableParam, FieldInfo, MethodInfo, MethodScope, PropertyInfo, ResolvedType, ScopeKind, TypeBoundInfo,
+};
 use crate::typechecker::{BodyIrPropertyBindingInfo, FunctionBindingInfo, TypeChecker};
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
@@ -188,7 +190,7 @@ pub(super) fn resolve_declared_type(
     owner_self_ty: Option<&ResolvedType>,
 ) -> ResolvedType {
     let resolved = checker.resolve_type_checked(ty);
-    let resolved = shadow_declared_type_params(resolved, type_param_names);
+    let owner_name = owner_name.filter(|name| !type_param_names.contains(*name));
     resolve_owner_self_reference(resolved, owner_name, owner_self_ty)
 }
 
@@ -320,17 +322,20 @@ pub(super) fn collect_method_overloads(
         if !checker.member_binding_is_active(method.span) {
             continue;
         }
-        overloads
-            .entry(method.node.name.clone())
-            .or_default()
-            .push(method_info_from_decl(
+        let scope = ScopeKind::Method {
+            receiver: method.node.receiver,
+        };
+        let info = checker.with_signature_binders(scope, &method.node.type_params, |checker| {
+            method_info_from_decl(
                 method,
                 checker,
                 owner_name,
                 owner_type_params,
                 owner_self_ty.as_ref(),
                 members_type_private,
-            ));
+            )
+        });
+        overloads.entry(method.node.name.clone()).or_default().push(info);
     }
     overloads
 }

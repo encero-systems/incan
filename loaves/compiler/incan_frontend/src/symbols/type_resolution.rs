@@ -204,35 +204,31 @@ where
     ResolvedType::Generic(name.to_owned(), resolved_args)
 }
 
-/// Resolve builtin and native import names before ordinary source nominal or still-open parameter spellings.
-///
-/// A source nominal is a type or trait binding; any other binding of the spelling stays open (#2594).
-pub(super) fn resolve_simple_type(name: &str, symbols: &SymbolTable) -> ResolvedType {
+/// Resolve a simple annotation, preserving the selected lexical binder before interpreting a registry spelling.
+fn resolve_simple_type(name: &str, symbols: &SymbolTable) -> ResolvedType {
+    let binding = symbols.lookup(name);
+    if let Some(id) = binding
+        && symbols.is_generic_binder(id)
+    {
+        return if symbols.is_signature_binder(id) {
+            ResolvedType::TypeVar(name.to_owned())
+        } else {
+            ResolvedType::Named(name.to_owned())
+        };
+    }
     if let Some(builtin) = ResolvedType::builtin_simple(name) {
         return builtin;
     }
-    if let Some(id) = symbols.lookup(name)
-        && let Some(symbol) = symbols.get(id)
-        && let SymbolKind::RustItem(info) = &symbol.kind
-    {
-        return match info.binding {
+    match binding.and_then(|id| symbols.get(id)).map(|symbol| &symbol.kind) {
+        Some(SymbolKind::RustItem(info)) => match info.binding {
             RustImportBindingKind::CrateRoot => ResolvedType::Unknown,
             RustImportBindingKind::RootedPath | RustImportBindingKind::FromImport => {
                 ResolvedType::RustPath(info.path.clone())
             }
-        };
+        },
+        Some(SymbolKind::Type(_) | SymbolKind::Trait(_)) => ResolvedType::Named(name.to_owned()),
+        _ => ResolvedType::TypeVar(name.to_owned()),
     }
-    // Only a type or trait binding names a type. A bare variant, function, constant, local, module or capability
-    // holding the spelling leaves it open, so an annotation spelling one is refused like an undeclared name (#2594).
-    // A variant never displaces a declaration of its spelling, so a same-named model still resolves here.
-    if let Some(id) = symbols.lookup(name)
-        && symbols
-            .get(id)
-            .is_none_or(|symbol| matches!(symbol.kind, SymbolKind::Type(_) | SymbolKind::Trait(_)))
-    {
-        return ResolvedType::Named(name.to_owned());
-    }
-    ResolvedType::TypeVar(name.to_owned())
 }
 
 /// Return whether one compiler-owned Rust generic keeps its structured semantic IR representation.
