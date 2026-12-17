@@ -1,0 +1,12 @@
+"""Exercise a native model imported through an Incan Loaf."""
+
+from pub::internal_models.overload_members import MethodReads
+from rust::std::thread import spawn
+
+
+pub def test_a_reexported_model_can_return_from_a_worker() -> None:
+    """#4597. The public model's dict and set fields provide the closure result's Send evidence."""
+    worker = spawn(() => MethodReads(groups={}, retained=set()))
+    match worker.join():
+        Ok(reads) => assert len(reads.groups) == 0
+        Err(_) => assert false, "worker panicked"

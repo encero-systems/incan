@@ -311,6 +311,54 @@ impl LoafIndex {
             .flat_map(|cache| cache.thread_safety_paths())
     }
 
+    /// Retain the native storage selected by public Rust type re-exports, including any parts already supplied by a
+    /// linked cache. Consumers of the Loaf may use those types without declaring the native crate themselves.
+    pub fn reexported_thread_safety_paths<'a>(
+        &self,
+        public_paths: impl IntoIterator<Item = &'a str>,
+        visited: &mut BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut pending = BTreeSet::new();
+        for path in public_paths.into_iter().filter(|path| !rust_lookup_is_frozen(path)) {
+            let Some(item) = self.rust_abi_item(path) else {
+                continue;
+            };
+            if let RustItemKind::Type(info) = &item.kind {
+                if let Some(target) = &info.alias_target {
+                    pending.extend(type_paths(target).map(|(_, path)| path.to_owned()));
+                } else {
+                    pending.insert(item.definition_path.as_deref().unwrap_or(path).to_owned());
+                }
+            }
+        }
+        let mut selected = BTreeSet::new();
+        while let Some(path) = pending.pop_first() {
+            if rust_lookup_is_frozen(&path) || !visited.insert(path.clone()) {
+                continue;
+            }
+            let selector = rust_thread_safety_key(&path);
+            let Some(record) = self.rust_abi_item(&selector) else {
+                continue;
+            };
+            let RustItemKind::ThreadSafety(storage) = &record.kind else {
+                continue;
+            };
+            selected.insert(selector);
+            let predicates = storage
+                .implementations
+                .iter()
+                .flat_map(|implementation| implementation.template.bounds.iter().map(|bound| &bound.self_type));
+            let types = storage
+                .parts
+                .iter()
+                .flatten()
+                .chain(storage.type_param_defaults.iter().flatten())
+                .chain(predicates);
+            pending.extend(types.flat_map(|display| type_paths(display).map(|(_, path)| path.to_owned())));
+        }
+        selected
+    }
+
     /// Name the dependency Loaves' published Rust selectors, including those reached through an Incan interface.
     /// Frozen standard inputs use the compiler generation and need no project graph entry.
     pub fn published_rust_record_paths(&self) -> Result<BTreeSet<String>, LoafIndexError> {
