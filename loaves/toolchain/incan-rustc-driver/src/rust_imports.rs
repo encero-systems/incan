@@ -8,7 +8,7 @@ use incan_driver::modules::{
     SourceFileSurface, collect_modules_detailed_with_session, collect_source_graph_reads, source_file_surface,
 };
 use incan_driver::session::{CompilationSession, imported_rust_paths};
-use incan_driver::sources::captured_source_options;
+use incan_driver::sources::{captured_source_options, retain_import_capture};
 use incan_driver::unit::UnitDescription;
 use incan_frontend::ast::{Declaration, ImportKind};
 use incan_frontend::parsed_module::ParsedModule;
@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 ///
 /// `--rust-imports UNIT --source-surfaces FILE...` collects only the named files of that graph, as
 /// `{"surfaces": [...]}`: a recorded graph whose edited files kept their surfaces is still the unit's graph.
-pub fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+pub fn export(arguments: &[String], resident: bool) -> Result<(), Box<dyn std::error::Error>> {
     let failure = || "usage: incan-rustc-driver --rust-imports UNIT [--captured-sources DIRECTORY] [--source-graph | --source-surfaces FILE...]";
     let (path, args) = arguments.split_first().ok_or_else(failure)?;
     let (captured_sources, args) = captured_source_options(args)?;
@@ -52,23 +52,55 @@ pub fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(modules) = collected {
                 report["surfaces"] = serde_json::Value::Array(collected_surfaces(&reads.surfaces, &modules));
                 report["imports"] = serde_json::Value::Array(rust_crate_requests(&modules));
+                retain_import_texts(&session, import_texts(modules), resident)?;
             }
             println!("{}", serde_json::to_string(&report)?);
         }
         Some(_) => {
             let mut surfaces = Vec::with_capacity(files.len());
+            let mut modules = Vec::new();
             for file in files {
                 let (surface, module) =
                     source_file_surface(PathBuf::from(file), &session).map_err(|failure| failure.render_human())?;
                 surfaces.push(surface_entry(&surface, &module));
+                if resident && captured_sources.is_some() {
+                    modules.push((module.file_path, module.source));
+                }
             }
+            retain_import_texts(&session, modules, resident)?;
             println!("{}", serde_json::to_string(&serde_json::json!({"surfaces": surfaces}))?);
         }
         None => {
             let modules = collect_modules_detailed_with_session(unit.source.clone(), &session)
                 .map_err(|failure| failure.render_human())?;
             println!("{}", serde_json::to_string(&rust_crate_requests(&modules))?);
+            retain_import_texts(&session, import_texts(modules), resident)?;
         }
+    }
+    Ok(())
+}
+
+/// Move source text out of the parsed modules after the import report uses their syntax.
+fn import_texts(modules: Vec<ParsedModule>) -> impl Iterator<Item = (PathBuf, String)> {
+    modules.into_iter().map(|module| (module.file_path, module.source))
+}
+
+/// Pass only texts read from the unit's private staged capture to its next resident checker activation.
+fn retain_import_texts(
+    session: &CompilationSession,
+    texts: impl IntoIterator<Item = (PathBuf, String)>,
+    resident: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if resident && let Some(directory) = session.unit().captured_sources.as_deref() {
+        let captured = session.take_captured_source_paths().map_err(|error| error.message)?;
+        retain_import_capture(
+            directory,
+            texts.into_iter().filter_map(|(path, source)| {
+                let path = path.into_os_string().into_string().ok()?;
+                captured.contains(&path).then_some((path, source))
+            }),
+        )
+        .map_err(|error| error.message)?;
     }
     Ok(())
 }
