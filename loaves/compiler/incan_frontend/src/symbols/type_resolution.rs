@@ -176,7 +176,10 @@ where
             let resolved_ret = value_slot(&ret.node, resolve(&ret.node), false);
             ResolvedType::Function(resolved_params, Box::new(resolved_ret))
         }
-        Type::AsyncFunction(_) => ResolvedType::Unknown,
+        Type::AsyncFunction(inner) => match resolve(&inner.node) {
+            ResolvedType::Function(params, output) => ResolvedType::callable_signature(params, *output, true),
+            _ => ResolvedType::Unknown,
+        },
         Type::SignatureParameter(parameter) => resolve(&parameter.ty.node),
         Type::Ref(inner) => ResolvedType::Ref(Box::new(resolve(&inner.node))),
         // The parser produces the marker only inside a callable type's parameters, handled above; anywhere else it

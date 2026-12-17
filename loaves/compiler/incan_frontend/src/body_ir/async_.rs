@@ -23,7 +23,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let ast::Expr::Try(inner) = &awaited.node
             && self.checked_async_call(inner)
         {
-            let result_type = self.resolve_ty(inner.span);
+            let result_type = match self.resolve_ty(inner.span) {
+                IncanType::Generic { base, mut args }
+                    if base == incan_lang::lang::callables::ASYNC_OUTPUT && args.len() == 1 =>
+                {
+                    args.remove(0)
+                }
+                output => output,
+            };
             let operand = self.emit_await(inner, result_type.clone(), inner.span, scope, out);
             return self.emit_try(operand, result_type, span, scope, out);
         }
@@ -67,6 +74,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let key = expression.span;
         self.type_info.calls.body_ir_async_call_targets.contains_key(&key)
             || self.type_info.rust.async_call_realizations.contains(&key)
+            || self
+                .type_info
+                .calls
+                .body_ir_call_result_types
+                .get(&key)
+                .and_then(crate::symbols::ResolvedType::async_callable_output)
+                .is_some()
     }
 
     /// Suspend an already checked await operand into its logical output carrier. The caller chooses whether a

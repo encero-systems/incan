@@ -329,6 +329,26 @@ fn future_alias_type<'tcx>(tcx: TyCtxt<'tcx>, arguments: &[PlanType]) -> Result<
     enum_type(tcx, &crate::futures::alias_name(output))
 }
 
+/// Instantiate the future a borrowing callable returns within the lifetime of its retained environment.
+fn scoped_future_alias_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    arguments: &[PlanType],
+    region: rustc_middle::ty::Region<'tcx>,
+) -> Result<Ty<'tcx>, PlanError> {
+    let [output] = arguments else {
+        return Err(PlanError::Unsupported {
+            function: "future".into(),
+            reason: "scoped future output arity".into(),
+        });
+    };
+    let name = format!("{}_borrowed", crate::futures::alias_name(output));
+    let definition = local_enum_or_alias(tcx, &name)?;
+    Ok(tcx
+        .type_of(definition)
+        .instantiate(tcx, &[region.into()])
+        .skip_normalization())
+}
+
 /// Construct a body-internal reference using its checked mutability and the erased native region.
 fn native_reference<'tcx>(tcx: TyCtxt<'tcx>, referent: Ty<'tcx>, mutable: bool) -> Ty<'tcx> {
     if mutable {
@@ -579,9 +599,17 @@ pub fn borrowing_callable_object_type<'tcx>(
     let principal = if exclusive {
         CallablePrincipal::StoredMutable
     } else {
-        CallablePrincipal::Shared
+        CallablePrincipal::BorrowingShared
     };
-    bounded_callable_object_type(tcx, signature, principal, false, false, tcx.lifetimes.re_erased)
+    let async_shared = !exclusive && matches!(signature.last(), Some(PlanType::Future(_)));
+    bounded_callable_object_type(
+        tcx,
+        signature,
+        principal,
+        async_shared,
+        async_shared,
+        tcx.lifetimes.re_erased,
+    )
 }
 
 /// Name the native FnMut trait for a temporary callback with no stored-object auto-trait obligation.
@@ -602,6 +630,7 @@ pub(crate) fn lending_callable_object_type<'tcx>(
 /// The exact native trait principal of a planned callable object's vtable.
 enum CallablePrincipal {
     Shared,
+    BorrowingShared,
     Once,
     StoredShared,
     StoredMutable,
@@ -650,7 +679,9 @@ fn bounded_callable_object_type<'tcx>(
     })?;
     let missing = |item: &str| PlanError::UnknownCallee(item.into());
     let fn_trait = match principal {
-        CallablePrincipal::Shared => tcx.lang_items().fn_trait().ok_or_else(|| missing("Fn"))?,
+        CallablePrincipal::Shared | CallablePrincipal::BorrowingShared => {
+            tcx.lang_items().fn_trait().ok_or_else(|| missing("Fn"))?
+        }
         CallablePrincipal::Once => tcx.lang_items().fn_once_trait().ok_or_else(|| missing("FnOnce"))?,
         CallablePrincipal::StoredShared => crate::cloneable_closures::shared_trait(tcx)?,
         CallablePrincipal::StoredMutable => crate::cloneable_closures::mutable_trait(tcx)?,
@@ -663,6 +694,11 @@ fn bounded_callable_object_type<'tcx>(
     let (inputs, bound) = bound_callable_inputs(tcx, parameters)?;
     let arguments = Ty::new_tup(tcx, &inputs);
     let bound = tcx.mk_bound_variable_kinds(&bound);
+    let result = if let (CallablePrincipal::BorrowingShared, PlanType::Future(outputs)) = (&principal, result) {
+        scoped_future_alias_type(tcx, outputs, region)?
+    } else {
+        native_type(tcx, result)?
+    };
     let mut predicates = vec![
         rustc_middle::ty::Binder::bind_with_vars(
             rustc_middle::ty::ExistentialPredicate::Trait(rustc_middle::ty::ExistentialTraitRef::new(
@@ -677,7 +713,7 @@ fn bounded_callable_object_type<'tcx>(
                 tcx,
                 output,
                 [arguments],
-                native_type(tcx, result)?.into(),
+                result.into(),
             )),
             bound,
         ),
@@ -932,8 +968,13 @@ pub fn enum_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanEr
     if let Some(layout) = crate::adapter::mixed_layout_type(tcx, name) {
         return layout;
     }
-    let definition = tcx
-        .hir_crate_items(())
+    let definition = local_enum_or_alias(tcx, name)?;
+    Ok(tcx.type_of(definition).instantiate_identity().skip_normalization())
+}
+
+/// Find an injected type declaration without guessing its Rust layout from the plan name.
+fn local_enum_or_alias(tcx: TyCtxt<'_>, name: &str) -> Result<rustc_hir::def_id::DefId, PlanError> {
+    tcx.hir_crate_items(())
         .free_items()
         .map(|item| item.owner_id.to_def_id())
         .find(|def| {
@@ -944,9 +985,8 @@ pub fn enum_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanEr
         })
         .ok_or_else(|| PlanError::Invalid {
             function: name.into(),
-            reason: "enum declaration is missing".into(),
-        })?;
-    Ok(tcx.type_of(definition).instantiate_identity().skip_normalization())
+            reason: "native type declaration is missing".into(),
+        })
 }
 
 /// Instantiate the exact Rust layout retained by the plan, using a trait object only for a trait principal.

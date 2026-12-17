@@ -350,6 +350,9 @@ pub fn call_argument_operand(
         PlanType::ClosureRef(signature) => {
             return callable_argument(builder, value, signature, span, CallableArgumentMode::Shared);
         }
+        PlanType::BorrowingClosureRef(signature) => {
+            return callable_argument(builder, value, signature, span, CallableArgumentMode::AsyncShared);
+        }
         PlanType::ExclusiveClosure(signature) => {
             return callable_argument(builder, value, signature, span, CallableArgumentMode::Exclusive);
         }

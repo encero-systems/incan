@@ -754,10 +754,46 @@ fn borrowing_callable_object_ast_with_lifetime(
     let mut object = if exclusive {
         crate::cloneable_closures::object_ty(signature, true, span)
     } else {
-        native_callable_object_ast(signature, span, "Fn", false, false)
+        let async_shared = matches!(signature.last(), Some(PlanType::Future(_)));
+        let mut object = native_callable_object_ast(signature, span, "Fn", async_shared, async_shared);
+        if let Some(scope) = lifetime
+            && let Some(result) = signature
+                .last()
+                .and_then(|result| crate::futures::scoped_result_ast(result, scope, span))
+            && let ast::TyKind::TraitObject(bounds, _) = &mut object.kind
+            && let Some(ast::GenericBound::Trait(principal)) = bounds.first_mut()
+            && let Some(ast::GenericArgs::Parenthesized(call)) =
+                principal.trait_ref.path.segments[0].args.as_deref_mut()
+        {
+            call.output = ast::FnRetTy::Ty(result);
+        }
+        object
     };
     apply_callable_lifetime(&mut object, lifetime, span);
     object
+}
+
+/// A shared callback view borrows the object. Invoking it yields a future that borrows the environment.
+pub(crate) fn scoped_callback_input_ast(
+    signature: &[PlanType],
+    scope: &str,
+    environment: &str,
+    span: Span,
+) -> Box<ast::Ty> {
+    let object = borrowing_callable_object_ast_with_lifetime(signature, false, Some(environment), span);
+    let mut kind = reference_ast(object, false);
+    if let ast::TyKind::Ref(region, _) = &mut kind {
+        *region = Some(ast::Lifetime {
+            id: ast::DUMMY_NODE_ID,
+            ident: ident(scope, span),
+        });
+    }
+    Box::new(ast::Ty {
+        id: ast::DUMMY_NODE_ID,
+        kind,
+        span,
+        tokens: None,
+    })
 }
 
 /// Attach the lifetime of the environment without rebinding the callable's separately bound input lifetimes.

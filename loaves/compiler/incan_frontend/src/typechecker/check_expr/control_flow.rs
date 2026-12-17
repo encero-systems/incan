@@ -59,7 +59,7 @@ impl TypeChecker {
             return;
         };
         let output = if self.expr_is_async_call_realization(inner) {
-            Some(actual)
+            Some(actual.async_callable_output().cloned().unwrap_or(actual))
         } else {
             self.await_output_type_from_type(&actual)
         };
@@ -101,7 +101,15 @@ impl TypeChecker {
 
     /// Recognize the same checked async call under grouping and propagation that a task argument or await admits.
     pub(in crate::typechecker::check_expr) fn expr_is_async_call_realization(&mut self, expr: &Spanned<Expr>) -> bool {
-        if self.type_info.rust.async_call_realizations.contains(&expr.span) {
+        if self.type_info.rust.async_call_realizations.contains(&expr.span)
+            || self
+                .type_info
+                .calls
+                .body_ir_call_result_types
+                .get(&expr.span)
+                .and_then(ResolvedType::async_callable_output)
+                .is_some()
+        {
             return true;
         }
         if let Expr::Paren(inner) | Expr::Try(inner) = &expr.node {

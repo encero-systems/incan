@@ -234,7 +234,11 @@ fn call_callable_place(
         PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_) => {
             let local = callable.local;
             call_closure(builder, callable, &signature, operands, output, span)?;
-            if held.last_use && local > builder.parameter_count && builder.closure_releases_only_storage(local) {
+            if held.last_use
+                && !crate::async_::is_future(&result)
+                && local > builder.parameter_count
+                && builder.closure_releases_only_storage(local)
+            {
                 drop_owned(builder, local, span);
             }
             return Ok(());
@@ -484,10 +488,11 @@ fn callable_address(builder: &mut Builder, value: Operand, span: &SourceSpan) ->
     Ok(read_place(address, false, span))
 }
 
-/// The receiving parameter's invocation ABI. Only stored views require the SDK auto-trait contract.
+/// The receiving parameter's invocation ABI. A scoped async view retains its loan until its consumer unwinds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallableArgumentMode {
     Shared,
+    AsyncShared,
     Exclusive,
     Lending,
 }
@@ -519,6 +524,11 @@ pub(crate) fn callable_argument(
         } else {
             callable_object(builder, owner, signature, span)
         };
+    }
+    if mode == CallableArgumentMode::AsyncShared
+        && matches!(&source, PlanType::BorrowingClosure(held) | PlanType::BorrowingClosureRef(held) if held == signature)
+    {
+        return callable_object(builder, place, signature, span);
     }
     let adapter = if let PlanType::FunctionItem(name, inputs_and_result) = &source {
         crate::callable_optionals::adapt_named_item(builder, name, inputs_and_result, signature, false, span)?
@@ -554,7 +564,7 @@ pub(crate) fn callable_argument(
     if mode != CallableArgumentMode::Shared {
         let local = owner.local;
         let envelope = borrowed_callable_argument(builder, owner, signature, mode, span)?;
-        if drop_after_call {
+        if drop_after_call && mode != CallableArgumentMode::AsyncShared {
             retain_invocation_loan(builder, local, &envelope);
         }
         return Ok(envelope);
@@ -630,7 +640,7 @@ fn borrowed_callable_argument(
         span,
         false,
         false,
-        true,
+        mode != CallableArgumentMode::AsyncShared,
     );
     if mode == CallableArgumentMode::Lending {
         use_lending_storage(&mut environment, signature);
@@ -645,6 +655,9 @@ fn borrowed_callable_argument(
         span,
     );
     builder.owned.push(boxed.local);
+    if mode == CallableArgumentMode::AsyncShared {
+        return callable_object(builder, boxed, signature, span);
+    }
     Ok(read_place(boxed, true, span))
 }
 

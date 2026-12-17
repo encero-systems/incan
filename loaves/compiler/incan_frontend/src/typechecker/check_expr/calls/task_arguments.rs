@@ -54,6 +54,24 @@ impl TypeChecker {
         expr: &Spanned<Expr>,
         arg_ty: &ResolvedType,
     ) -> bool {
+        let mut invocation = expr;
+        while let Expr::Paren(inner) = &invocation.node {
+            invocation = inner;
+        }
+        if self
+            .type_info
+            .calls
+            .body_ir_call_result_types
+            .get(&invocation.span)
+            .and_then(ResolvedType::async_callable_output)
+            .is_some()
+        {
+            self.errors.push(CompileError::type_error(
+                format!("The async callable passed to `{callee}` must be awaited in this task"),
+                expr.span,
+            ));
+            return true;
+        }
         if self.task_argument_is_admitted(expr, arg_ty) {
             return self.refuse_task_holding_a_borrow(callee, expr);
         }
@@ -92,14 +110,22 @@ impl TypeChecker {
             Some(SymbolKind::Function(info)) if info.is_async => info.params.clone(),
             _ => return false,
         };
+        let identity = self.type_info.resolved_call_identity(name, function.span, None);
         let borrowed = Self::arguments_with_parameters(&params, args)
             .into_iter()
             .find(|(argument, param)| {
-                param.is_some_and(|param| matches!(param.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)))
-                    || matches!(
-                        self.type_info.expr_type(argument.span),
-                        Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_))
-                    )
+                param.is_some_and(|param| {
+                    matches!(param.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
+                        || identity.is_some_and(|identity| {
+                            params
+                                .iter()
+                                .position(|slot| std::ptr::eq(slot, param))
+                                .is_some_and(|slot| self.closure_parameter_only_called(identity, slot))
+                        })
+                }) || matches!(
+                    self.type_info.expr_type(argument.span),
+                    Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_))
+                )
             })
             .map(|(argument, _)| argument.span);
         let Some(span) = borrowed else {

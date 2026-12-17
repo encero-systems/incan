@@ -289,7 +289,10 @@ fn generic_source_type(
     if base == "[]" && arguments.len() == 1 {
         return Ok(Some(PlanType::NativeSlice(vec![resolve(&arguments[0])?])));
     }
-    if base == "Awaitable" && arguments.len() == 1 {
+    if (base == incan_lang::lang::traits::as_str(incan_lang::lang::traits::TraitId::Awaitable)
+        || base == callables::ASYNC_OUTPUT)
+        && arguments.len() == 1
+    {
         return Ok(Some(PlanType::Future(vec![resolve(&arguments[0])?])));
     }
     if base == "List" && arguments.len() == 1 {

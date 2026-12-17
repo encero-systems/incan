@@ -17,6 +17,10 @@ pub const PACKAGE: &str = super::stdlib::STDLIB_PRIMITIVES_LOAF;
 /// type, whose retained signature supplies the result when the enclosing function or method is instantiated.
 pub const RESULT_PROJECTION: &str = "<callable-result>";
 
+/// Internal result constructor distinguishing an async signature from a synchronous function returning an awaitable.
+/// Its argument is the source payload. Native invocation constructs the future that carries that payload.
+pub const ASYNC_OUTPUT: &str = "<async-output>";
+
 /// Internal type constructor for the signature component of an open checked callable.
 pub const SIGNATURE_PROJECTION: &str = "<callable-signature>";
 

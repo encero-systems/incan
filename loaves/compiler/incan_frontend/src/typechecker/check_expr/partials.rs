@@ -356,7 +356,7 @@ impl TypeChecker {
         let target = self.method_value_target(owner, member)?;
         let mode = target.info.receiver?;
         let reflecting = self.signature_query_receiver == Some(span);
-        if target.overloaded || (!reflecting && (!target.info.type_params.is_empty() || target.info.is_async)) {
+        if target.overloaded || (!reflecting && !target.info.type_params.is_empty()) {
             return None;
         }
         let bindings = type_param_subst_map_call_site(&target.owner_parameters, arguments);
@@ -509,7 +509,7 @@ impl TypeChecker {
             &self.substitute_self_in_resolved_type(info.return_type.clone(), receiver_ty),
             bindings,
         );
-        ResolvedType::Function(params, Box::new(ret))
+        ResolvedType::callable_signature(params, ret, info.is_async)
     }
 
     /// Whether a bound method's receiver is the result of a call: a temporary the bound value owns, evaluated once when

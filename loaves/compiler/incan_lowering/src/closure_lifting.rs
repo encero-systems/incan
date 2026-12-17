@@ -584,10 +584,11 @@ fn lift_closure(
         let value = return_operand(&mut lifted, closure.result, span)?;
         finish_return(&mut lifted, value, span)?;
     }
-    // Guarded operations and key formatters synthesize ordinary functions without closure environments.
+    // Future constructors, guarded operations, and key formatters synthesize functions without closure environments.
     let guard_methods = guarded_methods(&lifted);
     for function in std::mem::take(&mut lifted.synthesized) {
-        if !function.name.starts_with("__incan_generator_step_")
+        if function.future_callee.is_none()
+            && !function.name.starts_with("__incan_generator_step_")
             && !guard_methods.contains(&function.name)
             && !is_dictionary_key_formatter(name, &function)
         {

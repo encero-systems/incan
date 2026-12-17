@@ -15,9 +15,9 @@
 //!
 //! A function of this module qualifies only when it is called by name and never read as a value, since such a
 //! function has no function-pointer type of its own; a free function qualifies only when it is not `pub`, since
-//! another module may read it as a value. A function that is `async`, decorated, generic (a call may name its type
-//! arguments, which Rust does not allow beside an `impl` parameter), a generator, or a method that implements a trait
-//! method or belongs to a class hierarchy does not qualify either.
+//! another module may read it as a value. An async body qualifies for a call-only async callback slot, whose loan
+//! lasts through the consumer's future. Decorated or generic functions, generators, and methods implementing a trait
+//! or belonging to a class hierarchy are excluded.
 //!
 //! A checked `Callable` view can own a read-only closure in an annotated field, collection element, or mixed
 //! return. A function-pointer slot still refuses a capturing callable with `INCAN-T0001`.
@@ -84,6 +84,7 @@ struct CallableCandidate<'a> {
     return_type: &'a Spanned<Type>,
     resolved_return: &'a ResolvedType,
     body: &'a [Spanned<Statement>],
+    is_async: bool,
 }
 
 /// Names this module reads as values rather than calling them: identifiers read other than as a callee, and member
@@ -122,7 +123,6 @@ impl TypeChecker {
                     let generic = !function.type_params.is_empty();
                     if function.visibility != Visibility::Private
                         || !function.decorators.is_empty()
-                        || function.is_async()
                         || (generic && !self.is_callable_view_annotation(&function.return_type.node))
                         || reads.names.contains(&function.name)
                     {
@@ -146,12 +146,13 @@ impl TypeChecker {
                         return_type: &function.return_type,
                         resolved_return: &info.return_type,
                         body: &function.body,
+                        is_async: function.is_async(),
                     };
-                    if generic {
+                    if generic && !candidate.is_async {
                         // The written result already selects a callable view in every specialization. Inputs still
                         // keep their open generic storage until a caller selects the concrete value type.
                         self.plan_callable_return(&candidate);
-                    } else {
+                    } else if !generic {
                         self.plan_closure_holding_callable(&candidate);
                     }
                 }
@@ -224,6 +225,7 @@ impl TypeChecker {
                 return_type: &method.return_type,
                 resolved_return: &info.return_type,
                 body,
+                is_async: method.is_async(),
             });
         }
     }
@@ -263,7 +265,8 @@ impl TypeChecker {
             let signature = resolved.ty.stored_callable_signature().unwrap_or(&resolved.ty);
             if param.node.is_mut
                 || param.node.kind != ParamKind::Normal
-                || !matches!(signature, ResolvedType::Function(..))
+                || !matches!(signature, ResolvedType::Function(_, output)
+                    if !candidate.is_async || output.async_callable_output().is_some())
                 || !body_only_calls(candidate.body, &param.node.name)
             {
                 continue;
@@ -276,7 +279,7 @@ impl TypeChecker {
                 .admitting_params
                 .insert(candidate.identity.clone(), admitted);
         }
-        if matches!(candidate.resolved_return, ResolvedType::Function(..)) {
+        if !candidate.is_async && matches!(candidate.resolved_return, ResolvedType::Function(..)) {
             self.plan_callable_return(candidate);
         }
     }

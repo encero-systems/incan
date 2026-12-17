@@ -525,6 +525,9 @@ impl TypeChecker {
         required: &[crate::symbols::CallableParam],
         required_result: &ResolvedType,
     ) -> bool {
+        if supplied_result.async_callable_output().is_some() != required_result.async_callable_output().is_some() {
+            return false;
+        }
         let Some(projection) = crate::symbols::callable_slot_projection(supplied, required) else {
             return false;
         };

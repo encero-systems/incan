@@ -229,6 +229,9 @@ pub fn parameter_representation(body: &Body, local: usize, ty: PlanType) -> Resu
         })
     {
         closure_arguments(signature)?;
+        if body.is_async && matches!(signature.last(), Some(PlanType::Future(_))) {
+            return Ok(PlanType::BorrowingClosureRef(signature.clone()));
+        }
         return Ok(PlanType::LendingClosure(signature.clone()));
     }
     if let PlanType::FunctionPointer(signature) = &ty
@@ -287,7 +290,7 @@ pub fn return_representation(body: &Body, ty: PlanType) -> Result<PlanType, Stri
 /// Validate retained input and result storage, including native validation errors, loans and reusable callables.
 ///
 /// 1. Validate scalar/text inputs, owned nominal values, shared views, and exclusive `mut` borrows.
-/// 2. Validate the result's scalar or owned transfer carrier.
+/// 2. Validate the result's scalar or owned transfer carrier, including the future of an async invocation.
 /// 3. Return input types in their checked call order.
 pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String> {
     // 1. Validate each retained input representation.
@@ -326,12 +329,12 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
         && !is_owned_collection(result)
         && !is_generator_type(result)
         && !owned_nominal_value(result)
-        && !matches!(result, PlanType::Closure(_) | PlanType::Parameter(..))
+        && !matches!(
+            result,
+            PlanType::Closure(_) | PlanType::Parameter(..) | PlanType::Future(_)
+        )
     {
-        return Err(
-            "unsupported Body IR closure result outside scalars, owned text, collections and retained nominal values"
-                .into(),
-        );
+        return Err("unsupported Body IR closure result without an admitted transfer carrier".into());
     }
     // 3. Keep the checked input order.
     Ok(inputs.to_vec())

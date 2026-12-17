@@ -231,6 +231,32 @@ pub enum ResolvedType {
 }
 
 impl ResolvedType {
+    /// Form a callable signature with the declared effect and payload, preserving ordinary slot binding.
+    pub(crate) fn callable_signature(params: Vec<CallableParam>, output: Self, is_async: bool) -> Self {
+        let result = if is_async {
+            Self::async_invocation(output)
+        } else {
+            output
+        };
+        Self::Function(params, Box::new(result))
+    }
+
+    /// Retain the checked future carrier constructed by an async invocation.
+    pub(crate) fn async_invocation(output: Self) -> Self {
+        Self::Generic(incan_lang::lang::callables::ASYNC_OUTPUT.to_owned(), vec![output])
+    }
+
+    /// Read the awaited payload from an async signature's result without treating an awaitable value as an effect.
+    pub(crate) fn async_callable_output(&self) -> Option<&Self> {
+        match self {
+            Self::Generic(base, arguments) if base == incan_lang::lang::callables::ASYNC_OUTPUT => {
+                let [output] = arguments.as_slice() else { return None };
+                Some(output)
+            }
+            _ => None,
+        }
+    }
+
     /// Return the signature retained for an explicitly annotated callable storage slot.
     pub fn stored_callable_signature(&self) -> Option<&Self> {
         if let Self::Generic(base, arguments) = self
@@ -559,6 +585,10 @@ impl std::fmt::Display for DisplayType<'_> {
                 write!(f, "]")
             }
             ResolvedType::Function(params, ret) => {
+                let output = ret.async_callable_output();
+                if output.is_some() {
+                    write!(f, "async ")?;
+                }
                 write!(f, "(")?;
                 for (i, p) in params.iter().enumerate() {
                     if i > 0 {
@@ -575,7 +605,7 @@ impl std::fmt::Display for DisplayType<'_> {
                         ParamKind::RestKeyword => write!(f, "**{}", self.nested(&p.ty))?,
                     }
                 }
-                write!(f, ") -> {}", self.nested(ret))
+                write!(f, ") -> {}", self.nested(output.unwrap_or(ret)))
             }
             ResolvedType::TypeToken(inner) => write!(f, "Type[{}]", self.nested(inner)),
             ResolvedType::Tuple(elems) => {

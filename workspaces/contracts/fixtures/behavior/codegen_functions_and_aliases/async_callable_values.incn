@@ -1,0 +1,35 @@
+# behavior: named async functions and bound async methods can be passed as Callable values and awaited (#4610)
+# expect-stdout:
+#   named 3
+#   receiver 7
+#   receiver
+
+from std.async.task import yield_now
+
+
+async def named(value: int) -> str:
+    """Render the input after an await."""
+    await yield_now()
+    return f"named {value}"
+
+
+model Formatter:
+    prefix: str
+
+    async def render(self, value: int) -> str:
+        """Read the captured receiver after an await."""
+        await yield_now()
+        return f"{self.prefix} {value}"
+
+
+async def apply(callback: Callable[async (int) -> str], value: int) -> str:
+    """Invoke a held async callback and return its awaited payload."""
+    return await callback(value)
+
+
+async def main() -> None:
+    """Use the same checked callback slot with both suppliers."""
+    formatter = Formatter(prefix="receiver")
+    println(await apply(named, 3))
+    println(await apply(formatter.render, 7))
+    println(formatter.prefix)

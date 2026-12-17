@@ -773,7 +773,8 @@ impl TypeChecker {
             }
             (ResolvedType::Function(p1, r1), ResolvedType::Function(p2, r2)) => {
                 // The `mut` marker decides how the argument is passed, so it must agree exactly (#1790).
-                p1.len() == p2.len()
+                r1.async_callable_output().is_some() == r2.async_callable_output().is_some()
+                    && p1.len() == p2.len()
                     && p1.iter().zip(p2.iter()).all(|(t1, t2)| {
                         t1.kind == t2.kind
                             && t1.is_mut == t2.is_mut

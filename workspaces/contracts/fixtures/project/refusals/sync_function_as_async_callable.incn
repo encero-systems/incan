@@ -1,0 +1,20 @@
+# behavior: a synchronous function cannot fill an async Callable slot with the same input and payload types (#4610)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Argument 'callback' of 'apply' has type mismatch: expected 'Callable[async (Int) -> Str]', found '(Int) -> Str'
+
+async def apply(callback: Callable[async (int) -> str]) -> str:
+    """Require an async callback."""
+    return await callback(1)
+
+
+def sync_render(value: int) -> str:
+    """Return the matching payload synchronously."""
+    return str(value)
+
+
+async def main() -> None:
+    """Attempt to pass a synchronous function to the async slot."""
+    println(await apply(sync_render))

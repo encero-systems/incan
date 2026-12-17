@@ -234,7 +234,11 @@ impl TypeChecker {
                 }
                 (
                     IdentKind::Value,
-                    ResolvedType::Function(info.params.clone(), Box::new(info.return_type.clone())),
+                    ResolvedType::callable_signature(
+                        info.params.clone(),
+                        info.return_type.clone(),
+                        info.is_async && self.decorator_callable_span != Some(span),
+                    ),
                 )
             }
             SymbolKind::FunctionOverloads(_) => {

@@ -637,7 +637,10 @@ impl TypeChecker {
                         self.generic_partial_target = Some(GenericPartialTarget::of_function(&callable, &info));
                     }
                 }
-                Some(Self::function_info_to_resolved_function_type(&info))
+                Some(Self::function_info_to_resolved_function_type(
+                    &info,
+                    self.decorator_callable_span == Some(span),
+                ))
             }
             ResolvedNamespaceMemberKind::Symbol(SymbolKind::FunctionOverloads(_)) => {
                 if let Some(source) = resolved.source_module_path {

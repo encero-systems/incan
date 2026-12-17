@@ -653,6 +653,14 @@ impl TypeChecker {
             Some((args, first_error)) => (Some(args), first_error),
             None => (None, self.errors.len()),
         };
+        let async_output = result.async_callable_output();
+        let result = async_output.unwrap_or(result);
+        if async_output.is_some() && !self.is_in_await_operand(call.span) {
+            self.errors.push(crate::diagnostics::CompileError::type_error(
+                format!("Async callable `{name}` must be invoked with `await`"),
+                call.span,
+            ));
+        }
         let mut type_bindings = std::collections::HashMap::new();
         if let Some(expected) = call.expected_return_ty {
             self.infer_type_param_bindings(result, expected, &mut type_bindings);
@@ -705,7 +713,14 @@ impl TypeChecker {
         {
             self.record_indirect_input_call(expression, callee_span, &final_params, call.span);
         }
-        substitute_resolved_type(result, &type_bindings)
+        let output = substitute_resolved_type(result, &type_bindings);
+        if async_output.is_some() && self.errors.len() == first_error {
+            self.type_info
+                .calls
+                .body_ir_call_result_types
+                .insert(call.span, ResolvedType::async_invocation(output.clone()));
+        }
+        output
     }
 
     /// Infer the parameters of an immediately called closure from its positional arguments (#3902).

@@ -21,6 +21,8 @@ fn retain_outputs(ty: &PlanType, outputs: &mut Vec<PlanType>) {
         | PlanType::FunctionItem(_, arguments)
         | PlanType::Closure(arguments)
         | PlanType::ClosureRef(arguments)
+        | PlanType::BorrowingClosure(arguments)
+        | PlanType::BorrowingClosureRef(arguments)
         | PlanType::CallableArguments(arguments) => {
             for argument in arguments {
                 retain_outputs(argument, outputs);
@@ -232,32 +234,63 @@ pub(crate) fn borrowed_captures(function: &Function) -> usize {
         .count()
 }
 
-/// Give each borrowed capture its own input lifetime and require it to outlive the returned future. Independent
-/// caller loans can therefore meet at the future's lifetime without becoming one invariant reference lifetime.
+/// Whether a synchronous constructor or forwarding function returns a future carrying an input loan.
+fn borrows_future_input(function: &Function) -> bool {
+    !function.is_async && matches!(function.return_type, PlanType::Future(_)) && borrowed_captures(function) != 0
+}
+
+/// Recognize a callback reference whose future carries its environment's lifetime.
+fn scoped_callback(ty: &PlanType) -> Option<&[PlanType]> {
+    match ty {
+        PlanType::BorrowingClosureRef(signature) if matches!(signature.last(), Some(PlanType::Future(_))) => {
+            Some(signature)
+        }
+        _ => None,
+    }
+}
+
+/// Give borrowed inputs independent lifetimes. A deferred constructor or forwarder requires each retained loan to
+/// outlive the returned future. A callback's environment outlives the reference to the callable object.
 pub(crate) fn constructor_generics(function: &Function, span: Span) -> ast::Generics {
     let mut generics = ast::Generics::default();
-    if function.future_callee.is_none() || borrowed_captures(function) == 0 {
-        return generics;
+    let borrows = borrows_future_input(function);
+    if borrows {
+        generics.params.push(lifetime_parameter("'future", Vec::new(), span));
     }
-    generics.params.push(lifetime_parameter("'future", Vec::new(), span));
     for (index, parameter) in function.parameters.iter().enumerate() {
-        if borrowed_parameter(&parameter.ty) {
-            let bound = ast::GenericBound::Outlives(lifetime("'future", span));
-            generics
-                .params
-                .push(lifetime_parameter(&format!("'capture_{index}"), vec![bound], span));
+        let mut bounds = Vec::new();
+        if borrows && borrowed_parameter(&parameter.ty) {
+            bounds.push(ast::GenericBound::Outlives(lifetime("'future", span)));
+        }
+        let scoped = scoped_callback(&parameter.ty).is_some();
+        if !bounds.is_empty() || scoped {
+            let capture = format!("'capture_{index}");
+            generics.params.push(lifetime_parameter(&capture, bounds, span));
+            if scoped {
+                let outlives = ast::GenericBound::Outlives(lifetime(&capture, span));
+                generics.params.push(lifetime_parameter(
+                    &format!("'environment_{index}"),
+                    vec![outlives],
+                    span,
+                ));
+            }
         }
     }
     generics
 }
 
-/// Preserve a borrowed input's storage type while assigning its independent construction-time capture lifetime.
+/// Preserve a borrowed input's storage and distinguish a callable view from the environment its future retains.
 pub(crate) fn constructor_parameter_type(function: &Function, index: usize, span: Span) -> Box<ast::Ty> {
-    let mut ty = declarations::ty(&function.parameters[index].ty, span);
-    if function.future_callee.is_some()
+    let parameter = &function.parameters[index].ty;
+    let name = format!("'capture_{index}");
+    if let Some(signature) = scoped_callback(parameter) {
+        return declarations::scoped_callback_input_ast(signature, &name, &format!("'environment_{index}"), span);
+    }
+    let mut ty = declarations::ty(parameter, span);
+    if borrows_future_input(function)
         && let ast::TyKind::Ref(region, _) = &mut ty.kind
     {
-        *region = Some(lifetime(&format!("'capture_{index}"), span));
+        *region = Some(lifetime(&name, span));
     }
     ty
 }
@@ -283,13 +316,17 @@ fn lifetime_parameter(name: &str, bounds: Vec<ast::GenericBound>, span: Span) ->
     }
 }
 
-/// Bound the boxed future by all its independently borrowed captures through the constructor's explicit lifetimes.
+/// Bound a returned future by the inputs it retains, including the receiver of a forwarded async method.
 pub(crate) fn constructor_return_type(function: &Function, span: Span) -> Option<Box<ast::Ty>> {
-    function.future_callee.as_ref()?;
-    if borrowed_captures(function) == 0 {
+    if !borrows_future_input(function) {
         return None;
     }
-    let PlanType::Future(outputs) = &function.return_type else {
+    scoped_result_ast(&function.return_type, "'future", span)
+}
+
+/// Spell the borrowed future alias with the exact selected lifetime for a deferred callable result.
+pub(crate) fn scoped_result_ast(result: &PlanType, scope: &str, span: Span) -> Option<Box<ast::Ty>> {
+    let PlanType::Future(outputs) = result else {
         return None;
     };
     let [output] = outputs.as_slice() else {
@@ -301,7 +338,7 @@ pub(crate) fn constructor_return_type(function: &Function, span: Span) -> Option
         span,
         args: thin_vec![ast::AngleBracketedArg::Arg(ast::GenericArg::Lifetime(ast::Lifetime {
             id: ast::DUMMY_NODE_ID,
-            ident: Ident::new(Symbol::intern("'future"), span),
+            ident: Ident::new(Symbol::intern(scope), span),
         }))],
     })));
     Some(Box::new(ast::Ty {

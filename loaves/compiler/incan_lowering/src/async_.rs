@@ -105,6 +105,7 @@ fn capture_types(
             }
             _ => {}
         }
+        let ty = crate::closures::parameter_representation(body, parameter.local.index(), ty)?;
         validate_collection_capture(parameter.kind, &ty)?;
         if matches!(ty, PlanType::ModelRef(..) | PlanType::ModelMutRef(..)) {
             loans += 1;
@@ -373,7 +374,9 @@ pub fn future_type(
     let IncanType::Generic { base, args } = ty else {
         return Ok(None);
     };
-    if base != "Awaitable" {
+    if base != incan_lang::lang::traits::as_str(incan_lang::lang::traits::TraitId::Awaitable)
+        && base != incan_lang::lang::callables::ASYNC_OUTPUT
+    {
         return Ok(None);
     }
     if args.len() != 1 {

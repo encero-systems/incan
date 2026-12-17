@@ -271,7 +271,10 @@ impl<'a> PublicationAudit<'a> {
                 }
             }
             IncanType::Generic { base, args }
-                if matches!(base.as_str(), "[]" | "Awaitable" | "$FrozenList" | "$FrozenSet") =>
+                if matches!(
+                    base.as_str(),
+                    "[]" | "Awaitable" | "$FrozenList" | "$FrozenSet" | callables::ASYNC_OUTPUT
+                ) =>
             {
                 match args.as_slice() {
                     [element] => self.ty(element),

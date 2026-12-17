@@ -654,12 +654,7 @@ impl TypeChecker {
                 self.validate_source_type_annotation(&parameter.ty.node, parameter.ty.span, false);
             }
             Type::AsyncFunction(inner) => {
-                if signature_component {
-                    self.errors.push(CompileError::type_error(
-                        "Async callable signatures are unavailable in this compiler".to_owned(),
-                        span,
-                    ));
-                } else {
+                if !signature_component {
                     self.errors.push(errors::bare_callable_signature(ty, span));
                 }
                 self.validate_source_type_annotation(&inner.node, inner.span, true);
@@ -677,7 +672,7 @@ impl TypeChecker {
         }
     }
 
-    /// An async arrow is syntactically a signature even when its effect cannot yet be checked.
+    /// Recognize a signature component without admitting an already wrapped callable value type.
     fn valid_callable_signature_argument(&self, arguments: &[Spanned<Type>]) -> bool {
         matches!(arguments, [signature] if matches!(signature.node, Type::AsyncFunction(_))
             || self.is_projected_signature_annotation(&signature.node)

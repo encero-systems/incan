@@ -255,8 +255,8 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
 /// exclusive borrows. Owned collections and generators can also cross the result slot. Nested reusable callable inputs
 /// and results use the same validated object contract. Tuple inputs use the same recursively validated by-value layout
 /// as source function parameters, including captured generator steps over enumerate and zip items. Collection results
-/// retain their full
-/// layout and transfer ownership to the caller; borrowed collection results remain outside this signature contract.
+/// retain their full layout and transfer ownership to the caller. A future result transfers its owned pinned carrier
+/// and must have an admissible payload. Borrowed collection results remain outside this signature contract.
 /// Owned model inputs and variadic packs move through the same validated storage as ordinary by-value parameters.
 /// External metadata still checks the exact native carrier and trait bounds.
 pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
@@ -264,6 +264,7 @@ pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
         return false;
     };
     (callable_object_value(result)
+        || (matches!(result, Scalar::Future(_)) && source_signature_type(result))
         || matches!(result, Scalar::Closure(signature) if callable_object_signature(signature))
         || matches!(
             result,

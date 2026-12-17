@@ -264,8 +264,12 @@ impl TypeChecker {
     }
 
     /// Convert function symbol information into a resolved function type.
-    pub(super) fn function_info_to_resolved_function_type(info: &FunctionInfo) -> ResolvedType {
-        ResolvedType::Function(info.params.clone(), Box::new(info.return_type.clone()))
+    pub(super) fn function_info_to_resolved_function_type(info: &FunctionInfo, decorator: bool) -> ResolvedType {
+        ResolvedType::callable_signature(
+            info.params.clone(),
+            info.return_type.clone(),
+            info.is_async && !decorator,
+        )
     }
 }
 

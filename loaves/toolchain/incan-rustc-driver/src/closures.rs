@@ -210,6 +210,12 @@ pub fn declaration_body(function: &Function, lifted: Option<&Function>, span: Sp
             is_placeholder: false,
         })
         .collect();
+    let output = if matches!(function.return_type, PlanType::BorrowingClosure(_)) {
+        crate::futures::scoped_result_ast(result, "'closure", span)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| declarations::ty(result, span));
     let closure = expression(
         ast::ExprKind::Closure(Box::new(ast::Closure {
             binder: ast::ClosureBinder::NotPresent,
@@ -219,7 +225,7 @@ pub fn declaration_body(function: &Function, lifted: Option<&Function>, span: Sp
             movability: ast::Movability::Movable,
             fn_decl: Box::new(ast::FnDecl {
                 inputs: parameters,
-                output: ast::FnRetTy::Ty(declarations::ty(result, span)),
+                output: ast::FnRetTy::Ty(output),
             }),
             body: expression(ast::ExprKind::Block(closure_body, None), span),
             fn_decl_span: span,
@@ -439,8 +445,10 @@ pub fn callback<'tcx>(
         kind: CalleeKind::Planned(lifted.into()),
         span: constructor_function.span.clone(),
     };
+    let target = callees::resolve(tcx, &callee)?;
+    let arguments = callees::arguments(tcx, target, &[])?;
     let call = mir::TerminatorKind::Call {
-        func: mir::Operand::function_handle(tcx, callees::resolve(tcx, &callee)?, [], span),
+        func: mir::Operand::function_handle(tcx, target, arguments, span),
         args: operands.into_iter().collect(),
         destination: mir::RETURN_PLACE.into(),
         target: Some(mir::BasicBlock::from_usize(blocks.len() + 1)),
