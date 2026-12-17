@@ -142,12 +142,12 @@ pub fn read(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Some(document) => serde_json::from_str::<BTreeMap<String, Vec<String>>>(document)?,
         None => BTreeMap::new(),
     };
-    // The origins come from the bytes ahead of the record index; every other group decodes the graph.
+    // The origins come from the row ahead of the record columns; every other group reads the columns it selects.
     let records = if group == "origins" {
         incan_codegraph::artifact::read_origins(Path::new(path))
     } else {
         let bytes = std::fs::read(path).map_err(|error| format!("cannot read codegraph {path}: {error}"))?;
-        incan_codegraph::artifact::GraphArtifact::decode(&bytes)
+        incan_codegraph::artifact::GraphArtifact::open(bytes)
             .and_then(|graph| graph.projected_records(Path::new(root), group, &fields))
     }
     .map_err(|error| format!("cannot read codegraph {path}: {error}"))?;

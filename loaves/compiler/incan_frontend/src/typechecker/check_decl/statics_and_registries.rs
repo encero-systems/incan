@@ -244,10 +244,12 @@ impl TypeChecker {
             ));
             return;
         };
+        let owner_types = self.registry_value_types(&definition);
         self.type_info
             .registry
             .explicit_entries
             .push(RegistryExplicitEntryInfo {
+                owner_types,
                 registry_name: registry_name.clone(),
                 key: key_value,
                 descriptor: descriptor_value,

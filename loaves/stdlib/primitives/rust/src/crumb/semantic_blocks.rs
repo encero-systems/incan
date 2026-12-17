@@ -5,6 +5,8 @@
 //! Numeric reconstruction uses 128-bit signed arithmetic; a block whose exact numbers leave that range is reported
 //! unsupported rather than guessed.
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::Value as Json;
 
 use super::columns::{self, Budget, Cursor, KeyType, Refused};
@@ -24,6 +26,7 @@ pub(super) enum CellType {
     Option(Box<CellType>),
     List(Box<CellType>),
     Nominal(Node),
+    Structural(Node),
 }
 
 /// A decoded block: its encoding identifier and every logical row value.
@@ -69,14 +72,44 @@ pub(super) fn encode(document: &Json) -> Option<Vec<u8>> {
         return Some(Vec::new());
     };
     let encoding = u8::try_from(expected.get("encoding")?.as_u64()?).ok()?;
+    let codes = match keys {
+        Some(keys) => Some(ColumnKeys::new(key_type_of(&stored_type(&node, absent)?)?, keys)?),
+        None => None,
+    };
     write_block(
         &node,
         absent,
         hash::logical_items(values)?,
         encoding,
-        keys.as_deref(),
+        codes.as_ref(),
         &[],
     )
+}
+
+/// A column dictionary's keys in code order with each key cell's code, built once per column so a writer finds a
+/// value's code without scanning every key.
+pub(super) struct ColumnKeys {
+    key_type: KeyType,
+    count: usize,
+    codes: HashMap<Vec<u8>, usize>,
+}
+
+impl ColumnKeys {
+    /// Index sorted, distinct keys by their canonical key cells; `None` when a key does not fit the key type.
+    pub(super) fn new(key_type: KeyType, keys: Vec<Value>) -> Option<Self> {
+        let count = keys.len();
+        let mut codes = HashMap::with_capacity(count);
+        for (code, key) in keys.iter().enumerate() {
+            codes.insert(columns::key_cell(key_type, key)?, code);
+        }
+        Some(Self { key_type, count, codes })
+    }
+
+    /// The code of one stored value, or `None` when the dictionary does not hold it.
+    fn code(&self, value: &Value) -> Option<u128> {
+        let cell = columns::key_cell(self.key_type, value)?;
+        self.codes.get(&cell).map(|code| wide_count(*code))
+    }
 }
 
 /// Parse the declared type and absence, and build any supplied external dictionary keys.
@@ -136,12 +169,21 @@ fn cell_type(name: &str) -> Option<CellType> {
 pub(super) fn from_node(node: &Node) -> Option<CellType> {
     match node {
         Node::Nominal(..) => Some(CellType::Nominal(node.clone())),
+        Node::Container(kind, children) if kind == "option" => {
+            Some(CellType::Option(Box::new(from_node(children.first()?)?)))
+        }
+        Node::Container(kind, children) if kind == "list" => {
+            Some(CellType::List(Box::new(from_node(children.first()?)?)))
+        }
+        Node::Container(kind, _) if matches!(kind.as_str(), "tuple" | "map" | "set" | "union") => {
+            Some(CellType::Structural(node.clone()))
+        }
         _ => cell_type(&hash::selector_spelling(node)?),
     }
 }
 
 /// The dictionary key type of a stored cell type, when it has one.
-fn key_type_of(node: &CellType) -> Option<KeyType> {
+pub(super) fn key_type_of(node: &CellType) -> Option<KeyType> {
     match node {
         CellType::Integer(signed, width) => Some(KeyType::Integer(*signed, *width)),
         CellType::Decimal(precision, scale) => Some(KeyType::Decimal(*precision, *scale)),
@@ -152,7 +194,7 @@ fn key_type_of(node: &CellType) -> Option<KeyType> {
 }
 
 /// Validate the type/absence pair and remove exactly one optional layer under declared `None` absence.
-fn stored_type(node: &CellType, absent: char) -> Option<CellType> {
+pub(super) fn stored_type(node: &CellType, absent: char) -> Option<CellType> {
     match (absent, node) {
         ('r', _) => Some(node.clone()),
         ('n', CellType::Option(inner)) => Some((**inner).clone()),
@@ -162,7 +204,7 @@ fn stored_type(node: &CellType, absent: char) -> Option<CellType> {
 }
 
 /// Admit one block and restore every logical row; `Ok(None)` marks numbers outside native arithmetic.
-fn read_block(
+pub(super) fn read_block(
     node: &CellType,
     absent: char,
     rows: i64,
@@ -410,7 +452,7 @@ fn read_runs(
 }
 
 /// Check the exact packed length and zero final padding before any packed value is read.
-fn validate_pack(payload: &[u8], width: usize, count: usize, budget: &mut Budget) -> Result<(), Refused> {
+pub(super) fn validate_pack(payload: &[u8], width: usize, count: usize, budget: &mut Budget) -> Result<(), Refused> {
     budget.elements(width)?;
     let bits = width.checked_mul(count).ok_or("limit_exceeded")?;
     if bits.div_ceil(8) != payload.len() {
@@ -427,7 +469,7 @@ fn validate_pack(payload: &[u8], width: usize, count: usize, budget: &mut Budget
 }
 
 /// Read one low-first packed value of `width` bits; wider than 128 bits is outside native arithmetic.
-fn packed_value(payload: &[u8], width: usize, position: usize) -> Option<u128> {
+pub(super) fn packed_value(payload: &[u8], width: usize, position: usize) -> Option<u128> {
     if width > 128 {
         return None;
     }
@@ -441,7 +483,7 @@ fn packed_value(payload: &[u8], width: usize, position: usize) -> Option<u128> {
 }
 
 /// Exact magnitude width; zero needs no bits.
-fn bit_length(value: u128) -> usize {
+pub(super) fn bit_length(value: u128) -> usize {
     // The width is at most 128, which every target's `usize` holds.
     usize::try_from(u128::BITS - value.leading_zeros()).unwrap_or(128)
 }
@@ -466,7 +508,7 @@ fn zigzag(value: i128) -> u128 {
 }
 
 /// Whether one eligible presence bit is set.
-fn bit(bitmap: &[u8], position: usize) -> bool {
+pub(super) fn bit(bitmap: &[u8], position: usize) -> bool {
     (bitmap[position / 8] >> (position % 8)) & 1 == 1
 }
 
@@ -507,6 +549,9 @@ fn cell(node: &CellType, raw: &[u8], dictionary: &[Stored], budget: &mut Budget)
                 .ok_or("invalid_selector")?;
             return super::row_cells::read_root(entry, raw, 0, dictionary, None, budget)
                 .map_err(|refusal| refusal.category);
+        }
+        CellType::Structural(node) => {
+            return super::row_cells::cell(node, raw, 0, dictionary, None, budget).map_err(|refusal| refusal.category);
         }
         CellType::Integer(signed, width) => {
             if raw.len() != *width {
@@ -615,7 +660,7 @@ fn write_block(
     absent: char,
     values: Vec<Value>,
     encoding: u8,
-    keys: Option<&[Value]>,
+    keys: Option<&ColumnKeys>,
     dictionary: &[Stored],
 ) -> Option<Vec<u8>> {
     if values.is_empty() || values.len() > 256 {
@@ -663,27 +708,22 @@ fn payload(
     values: &[Value],
     cells: &[Vec<u8>],
     encoding: u8,
-    keys: Option<&[Value]>,
+    keys: Option<&ColumnKeys>,
 ) -> Option<Vec<u8>> {
     match encoding {
         0 => Some(columns::indexed(cells)),
         3 => Some(runs(cells.iter().map(|cell| (cell.clone(), None)).collect())),
         4 | 5 => {
             let keys = keys?;
-            let key_type = key_type_of(node)?;
-            let key_cells: Vec<Vec<u8>> = keys
+            key_type_of(node)?;
+            let codes = values
                 .iter()
-                .map(|key| columns::key_cell(key_type, key))
-                .collect::<Option<_>>()?;
-            let mut codes = Vec::with_capacity(values.len());
-            for value in values {
-                let cell = columns::key_cell(key_type, value)?;
-                codes.push(wide_count(key_cells.iter().position(|key| *key == cell)?));
-            }
+                .map(|value| keys.code(value))
+                .collect::<Option<Vec<_>>>()?;
             if encoding == 5 {
                 return Some(runs(codes.iter().map(|code| (Vec::new(), Some(*code))).collect()));
             }
-            let width = bit_length(wide_count(keys.len() - 1));
+            let width = bit_length(wide_count(keys.count - 1));
             let mut output = Vec::new();
             hash::unsigned(&mut output, wide_count(width));
             output.extend(pack(width, &codes)?);
@@ -769,12 +809,16 @@ fn pack(width: usize, values: &[u128]) -> Option<Vec<u8>> {
 }
 
 /// Write one canonical typed cell.
-fn write_cell(node: &CellType, value: &Value, dictionary: &[Stored]) -> Option<Vec<u8>> {
+pub(super) fn write_cell(node: &CellType, value: &Value, dictionary: &[Stored]) -> Option<Vec<u8>> {
     match (node, value) {
         (CellType::Nominal(selector), _) => {
             let key = hash::closed_selector(selector)?;
             let entry = dictionary.iter().find(|entry| entry.key == key)?;
             super::row_write::write_root(entry, value, dictionary)
+        }
+        (CellType::Structural(node), _) => super::row_write::write_cell(node, value, dictionary),
+        (CellType::Float(width), Value::Float(bits)) if bits.len() == *width => {
+            Some(bits.iter().rev().copied().collect())
         }
         (CellType::Option(_), Value::Absent) => Some(vec![0]),
         (CellType::Option(inner), Value::Some(item)) => {
@@ -857,7 +901,7 @@ pub(super) fn write_column(
     }
     let stored_node = stored_type(node, absent)?;
     let mut output = Vec::new();
-    let mut keys: Option<Vec<Value>> = None;
+    let mut keys: Option<ColumnKeys> = None;
     if encodings.iter().any(|encoding| matches!(encoding, 4 | 5)) {
         let mut stored = Vec::new();
         for value in &values {
@@ -866,11 +910,14 @@ pub(super) fn write_column(
             }
         }
         let key_type = key_type_of(&stored_node)?;
-        let sorted = columns::sorted_keys(key_type, stored)?;
-        let written = columns::encode_keys(key_type, sorted.iter().map(|(_, value)| value.clone()).collect())?;
+        let sorted: Vec<Value> = columns::sorted_keys(key_type, stored)?
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
+        let written = columns::encode_keys(key_type, sorted.clone())?;
         output.push(1);
         hash::frame(&mut output, &written);
-        keys = Some(sorted.into_iter().map(|(_, value)| value).collect());
+        keys = Some(ColumnKeys::new(key_type, sorted)?);
     } else {
         output.push(0);
     }
@@ -881,7 +928,7 @@ pub(super) fn write_column(
             absent,
             chunk.to_vec(),
             encodings[index],
-            keys.as_deref(),
+            keys.as_ref(),
             dictionary,
         )?);
     }
@@ -927,7 +974,7 @@ pub(super) fn read_column(
         None
     };
     let (table, width, directory) = columns::read_index(&mut cursor, count, budget)?;
-    let (mut encodings, mut values, mut used) = (Vec::with_capacity(count), Vec::with_capacity(rows), Vec::new());
+    let (mut encodings, mut values, mut used) = (Vec::with_capacity(count), Vec::with_capacity(rows), HashSet::new());
     for index in 0..count {
         budget.elements(1)?;
         let raw = selected(table, width, directory, index, budget)?;
@@ -945,9 +992,7 @@ pub(super) fn read_column(
                 budget.elements(1)?;
                 if let Some(item) = present(value.clone(), absent).ok_or("invalid_cell")? {
                     let identity = columns::key_cell(key_type.ok_or("encoding_type")?, &item).ok_or("invalid_cell")?;
-                    if !used.contains(&identity) {
-                        used.push(identity);
-                    }
+                    used.insert(identity);
                 }
             }
         }

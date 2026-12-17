@@ -575,6 +575,9 @@ pub struct CodegraphRegistryRecord {
     pub key: Value,
     /// Complete compiler-checked structural descriptor value.
     pub descriptor: Value,
+    /// Checked owner types used by the binary artifact writer. The inspection wire projection omits these.
+    #[serde(skip)]
+    pub owner_types: Option<std::sync::Arc<incan_semantics_core::registry_value_types::RegistryValueTypes>>,
     /// Subject category: function, method, compilation_unit, or package.
     pub subject_kind: String,
     /// Canonical source-owned subject identity.

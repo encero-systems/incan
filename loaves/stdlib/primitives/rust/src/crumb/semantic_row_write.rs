@@ -729,7 +729,7 @@ fn write_fields(shape: &[StoredField], fields: &[hash::Field], dictionary: &[Sto
 }
 
 /// Write one canonical typed cell.
-fn write_cell(node: &Node, value: &Value, dictionary: &[Stored]) -> Option<Vec<u8>> {
+pub(super) fn write_cell(node: &Node, value: &Value, dictionary: &[Stored]) -> Option<Vec<u8>> {
     let mut output = Vec::new();
     match (node, value) {
         (Node::Scalar(kind), _) => return write_scalar(kind, value),

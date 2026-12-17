@@ -1,5 +1,9 @@
 //! Registry artifacts and definitions, class layouts and field defaults, and newtype construction.
 
+use std::sync::Arc;
+
+use incan_semantics_core::registry_value_types::RegistryValueTypes;
+
 use super::{
     CanonicalSymbolId, CheckedParamDefault, ClassInfo, Expr, FunctionBindingInfo, HashMap, NewtypePrimitiveConstraint,
     ResolvedType, SemanticRegistrySubjectKind, SemanticRegistryValue, Spanned, Visibility,
@@ -89,6 +93,8 @@ pub struct RegistryDescriptionInfo {
     pub registry_name: String,
     /// Canonical definition selected for this description.
     pub registry: RegistryDescriptionRegistry,
+    /// Storage evidence from the checked registry and nominal type definitions.
+    pub owner_types: Option<Arc<RegistryValueTypes>>,
     pub key: SemanticRegistryValue,
     pub descriptor: SemanticRegistryValue,
     pub subject_kind: SemanticRegistrySubjectKind,
@@ -112,6 +118,8 @@ pub struct RegistryDescriptionInfo {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RegistryExplicitEntryInfo {
     pub registry_name: String,
+    /// Storage evidence from the checked registry and nominal type definitions.
+    pub owner_types: Option<Arc<RegistryValueTypes>>,
     pub key: SemanticRegistryValue,
     pub descriptor: SemanticRegistryValue,
     pub subject_kind: SemanticRegistrySubjectKind,

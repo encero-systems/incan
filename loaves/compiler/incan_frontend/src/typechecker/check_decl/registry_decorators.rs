@@ -115,7 +115,9 @@ impl TypeChecker {
                 ));
                 continue;
             }
+            let owner_types = self.registry_value_types(&definition);
             self.type_info.registry.descriptions.push(RegistryDescriptionInfo {
+                owner_types,
                 registry_name: registry_name.clone(),
                 registry: canonical_registry,
                 key: key_value,

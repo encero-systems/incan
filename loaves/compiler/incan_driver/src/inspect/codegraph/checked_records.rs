@@ -225,6 +225,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                 module_id: module_id.to_string(),
                 registry_identity: entry.registry_identity.clone(),
                 registry_public: entry.registry_public,
+                owner_types: entry.owner_types.clone(),
                 key: checked_registry_value_json(&entry.key),
                 descriptor: checked_registry_value_json(&entry.descriptor),
                 subject_kind: checked_registry_subject_kind(entry.subject_kind).to_string(),

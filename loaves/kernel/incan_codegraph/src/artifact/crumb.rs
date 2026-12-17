@@ -1,17 +1,28 @@
-//! Graph-local typed Crumb rows built through the existing native Crumb implementation.
+//! The graph's Crumb codec: the native Crumb sources it shares with the standard library, the graph's typed models,
+//! and the leading origins row before the record columns.
 
 #[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_blocks.rs"]
 mod blocks;
+#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_column_access.rs"]
+mod column_access;
 #[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_columns.rs"]
 mod columns;
 #[path = "directory.rs"]
 mod directory;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/encoders.rs"]
-mod encoders;
 #[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_envelope.rs"]
 mod envelope;
 #[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_hash.rs"]
 mod hash;
+#[path = "legacy.rs"]
+mod legacy;
+#[path = "model.rs"]
+mod model;
+#[path = "nested.rs"]
+mod nested;
+#[path = "reader.rs"]
+mod reader;
+#[path = "registry.rs"]
+mod registry;
 #[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_row_cells.rs"]
 mod row_cells;
 #[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_row_cursor.rs"]
@@ -20,38 +31,24 @@ mod row_cursor;
 mod row_write;
 #[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_rows.rs"]
 mod rows;
-#[path = "value.rs"]
-mod value;
-
-use std::sync::Arc;
+#[path = "writer.rs"]
+mod writer;
 
 use columns::Budget;
 use hash::Value;
 use row_cursor::Span;
 use rows::Meta;
-use rows::{ReadInputs, Record, Rows, Stored, admit, read_rows};
-use sha2::{Digest, Sha256};
+use rows::{ReadInputs, Record, Rows, admit, read_rows};
 
-pub(super) use directory::{decode_index, decode_origins, encode_index, encode_origins, read_first_row};
-
-pub use encoders::{Encoded, encode_integer_unsigned, encode_native_signed, encode_native_unsigned, frame};
+pub(super) use directory::{decode_origins, encode_origins, read_first_row};
+pub(super) use legacy::{LEGACY_GRAPH_VERSION, LegacyGraph};
+pub(super) use reader::GraphColumns;
+pub(super) use writer::GraphWriter;
+#[cfg(test)]
+pub(super) use {model::MAX_OWNER_DEPTH as MAX_STABLE_OWNER_DEPTH, writer::split_digest};
 
 const MAX_PAYLOAD_BYTES: usize = 67_108_864;
 const PAYLOAD_BUDGET_BYTES: u64 = 268_435_456;
-
-/// Bound the graph's Crumb metadata projection with the same limits as its owning row.
-fn encode_value(value: Meta) -> Option<Vec<u8>> {
-    let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
-    let mut bytes = Vec::new();
-    rows::encode_metadata(&value, &mut bytes, &mut budget).ok()?;
-    Some(bytes)
-}
-
-/// Read a complete Crumb metadata value with bounded depth, bytes and members.
-fn decode_value(bytes: &[u8]) -> Option<Meta> {
-    let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
-    rows::read_metadata(bytes, 0, &mut budget).ok()
-}
 
 /// Write a directory record under the compiler's declared Crumb model.
 fn encode_directory(
@@ -167,148 +164,38 @@ fn directory_envelope<'a>(data: &'a [u8], model: &str) -> Result<&'a [u8], Strin
         .ok_or_else(|| format!("truncated Crumb directory `{model}`"))
 }
 
-/// Write a graph projection using the shared Crumb metadata grammar.
-pub(super) fn encode_graph_value(
-    wire: serde_json::Value,
-    names: &mut std::collections::BTreeMap<String, u32>,
-) -> Result<Vec<u8>, super::GraphArtifactError> {
-    encode_value(value::project(wire, names)?)
-        .ok_or_else(|| super::GraphArtifactError::Malformed("cannot write graph Crumb value".into()))
-}
-
-/// Materialize a selected portable graph projection under its owning row's bounds.
-pub(super) fn decode_graph_value(
-    bytes: &[u8],
-    names: &[String],
-) -> Result<serde_json::Value, super::GraphArtifactError> {
-    let value = decode_value(bytes)
-        .ok_or_else(|| super::GraphArtifactError::Malformed("cannot read graph Crumb value".into()))?;
-    value::restore(value, names)
-}
-
-/// The registered Crumb model shared by every row of one graph record kind.
-pub(super) struct PayloadCodec {
-    dictionary: Arc<[Stored]>,
-    supplied: Arc<[Meta]>,
-    encoded: [Vec<u8>; 1],
-}
-
-impl PayloadCodec {
-    /// Admit the model once. Each payload carries its Crumb description reference.
-    pub(super) fn new(selector: &[u8], model: &str) -> Option<Self> {
-        let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
-        let schema = description(
-            selector,
-            model,
-            &[
-                (b"id____", "identity_digest", "binary"),
-                (b"value_", "payload", "binary"),
-            ],
+/// Write a finished graph's record and table groups as one `crumb-columns/1` envelope. Its models are referenced by
+/// selector and description digest, so the reader supplies them from its own model tables.
+pub(super) fn write_columns(writer: GraphWriter) -> Result<Vec<u8>, super::GraphArtifactError> {
+    let malformed = |reason: &str| super::GraphArtifactError::Malformed(reason.to_owned());
+    let (groups, mut dictionary) = writer.finish()?;
+    let descriptions = writer::descriptions();
+    let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
+    for (selector, _) in &groups {
+        if dictionary.iter().any(|entry| entry.key == *selector) {
+            continue;
+        }
+        let (_, description) = descriptions
+            .iter()
+            .find(|(known, _)| known == selector)
+            .ok_or_else(|| malformed("unknown graph model"))?;
+        dictionary.push(
+            admit(description.clone(), false, &[], &mut budget)
+                .map_err(|reason| malformed(&format!("cannot admit a graph model: {reason}")))?,
         );
-        let checked = admit(schema.clone(), false, &[], &mut budget).ok()?;
-        let encoded = [encode_value(schema.clone())?];
-        Some(Self {
-            dictionary: vec![checked].into(),
-            supplied: vec![schema].into(),
-            encoded,
+    }
+    dictionary.sort_by(|left, right| left.key.cmp(&right.key));
+    let groups = groups
+        .into_iter()
+        .map(|(selector, columns)| {
+            let slot = dictionary
+                .iter()
+                .position(|entry| entry.key[..] == selector[..])
+                .ok_or_else(|| malformed("missing graph model"))?;
+            Ok((slot, columns))
         })
-    }
-
-    /// Keep a fixed-width identity witness so the reader can still reject a row at the wrong index address.
-    pub(super) fn write(&self, id: &str, payload: Vec<u8>) -> Option<Vec<u8>> {
-        if payload.len() > MAX_PAYLOAD_BYTES {
-            return None;
-        }
-        let value = Value::Record(vec![
-            binary_field(b"id____", Sha256::digest(id.as_bytes()).to_vec()),
-            binary_field(b"value_", payload),
-        ]);
-        row_write::write_rows(&Rows {
-            dictionary: Arc::clone(&self.dictionary),
-            records: vec![Record {
-                slot: 0,
-                read_allowance: None,
-                value,
-                origin: 0,
-                length: 0,
-            }],
-            sealed: false,
-            consumed: 0,
-        })
-    }
-
-    /// Restore the payload selected by the directory and refuse another record or description at that address.
-    pub(super) fn read(&self, data: &[u8], id: &str) -> Option<Vec<u8>> {
-        if data.len() > MAX_PAYLOAD_BYTES + 4096 {
-            return None;
-        }
-        let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
-        let rows = read_rows(
-            data,
-            &ReadInputs {
-                encoded_descriptions: Some((&self.encoded, &self.supplied)),
-                supplied: &self.supplied,
-                kinds: &[],
-                require_sealed: false,
-                exact: true,
-            },
-            None,
-            &mut budget,
-        )
-        .ok()?;
-        let [schema] = rows.dictionary.as_ref() else {
-            return None;
-        };
-        if schema.inline || schema.key != self.dictionary[0].key || schema.digest != self.dictionary[0].digest {
-            return None;
-        }
-        let [row] = <[Record; 1]>::try_from(rows.records).ok()?;
-        let Value::Record(fields) = row.value else { return None };
-        let [identity, payload] = <[hash::Field; 2]>::try_from(fields).ok()?;
-        match (identity.value, payload.value) {
-            (Value::Binary(hash::Binary::Owned(identity)), Value::Binary(hash::Binary::Owned(payload)))
-                if identity.as_slice() == &Sha256::digest(id.as_bytes())[..] =>
-            {
-                Some(payload)
-            }
-            _ => None,
-        }
-    }
-}
-
-#[cfg(test)]
-impl PayloadCodec {
-    /// Inspect an emitted row's dictionary independently of the graph reader's checks.
-    pub(super) fn model_reference(&self, encoded: &[u8]) -> Result<Vec<u8>, String> {
-        let rows = read_rows(
-            encoded,
-            &ReadInputs {
-                encoded_descriptions: None,
-                supplied: &self.supplied,
-                kinds: &[],
-                require_sealed: false,
-                exact: true,
-            },
-            None,
-            &mut Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128),
-        )
-        .map_err(|error| format!("{error:?}"))?;
-        let [model] = rows.dictionary.as_ref() else {
-            return Err("graph row must name exactly one model".into());
-        };
-        assert!(!model.inline, "graph row inlines its model");
-        Ok(model.digest.clone())
-    }
-}
-
-/// Move a graph buffer directly into its required Crumb field.
-fn binary_field(identity: &[u8], value: Vec<u8>) -> hash::Field {
-    hash::Field {
-        identity: identity.to_vec(),
-        canonical: true,
-        absent: 'r',
-        value: Value::Binary(value.into()),
-    }
+        .collect::<Result<Vec<_>, super::GraphArtifactError>>()?;
+    column_access::write_envelope(&dictionary, groups).ok_or_else(|| malformed("cannot encode graph columns"))
 }
 
 /// Describe one compiler-owned row without relying on layout or field order in a Rust type.

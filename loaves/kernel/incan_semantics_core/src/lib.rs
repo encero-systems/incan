@@ -40,6 +40,7 @@ mod hir;
 pub mod namespace;
 pub mod receipts;
 pub mod record_identity;
+pub mod registry_value_types;
 pub mod semantic_digest;
 pub mod stable_identity;
 #[cfg(test)]

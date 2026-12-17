@@ -5,6 +5,9 @@
 //! complete checked projection used by package tooling.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use incan_semantics_core::registry_value_types::RegistryValueTypes;
 
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +65,9 @@ pub struct CheckedRegistryEntry {
     pub registry_public: bool,
     pub key: CheckedRegistryValue,
     pub descriptor: CheckedRegistryValue,
+    /// Closed types from the owner, for graph publication without changing the metadata wire contract.
+    #[serde(skip)]
+    pub owner_types: Option<Arc<RegistryValueTypes>>,
     pub subject_kind: CheckedRegistrySubjectKind,
     pub subject_identity: String,
     pub registration_anchor: CheckedRegistrySourceAnchor,
@@ -195,6 +201,7 @@ pub fn collect_checked_registry_metadata(
         entries.push(CheckedRegistryEntry {
             registry_identity,
             registry_public,
+            owner_types: description.owner_types.clone(),
             key: checked_registry_value(&description.key),
             descriptor: checked_registry_value(&description.descriptor),
             subject_kind: description.subject_kind.into(),
@@ -275,6 +282,7 @@ fn checked_explicit_entry(
     CheckedRegistryEntry {
         registry_identity: format!("{module_identity}::{}", entry.registry_name),
         registry_public,
+        owner_types: entry.owner_types.clone(),
         key: checked_registry_value(&entry.key),
         descriptor: checked_registry_value(&entry.descriptor),
         subject_kind: entry.subject_kind.into(),

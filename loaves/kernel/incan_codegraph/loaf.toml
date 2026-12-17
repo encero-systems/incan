@@ -1,4 +1,5 @@
 [dependencies]
+incan_semantics_core = { loaf = "incan_semantics_core", path = "../incan_semantics_core" }
 icu-normalizer = { default-features = false, features = ["compiled_data"], loaf = "crates-io/icu_normalizer", version = "2.3" }
 sha2 = { loaf = "crates-io/sha2", version = "0.10.9" }
 thiserror = { loaf = "crates-io/thiserror", version = "2.0" }
