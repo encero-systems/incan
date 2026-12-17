@@ -95,6 +95,44 @@ pub mod signature {
     pub const DOC_RETURN: &str = "DocReturnInfo";
     pub const LIST: &str = "SignatureList";
 
+    /// The compile-time operations declared by the reflection facade.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Operation {
+        Arguments,
+        Signature,
+        Return,
+    }
+
+    impl Operation {
+        /// Select an operation after authenticating the declaring module.
+        pub fn from_declaration(name: &str) -> Option<Self> {
+            match name {
+                "ArgumentsOf" => Some(Self::Arguments),
+                "SignatureOf" => Some(Self::Signature),
+                "ReturnOf" => Some(Self::Return),
+                _ => None,
+            }
+        }
+
+        /// Spell the operation as declared by `std.reflection`.
+        pub fn declaration(self) -> &'static str {
+            match self {
+                Self::Arguments => "ArgumentsOf",
+                Self::Signature => "SignatureOf",
+                Self::Return => "ReturnOf",
+            }
+        }
+
+        /// Internal constructor used while an authenticated application still needs a checked callable.
+        pub fn pending_constructor(self) -> &'static str {
+            match self {
+                Self::Arguments => super::super::callables::ARGUMENTS_PROJECTION,
+                Self::Signature => super::super::callables::SIGNATURE_PROJECTION,
+                Self::Return => super::super::callables::RESULT_PROJECTION,
+            }
+        }
+    }
+
     /// Nominal records that make up an immutable signature view.
     pub const CARRIERS: &[&str] = &[
         SIGNATURE,

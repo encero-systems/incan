@@ -18,7 +18,7 @@ pub use decls::{
     AliasDecl, AssociatedTypeDecl, CapabilityDecl, CapabilityScopeDim, ClassDecl, Decorator, DecoratorArg,
     DecoratorArgValue, EnumDecl, EnumVariantAliasDecl, FieldDecl, FieldMetadata, FunctionDecl, InteropAdapterKind,
     InteropDirection, InteropEdgeDecl, LifecycleMetadata, MadePrivateMetadata, MethodAliasDecl, MethodDecl,
-    MethodPartialDecl, ModelDecl, NewtypeDecl, Param, ParamKind, PartialDecl, PropertyDecl, RebindingDecl, Receiver,
+    MethodPartialDecl, ModelDecl, NewtypeDecl, Param, PartialDecl, PropertyDecl, RebindingDecl, Receiver,
     RenameMetadata, ResultSource, SurfaceModifier, TestModuleDecl, TraitBound, TraitDecl, TypeAliasDecl, TypeParam,
     ValueEnumLiteral, ValueEnumType, VariantDecl,
 };
@@ -30,6 +30,7 @@ pub use exprs::{
     RaceForBody, RaceForExpr, ScopedSurfaceOwner, SliceExpr, SurfaceExpr, SurfaceExprPayload, UnaryOp,
 };
 pub use imports::{ConstDecl, ImportDecl, ImportItem, ImportKind, ImportPath, StaticDecl};
+pub use incan_lang::lang::callables::ParamKind;
 pub use stmts::{
     AssertKind, AssertStmt, AssignmentStmt, BindingKind, ChainedAssignmentStmt, CompoundAssignmentStmt, CompoundOp,
     Condition, FieldAssignmentStmt, ForStmt, IfStmt, IndexAssignmentStmt, LoopStmt, Statement, SurfaceStmt,

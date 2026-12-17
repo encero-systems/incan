@@ -4,7 +4,7 @@
 use incan_lang::lang::keywords::KeywordId;
 use incan_semantics_core::SurfaceFeatureKey;
 
-use super::{Expr, Ident, ImportPath, IntLiteral, PartialArg, Span, Spanned, Statement, Type, Visibility};
+use super::{Expr, Ident, ImportPath, IntLiteral, ParamKind, PartialArg, Span, Spanned, Statement, Type, Visibility};
 
 // ============================================================================
 // Models (data containers with validation)
@@ -511,55 +511,6 @@ pub struct Param {
     pub name: Ident,
     pub ty: Spanned<Type>,
     pub default: Option<Spanned<Expr>>,
-}
-
-/// Surface parameter kind.
-///
-/// Rest parameters use the annotated element/value type at the source level, but downstream semantic layers bind the
-/// local variable as the explicit container type described by RFC 038.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
-pub enum ParamKind {
-    /// Ordinary fixed-arity parameter: `name: T`.
-    Normal,
-    /// Positional rest capture: `*name: T`, bound inside the function as `List[T]`.
-    RestPositional,
-    /// Keyword rest capture: `**name: T`, bound inside the function as `Dict[str, T]`.
-    RestKeyword,
-    /// A fixed parameter supplied by position, before `/`.
-    PositionalOnly,
-    /// A fixed parameter supplied by keyword, after `*` or `*args`.
-    KeywordOnly,
-}
-
-impl ParamKind {
-    /// Fixed slots bind one argument and may have an omission contract.
-    pub fn is_fixed(self) -> bool {
-        matches!(self, Self::Normal | Self::PositionalOnly | Self::KeywordOnly)
-    }
-
-    /// Whether this fixed slot is part of the positional argument sequence.
-    pub fn accepts_position(self) -> bool {
-        matches!(self, Self::Normal | Self::PositionalOnly)
-    }
-
-    /// Whether this fixed slot can be addressed by its declaration name.
-    pub fn accepts_keyword(self) -> bool {
-        matches!(self, Self::Normal | Self::KeywordOnly)
-    }
-
-    /// A named-only group uses a bare star unless a preceding positional rest slot already opened it.
-    pub fn starts_bare_keyword_group(self, previous: Option<Self>) -> bool {
-        self == Self::KeywordOnly && !matches!(previous, Some(Self::KeywordOnly | Self::RestPositional))
-    }
-
-    /// Return the written prefix shared by function declarations and function signatures.
-    pub fn rest_prefix(self) -> &'static str {
-        match self {
-            Self::Normal | Self::PositionalOnly | Self::KeywordOnly => "",
-            Self::RestPositional => "*",
-            Self::RestKeyword => "**",
-        }
-    }
 }
 
 // ============================================================================
