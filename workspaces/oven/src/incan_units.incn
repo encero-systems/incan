@@ -84,6 +84,7 @@ from view_lock import write_view_lock
 from unit_freshness import Key, unit_key
 from preparation_evidence import CompilerRejection, PreparationCause, record_compiler_refusal
 from unit_rust import obtain_library_unit, prepare_native
+from unit_transport import captured_check_arguments
 from shared_link import carriers_present, development_link, library_witness, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
@@ -161,8 +162,10 @@ pub def check_prepared(
             options.append("--retain-checked-modules")
         records = ["--graph-body-records", directory.0]
         sidecar = Some(report)
-    # The compiler reads its check options in this order: body report, retained modules, editor document, records.
+    # The compiler reads its check options in this order: body report, retained modules, editor document, captured
+    # sources, records.
     options.extend(document)
+    options.extend(captured_check_arguments(toolchain))
     options.extend(records)
     # 3. The record's identity covers the key, the report format and its products, so reports are kept apart.
     code = check_or_replay(ready, toolchain, path, format, bakery()?, key, options, products)?
