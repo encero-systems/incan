@@ -670,33 +670,37 @@ def test_a_candidate_withdraws_its_seeds_providers_and_removes_no_standard_loaf(
 
 # Records each child a standard relink runs: the helper build reads its project's linked Loaves, the driver build the
 # candidate's own. The driver arm writes no driver, so the relink stops before it installs one.
-const RELINK_OBSERVER: str = """#!/usr/bin/env ruby
-require "fileutils"
+const RELINK_OBSERVER: str = """#!/bin/sh
+set -e
 
-exit if ARGV == ["--internal-readmit"]
-action, entry, flag, profile = ARGV
-unless action == "build" && flag == "--profile" && profile == "release"
-  abort "unexpected relink invocation: #{ARGV.inspect}"
-end
+if [ "$#" -eq 1 ] && [ "$1" = --internal-readmit ]; then exit 0; fi
+if [ "$1" != build ] || [ "$3" != --profile ] || [ "$4" != release ]; then
+  printf 'unexpected relink invocation: %s\\n' "$*" >&2
+  exit 1
+fi
 
-if entry.end_with?("/src/toolchain_native.incn")
-  language = File.binread("../../loaves/kernel/incan_lang/relink-marker")
-  authority = File.binread("../../loaves/kernel/incan_authority/relink-marker")
-  FileUtils.mkdir_p("target/incan/release/bin")
-  File.binwrite("target/incan/release/bin/oven", language)
-  observation = ["helper", language, authority]
-elsif entry == "loaves/toolchain/incan-rustc-driver"
-  language = File.binread("loaves/kernel/incan_lang/relink-marker")
-  authority = File.binread("loaves/kernel/incan_authority/relink-marker")
-  driver = File.binread(File.join(entry, "relink-marker"))
-  observation = ["driver", language, authority, driver]
-else
-  abort "unexpected relink entry: #{entry}"
-end
+case "$2" in
+  */src/toolchain_native.incn)
+    kind=helper
+    loaves=../../loaves
+    mkdir -p target/incan/release/bin
+    cat "$loaves/kernel/incan_lang/relink-marker" > target/incan/release/bin/oven
+    ;;
+  loaves/toolchain/incan-rustc-driver) kind=driver; loaves=loaves ;;
+  *) printf 'unexpected relink entry: %s\\n' "$2" >&2; exit 1 ;;
+esac
 
-File.open(File.join(__dir__, "requests"), "ab") do |record|
-  record.puts(observation.join(":"))
-end
+{
+  printf '%s:' "$kind"
+  cat "$loaves/kernel/incan_lang/relink-marker"
+  printf ':'
+  cat "$loaves/kernel/incan_authority/relink-marker"
+  if [ "$kind" = driver ]; then
+    printf ':'
+    cat "$2/relink-marker"
+  fi
+  printf '\\n'
+} >> "$(dirname "$0")/requests"
 """
 
 
@@ -797,49 +801,55 @@ def observed_relink(repo: Path, lane: Path, home: Path, builder: Path, seed: str
 # The home's own Oven in a home relink. It builds the helper and a driver whose `--unit-schema` names DRIVER_SCHEMA and
 # whose identity check fails, so a relink that reaches the driver's installation stops there. It refuses to build this
 # tree's Oven, so a relink that needs it stops there. Each request is recorded with the sources it read.
-const HOME_OVEN_OBSERVER: str = """#!/usr/bin/env ruby
-require "fileutils"
+const HOME_OVEN_OBSERVER: str = """#!/bin/sh
+set -e
 
-exit if ARGV == ["--internal-readmit"]
-action, entry, flag, profile = ARGV
-unless action == "build" && flag == "--profile" && profile == "release"
-  abort "unexpected home Oven invocation: #{ARGV.inspect}"
-end
+if [ "$#" -eq 1 ] && [ "$1" = --internal-readmit ]; then exit 0; fi
+if [ "$1" != build ] || [ "$3" != --profile ] || [ "$4" != release ]; then
+  printf 'unexpected home Oven invocation: %s\\n' "$*" >&2
+  exit 1
+fi
 
-if ARGV[4] == "--source-identity"
-  root = File.dirname(ENV.fetch("INCAN_HOME"))
-  File.open(File.join(root, "requests"), "ab") { |requests| requests.puts("source") }
-  puts 'PROJECT_SOURCE'
-  exit
-end
+root=$(dirname "$0")
+if [ "${5-}" = --source-identity ]; then
+  echo source >> "$(dirname "$INCAN_HOME")/requests"
+  printf '%s' 'PROJECT_SOURCE'
+  exit 0
+fi
 
-def record(observation)
-  File.open(File.join(__dir__, "requests"), "ab") { |requests| requests.puts(observation.join(":")) }
-end
+record() {
+  { printf '%s:' "$1"; cat "$2"; printf '%s\\n' "${3-}"; } >> "$root/requests"
+}
 
-if entry.end_with?("/src/toolchain_native.incn")
-  language = File.binread("../../loaves/kernel/incan_lang/relink-marker")
-  FileUtils.mkdir_p("target/incan/release/bin")
-  File.binwrite("target/incan/release/bin/oven", language)
-  record(["helper", language])
-elsif entry == "loaves/toolchain/incan-rustc-driver"
-  built = File.join(__dir__, "built")
-  FileUtils.mkdir_p(built)
-  driver = File.join(built, "incan-rustc-driver")
-  answer = ["#!/bin/sh", '[ "$1" = --unit-schema ] && echo DRIVER_SCHEMA && exit 0', "exit 1", ""]
-  File.binwrite(driver, answer.join(10.chr))
-  FileUtils.chmod(0755, driver)
-  File.binwrite(File.join(built, "incan-link"), "linker")
-  record(["driver", File.binread("loaves/kernel/incan_lang/relink-marker")])
-  puts "binary: #{driver}"
-  puts "binary: #{File.join(built, "incan-link")}"
-elsif entry.end_with?("/workspaces/oven/src/main.incn")
-  project = File.dirname(File.dirname(entry))
-  record(["oven", File.binread(File.join(project, "../../loaves/kernel/incan_lang/relink-marker"))])
-  abort "the fixture builds no Oven"
-else
-  abort "unexpected home Oven entry: #{entry}"
-end
+case "$2" in
+  */src/toolchain_native.incn)
+    language=../../loaves/kernel/incan_lang/relink-marker
+    mkdir -p target/incan/release/bin
+    cat "$language" > target/incan/release/bin/oven
+    record helper "$language"
+    ;;
+  loaves/toolchain/incan-rustc-driver)
+    mkdir -p "$root/built"
+    driver="$root/built/incan-rustc-driver"
+    linker="$root/built/incan-link"
+    cat > "$driver" <<'DRIVER'
+#!/bin/sh
+[ "$1" = --unit-schema ] && echo DRIVER_SCHEMA && exit 0
+DRIVER_ANSWERS
+DRIVER
+    chmod 755 "$driver"
+    printf '%s' linker > "$linker"
+    record driver loaves/kernel/incan_lang/relink-marker
+    printf 'binary: %s\\n' "$driver" "$linker"
+    ;;
+  */workspaces/oven/src/main.incn)
+    project=${2%/src/main.incn}
+    record oven "$project/../../loaves/kernel/incan_lang/relink-marker"
+    echo 'the fixture builds no Oven' >&2
+    exit 1
+    ;;
+  *) printf 'unexpected home Oven entry: %s\\n' "$2" >&2; exit 1 ;;
+esac
 """
 
 
@@ -864,12 +874,13 @@ def test_a_version_step_authenticates_the_seed_before_building_its_helper() -> R
     proof = producer.joinpath("library.portable-inputs")
     seed_digest = "8a0b89ee9767cf3d6adc04625c71bdbced13fa403cee9bf3a14d2313d3fd31cf"
     older_digest = "bd27015e0f37c64b8eeeff17352b2635cf9ca9ee3cdd2e56f647ad9cdd042123"
-    observe = """  installation = File.join(__dir__, "home")
-  selection = ENV.fetch("INCAN_HOME") == installation ? "installed" : "private"
-  record(["helper", language, selection])
-  abort "stop at the helper build"
+    observe = """    selection=private
+    if [ "$INCAN_HOME" = "$root/home" ]; then selection=installed; fi
+    record helper "$language" ":$selection"
+    echo 'stop at the helper build' >&2
+    exit 1
 """
-    oven = home_oven("unadmitted_rust").replace("  record([\"helper\", language])", observe)
+    oven = home_oven("unadmitted_rust").replace("    record helper \"$language\"\n", observe)
     mut relink = observed_home_relink(root, home, oven)?
     relink.seed_source = ""
     repo = relink.repo
@@ -975,7 +986,7 @@ def test_a_stopped_candidate_leaves_the_home_as_it_was_and_the_next_relink_remov
     io_result(library.write_bytes(b"rlib"))?
     # The fixture driver passes the identity check and extracts an ABI; the fixture's helper is no program, so the
     # relink stops when the candidate's providers are readmitted.
-    oven = home_oven("unadmitted_rust").replace("\"exit 1\", \"\"]", ADMITTED_DRIVER_ANSWERS)
+    oven = home_oven("unadmitted_rust", ADMITTED_DRIVER_ANSWERS)
     relink = observed_home_relink(root, home, oven)?
     installed = installation_state(home)?
     candidate = home.joinpath(CANDIDATE_HOME)
@@ -1000,16 +1011,16 @@ def test_a_stopped_candidate_leaves_the_home_as_it_was_and_the_next_relink_remov
 
 
 # The fixture driver's answers to the identity check and to the standard ABI extraction, so a relink installs it.
-const ADMITTED_DRIVER_ANSWERS: str = """'[ "$1" = --identity ] && exit 0',
-  'if [ "$1" = --rust-library-records ]; then',
-  '  mkdir "$3"',
-  '  for name in core alloc std; do',
-  '    mkdir "$3/$name"',
-  '    for ext in incnlib incnfacts incnrecords; do printf abi > "$3/$name/$name.$ext"; done',
-  '  done',
-  '  exit 0',
-  'fi',
-  "exit 1", ""]"""
+const ADMITTED_DRIVER_ANSWERS: str = """[ "$1" = --identity ] && exit 0
+if [ "$1" = --rust-library-records ]; then
+  mkdir "$3"
+  for name in core alloc std; do
+    mkdir "$3/$name"
+    for ext in incnlib incnfacts incnrecords; do printf abi > "$3/$name/$name.$ext"; done
+  done
+  exit 0
+fi
+exit 1"""
 
 
 def installation_state(home: Path) -> Result[list[str], str]:
@@ -1052,9 +1063,13 @@ def observed_home(root: Path, records_source: bool) -> Result[Path, str]:
     return Ok(home)
 
 
-def home_oven(schema: str) -> str:
-    """The observing home Oven, whose driver reads `schema`."""
-    return HOME_OVEN_OBSERVER.replace("DRIVER_SCHEMA", schema).replace("PROJECT_SOURCE", FIXTURE_OVEN_SOURCE)
+def home_oven(schema: str, driver_answers: str = "exit 1") -> str:
+    """Render the observing home Oven with its source identity and fixture driver's answers."""
+    return (
+        HOME_OVEN_OBSERVER.replace("DRIVER_SCHEMA", schema)
+        .replace("PROJECT_SOURCE", FIXTURE_OVEN_SOURCE)
+        .replace("DRIVER_ANSWERS", driver_answers)
+    )
 
 
 def observed_home_relink(root: Path, home: Path, oven: str) -> Result[Relink, str]:
