@@ -166,7 +166,14 @@ fn extend_continuation_for_entry(
     let added_context = !additions.modules.is_empty();
     if added_context {
         let addition_source_files = source_file_index(&additions.modules, &additions.files)?;
-        let added = plan_contexts_parallel(
+        let PlanContexts {
+            source_context,
+            context,
+            template_references,
+            nominal_instances,
+            nominal_signatures,
+            ..
+        } = plan_contexts_parallel(
             additions.modules.clone(),
             &additions.sources,
             &additions.files,
@@ -178,7 +185,7 @@ fn extend_continuation_for_entry(
             &c.template_constructors,
             &c.program.recorded,
         )?;
-        Arc::make_mut(&mut c.program.nominal_signatures).extend(added.nominal_signatures);
+        Arc::make_mut(&mut c.program.nominal_signatures).extend(nominal_signatures);
         extend_continuation_context(
             Arc::make_mut(&mut c.source_context),
             Arc::make_mut(&mut c.context),
@@ -188,11 +195,11 @@ fn extend_continuation_for_entry(
             &mut c.files,
             &mut c.template_references,
             &mut c.nominal_instances,
-            &additions,
-            &added.source_context,
-            &added.context,
-            &added.template_references,
-            &added.nominal_instances,
+            additions,
+            source_context,
+            context,
+            template_references,
+            nominal_instances,
         )?;
     }
     Ok((added_context, callables_changed))

@@ -11,6 +11,7 @@ from std.fs import Path
 from files import read, read_bytes, read_json, remove
 from json_fields import required_text
 from native_driver_facts import retain_binary_pair
+from home_paths import installed_native_state
 from intake import ManifestReader
 from invocation_identity import invocation_facts
 from observation import file_digest, load_ledger
@@ -714,6 +715,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     stamp = installed.joinpath("library.oven-inputs")
     record(stamp, key, [artifact, graph, dependencies])?
     record(installed.joinpath("library.graph-inputs"), rust_library_graph_key(key, toolchain.driver)?, [graph])?
+    record_portable(installed, key, [artifact, graph, dependencies])?
     # The graph-wide preflight uses this same proof before any output directory or replacement producer exists.
     match require_coherent_installed_producer(facet, declared, request, built, [])?:
         None =>
@@ -897,6 +899,8 @@ def verify_installed_graph_refresh(
     3. Reuse its graph, then refuse a changed source before invoking another observer generation.
     """
     # 1. The test driver accepts only the graph observation command.
+    refreshed_graph = installed_native_state(graph.parent())?.joinpath(graph.name())
+    original_graph = read(graph)?
     selected = request.clone()
     toolchain = match selected.toolchain:
         Some(value) => value
@@ -912,7 +916,8 @@ def verify_installed_graph_refresh(
     # 2. A new graph generation must retain both native outputs verbatim.
     refreshed = compile_rust_library(facet, declared, output, selected, built, [])?
     assert refreshed.reused and refreshed.artifact == artifact.0
-    assert io_result(graph.read_text("utf-8", "strict"))? == "new checked graph"
+    assert read(refreshed_graph)? == "new checked graph"
+    assert read(graph)? == original_graph
     assert artifact_identity(artifact)? == native_before
     assert artifact_identity(dependencies)? == dependencies_before
     # 3. No second analysis is needed, and stale source never authorizes a graph refresh.
@@ -933,7 +938,8 @@ def verify_installed_graph_refresh(
             assert false, "graph refresh certified a source mutation"
         Err(error) =>
             assert "inputs changed while refreshing data" in error, error
-    assert io_result(graph.read_text("utf-8", "strict"))? == "new checked graph"
+    assert read(refreshed_graph)? == "new checked graph"
+    assert read(graph)? == original_graph
     assert artifact_identity(artifact)? == native_before
     assert artifact_identity(dependencies)? == dependencies_before
     # The mutating observer stays with this case; later cases refresh graphs with the ordinary one.

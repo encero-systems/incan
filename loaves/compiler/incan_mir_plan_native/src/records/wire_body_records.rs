@@ -13,7 +13,8 @@ use crate::records::prelude::{
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum StoredConstant {
     Int(i64),
-    Float(f64),
+    /// IEEE-754 bits keep signed zeros and NaN payloads distinct in stored comparisons.
+    Float(u64),
     Bool(bool),
     Unit,
     Text(String),
@@ -26,7 +27,7 @@ pub(crate) enum StoredConstant {
 pub(crate) fn wire_stored_constant(value: &StoredConstant) -> Result<Wire, String> {
     Ok(match value {
         StoredConstant::Int(field0) => alternative(b"\x0b_`\x80p\xc6", vec![Wire::integer(*field0)]),
-        StoredConstant::Float(field0) => alternative(b"\x1ai<\x00\xc4\x0c", vec![Wire::float(*field0)]),
+        StoredConstant::Float(field0) => alternative(b"\x1ai<\x00\xc4\x0c", vec![Wire::float(f64::from_bits(*field0))]),
         StoredConstant::Bool(field0) => alternative(b"I\xf4\x11\xf0\xa1\xa7", vec![Wire::Boolean(*field0)]),
         StoredConstant::Unit => unit(b"NTY`\xf1\xbf"),
         StoredConstant::Text(field0) => alternative(b"q\x98\x8cM\x8e\x08", vec![Wire::Text(field0.clone())]),
@@ -56,7 +57,7 @@ fn read_stored_constant_alternative(
 ) -> Result<StoredConstant, String> {
     Ok(match identity {
         b"\x0b_`\x80p\xc6" if fields.len() == 1 => StoredConstant::Int(number(&fields[0].value)?),
-        b"\x1ai<\x00\xc4\x0c" if fields.len() == 1 => StoredConstant::Float(read_float(&fields[0].value)?),
+        b"\x1ai<\x00\xc4\x0c" if fields.len() == 1 => StoredConstant::Float(read_float(&fields[0].value)?.to_bits()),
         b"I\xf4\x11\xf0\xa1\xa7" if fields.len() == 1 => StoredConstant::Bool(boolean_value(&fields[0].value)?),
         b"NTY`\xf1\xbf" if fields.is_empty() => StoredConstant::Unit,
         b"q\x98\x8cM\x8e\x08" if fields.len() == 1 => StoredConstant::Text(text(&fields[0].value)?),

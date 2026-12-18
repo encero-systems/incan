@@ -122,10 +122,12 @@ pub def test_installation_page_refuses_unbound_driver_capabilities() -> Result[N
     good: Document = Document(path=driver, stamp=observation, value=driver_capability(digest, DRIVER_CAPABILITY_SCHEMA))
     mut initial: Installation = driver_capability_page(driver, digest, observation, [good], FIXTURE_REGISTRY)
     initial.toolchain.editor_document = true
+    initial.toolchain.captured_source_checks = true
     baseline = encode_installation(initial)?
     confirmed = decode_page_at(wire, baseline)?
     assert encode_installation(confirmed)? == baseline
     assert confirmed.toolchain.select().editor_document
+    assert confirmed.toolchain.select().captured_source_checks
     assert confirmed.toolchain.select().supports_plan_module_selection_digest
     assert not confirmed.toolchain.select().supports_provider_body_count
     legacy = driver_capability_page(driver, digest, observation, [], FIXTURE_REGISTRY)
@@ -133,6 +135,7 @@ pub def test_installation_page_refuses_unbound_driver_capabilities() -> Result[N
     restored = decode_page_at(wire, legacy_bytes)?
     assert encode_installation(restored)? == legacy_bytes
     assert not restored.toolchain.select().editor_document
+    assert not restored.toolchain.select().captured_source_checks
     assert not restored.toolchain.select().supports_plan_module_selection_digest
     assert not restored.toolchain.select().supports_provider_body_count
     assert restored.toolchain.select().installed_runtime.is_none()
@@ -550,6 +553,7 @@ def verify_published_installation(scratch: Path, original: Path) -> Result[None,
     assert installed.worker_protocol_crumb
     assert installed.unit_descriptor_crumb
     assert installed.unit_descriptor_schema == unit_schema() and installed.typed_unit_descriptions()
+    assert installed.captured_source_checks
     assert installed.compiler_record_export_crumb
     assert installed.checked_body_counts_crumb
     assert installed.search_index_crumb
@@ -576,7 +580,7 @@ def write_installation(stage: Path, original: Path, compiler: str, producer: str
     write(stage.joinpath("registry/closure.json"), "{\"externs\":{}}")?
     write(
         stage.joinpath("toolchain.json"),
-        "{\"schema\":\"incan.toolchain/1\",\"driver\":\"driver\",\"sysroot\":\"sysroot\"," + "\"rust_abi\":[\"std.rustabi\"],\"externs\":[{\"name\":\"runtime\",\"path\":\"library.rlib\"}]," + "\"search\":[],\"registry_units\":\"registry/closure.json\",\"codegraph_on_request\":true,\"search_index_crumb\":true,\"worker_protocol_crumb\":true,\"unit_descriptor_crumb\":true,\"unit_descriptor_schema\":\"" + unit_schema() + "\",\"graph_executable_crumb\":true,\"compiler_record_export_crumb\":true,\"checked_body_counts_crumb\":true,\"compiler_records\":{\"root\":\"records\",\"digest\":\"" + fingerprint_page(b"sealed") + "\",\"directory\":\"" + fingerprint_page(b"pages") + ":0:128:" + fingerprint_page(b"page") + "\"}}",
+        "{\"schema\":\"incan.toolchain/1\",\"driver\":\"driver\",\"sysroot\":\"sysroot\"," + "\"rust_abi\":[\"std.rustabi\"],\"externs\":[{\"name\":\"runtime\",\"path\":\"library.rlib\"}]," + "\"search\":[],\"registry_units\":\"registry/closure.json\",\"codegraph_on_request\":true,\"search_index_crumb\":true,\"worker_protocol_crumb\":true,\"unit_descriptor_crumb\":true,\"unit_descriptor_schema\":\"" + unit_schema() + "\",\"graph_executable_crumb\":true,\"compiler_record_export_crumb\":true,\"checked_body_counts_crumb\":true,\"captured_source_checks\":true,\"compiler_records\":{\"root\":\"records\",\"digest\":\"" + fingerprint_page(b"sealed") + "\",\"directory\":\"" + fingerprint_page(b"pages") + ":0:128:" + fingerprint_page(b"page") + "\"}}",
     )?
     return Ok(None)
 
@@ -644,6 +648,7 @@ def verify_installation_page(directory: Path) -> Result[None, str]:
             assert decoded.toolchain.worker_protocol_crumb
             assert decoded.toolchain.unit_descriptor_crumb
             assert decoded.toolchain.unit_descriptor_schema == unit_schema()
+            assert decoded.toolchain.captured_source_checks
             assert decoded.toolchain.compiler_record_export_crumb
             assert decoded.toolchain.checked_body_counts_crumb
             assert decoded.toolchain.search_index_crumb

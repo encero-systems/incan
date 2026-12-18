@@ -31,6 +31,32 @@ impl SymbolTable {
         self.current_scope = self.scopes.len() - 1;
     }
 
+    /// Enter a scope whose generic binders are exposed as substitutable signature variables.
+    pub(crate) fn enter_signature_scope(&mut self, kind: ScopeKind) {
+        self.enter_scope(kind);
+        self.scopes[self.current_scope].signature_binders = true;
+    }
+
+    /// Retain an implicit import in the surrounding lexical scope when a collected signature discovers it.
+    /// Signature scopes hold only generic binders. Later declarations and bound inference must still see an
+    /// ambient or qualified trait discovered while collecting the signature.
+    pub(crate) fn define_implicit_import_binding(
+        &mut self,
+        symbol: Symbol,
+        identity: Option<CanonicalSymbolId>,
+    ) -> SymbolId {
+        let mut scope = self.current_scope;
+        while self.scopes[scope].signature_binders
+            && let Some(parent) = self.scopes[scope].parent
+        {
+            scope = parent;
+        }
+        let signature = std::mem::replace(&mut self.current_scope, scope);
+        let id = self.define_import_binding(symbol, identity);
+        self.current_scope = signature;
+        id
+    }
+
     /// Exit the current scope, invalidating nominal facts when a module type's lexical shadow disappears.
     pub fn exit_scope(&mut self) {
         if let Some(parent) = self.scopes[self.current_scope].parent {

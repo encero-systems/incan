@@ -5,7 +5,9 @@
 
 use super::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir};
 use crate::body_ir::ContextModules;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use incan_semantics_core::body_ir::NominalLookup;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// A retained callable's original source result and its current concrete representation witness.
 #[derive(Clone)]
@@ -114,7 +116,7 @@ pub(super) fn retain_returns(
 /// visit point. This operation does not update the signature inventory or run another body's transfer.
 pub(super) fn refine_body(body: &mut bir::Body, context: &ReturnContext<'_>) -> Option<IncanType> {
     refine_block(
-        &mut body.block.stmts,
+        &mut Arc::make_mut(&mut body.block).stmts,
         &mut body.locals,
         &mut body.named_type_identities,
         context,
@@ -442,14 +444,14 @@ fn async_call_carrier(is_async: bool, carrier: IncanType) -> IncanType {
 /// Conflicting caller bindings grant no carrier; unrelated names from the producer's namespace are never imported.
 fn retain_witness_identities(
     ty: &IncanType,
-    source: &BTreeMap<String, CanonicalSymbolId>,
+    source: &dyn NominalLookup,
     destination: &mut bir::SharedIdentities,
 ) -> bool {
     let name = match ty {
         IncanType::Named(name) | IncanType::Generic { base: name, .. } => Some(name),
         _ => None,
     };
-    if let Some((name, identity)) = name.and_then(|name| source.get(name).map(|identity| (name, identity))) {
+    if let Some((name, identity)) = name.and_then(|name| source.binding(name).map(|identity| (name, identity))) {
         if destination.get(name).is_some_and(|previous| previous != identity) {
             return false;
         }
@@ -474,17 +476,20 @@ fn retain_witness_identities(
 /// An encoded carrier requires an existing checked owner binding; a conflicting direct binding grants no witness.
 fn retained_return_owner<'module>(
     name: &str,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn NominalLookup,
     nominals: &[&'module bir::NominalDeclaration],
 ) -> Option<&'module bir::NominalDeclaration> {
-    let direct = identities.get(name);
+    let direct = identities.binding(name);
     nominals.iter().copied().find(|owner| {
         if direct == Some(&owner.canonical) {
             return true;
         }
         direct.is_none()
             && bir::nominal_carrier_key(&owner.canonical).as_deref() == Some(name)
-            && identities.values().any(|identity| identity == &owner.canonical)
+            && identities
+                .entries()
+                .map(|(_, binding)| binding)
+                .any(|identity| identity == &owner.canonical)
     })
 }
 
@@ -590,11 +595,7 @@ fn call_carrier(
 }
 
 /// Require every reachable retained return to agree on one non-trait carrier; mixed or unresolved results refuse.
-fn return_witness(
-    block: &bir::Block,
-    locals: &[bir::LocalDecl],
-    identities: &BTreeMap<String, CanonicalSymbolId>,
-) -> Option<IncanType> {
+fn return_witness(block: &bir::Block, locals: &[bir::LocalDecl], identities: &dyn NominalLookup) -> Option<IncanType> {
     let mut returns = Vec::new();
     collect_returns(&block.stmts, &mut returns);
     let mut witness = None;
@@ -682,9 +683,9 @@ fn substitute(ty: &IncanType, parameters: &[String], arguments: &[IncanType]) ->
 }
 
 /// Whether a named carrier position has a checked trait identity, rather than an ordinary nominal layout.
-fn trait_type(ty: &IncanType, identities: &BTreeMap<String, CanonicalSymbolId>) -> bool {
+fn trait_type(ty: &IncanType, identities: &dyn NominalLookup) -> bool {
     type_base(ty)
-        .and_then(|name| identities.get(name))
+        .and_then(|name| identities.binding(name))
         .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Trait)
 }
 
@@ -699,7 +700,8 @@ fn type_base(ty: &IncanType) -> Option<&str> {
 
 #[cfg(test)]
 mod carrier_identity_tests {
-    use super::{BTreeMap, bir, retained_return_owner};
+    use super::{bir, retained_return_owner};
+    use std::collections::BTreeMap;
 
     /// Canonical spelling alone cannot grant a witness, and a competing checked binding refuses it.
     #[test]

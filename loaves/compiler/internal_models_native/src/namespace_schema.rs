@@ -46,6 +46,11 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
 
 /// Return every shape description of the checked namespace closure, in generated alphabetical order.
 pub fn namespace_descriptions() -> Vec<Description> {
+    namespace_descriptions_with_registries(true)
+}
+
+/// Select the registry extension only for interfaces that publish public registry contracts.
+pub(crate) fn namespace_descriptions_with_registries(registries: bool) -> Vec<Description> {
     vec![
         shape_access_mode(),
         shape_api_alias(),
@@ -75,7 +80,7 @@ pub fn namespace_descriptions() -> Vec<Description> {
         shape_canonical_identity_span_export(),
         shape_canonical_symbol_id(),
         shape_checked_api_metadata(),
-        shape_checked_namespace_interface(),
+        checked_namespace_interface_description(registries),
         shape_decorator_arg_metadata(),
         shape_decorator_call_arg_metadata(),
         shape_decorator_dict_entry(),
@@ -139,6 +144,12 @@ pub fn namespace_descriptions() -> Vec<Description> {
         shape_type_ref(),
     ]
 }
+
+/// Dictionary slot of the checked namespace root.
+pub(crate) const NAMESPACE_INTERFACE_DESCRIPTION: usize = 28;
+
+/// Field identity of a checked namespace's public registry subject contracts.
+pub(crate) const REGISTRY_SUBJECTS: u64 = 0x258fb42405b7;
 
 /// The root selector of a checked namespace interface row.
 pub fn namespace_root() -> Vec<u8> {

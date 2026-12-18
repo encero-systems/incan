@@ -33,7 +33,7 @@ from engine_proofs import report
 from std.json import JsonValue, parse
 from rust::std::process import Child, Command
 from pub::incan_platform.ipc import Connection
-from engine_endpoint import owner_uid, connect_with
+from engine_endpoint import owner_uid
 from engine_service import greet
 from toolchain import load_toolchain, toolchain_directory
 from home_paths import home
@@ -58,8 +58,9 @@ from scratch import close_resident_scratch, open_resident_scratch, scratch_direc
 from std.testing import fixture as test_fixture
 from engine_wire import RefusalKind, zero_id, joined, scalar
 from engine_protocol_fixtures import (
-    await_connection, await_exit, await_service, detail, json_text_is, launch_service, release_service_result, stop_engine,
+    await_connection, await_exit, await_service, detail, json_text_is, launch_service, release_service_result,
 )
+from lowering_record_fixtures import stop_example_engine
 from trace_adapter import count_work, finish_counting
 from error_text import json_result
 from json_fields import required_int, required_text, string_value
@@ -90,88 +91,6 @@ def read_split_frame(reader: Connection) -> Result[None, str]:
     return Ok(None)
 
 
-pub def test_records_engine_check_uses_the_build_route_without_codegen() -> Result[None, str]:
-    """Records checks produce no native binary and resolve standard imports against the caller's selected sources."""
-    scratch = scratch_directory()?
-    root = scratch.path()
-    project = root.joinpath("project")
-    io_result(project.mkdir(true, true))?
-    source = project.joinpath("main.incn")
-    write(
-        source,
-        "# behavior: a model with typed fields, one with a default, checks beside a function\n# expect-accepted:\n\nmodel User:\n    name: str\n    age: int = 0\n    email: str\n\ndef greet(name: str) -> str:\n    return \"Hello\"\n",
-    )?
-    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    store = root.joinpath("store")
-    checked = exercise_records_check(binary, source, store, project)
-    if store.joinpath("CURRENT").is_file():
-        match stop_engine(store, binary):
-            Err(cleanup) =>
-                match checked:
-                    Err(error) => return Err(f"{error}; engine cleanup failed: {cleanup}")
-                    Ok(_) => return Err(cleanup)
-            Ok(_) => pass
-    checked?
-    return check_explicit_standard_sources(binary, root)
-
-
-def exercise_records_check(binary: str, source: Path, store: Path, project: Path) -> Result[None, str]:
-    """Run one accepted and one refused census check while the caller owns engine cleanup."""
-    accepted = Command
-        .new(binary)
-        .arg("check")
-        .arg(source.0)
-        .arg("--format")
-        .arg("json")
-        .env("INCAN_BAKERY", store.0)
-        .output()
-        .map_err((error) => str(error))?
-    expected = b"{\x0a  \"schema_version\": 2,\x0a  \"ok\": true,\x0a  \"diagnostics\": []\x0a}\x0a"
-    assert accepted.status.success() and accepted.stdout == expected and accepted.stderr == b""
-    assert not project.joinpath("target/incan/debug/bin").exists(), "records check generated a native binary directory"
-    write(
-        source,
-        "# behavior: returning a str from a function declared to return int is refused\n# expect-diagnostic: INCAN-T0001\n\ndef foo() -> int:\n    return \"not an int\"\n",
-    )?
-    refused = Command
-        .new(binary)
-        .arg("check")
-        .arg(source.0)
-        .arg("--format")
-        .arg("json")
-        .env("INCAN_BAKERY", store.0)
-        .output()
-        .map_err((error) => str(error))?
-    report = RustString.from_utf8(refused.stdout).map_err((error) => str(error))?
-    assert refused.status.code() == Some(1i32) and "INCAN-T0001" in str(report) and refused.stderr == b""
-    assert not project.joinpath("target/incan/debug/bin").exists(), "refused records check generated code"
-    return Ok(None)
-
-
-def check_explicit_standard_sources(binary: str, root: Path) -> Result[None, str]:
-    """An explicit empty standard source root supplies no standard packages to a records check."""
-    standard = root.joinpath("empty-standard")
-    io_result(standard.mkdir(true, true))?
-    source = root.joinpath("use_fs.incn")
-    write(source, "from std.fs import Path\n\ndef main() -> None:\n    println(Path(\".\").0)\n")?
-    store = root.joinpath("override-store")
-    result = Command
-        .new(binary)
-        .arg("check")
-        .arg(source.0)
-        .arg("--format")
-        .arg("json")
-        .env("INCAN_BAKERY", store.0)
-        .env("INCAN_STDLIB", standard.0)
-        .output()
-        .map_err((error) => str(error))?
-    if store.joinpath("CURRENT").is_file():
-        stop_engine(store, binary)?
-    report = RustString.from_utf8(result.stdout).map_err((error) => str(error))?
-    assert result.status.code() == Some(1i32) and "Unknown stdlib module `std.fs`" in str(report), str(report)
-    return Ok(None)
-
-
 pub def test_a_fresh_worker_hashes_no_native_input_an_earlier_worker_hashed() -> Result[None, str]:
     """
     A compiler worker names the native inputs of shared carriers, the driver among them, by their bytes once per file
@@ -199,9 +118,9 @@ pub def test_a_fresh_worker_hashes_no_native_input_an_earlier_worker_hashed() ->
             .map_err((error) => str(error))?
         if not outcome.status.success() or outcome.stdout != f"fresh {edit}\n".encode("utf-8"):
             error = RustString.from_utf8(outcome.stderr).map_err((decode_error) => str(decode_error))?
-            _ = stop_engine(store, binary)
+            _ = stop_example_engine(binary, store)
             return Err(f"fresh-worker run {edit}: status={outcome.status.code()} stderr={error}")
-    stop_engine(store, binary)?
+    stop_example_engine(binary, store)?
     mut hashed_by: Dict[str, int] = {}
     for entry in io_result(observations.iterdir())?:
         if not entry.is_file():
@@ -303,7 +222,7 @@ pub def test_a_finished_request_s_spans_reach_the_trace_while_its_engine_runs() 
             .map_err((error) => str(error))?
         if not outcome.status.success():
             error = RustString.from_utf8(outcome.stderr).map_err((decode_error) => str(decode_error))?
-            _ = stop_engine(store, binary)
+            _ = stop_example_engine(binary, store)
             return Err(f"traced run {edit}: status={outcome.status.code()} stderr={error}")
     # Both builds are finished. The engine is ended at once, as a finished run's process group is, and its own trace
     # must already hold the unit span each build ends with.
@@ -439,17 +358,7 @@ def check_project_directory_selection() -> Result[None, str]:
     if not outcome.status.success() or outcome.stdout != b"hello\x0a" or outcome.stderr != b"":
         error = RustString.from_utf8(outcome.stderr).map_err((decode_error) => str(decode_error))?
         return Err(f"project records run: status={outcome.status.code()} stderr={error}")
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    mut channel = connect_with(store, identity, binary).map_err(detail)?
-    channel.send(zero_id(), Message.Stop(Stop(reason="project selection proof completed"))).map_err(detail)?
-    stopped = channel.receive().map_err(detail)?
-    match stopped.message:
-        Message.Event(value) =>
-            assert value.status == "Stopping"
-        _ => return Err("project selection proof did not stop its engine")
-    _ = channel.transport.close()
-    return Ok(None)
+    return stop_example_engine(binary, store)
 
 
 def check_worker_residency() -> Result[None, str]:
@@ -470,7 +379,7 @@ def check_worker_residency_case(inject_failure: bool) -> Result[None, str]:
     checked = exercise_worker_residency(root, binary, inject_failure)
     store = root.joinpath("store")
     if store.joinpath("CURRENT").is_file():
-        match stop_engine(store, binary):
+        match stop_example_engine(binary, store):
             Err(cleanup) =>
                 match checked:
                     Err(error) => return Err(f"{error}; engine cleanup failed: {cleanup}")
@@ -939,7 +848,7 @@ def check_collection_during_execution() -> Result[None, str]:
         assert collected?.layouts_removed > 0
         barrier.reset()?
     # 3. The records engine the runs started keeps serving until it is told to stop.
-    return stop_engine(store, binary)
+    return stop_example_engine(binary, store)
 
 
 model Barrier:

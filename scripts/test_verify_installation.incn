@@ -8,8 +8,8 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.tempfile import TemporaryDirectory
 from oven_tests import PROJECT_RESERVATION_BYTES, selected_builder_bakery
-from release_memory import release_launch_reserve, small_release_host
-from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, installed_builder_bakery
+from release_memory import guarded_release_memory, release_launch_reserve, small_release_host
+from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, installed_builder_bakery, native_generations
 from std.fs import Path
 from verify_installation import (
     CENSUS_WORKER_RESERVATION_BYTES,
@@ -21,19 +21,31 @@ from verify_installation import (
     installed_verification_failure,
     oven_jobs,
     oven_test_arguments,
+    record_driver_identity_skip,
     require_lsp_contract,
     verification_gate_width,
     verification_phase_arguments,
     verification_phase_names,
     verification_phase_plans,
 )
-from check_support import io_result, make_directory, repository_root, write
+from check_support import io_result, make_directory, read, repository_root, write
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
 from release_helpers import command_text
 from rust_std_dispatch import build_rust_std_dispatch, require_rust_std_dispatch
 
 const BASELINE: str = "behavior/a/a\n"
 const GIB: int = 1073741824
+
+
+def test_driver_identity_records_root_as_not_run() -> Result[None, str]:
+    """Use the text returned by the effective user ID query to exercise both driver identity decisions."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    log = scratch.path().joinpath("identity.log")
+    assert not record_driver_identity_skip(log, "501\n")?
+    assert not log.exists()
+    assert record_driver_identity_skip(log, "0\n")?
+    assert read(log)? == "NOT RUN driver identity: effective user ID 0 can write to a read-only home\n"
+    return Ok(None)
 
 
 def test_relocated_oven_gate_reads_the_assigned_checkout() -> Result[None, str]:
@@ -141,9 +153,10 @@ def test_installed_tests_reuse_build_units_only_while_the_installation_has_their
     for generation in ["runtime-a", "std-b", "std-c"]:
         make_directory(carried.joinpath(generation))?
     selected = root.joinpath("release-bakery")
-    assert installed_builder_bakery(selected.0, build, installed, generation_directory)? == selected.0
+    generations = native_generations(generation_directory)?
+    assert installed_builder_bakery(selected.0, build, installed, generations)? == selected.0
     make_directory(built.joinpath("seed-runtime"))?
-    assert installed_builder_bakery(selected.0, build, installed, generation_directory)? == installed.joinpath("bakery").0
+    assert installed_builder_bakery(selected.0, build, installed, generations)? == installed.joinpath("bakery").0
     return Ok(None)
 
 
@@ -169,13 +182,14 @@ def test_installed_release_tests_reuse_the_bakery_the_builder_compiled_into() ->
     return Ok(None)
 
 
-def test_every_installed_gate_starts_at_once_and_bounds_its_own_children() -> Result[None, str]:
+def test_installed_gates_share_the_home_until_memory_measurement() -> Result[None, str]:
     """
-    The gates are independent, so memory reservations bound their admission and each phase gets the release's jobs.
+    The build gates share the home. Memory runs alone so retiring workers cannot interrupt another gate's build.
     A failed Census runner reports its original cause beside the complete failed-phase list.
     """
     for jobs in [1, 2, 6]:
-        assert verification_gate_width(jobs) == len(verification_phase_names(jobs))
+        names = verification_phase_names(jobs)
+        assert names[verification_gate_width(jobs):] == ["memory"]
     assert verification_phase_arguments("census", Path("/run"), 2, 900)[3] == "2"
     temporary = io_result(TemporaryDirectory.try_new())?
     run = temporary.path()
@@ -245,6 +259,8 @@ def test_the_oven_step_runs_twice_the_release_jobs_and_reserves_a_project_share_
     assert not small_release_host(0)
     assert release_launch_reserve(15 * GIB) == 10 * GIB
     assert release_launch_reserve(9 * GIB) == 6 * GIB
+    if OS == "macos":
+        assert guarded_release_memory(15 * GIB) == 0
     return Ok(None)
 
 

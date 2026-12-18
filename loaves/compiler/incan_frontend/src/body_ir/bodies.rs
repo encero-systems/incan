@@ -265,7 +265,8 @@ pub(super) fn finish_static_initializer_body(
         block: bir::Block {
             scope: root_scope,
             stmts,
-        },
+        }
+        .into(),
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: false,
@@ -381,7 +382,8 @@ pub(super) fn lower_function_body(
         block: bir::Block {
             scope: root_scope,
             stmts,
-        },
+        }
+        .into(),
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: function.is_async(),
@@ -523,7 +525,8 @@ pub(super) fn lower_method_body(
         block: bir::Block {
             scope: root_scope,
             stmts,
-        },
+        }
+        .into(),
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: method.is_async(),

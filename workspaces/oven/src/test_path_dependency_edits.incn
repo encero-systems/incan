@@ -55,8 +55,8 @@ model FixtureRun:
 
 pub def test_a_moved_dependency_declaration_reaches_an_unchanged_program() -> Result[None, str]:
     """
-    A longer body in the path dependency moves the declaration the unchanged program calls; the program then prints
-    the edited text.
+    A longer body in a path dependency moves the function the unchanged program calls. A separate comment edit moves
+    one variant while its enum stays in place. Both uses select the current provider declaration.
     """
     scratch = scratch_directory()?
     app = path_dependency_fixture(scratch.path(), "greeting, other", "f\"{greeting()}; {other()}\"")?
@@ -69,7 +69,8 @@ pub def test_a_moved_dependency_declaration_reaches_an_unchanged_program() -> Re
     assert edited.output == "from the edited library; unchanged\n", edited.output
     text = json_text(edited.report)?
     assert proof_count(edited.report, "body_evaluations")? >= 1, text
-    return stop_example_engine(binary, store)
+    stop_example_engine(binary, store)?
+    return check_moved_path_enum_member(binary, scratch.path().joinpath("moved-variant"))
 
 
 pub def test_a_provider_move_withdraws_the_old_call_shape_and_rechecks_its_reader() -> Result[None, str]:
@@ -491,6 +492,24 @@ def write_path_dependency(root: Path, library_source: str, main_source: str) -> 
     return Ok(app)
 
 
+def check_moved_path_enum_member(binary: str, root: Path) -> Result[None, str]:
+    """Keep the same enum extent while moving one of the exported variants to a new package-record address."""
+    header = "pub enum Kind(int):\n    One = 1\n"
+    before = header + "    # a\n    Three = 3\n    # longer note\n"
+    after = header + "    # longer note\n    Three = 3\n    # a\n"
+    main = "from pub::pathlib import Kind\n\ndef main() -> None:\n    println(Kind.Three.value())\n"
+    app = write_path_dependency(root, before + LIBRARY, main)?
+    store = root.joinpath("store")
+    assert records_run(binary, app, store, profile="release")?.output == "3\n"
+    write(root.joinpath("lib/src/lib.incn"), after + LIBRARY)?
+    assert records_run(binary, app, store, profile="release")?.output == "3\n"
+    assert records_run(binary, app, store)?.output == "3\n"
+    repeat = records_run(binary, app, store)?
+    assert repeat.output == "3\n"
+    assert proof_count(repeat.report, "unit_evaluations")? == 0
+    return stop_example_engine(binary, store)
+
+
 def check_generated_enum_member_after_edit(binary: str, root: Path) -> Result[None, str]:
     """Keep the same provider layout witnesses across a consumer edit and replace the changed model's witness."""
     library = ("@derive(Clone, Eq)\npub enum Level(str):\n    Quiet = \"quiet\"\n    Loud = \"loud\"\n" + "\n\npub model Reading:\n    pub radix: int = 10\n")
@@ -583,7 +602,9 @@ def provider_layouts(trace: Path, before: Dict[str, int] = {}) -> Result[tuple[l
     return Ok((sorted(layouts), reads, reused))
 
 
-def records_run(binary: str, app: Path, store: Path, trace: Option[Path] = None) -> Result[FixtureRun, str]:
+def records_run(
+    binary: str, app: Path, store: Path, trace: Option[Path] = None, profile: str = "debug",
+) -> Result[FixtureRun, str]:
     """Run the program through the records engine with its report on the first line."""
     mut command = Command.new(binary)
     if let Some(directory) = trace:
@@ -591,7 +612,7 @@ def records_run(binary: str, app: Path, store: Path, trace: Option[Path] = None)
         command.env("INCAN_NATIVE_PLAN_REPORT", app.joinpath("native.plan").0)
     child = command
         .current_dir(app.0)
-        .args(["run", "src/main.incn", "--engine-report"])
+        .args(["run", "src/main.incn", "--engine-report", "--profile", profile])
         .env("INCAN_BAKERY", store.0)
         .stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())
         .spawn()

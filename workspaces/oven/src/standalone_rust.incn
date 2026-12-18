@@ -1,12 +1,11 @@
 """Resolve the registry dependencies of standalone source before checking its Rust items."""
 
-from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from view_lock import read_view_locks
 from std.json import JsonValue
 from files import make_directory, parse_json, read_bytes, read_json
 from driver_command import driver_command
-from compiler_worker import captured_resident
+from compiler_worker import captured_resident, show_compiler_warnings
 from home import standard_intents
 from json_fields import array, field, required_items, required_text, strings
 from loaf_local_graph import unique
@@ -17,7 +16,7 @@ from rust_registry import read_registry_units
 from registry_units import RegistrySelection
 from rust_target import decoded
 from registry_units import RegistryDemand, RegistryUnits
-from registry_binding import RegistryBindings
+from registry_binding import PublishedRegistryBindings, RegistryBindings
 from native_closure_input import native_bindings
 from native_references import closure_reference, native_anchors
 from toolchain import NativeCrate, Toolchain
@@ -89,12 +88,25 @@ pub def bind_published(
     """
     mut bound = registry.clone()
     mut bindings = RegistryBindings.index(bound.units, toolchain.native_closures)
-    for entry in bindings.bound_entries(bound.units, published_bindings(unit, toolchain, roots)?)?:
-        if ("target", entry) not in bound.anchors:
-            bound.anchors.append(("target", entry))
-    for entry in bindings.bound_entries(bound.units, published_bindings(unit, toolchain, roots, true)?)?:
-        if ("target", entry) not in bound.installation_bindings:
-            bound.installation_bindings.append(("target", entry))
+    for closure, paths in published_bindings(unit, toolchain, roots)?:
+        match bindings.bound_entries(bound.units, paths)?:
+            PublishedRegistryBindings.Current(entries) =>
+                for entry in entries:
+                    if ("target", entry) not in bound.anchors:
+                        bound.anchors.append(("target", entry))
+            PublishedRegistryBindings.Stale(receipt) =>
+                notice = (
+                    f"Setting aside stale native closure {closure.0}: registry store receipt is missing: {receipt}\n"
+                )
+                show_compiler_warnings(notice.encode("utf-8"), toolchain.request_console.unwrap_or(toolchain.console))?
+    for closure, paths in published_bindings(unit, toolchain, roots, true)?:
+        match bindings.bound_entries(bound.units, paths)?:
+            PublishedRegistryBindings.Current(entries) =>
+                for entry in entries:
+                    if ("target", entry) not in bound.installation_bindings:
+                        bound.installation_bindings.append(("target", entry))
+            PublishedRegistryBindings.Stale(receipt) =>
+                return Err(f"{closure.0}: registry store receipt is missing: {receipt}")
     return Ok(bound)
 
 
@@ -103,21 +115,26 @@ pub def published_bindings(
     toolchain: Toolchain,
     roots: list[str],
     standard: bool = false,
-) -> Result[list[str], str]:
-    """The requested native roots as the unit's authored Loaves publish them, or its standard Loaves with `standard`."""
+) -> Result[list[Tuple[Path, list[str]]], str]:
+    """Keep requested native roots together with the record that vouches for them."""
     held = read_view_locks([loaf.dir for loaf in unit.loaves])?
-    mut paths: list[str] = []
+    mut seen: set[str] = set()
+    mut records: list[Tuple[Path, list[str]]] = []
     anchors = native_anchors()?
     for loaf in unit.loaves:
         if loaf.standard != standard:
             continue
-        closure = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.native.json")
-        if not closure.is_file():
+        closure = loaf.native_closure()
+        if closure.0 in seen or not closure.is_file():
             continue
+        seen.add(closure.0)
+        mut paths: list[str] = []
         for name, artifact in native_bindings(closure, toolchain.native_closures)?:
             if name in roots:
                 paths.append(closure_reference(closure.parent(), artifact, anchors)?)
-    return Ok(unique(paths))
+        if len(paths) > 0:
+            records.append((closure, unique(paths)))
+    return Ok(records)
 
 
 def source_requests(unit: UnitDescription, toolchain: Toolchain) -> Result[list[JsonValue], str]:

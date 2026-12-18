@@ -1,0 +1,82 @@
+"""A relink's candidate names only what it holds, so packing the candidate finds every artifact its manifest names."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from relink_driver import seed_candidate_toolchain
+from release_support import TOOLCHAIN_DIRECTORY
+from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
+
+# An installed toolchain's manifest, every path relative to its toolchain directory, as a Linux release installs it.
+const INSTALLED_MANIFEST: str = """
+{
+  "driver": "bin/incan-rustc-driver-a",
+  "sysroot": "sysroot",
+  "rust_abi": ["rust-abi/std/std.incnlib"],
+  "externs": [{"name": "incan_lang", "path": "native/a/libincan_lang-0.rlib"}],
+  "search": ["native/a"],
+  "registry_units": "registry/closure.json",
+  "registry_lock": "registry/selected.json",
+  "c_compiler": "c/clang/bin/clang"
+}
+"""
+# The files and directories that manifest names, and the Clang resource headers packing stages beside the compiler.
+const INSTALLED_FILES: FrozenList[str] = [
+    "bin/incan-rustc-driver-a",
+    "rust-abi/std/std.incnlib",
+    "native/a/libincan_lang-0.rlib",
+    "registry/closure.json",
+    "registry/entries/sha256-fixture/artifacts/libfixture.rlib",
+    "registry/selected.json",
+    "c/clang/bin/clang",
+    "c/clang/lib/clang/22/include/stddef.h",
+]
+const INSTALLED_DIRECTORIES: FrozenList[str] = ["sysroot", "loaves"]
+
+
+def test_a_relink_candidate_names_the_c_compiler_its_seed_installed() -> Result[None, str]:
+    """
+    Packing a candidate resolves each path its manifest names against the candidate's toolchain directory and stages
+    the C compiler with the resource headers two levels above it. A candidate holds none of its seed's trees but the
+    ones it links, so every path it takes from the seed names the seed's file, the C compiler included; the candidate
+    gets no copy of the seed's `c/` tree.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    seed = temporary.path().joinpath("seed").joinpath(TOOLCHAIN_DIRECTORY)
+    for relative in INSTALLED_FILES:
+        file = seed.joinpath(relative)
+        make_directory(file.parent())?
+        write(file, relative)?
+    for relative in INSTALLED_DIRECTORIES:
+        make_directory(seed.joinpath(relative))?
+    write(seed.joinpath("toolchain.json"), INSTALLED_MANIFEST)?
+    candidate = temporary.path().joinpath("candidate").joinpath(TOOLCHAIN_DIRECTORY)
+    seed_candidate_toolchain(seed, candidate)?
+    text = read(candidate.joinpath("toolchain.json"))?
+    manifest = json_result(JsonValue.parse(text))?
+    mut named: list[str] = []
+    for key in ["driver", "sysroot", "registry_units", "registry_lock", "c_compiler"]:
+        named.append(required_text(manifest, key)?)
+    for key in ["rust_abi", "search"]:
+        for value in required_items(manifest, key)?:
+            named.append(json_result(value.expect_str())?)
+    for entry in required_items(manifest, "externs")?:
+        named.append(required_text(entry, "path")?)
+    for path in named:
+        assert packed_path(candidate, path).exists(), f"the candidate names {path}, which it does not hold\n{text}"
+    compiler = packed_path(candidate, required_text(manifest, "c_compiler")?)
+    assert io_result(compiler.resolve())?.0 == io_result(seed.joinpath("c/clang/bin/clang").resolve())?.0, text
+    assert compiler.parent().parent().joinpath("lib/clang").is_dir(), "packing finds no Clang resource headers"
+    assert not candidate.joinpath("c").exists(), "the candidate copied its seed's C compiler"
+    entries = candidate.joinpath("registry/entries")
+    expected_entries = io_result(seed.joinpath("registry/entries").resolve())?
+    assert entries.is_symlink() and io_result(entries.resolve())?.0 == expected_entries.0
+    assert not candidate.joinpath("registry/closure.json").exists(), "the candidate will write its own registry receipt"
+    return Ok(None)
+
+
+def packed_path(toolchain: Path, path: str) -> Path:
+    """A manifest path as packing reads it: absolute as written, otherwise inside the toolchain directory."""
+    if path.startswith("/"):
+        return Path(path)
+    return toolchain.joinpath(path)

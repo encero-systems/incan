@@ -489,7 +489,7 @@ pub def select_plan_modules(
     origin: str,
     invalid_modules: list[str],
     invalid_owners: list[str],
-    complete_namespaces: set[str] = set(),
+    complete_namespaces: Dict[str, str] = {},
     changed_positions: set[str] = set(),
     cutoff: EditCutoff = EditCutoff(),
     reachable_modules: Option[list[str]] = None,
@@ -570,12 +570,15 @@ pub def select_plan_modules(
                 if item.identity != item.symbol:
                     selection.covered.include(key.identity, item.identity, item.symbol)?
                 else:
-                    demand = body_key("lowering-demand", origin, item.identity, item.function, item.key)
-                    # Selecting a different entry script can give this same checked symbol another native name.
+                    # Several native products can read the same checked method in the same namespace. The
+                    # retained demand lends the checked reads, so one witnessed product per symbol is enough.
                     if item.symbol in selection.covered.namespace_demands:
-                        return Err("overlapping plan modules disagree on a namespace-backed scalar")
+                        if selection.covered.namespace_demands[item.symbol].module != key.identity:
+                            return Err("overlapping plan modules disagree on a namespace-backed scalar")
+                        continue
+                    demand = body_key("lowering-demand", origin, item.identity, item.function, item.key)
                     selection.covered.namespace_demands[item.symbol] = NamespacePlanDemand(
-                        module=key.identity, key=demand,
+                        module=key.identity, key=demand, namespace_digest=complete_namespaces[key.identity],
                     )
         selection.records.append(AdmittedPlanModule(
             key=key, plan=plan, value_digest=entry.value_digest, namespace=entry.namespace,

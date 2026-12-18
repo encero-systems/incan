@@ -22,7 +22,9 @@ pub fn pair_generator_locals(body: &Body) -> Vec<i64> {
 /// Lay out a pair iterator slot as the generator of those pairs; any other layout keeps its own refusal.
 pub fn pair_generator_type(ty: PlanType) -> PlanType {
     match ty {
-        PlanType::ZipIterator(left, right) => PlanType::Generator(ListLeaf::Tuple(vec![left, right]), 0),
+        PlanType::ZipIterator(left, right) => {
+            PlanType::Generator(ListLeaf::Tuple(vec![left.into_value(), right.into_value()]), 0)
+        }
         _ => ty,
     }
 }

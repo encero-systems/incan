@@ -13,6 +13,10 @@ from release_support import Counts, counts_json, digest, record_tree_sample, wri
 
 # The origin of a reused reference census, kept beside the release evidence and named in the receipt.
 pub const REFERENCE_ORIGIN: str = "reference-origin.json"
+pub const RELEASE_RECEIPT: str = "receipt.json"
+pub const FIXED_POINT_PHASE: str = "fixed-point"
+pub const INSTALLED_VERIFICATION_PHASE: str = "installed-verification"
+pub const FIXED_POINT_RESUME: str = "fixed-point-resume"
 # The receipt's outcome while its phase works: a run that died leaves it, which no live release process explains.
 const RUNNING: str = "running"
 const REFUSED: str = "refused"
@@ -60,11 +64,29 @@ pub def release_receipt(
     )
 
 
-pub def phase(run: ReleaseRun, name: str) -> Result[None, str]:
+pub def phase(run: ReleaseRun, name: str, build_invocation: Option[str] = None) -> Result[None, str]:
     """Publish a running receipt naming the phase before any of its work starts."""
     _ = record_tree_sample(run.paths.output, run.paths.output.joinpath("tree-samples.tsv"), f"before-{name}")?
     run.trace.phase(name)?
+    if let Some(built) = build_invocation:
+        return write_fixed_point_receipt(run, built, RUNNING)
     return write_receipt(run, name, RUNNING, None, None, JsonValue.null(), JsonValue.null())
+
+
+pub def write_fixed_point_receipt(run: ReleaseRun, built: str, outcome: str) -> Result[None, str]:
+    """Publish a resumed proof's own verdict, linking it and the candidate build to their invocation traces."""
+    value = JsonValue.object(
+        {
+            "schema": JsonValue.string("incan.release-fixed-point/1"),
+            "phase": JsonValue.string(FIXED_POINT_PHASE),
+            "source_sha": JsonValue.string(run.options.source_sha),
+            "host": JsonValue.string(run.target),
+            "outcome": JsonValue.string(outcome),
+            "build_invocation": JsonValue.string(built),
+            "proof_invocation": JsonValue.string(run.trace.invocation()),
+        },
+    )
+    return write_json(run.paths.output.joinpath(FIXED_POINT_RESUME).joinpath(RELEASE_RECEIPT), value)
 
 
 pub def refused(run: ReleaseRun, message: str) -> str:
@@ -76,7 +98,7 @@ pub def refused(run: ReleaseRun, message: str) -> str:
 
 def refuse_phase(run: ReleaseRun) -> Result[None, str]:
     """Replace the running receipt with its phase's refusal; a run that stopped before its first phase has none."""
-    receipt = run.paths.output.joinpath("receipt.json")
+    receipt = run.paths.output.joinpath(RELEASE_RECEIPT)
     if not receipt.is_file():
         return Ok(None)
     stopped = required_text(read_json(receipt)?, "phase")?
@@ -128,8 +150,15 @@ pub def write_receipt(
         parity,
         reference,
     )
+    if run.seed.published != "":
+        json_result(value.set("published_seed", JsonValue.string(run.seed.published)))?
+    if run.seed.stage_bundle != "":
+        stage = JsonValue.object(
+            {"source_sha": JsonValue.string(run.seed.source), "bundle_digest": JsonValue.string(run.seed.stage_bundle)},
+        )
+        json_result(value.set("stage_seed", stage))?
     if not verification.is_null():
         json_result(value.set("verification", verification))?
     if let Some(evidence) = driver_evidence:
         evidence.attach(value)?
-    return write_json(run.paths.output.joinpath("receipt.json"), value)
+    return write_json(run.paths.output.joinpath(RELEASE_RECEIPT), value)

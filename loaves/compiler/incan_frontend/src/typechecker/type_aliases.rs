@@ -203,7 +203,12 @@ impl TypeChecker {
         expanding: &mut HashSet<String>,
     ) -> Option<ResolvedType> {
         let alias = self.type_aliases.get(&name)?;
-        if alias.type_params.len() != args.len() {
+        if self
+            .symbols
+            .lookup(&name)
+            .is_some_and(|id| self.symbols.is_generic_binder(id))
+            || alias.type_params.len() != args.len()
+        {
             return None;
         }
         if !expanding.insert(name.clone()) {

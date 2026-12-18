@@ -45,7 +45,7 @@ pub fn type_ref_from_resolved(ty: &ResolvedType) -> TypeRef {
         // checked declaration (#1796).
         ResolvedType::Named(name) => named_type_ref(published_nominal_name(name)),
         ResolvedType::Trait(identity) => TypeRef::Trait {
-            identity: identity.clone(),
+            identity: (**identity).clone(),
         },
         ResolvedType::Generic(name, args) => TypeRef::Applied {
             origin: None,
@@ -134,7 +134,7 @@ pub fn resolved_type_from_manifest_type_ref(ty: &TypeRef) -> ResolvedType {
             Box::new(resolved_type_from_manifest_type_ref(return_type)),
         ),
         TypeRef::TypeToken { inner } => ResolvedType::TypeToken(Box::new(resolved_type_from_manifest_type_ref(inner))),
-        TypeRef::Trait { identity } => ResolvedType::Trait(identity.clone()),
+        TypeRef::Trait { identity } => ResolvedType::Trait(identity.clone().into()),
         TypeRef::Tuple { elements } => {
             ResolvedType::Tuple(elements.iter().map(resolved_type_from_manifest_type_ref).collect())
         }

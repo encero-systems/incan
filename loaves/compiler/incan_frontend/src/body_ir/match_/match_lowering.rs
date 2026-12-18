@@ -101,8 +101,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 &mut saved_bindings,
             );
             self.pattern_access = enclosing;
-            if access == PatternAccess::Ordinary && arm.node.guard.is_none() {
-                self.retain_carrier_payload_candidate(&scrutinee_place, &mut pattern);
+            if arm.node.guard.is_none() {
+                self.retain_carrier_payload_candidate(&scrutinee_place, &mut pattern, access);
             }
 
             let lowered_arm = self.lower_match_arm_body(arm, arm_scope, pattern, &subjects, &mut reaching_moves);
@@ -230,8 +230,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Retain the checked native type and candidate binding for a single owned payload of an unguarded arm.
     /// Liveness decides whether the carrier can transfer on that arm, after its body is available.
-    pub(super) fn retain_carrier_payload_candidate(&mut self, source: &bir::Place, pattern: &mut bir::Pattern) {
-        if !source.projection.is_empty() {
+    fn retain_carrier_payload_candidate(
+        &mut self,
+        source: &bir::Place,
+        pattern: &mut bir::Pattern,
+        access: PatternAccess,
+    ) {
+        if !source.projection.is_empty() || access == PatternAccess::SharedAlias {
             return;
         }
         let Some(id) = source.local_id() else {
@@ -249,11 +254,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             return;
         }
+        let is_enum = matches!(pattern, bir::Pattern::Enum { .. });
         let fields = match pattern {
             bir::Pattern::Result { fields, .. } | bir::Pattern::Enum { fields, .. } => fields,
             _ => return,
         };
-        if local.origin == bir::LocalOrigin::Temporary
+        if access == PatternAccess::Ordinary
+            && local.origin == bir::LocalOrigin::Temporary
             && matches!(
                 local.ty.collection(),
                 Some((CollectionTypeId::Option | CollectionTypeId::Result, _))
@@ -273,7 +280,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             local.origin,
             bir::LocalOrigin::Temporary | bir::LocalOrigin::UserBinding
         ) && !matches!(payload.ty, IncanType::Ref(_) | IncanType::RefMut(_));
-        if (owned_carrier || self.payload_needs_owned_transfer(&payload.ty))
+        if binding.fact == bir::OwnershipFact::MutBorrow {
+            // The checker has already enforced writable aliasing. Liveness may transfer an enum's single payload
+            // when the frame owns the subject and only this binding can observe the writes.
+            if owned_carrier && is_enum && !self.indexed_alias_sources.contains_key(&id) {
+                self.pattern_transfer_candidates.insert(binding.local);
+                self.native_enum_payload_bindings.insert(binding.local);
+            }
+        } else if access == PatternAccess::Ordinary
+            && (owned_carrier || self.payload_needs_owned_transfer(&payload.ty))
             && matches!(
                 binding.fact,
                 bir::OwnershipFact::Borrow | bir::OwnershipFact::Clone | bir::OwnershipFact::Move
@@ -394,9 +409,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             &mut saved_bindings,
         );
         self.pattern_access = enclosing;
-        if access == PatternAccess::Ordinary {
-            self.retain_carrier_payload_candidate(scrutinee_place, &mut lowered_pattern);
-        }
+        self.retain_carrier_payload_candidate(scrutinee_place, &mut lowered_pattern, access);
 
         let mut body_stmts = Vec::new();
         self.conditional_scopes.push(arm_scope);

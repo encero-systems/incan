@@ -1,4 +1,4 @@
-# behavior: 8 former cli modules and declarations cases run in order, each program from its own module: facade_reexports_an_alias_without_its_target, gen_named_function_field_and_module, imported_static_decorator_receiver, imported_value_enum_getter_in_a_comprehension, method_visibility_across_modules, module_derive_default_method_direct_call, reexported_model_beside_same_named_variant, same_named_default_consts_across_modules
+# behavior: module and qualified derives supply callable trait defaults beside existing module declarations (#4435)
 # expect-stdout:
 #  6
 #  42
@@ -27,6 +27,11 @@
 #  encoded
 #  3
 #  encoded
+#  labeled
+#  encoded
+#  labeled encoded
+#  labeled encoded
+#  labeled encoded
 #  base base
 #  1
 #  2

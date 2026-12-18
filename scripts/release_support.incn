@@ -5,7 +5,7 @@ from rust::std::env::consts import OS
 from rust::std::fs import File, symlink_metadata
 from rust::std::io import ErrorKind
 from rust::std::os::unix::process import CommandExt
-from rust::std::ops import DerefMut
+from rust::std::ops import Deref, DerefMut
 from rust::std::path import Path as RustPath
 from rust::std::process import Child, Command, ExitStatus, Stdio, id
 from rust::std::rc import Rc
@@ -23,7 +23,7 @@ from pub::incan_platform.toolchain_location import selected_generation
 from check_support import compile_pattern, io_result, json_result, make_directory, read, write
 from proc_identities import linux_identity_rows
 
-pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.15"
+pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.16"
 pub const TOOLCHAIN_DIRECTORY: str = "toolchains/" + TOOLCHAIN_VERSION
 pub const FAMILIES: FrozenList[str] = [
     "behavior",
@@ -80,7 +80,7 @@ pub model ReleaseOptions:
     second; `verified_bundle` selects that second invocation, on the bundle the workflow signed in between. With
     `pinned`, `verified_bundle` is instead the unsigned bundle `build-toolchain.comic` pins for this host, which stands
     in for a build only while no toolchain source differs from the commit it was built from. A local qualification
-    sets none of them.
+    sets none of them. `fixed_point_only` selects the proof alone on a previously packed local candidate.
     """
 
     pub source_sha: str
@@ -89,8 +89,10 @@ pub model ReleaseOptions:
     pub prove_fixed_point: bool
     pub jobs: int
     pub timeout_seconds: int
+    pub fixed_point_only: bool = false
     pub seed_source: str = ""
     pub seed_bridge: str = ""
+    pub stage_seed_release: str = ""  # Directory with the stage release receipt and bundle.
     pub stamp_signer: bool = false
     pub verified_bundle: str = ""
     # The verified bundle is the pinned, unsigned one (`--verify-pinned`) rather than the one the workflow signed.
@@ -204,6 +206,11 @@ pub model ReleaseTrace:
         span = trace_begin(state, name, state.inherited_parent)?
         state.active_phase = span.id
         return Ok(None)
+
+    pub def invocation(self) -> str:
+        """Return the unique trace filename for this invocation."""
+        held = self.state.as_ref().borrow()
+        return held.deref().path.name()
 
     pub def begin(
         self,
@@ -358,10 +365,12 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
     mut keep_trees = false
     mut retain_verified_home = false
     mut prove = false
+    mut fixed_point_only = false
     mut jobs = 4
     mut timeout = 600
     mut seed_source = ""
     mut seed_bridge = ""
+    mut stage_seed_release = ""
     mut stamp_signer = false
     mut verified_bundle = ""
     mut pinned = false
@@ -377,6 +386,9 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
             index += 1
         elif argument == "--prove-fixed-point":
             prove = true
+            index += 1
+        elif argument == "--fixed-point-only":
+            fixed_point_only = true
             index += 1
         elif argument == "--seed-source":
             if index + 1 >= len(arguments) or not full_sha(arguments[index + 1]):
@@ -401,6 +413,11 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
             verified_bundle = str(arguments[index + 1])
             pinned = argument == "--verify-pinned"
             index += 2
+        elif argument == "--stage-seed-release":
+            if index + 1 >= len(arguments) or arguments[index + 1] == "":
+                return Err("--stage-seed-release needs a qualified stage release directory")
+            stage_seed_release = str(arguments[index + 1])
+            index += 2
         elif argument == "--reference-cache":
             if index + 1 >= len(arguments) or arguments[index + 1] == "":
                 return Err("--reference-cache needs the directory of reusable seed censuses")
@@ -423,9 +440,17 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
     if len(positional) != 2:
         return Err(
             "usage: release.incn SHA OUT [--keep-trees] [--retain-verified-home] [--prove-fixed-point] "
-            + "[--seed-source SHA] [--seed-bridge SHA] [--jobs N] [--timeout SECONDS] [--reference-cache DIR] "
-            + "[--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE]",
+            + "[--seed-source SHA] [--seed-bridge SHA] [--stage-seed-release DIR] [--jobs N] [--timeout SECONDS] "
+            + "[--reference-cache DIR] [--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE "
+            + "| --fixed-point-only]",
         )
+    if fixed_point_only and stamp_signer:
+        return Err("--fixed-point-only cannot be combined with --stamp-signer")
+    if fixed_point_only and verified_bundle != "":
+        verification = match pinned:
+            true => "--verify-pinned"
+            false => "--verify-installed"
+        return Err(f"--fixed-point-only cannot be combined with {verification}")
     if stamp_signer and pinned:
         return Err("--stamp-signer packs a release to sign; --verify-pinned verifies the pinned one: pass one")
     if stamp_signer and verified_bundle != "":
@@ -434,6 +459,8 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
         return Err("--retain-verified-home requires installed verification")
     if not full_sha(positional[0]):
         return Err("SHA must be a full lowercase source commit")
+    if stage_seed_release != "" and (verified_bundle != "" or fixed_point_only):
+        return Err("--stage-seed-release requires a full source build")
     if seed_bridge != "" and seed_source == "":
         return Err("--seed-bridge requires --seed-source")
     return Ok(
@@ -444,8 +471,10 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
             prove_fixed_point=prove,
             jobs=jobs,
             timeout_seconds=timeout,
+            fixed_point_only=fixed_point_only,
             seed_source=seed_source,
             seed_bridge=seed_bridge,
+            stage_seed_release=stage_seed_release,
             stamp_signer=stamp_signer,
             verified_bundle=verified_bundle,
             pinned=pinned,
@@ -550,7 +579,7 @@ pub def builder_bakery(configured: str, builder_home: Path) -> str:
 
 
 pub def installed_builder_bakery(
-    configured: str, builder_home: Path, installed_home: Path, installed_generation: Path,
+    configured: str, builder_home: Path, installed_home: Path, carried: list[str],
 ) -> Result[str, str]:
     """
     The bakery installed verification may reuse the build's units from. A unit names the native generations of the
@@ -560,15 +589,14 @@ pub def installed_builder_bakery(
     installation's own bakery otherwise. The selected generation is the one read for the installed census.
     """
     built = native_generations(builder_home.joinpath(TOOLCHAIN_DIRECTORY))?
-    carried = native_generations(installed_generation)?
     for generation in built:
         if generation not in carried:
             return Ok(installed_home.joinpath("bakery").0)
     return Ok(builder_bakery(configured, builder_home))
 
 
-def native_generations(toolchain: Path) -> Result[list[str], str]:
-    """The names of the native generation directories a toolchain holds."""
+pub def native_generations(toolchain: Path) -> Result[list[str], str]:
+    """The sorted native generation names in a build, archive, or installation."""
     native = toolchain.joinpath("native")
     if not native.is_dir():
         return Ok([])
@@ -576,7 +604,7 @@ def native_generations(toolchain: Path) -> Result[list[str], str]:
     for entry in native.iterdir().map_err((error) => f"cannot list {native.0}: {error.message()}")?:
         if entry.is_dir() and not entry.name().startswith("."):
             names.append(entry.name())
-    return Ok(names)
+    return Ok(sorted(names))
 
 
 pub def release_rust_cache_root(seed_home: Path) -> Path:
@@ -1094,8 +1122,13 @@ pub def append_timing_file(destination: Path, source: Path) -> Result[None, str]
     return write(destination, text)
 
 
-pub def reference_census_jobs(release_jobs: int) -> int:
-    """Give the overlapped seed census at most half the release workers while always admitting one."""
+pub def reference_census_jobs(release_jobs: int, overlapped: bool = true) -> int:
+    """
+    Give a seed census that overlaps the candidate build at most half the release workers while always admitting one.
+    A release that adopts a bundle builds nothing beside it, so its census has them all.
+    """
+    if not overlapped:
+        return release_jobs
     if release_jobs <= 2:
         return 1
     return release_jobs // 2
@@ -1109,6 +1142,7 @@ pub def reference_worker_arguments(
     release_jobs: int,
     timeout_seconds: int,
     cache: Path,
+    overlapped: bool = true,
 ) -> list[str]:
     """Describe the internal Incan worker that owns the complete seed census and its private timings."""
     return [
@@ -1120,7 +1154,7 @@ pub def reference_worker_arguments(
         output.0,
         seed_home.0,
         seed_lsp.0,
-        str(reference_census_jobs(release_jobs)),
+        str(reference_census_jobs(release_jobs, overlapped)),
         str(timeout_seconds),
         cache.0,
     ]

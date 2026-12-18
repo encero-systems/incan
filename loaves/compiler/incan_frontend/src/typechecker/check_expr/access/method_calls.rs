@@ -732,6 +732,41 @@ impl TypeChecker {
         base_ty: ResolvedType,
         receiver_surface: MemberBindingSurface,
     ) -> ResolvedType {
+        let reached = builtin_receiver_through_borrow(&base_ty)
+            .filter(|receiver| Self::compiler_builtin_method_identity(receiver, call.method).is_some());
+
+        // If the receiver type is Unknown, be permissive and do not error on methods.
+        if matches!(base_ty, ResolvedType::Unknown) {
+            self.check_call_args(call.args);
+            return ResolvedType::Unknown;
+        }
+        if let Some(never) = Self::never_after_operands([&base_ty]) {
+            self.check_call_args(call.args);
+            return never;
+        }
+        self.check_method_receiver_use(call, reached.unwrap_or(&base_ty));
+
+        let registry_result = self.check_registry_method_call(call, &base_ty);
+        if registry_result.is_none()
+            && Self::is_borrowed_list_copy_call(call, &base_ty)
+            && let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = base_ty
+        {
+            return *inner;
+        }
+        let base_ty = reached.unwrap_or(&base_ty);
+        let result =
+            registry_result.unwrap_or_else(|| self.resolve_method_on_receiver(call, base_ty, receiver_surface));
+        self.note_mut_param_method_call(call.base, base_ty, call.method, call.span);
+        result
+    }
+
+    /// Resolve the selected receiver call and publish its native signature before recording its mutation effect.
+    fn resolve_method_on_receiver(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        base_ty: &ResolvedType,
+        receiver_surface: MemberBindingSurface,
+    ) -> ResolvedType {
         let MethodCallSite {
             method,
             type_args,
@@ -740,41 +775,13 @@ impl TypeChecker {
             ..
         } = *call;
 
-        // RFC 164: a builtin list, dict or set method reaches through a borrow to the value it names, as the explicit
-        // spelling's value type did; changing that value still needs an exclusive borrow bound `mut`. Any other method
-        // keeps the borrow as its receiver, so a native method of the borrowed value still resolves on it.
-        let reached = builtin_collection_through_borrow(&base_ty)
-            .filter(|collection| Self::compiler_builtin_method_identity(collection, method).is_some());
-
-        // If the receiver type is Unknown, be permissive and do not error on methods.
-        if matches!(base_ty, ResolvedType::Unknown) {
-            self.check_call_args(args);
-            return ResolvedType::Unknown;
-        }
-        if let Some(never) = Self::never_after_operands([&base_ty]) {
-            self.check_call_args(args);
-            return never;
-        }
-        self.check_method_receiver_use(call, reached.as_ref().unwrap_or(&base_ty));
-
-        if let Some(result) = self.check_registry_method_call(call, &base_ty) {
-            return result;
-        }
-
-        if Self::is_borrowed_list_copy_call(call, &base_ty)
-            && let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = base_ty
-        {
-            return *inner;
-        }
-        let base_ty = reached.unwrap_or(base_ty);
-
-        if let Some(result) = self.resolve_source_method_before_arguments(call, &base_ty, receiver_surface) {
+        if let Some(result) = self.resolve_source_method_before_arguments(call, base_ty, receiver_surface) {
             return result;
         }
 
         // ---- Arguments and native method resolution ----
-        let argument_context = self.prepare_method_argument_context(call, &base_ty);
-        let arg_types = self.check_method_argument_types(call, &base_ty, &argument_context);
+        let argument_context = self.prepare_method_argument_context(call, base_ty);
+        let arg_types = self.check_method_argument_types(call, base_ty, &argument_context);
         let MethodArgumentContext {
             rust_receiver_path,
             enum_variant_construction,
@@ -782,7 +789,7 @@ impl TypeChecker {
             ..
         } = argument_context;
 
-        if let Some(result) = self.check_receiver_protocol_call(call, &base_ty, &arg_types) {
+        if let Some(result) = self.check_receiver_protocol_call(call, base_ty, &arg_types) {
             return result;
         }
 
@@ -790,19 +797,19 @@ impl TypeChecker {
             return result;
         }
 
-        if let Some(ret) = self.check_numeric_helper_method(call, &base_ty, &arg_types) {
+        if let Some(ret) = self.check_numeric_helper_method(call, base_ty, &arg_types) {
             return ret;
         }
         // ---- Declared and builtin members ----
-        if let Some(result) = self.check_trait_self_method_call(call, &base_ty, &arg_types) {
+        if let Some(result) = self.check_trait_self_method_call(call, base_ty, &arg_types) {
             return result;
         }
-        if let Some(result) = self.check_nominal_reflection_method_call(call, &base_ty) {
+        if let Some(result) = self.check_nominal_reflection_method_call(call, base_ty) {
             return result;
         }
         if let Some(result) = self.check_enum_method_call(
             call,
-            &base_ty,
+            base_ty,
             &arg_types,
             enum_variant_construction,
             enum_variant_parameters,
@@ -810,22 +817,22 @@ impl TypeChecker {
             return result;
         }
 
-        if let Some(ret) = self.clone_builtin_value(&base_ty, method, type_args, args, span) {
+        if let Some(ret) = self.clone_builtin_value(base_ty, method, type_args, args, span) {
             return ret;
         }
-        if let Some(result) = self.check_builtin_receiver_method_call(call, &base_ty, &arg_types) {
+        if let Some(result) = self.check_builtin_receiver_method_call(call, base_ty, &arg_types) {
             return result;
         }
 
-        if let Some(ret) = self.check_reference_or_union_clone(call, &base_ty, &arg_types) {
+        if let Some(ret) = self.check_reference_or_union_clone(call, base_ty, &arg_types) {
             return ret;
         }
 
-        if let Some(result) = self.resolve_receiver_trait_method(call, &base_ty, receiver_surface, &arg_types) {
+        if let Some(result) = self.resolve_receiver_trait_method(call, base_ty, receiver_surface, &arg_types) {
             return result;
         }
 
-        self.check_nominal_receiver_method(call, &base_ty, receiver_surface, &arg_types)
+        self.check_nominal_receiver_method(call, base_ty, receiver_surface, &arg_types)
     }
 
     /// Query source method parameters for an expression-only bracket operand that cannot enter type argument binding.
@@ -891,15 +898,22 @@ impl TypeChecker {
     }
 }
 
-/// The builtin list, dict or set a shared or exclusive borrow names, for its methods.
-fn builtin_collection_through_borrow(base_ty: &ResolvedType) -> Option<ResolvedType> {
+/// Reach a builtin collection or a shared text or bytes receiver through its borrow (RFC 164).
+/// Only an admitted Incan method uses the value's surface. Other names keep the native receiver for lookup.
+fn builtin_receiver_through_borrow(base_ty: &ResolvedType) -> Option<&ResolvedType> {
     let (ResolvedType::Ref(inner) | ResolvedType::RefMut(inner)) = base_ty else {
         return None;
     };
-    matches!(inner.as_ref(), ResolvedType::Generic(name, _)
-    if matches!(
-        collection_type_id(name.as_str()),
-        Some(CollectionTypeId::List | CollectionTypeId::Dict | CollectionTypeId::Set)
-    ))
-    .then(|| inner.as_ref().clone())
+    match inner.as_ref() {
+        ResolvedType::Generic(name, _)
+            if matches!(
+                collection_type_id(name.as_str()),
+                Some(CollectionTypeId::List | CollectionTypeId::Dict | CollectionTypeId::Set)
+            ) =>
+        {
+            Some(inner)
+        }
+        ResolvedType::Str | ResolvedType::Bytes if matches!(base_ty, ResolvedType::Ref(_)) => Some(inner),
+        _ => None,
+    }
 }

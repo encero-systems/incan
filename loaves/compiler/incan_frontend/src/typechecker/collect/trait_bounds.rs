@@ -407,7 +407,7 @@ impl TypeChecker {
         if self.symbols.lookup(name).is_some() {
             return;
         }
-        self.symbols.define_import_binding(
+        self.symbols.define_implicit_import_binding(
             Symbol {
                 name: name.to_string(),
                 kind: SymbolKind::Trait(info),

@@ -23,11 +23,30 @@ def inspect(value: Borrowed[str]) -> int:
     return len(message)
 
 
+def unexpected_payload(label: str) -> str:
+    """Make evaluation of a pattern failure message visible on stdout."""
+    println("pattern assertion evaluated its message")
+    return f"missing value in {label}"
+
+
+def present(value: Option[str], label: str) -> str:
+    """Keep the bound payload while skipping the message call."""
+    assert value is Some(payload), unexpected_payload(label)
+    return payload
+
+
+def absent(value: Option[int], label: str) -> None:
+    """Interpolate the label only on failure."""
+    assert value is None, f"unexpected value in {label}"
+
+
 pub def main() -> None:
     mut calls = 0
     text = "payload"
     println(inspect(text))
     assert width(text, calls) == 7
+    assert present(Some("value"), text) == "value"
+    absent(None, text)
     assert calls == 0
     assert text == "payload"
     println("lazy assertion passed")

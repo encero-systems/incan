@@ -25,6 +25,7 @@ mod completed_codegen;
 mod development_allocator;
 mod external_verification;
 mod library_verification;
+mod native_frames;
 mod native_object_products;
 mod rustc_queries;
 pub(crate) mod stable_link;
@@ -97,6 +98,8 @@ struct Callbacks {
     partition: bool,
     /// Record-backed definitions and tracked inputs transferred to the compiler thread at session creation.
     reader: Option<Arc<PlanReader>>,
+    /// The optional Plan census collected while the executable frames are still available.
+    plan_census: Result<Option<crate::native_plan_report::PlanCensus>, String>,
     external_verification: external_verification::VerifiedExternals,
 }
 
@@ -107,8 +110,8 @@ struct Callbacks {
 /// is used: the unstable features and toolchain libraries a unit uses are the ones its description declares (`access`).
 /// `INCAN_DIRECT_VALIDATION_REPORT` optionally records each function's first preflight refusal before normal
 /// validation. A library supplies its already checked public facades as compact aliases of canonical native items,
-/// without retaining its frontend manifest. Development executables retain debug information for edit-time
-/// diagnostics; release executables omit it, while libraries retain metadata for their downstream consumers.
+/// without retaining its frontend manifest. Debug-profile executables and libraries retain debug information for
+/// edit-time diagnostics; release units omit it, as every release executable strips the debug information it links.
 /// A development store derives shared carriers from those same native identities and records loader witnesses;
 /// ordinary builds and release compilation do not select that policy.
 /// `overflow_checks` is the unit profile's integer overflow policy, the one the lowering already applied to the plan;
@@ -164,8 +167,7 @@ pub fn compile(
     // ---- Fresh rustc session and planned MIR ----
     let _capture =
         crate::spans::captured_source_scope(captured_sources, captured_texts).map_err(DriverError::Invocation)?;
-    let reader =
-        PlanReader::new(Arc::new(plan), plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
+    let reader = PlanReader::new(plan, plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
     reader.write_fingerprint_report()?;
     *FAILURE.lock().map_err(|_| DriverError::State)? = None;
     let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
@@ -212,6 +214,7 @@ pub fn compile(
         completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
         partition: kind == UnitKind::Program,
         reader: Some(Arc::new(reader)),
+        plan_census: Ok(None),
         external_verification: std::mem::take(&mut *compilation),
     };
     let compiled = run_plan_compiler(&args, &mut callbacks);
@@ -540,7 +543,7 @@ fn compilation_arguments(
 ) -> Vec<String> {
     let overflow = if overflow_checks { "yes" } else { "no" };
     let optimization = optimization_level(overflow_checks);
-    let debuginfo = debuginfo(kind, overflow_checks);
+    let debuginfo = debuginfo(overflow_checks);
     let mut args = vec![
         "incan-rustc-driver".into(),
         "--sysroot".into(),
@@ -588,14 +591,10 @@ fn optimization_level(overflow_checks: bool) -> &'static str {
     if overflow_checks { "0" } else { "3" }
 }
 
-/// Select full debug metadata for libraries and development executables, but omit metadata stripped from release
-/// executables.
-fn debuginfo(kind: UnitKind, overflow_checks: bool) -> &'static str {
-    if kind == UnitKind::Library || overflow_checks {
-        "2"
-    } else {
-        "0"
-    }
+/// Select full debug metadata for the debug profile and none for the release profile. A release library's debug
+/// metadata reaches only release executables, which strip it, so emitting it only makes LLVM carry it.
+fn debuginfo(overflow_checks: bool) -> &'static str {
+    if overflow_checks { "2" } else { "0" }
 }
 
 /// The unstable features a unit's description declares, each a Rust identifier the crate root enables.
@@ -1243,13 +1242,11 @@ pub def owned(limit: int) -> bool:
         Ok(())
     }
 
-    /// Release executables omit debug metadata while development executables and libraries retain it.
+    /// Debug-profile units retain debug metadata; release units, libraries included, emit none.
     #[test]
-    fn debug_metadata_follows_unit_contract() {
-        assert_eq!(debuginfo(UnitKind::Program, false), "0");
-        assert_eq!(debuginfo(UnitKind::Test, false), "0");
-        assert_eq!(debuginfo(UnitKind::Program, true), "2");
-        assert_eq!(debuginfo(UnitKind::Library, false), "2");
+    fn debug_metadata_follows_unit_profile() {
+        assert_eq!(debuginfo(true), "2");
+        assert_eq!(debuginfo(false), "0");
     }
 
     /// Only Apple targets split a development executable's debug information: elsewhere the split names would make a

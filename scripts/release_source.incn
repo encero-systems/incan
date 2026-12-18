@@ -30,7 +30,7 @@ from release_support import append_timing, digest, seed_toolchain_directory
 from registry_checksums import PreparedRegistrySupply, read_registry_supply, seed_registry_pins
 from registry_pin_transition import RegistryPinTransition, prepare_registry_transition
 from release_registry_index import RegistryIndex
-from release_reference import seed_conductor_bakery
+from release_reference import SEED_BRIDGE_SOURCE, SEED_TOOL_SOURCE, seed_conductor_bakery
 from release_registry_supply import refresh_registry_pins
 from release_helpers import (
     SEED_GENERATION_SOURCES,
@@ -68,8 +68,6 @@ const SEED_ROW_BLOBS_WITH_ENTRY_VERIFICATION: FrozenList[str] = [
     "57239d8f2e7e6abd83c3c8ed5b2e7c47c6c8c4ac", "35b42a2864d4c11b76ab03efcdf7876c40072bc2",
     "4db20dca287cb21e8b5eae59606db5e7dc8d6bf3", "eea255210422c60d32935990c55cd20456efc44c",
 ]
-pub const SEED_BRIDGE_SOURCE: str = "seed-bridge-source"
-pub const SEED_TOOL_SOURCE: str = "seed-tool-source"
 
 
 pub def prepare_candidate_home(run: ReleaseRun) -> Result[tuple[PreparedRegistrySupply, RegistryPinTransition], str]:
@@ -396,16 +394,3 @@ def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
     io_result(download.remove_tree())?
     io_result(unpacked.remove_tree())?
     return Ok(destination.joinpath("bin/clang"))
-
-
-pub def generated_source_targets(run: ReleaseRun) -> list[Path]:
-    """Name release-produced source and target roots whose binaries have already moved to the lane, home, or bundle."""
-    return [
-        run.paths.output.joinpath(SEED_BRIDGE_SOURCE),
-        run.paths.output.joinpath(SEED_TOOL_SOURCE),
-        run.paths.source.joinpath("workspaces/oven/target"),
-        run.paths.source.joinpath("workspaces/contracts/target"),
-        run.paths.source.joinpath("loaves/toolchain/incan-lsp/target"),
-        run.paths.source.joinpath("loaves/toolchain/incan-rustc-driver/target"),
-        run.paths.source.joinpath("loaves/compiler/incan_native_runtime/target"),
-    ]

@@ -2,10 +2,12 @@
 
 use super::{LoafIndex, LoafIndexError, LoafNamespace};
 use crate::rust_abi_cache::{
-    LibraryDeclarationKey, NativeDeclaration, NativeLookup, RustAbiCache, RustPublicRoot, RustTypeIdentity,
-    select_rust_type, type_paths,
+    CheckedImplementations, LibraryDeclarationKey, NativeDeclaration, NativeLookup, RustAbiCache, RustPublicRoot,
+    RustSignatureView, RustTypeIdentity, select_rust_type, type_paths,
 };
+use incan_lang::interop::metadata::rust_lookup_is_frozen;
 use incan_lang::interop::{RustItemKind, RustItemMetadata, rust_thread_safety_key};
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -53,8 +55,22 @@ pub(super) struct ResolvedRustFact {
 pub(super) struct ResolvedRustItems {
     /// Direct lookups use the unit's provider order and project names for its native bindings.
     pub(super) projected: HashMap<String, ResolvedRustFact>,
+    /// Implementation rows shared by the direct metadata projections of this unit.
+    implementations: CheckedImplementations,
     /// An explicit re-export keeps its producer's spelling. The selected Loaf key and path jointly name the item.
     reexports: HashMap<String, HashMap<String, Arc<RustItemMetadata>>>,
+}
+
+/// Return only a changed spelling, which lets the metadata reader keep its original text otherwise.
+fn projected_rust_type<'a>(
+    path: &'a str,
+    identity: RustTypeIdentity,
+    roots: impl Iterator<Item = (&'a str, &'a RustPublicRoot)>,
+) -> Option<String> {
+    match select_rust_type(path, identity, roots)? {
+        std::borrow::Cow::Owned(path) => Some(path),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
 }
 
 impl LoafIndex {
@@ -171,10 +187,7 @@ impl LoafIndex {
 
     /// Find a public name of the exact native definition without changing its declaration identity.
     pub fn select_rust_type(&self, path: &str, identity: RustTypeIdentity) -> Option<String> {
-        select_rust_type(path, identity, self.rust_public_roots()).and_then(|path| match path {
-            std::borrow::Cow::Owned(path) => Some(path),
-            std::borrow::Cow::Borrowed(_) => None,
-        })
+        projected_rust_type(path, identity, self.rust_public_roots())
     }
 
     /// An already projected default can enter explicit storage only through roots this unit can link.
@@ -199,25 +212,42 @@ impl LoafIndex {
                             observe(path, id);
                             None
                         },
-                        false,
+                        RustSignatureView::Metadata,
                     )
                     .map(|lookup| lookup.map(|_| ()))
             },
         );
     }
 
-    /// Read the winning checker projection and its defining signature for record publication.
-    pub fn rust_abi_record(&self, path: &str) -> Option<NativeLookup> {
-        self.resolve_rust_fact(
-            path,
-            |item| NativeLookup::from(item.clone()),
-            |cache, path| cache.get_with_type_projection(path, |path, id| self.select_rust_type(path, id), true),
-        )
+    /// Read the winning checker projections and defining signatures for one publication. The batch shares the
+    /// exact unit's public root inventory, opened when its first projected type needs a route.
+    pub fn rust_abi_records<'a>(
+        &'a self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> impl Iterator<Item = (&'a str, Option<NativeLookup>)> {
+        let roots = OnceCell::new();
+        paths.into_iter().map(move |path| {
+            let item = self.resolve_rust_fact(
+                path,
+                |item| NativeLookup::from(item.clone()),
+                |cache, path| {
+                    cache.get_with_type_projection(
+                        path,
+                        |name, id| {
+                            let roots = roots.get_or_init(|| self.rust_public_roots().collect::<Vec<_>>());
+                            projected_rust_type(name, id, roots.iter().copied())
+                        },
+                        RustSignatureView::Publication,
+                    )
+                },
+            );
+            (path, item)
+        })
     }
 
     /// Name the same selected Rust definition without rehydrating whole checker items after checking releases them.
     pub fn rust_declaration_identity(&self, path: &str) -> Option<(String, LibraryDeclarationKey)> {
-        self.resolve_rust_fact(path, |_| None, RustAbiCache::declaration_identity)?
+        self.resolve_rust_fact(path, |_| None, |cache, path| cache.declaration_identity(path))?
     }
 
     /// Report a checker's read while the winning metadata and declaration share the resolution memo entry.
@@ -246,22 +276,31 @@ impl LoafIndex {
 
     /// Keep a found declaration and metadata together, rather than trying to infer the source of a memo hit.
     fn rust_abi_fact<T>(&self, path: &str, project: impl FnOnce(&ResolvedRustFact) -> T) -> Option<T> {
-        if let Some(resolved) = self.resolved_rust_items.lock().ok()?.projected.get(path) {
+        let mut items = self.resolved_rust_items.lock().ok()?;
+        if let Some(resolved) = items.projected.get(path) {
             return Some(project(resolved));
         }
         let lookup = self.resolve_rust_fact(
             path,
             |item| NativeLookup::from(item.clone()),
-            |cache, path| cache.get_with_type_projection(path, |path, id| self.select_rust_type(path, id), false),
+            |cache, path| {
+                if !cache.contains(path) {
+                    return Ok(None);
+                }
+                let templates = items.implementations.for_reader(cache);
+                cache.get_with_type_projection(
+                    path,
+                    |path, id| self.select_rust_type(path, id),
+                    RustSignatureView::Checking(templates),
+                )
+            },
         )?;
         let resolved = ResolvedRustFact {
             item: Arc::new(lookup.item),
             declaration: lookup.declaration.map(Arc::new),
         };
         let result = project(&resolved);
-        if let Ok(mut items) = self.resolved_rust_items.lock() {
-            items.projected.insert(path.to_owned(), resolved);
-        }
+        items.projected.insert(path.to_owned(), resolved);
         Some(result)
     }
 
@@ -271,6 +310,54 @@ impl LoafIndex {
         self.rust_fact_cache
             .iter()
             .flat_map(|cache| cache.thread_safety_paths())
+    }
+
+    /// Retain the native storage selected by public Rust type re-exports, including any parts already supplied by a
+    /// linked cache. Consumers of the Loaf may use those types without declaring the native crate themselves.
+    pub fn reexported_thread_safety_paths<'a>(
+        &self,
+        public_paths: impl IntoIterator<Item = &'a str>,
+        visited: &mut BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut pending = BTreeSet::new();
+        for path in public_paths.into_iter().filter(|path| !rust_lookup_is_frozen(path)) {
+            let Some(item) = self.rust_abi_item(path) else {
+                continue;
+            };
+            if let RustItemKind::Type(info) = &item.kind {
+                if let Some(target) = &info.alias_target {
+                    pending.extend(type_paths(target).map(|(_, path)| path.to_owned()));
+                } else {
+                    pending.insert(item.definition_path.as_deref().unwrap_or(path).to_owned());
+                }
+            }
+        }
+        let mut selected = BTreeSet::new();
+        while let Some(path) = pending.pop_first() {
+            if rust_lookup_is_frozen(&path) || !visited.insert(path.clone()) {
+                continue;
+            }
+            let selector = rust_thread_safety_key(&path);
+            let Some(record) = self.rust_abi_item(&selector) else {
+                continue;
+            };
+            let RustItemKind::ThreadSafety(storage) = &record.kind else {
+                continue;
+            };
+            selected.insert(selector);
+            let predicates = storage
+                .implementations
+                .iter()
+                .flat_map(|implementation| implementation.template.bounds.iter().map(|bound| &bound.self_type));
+            let types = storage
+                .parts
+                .iter()
+                .flatten()
+                .chain(storage.type_param_defaults.iter().flatten())
+                .chain(predicates);
+            pending.extend(types.flat_map(|display| type_paths(display).map(|(_, path)| path.to_owned())));
+        }
+        selected
     }
 
     /// Name the dependency Loaves' published Rust selectors, including those reached through an Incan interface.

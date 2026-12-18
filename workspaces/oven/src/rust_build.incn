@@ -22,6 +22,7 @@ from git_store import GitStore
 from intake import ManifestReader
 from local_admission import unselected_reads
 from loaf_local_graph import LocalFacet
+from preparation_evidence import PreparationEvidence
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
 from rust_activation import ActivationPurpose, DependencyDomain
 from target_link import ShippedHostUnit, cross_link, shipped_host_units
@@ -140,10 +141,11 @@ pub model RustBuild:
     # The Incan unit orchestrator supplies its compiler without a reverse module dependency.
     pub incan_compiler: Option[
         (str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[str], Toolchain, str,
-         ManifestReader, bool, Option[bool]) -> Result[PreparedUnitCompletion, str]
+         ManifestReader, bool, Option[bool], Option[PreparationEvidence]) -> Result[PreparedUnitCompletion, str]
     ] = None
     # A requested Records proof collects successful provider work in this preparation only.
     pub provider_body_work: Option[ProviderBodyWork] = None
+    pub preparation: Option[PreparationEvidence] = None
     # The toolchain's own search directories. An Incan provider's native closure leaves them to the search index, so a
     # Rust facet, which rustc links directly, searches them beside the registry's.
     pub toolchain_search: list[str] = []
@@ -152,6 +154,8 @@ pub model RustBuild:
     pub compiler: str = ""
     # All provider callbacks share the preparation's exact source readings.
     pub manifests: ManifestReader = ManifestReader()
+    # Executing Rust facet tests in the verifier's checkout can reference immutable Bakery inputs.
+    pub private_rust_test_views: bool = false
     # Native Rust artifacts depend on the actual rustc, independently of installed Incan providers.
     pub native_compiler: str = ""
     # One name index retains ambiguity in the selected installed artifact generation.

@@ -40,7 +40,7 @@ pub fn encode_namespace_plan_roster(
         .iter_mut()
         .map(|body| {
             (
-                std::mem::take(&mut body.block.stmts),
+                body.take_statement_block(),
                 std::mem::take(&mut body.panic_facts),
                 std::mem::take(&mut body.scopes),
             )
@@ -59,8 +59,8 @@ pub fn encode_namespace_plan_roster(
     for (default, statements) in ordinary_defaults_mut(module).zip(default_statements) {
         default.stmts = statements;
     }
-    for (body, (statements, panics, lexical_scopes)) in module.bodies.iter_mut().zip(bodies) {
-        body.block.stmts = statements;
+    for (body, (block, panics, lexical_scopes)) in module.bodies.iter_mut().zip(bodies) {
+        body.block = block;
         body.panic_facts = panics;
         body.scopes = lexical_scopes;
     }
@@ -119,7 +119,7 @@ fn compact_frame_scopes(module: &BodyIrModule, facts: &[NominalFrameFacts]) -> V
             if let Ok(index) = facts.binary_search_by(|fact| fact.owner.as_str().cmp(body.direct_call_id.path())) {
                 retain_fact_bindings(&facts[index], retain);
             }
-            Arc::new(selected)
+            incan_semantics_core::body_ir::IdentityScope::share(selected)
         })
         .collect()
 }
@@ -169,7 +169,7 @@ fn compact_layout_scopes(module: &BodyIrModule) -> Vec<SharedIdentities> {
                 retain_type_bindings(&adapter.receiver_type, bindings, &mut selected);
             }
         }
-        Arc::new(selected)
+        incan_semantics_core::body_ir::IdentityScope::share(selected)
     });
     let enums = module.enum_declarations.iter().map(|declaration| {
         let bindings = &declaration.named_type_identities;
@@ -182,12 +182,12 @@ fn compact_layout_scopes(module: &BodyIrModule) -> Vec<SharedIdentities> {
         {
             retain_type_bindings(ty, bindings, &mut selected);
         }
-        Arc::new(selected)
+        incan_semantics_core::body_ir::IdentityScope::share(selected)
     });
     let aliases = module.type_alias_declarations.iter().map(|declaration| {
         let mut selected = BTreeMap::new();
         retain_type_bindings(&declaration.ty, &declaration.named_type_identities, &mut selected);
-        Arc::new(selected)
+        incan_semantics_core::body_ir::IdentityScope::share(selected)
     });
     models.chain(enums).chain(aliases).collect()
 }

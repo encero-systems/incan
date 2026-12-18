@@ -29,6 +29,13 @@ pub def main() -> None:
     messages: Result[int, list[str]] = Err(["wire", "bad"])
     println(show(messages.map_err(describe_messages)))
     immediate_capture_controls()
+    assert decode(b"good", "input") == Ok("good")
+    assert decode(b"\xff", "input") == Err("input: invalid UTF-8")
+
+
+def decode(data: bytes, source: str) -> Result[str, str]:
+    """Translate the decoder's validation error using context from the caller."""
+    return data.decode("utf-8", "strict").map_err((error) => f"{source}: invalid UTF-8")
 
 
 def describe_messages(messages: list[str]) -> str:

@@ -161,17 +161,20 @@ fn diagnostics_spell_native_references_as_borrowed() -> Result<(), Box<dyn std::
 
 /// `demo::CopyNumber`: a Rust `Copy` struct whose `Clone` is observable, with a by-value `into_value(self)`.
 fn copy_facts() -> BTreeMap<String, RustItemMetadata> {
-    let implemented = |path: &str| incan_lang::interop::RustImplementedTrait {
-        definition: None,
-        predicate_evidence: None,
-        path: path.into(),
-        mutable_reference: false,
-        self_type: "demo::CopyNumber".into(),
-        type_params: Vec::new(),
-        const_params: Vec::new(),
-        type_arguments: Vec::new(),
-        bounds: Vec::new(),
-        associated_type_bindings: Vec::new(),
+    let implemented = |path: &str| {
+        incan_lang::interop::RustImplTemplate {
+            definition: None,
+            predicate_evidence: None,
+            path: path.into(),
+            mutable_reference: false,
+            self_type: "demo::CopyNumber".into(),
+            type_params: Vec::new(),
+            const_params: Vec::new(),
+            type_arguments: Vec::new(),
+            bounds: Vec::new(),
+            associated_type_bindings: Vec::new(),
+        }
+        .into()
     };
     let into_value = incan_lang::interop::RustMethodSig {
         name: "into_value".into(),

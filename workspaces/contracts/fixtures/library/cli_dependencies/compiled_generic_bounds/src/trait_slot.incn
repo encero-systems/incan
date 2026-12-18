@@ -3,6 +3,12 @@
 from pub::bounds import Item, Labeled, NumberSource, Reconstruct, ValueWalker, WalkValue
 
 
+model LocalLabel with Labeled:
+    def text(self) -> str:
+        """Provide the required label for the consumer adopter."""
+        return "local"
+
+
 model WalkLeaf with WalkValue:
     """Return one consumer-owned leaf observation."""
 
@@ -61,7 +67,9 @@ def replace[T with Labeled](mut value: T) -> str:
 
 
 pub def run_trait_slot() -> None:
-    """Execute the default with a receiver implemented in the library."""
+    """Execute provider-owned defaults for both provider and consumer adopters."""
+    assert LocalLabel.metadata() == 42
+    assert Item.metadata() == 42
     mut item = Item(value="linked")
     println(display(item))
     println(replace(item))

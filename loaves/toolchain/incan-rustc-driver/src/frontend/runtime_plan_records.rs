@@ -86,7 +86,7 @@ impl RuntimePlanRecords {
                 dependency_diagnostics: &program.dependencies.diagnostics,
             };
             let planning = complete_recorded_runtime_plan(preserved, &inputs).map_err(|error| {
-                options.receipt.deterministic();
+                options.receipt.lowering(&error);
                 super::checked_program::executable_diagnostics::lowering_refusal(error, program, options.loaves)
             })?;
             let UnitAttempt::NeedsRuntime(next, live) = planning else {

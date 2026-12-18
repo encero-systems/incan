@@ -11,7 +11,7 @@ from run import Outcome
 # What an expected output line writes for a duration the run prints in seconds, such as the native test harness's
 # `finished in 0.00s`.
 const DURATION: str = "<duration>"
-# What an expected output line writes for the release version a run prints, such as `0.6.0-dev.15`, so a case holds
+# What an expected output line writes for the release version a run prints, such as `0.6.0-dev.16`, so a case holds
 # for the seed of a release as well as for its candidate.
 const VERSION: str = "<version>"
 # What either stream shows for the case's own project directory.
@@ -134,6 +134,17 @@ def stderr_and_exit(header: Header, outcome: Outcome) -> list[str]:
     return failures
 
 
+pub def expected_prerequisite_refusal(header: Header, diagnostic: str, project: Path) -> bool:
+    """Require an authored stderr expectation and exit one for a failed dependency without a source certificate."""
+    expected = (
+        header.items("expect-stderr") + header.items("expect-stderr-contains") + header.items("expect-stderr-once")
+    )
+    if header.expected_exit() != 1 or len([line for line in expected if line.strip() != ""]) == 0:
+        return false
+    outcome = located(Outcome(stdout="", stderr=diagnostic, code=Some(1)), project)
+    return len(stderr_and_exit(header, outcome)) == 0
+
+
 def described(header: Header, outcome: Outcome) -> list[str]:
     """A unit description whose dependencies, standard packages and active features are what the header declares."""
     mut failures = stderr_and_exit(header, outcome)
@@ -224,7 +235,7 @@ def line_matches(expected: str, actual: str) -> bool:
     """
     Whether a printed line is the expected one. An expected line may hold one placeholder and matches a line with the
     same text around it: `<duration>` stands for a number of seconds such as `0.00s`, and `<version>` for a release
-    version such as `0.6.0-dev.15`.
+    version such as `0.6.0-dev.16`.
     """
     for placeholder in [DURATION, VERSION]:
         parts = expected.split(placeholder)

@@ -1,0 +1,10 @@
+# behavior: a zero-byte library entry builds when selected by its file or its enclosing Loaf
+# cli-commands:
+#   build src/lib.incn
+#   build .
+# expect-stdout:
+# expect-stderr:
+
+def main() -> None:
+    """Provide the contract header in a separate source file."""
+    pass

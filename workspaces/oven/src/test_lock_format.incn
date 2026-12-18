@@ -382,6 +382,35 @@ pub def test_a_changed_static_archive_is_refused_by_a_locked_build() -> Result[N
     return Ok(None)
 
 
+pub def test_a_selected_clove_compile_predicate_is_locked() -> Result[None, str]:
+    """Lock the selected Clove compile entries and refuse a locked change to that selection (#4582)."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("app")
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("src/main.incn"), "def main() -> None:\n    println(\"app\")\n")?
+    target = target_triple()
+    vendor = target.split("-")[1]
+    predicate = f'cfg(target_vendor = "{vendor}")'
+    mut manifest = '[project]\nname = "app"\nversion = "0.1.0"\n\n[c]\nlibrary = "app"\n'
+    manifest += 'public-headers = ["shim.h"]\n\n[[c.compile]]\nsources = ["shim.c"]\n'
+    manifest += f"target = '{predicate}'\n\n[[c.compile]]\nsources = [\"other.c\"]\ntarget = 'cfg(any())'\n"
+    path = root.joinpath("loaf.toml")
+    write(path, manifest)?
+    write(root.joinpath("shim.h"), "int shim(void);\n")?
+    write(root.joinpath("shim.c"), "int shim(void) { return 1; }\n")?
+    write(root.joinpath("other.c"), "int shim(void) { return 2; }\n")?
+    _ = lock_project(LockCommand(path=root.0))?
+    locked = read_lock(root.joinpath("oven.lock"))?
+    assert locked.loaves[0].features[0].target == target
+    assert locked.loaves[0].features[0].predicates == [predicate], "the selected compile predicate was omitted"
+    _ = ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true)?
+    write(path, manifest.replace(predicate, "cfg(any())"))?
+    match ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true):
+        Ok(_) => return Err("locked mode accepted a different set of Clove compile entries")
+        Err(message) => assert "would change" in message, message
+    return Ok(None)
+
+
 pub def test_a_loaf_name_with_a_capital_letter_is_refused_not_folded() -> Result[None, str]:
     """
     RFC 125: a Loaf name has no capital letter, and Oven refuses one rather than fold its case. A lock whose graph

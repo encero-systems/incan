@@ -8,6 +8,10 @@ use super::{
     CheckedOwnerDependencyRead, CheckedOwnerRecordOutput, GraphBodyRecord, GraphBodyRecords,
     checked_graph_record_outputs, checked_owner_record_outputs, stable_dependency_contexts,
 };
+use crate::api_metadata::{
+    CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
+    collect_checked_api_metadata,
+};
 use crate::library_exports::collect_checked_public_exports;
 use crate::library_manifest::LibraryManifest;
 use crate::loaf_index::LoafIndex;
@@ -63,7 +67,7 @@ fn provider_index(source: &str) -> Result<(Arc<LoafIndex>, tempfile::TempDir), B
     Ok((loaves, directory))
 }
 
-/// Capture checked provider identities before serializing the public exports for import.
+/// Publish the provider's checked declarations and install record so consumers can resolve canonical trait layouts.
 fn provider_index_with_identities(
     source: &str,
 ) -> Result<
@@ -74,10 +78,12 @@ fn provider_index_with_identities(
     ),
     Box<dyn std::error::Error>,
 > {
+    let package = "provider";
     let provider = program(source)?;
+    let module_path = vec!["lib".into()];
     let mut checker = TypeChecker::new();
-    checker.set_current_package_identity(Some("provider".into()));
-    checker.set_current_module_path(Some(vec!["lib".into()]));
+    checker.set_current_package_identity(Some(package.into()));
+    checker.set_current_module_path(Some(module_path.clone()));
     checker
         .check_test_program(&provider)
         .map_err(|errors| format!("{errors:?}"))?;
@@ -93,11 +99,25 @@ fn provider_index_with_identities(
                 .cloned()
         })
         .collect();
-    let manifest = LibraryManifest::from_checked_exports("provider", "0.1.0", &exports);
+    let mut manifest = LibraryManifest::from_checked_exports(package, "0.1.0", &exports);
+    manifest.contract_metadata.api = Some(CheckedApiMetadataPackage {
+        schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
+        package: Some(CheckedApiPackageIdentity {
+            name: manifest.name.clone(),
+            version: Some(manifest.version.clone()),
+        }),
+        modules: vec![collect_checked_api_metadata(&provider, &checker, module_path)],
+        public_namespaces: Vec::new(),
+    });
+    let record = checker.loaf_install_record(package, &manifest);
+    let install = manifest.prepare_install_record(&record, false)?;
+    let header = manifest.publication_header()?;
     let directory = tempfile::tempdir()?;
-    manifest.write_checked_interface(&directory.path().join("provider.incnlib"))?;
-    let entry = LoafIndex::dependency("provider", "provider", directory.path())?;
-    Ok((Arc::new(LoafIndex::new([entry])?), directory, identities))
+    let path = directory.path().join("provider.incnlib");
+    manifest.write_test_loaf_facts(&path.with_extension("incnfacts"), &header, Some(install))?;
+    std::fs::write(path, header)?;
+    let loaves = LoafIndex::deferred([(package.into(), package.into(), directory.path().to_path_buf(), false)])?;
+    Ok((Arc::new(loaves), directory, identities))
 }
 
 /// A program owner that calls an editable dependency publishes itself and the exact declaration record it read.
@@ -258,12 +278,11 @@ fn public_generic_trait_methods_keep_their_declaring_trait() -> Result<(), Box<d
     Ok(())
 }
 
-/// An editable sibling enum variant keeps the provider enum as its stable owner, even when another top-level
-/// declaration has the variant's spelling.
+/// Editable sibling members keep their declaring owner when a local trait or another sibling shares its spelling.
 #[test]
 fn sibling_nominal_member_stable_dependency_identity_keeps_owner() -> Result<(), Box<dyn std::error::Error>> {
     let provider = program(
-        "pub model Cancelled:\n    reason: str\n\npub model First:\n    pub transaction: str\n\npub model Second:\n    pub transaction: str\n\npub enum CompletionStatus:\n    Success\n    Failed\n    Cancelled\n",
+        "pub model Cancelled:\n    reason: str\n\npub model First:\n    pub transaction: str\n\npub model Second:\n    pub transaction: str\n\npub enum CompletionStatus:\n    Success\n    Failed\n    Cancelled\n\npub trait Greeting:\n    def message(self) -> str:\n        return \"provider\"\n",
     )?;
     let module_path = vec!["engine_messages".into()];
     let mut provider_checker = TypeChecker::new();
@@ -283,7 +302,31 @@ fn sibling_nominal_member_stable_dependency_identity_keeps_owner() -> Result<(),
         .ok_or("provider namespace was not publishable")?;
 
     let consumer = program(
-        "from engine_messages import CompletionStatus, First, Second\n\ndef selected() -> CompletionStatus:\n    return CompletionStatus.Failed\n\ndef cancelled() -> CompletionStatus:\n    return CompletionStatus.Cancelled\n\ndef first(value: First) -> str:\n    return value.transaction\n\ndef second(value: Second) -> str:\n    return value.transaction\n",
+        r#"from engine_messages import CompletionStatus, First, Second
+import engine_messages as protocol
+
+trait Greeting:
+    def message(self) -> str:
+        return "local"
+
+model Adopter with protocol.Greeting:
+    amount: int
+
+def selected() -> CompletionStatus:
+    return CompletionStatus.Failed
+
+def cancelled() -> CompletionStatus:
+    return CompletionStatus.Cancelled
+
+def first(value: First) -> str:
+    return value.transaction
+
+def second(value: Second) -> str:
+    return value.transaction
+
+def greeting(value: Adopter) -> str:
+    return value.message()
+"#,
     )?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
@@ -333,6 +376,17 @@ fn sibling_nominal_member_stable_dependency_identity_keeps_owner() -> Result<(),
     );
     let facts = checker.type_info().semantic_fact_store(&["main".into()]);
     let contexts = stable_dependency_contexts(&facts);
+    let (member, context) = contexts
+        .iter()
+        .find(|(identity, _)| identity.declaration_name == "message")
+        .ok_or("missing checked owner for qualified sibling default")?;
+    assert_eq!(
+        checker
+            .stable_dependency_identity_with_context(member, Some(context))
+            .map(|identity| identity.render_compact())
+            .as_deref(),
+        Some("member/method:engine_messages::message#in(trait:engine_messages::Greeting)[0]")
+    );
     let mut field_reads = contexts
         .iter()
         .filter(|(identity, _)| identity.declaration_name == "transaction")

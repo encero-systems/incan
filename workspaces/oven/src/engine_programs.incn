@@ -12,13 +12,13 @@ from bakery_records import Fact
 from bakery_roots import register_root
 from check_pages import check_page_directory, keep_check_pages
 from compiler_body_publication import LoweringDemandWork, PreparedSourceInputs, source_origin
-from compiler_body_values import body_owners_reading
+from compiler_body_values import reached_body_owners
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import SourceProjection
 from compiler_worker import relay_preparation_console
 from compiler_graph_records import (
     EditCutoff, EditReaders, InputReaders, ReceiptProjectionCache,
-    retire_compiler_versions, retire_executable_predecessors, supersede_outputs,
+    retire_compiler_versions, retire_executable_predecessors, select_edit_readers, supersede_outputs,
 )
 from compiler_owner_retirement import retire_stale_readers
 from graph_read_demands import note_graph_demand
@@ -28,7 +28,8 @@ pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
 pub from engine_native_results import restore_program
 from engine_native_results import executable_payload, stored_program
 from engine_program_records import (
-    RestoredProgramSelection, SELECTION_KEY, STANDALONE_PROGRAM_PREFIX, encode_selection, program_key, program_view,
+    RestoredProgramSelection, SELECTION_KEY, STANDALONE_PROGRAM_PREFIX, decode_standalone_index, encode_selection,
+    program_key, program_view,
     selected_program_handle,
 )
 from home import StandardPackage, configured_stdlib, dependency_artifact_dir
@@ -40,7 +41,7 @@ from project_library import planned_program
 from provider_body_work import ProviderBodyTotal, ProviderBodyWork
 from selected_provider_call_shapes import ProviderCallShapeSelection
 from pub::incan_platform.store import (
-    EXPECT_REPAIR, HOME_VIEW, PreparedPayload, Snapshot, SnapshotAdmission, Transaction, begin, commit, put,
+    EXPECT_REPAIR, HOME_VIEW, PreparedPayload, Snapshot, SnapshotAdmission, Transaction, begin, commit, get, put,
 )
 from compile_time_trust import MISSING_TRUST_CODE
 from engine_overlay import OverlayDiagnostic, is_editor_view
@@ -62,13 +63,14 @@ from unit_transport import CompilerSourceCapture
 from callable_products import desugared_by_a_dependency, select_graph_rust_facts
 from compiler_rust_records import bind_program_rust_records, supports_rust_records
 from home_paths import bakery as selected_bakery
-from unit_freshness import Key, descriptor_digest, fingerprint, unit_key, unit_key_and_reach
+from unit_freshness import Key, descriptor_digest, fingerprint, unit_key_and_reach
 from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
 from shared_link import development_link, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.records import RecordKey
 from engine_lowering_evidence import LoweringWork
 from trace_adapter import request_label
 from pub::incan_platform.path_components import names_no_entry
@@ -96,6 +98,28 @@ pub model CheckOutcome:
     # Pages the check wrote for its view, and restored pages the compiler decoded itself.
     pub body_page_writes: int = 0
     pub body_page_decodes: int = 0
+    # The source projections a successful check staged, published with its capture so the next check reuses them.
+    pub projections: Option[CheckProjections] = None
+
+
+pub model GraphReconciliation:
+    """
+    How graph writes a request staged meet the evaluations they leave stale. Writes staged against the shared graph
+    keep the snapshot they were staged from and the direct readers of their changed records; the ordered publication
+    retires those readers against the graph it commits to, after any move. A request-owned view retires them first.
+    """
+
+    pub base: Option[Snapshot] = None
+    pub readers: list[InputReaders] = []
+    pub retired: int = 0
+
+
+pub model CheckProjections:
+    """The source projections a successful check staged, the records they change and how publication reconciles them."""
+
+    pub transaction: Transaction
+    pub changed: list[RecordKey] = []
+    pub reconciliation: GraphReconciliation = GraphReconciliation()
 
 
 model ProgramHome:
@@ -140,10 +164,13 @@ pub def check_program(
     unit_options: str = "",
     record_writer: str = "",
     scheduled_origin: str = "",
+    source_readings: Option[Rc[Dict[str, SourceReading]]] = None,
 ) -> Result[CheckOutcome, str]:
     """
     Describe and check one captured build reach without requesting code generation or a native selection. The check
     restores each unchanged checked body from the request view's records, from pages the view keeps between requests.
+    As a build does, its source ledger, projections and compiler use the bytes its capture read instead of reading them
+    again: the compiler checks them from the directory the capture staged them in.
     """
     epoch = request_epoch(store, revision, captured, "check")?
     if len(epoch.roots) != 1:
@@ -151,7 +178,12 @@ pub def check_program(
     home = program_home(selected_home)?
     mut toolchain = home.toolchain.clone()
     toolchain.console = console
-    asked = requested_unit(Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard)?
+    mut asked = requested_unit(Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard)?
+    asked.source_readings = source_readings
+    # The compiler checks the bytes the capture read, staged as a build stages them, never the authored files (#4578).
+    # The staged directory lives until this check returns.
+    staged = CompilerSourceCapture.stage_check(toolchain, source_readings)?
+    toolchain.captured_source_directory = staged.path
     verify_scheduled_origin(asked, scheduled_origin)?
     mut ready = prepared_for(view, asked, toolchain)?
     if ready.trust_stop != "":
@@ -176,13 +208,20 @@ pub def check_program(
     if ready.graph_rust_cache != "":
         key.descriptor = descriptor_digest(ready)?
     # Only the owners this request's edit reaches change between keystrokes; the view's pages are kept for the rest.
+    # One walk of the changed records' readers selects those owners and the evaluations publication retires.
     reading = body_reading(admission, view, ready, epoch.inputs, record_writer)?
     invalidating = begin_work()
-    invalid = body_owners_reading(reading.graph, reading.projected.keys, CHECKER_PROFILE)?
+    reached = select_edit_readers(reading.graph, reading.projected.keys, [CHECKER_PROFILE, LOWERING_PROFILE], false)?
+    invalid = reached_body_owners(reached.direct, CHECKER_PROFILE).checking
     record_work(Operation.EngineSelect, "invalid-owners", invalidating)
     directory = check_page_directory(store, view, ready)
     pages = keep_check_pages(reading.graph, source_origin(ready), invalid, ready, directory)?
     checked = check_prepared(ready, toolchain, format, Some(pages.directory), is_editor_view(view), keyed=Some(key))?
+    # A successful check keeps the projections it prepared, as a build does, so the next check projects nothing again.
+    # An editor's view stays on the saved source its save or build published: each keystroke is checked against it.
+    mut projections: Option[CheckProjections] = None
+    if checked.code == 0 and not is_editor_view(view):
+        projections = check_projections(reading.graph, reading.projected, reached.direct)?
     return Ok(
         CheckOutcome(
             code=checked.code,
@@ -191,8 +230,41 @@ pub def check_program(
             body_reuses=checked.bodies.reused,
             body_page_writes=pages.written,
             body_page_decodes=checked.bodies.decoded,
+            projections=projections,
         ),
     )
+
+
+def check_projections(
+    graph: Snapshot, projected: PreparedSourceInputs, readers: list[InputReaders],
+) -> Result[Option[CheckProjections], str]:
+    """
+    The projections a check staged, ready for publication, or nothing when every selected projection was current. A
+    check writes no evaluation of its own, so every evaluation that read a changed record is stale.
+    """
+    if len(projected.transaction.writes) == 0 and len(projected.transaction.payloads) == 0:
+        return Ok(None)
+    # As a build's staging does, copy the transaction out of the reading; the copy shares its write and payload handles.
+    mut transaction = projected.transaction.clone()
+    kept: set[str] = set()
+    reconciliation = reconcile_staged_graph(graph, transaction, readers, kept)?
+    changed = projected.keys.clone()
+    return Ok(Some(CheckProjections(transaction=transaction, changed=changed, reconciliation=reconciliation)))
+
+
+pub def reconcile_staged_graph(
+    graph: Snapshot, mut transaction: Transaction, readers: list[InputReaders], kept: Borrowed[set[str]],
+) -> Result[GraphReconciliation, str]:
+    """
+    Prepare graph writes staged against `graph` for publication. Against the shared graph only the ordered publication
+    knows which source changes it applies, so it retires the stale readers; a request-owned view retires them now.
+    """
+    if graph.view == HOME_VIEW:
+        transaction.compared = Some(graph.index)
+        return Ok(GraphReconciliation(base=Some(graph), readers=readers))
+    unchanged_sources: set[str] = set()
+    retired = retire_stale_readers(graph, transaction, readers, kept, unchanged_sources)?
+    return Ok(GraphReconciliation(retired=retired))
 
 
 def prepared_for(
@@ -272,14 +344,16 @@ pub def obtain(
         selector = standalone_selector(epoch, producer)?
     mut indexed_retry: Option[NativeUnit] = None
     if not listing_refusals:
-        if let Some(unit) = indexed_program(epoch, selector, admission)?:
+        if let Some((unit, entry_only)) = indexed_program(epoch, selector, admission)?:
             # A miss in the held request view cannot be replaced by another variant of that same Unit.
             if (
                 len(epoch.declarations) == 0 and view_retry is None
                 and restore_program(store, unit, console, for_execution=for_execution, entry=epoch.roots[0])?
             ):
                 register_indexed_program(store, epoch, unit)?
-                return Ok(ProgramOutcome(code=0, unit=Some(unit), console=console, epoch_reads=epoch_reads))
+                return Ok(ProgramOutcome(
+                    code=0, unit=Some(unit), console=console, epoch_reads=epoch_reads, entry_only=entry_only,
+                ))
             indexed_retry = Some(unit)
     preparation = match prepared:
         Some(found) => found
@@ -300,7 +374,8 @@ pub def obtain(
         None => return Err("prepared records program has no unit key")
     request = RecordProgramRequest(
         store=store, view=request_view, unit=ready, toolchain=toolchain, compiled_key=compiled_key,
-        selector=selector, console=console, epoch_reads=epoch_reads, record_writer=record_writer,
+        selector=selector, entry_only=selector is not None and entry_only_graph(ready.source, preparation.reach),
+        console=console, epoch_reads=epoch_reads, record_writer=record_writer,
         listing_refusals=listing_refusals, report_lowering=report_lowering, for_execution=for_execution,
     )
     mut outcome = retried_record_program(request, epoch, admission, previous_view, view_retry, indexed_retry, receipts)?
@@ -381,7 +456,7 @@ def obtain_record_program(
     carried = take(projected.carried)
     invalid = selection.invalid
     provider_shapes = selection.provider_shapes
-    invalid_count = len(invalid)
+    invalid_count = len(invalid.checking)
     mut source_modules: Option[list[str]] = None
     if not request.listing_refusals and not is_editor_view(request.view):
         source_modules = request.compiled_key.source_modules
@@ -408,7 +483,7 @@ def obtain_record_program(
         ask_installed_read_report(plan_report)?
     selected_bodies = take(selected.pages)
     checking = take(selected.ranked)
-    recompile = projected.changes_plan_inputs()?
+    recompile = projected.changes_plan_inputs(source_origin(ready))?
     drop(take(projected.moved))
     drop(take(projected.dependency_modules))
     produced = obtain_executable(
@@ -504,17 +579,7 @@ def settle_record_program(
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
     supersede_outputs(graph, request_transaction, selected.plan_reads)?
     kept_bodies = [body.identity for body in selected.bodies]
-    mut retired = 0
-    mut graph_readers: list[InputReaders] = []
-    mut shared_base: Option[Snapshot] = None
-    if shared_graph:
-        # Retire readers only when the ordered publication knows which source changes it is applying.
-        request_transaction.compared = Some(graph.index)
-        shared_base = Some(graph.clone())
-        graph_readers = reached.direct
-    else:
-        unchanged_sources: set[str] = set()
-        retired = retire_stale_readers(graph, request_transaction, reached.direct, set(kept_bodies), unchanged_sources)?
+    reconciliation = reconcile_staged_graph(graph, request_transaction, reached.direct, set(kept_bodies))?
     mut validations = 0
     if unmarked:
         stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
@@ -555,12 +620,12 @@ def settle_record_program(
             view_transaction=view_records,
             claim=produced.claim,
             prepared_warnings=produced.prepared_warnings,
-            stale_readers_retired=retired,
+            stale_readers_retired=reconciliation.retired,
             unit_validations=validations,
-            graph_base=shared_base,
+            graph_base=reconciliation.base,
             changed_records=projected.keys.clone(),
             kept_bodies=kept_bodies,
-            graph_readers=graph_readers,
+            graph_readers=reconciliation.readers,
             sealed=sealed,
         ),
     )
@@ -594,7 +659,7 @@ def index_baked_program(
         shared = native
         view_records = Some(request_transaction)
     indexing = begin_work()
-    indexed = index_program(request.store, request.selector, unit, shared)?
+    indexed = index_program(request.store, request.selector, unit, shared, request.entry_only)?
     record_work(Operation.EngineProgramIndex, key.digest, indexing)
     return Ok((indexed, view_records, sealed))
 
@@ -622,12 +687,14 @@ pub def prepare_program(
         true => Some(ProviderBodyWork(supported=toolchain.supports_provider_body_count))
         false => None
     preparation_console = f"{console}.preparation"
+    toolchain.request_console = Some(console)
     toolchain.console = preparation_console
     preparing_dependencies = begin_work()
     prepared = prepare_program_unit(view, planned, toolchain, work)
     diagnostics = relay_preparation_console(preparation_console, console)?
     record_work(Operation.EngineGraphStaging, "program-native-dependencies", preparing_dependencies)
     toolchain.console = console
+    toolchain.request_console = None
     mut ready = prepared?
     provider_bodies = match work:
         Some(providers) => providers.total()
@@ -767,7 +834,7 @@ def whole_unit_program(
                 library=true,
             ),
         )
-    compiled_key = unit_key(ready, toolchain)?
+    compiled_key, reach = unit_key_and_reach(ready, toolchain)?
     if compiled_key.refusal != "":
         return Err(compiled_key.refusal)
     key = linkage_key(compiled_key, development_link(ready, true))?
@@ -803,7 +870,9 @@ def whole_unit_program(
     mut sealed: Option[SealedProgram] = None
     if produced.transaction is not None:
         sealed = Some(SealedProgram(fact=fact, binary=binary.0, shared=development_link(ready, true)))
-    indexed = index_program(store, selector, unit, produced.transaction)?
+    indexed = index_program(
+        store, selector, unit, produced.transaction, selector is not None and entry_only_graph(ready.source, reach),
+    )?
     mut outcome = ProgramOutcome(
         code=0,
         unit=Some(unit),
@@ -1016,24 +1085,33 @@ def program_retry(view: Option[NativeUnit], indexed: Option[NativeUnit], identit
     return None
 
 
+def entry_only_graph(source: str, reach: Borrowed[Option[SourceGraph]]) -> bool:
+    """Prove the standalone index can restore the capture by entry name alone."""
+    if let Some(graph) = reach:
+        return len(graph.read) == 1 and graph.read[0] == source and len(graph.absent) == 0
+    return false
+
+
 def indexed_program(
     epoch: Borrowed[BuildEpoch], selector: Option[str], mut admission: SnapshotAdmission,
-) -> Result[Option[NativeUnit], str]:
-    """Resolve a finalized unit index and give its executable the requesting project's ordinary projection path."""
+) -> Result[Option[tuple[NativeUnit, bool]], str]:
+    """Resolve a finalized unit index and its capture witness in the requesting project."""
     match selector:
         None => return Ok(None)
         Some(key) =>
             selected = store_result(admission.open())?
             note_graph_demand("standalone-selector", selected, key)
-            match stored_program(selected, key)?:
+            match store_result(get(selected, key))?:
                 None => return Ok(None)
-                Some(unit) =>
+                Some(data) =>
+                    unit, entry_only = decode_standalone_index(key, data)?
                     if names_no_entry(unit.binary) or Path(unit.binary).name() != unit.binary:
                         return Err("standalone native index contains an invalid executable name")
                     binary = executable_view(Path(epoch.roots[0]).parent(), epoch.selection.profile, "bin", unit.binary)
-                    return Ok(Some(NativeUnit(
+                    local_unit = NativeUnit(
                         identity=unit.identity, payload=unit.payload, binary=binary.0, warnings=unit.warnings,
-                    )))
+                    )
+                    return Ok(Some((local_unit, entry_only)))
 
 
 def register_indexed_program(store: Path, epoch: BuildEpoch, unit: NativeUnit) -> Result[None, str]:
@@ -1049,11 +1127,12 @@ pub def index_program(
     selector: Option[str],
     unit: NativeUnit,
     native: Option[Transaction],
+    entry_only: bool,
 ) -> Result[Option[Transaction], str]:
     """
     Add a path-independent finalized-unit index to the same atomic request, never a second publication. The index names
     the unit's sealed record, so it is written under the record's own expectation: a unit linked again to different
-    bytes replaces its record, and its index with it.
+    bytes replaces its record, and its index with it. An entry-only graph adds its reach witness to that row.
     """
     match selector:
         None => return Ok(native)
@@ -1064,5 +1143,5 @@ pub def index_program(
             descriptor = NativeUnit(
                 identity=unit.identity, payload=unit.payload, binary=Path(unit.binary).name(), warnings=unit.warnings,
             )
-            stage_put(transaction, key, descriptor.encoded(key)?, EXPECT_REPAIR)
+            stage_put(transaction, key, descriptor.encoded(key, entry_only=entry_only)?, EXPECT_REPAIR)
             return Ok(Some(transaction))

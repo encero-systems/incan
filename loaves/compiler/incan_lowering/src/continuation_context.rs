@@ -134,7 +134,7 @@ mod tests {
     }
 }
 
-/// Extend the retained source and execution contexts from the refreshed module graph.
+/// Transfer the refreshed module graph's specialized facts into the retained source and execution contexts.
 ///
 /// Existing facts keep their positions. The added context has already passed the ordinary project specialization
 /// path, so raw generic receiver frames never enter the retained executable context.
@@ -148,23 +148,28 @@ pub fn extend_continuation_context(
     retained_files: &mut Vec<String>,
     template_references: &mut Vec<String>,
     retained_nominals: &mut Vec<NominalInstance>,
-    additions: &ContinuationInputs,
-    added_source_context: &BodyIrModule,
-    added_context: &BodyIrModule,
-    added_template_references: &[String],
-    added_nominals: &[NominalInstance],
+    additions: ContinuationInputs,
+    added_source_context: BodyIrModule,
+    added_context: BodyIrModule,
+    added_template_references: Vec<String>,
+    added_nominals: Vec<NominalInstance>,
 ) -> Result<(), String> {
-    for (position, module) in additions.modules.iter().enumerate() {
+    for (module, (source, file)) in additions
+        .modules
+        .iter()
+        .zip(additions.sources.into_iter().zip(additions.files))
+    {
         let owner = module.module_id.path();
         if !owners.iter().any(|known| known == owner) {
             owners.push(owner.to_owned());
-            retained_sources.push(additions.sources[position].clone());
-            retained_files.push(additions.files[position].clone());
+            retained_sources.push(source);
+            retained_files.push(file);
         }
     }
+    drop(additions.modules);
     for reference in added_template_references {
-        if !template_references.contains(reference) {
-            template_references.push(reference.clone());
+        if !template_references.contains(&reference) {
+            template_references.push(reference);
         }
     }
     extend_source_declarations(source_context, added_source_context)?;
@@ -175,9 +180,8 @@ pub fn extend_continuation_context(
 }
 
 /// Append raw nominal and enum template authority for later instance and publication work.
-fn extend_source_declarations(source: &mut BodyIrModule, module: &BodyIrModule) -> Result<(), String> {
-    for declaration in &module.nominal_declarations {
-        let mut declaration = declaration.clone();
+fn extend_source_declarations(source: &mut BodyIrModule, module: BodyIrModule) -> Result<(), String> {
+    for mut declaration in module.nominal_declarations {
         declaration.name = if declaration.type_parameters.is_empty() {
             declaration.carrier_name()
         } else {
@@ -187,8 +191,7 @@ fn extend_source_declarations(source: &mut BodyIrModule, module: &BodyIrModule) 
             source.nominal_declarations.push(declaration);
         }
     }
-    for declaration in &module.enum_declarations {
-        let mut declaration = declaration.clone();
+    for mut declaration in module.enum_declarations {
         declaration.name = declaration.carrier_name();
         if !retains_source_enum(&source.enum_declarations, &declaration)? {
             source.enum_declarations.push(declaration);
@@ -197,34 +200,34 @@ fn extend_source_declarations(source: &mut BodyIrModule, module: &BodyIrModule) 
     Ok(())
 }
 
-/// Append specialized executable facts while leaving every position from the prior attempt stable.
-fn extend_execution_context(context: &mut BodyIrModule, module: &BodyIrModule) -> Result<(), String> {
+/// Move specialized executable facts into the retained context without changing prior positions.
+fn extend_execution_context(context: &mut BodyIrModule, mut module: BodyIrModule) -> Result<(), String> {
     let prior_body_count = context.bodies.len();
-    for body in &module.bodies {
-        if !has_body_prefix(context, body, prior_body_count) && !has_body_specialization(context, body) {
-            context.bodies.push(body.clone());
+    for body in std::mem::take(&mut module.bodies) {
+        if !has_body_prefix(context, &body, prior_body_count) && !has_body_specialization(context, &body) {
+            context.bodies.push(body);
         }
     }
-    append_concrete_nominals(context, module)?;
-    append_concrete_enums(context, module)?;
-    for declaration in &module.fieldless_enum_declarations {
-        if !context.fieldless_enum_declarations.contains(declaration) {
-            context.fieldless_enum_declarations.push(declaration.clone());
+    append_concrete_nominals(context, std::mem::take(&mut module.nominal_declarations))?;
+    append_concrete_enums(context, std::mem::take(&mut module.enum_declarations))?;
+    for declaration in std::mem::take(&mut module.fieldless_enum_declarations) {
+        if !context.fieldless_enum_declarations.contains(&declaration) {
+            context.fieldless_enum_declarations.push(declaration);
         }
     }
-    for declaration in &module.value_enum_declarations {
-        if !context.value_enum_declarations.contains(declaration) {
-            context.value_enum_declarations.push(declaration.clone());
+    for declaration in std::mem::take(&mut module.value_enum_declarations) {
+        if !context.value_enum_declarations.contains(&declaration) {
+            context.value_enum_declarations.push(declaration);
         }
     }
-    for declaration in &module.trait_declarations {
-        if !context.trait_declarations.contains(declaration) {
-            context.trait_declarations.push(declaration.clone());
+    for declaration in std::mem::take(&mut module.trait_declarations) {
+        if !context.trait_declarations.contains(&declaration) {
+            context.trait_declarations.push(declaration);
         }
     }
-    for implementation in &module.trait_implementations {
-        if !context.trait_implementations.contains(implementation) {
-            context.trait_implementations.push(implementation.clone());
+    for implementation in std::mem::take(&mut module.trait_implementations) {
+        if !context.trait_implementations.contains(&implementation) {
+            context.trait_implementations.push(implementation);
         }
     }
     append_runtime_storage(context, module);
@@ -232,13 +235,13 @@ fn extend_execution_context(context: &mut BodyIrModule, module: &BodyIrModule) -
 }
 
 /// Append each newly specialized nominal key once while preserving the prior attempt's layout order.
-fn extend_nominal_instances(retained: &mut Vec<NominalInstance>, additions: &[NominalInstance]) {
+fn extend_nominal_instances(retained: &mut Vec<NominalInstance>, additions: Vec<NominalInstance>) {
     for addition in additions {
         let found = retained.iter().any(|instance| {
             instance.declaration.canonical == addition.declaration.canonical && instance.arguments == addition.arguments
         });
         if !found {
-            retained.push(addition.clone());
+            retained.push(addition);
         }
     }
 }
@@ -332,12 +335,11 @@ fn has_body_specialization(context: &BodyIrModule, candidate: &Body) -> bool {
 }
 
 /// Append only physical nominal layouts; open templates stay in the retained source context.
-fn append_concrete_nominals(context: &mut BodyIrModule, module: &BodyIrModule) -> Result<(), String> {
-    for declaration in &module.nominal_declarations {
+fn append_concrete_nominals(context: &mut BodyIrModule, declarations: Vec<NominalDeclaration>) -> Result<(), String> {
+    for mut declaration in declarations {
         if !declaration.type_parameters.is_empty() {
             continue;
         }
-        let mut declaration = declaration.clone();
         declaration.name = declaration.carrier_name();
         if !retains_concrete_nominal(&context.nominal_declarations, &declaration)? {
             context.nominal_declarations.push(declaration);
@@ -347,12 +349,11 @@ fn append_concrete_nominals(context: &mut BodyIrModule, module: &BodyIrModule) -
 }
 
 /// Append only physical enum layouts; open templates stay in the retained source context.
-fn append_concrete_enums(context: &mut BodyIrModule, module: &BodyIrModule) -> Result<(), String> {
-    for declaration in &module.enum_declarations {
+fn append_concrete_enums(context: &mut BodyIrModule, declarations: Vec<EnumDeclaration>) -> Result<(), String> {
+    for mut declaration in declarations {
         if !declaration.type_parameters.is_empty() {
             continue;
         }
-        let mut declaration = declaration.clone();
         declaration.name = declaration.carrier_name();
         if !retains_concrete_enum(&context.enum_declarations, &declaration)? {
             context.enum_declarations.push(declaration);
@@ -362,25 +363,25 @@ fn append_concrete_enums(context: &mut BodyIrModule, module: &BodyIrModule) -> R
 }
 
 /// Append new static, decorator, callable, and union records in refreshed module order.
-fn append_runtime_storage(context: &mut BodyIrModule, module: &BodyIrModule) {
-    for declaration in &module.static_declarations {
-        if !context.static_declarations.contains(declaration) {
-            context.static_declarations.push(declaration.clone());
+fn append_runtime_storage(context: &mut BodyIrModule, module: BodyIrModule) {
+    for declaration in module.static_declarations {
+        if !context.static_declarations.contains(&declaration) {
+            context.static_declarations.push(declaration);
         }
     }
-    for binding in &module.decorated_bindings {
-        if !context.decorated_bindings.contains(binding) {
-            context.decorated_bindings.push(binding.clone());
+    for binding in module.decorated_bindings {
+        if !context.decorated_bindings.contains(&binding) {
+            context.decorated_bindings.push(binding);
         }
     }
-    for callable in &module.loaf_callables {
-        if !context.loaf_callables.contains(callable) {
-            context.loaf_callables.push(callable.clone());
+    for callable in module.loaf_callables {
+        if !context.loaf_callables.contains(&callable) {
+            context.loaf_callables.push(callable);
         }
     }
-    for declaration in &module.native_union_declarations {
-        if !context.native_union_declarations.contains(declaration) {
-            context.native_union_declarations.push(declaration.clone());
+    for declaration in module.native_union_declarations {
+        if !context.native_union_declarations.contains(&declaration) {
+            context.native_union_declarations.push(declaration);
         }
     }
 }

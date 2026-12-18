@@ -4,7 +4,7 @@ use super::{
     AggregateKind, Body, BodyIrModule, CanonicalSymbolId, ClassMethodImplementation, CompilerNodeId, Deserialize,
     EnumDeclaration, IncanType, MethodPartialDefaults, NewtypeDeserialize, NewtypeStringConversion, Rvalue,
     SemanticSourceTargetKind, Serialize, SharedIdentities, Statement, StatementKind, StaticInitializer,
-    SymbolNamespace, SymbolOrigin, shared_identities,
+    SymbolNamespace, SymbolOrigin, shared_value,
 };
 use std::fmt::Write as _;
 
@@ -264,7 +264,7 @@ pub struct NominalDeclaration {
     pub derives: Vec<String>,
     /// Checked nominal bindings needed by those field types; serialized publications retain only referenced entries.
     /// Project carrier keys name a complete canonical identity here, independently of the diagnostic source name.
-    #[serde(with = "shared_identities")]
+    #[serde(with = "shared_value")]
     pub named_type_identities: SharedIdentities,
     /// Ordered checker-retained declaration parameters used to close nominal layouts at checked uses.
     #[serde(default)]

@@ -5,6 +5,8 @@ use super::{
     TypeChecker, collections, map_resolved_type_leaves, render_resolved_type_as_rust_arg, substitute_resolved_type,
 };
 
+use crate::symbols::render_rust_signature_argument;
+
 impl TypeChecker {
     /// Keep a metadata-selected result item's identity before source scalar and collection projection, normalizing
     /// token-printer spacing before the exact metadata lookup.
@@ -161,7 +163,39 @@ impl TypeChecker {
     /// Compare canonical native carriers for trait selection. The source compatibility relation deliberately admits
     /// opaque Rust paths, so it cannot distinguish competing trait instantiations such as From<char> and From<String>.
     pub(in crate::typechecker) fn rust_trait_carriers_match(&self, left: &ResolvedType, right: &ResolvedType) -> bool {
-        self.rust_trait_comparison_type(left) == self.rust_trait_comparison_type(right)
+        let left = self.rust_trait_comparison_type(left);
+        let right = self.rust_trait_comparison_type(right);
+        self.same_rust_trait_comparison_type(&left, &right)
+    }
+
+    /// Compare normalized carriers through their selected provider instances when a source signature uses a
+    /// different published spelling from the native owner.
+    fn same_rust_trait_comparison_type(&self, left: &ResolvedType, right: &ResolvedType) -> bool {
+        if left == right {
+            return true;
+        }
+        if let (Some((left, left_args)), Some((right, right_args))) = (
+            self.public_library_type_identity_for_type(left),
+            self.public_library_type_identity_for_type(right),
+        ) {
+            return left == right
+                && left_args.len() == right_args.len()
+                && left_args
+                    .iter()
+                    .zip(right_args)
+                    .all(|(left, right)| self.same_rust_trait_comparison_type(left, right));
+        }
+        use crate::typechecker::union_member_identity::nominal_parts;
+
+        let (Some((left, left_args)), Some((right, right_args))) = (nominal_parts(left), nominal_parts(right)) else {
+            return false;
+        };
+        self.source_type_names_same_declaration(left, right)
+            && left_args.len() == right_args.len()
+            && left_args
+                .iter()
+                .zip(right_args)
+                .all(|(left, right)| self.same_rust_trait_comparison_type(left, right))
     }
 
     /// Normalize native identities for comparison without rewriting the public paths retained for executable
@@ -441,7 +475,7 @@ impl TypeChecker {
             other => other.clone(),
         };
         if path == "[]" {
-            return self.native_rust_signature_type(&render_resolved_type_as_rust_arg(&owner), "");
+            return self.native_rust_signature_type(&render_rust_signature_argument(&owner), "");
         }
         if let Some(mut arguments) = self.rust_owner_type_args(&owner, path)
             && self.complete_rust_owner_arguments(info, &mut arguments)
@@ -451,7 +485,7 @@ impl TypeChecker {
             }
             let arguments = arguments
                 .iter()
-                .map(render_resolved_type_as_rust_arg)
+                .map(render_rust_signature_argument)
                 .collect::<Vec<_>>()
                 .join(", ");
             let display = format!("{path}<{arguments}>");
@@ -498,7 +532,7 @@ impl TypeChecker {
         }
         let arguments = arguments
             .iter()
-            .map(render_resolved_type_as_rust_arg)
+            .map(render_rust_signature_argument)
             .collect::<Vec<_>>()
             .join(", ");
         self.resolved_type_from_rust_display(&format!("{path}<{arguments}>"))

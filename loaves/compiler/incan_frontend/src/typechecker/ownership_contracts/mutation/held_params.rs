@@ -289,16 +289,27 @@ impl TypeChecker {
     /// The call counts unless every declaration it may run only reads its receiver ([`Self::method_receiver_change`]):
     /// a method the checker cannot classify, including one it cannot resolve, may change the receiver, so an argument
     /// for the parameter is never silently copied when it would matter. A method of a `Generator` advances it.
+    /// A selected Rust signature supplies the passing mode of the authored place through its first dereference, if any.
     pub(in crate::typechecker) fn note_mut_param_method_call(
         &mut self,
         receiver: &Spanned<Expr>,
         receiver_ty: &ResolvedType,
         method: &str,
+        span: Span,
     ) {
         if place_root_name(receiver).is_none_or(|root| self.view_source_of(root).is_none()) {
             return;
         }
-        match self.method_receiver_change(receiver_ty, method, receiver.span) {
+        let native_receiver = self.type_info.rust.checked_calls.get(&span).and_then(|call| {
+            let first = call.receiver_adjustments.first().unwrap_or(call);
+            first.has_receiver.then_some(first.parameters.first()).flatten()
+        });
+        let change = match native_receiver.map(|parameter| &parameter.ty) {
+            Some(ResolvedType::Ref(_)) => ReceiverChange::Reads,
+            Some(ResolvedType::RefMut(_)) => ReceiverChange::Changes,
+            _ => self.method_receiver_change(receiver_ty, method, receiver.span),
+        };
+        match change {
             ReceiverChange::Reads => {}
             ReceiverChange::Changes => self.note_place_change(receiver, true),
             ReceiverChange::Unknown => self.note_place_change(receiver, false),

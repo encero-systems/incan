@@ -143,7 +143,14 @@ where
         && !matches!(info.binding, RustImportBindingKind::CrateRoot)
     {
         if rust_generic_preserves_nominal_ir(info)
-            || resolved_args.iter().any(|arg| source_nominal_argument(arg, symbols))
+            || resolved_args.iter().any(|argument| {
+                source_nominal_argument(argument, &|name| {
+                    symbols
+                        .module_type_identity(name)
+                        .and_then(incan_semantics_core::body_ir::nominal_carrier_key)
+                        .is_some()
+                })
+            })
         {
             // Source facades keep their wrapped-field contract; other native containers keep their canonical path.
             let source_surface =
@@ -182,7 +189,7 @@ where
                 .module_type_identity(name)
                 .filter(|identity| identity.kind == SemanticSourceTargetKind::Trait)
                 .cloned()
-                .map(ResolvedType::Trait)
+                .map(|identity| ResolvedType::Trait(identity.into()))
                 .unwrap_or(represented),
             _ => represented,
         };
@@ -197,35 +204,31 @@ where
     ResolvedType::Generic(name.to_owned(), resolved_args)
 }
 
-/// Resolve builtin and native import names before ordinary source nominal or still-open parameter spellings.
-///
-/// A source nominal is a type or trait binding; any other binding of the spelling stays open (#2594).
-pub(super) fn resolve_simple_type(name: &str, symbols: &SymbolTable) -> ResolvedType {
+/// Resolve a simple annotation, preserving the selected lexical binder before interpreting a registry spelling.
+fn resolve_simple_type(name: &str, symbols: &SymbolTable) -> ResolvedType {
+    let binding = symbols.lookup(name);
+    if let Some(id) = binding
+        && symbols.is_generic_binder(id)
+    {
+        return if symbols.is_signature_binder(id) {
+            ResolvedType::TypeVar(name.to_owned())
+        } else {
+            ResolvedType::Named(name.to_owned())
+        };
+    }
     if let Some(builtin) = ResolvedType::builtin_simple(name) {
         return builtin;
     }
-    if let Some(id) = symbols.lookup(name)
-        && let Some(symbol) = symbols.get(id)
-        && let SymbolKind::RustItem(info) = &symbol.kind
-    {
-        return match info.binding {
+    match binding.and_then(|id| symbols.get(id)).map(|symbol| &symbol.kind) {
+        Some(SymbolKind::RustItem(info)) => match info.binding {
             RustImportBindingKind::CrateRoot => ResolvedType::Unknown,
             RustImportBindingKind::RootedPath | RustImportBindingKind::FromImport => {
                 ResolvedType::RustPath(info.path.clone())
             }
-        };
+        },
+        Some(SymbolKind::Type(_) | SymbolKind::Trait(_)) => ResolvedType::Named(name.to_owned()),
+        _ => ResolvedType::TypeVar(name.to_owned()),
     }
-    // Only a type or trait binding names a type. A bare variant, function, constant, local, module or capability
-    // holding the spelling leaves it open, so an annotation spelling one is refused like an undeclared name (#2594).
-    // A variant never displaces a declaration of its spelling, so a same-named model still resolves here.
-    if let Some(id) = symbols.lookup(name)
-        && symbols
-            .get(id)
-            .is_none_or(|symbol| matches!(symbol.kind, SymbolKind::Type(_) | SymbolKind::Trait(_)))
-    {
-        return ResolvedType::Named(name.to_owned());
-    }
-    ResolvedType::TypeVar(name.to_owned())
 }
 
 /// Return whether one compiler-owned Rust generic keeps its structured semantic IR representation.
@@ -240,36 +243,31 @@ pub(super) fn rust_generic_preserves_nominal_ir(info: &RustItemInfo) -> bool {
     )
 }
 
-/// Keep source-owned generic arguments structural while their declaring symbols still establish their identities.
-pub(super) fn source_nominal_argument(ty: &ResolvedType, symbols: &SymbolTable) -> bool {
+/// Look for a source nominal in a native argument using the caller's checked naming scope.
+pub(crate) fn source_nominal_argument(ty: &ResolvedType, owns: &impl Fn(&str) -> bool) -> bool {
+    let nested = |argument| source_nominal_argument(argument, owns);
     match ty {
-        ResolvedType::Named(name) => symbols
-            .module_type_identity(name)
-            .and_then(incan_semantics_core::body_ir::nominal_carrier_key)
-            .is_some(),
-        ResolvedType::Generic(name, arguments) => {
-            symbols
-                .module_type_identity(name)
-                .and_then(incan_semantics_core::body_ir::nominal_carrier_key)
-                .is_some()
-                || arguments.iter().any(|ty| source_nominal_argument(ty, symbols))
-        }
-        ResolvedType::Tuple(elements) => elements.iter().any(|ty| source_nominal_argument(ty, symbols)),
+        ResolvedType::Named(name) => owns(name),
+        ResolvedType::Generic(name, arguments) => owns(name) || arguments.iter().any(nested),
+        ResolvedType::Tuple(elements) => elements.iter().any(nested),
         ResolvedType::Ref(inner)
         | ResolvedType::RefMut(inner)
         | ResolvedType::FrozenList(inner)
         | ResolvedType::FrozenSet(inner)
-        | ResolvedType::TypeToken(inner) => source_nominal_argument(inner, symbols),
-        ResolvedType::FrozenDict(key, value) => {
-            source_nominal_argument(key, symbols) || source_nominal_argument(value, symbols)
-        }
+        | ResolvedType::TypeToken(inner) => nested(inner),
+        ResolvedType::FrozenDict(key, value) => nested(key) || nested(value),
         _ => false,
     }
 }
 
 /// Render one checked type as a Rust generic argument without retaining source-only collection spellings.
 pub fn render_resolved_type_as_rust_arg(ty: &ResolvedType) -> String {
-    render_rust_arg_with_nominal_names(ty, None)
+    render_rust_arg(ty, None, false)
+}
+
+/// Render checked signature substitutions without dropping a selected provider's qualified spelling.
+pub(crate) fn render_rust_signature_argument(ty: &ResolvedType) -> String {
+    render_rust_arg(ty, None, true)
 }
 
 /// Render the Rust shape while allowing diagnostics to name retained declarations at nominal leaves.
@@ -277,7 +275,16 @@ pub(crate) fn render_rust_arg_with_nominal_names<'a>(
     ty: &'a ResolvedType,
     names: Option<&dyn Fn(&'a str) -> &'a str>,
 ) -> String {
-    let nested = |ty| render_rust_arg_with_nominal_names(ty, names);
+    render_rust_arg(ty, names, false)
+}
+
+/// Render nominal leaves in the naming scope chosen by the signature or diagnostic consumer.
+fn render_rust_arg<'a>(
+    ty: &'a ResolvedType,
+    names: Option<&dyn Fn(&'a str) -> &'a str>,
+    preserve_provider: bool,
+) -> String {
+    let nested = |ty| render_rust_arg(ty, names, preserve_provider);
     let nominal = |name| names.map_or(name, |spell| spell(name));
     match ty {
         ResolvedType::Never => "!".to_string(),
@@ -295,8 +302,11 @@ pub(crate) fn render_rust_arg_with_nominal_names<'a>(
             nested(key),
             nested(value)
         ),
-        ResolvedType::FrozenSet(inner) => format!("incan_std_primitives::frozen::FrozenSet<{}>", nested(inner)),
+        ResolvedType::FrozenSet(inner) => {
+            format!("incan_std_primitives::frozen::FrozenSet<{}>", nested(inner))
+        }
         ResolvedType::Unit => "()".to_string(),
+        ResolvedType::Named(name) if preserve_provider => name.clone(),
         ResolvedType::Named(name) => {
             let name = nominal(name);
             name.strip_prefix("pub::").unwrap_or(name).to_owned()

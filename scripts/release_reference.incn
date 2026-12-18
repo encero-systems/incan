@@ -3,9 +3,10 @@
 from std.fs import Path
 from check_support import io_result, write
 from reference_cache import reference_cache_root
+from release_helpers import reclaim_release_scratch
 from release_receipts import phase
 from release_residents import ReleaseResidents
-from release_run import ReleaseRun, release_step
+from release_run import ReleasePaths, ReleaseRun, release_step
 from release_support import (
     BackgroundStep,
     append_timing,
@@ -17,13 +18,26 @@ from release_support import (
 )
 
 
+pub const SEED_BRIDGE_SOURCE: str = "seed-bridge-source"
+pub const SEED_TOOL_SOURCE: str = "seed-tool-source"
+
+
+pub def seed_projection_scratch(paths: ReleasePaths, keep_trees: bool) -> list[Path]:
+    """The seed-projected checkouts the release can retire after the qualified compiler and registry are ready."""
+    if keep_trees:
+        return []
+    return [paths.output.joinpath(SEED_TOOL_SOURCE), paths.output.joinpath(SEED_BRIDGE_SOURCE)]
+
+
 pub def finish_seed[T](run: ReleaseRun, worker: BackgroundStep, outcome: Result[T, str]) -> Result[tuple[T, Path], str]:
     """
     1. Join the seed census once the last seed-home build has completed, or cancel it after a refusal.
     2. Retire the seed home's residents before any subsequent build can begin.
+    3. Reclaim the census's private scratch while retaining the finished reference log.
     """
     mut residents = ReleaseResidents.build(run.seed_oven, run.seed_home)
-    residents.scratch = Some(run.paths.output.joinpath("reference-contracts-scratch"))
+    scratch = run.paths.output.joinpath("reference-contracts-scratch")
+    residents.scratch = Some(scratch)
     # 1. The reference census is the only seed-home client that could still submit work.
     result = match outcome:
         Ok(value) => joined_reference(run, worker, value)
@@ -33,7 +47,10 @@ pub def finish_seed[T](run: ReleaseRun, worker: BackgroundStep, outcome: Result[
     mut bakeries: list[Path] = []
     if conductor.is_dir():
         bakeries.append(conductor)
-    return residents.finish(result, bakeries)
+    finished = residents.finish(result, bakeries)?
+    # 3. The later comparison reads the census log at the output root.
+    reclaim_release_scratch(run.paths.output, "reference-scratch", [scratch])?
+    return Ok(finished)
 
 
 pub def seed_conductor_bakery(run: ReleaseRun) -> Path:
@@ -71,6 +88,7 @@ pub def start_reference_census(run: ReleaseRun, environment: Dict[str, str]) -> 
             run.options.jobs,
             run.options.timeout_seconds,
             reference_cache(run),
+            run.options.verified_bundle == "",
         ),
         run.paths.source,
         environment,

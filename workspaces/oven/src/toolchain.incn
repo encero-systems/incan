@@ -479,6 +479,7 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             namespace_references=optional_flag(document, "namespace_references")?,
             retain_checked_modules=optional_flag(document, "retain_checked_modules")?,
             editor_document=optional_flag(document, "editor_document")?,
+            captured_source_checks=optional_flag(document, "captured_source_checks")?,
             unit_descriptor_schema=optional_text(document, "unit_descriptor_schema")?,
             console="",
             native_closures=NativeClosureInput(),

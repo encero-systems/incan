@@ -45,7 +45,8 @@ pub(crate) fn publication_member_visits() -> usize {
     PUBLICATION_MEMBER_VISITS.with(std::cell::Cell::get)
 }
 
-/// Publish loss-checked plan output and a reusable ordinary-entry binding before native compilation.
+/// Publish loss-checked plan output before native compilation. A generated main carried by another function's product
+/// belongs to the interface but has no independent witness for a reusable ordinary-entry binding.
 pub fn publish_plan_records(
     plan: &Plan,
     products: &str,
@@ -93,12 +94,16 @@ pub fn publish_plan_records(
     if publish_interface_record(plan, report_path, Some(Path::new(products)))? && complete {
         match ordinary_entry(plan) {
             Ok(main) => {
-                let selected = members
-                    .get(main.as_str())
-                    .and_then(|member| *member)
-                    .map(PublicationMember::entry)
-                    .ok_or("plan-function(entry) has no unique witnessed main function")?;
-                publish_entry_record(plan, products, report_path, &main, selected)?;
+                if let Some(selected) = members.get(main.as_str()).and_then(|member| *member) {
+                    publish_entry_record(plan, products, report_path, &main, selected.entry())?;
+                } else {
+                    report_scalar_refusal(
+                        Some(report),
+                        INTERFACE_IDENTITY,
+                        &main,
+                        "plan-function(entry) requires an independent main witness",
+                    )?;
+                }
             }
             Err(refusal) => report_scalar_refusal(Some(report), INTERFACE_IDENTITY, "main", &refusal)?,
         }
@@ -468,16 +473,6 @@ fn finalize_scalar_event(
     }
     let references = plan_positions(plan, base, &event_references(&event)?)?;
     let nodes = event_positions(&event);
-    let witness = ScalarWitness::read(&event)?;
-    let mut frames = Vec::with_capacity(witness.frames.len());
-    for name in &witness.frames {
-        let Some(index) = function_indexes.get(name.as_str()) else {
-            return Err(format!(
-                "plan-function frame {name} is missing from the whole-program plan"
-            ));
-        };
-        frames.push((*plan.functions[*index]).clone());
-    }
     let attempt = enter_producer("compiler", "plan-function-finalize", &member.identity, &member.key);
     let last = finalized_plan_product(
         products,
@@ -486,12 +481,22 @@ fn finalize_scalar_event(
         event.reused,
         references,
         &nodes,
-        &frames,
         &event.product,
+        |names| {
+            names
+                .iter()
+                .map(|name| {
+                    let index = function_indexes
+                        .get(name.as_str())
+                        .ok_or_else(|| format!("plan-function frame {name} is missing from the whole-program plan"))?;
+                    Ok((*plan.functions[*index]).clone())
+                })
+                .collect()
+        },
     )?;
     finish_producer(attempt, "produced");
-    if last.encoded != event.product {
-        event.product = last.encoded;
+    if let Some(replacement) = last.replacement {
+        event.product = replacement;
         if let Some(order) = last.reference_order {
             event.references = order
                 .into_iter()
@@ -507,7 +512,10 @@ fn finalize_scalar_event(
             &encode_lowering_event(&event)?,
         )?;
     }
-    Ok(witness)
+    Ok(ScalarWitness {
+        frames: last.frames,
+        digest: last.captured_digest,
+    })
 }
 
 /// Name each carrier a product reported at its lowering position by its place in the published plan.

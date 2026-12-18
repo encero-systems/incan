@@ -321,6 +321,10 @@ impl TypeChecker {
                 else {
                     return None;
                 };
+                // Runtime text has no builtin is_empty member. A native reference may have its own method.
+                if id == StringMethodId::IsEmpty {
+                    return None;
+                }
                 (owner, string_methods::as_str(id), Some(BuiltinMethodId::Str(id)))
             }
             ResolvedType::FrozenStr => {

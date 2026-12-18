@@ -36,7 +36,7 @@ mod view_arguments;
 pub(super) use view_arguments::view_argument_value;
 
 pub(super) use admission::{direct_function_boundary, method_input_header};
-pub(crate) use builtins::carried_view_binding;
+pub(crate) use builtins::{byte_slice_view, carried_view_binding};
 pub(super) use source::{CallableSource, Unavailable};
 
 use super::{TypeCheckInfo, TypeChecker};
@@ -558,6 +558,7 @@ impl TypeChecker {
                 if graph.ordinary_place_aliases {
                     graph.retain_observable_store_accesses();
                 }
+                place_bindings::settle_builtin_stores(&mut graph);
                 match flow::analyze(&graph) {
                     Ok(analysis) => {
                         if graph.ordinary_place_aliases && analysis.conflicts.is_empty() {

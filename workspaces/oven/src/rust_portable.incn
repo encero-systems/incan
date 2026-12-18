@@ -5,10 +5,12 @@ from files import read
 from observation import FileMetadata, Ledger, load_ledger, observed_metadata
 from publication import publish
 from unit_freshness import Key
-from unit_publication import record_verified_payload
+from unit_publication import record_imported_payload, record_verified_payload
 
 
-pub def portable_reusable(directory: Path, key: Key, outputs: list[Path]) -> Result[bool, str]:
+pub def portable_reusable(
+    directory: Path, key: Key, outputs: list[Path], installed_state: Option[Path] = None,
+) -> Result[bool, str]:
     """
     Accept a relocated producer only when its complete input proof and every completed output still match.
 
@@ -30,7 +32,7 @@ pub def portable_reusable(directory: Path, key: Key, outputs: list[Path]) -> Res
             return Ok(false)
     # 2. A copied file is valid only when its bytes are exactly those the original producer completed.
     before = output_observations(outputs)?
-    mut ledger = portable_ledger(directory)
+    mut ledger = portable_ledger(installed_state.unwrap_or(directory))
     current = output_contents(outputs, before, ledger)?
     ledger.save()?
     if recorded[first:] != current or output_observations(outputs)? != before:
@@ -38,7 +40,10 @@ pub def portable_reusable(directory: Path, key: Key, outputs: list[Path]) -> Res
     for index in range(len(outputs)):
         output = outputs[index]
         digest = current[index][len(output.name()) + 1:]
-        record_verified_payload(output, key.digest, digest, before[index].stamp(), key.provenance)?
+        if installed_state.is_some():
+            record_imported_payload(output, key.digest, digest, before[index].stamp(), key.provenance)?
+        else:
+            record_verified_payload(output, key.digest, digest, before[index].stamp(), key.provenance)?
     return Ok(true)
 
 
@@ -98,4 +103,4 @@ def output_observations(outputs: list[Path]) -> Result[list[FileMetadata], str]:
 
 def portable_ledger(directory: Path) -> Ledger:
     """Reuse content digests only while the exact file generations that supplied them remain unchanged."""
-    return load_ledger(directory.joinpath("portable-observations.crumb"))
+    return load_ledger(directory.joinpath("portable-observations.crumb"), raw_only=true)

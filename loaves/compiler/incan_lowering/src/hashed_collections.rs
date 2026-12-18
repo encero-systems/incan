@@ -33,8 +33,8 @@ use crate::plan_indices::{plan_index, table_position};
 use crate::sequence_builtins::argument_type;
 use crate::statements::is_nominal_type;
 use crate::static_guards::{
-    GuardedCollection, GuardedOperation, guarded_collection, guarded_collection_call, guarded_dictionary_receiver,
-    guarded_dictionary_write, guarded_insert,
+    GuardedCollection, GuardedOperation, guarded_collection, guarded_collection_call, guarded_hashed_receiver,
+    guarded_hashed_write, guarded_insert,
 };
 use crate::static_projections;
 use crate::static_storage::persist_static_value;
@@ -331,14 +331,6 @@ pub fn read_dictionary_element(
     if types.len() != 2 {
         return Err("unsupported Body IR set indexing".into());
     }
-    // Legacy dictionary indexing requires Display for its missing-key diagnostic; tuples and unit lack that bound.
-    match types[0] {
-        PlanType::Tuple(_) => {
-            return Err("tuple dictionary keys cannot satisfy the lookup's Display requirement".into());
-        }
-        PlanType::Unit => return Err("unit dictionary keys cannot satisfy the lookup's Display requirement".into()),
-        _ => {}
-    }
     let PlaceElem::Index(index) = &source.projection[slot] else {
         return Err("unsupported Body IR dictionary slice or field projection".into());
     };
@@ -543,8 +535,8 @@ fn clear_collection(
             },
         );
     }
-    if let Some((slot, ty)) = guarded_dictionary_receiver(builder, arguments)? {
-        guarded_dictionary_write(builder, slot, &ty, CLEAR, &[], Vec::new(), span)?;
+    if let Some((slot, ty)) = guarded_hashed_receiver(builder, arguments)? {
+        guarded_hashed_write(builder, slot, &ty, CLEAR, &[], Vec::new(), span)?;
         builder.emit(plan_assign(
             output,
             RvalueKind::Use(literal(Constant::Unit, span)),
@@ -577,9 +569,9 @@ fn clear_collection(
 
 /// Insert the evaluated arguments into a set or dictionary receiver.
 ///
-/// A static receiver's snapshot is read only after the arguments and committed after the insertion, as a static list
-/// method's is. A call retained as an expression initializes its checked Unit destination after the mutation; an
-/// argument that propagated an error has already returned before this call is lowered.
+/// A guarded static is mutated after evaluating the arguments. A legacy static's snapshot is read after the arguments
+/// and committed after insertion. A call retained as an expression initializes its checked Unit destination after the
+/// mutation; an argument that propagated an error has already returned before this call is lowered.
 fn collection_insert_method(
     builder: &mut Builder,
     member: &str,
@@ -617,13 +609,8 @@ fn collection_insert_method(
             },
         );
     }
-    // A dictionary static's own cell takes the entry under its exclusive guard, so nothing else is copied.
-    if let Some((slot, ty)) = guarded_dictionary_receiver(builder, arguments)? {
-        let mut entry = operands.into_iter();
-        let (Some(key), Some(value), None) = (entry.next(), entry.next(), entry.next()) else {
-            return Err(format!("unsupported Body IR collection method arity {member}"));
-        };
-        guarded_insert(builder, slot, &ty, key, value, span)?;
+    if let Some((slot, ty)) = guarded_hashed_receiver(builder, arguments)? {
+        guarded_insert(builder, slot, &ty, operands, span)?;
         builder.emit(plan_assign(
             output,
             RvalueKind::Use(literal(Constant::Unit, span)),

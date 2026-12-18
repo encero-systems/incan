@@ -40,7 +40,9 @@ from git_sources import GitRequest, GitRevisionKind
 from lock_format import read_lock_text
 from manifest_models import LocalDependency
 from pub::incan_platform.error_text import io_result
-from observation import FileMetadata, ObservationClock, SourceReading, children, file_metadata, source_reading
+from observation import (
+    FileMetadata, ObservationClock, ReachRead, SourceReading, children, file_metadata, source_reading,
+)
 from project_library import selects_shared_executable
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.path_components import names_current_directory
@@ -134,7 +136,8 @@ enum Admission:
 
     # Already checked by this capture.
     Checked
-    # Its settled metadata matched the record, so the recorded digest stands and the file was not read.
+    # Its bytes were admitted unread: its settled metadata matched the record, so the recorded digest stands, or the
+    # request's reach collection read it under the same proved metadata.
     Reused
     Read(bytes)
     Missing
@@ -423,9 +426,13 @@ pub def capture(
     previous: Option[BuildEpoch],
     admitted: AdmittedHome,
     probe_only: bool = false,
+    reach_reads: Dict[str, ReachRead] = {},
 ) -> Result[CaptureResult, str]:
-    """Capture `request`, or probe an existing epoch without reading candidate source bytes."""
-    return capture_with(request, previous, admitted, (path) => read_file(path), probe_only)
+    """
+    Capture `request`, or probe an existing epoch without reading candidate source bytes. `reach_reads` are the sources
+    the request's reach collection read; each still showing the metadata it was read under is admitted unread.
+    """
+    return capture_with(request, previous, admitted, (path) => read_file(path), probe_only, reach_reads)
 
 
 pub def capture_with(
@@ -434,9 +441,10 @@ pub def capture_with(
     admitted: AdmittedHome,
     reader: (Path) -> Result[bytes, str],
     probe_only: bool = false,
+    reach_reads: Dict[str, ReachRead] = {},
 ) -> Result[CaptureResult, str]:
     """
-    Capture `request` against the previous epoch, reading files with `reader`.
+    Capture `request` against the previous epoch, reading files with `reader` unless its reach collection read them.
 
     1. Take the frozen roots: from the previous epoch while the toolchain pin is unchanged, else from the pin's bytes.
     2. Capture the roots with their project configuration: the manifest lookup, the lock, the files it declares.
@@ -449,6 +457,7 @@ pub def capture_with(
         return Err(f"capture knows the roots of `run`, `build` and `bake`, not of `{request.selection.command}`")
     mut state = Capture(
         admitted=admitted, reader=reader, probe_only=probe_only, after_projection=request.after_projection,
+        reach_reads=reach_reads,
     )
     state.remember(previous)
     # 1. Frozen roots come first, so that nothing under them is ever checked.
@@ -479,6 +488,8 @@ model Capture:
     probe_only: bool
     after_projection: bool
     readings: Dict[str, SourceReading] = {}
+    # The sources the request's reach collection read, admitted without a second read while their metadata holds.
+    reach_reads: Dict[str, ReachRead] = {}
     clock: ObservationClock = ObservationClock()
     # The frozen roots: the home's own, and those the pin names (sorted and distinct). A path is frozen when it or one
     # of its ancestors is one of them.
@@ -864,7 +875,8 @@ model Capture:
         1. A path this capture already checked is not checked again.
         2. One status query: no regular file there is an absent input.
         3. A settled record with the same metadata keeps its digest, and the file is not read.
-        4. Otherwise the file is read until a read is stable, then hashed.
+        4. Otherwise the reach collection's read of the same metadata is admitted, or the file is read until a read is
+           stable, then hashed.
         """
         # 1. A graph lookup and provider membership share one read. The member role retains that boundary.
         if path in self.found:
@@ -897,11 +909,37 @@ model Capture:
                     settled=true,
                 )
                 return Ok(Admission.Reused)
-        # 4. Changed or new metadata is a reason to read the bytes.
+        # 4. Changed or new metadata is a reason to read the bytes, unless the reach collection just read them.
         if self.probe_only:
             self.unstable.append(path)
             return Ok(Admission.Unstable)
+        if self.admit_reach_read(path, role, observed):
+            return Ok(Admission.Reused)
         return self.admit(path, role, observed)
+
+    def admit_reach_read(mut self, path: str, role: InputRole, observed: FileMetadata) -> bool:
+        """
+        Admit a source from the bytes the request's reach collection read, when that read observed this same metadata
+        and its clock proved it: a later write would have changed the metadata, so the bytes are the file's. This
+        capture's own clock decides whether the admission is settled.
+        """
+        if path not in self.reach_reads:
+            return false
+        read = self.reach_reads[path]
+        if not read.proved or read.metadata != observed:
+            return false
+        match read.content.as_ref().decode("utf-8", "strict"):
+            Err(_) => return false
+            Ok(source) =>
+                settled = self.clock.proves(Path(path), observed)
+                mut selected = source_reading(source, read.digest, retain_comments=true)
+                if settled:
+                    selected.stamp = observed.stamp()
+                self.readings[path] = selected
+                self.found[path] = CapturedInput(
+                    path=path, role=role, metadata=observed, digest=read.digest, settled=settled,
+                )
+                return true
 
     def admit(mut self, path: str, role: InputRole, observed: FileMetadata) -> Result[Admission, str]:
         """

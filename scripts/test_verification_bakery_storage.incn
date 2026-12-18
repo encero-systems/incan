@@ -1,0 +1,90 @@
+"""Verify installed gate collection with a private Bakery and real Oven test units."""
+
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.store import begin, commit, get, put, snapshot
+from pub::incan_platform.store.disk import root as disk_root
+from check_support import io_result, make_directory, read, write
+from release_residents import ReleaseResidents
+from release_support import Step, require_step, tree_bytes
+from verification_bakery_storage import collect_verification_phase
+
+
+def test_gate_reclaims_completed_worker_payloads_and_keeps_shared_units() -> Result[None, str]:
+    """Collect a finished worker's test payload and reuse the surviving test with the same compiler."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = io_result(scratch.path().resolve())?
+    home = root.joinpath("home")
+    installed = Path(get_or("INCAN_HOME", ""))
+    oven = home.joinpath("bin/oven")
+    make_directory(oven.parent())?
+    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    io_result(oven.symlink_to(installed.joinpath("bin/incan")))?
+    bakery = home.joinpath("bakery")
+    residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
+    return residents.finish(check_collected_payloads(residents, root))
+
+
+def check_collected_payloads(residents: ReleaseResidents, root: Path) -> Result[None, str]:
+    """Observe reclamation, source-level reuse, and both an old and a current store reader."""
+    finished = root.joinpath("finished")
+    shared = root.joinpath("shared")
+    for project in [finished, shared]:
+        make_directory(project.joinpath("src"))?
+        make_directory(project.joinpath("tests"))?
+        manifest = f"[project]\nname = \"{project.name()}\"\nversion = \"0.1.0\"\n"
+        write(project.joinpath("loaf.toml"), manifest + "[project.scripts]\nmain = \"src/main.incn\"\n")?
+        write(project.joinpath("src/main.incn"), "def main() -> None:\n    pass\n")?
+        write(project.joinpath("tests/test_probe.incn"), f"def test_{project.name()}() -> None:\n    assert true\n")?
+
+    run_probe(residents, shared, root)?
+    store = disk_root(residents.bakery)
+    prior = snapshot(store).map_err((error) => error.message())?
+    held = commit(put(begin(prior), "verification-test", b"before")).map_err((error) => error.message())?
+    latest = snapshot(store).map_err((error) => error.message())?
+    _ = commit(put(begin(latest), "verification-test", b"current")).map_err((error) => error.message())?
+
+    run_probe(residents, finished, root)?
+    payloads = Path(residents.bakery).joinpath("payloads")
+    before = tree_bytes(payloads)?
+    io_result(finished.remove_tree())?
+    collect_verification_phase(residents.home, root, "oven", 120, retire_residents=true)?
+    after = tree_bytes(payloads)?
+    assert after < before, f"finished Oven test payloads were retained: {before} -> {after}"
+    current = snapshot(store).map_err((error) => error.message())?
+    assert get(held, "verification-test").map_err((error) => error.message())? == Some(b"before")
+    assert get(current, "verification-test").map_err((error) => error.message())? == Some(b"current")
+
+    write(root.joinpath("shared.trace"), "")?
+    run_probe(residents, shared, root)?
+    log = read(root.joinpath("shared.trace"))?
+    assert "unit shared test: reused" in log, log
+    assert "baked test" not in log, log
+    assert tree_bytes(payloads)? == after
+    return Ok(None)
+
+
+def run_probe(residents: ReleaseResidents, project: Path, evidence: Path) -> Result[None, str]:
+    """Compile and run the project's selected test with the verifier's Bakery."""
+    name = project.name()
+    log = evidence.joinpath(f"{name}.log")
+    tested = require_step(
+        Step(
+            name=name,
+            executable=residents.oven.0,
+            arguments=["test", "tests/test_probe.incn"],
+            environment={
+                "INCAN_HOME": residents.home.0,
+                "INCAN_BAKERY": residents.bakery,
+                "OVEN_TRACE": evidence.joinpath(f"{name}.trace").0,
+            },
+            remove_environment=["OVEN_ENGINE_BINARY", "INCAN_ENGINE_TRACE"],
+            directory=Some(project),
+            log=log,
+            timeout_seconds=120,
+        ),
+    )
+    if let Err(reason) = tested:
+        return Err(reason + "\n" + read(log)?)
+    return Ok(None)

@@ -96,7 +96,7 @@ pub(super) fn nominal(
         newtype_deserialize: NewtypeDeserialize::Unselected,
         newtype_string_conversion: NewtypeStringConversion::Unselected,
         derives: Vec::new(),
-        named_type_identities: Arc::new(named),
+        named_type_identities: incan_semantics_core::body_ir::IdentityScope::share(named),
         type_parameters: Vec::new(),
         type_parameter_count: 0,
     }
@@ -158,7 +158,8 @@ fn native_enum_layout_authenticates_its_variant_payload() -> Result<(), String> 
         .ok_or("missing native enum payload")?;
     let scope = native_nominal_module(&projected.canonical).ok_or("missing native declaration scope")?;
     let module = BodyIrModule::declarations_only(scope);
-    projected.named_type_identities = Arc::new(BTreeMap::from([(key.clone(), owner)]));
+    projected.named_type_identities =
+        incan_semantics_core::body_ir::IdentityScope::share(BTreeMap::from([(key.clone(), owner)]));
     assert!(module.is_well_formed_native_enum_declaration(&projected));
     projected.variants[0].fields = vec![IncanType::Named("Y".into())];
     assert!(!module.is_well_formed_native_enum_declaration(&projected));
@@ -264,8 +265,9 @@ fn native_layout_identity_comes_from_its_record() -> Result<(), String> {
     layout.field_identities = vec![field];
     layout.field_types = vec![IncanType::Named(carrier.clone())];
     layout.field_public = vec![true];
-    let bindings = Arc::new(BTreeMap::from([(carrier.clone(), owner)]));
-    layout.named_type_identities = Arc::new(BTreeMap::from([(carrier, identity("Other"))]));
+    let bindings = incan_semantics_core::body_ir::IdentityScope::share(BTreeMap::from([(carrier.clone(), owner)]));
+    layout.named_type_identities =
+        incan_semantics_core::body_ir::IdentityScope::share(BTreeMap::from([(carrier, identity("Other"))]));
     assert!(!declaration_module.is_well_formed_nominal_declaration(&layout));
     layout.named_type_identities = bindings;
     assert!(declaration_module.is_well_formed_nominal_declaration(&layout));

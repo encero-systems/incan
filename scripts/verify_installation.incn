@@ -1,6 +1,7 @@
 """Verify one installed release toolchain against this checkout's complete contract and native-test surface."""
 
 from rust::std::env import current_exe, temp_dir
+from rust::std::mem import drop
 from rust::std::process import Command, exit
 from rust::std::string import String as RustString
 from rust::std::time import Instant
@@ -8,6 +9,7 @@ from std.environ import args, get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from pub::incan_platform.resident_processes import remove_resident_scratch
 from check_support import (
     io_result,
     json_result,
@@ -23,11 +25,14 @@ from oven_tests import (
     PROJECT_RESERVATION_BYTES as OVEN_PROJECT_RESERVATION_BYTES,
     Invocation,
     host_memory,
+    loaf_tests,
     release_builder_bakery,
     run_all_failures,
     shared_memory,
 )
+from release_helpers import command_text
 from release_memory import guarded_release_memory
+from release_residents import ReleaseResidents
 from release_support import (
     FAMILIES,
     BaselineReport,
@@ -36,6 +41,7 @@ from release_support import (
     ReservedStep,
     installed_toolchain,
     Step,
+    append_bytes,
     append_timing,
     baseline_summary,
     check_baseline,
@@ -43,13 +49,18 @@ from release_support import (
     counts_json,
     digest,
     finish_step_trace,
+    reclaim_paths,
     require_step,
     run_reserved_steps,
     run_step,
+    tree_bytes,
     write_json,
 )
 from shared_residents import shared_places
-from verification_options import parse_verification_options
+from verification_bakery_storage import collect_verification_phase, verification_bakery_barrier
+from verification_options import (
+    RECLAIM_VERIFICATION_WORK, TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, parse_verification_options,
+)
 from rust_std_dispatch import require_rust_std_dispatch
 
 const GIB: int = 1073741824
@@ -57,8 +68,10 @@ const FACET_RESERVATION_BYTES: int = 2 * GIB
 const SMALL_PROJECT_RESERVATION_BYTES: int = 2 * GIB
 const CENSUS_RUNNER_FAILURE: str = "census-runner-failure.txt"
 const CENSUS_RUNNER_FAILURE_LIMIT: int = 8192
+const RUST_FACET_PROJECTS: str = "rust-facet-projects.txt"
 const TEST_STATE_ROOT: str = "OVEN_TEST_STATE_ROOT"
 const TEST_EXECUTION_ROOT: str = "OVEN_TEST_EXECUTION_ROOT"
+const TEST_STATE_RECORD: str = "test-execution-root.txt"
 # Leave room for the runtime directory, a payload-qualified Rust harness and its filename.
 const TEST_STATE_LIMIT: int = 100
 # What one census worker reserves: a whole census at two jobs peaked at 1.73 GB (fast-census-base-1 and
@@ -143,7 +156,7 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
     # 2. The relocation audit and independent gates share only the read-only installed toolchain.
     scratch = verification_test_state()?
     installation.test_state = scratch.path().0
-    write(installation.run.joinpath("test-execution-root.txt"), installation.test_state + "\n")?
+    write(installation.run.joinpath(TEST_STATE_RECORD), installation.test_state + "\n")?
     phase_started = Instant.now()
     report, suites = run_concurrent_gates(installation)?
     retain_phase_timing(installation, "concurrent-gates", phase_started)?
@@ -184,7 +197,7 @@ def verification_release_trace() -> Result[Option[ReleaseTrace], str]:
 
 
 def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineReport, int], str]:
-    """Run independent installed gates through this built verifier and recover their typed results."""
+    """Run the shared-home gates together, then give memory measurement the home to itself."""
     physical = host_memory()
     jobs, width = match guarded_release_memory(physical) > 0:
         true => (1, 1)
@@ -196,19 +209,29 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     memory = shared_memory(physical)
     # A small Linux runner gives each gate the machine and waits for headroom before starting the next one.
     # A failing gate stops none of the others, so one run reports every failing gate.
-    failed = run_all_failures(
+    memory_position = len(invocations) - 1
+    # When no gate is running, the home's compiler workers mostly serve nobody: they belong to one Oven test's or
+    # contract case's own settings, which no later gate shares. They go back through the home's owner before the next
+    # gate, except after a gate whose workers the next one uses.
+    between = ReleaseResidents(
+        oven=installation.oven, home=installation.home, bakery=get_or("INCAN_BAKERY", ""), compilers_only=true,
+    )
+    mut failed = run_all_failures(
         verifier.0,
-        invocations,
+        invocations[:memory_position],
         width,
         memory,
-        len(invocations),
+        memory_position,
+        Some(between),
     )?
+    if len(run_all_failures(verifier.0, invocations[memory_position:], 1, memory, 1)?) != 0:
+        failed.append(memory_position)
     if len(failed) > 0:
         names = [verification_phase_name(plans[index].phase) for index in failed]
         return Err(installed_verification_failure(installation.run, names))
     for plan in plans:
         name = verification_phase_name(plan.phase)
-        timing = installation.run.joinpath(f"phase-timing-{name}.txt")
+        timing = phase_timing(installation.run, plan.phase)
         seconds = float(read(timing)?.strip())
         append_timing(installation.run.joinpath("phase-timings.tsv"), name, seconds)?
     report = installed_contract_report(installation)?
@@ -222,7 +245,7 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
 pub def verification_invocations(
     installation: Installation, plans: list[VerificationPhasePlan], jobs: int,
 ) -> Result[list[Invocation], str]:
-    """Prepare the gates with their own logs and traces, leaving shared residents to verifier teardown."""
+    """Prepare each gate's logs and short execution paths, sharing views across the two test inventories."""
     residents = shared_places(installation.home.0, release_builder_bakery())
     retain_traces = verification_traces_requested()
     mut invocations: list[Invocation] = []
@@ -232,7 +255,9 @@ pub def verification_invocations(
         if retain_traces:
             make_directory(Path(trace_environment["INCAN_ENGINE_TRACE"]))?
         if installation.test_state != "":
-            trace_environment[str(TEST_EXECUTION_ROOT)] = installation.test_state
+            directory = Path(installation.test_state).joinpath(execution_group(plan.phase))
+            make_directory(directory)?
+            trace_environment[str(TEST_EXECUTION_ROOT)] = directory.0
         invocations.append(
             Invocation(
                 name=name,
@@ -248,9 +273,23 @@ pub def verification_invocations(
                 environment=trace_environment,
                 timeout_seconds=installation.timeout_seconds * 20,
                 shared=residents,
+                # The census compiled again in a worker the driver integration started, where no other gate's
+                # worker was used by a later gate.
+                serves_next=plan.phase == VerificationPhase.DriverIntegration,
             ),
         )
     return Ok(invocations)
+
+
+def execution_group(phase: VerificationPhase) -> str:
+    """Choose one short root per independent gate, sharing the test views read by both test inventories."""
+    match phase:
+        VerificationPhase.Relocation => return "a"
+        VerificationPhase.Oven => return "t"
+        VerificationPhase.RustFacets => return "t"
+        VerificationPhase.DriverIntegration => return "d"
+        VerificationPhase.Census => return "c"
+        VerificationPhase.Memory => return "m"
 
 
 pub def installed_verification_failure(run: Path, names: list[str]) -> str:
@@ -353,8 +392,8 @@ pub def oven_test_arguments(
 
 
 pub def verification_gate_width(jobs: int) -> int:
-    """How many gates run at once: every planned gate, since each bounds its own children by what `jobs` gives it."""
-    return len(verification_phase_plans(jobs))
+    """The gates allowed to share the home, before the final memory gate retires its workers."""
+    return len(verification_phase_plans(jobs)) - 1
 
 
 pub def verification_phase_names(jobs: int) -> list[str]:
@@ -389,6 +428,10 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
     jobs = phase_positive(arguments[PHASE_JOBS_ARGUMENT], "jobs")?
     timeout_seconds = phase_positive(arguments[PHASE_TIMEOUT_ARGUMENT], "timeout")?
     installation = phase_installation(run, jobs, timeout_seconds)?
+    reclaim = disposable_verification_views()
+    held = match reclaim:
+        true => Some(io_result(verification_bakery_barrier(installation.home).lock_shared())?)
+        false => None
     started = Instant.now()
     trace = verification_release_trace()?
     name = verification_phase_name(phase)
@@ -404,10 +447,111 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
         (Some(selected), Some(opened)) => selected.finish(opened)
         (Some(selected), None) => selected.complete()
         _ => Ok(None)
-    outcome?
-    finished?
-    write(installation.run.joinpath(f"phase-timing-{name}.txt"), str(started.elapsed().as_secs_f64()) + "\n")?
-    return Ok(None)
+    recorded = outcome.and_then((_) => finished).and_then(
+        (_) => record_verification_phase(installation, phase, started.elapsed().as_secs_f64(), reclaim),
+    )
+    drop(held)
+    if reclaim and phase != VerificationPhase.Relocation:
+        collected = collect_verification_phase(
+            installation.home, installation.run, name, installation.timeout_seconds,
+            may_retire_phase_residents(run, phase),
+        )
+        if let Err(reason) = collected:
+            if let Err(failure) = recorded:
+                return Err(f"{failure}\n{reason}")
+            return Err(reason)
+    return recorded
+
+
+def may_retire_phase_residents(run: Path, phase: VerificationPhase) -> bool:
+    """Keep the direct-driver workers until the Census that can reuse their work has finished."""
+    match phase:
+        VerificationPhase.DriverIntegration => return false
+        VerificationPhase.Census | VerificationPhase.Memory => return true
+        _ =>
+            return not run.joinpath("driver-integration").is_dir() or phase_timing(run, VerificationPhase.Census).is_file()
+
+
+pub def record_verification_phase(
+    installation: Installation, phase: VerificationPhase, elapsed: float, reclaim_targets: bool,
+) -> Result[None, str]:
+    """
+    Record a successful gate and retire its reproducible work after its last consumer.
+
+    The Oven tests and direct-driver helper share the Oven project. Both gates and the Rust facets can use
+    Loaf targets. The two test inventories share their short execution views.
+    """
+    timing = f"{elapsed}\n"
+    oven_readers = [VerificationPhase.Oven, VerificationPhase.DriverIntegration]
+    loaf_readers = oven_readers + [VerificationPhase.RustFacets]
+    checkout_targets = reclaim_targets and phase in loaf_readers
+    execution_scratch = owned_execution_scratch(installation, phase)?
+    if not checkout_targets and execution_scratch is None:
+        return write(phase_timing(installation.run, phase), timing)
+    # A reader publishes its timing while holding the same lock as the reclaim decision.
+    held = io_result(installation.run.joinpath("verification-targets").lock_exclusive())?
+    bytes_log = installation.run.joinpath("verification-reclaimed.tsv")
+    if checkout_targets:
+        if phase in oven_readers and other_readers_finished(installation.run, oven_readers, phase):
+            size = reclaim_paths([installation.root.joinpath("workspaces/oven/target")])?
+            append_bytes(bytes_log, "reclaimed/oven-target", size)?
+        if other_readers_finished(installation.run, loaf_readers, phase):
+            size = reclaim_paths(finished_loaf_targets(installation)?)?
+            append_bytes(bytes_log, "reclaimed/loaf-test-targets", size)?
+    if let Some(scratch) = execution_scratch:
+        group = execution_group(phase)
+        test_readers = [VerificationPhase.Oven, VerificationPhase.RustFacets]
+        if phase not in test_readers or other_readers_finished(installation.run, test_readers, phase):
+            size = tree_bytes(scratch)?
+            remove_resident_scratch(installation.oven, scratch)?
+            append_bytes(bytes_log, f"reclaimed/execution/{group}", size)?
+    return write(phase_timing(installation.run, phase), timing)
+
+
+def owned_execution_scratch(installation: Installation, phase: VerificationPhase) -> Result[Option[Path], str]:
+    """Use only the gate's assigned child of the verifier-owned temporary root, never a caller's bare root."""
+    record = installation.run.joinpath(TEST_STATE_RECORD)
+    if installation.test_state == "" or not record.is_file():
+        return Ok(None)
+    parent = Path(read(record)?.strip())
+    scratch = parent.joinpath(execution_group(phase))
+    if scratch.0 != installation.test_state:
+        return Ok(None)
+    if io_result(scratch.resolve())?.0 != scratch.0:
+        return Err(f"installed verification scratch changed location: {scratch.0}")
+    return Ok(Some(scratch))
+
+
+def phase_timing(run: Path, phase: VerificationPhase) -> Path:
+    """Locate the evidence written only once a gate has finished its verification work."""
+    return run.joinpath(f"phase-timing-{verification_phase_name(phase)}.txt")
+
+
+def other_readers_finished(run: Path, phases: list[VerificationPhase], completed: VerificationPhase) -> bool:
+    """Check that every consumer beside the one recording completion has already finished successfully."""
+    for phase in phases:
+        if phase != completed and not phase_timing(run, phase).is_file():
+            return false
+    return true
+
+
+def finished_loaf_targets(installation: Installation) -> Result[list[Path], str]:
+    """Select target views under the known Loaf roots the successful gates tested."""
+    loaves = io_result(installation.root.joinpath("loaves").resolve())?
+    facets = read(installation.run.joinpath(RUST_FACET_PROJECTS))?.strip().split("\n")
+    mut projects = [installation.root.joinpath(facet) for facet in facets]
+    projects += [source.parent().parent() for source in loaf_tests(loaves)?]
+    mut seen: set[str] = set()
+    mut targets: list[Path] = []
+    for project in projects:
+        root = io_result(project.resolve())?
+        if not root.0.startswith(loaves.0 + "/"):
+            return Err(f"verified test project is outside the Loaves tree: {project.0}")
+        if root.0 in seen:
+            continue
+        seen.add(root.0)
+        targets.append(root.joinpath("target"))
+    return Ok(targets)
 
 
 def run_selected_phase(
@@ -424,7 +568,9 @@ def run_selected_phase(
         VerificationPhase.DriverIntegration => run_driver_integration(installation)?
         VerificationPhase.Census =>
             runner = build_census_runner(installation, trace)?
-            _ = run_contracts(installation, runner)?
+            report = run_contracts(installation, runner)?
+            if get_or(str(RECLAIM_VERIFICATION_WORK), "") == "1":
+                reclaim_census_scratch(installation, report)?
         VerificationPhase.Memory => measure_memory(installation)?
     return Ok(None)
 
@@ -669,6 +815,7 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
     mut planned: list[ReservedStep] = []
     mut projects: list[str] = []
     environment = builder_environment(installation, release_builder_bakery())
+    private_dependencies = disposable_verification_views()
     manifests = sorted(
         [path.0 for path in io_result(installation.root.joinpath("loaves").rglob("loaf.toml"))?],
     )
@@ -681,13 +828,16 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
         relative = project.0[len(installation.root.0) + 1:]
         label = relative.replace("/", "-")
         projects.append(relative)
+        mut environment_for_project = environment.clone()
+        if private_dependencies:
+            environment_for_project[str(TEST_DEPENDENCY_VIEW_PROJECT)] = project.0
         planned.append(
             ReservedStep(
                 child=Step(
                     name=relative,
                     executable=installation.oven.0,
                     arguments=["test", project.0, "--profile", "release"],
-                    environment=environment,
+                    environment=environment_for_project,
                     remove_environment=["RUSTC_BOOTSTRAP"],
                     directory=Some(installation.root),
                     log=output.joinpath(f"{label}.log"),
@@ -706,6 +856,7 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
     )?
     if len(failed) > 0:
         return Err("Rust facet test failures: " + ", ".join([projects[index] for index in failed]))
+    write(installation.run.joinpath(RUST_FACET_PROJECTS), "\n".join(projects) + "\n")?
     return Ok(len(projects))
 
 
@@ -733,39 +884,14 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
         evidence.joinpath("helper-build.log"),
     )
     helper_build.environment = builder_environment(installation, release_builder_bakery())
+    if disposable_verification_views():
+        helper_build.environment[str(TEST_DEPENDENCY_VIEW_PROJECT)] = helper_source.parent().parent().0
     require_step(helper_build)?
     helper = installation.root.joinpath("workspaces/oven/target/incan/release/bin/oven")
     if not helper.is_file():
         return Err(f"native description helper was not built: {helper.0}")
 
-    identity_project = evidence.joinpath("identity-probe")
-    make_directory(identity_project.joinpath("src"))?
-    write(
-        identity_project.joinpath("loaf.toml"),
-        "[project]\nname = \"identity_probe\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
-    )?
-    write(
-        identity_project.joinpath("src/main.incn"),
-        "def main() -> None:\n    \"\"\"Run the direct-driver identity probe.\"\"\"\n    println(\"identity\")\n",
-    )?
-    identity_unit = evidence.joinpath("identity.unit.json")
-    describe_unit(installation, oven, identity_project.joinpath("src/main.incn"), identity_unit)?
-    identity_program = evidence.joinpath("verify_identity.incn")
-    _ = io_result(
-        installation.root
-            .joinpath("loaves/toolchain/incan-rustc-driver/tests/verify_identity.incn")
-            .copy(identity_program, true, true),
-    )?
-    require_step(
-        command_step(
-            installation,
-            "driver-identity",
-            installation.oven.0,
-            ["run", identity_program.0, "--", driver.0, sysroot.0, identity_unit.0, executables.joinpath("i").0],
-            installation.root,
-            evidence.joinpath("identity.log"),
-        ),
-    )?
+    run_driver_identity(installation, oven, driver, sysroot, evidence)?
 
     fixture = installation.root.joinpath(
         "loaves/toolchain/incan-rustc-driver/tests/fixtures/runtime_dependencies/empty.incn",
@@ -801,6 +927,55 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
         ),
     )?
     return Ok(None)
+
+
+def run_driver_identity(
+    installation: Installation, oven: Path, driver: Path, sysroot: Path, evidence: Path,
+) -> Result[None, str]:
+    """Run the identity probe when the effective user is subject to its permission check."""
+    identity_log = evidence.joinpath("identity.log")
+    if record_driver_identity_skip(identity_log, command_text("id", ["-u"])?)?:
+        return Ok(None)
+
+    identity_project = evidence.joinpath("identity-probe")
+    make_directory(identity_project.joinpath("src"))?
+    write(
+        identity_project.joinpath("loaf.toml"),
+        "[project]\nname = \"identity_probe\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
+    )?
+    write(
+        identity_project.joinpath("src/main.incn"),
+        "def main() -> None:\n    \"\"\"Run the direct-driver identity probe.\"\"\"\n    println(\"identity\")\n",
+    )?
+    identity_unit = evidence.joinpath("identity.unit.json")
+    describe_unit(installation, oven, identity_project.joinpath("src/main.incn"), identity_unit)?
+    identity_program = evidence.joinpath("verify_identity.incn")
+    _ = io_result(
+        installation.root
+            .joinpath("loaves/toolchain/incan-rustc-driver/tests/verify_identity.incn")
+            .copy(identity_program, true, true),
+    )?
+    execution = Path(installation.test_state).joinpath("i")
+    return require_step(
+        command_step(
+            installation,
+            "driver-identity",
+            installation.oven.0,
+            ["run", identity_program.0, "--", driver.0, sysroot.0, identity_unit.0, execution.0],
+            installation.root,
+            identity_log,
+        ),
+    )
+
+
+pub def record_driver_identity_skip(log: Path, effective_user_id: str) -> Result[bool, str]:
+    """Record an identity probe that could not run when the effective user ID reported by `id -u` is zero."""
+    if effective_user_id.strip() != "0":
+        return Ok(false)
+    reason = "NOT RUN driver identity: effective user ID 0 can write to a read-only home"
+    write(log, reason + "\n")?
+    println(reason)
+    return Ok(true)
 
 
 def describe_unit(installation: Installation, oven: Path, source: Path, output: Path) -> Result[None, str]:
@@ -883,6 +1058,20 @@ def run_contracts(installation: Installation, runner: Path) -> Result[BaselineRe
     )?
     write_json(installation.run.joinpath("counts.json"), counts_json(report.counts))?
     return Ok(report)
+
+
+pub def reclaim_census_scratch(installation: Installation, report: Borrowed[BaselineReport]) -> Result[None, str]:
+    """Reclaim private fixture work once a passing census has retained its verdicts and counts."""
+    if report.counts.failed > 0 or require_lsp_contract(report).is_err():
+        return Ok(None)
+    scratch = installation.run.joinpath("scratch")
+    if scratch.is_symlink():
+        return Err(f"installed census scratch changed location: {scratch.0}")
+    if not scratch.exists():
+        return Ok(None)
+    size = tree_bytes(scratch)?
+    remove_resident_scratch(installation.oven, scratch)?
+    return append_bytes(installation.run.joinpath("census-reclaimed.tsv"), "reclaimed/census-scratch", size)
 
 
 pub def census_arguments(oven: Path, fixtures: Path, scratch: Path, jobs: int, timeout_seconds: int) -> list[str]:

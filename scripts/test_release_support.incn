@@ -52,7 +52,6 @@ from release_support import (
     process_identities,
     release_process_census,
     release_process_tree,
-    reclaim_paths,
     record_tree_sample,
     release_rust_cache_root,
     reserved_admitted,
@@ -68,7 +67,7 @@ from release_support import (
     verification_program,
 )
 from reference_cache import census_inputs
-from release_helpers import install_program
+from release_helpers import install_program, reclaim_release_scratch
 from release_registry_fixture import assert_stage_registry_pin_transition
 from release_verification_fixture import assert_installed_verification_retention
 from release_verifier_teardown import finish_installed_verifier
@@ -143,6 +142,7 @@ def test_release_census_shares_compilation_without_dropping_a_family() -> Result
     assert arguments[9:] == [family for family in FAMILIES]
     assert reference_census_jobs(1) == 1
     assert reference_census_jobs(4) == 2
+    assert reference_census_jobs(3, false) == 3
     worker = reference_worker_arguments(Path("source"), Path("out"), Path("home"), Path("lsp"), 4, 120, Path("cache"))
     assert worker == [
         "run",
@@ -157,6 +157,7 @@ def test_release_census_shares_compilation_without_dropping_a_family() -> Result
         "120",
         "cache",
     ]
+    assert reference_worker_arguments(Path("s"), Path("o"), Path("h"), Path("l"), 3, 120, Path("c"), false)[8] == "3"
     return Ok(None)
 
 
@@ -560,7 +561,7 @@ def test_release_arguments_refuse_ambiguous_or_unbounded_invocations() -> Result
     usage = (
         "usage: release.incn SHA OUT [--keep-trees] [--retain-verified-home] [--prove-fixed-point] "
         + "[--seed-source SHA] [--seed-bridge SHA] [--jobs N] [--timeout SECONDS] [--reference-cache DIR] "
-        + "[--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE]"
+        + "[--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE | --fixed-point-only]"
     )
     assert refused_release([SHA]) == usage
     assert refused_release([SHA, "out", "--reference-cache"]) == "--reference-cache needs the directory of reusable seed censuses"
@@ -914,15 +915,15 @@ def test_release_scratch_reclamation_is_exact_and_retains_peak_evidence() -> Res
         Err(message) => assert "rustc" in message
     evidence = root.joinpath("tree-samples.tsv")
     assert record_tree_sample(root, evidence, "before")? == 8
-    assert reclaim_paths([scratch])? == 5
-    after = record_tree_sample(root, evidence, "after")?
+    reclaim_release_scratch(root, "reference-scratch", [scratch])?
+    assert read(root.joinpath("timings.tsv"))? == "bytes/reclaimed/reference-scratch\t5\n"
     assert not scratch.exists()
     assert io_result(io_result(retained.lstat())?.readonly())?
     io_result(retained.chmod(false))?
     assert io_result(retained.joinpath("artifact").read_bytes())? == b"abc"
     peak = int(read(root.joinpath("tree-peak.txt"))?.strip())
-    assert peak >= after
-    assert read(evidence)?.contains("before\t")
+    assert peak >= tree_bytes(retained)?
+    assert read(evidence)?.contains("after-reference-scratch\t")
     assert_installed_verification_retention(temporary.path().joinpath("default-cleanup"), SHA, [])?
     assert_installed_verification_retention(temporary.path().joinpath("keep-trees"), SHA, ["--keep-trees"])?
     assert_installed_verification_retention(temporary.path().joinpath("verified-home"), SHA, ["--retain-verified-home"])?

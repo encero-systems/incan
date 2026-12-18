@@ -319,17 +319,53 @@ fn owned_values_are_lent_to_borrows() -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-/// A builtin list or dict method through a borrow plans on the value the borrow names, in both spellings: `append`
-/// through an exclusive borrow, `count`, `keys` and `len` through a shared one.
+/// Builtin collection, text, and bytes operations plan through the checked reference in either borrow spelling.
 #[test]
 fn builtin_methods_through_borrows_plan_on_their_referent() -> Result<(), Box<dyn std::error::Error>> {
-    let template = "def grow(mut items: {borrow_mut:list[int]}) -> None:\n    items.append(1)\n\ndef size(items: {borrow:list[int]}) -> int:\n    return items.count(1) + len(items)\n\ndef names(table: {borrow:dict[str, int]}) -> int:\n    return len(table.keys())\n";
+    let template = r#"def grow(mut items: {borrow_mut:list[int]}) -> None:
+    items.append(1)
+
+def size(items: {borrow:list[int]}) -> int:
+    return items.count(1) + len(items)
+
+def names(table: {borrow:dict[str, int]}) -> int:
+    return len(table.keys())
+
+def text(word: {borrow:str}) -> str:
+    return word.upper()
+
+def text_length(word: {borrow:str}) -> int:
+    return len(word)
+"#;
     for spelling in [NATIVE, EXPLICIT] {
         let plans = planned(&spelled(template, spelling))?;
-        for name in ["grow", "size", "names"] {
+        for name in ["grow", "size", "names", "text"] {
             let plan = function(&plans, name)?;
             assert!(!plan.contains("nsupported"), "{name}: {plan}");
         }
+        let length = function(&plans, "text_length")?;
+        assert!(length.contains("length_text"), "{length}");
+    }
+    let bytes = planned(
+        r#"def byte_width(data: Borrowed[bytes]) -> int:
+    alias: Borrowed[bytes] = data
+    return len(alias.as_slice()) + len((alias.as_slice())) + len(alias[:2])
+"#,
+    )?;
+    let plan = function(&bytes, "byte_width")?;
+    assert!(!plan.contains("nsupported"), "{plan}");
+    Ok(())
+}
+
+/// An unannotated local bound to a borrowed collection or byte input names that input's reference, so it plans like
+/// the input itself instead of taking a reference to the reference.
+#[test]
+fn a_local_bound_to_a_borrowed_input_names_its_reference() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def size(values: Borrowed[list[int]]) -> int:\n    alias = values\n    again = alias\n    return len(again) + len(alias)\n\ndef keys(table: Borrowed[dict[str, int]]) -> int:\n    alias = table\n    return len(alias)\n\ndef has(seen: Borrowed[set[int]]) -> bool:\n    alias = seen\n    return 1 in alias\n\ndef width(data: Borrowed[bytes]) -> int:\n    alias = data\n    return len(alias)\n";
+    let plans = planned(source)?;
+    for name in ["size", "keys", "has", "width"] {
+        let plan = function(&plans, name)?;
+        assert!(!plan.contains("nsupported"), "{name}: {plan}");
     }
     Ok(())
 }

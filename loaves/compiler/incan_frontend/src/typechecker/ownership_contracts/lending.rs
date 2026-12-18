@@ -41,6 +41,7 @@ impl flow::Projection {
 #[derive(Default)]
 pub(crate) struct LendingPlaces<'a> {
     aliases: BTreeMap<&'a CanonicalSymbolId, Alias<'a>>,
+    carried: BTreeMap<&'a CanonicalSymbolId, (&'a flow::Graph, &'a [flow::LoanId])>,
 }
 
 /// One graph-owned alias and the live loan the checker analyzed for it.
@@ -53,9 +54,27 @@ struct Alias<'a> {
 /// Denote source storage without losing the exact identity of an invocation-owned temporary.
 #[derive(PartialEq, Eq)]
 enum StorageRoot<'a> {
-    Source(&'a CanonicalSymbolId),
+    Slot(LendingSlot<'a>),
     Invocation(&'a flow::Root),
+}
+
+/// A physical binding slot. Checked source bindings carry their canonical identity, including through shadowing.
+/// Temporaries, unresolved bindings and separate capture slots keep their executable identity.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LendingSlot<'a> {
+    Source(&'a CanonicalSymbolId),
     Compiler(bir::LocalId),
+}
+
+impl<'a> LendingSlot<'a> {
+    /// Resolve a frame slot without following the loan it may store.
+    pub(crate) fn for_local(local: bir::LocalId, locals: &'a [bir::LocalDecl]) -> Self {
+        locals
+            .get(local.index())
+            .filter(|declaration| declaration.origin != bir::LocalOrigin::Captured)
+            .and_then(|declaration| declaration.identity.as_deref())
+            .map_or(Self::Compiler(local), Self::Source)
+    }
 }
 
 /// A checked source path followed by any additional projections the executable read selected.
@@ -86,20 +105,28 @@ impl<'a> StoragePath<'a> {
 impl<'a> LendingPlaces<'a> {
     /// Index each validated alias by its lexical declaration. The graph remains the owner of all projection paths.
     pub(crate) fn new(modules: &[&'a TypeCheckInfo]) -> Self {
-        let aliases = modules
+        let flows = modules
             .iter()
             .flat_map(|facts| facts.protocols.explicit_input_flow.values())
             .filter_map(|flow| match flow {
-                InputFlow::Checked { graph, analysis } if !graph.local_loans.is_empty() => Some((graph, analysis)),
+                InputFlow::Checked { graph, analysis } => Some((graph, analysis)),
                 _ => None,
-            })
-            .flat_map(|(graph, analysis)| {
-                graph.local_loans.iter().filter_map(move |(identity, &id)| {
+            });
+        let mut places = Self::default();
+        for (graph, analysis) in flows {
+            places
+                .aliases
+                .extend(graph.local_loans.iter().filter_map(|(identity, &id)| {
                     graph.loans.get(id.0).map(|_| (identity, Alias { graph, analysis, id }))
-                })
-            })
-            .collect();
-        Self { aliases }
+                }));
+            places.carried.extend(
+                graph
+                    .dependent_locals
+                    .iter()
+                    .map(move |(identity, loans)| (identity, (graph, loans.as_slice()))),
+            );
+        }
+        places
     }
 
     /// Test two executable places against the checker's source storage relation. Lookup is lexical, so a
@@ -108,6 +135,34 @@ impl<'a> LendingPlaces<'a> {
         let left = self.storage(left, locals);
         let right = self.storage(right, locals);
         left.root == right.root && projections_overlap(left.keys(), right.keys())
+    }
+
+    /// Check whether an executable slot reaches the selected owner's storage through a source alias or a loan
+    /// stored inside an owned carrier. The carrier itself has independent storage.
+    pub(crate) fn retains(&self, owner: &bir::Place, holder: bir::LocalId, locals: &[bir::LocalDecl]) -> bool {
+        if locals
+            .get(holder.index())
+            .is_some_and(|local| local.origin == bir::LocalOrigin::Captured)
+        {
+            return owner.local_id() == Some(holder);
+        }
+        if self.overlaps(owner, &bir::Place::from_local(holder), locals) {
+            return true;
+        }
+        let LendingSlot::Source(identity) = LendingSlot::for_local(holder, locals) else {
+            return false;
+        };
+        let Some((graph, loans)) = self.carried.get(identity) else {
+            return false;
+        };
+        let owner = self.storage(owner, locals);
+        loans.iter().filter_map(|loan| graph.loans.get(loan.0)).any(|loan| {
+            owner.root == StorageRoot::from_source(&loan.source.root)
+                && projections_overlap(
+                    owner.keys(),
+                    loan.source.projection.iter().map(flow::Projection::overlap_key),
+                )
+        })
     }
 
     /// Ask whether the source declaration has a checked loan and whether an overlapping write invalidates it.
@@ -146,32 +201,40 @@ impl<'a> LendingPlaces<'a> {
         let suffix = place.projection.as_slice();
         match &place.root {
             bir::PlaceRoot::Global(global) => StoragePath {
-                root: StorageRoot::Source(&global.identity),
+                root: StorageRoot::Slot(LendingSlot::Source(&global.identity)),
                 prefix: &[],
                 suffix,
             },
             bir::PlaceRoot::Local(id) => {
                 let identity = locals.get(id.index()).and_then(|local| local.identity.as_deref());
-                if let Some(alias) = identity.and_then(|identity| self.aliases.get(identity)) {
+                let slot = identity.map_or(LendingSlot::Compiler(*id), LendingSlot::Source);
+                if let LendingSlot::Source(identity) = slot
+                    && let Some(alias) = self.aliases.get(identity)
+                {
                     let loan = &alias.graph.loans[alias.id.0].source;
-                    let root = match &loan.root {
-                        flow::Root::Binding(identity) => StorageRoot::Source(identity),
-                        root @ flow::Root::Temporary { .. } => StorageRoot::Invocation(root),
-                    };
                     let suffix = suffix.strip_prefix(&[bir::PlaceElem::Deref]).unwrap_or(suffix);
                     return StoragePath {
-                        root,
+                        root: StorageRoot::from_source(&loan.root),
                         prefix: &loan.projection,
                         suffix,
                     };
                 }
-                let root = identity.map_or(StorageRoot::Compiler(*id), StorageRoot::Source);
                 StoragePath {
-                    root,
+                    root: StorageRoot::Slot(slot),
                     prefix: &[],
                     suffix,
                 }
             }
+        }
+    }
+}
+
+impl<'a> StorageRoot<'a> {
+    /// Resolve the graph's root to the same storage identity used by executable places.
+    fn from_source(root: &'a flow::Root) -> Self {
+        match root {
+            flow::Root::Binding(identity) => Self::Slot(LendingSlot::Source(identity)),
+            root @ flow::Root::Temporary { .. } => Self::Invocation(root),
         }
     }
 }

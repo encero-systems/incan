@@ -14,7 +14,7 @@ retryable.
 
 from rust::incan_loaf_names import native_crate_name
 from rust::std::fs import read_link
-from rust::std::os::unix::process import CommandExt, ExitStatusExt
+from rust::std::os::unix::process import CommandExt
 from trace_adapter import flush as flush_trace
 from rust::std::process import Command
 from std.fs import Path
@@ -54,6 +54,7 @@ from compiler_refusals import (
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
 from compiler_worker import relay_console
 from core_process import wait_for_command
+from exit_status import waited_status
 from engine_overlay import EDITOR_DOCUMENT_SCHEMA
 from engine_program_records import NativeUnit
 from observation import trace, trace_launch
@@ -81,7 +82,9 @@ from publication import place
 from view_directory import replace_view_directory
 from view_lock import write_view_lock
 from unit_freshness import Key, unit_key
+from preparation_evidence import CompilerRejection, PreparationCause, record_compiler_refusal
 from unit_rust import obtain_library_unit, prepare_native
+from unit_transport import captured_check_arguments
 from shared_link import carriers_present, development_link, library_witness, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
@@ -159,8 +162,10 @@ pub def check_prepared(
             options.append("--retain-checked-modules")
         records = ["--graph-body-records", directory.0]
         sidecar = Some(report)
-    # The compiler reads its check options in this order: body report, retained modules, editor document, records.
+    # The compiler reads its check options in this order: body report, retained modules, editor document, captured
+    # sources, records.
     options.extend(document)
+    options.extend(captured_check_arguments(toolchain))
     options.extend(records)
     # 3. The record's identity covers the key, the report format and its products, so reports are kept apart.
     code = check_or_replay(ready, toolchain, path, format, bakery()?, key, options, products)?
@@ -192,6 +197,7 @@ pub model Made:
 
     # The compiler's exit code; zero when the output exists.
     pub code: i32
+    pub rejection: Option[CompilerRejection] = None
     # The executable view to start, also reported by the host's executable-path lookup.
     pub launch: Path
     # Whole-unit producer evaluations and published native units of an executable; a bakery hit evaluates and bakes
@@ -255,7 +261,9 @@ pub def make_unit(
     # 3. Both libraries and executables reuse their complete, unchanged artifact sets.
     if ready.kind == "library":
         built = obtain_library_unit(ready, toolchain, output)?
-        return Ok(Made(code=built.code, launch=output, fact=built.library_fact))
+        return Ok(Made(
+            code=built.code, launch=output, fact=built.library_fact, rejection=built.rejection,
+        ))
     return obtain_executable(
         ready, toolchain, output, unit_key(ready, toolchain)?, development, for_execution=for_execution,
     )
@@ -274,7 +282,10 @@ pub def prepare_project_library(
     if let Some(key) = unit.project_library:
         library_path = library_output(unit, key, native_crate_name(key))
         program = unit.kind == "program"
-        built = compile_project_library(shared_library(unit, key)?, toolchain, library_path, program, provider_body_work)?
+        mut library = shared_library(unit, key)?
+        if program:
+            library.preparation = None
+        built = compile_project_library(library, toolchain, library_path, program, provider_body_work)?
         if built.code == 0:
             mut loaf = library_loaf(unit, key, library_path)
             if let Some(fact) = built.fact:
@@ -284,8 +295,17 @@ pub def prepare_project_library(
             described.project_library = None
             described.excluded_sources = []
         else:
+            _ = record_compiler_refusal(
+                unit.preparation, PreparationCause.DependencyLibrary,
+                project_library_refusal(built.code), built.rejection,
+            )
             return Ok((described, built.code))
     return Ok((described, 0))
+
+
+pub def project_library_refusal(code: i32) -> str:
+    """Report a project library that the requesting test requires."""
+    return f"the required project library compiler exited with {code}"
 
 
 def compile_project_library(
@@ -767,14 +787,7 @@ pub class ProgramLaunch:
         if wait or trace_failed or self.scratch is not None:
             finished = wait_for_command(command, self.logical)
             self.release_pin()
-            status = finished?
-            match status.code():
-                Some(code) => return Ok(code)
-                None =>
-                    if trace_failed or self.scratch is not None:
-                        if let Some(signal) = status.signal():
-                            return Ok(128i32 + signal)
-                    return Ok(1)
+            return Ok(waited_status(finished?, "run", "the program"))
         failure = command.exec()
         self.release_pin()
         return Err(f"cannot run {self.logical}: {failure}")

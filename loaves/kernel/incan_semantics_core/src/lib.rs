@@ -40,6 +40,7 @@ mod hir;
 pub mod namespace;
 pub mod receipts;
 pub mod record_identity;
+pub mod registry_value_types;
 pub mod semantic_digest;
 pub mod stable_identity;
 #[cfg(test)]
@@ -63,8 +64,8 @@ pub use hir::{
 pub use types::{
     AbiV0Ownership, AbiV0Representation, AbiV0ReservedFacts, AbiV0RuntimeRequirement, AbiV0TypeFacts,
     AbiV0TypeIdentity, IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType,
-    RuntimeBuiltinType, RuntimeCarrier, function_type, generic, native_array_type, rust_tuple_arity,
-    substitute_type_parameters, write_rust_type_with_nominal_names,
+    RuntimeBuiltinType, RuntimeCarrier, TraitTokenIdentity, function_type, generic, native_array_type,
+    rust_tuple_arity, substitute_type_parameters, write_rust_type_with_nominal_names,
 };
 
 /// Stable feature key used by parser handoff and semantics dispatch.

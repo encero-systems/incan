@@ -3,6 +3,7 @@
 from std.fs import Path
 from std.json import JsonValue
 from files import items, json_text, optional_text, parse_json, read, required, required_text
+from graph_native_commands import mixed_fixture_run
 from run import invoke
 
 
@@ -12,7 +13,7 @@ pub def build_mixed_fixture(incan: str, project: Path) -> Result[None, str]:
     initial = invoke(incan, query, project)?
     if initial.code != Some(0):
         return Err(f"mixed fixture inspection before building failed: {initial.stderr}")
-    output = invoke(incan, ["run", "src/main.incn"], project)?
+    output = invoke(incan, mixed_fixture_run(), project)?
     if output.code != Some(0) or output.stdout.strip() != "917":
         return Err(f"mixed fixture run failed: {output.stdout} {output.stderr}")
     return Ok(None)

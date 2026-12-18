@@ -474,7 +474,7 @@ def fields_bounded(span: Borrowed[EngineSpan]) -> bool:
 
 def bounded(value: Borrowed[str]) -> bool:
     """Whether a source string fits its UTF-8 wire bound before native JSON escaping."""
-    return int(value.len()) <= MAX_TEXT
+    return int(RustString.len(value)) <= MAX_TEXT
 
 
 def names_no_file(destination: str) -> bool:
@@ -495,7 +495,7 @@ pub def append(destination: str, text: Borrowed[str]) -> Result[None, TraceError
     """Queue one bounded record on a retained channel; callers flush at their process lifecycle boundary."""
     if names_no_file(destination):
         return Err(TraceError.Channel)
-    if len(text) > MAX_RECORD:
+    if int(RustString.len(text)) > MAX_RECORD:
         return Err(TraceError.RecordBound)
     return CHANNELS.append(destination, text)
 

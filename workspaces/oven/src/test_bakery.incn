@@ -32,6 +32,11 @@ from bakery import (
 from bakery_records import Fact, claim_file, decode_fact, layout_fact_text, record_key, staging_root
 from bakery_views import VIEW_RECORD, layout_identity, read_view
 from view_lock import read_view_lock, write_view_lock
+from view_directory import view_test_dependencies
+from verification_execution_layout import verification_library_view
+from request_environment import (
+    EnvironmentEntry, TEST_DEPENDENCY_VIEW_PROJECT, TEST_EXECUTION_ROOT, begin_environment, end_environment,
+)
 from store_selection_records import read_binding
 from bakery_roots import collect, lease_unit, leased_units, register_root
 from pub::incan_platform.process_lease import ProcessLease
@@ -360,6 +365,55 @@ pub def test_view_replaces_a_different_payload_with_the_same_size_and_timestamp(
     work = finish_counting()
     assert not replaced
     assert work.hashes == 0, "an unchanged directory view hashed a published member"
+    return Ok(None)
+
+
+pub def test_private_rust_test_dependencies_share_only_immutable_products() -> Result[None, str]:
+    """Share admitted inputs within the assigned verifier project and keep ordinary outputs editable."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = root.joinpath("project")
+    nested = project.joinpath("fixture")
+    begin_environment(
+        Some([
+            EnvironmentEntry(name=str(TEST_EXECUTION_ROOT).encode("utf-8"), value=root.0.encode("utf-8")),
+            EnvironmentEntry(name=str(TEST_DEPENDENCY_VIEW_PROJECT).encode("utf-8"), value=project.0.encode("utf-8")),
+        ]),
+    )
+    assigned = verification_library_view(dependency_artifact_dir(project.0, "dep", "release"))
+    fixture = verification_library_view(dependency_artifact_dir(nested.0, "dep", "release"))
+    end_environment()
+    assert assigned?
+    assert not fixture?
+
+    store = root.joinpath("bakery")
+    identity = digest_of("ce")
+    held = claim(store, identity)?
+    staged = staging(store, identity)?
+    products = ["libdep.rlib", "dep.incngraph", "dep.incngraph.rustabi", "dep.incnchecked"]
+    for member in products + ["library.d"]:
+        write(staged.joinpath(member), member)?
+    fact = seal(store, identity, staged, "rust", "private test dependency", [], "test")?
+    drop(held)
+    view = root.joinpath("private")
+    assert view_test_dependencies(store, fact, view)?
+    for member in products:
+        path = view.joinpath(member)
+        assert path.is_symlink(), f"{member} occupied its own file in verifier scratch"
+        payload = match fact_file(store, fact, member):
+            Some(found) => found
+            None => return Err(f"missing payload for {member}")
+        assert io_result(path.resolve())?.0 == io_result(payload.resolve())?.0
+    assert not view.joinpath("library.d").is_symlink()
+    replaced = view_test_dependencies(store, fact, view)?
+    assert not replaced
+    assert view_directory(store, fact, view)?
+    replaced_writable = view_test_dependencies(store, fact, view)?
+    assert not replaced_writable, "the verifier replaced intact writable outputs and would have to restore them"
+    for member in products:
+        assert not view.joinpath(member).is_symlink()
+        write_file(view.joinpath(member), "edited output")?
+        assert payload_text(store, identity, member)? == member
     return Ok(None)
 
 

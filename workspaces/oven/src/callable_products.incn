@@ -7,18 +7,19 @@ from rust::std::rc import Rc
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from std.json import JsonValue
-from files import json_text, read_json
+from files import json_text
 from home import loaf_build_dir, unit_ledger
 from json_fields import array_value, required_items, required_text, string_value
 from graph_queries import text
 from loaf_local_graph import unique
 from manifest_vocabulary import manifest_vocabulary
+from native_closure_input import NativeClosureInput
 from observation import Ledger, load_ledger, trace
 from retained_readings import library_publication_reading
 from retained_reading_records import NATIVE_REVISION, PUBLIC_RUST_SURFACE
-from rust_library_item_paths import linked_record_path
+from rust_library_item_paths import linked_record_paths
 from toolchain import NativeCrate, Toolchain
-from unit import GRAPH_RUST_RECORDS, UnitDescription, UnitLoaf
+from unit import CheckedProductRefusal, GRAPH_RUST_RECORDS, UnitDescription, UnitLoaf
 from unit_sources import SourceGraph
 from unit_freshness import (
     ArtifactIdentities,
@@ -47,26 +48,21 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
     3. Name item products by that context; each product separately validates its exact current source.
     """
     # 1. Owned vocabulary and C headers have no admitted item producer in this slice.
-    if (
-        unit.vocab is not None
-        or unit.vocabulary
-        or unit.vocab_desugarer
-        or len(unit.c_headers) != 0
-        or len(unit.cloves) != 0
-    ):
+    if let Some(reason) = product_policy(unit):
         trace(f"{unit.package}: checked-source reuse refused for executable vocabulary or C headers")
         mut refused = unit.clone()
         refused.checked_context = None
         refused.lowering_context = None
         refused.checked_products = None
+        refused.checked_product_refusal = Some(reason)
         return Ok(refused)
     # 2. Profile flags never enter checked-source equivalence, but every semantic input does.
-    mut ledger = load_ledger(unit_ledger(unit.project_root, "checked-source"))
+    mut ledger = load_ledger(unit_ledger(unit.project_root, "checked-source"), raw_only=true)
     identities = ArtifactIdentities()
     locations = resolved_loaves(unit)?
     anchors = native_anchors()?
     description = semantic_description(unit, identities, locations, anchors)?
-    mut interfaces = interface_inputs(unit, ledger, identities, locations, anchors)?
+    mut interfaces = interface_inputs(unit, ledger, identities, locations, anchors, toolchain.native_closures)?
     caches = toolchain_cache_identities(toolchain)?
     installed = installed_toolchain_root(toolchain)?
     native_search = native_search_inputs(unit, installed, identities, locations)?
@@ -115,10 +111,20 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
             ],
         )?
     selected.checked_context = Some(context)
+    selected.checked_product_refusal = None
     selected.checked_products = Some(
         loaf_build_dir(unit.project_root, unit.package).joinpath(".products").joinpath(context).0,
     )
     return Ok(selected)
+
+
+def product_policy(unit: UnitDescription) -> Option[CheckedProductRefusal]:
+    """Identify source forms that have no admitted item producer."""
+    if unit.vocab is not None or unit.vocabulary or unit.vocab_desugarer:
+        return Some(CheckedProductRefusal.Vocabulary)
+    if len(unit.c_headers) > 0 or len(unit.cloves) > 0:
+        return Some(CheckedProductRefusal.CInterop)
+    return None
 
 
 pub def desugared_by_a_dependency(unit: UnitDescription) -> Result[bool, str]:
@@ -153,7 +159,10 @@ def semantic_description(
     if GRAPH_RUST_RECORDS in fields:
         fields[GRAPH_RUST_RECORDS] = JsonValue.null()
     if own_signature:
-        own_records = [linked_record_path(native).0 for native in unit.externs if native.name == unit.own_rust_facade]
+        mut own_records: list[str] = []
+        for native in unit.externs:
+            if native.name == unit.own_rust_facade:
+                own_records.extend([path.0 for path in linked_record_paths(native)?])
         fields["rust_abi"] = JsonValue.array(
             [JsonValue.string(path) for path in unit.rust_abi if path not in own_records],
         )
@@ -204,6 +213,7 @@ def interface_inputs(
     identities: ArtifactIdentities,
     locations: LoafLocations,
     anchors: NativeAnchors,
+    closures: NativeClosureInput,
 ) -> Result[InterfaceInputs, str]:
     """Witness semantic interfaces and native closure, including a separate digest inventory of ABI exports."""
     mut inputs = InterfaceInputs()
@@ -232,7 +242,7 @@ def interface_inputs(
                     inputs.editable_public = inputs.editable_public or not frozen
                 else:
                     inputs.imported_abi.extend([loaf.key, revision])
-        inputs.complete.extend(closure_inputs(loaf, unit, identities, locations, anchors)?)
+        inputs.complete.extend(closure_inputs(loaf, unit, identities, locations, anchors, closures)?)
     return Ok(inputs)
 
 
@@ -309,10 +319,11 @@ def closure_inputs(
     identities: ArtifactIdentities,
     locations: LoafLocations,
     anchors: NativeAnchors,
+    closures: NativeClosureInput,
 ) -> Result[list[str], str]:
     """Preserve native graph edges, macro bindings and search order while quotienting only witnessed Loaf profiles."""
     directory = Path(loaf.dir)
-    closure = read_json(directory.joinpath(f"{loaf.name}.native.json"))?
+    closure = closures.read(loaf.native_closure())?
     mut inputs: list[str] = []
     for field in ["externs", "macro_externs"]:
         inputs.append(field)
@@ -373,7 +384,7 @@ def resolved_loaves(unit: UnitDescription) -> Result[LoafLocations, str]:
         directory = locations.physical(Path(loaf.dir))?.0
         if directory not in locations.directories:
             locations.directories[directory] = loaf.name
-        expected = Path(loaf.dir).joinpath(f"lib{loaf.name.replace("-", "_")}.rlib")
+        expected = loaf.native_library()
         if frozen_observation(expected).is_some() or expected.is_file():
             rlib = locations.physical(expected)?.0
             if rlib not in locations.rlibs:
@@ -439,21 +450,16 @@ def native_search_inputs(
 
 def own_facet_archive(unit: UnitDescription, locations: LoafLocations, path: Path) -> Result[bool, str]:
     """Identify the exact own archive named by the prepared unit."""
-    # The 0.6.0-dev.14 seed builds Oven, and its installed `Path` is not comparable, so compare the paths' text.
     for native in unit.externs:
-        if (
-            native.name == unit.own_rust_facade
-            and locations.physical(Path(native.path))?.0 == locations.physical(path)?.0
-        ):
+        if native.name == unit.own_rust_facade and locations.physical(Path(native.path))? == locations.physical(path)?:
             return Ok(true)
     return Ok(false)
 
 
 def own_facet_search(unit: UnitDescription, locations: LoafLocations, path: Path) -> Result[bool, str]:
     """Normalize only the search directory that belongs to the unit's own admitted artifact."""
-    # The 0.6.0-dev.14 seed builds Oven, and its installed `Path` is not comparable, so compare the paths' text.
     for native in unit.externs:
-        if native.name == unit.own_rust_facade and locations.physical(Path(native.path).parent())?.0 == path.0:
+        if native.name == unit.own_rust_facade and locations.physical(Path(native.path).parent())? == path:
             return Ok(true)
     return Ok(false)
 

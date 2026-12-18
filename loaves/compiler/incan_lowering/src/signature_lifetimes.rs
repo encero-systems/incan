@@ -17,24 +17,34 @@ pub(crate) use storage::SignatureLayouts;
 /// Native AST lifetime slots in parameter order, followed by the result's slots.
 pub(crate) type SignatureLoans = Vec<Vec<String>>;
 
-/// A checked binder occurrence in a linked type whose Rust alias hides the physical reference from the AST.
+/// A checked binder occurrence in a signature, including one hidden by a linked Rust alias.
 #[derive(Clone, Debug)]
-pub(crate) struct LinkedLoan {
+pub(crate) struct SignatureLoan {
     slot: i64,
     path: Vec<i64>,
     parameter: usize,
 }
 
-impl LinkedLoan {
-    /// Resolve the selected type argument at the same plan boundary that resolves the closed frame's storage.
-    pub(crate) fn plan(&self, arguments: &[PlanType]) -> GenericLoan {
-        GenericLoan {
-            slot: self.slot,
-            path: self.path.clone(),
-            parameter: plan_index(self.parameter),
-            ty: arguments[self.parameter].clone(),
-        }
-    }
+/// Resolve each type argument used in the signature once. A parameter with no occurrence needs no value layout.
+pub(crate) fn plan_signature_loans<'a>(
+    occurrences: impl Iterator<Item = &'a SignatureLoan>,
+    mut argument: impl FnMut(usize) -> Result<PlanType, String>,
+) -> Result<Vec<GenericLoan>, String> {
+    let mut resolved = BTreeMap::new();
+    occurrences
+        .map(|loan| {
+            let storage = match resolved.entry(loan.parameter) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(argument(loan.parameter)?),
+            };
+            Ok(GenericLoan {
+                slot: loan.slot,
+                path: loan.path.clone(),
+                parameter: plan_index(loan.parameter),
+                ty: storage.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Both representations of a specialized method's signature. Local layout lifetimes go into its AST, and linked
@@ -42,7 +52,7 @@ impl LinkedLoan {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NominalSignature {
     pub lifetimes: SignatureLoans,
-    pub linked: Vec<LinkedLoan>,
+    pub linked: Vec<SignatureLoan>,
 }
 
 /// A checked method and its concrete receiver. A resumed dependency supplies the same declaration and receiver
@@ -70,12 +80,11 @@ impl NominalSignatureKey {
 pub(crate) type NominalSignatures = BTreeMap<NominalSignatureKey, NominalSignature>;
 
 /// 1. Retain parameter occurrences. 2. Retain result occurrences under the same source type identities.
-pub fn generic_loans(body: &Body, arguments: &[PlanType]) -> Vec<GenericLoan> {
+pub(crate) fn generic_loan_occurrences(body: &Body) -> Vec<SignatureLoan> {
     let mut loans = Vec::new();
     let source_nominals = &*body.named_type_identities;
     let scope = LoanScope {
         names: &body.type_parameters,
-        arguments,
         source_nominals,
     };
     // 1. A source type parameter keeps its identity at every structural occurrence in an input.
@@ -93,23 +102,21 @@ pub fn generic_loans(body: &Body, arguments: &[PlanType]) -> Vec<GenericLoan> {
     loans
 }
 
-/// The type parameters, their concrete storage and the frame's source nominal scope.
+/// The source type parameters and nominal owners used to find the native signature paths.
 struct LoanScope<'a> {
     names: &'a [String],
-    arguments: &'a [PlanType],
-    source_nominals: &'a BTreeMap<String, CanonicalSymbolId>,
+    source_nominals: &'a incan_semantics_core::body_ir::IdentityScope,
 }
 
 /// Record type-parameter provenance through references, tuples and declaration-ordered generic arguments.
-fn type_generic_loans(ty: &IncanType, scope: &LoanScope<'_>, slot: i64, path: &[i64], loans: &mut Vec<GenericLoan>) {
+fn type_generic_loans(ty: &IncanType, scope: &LoanScope<'_>, slot: i64, path: &[i64], loans: &mut Vec<SignatureLoan>) {
     match ty {
         IncanType::TypeVar(name) => {
             if let Some(index) = scope.names.iter().position(|candidate| candidate == name) {
-                loans.push(GenericLoan {
+                loans.push(SignatureLoan {
                     slot,
                     path: path.to_vec(),
-                    parameter: plan_index(index),
-                    ty: scope.arguments[index].clone(),
+                    parameter: index,
                 });
             }
         }
@@ -135,7 +142,7 @@ fn element_generic_loans(
     scope: &LoanScope<'_>,
     slot: i64,
     path: &[i64],
-    loans: &mut Vec<GenericLoan>,
+    loans: &mut Vec<SignatureLoan>,
 ) {
     for (index, element) in elements.iter().enumerate() {
         let mut nested = path.to_vec();

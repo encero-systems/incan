@@ -64,11 +64,12 @@ from compiler_plan_values import AdmittedPlanModule
 from compiler_body_demand_settlement import stage_scalar_lowering
 from compiler_body_fallbacks import fallback_lowering_event, retained_namespace_event
 from compiler_body_projection import (
+    ProjectDeclarationSpans,
     add_namespace_read,
     dependency_projection_refusal,
     dependency_read_keys,
     dependency_signature_key,
-    dependency_span_key,
+    dependency_span_keys,
     namespace_dependency_reads,
     root,
     source_projection,
@@ -96,7 +97,7 @@ from compiler_source_projection import (
     scope_member,
     signature_scope_key,
 )
-from compiler_source_staging import stage_editable_dependency, stage_source_record
+from compiler_source_staging import ProjectDeclarationSpanStaging, stage_editable_dependency, stage_source_record
 from compiler_projection_cache import (
     cached_project_signature_record,
     project_dependency_module,
@@ -153,6 +154,7 @@ model StagedCompiledBodySources:
     projections: Dict[str, SourceProjection]
     editable_packages: list[str]
     rechecked: list[str]
+    declaration_spans: ProjectDeclarationSpans
 
 
 pub def publish_compiled_bodies(
@@ -253,6 +255,7 @@ pub def prepare_compiled_bodies(
         order,
         executable,
         authenticated.scopes, body_roots, provider_shapes, authenticated.project_sources,
+        staged.declaration_spans.owners,
     )?
     record_work(Operation.EngineGraphStaging, "compiled-body-staging", staging_bodies)
     staging_lowering = begin_work()
@@ -327,7 +330,7 @@ def stage_compiled_scope_and_namespaces(
     mut dependencies = namespace_dependency_reads(
         staged.projections, authenticated.outputs.values, authenticated.outputs.fallbacks, retained,
         authenticated.restored_owners, selected, staged.editable_packages, origin, cutoff, local_receipts,
-        provider_shapes,
+        provider_shapes, staged.declaration_spans.modules,
     )?
     for slot in dependencies.retained.keys():
         staged.source.add(slot, dependencies.retained[slot])
@@ -359,7 +362,7 @@ def stage_compiled_body_values(
     executable: Borrowed[ExecutableCallInputs],
     scopes: Borrowed[ExecutableScopeInputs], mut body_roots: BorrowedMut[BodyRootSelection],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
-    project_sources: Borrowed[Dict[str, str]],
+    project_sources: Borrowed[Dict[str, str]], declaration_spans: Borrowed[Dict[str, list[RecordKey]]],
 ) -> Result[int, str]:
     """Stage each compiler-produced local, final and Body IR value with its exact source and dependency witnesses."""
     mut published = 0
@@ -403,9 +406,8 @@ def stage_compiled_body_values(
             offered.extend(dependency_read_keys(projections, unit, origin, dependency, editable_packages)?)
             if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
                 local_reads.append(prepared_product_request(key))
-            match dependency_span_key(projections, dependency, editable_packages)?:
-                Some(key) => local_reads.append(prepared_product_request(key))
-                None => pass
+            for key in dependency_span_keys(projections, dependency, editable_packages)?:
+                local_reads.append(prepared_product_request(key))
             match dependency_signature_key(projections, project_sources, dependency)?:
                 Some(key) =>
                     local_reads.append(prepared_product_request(key))
@@ -446,6 +448,8 @@ def stage_compiled_body_values(
         body_frame = encode_body_frame(body_ir_key, scope.profile, value.body_ir)?
         mut frame_reads = [prepared_product_request(final_key), prepared_product_request(projection.placements[owner.key.facet].key)]
         frame_reads.extend([prepared_product_request(key) for key in offered])
+        if value.identity in declaration_spans:
+            frame_reads.extend([prepared_product_request(key) for key in declaration_spans[value.identity]])
         if value.identity in executable.owners:
             frame_reads.extend([prepared_product_request(key) for key in executable.owners[value.identity]])
         if value.identity in scopes.owners:
@@ -734,8 +738,8 @@ def stage_compiled_body_sources(
     record_work(Operation.EngineGraphStaging, "compiled-projection-records", staging_projections)
     staging_declarations = begin_work()
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
-    stage_compiled_dependency_sources(
-        prepared, source, projections, outputs.values, outputs.fallbacks, editable_packages, origin, project_sources,
+    declaration_spans = stage_compiled_dependency_sources(
+        prepared, source, projections, outputs, editable_packages, origin, project_sources,
     )?
     for value in outputs.values:
         declaration_key = encode_record_key(
@@ -752,6 +756,7 @@ def stage_compiled_body_sources(
             projections=projections,
             editable_packages=editable_packages,
             rechecked=rechecked,
+            declaration_spans=declaration_spans,
         ),
     )
 
@@ -816,12 +821,11 @@ def stage_compiled_dependency_sources(
     mut prepared: Transaction,
     mut source: PreparedBodyRecordSource,
     projections: Borrowed[Dict[str, SourceProjection]],
-    values: list[CompiledBodyValue],
-    fallbacks: list[CompiledBodyFallback],
+    outputs: CompiledBodyOutputs,
     editable_packages: list[str],
     origin: str,
     project_sources: Borrowed[Dict[str, str]],
-) -> Result[None, str]:
+) -> Result[ProjectDeclarationSpans, str]:
     """
     Stage the exact editable-package or same-project declaration records each compiled owner reports reading, and the
     editable-package records a fallback owner's body names, which that owner's namespace reads.
@@ -829,8 +833,9 @@ def stage_compiled_dependency_sources(
     Overloads of one spelling are distinct checked declarations behind one project slot, so the slot binds every
     declaration this publication's readers claim through it, and a signature edit to any of them changes the binding.
     """
-    mut slots = project_slot_claims(values, origin)?
-    for value in values:
+    mut slots = project_slot_claims(outputs.values, origin)?
+    mut spans = ProjectDeclarationSpanStaging()
+    for value in outputs.values:
         for dependency in value.dependency_reads:
             match dependency.package:
                 Some(package) =>
@@ -844,17 +849,25 @@ def stage_compiled_dependency_sources(
                             ),
                         )?
                 None =>
+                    spans.read(
+                        prepared, source, projections, project_sources, dependency, value.module, Some(value.identity),
+                    )?
                     stage_project_dependency_source(
                         prepared, source, slots, projections, value, dependency, origin, project_sources,
                     )?
-    for fallback in fallbacks:
+    for fallback in outputs.fallbacks:
         for dependency in fallback.dependency_reads:
-            if let Some(package) = dependency.package:
-                if package in editable_packages:
-                    stage_editable_dependency(
-                        prepared, source, projections, package, dependency.module, dependency.name, dependency.identity,
-                    )?
-    return Ok(None)
+            match dependency.package:
+                Some(package) =>
+                    if package in editable_packages:
+                        stage_editable_dependency(
+                            prepared, source, projections, package, dependency.module,
+                            dependency.name, dependency.identity,
+                        )?
+                None =>
+                    spans.read(prepared, source, projections, project_sources, dependency, fallback.module, None)?
+    spans.read_layout_references(prepared, source, projections, project_sources, outputs.namespaces)?
+    return Ok(spans.spans)
 
 
 def project_slot_claims(values: list[CompiledBodyValue], origin: str) -> Result[Dict[str, list[str]], str]:

@@ -8,8 +8,8 @@ from bakery_records import Fact
 from compiler_body_fallbacks import plan_module_origins
 from compiler_body_publication import PreparedCompiledBodies, PreparedSourceInputs, prepare_compiled_bodies, source_origin
 from compiler_body_values import (
-    CoveredBodyOwners, SelectedBodyPage, SelectedBodyRecord, encode_body_inventory, reached_namespaces,
-    select_body_inventory_except, select_namespace_inventory_except,
+    CoveredBodyOwners, ReachedBodyOwners, SelectedBodyPage, SelectedBodyRecord, encode_body_inventory,
+    reached_namespaces, select_body_inventory_except, select_namespace_inventory_except,
 )
 from compiler_graph_records import EditCutoff, EditReaders, PlanImportReach, ReceiptProjectionCache
 from compiler_plan_reads import PlanReads
@@ -57,6 +57,7 @@ pub model RecordProgramRequest:
     pub toolchain: Toolchain
     pub compiled_key: Key
     pub selector: Option[str]
+    pub entry_only: bool
     pub console: str
     pub epoch_reads: int
     pub record_writer: str
@@ -92,7 +93,8 @@ pub model SelectedProgramRecords:
 
 pub def select_program_records(
     request: Borrowed[RecordProgramRequest], graph: Borrowed[Snapshot], projected: Borrowed[PreparedSourceInputs],
-    invalid: list[str], mut reached: BorrowedMut[EditReaders], carried: set[str], source_modules: Option[list[str]],
+    invalid: ReachedBodyOwners, mut reached: BorrowedMut[EditReaders], carried: set[str],
+    source_modules: Option[list[str]],
     previous_view: Borrowed[Option[Snapshot]], shared_link: bool,
     mut receipts: BorrowedMut[ReceiptProjectionCache], provider_shapes: Borrowed[ProviderCallShapeSelection],
 ) -> Result[SelectedProgramRecords, str]:
@@ -115,7 +117,7 @@ pub def select_program_records(
         reached.cutoff.carried = carried
     let cutoff: Borrowed[EditCutoff] = reached.cutoff
     namespaces = select_namespace_inventory_except(
-        graph, CHECKER_PROFILE, origin, invalid_namespaces, receipts,
+        graph, CHECKER_PROFILE, origin, invalid_namespaces.executable, receipts,
         request.toolchain.namespace_references and request.toolchain.closure_anchors, cutoff, use_layouts=true, reachable_modules=modules,
     )?
     record_work(Operation.EngineSelect, "namespace-inventory", selecting)
@@ -127,8 +129,8 @@ pub def select_program_records(
     plan_modules = select_plan_modules(
         graph,
         origin,
-        invalid_namespaces,
-        invalid + invalid_plans,
+        invalid_namespaces.plans,
+        invalid.checking + invalid_plans,
         namespaces.complete,
         positioned,
         cutoff,
@@ -140,8 +142,8 @@ pub def select_program_records(
     record_work(Operation.EngineSelect, "plan-modules", selecting)
     selecting = begin_work()
     retained_bodies = select_body_inventory_except(
-        graph, CHECKER_PROFILE, origin, invalid + [owner for owner in covered.owners.keys()], mint_body_ir=true,
-        cutoff=cutoff, plan_reach=plan_reach,
+        graph, CHECKER_PROFILE, origin, invalid.checking + [owner for owner in covered.owners.keys()],
+        mint_body_ir=true, cutoff=cutoff, plan_reach=plan_reach, invalid_frames=invalid.frames,
     )?
     mut selected_bodies = encode_body_inventory(retained_bodies)?
     selected_bodies.append(SelectedBodyPage(key=EXECUTABLE_GRAPH_INPUT, value=copy_frozen_bytes(EXECUTABLE_GRAPH_FORMAT)))
@@ -151,9 +153,9 @@ pub def select_program_records(
         if let Some(selected) = previous_view:
             previous_link = previous_link_member(request.store, selected)?
     mut checking: Option[RankedBuildInputs] = None
-    if not listing_refusals and len(invalid) > 0:
+    if not listing_refusals and len(invalid.checking) > 0:
         checking = Some(RankedBuildInputs(
-            graph=graph, projected=projected.transaction, origin=origin, invalid=invalid,
+            graph=graph, projected=projected.transaction, origin=origin, invalid=invalid.checking,
             changes=projected.keys + [key for key in provider_shapes.uncaptured.values()], covered=covered, plan_reads=plan_reads,
         ))
     if graph.generation > 0:

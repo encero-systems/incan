@@ -11,6 +11,7 @@ from check_support import io_result, json_result, make_directory, read, reposito
 from check_test_support import write
 from pub::incan_platform.probes import process_table
 from pub::incan_platform.resident_processes import remove_resident_scratch
+from release_residents import ReleaseResidents
 from release_support import ReleaseTrace
 from oven_tests import (
     CUSTODY_INTERVAL_MS,
@@ -25,6 +26,7 @@ from oven_tests import (
     default_jobs,
     file_lines,
     free_worker,
+    invocation_environment,
     invocations,
     join_logs,
     planned_outcome,
@@ -50,6 +52,7 @@ from verify_installation import (
 )
 
 const GIB: int = 1073741824
+const EXECUTION_ROOT: str = "OVEN_TEST_EXECUTION_ROOT"
 
 
 def test_jobs_follow_the_configured_count_then_the_cores() -> Result[None, str]:
@@ -481,6 +484,65 @@ def test_the_planned_invocations_alone_decide_the_outcome() -> Result[None, str]
     io_result(root.joinpath("pooled").unlink())?
     idle = Invocation(arguments=["-c", "exit 0"], directory=root.0, reservation=GIB, log=logs.joinpath("000-a.log"))
     assert not run_planned("/bin/sh", [idle, settled_run], 2, 0)?
+
+    kept = root.joinpath("worker-0/workspaces/oven")
+    unused = root.joinpath("worker-1/workspaces/oven")
+    write(kept, "warm", "retained work")?
+    write(unused, "warm", "unused work")?
+    unused_checkout = unused.parent().parent()
+    script = "if [ \"$2\" != --list ]; then test -f warm && test ! -e \"$1\"; fi"
+    serial = Invocation(
+        arguments=["-ec", script, "sh", unused_checkout.0],
+        directory="",
+        reservation=GIB,
+        log=logs.joinpath("retire-workers.log"),
+        alone=true,
+        workers=[kept.0, unused.0],
+    )
+    outcome = planned_outcome("/bin/sh", [serial], 2, 0, retire_pooled_workers=true)?
+    assert outcome.succeeded
+    assert kept.joinpath("warm").is_file()
+    assert not unused_checkout.exists()
+    return Ok(None)
+
+
+def test_a_passed_oven_source_gives_its_test_files_back_while_the_gate_runs() -> Result[None, str]:
+    """Release passed sources' private files and keep failed sources' files and shared gate inputs."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    gate = root.joinpath("t")
+    make_directory(gate)?
+    script = "d=\"$OVEN_TEST_EXECUTION_ROOT/.selected/k\" && mkdir -p \"$d\" && echo x > \"$d/t\""
+    mut planned: list[Invocation] = []
+    for position in range(2):
+        planned.append(
+            Invocation(
+                arguments=["-ec", script + f" && exit {position}"],
+                directory=root.0,
+                reservation=0,
+                log=root.joinpath(f"{position}.log"),
+                environment=invocation_environment({}, gate.0, position),
+                owned_execution=gate.joinpath(str(position)).0,
+            ),
+        )
+    assert planned[0].environment[str(EXECUTION_ROOT)] == gate.joinpath("0").0
+    assert planned[1].environment[str(EXECUTION_ROOT)] == gate.joinpath("1").0
+    assert len(invocation_environment({"INCAN_BAKERY": "/b"}, "", 0)) == 1
+
+    failed = run_all_failures("/bin/sh", planned, 1, 0, len(planned))?
+    assert failed == [1]
+    assert not gate.joinpath("0").exists()
+    assert gate.joinpath("1/.selected/k/t").is_file()
+    shared = Invocation(
+        arguments=["-ec", script],
+        directory=root.0,
+        reservation=0,
+        log=root.joinpath("gate.log"),
+        environment={str(EXECUTION_ROOT): gate.0},
+    )
+    assert run_all("/bin/sh", [shared], 1, 0)?
+    assert gate.joinpath(".selected/k/t").is_file()
+    assert gate.joinpath("1/.selected/k/t").is_file()
     return Ok(None)
 
 
@@ -824,6 +886,46 @@ def test_an_ignored_prefix_covering_every_position_stops_no_invocation() -> Resu
     )
     assert run_all_failures("/bin/sh", [first, second, third], 1, 0, 3)? == [0, 1]
     assert root.joinpath("second").exists() and root.joinpath("third").exists()
+    return Ok(None)
+
+
+def test_the_home_goes_back_to_its_owner_whenever_no_gate_runs() -> Result[None, str]:
+    """
+    Gates one at a time leave the home to its owner after each; gates that run together, once both have ended; a gate
+    whose workers serve the next one, only after that next one.
+
+    The stand-in owner command and every gate write to one record, so it shows each stop between the gates it follows.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    home = root.joinpath("home")
+    make_directory(home)?
+    record = home.joinpath("record").0
+    write(root, "oven", "#!/bin/sh\necho \"$1 $2\" >> \"$INCAN_HOME/record\"\n")?
+    assert Command.new("/bin/chmod").args(["+x", root.joinpath("oven").0]).status().map_err((e) => str(e))?.success()
+    residents = ReleaseResidents(oven=root.joinpath("oven"), home=home, compilers_only=true)
+    mut gates: list[Invocation] = []
+    for position in range(3):
+        gates.append(
+            Invocation(
+                arguments=["-c", f"echo gate {position} >> {record}"],
+                directory=root.0,
+                reservation=GIB,
+                log=root.joinpath(f"{position}.log"),
+            ),
+        )
+    assert run_all_failures("/bin/sh", gates, 1, 0, 3, Some(residents))? == []
+    assert read(Path(record))? == "gate 0\nowner stop\ngate 1\nowner stop\ngate 2\nowner stop\n"
+    io_result(Path(record).unlink())?
+    assert run_all_failures("/bin/sh", gates[:2], 2, 0, 2, Some(residents))? == []
+    assert sorted(read(Path(record))?.strip().split("\n")) == ["gate 0", "gate 1", "owner stop"]
+    assert read(Path(record))?.endswith("owner stop\n")
+    io_result(Path(record).unlink())?
+    serving = Invocation(
+        arguments=gates[0].arguments, directory=root.0, reservation=GIB, log=gates[0].log, serves_next=true,
+    )
+    assert run_all_failures("/bin/sh", [serving, gates[1]], 1, 0, 2, Some(residents))? == []
+    assert read(Path(record))? == "gate 0\ngate 1\nowner stop\n"
     return Ok(None)
 
 

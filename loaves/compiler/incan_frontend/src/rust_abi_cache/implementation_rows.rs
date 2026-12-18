@@ -1,13 +1,72 @@
 //! Retain authenticated implementation rows while their selected cache or publication remains open.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use super::LibraryDeclarationKey;
+use super::{LibraryDeclarationKey, RustAbiCache};
+use incan_lang::interop::RustImplementedTrait;
 
 const RETAINED_ROWS: usize = 8_192;
 const RETAINED_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+
+/// One compilation's restored implementations, keyed by admitted reader and exact spelling row.
+#[derive(Debug, Default)]
+pub(crate) struct CheckedImplementations {
+    readers: HashMap<usize, (Arc<RustAbiCache>, CheckedImplementationRows)>,
+}
+
+/// Implementation projections of one admitted reader under one unit's fixed native type bindings.
+#[derive(Debug, Default)]
+pub(crate) struct CheckedImplementationRows(RefCell<BTreeMap<LibraryDeclarationKey, RustImplementedTrait>>);
+
+impl CheckedImplementations {
+    /// Keep a reader alive while it supplies memo entries, so a new reader cannot reuse its key.
+    pub(crate) fn for_reader(&mut self, cache: &Arc<RustAbiCache>) -> &CheckedImplementationRows {
+        &self
+            .readers
+            .entry(Arc::as_ptr(cache).addr())
+            .or_insert_with(|| (Arc::clone(cache), CheckedImplementationRows::default()))
+            .1
+    }
+}
+
+/// The metadata a consumer needs from a signature lookup.
+#[derive(Clone, Copy)]
+pub(crate) enum RustSignatureView<'a> {
+    /// One look at the item, possibly observing its exact type names during extraction.
+    Metadata,
+    /// Publish defining signatures alongside any changed consumer spellings.
+    Publication,
+    /// Share checked implementation payloads across all lookups with this exact projection.
+    Checking(&'a CheckedImplementationRows),
+}
+
+impl RustSignatureView<'_> {
+    /// Only publication needs both the defining and the projected values.
+    pub(crate) fn keeps_definition(self) -> bool {
+        matches!(self, Self::Publication)
+    }
+
+    /// Reuse an authenticated, projected template by its original key, before resolving a spelling alias.
+    pub(crate) fn implementation<E>(
+        self,
+        key: &LibraryDeclarationKey,
+        read: impl FnOnce() -> Result<RustImplementedTrait, E>,
+    ) -> Result<RustImplementedTrait, E> {
+        let Self::Checking(rows) = self else {
+            return read();
+        };
+        let mut rows = rows.0.borrow_mut();
+        if let Some(template) = rows.get(key) {
+            return Ok(template.clone());
+        }
+        let template = read()?;
+        rows.insert(key.clone(), template.clone());
+        Ok(template)
+    }
+}
 
 /// One reader's immutable implementation signatures, before applying any consuming unit's public names.
 pub(crate) struct ImplementationRows<T> {

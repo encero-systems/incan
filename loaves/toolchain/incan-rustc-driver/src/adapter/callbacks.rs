@@ -1,6 +1,6 @@
 //! The rustc driver callbacks that declare planned items and verify the compilation.
 
-use super::rustc_queries::active_plan;
+use super::rustc_queries::{active_plan, take_active_plan};
 use super::{
     Arc, Callbacks, FAILURE, FileName, Input, Plan, PlanReader, SYNTHETIC_SOURCE_NAME, Sources, TyCtxt,
     add_source_backed_declarations, ast, completed_codegen, declarations, install_active_plan,
@@ -11,7 +11,7 @@ use super::{
 
 /// Replace the session's plan with one refined against native metadata; MIR building reads the replacement.
 fn replace_plan(tcx: TyCtxt<'_>, active: &mut Arc<PlanReader>, plan: Plan) {
-    let reader = Arc::new(active.with_plan(Arc::new(plan)));
+    let reader = Arc::new(active.with_plan(plan));
     if let Err(error) = replace_active_plan(active, Arc::clone(&reader)) {
         tcx.dcx().fatal(error.to_string());
     }
@@ -67,11 +67,11 @@ impl Callbacks {
                 ));
             }
             if self.partition {
-                grouped
-                    .entry(plan.function_partition(&function.name))
-                    .or_default()
-                    .push(item);
+                let partition = plan.function_partition(&function.name);
+                super::rustc_queries::placeholders::record_ast(&item, Some(partition));
+                grouped.entry(partition).or_default().push(item);
             } else {
+                super::rustc_queries::placeholders::record_ast(&item, None);
                 krate.items.push(item);
             }
         }
@@ -300,16 +300,44 @@ impl rustc_driver::Callbacks for Callbacks {
         tracing::trace!(target: "incan::invocation", reused, fresh = plan.externals.len() - reused, "native external verification");
         drop(externals);
         self.timing.mark("incan_native_verification");
+        self.plan_census = crate::native_plan_report::capture(&plan);
+        drop(plan);
+        let mut reader = match take_active_plan() {
+            Ok(reader) => reader,
+            Err(error) => tcx.dcx().fatal(error.to_string()),
+        };
+        reader.prepare_mir(tcx);
+        if let Err(error) = install_active_plan(Arc::new(reader)) {
+            tcx.dcx().fatal(error.to_string());
+        }
+        self.timing.mark("native_mir_readers_ready");
         rustc_driver::Compilation::Continue
     }
 
-    /// Snapshot dynamic library generations after analysis, before codegen and linking can publish an executable.
+    /// Finish the optional Plan census and allow allocator reuse of retired frames before code generation.
+    /// Development builds also snapshot the dynamic library generations the linked executable will require.
     fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
         self.timing.mark("rustc_analysis");
-        let plan = active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
-        if let Err(error) = crate::native_plan_report::write(&plan, tcx) {
-            tcx.dcx().fatal(error);
+        match std::mem::replace(&mut self.plan_census, Ok(None)) {
+            Ok(Some(census)) => {
+                if let Err(error) = census.write(tcx) {
+                    tcx.dcx().fatal(error);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tcx.dcx().fatal(error),
         }
+        if tracing::enabled!(target: "incan::invocation", tracing::Level::TRACE) {
+            let frames = active_plan().and_then(|plan| plan.remaining_mir());
+            match frames {
+                Ok((frames, locals, blocks)) => {
+                    tracing::trace!(target: "incan::invocation", frames, locals, blocks, "remaining native executable frames")
+                }
+                Err(error) => tcx.dcx().fatal(error.to_string()),
+            }
+        }
+        incan_platform_clock::release_free_heap();
+        self.timing.mark("native_mir_heap_released");
         if self.development {
             self.loaded = match crate::native_shared::loaded(tcx) {
                 Ok(loaded) => loaded,

@@ -4,8 +4,8 @@ use super::{
     BindingRegistration, CallableParam, CanonicalSymbolId, Decorator, DecoratorId, FieldDecl, HashMap, HashSet,
     ImportPath, MethodInfo, ParamKind, PropertyInfo, Receiver, ResolvedTraitAdoption, ResolvedType,
     SemanticSourceTargetKind, Span, Spanned, TraitBound, TraitInfo, TraitMethodEntry, TypeBoundInfo, TypeChecker,
-    TypeInfo, decorators, derives, errors, magic_methods, register_binding, substitute_method_info,
-    substitute_property_info, substitute_resolved_type, type_param_subst_map,
+    TypeInfo, decorators, errors, magic_methods, register_binding, substitute_method_info, substitute_property_info,
+    substitute_resolved_type, type_param_subst_map,
 };
 
 impl TypeChecker {
@@ -492,7 +492,7 @@ impl TypeChecker {
     }
 
     /// Resolve a previously collected trait adoption into instantiated trait metadata for validation.
-    pub(super) fn resolve_collected_trait_adoption(
+    fn resolve_collected_trait_adoption(
         &mut self,
         adoption: &TypeBoundInfo,
         adoption_span: Span,
@@ -521,8 +521,25 @@ impl TypeChecker {
         })
     }
 
+    /// Add each RFC 024 trait adoption and retain its default slots for the same nominal owner.
+    pub(super) fn append_derived_trait_adoptions(
+        &mut self,
+        owner: &str,
+        decorators: &[Spanned<Decorator>],
+        derives: &[String],
+        adoptions: &mut Vec<ResolvedTraitAdoption>,
+    ) {
+        let span = Self::first_derive_span(decorators);
+        for adoption in self.collect_derive_trait_adoption_infos(derives) {
+            if let Some(resolved) = self.resolve_collected_trait_adoption(&adoption, span) {
+                self.record_body_ir_derived_methods(owner, &resolved);
+                adoptions.push(resolved);
+            }
+        }
+    }
+
     /// Snapshot resolved derive slots for Body IR without modifying legacy method or adoption tables.
-    pub(super) fn record_body_ir_derived_methods(&mut self, owner: &str, adoption: &ResolvedTraitAdoption) {
+    fn record_body_ir_derived_methods(&mut self, owner: &str, adoption: &ResolvedTraitAdoption) {
         let arguments: Vec<_> = adoption
             .info
             .type_params
@@ -668,44 +685,8 @@ impl TypeChecker {
             .filter(|identity| identity.kind == SemanticSourceTargetKind::Trait)
     }
 
-    /// Expand checked source derive bundles in the Body IR record; the legacy native selection is left intact.
-    /// Canonical builtin markers remain selected, and later JSON protocol additions update this same record.
-    pub(super) fn expand_body_ir_model_derives(&mut self, owner: &str, derives: &[String]) {
-        let Some(original) = self.type_info.declarations.body_ir_model_derives.get(owner) else {
-            return;
-        };
-        let mut expanded = original.clone();
-        for derive in derives {
-            let path = self.derive_trait_path(derive);
-            let module = path.join(".");
-            let keys = if let Some(traits) = self.dependency_derivable_modules.get(&module) {
-                traits.iter().map(|name| format!("{module}.{name}")).collect::<Vec<_>>()
-            } else if self.dependency_trait_rust_derive_paths.contains_key(&module) {
-                vec![module]
-            } else if expanded.contains(derive) && self.is_loaf_derive_module(derive) {
-                // A Loaf module whose listed traits declare no Rust derive stays named in the native selection; its
-                // traits are pure Incan, and checking recorded their adoptions and derived methods.
-                Vec::new()
-            } else {
-                continue;
-            };
-            expanded.retain(|name| name != derive || derives::from_str(name).is_some());
-            for key in keys {
-                for path in self.dependency_trait_rust_derive_paths.get(&key).into_iter().flatten() {
-                    if !expanded.contains(path) {
-                        expanded.push(path.clone());
-                    }
-                }
-            }
-        }
-        self.type_info
-            .declarations
-            .body_ir_model_derives
-            .insert(owner.to_string(), expanded);
-    }
-
     /// Return the first `@derive` span for diagnostics tied to synthetic derive adoptions.
-    pub(super) fn first_derive_span(decorators: &[Spanned<Decorator>]) -> Span {
+    fn first_derive_span(decorators: &[Spanned<Decorator>]) -> Span {
         decorators
             .iter()
             .find(|decorator| decorators::from_str(decorator.node.name.as_str()) == Some(DecoratorId::Derive))

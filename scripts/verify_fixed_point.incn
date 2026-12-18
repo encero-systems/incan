@@ -2,6 +2,7 @@
 
 from rust::std::time import Instant
 from std.fs import Path
+from std.tempfile import TemporaryDirectory
 from driver_evidence import verify_driver_binary
 from native_build import (
     NativeContext,
@@ -12,7 +13,7 @@ from native_build import (
     runtime_library,
     standard_profiles,
 )
-from release_support import TOOLCHAIN_DIRECTORY, append_timing, digest, same_bytes
+from release_support import TOOLCHAIN_DIRECTORY, append_timing, digest
 from release_residents import ReleaseResidents
 from relink_driver import Relink, release_relink
 from check_support import io_result, make_directory, write
@@ -23,6 +24,16 @@ pub model Artifact:
 
     pub name: str
     pub path: Path
+
+
+pub model RetainedArtifact:
+    """One fixed-point artifact's retained bytes and settled digest."""
+
+    pub path: Path
+    pub sha256: str
+
+
+const BUILDER_COMPONENT: str = "oven"
 
 
 pub def prove_fixed_point(context: NativeContext, driver: Path) -> Result[None, str]:
@@ -43,23 +54,27 @@ pub def prove_fixed_point(context: NativeContext, driver: Path) -> Result[None, 
     first = match first_generation(context, evidence, driver):
         Ok(artifacts) => artifacts
         Err(message) => return ReleaseResidents.build(Path(context.builder), context.home).finish[None](Err(message))
-    second_driver = rebuild_generation(context, evidence, first["oven"], "generation-two")?
+    second_driver = rebuild_generation(context, evidence, first[BUILDER_COMPONENT].path, "generation-two")?
 
     # 3-4. The second generation's Oven builds the third while selecting its own physical driver.
-    second = snapshot_generation(evidence, named_artifacts(context, second_driver)?, "generation-two")?
-    third_driver = rebuild_generation(context, evidence, second["oven"], "generation-three")?
+    second = snapshot_generation(
+        evidence, named_artifacts(context, second_driver)?, "generation-two", first, for_successor=true,
+    )?
+    third_driver = rebuild_generation(context, evidence, second[BUILDER_COMPONENT].path, "generation-three")?
 
     # 5-6. Both compared generations took their files from the build that produced them.
     artifacts = named_artifacts(context, third_driver)?
-    third = snapshot_generation(evidence, artifacts, "generation-three")?
-    mismatches = compare_generations(artifacts, second, third)?
+    third = snapshot_generation(evidence, artifacts, "generation-three", second)?
+    mismatches = [
+        artifact.name for artifact in artifacts if second[artifact.name].sha256 != third[artifact.name].sha256
+    ]
     write_evidence(evidence, artifacts, first, second, third, mismatches)?
     if len(mismatches) > 0:
         return Err(f"generation three differs from generation two: {", ".join(mismatches)}")
     return Ok(None)
 
 
-def first_generation(context: NativeContext, evidence: Path, driver: Path) -> Result[Dict[str, Path], str]:
+def first_generation(context: NativeContext, evidence: Path, driver: Path) -> Result[Dict[str, RetainedArtifact], str]:
     """Build the candidate's runner and retain the complete artifacts used to start the fixed-point proof."""
     _ = build_tool(context, "contracts", false, "generation-one-runner")?
     return snapshot_generation(evidence, named_artifacts(context, driver)?, "generation-one")
@@ -78,23 +93,57 @@ def named_artifacts(context: NativeContext, driver: Path) -> Result[list[Artifac
         Artifact(name="driver", path=driver),
         Artifact(name="runtime", path=runtime),
         Artifact(name="standard-floor", path=primitives.joinpath("libincan_stdlib_primitives.rlib")),
-        Artifact(name="oven", path=context.lane.joinpath("oven-bin/incan")),
+        Artifact(name=BUILDER_COMPONENT, path=context.lane.joinpath("oven-bin/incan")),
         Artifact(name="runner", path=context.lane.joinpath("contracts-bin/contracts")),
     ])
 
 
-def snapshot_generation(evidence: Path, artifacts: list[Artifact], generation: str) -> Result[Dict[str, Path], str]:
-    """Copy one generation's named files before its successor replaces their stable destinations."""
+pub def snapshot_generation(
+    evidence: Path, artifacts: list[Artifact], generation: str, previous: Dict[str, RetainedArtifact] = {},
+    for_successor: bool = false,
+) -> Result[Dict[str, RetainedArtifact], str]:
+    """
+    Retain this build's named files before its successor replaces their stable destinations.
+
+    1. Preserve an independent Oven executable when it has to build the successor.
+    2. Compare each other input to the predecessor's recorded digest and reference identical retained bytes.
+    3. Publish changed artifacts independently so a fixed-point refusal retains both versions.
+    """
     directory = evidence.joinpath(generation)
     make_directory(directory)?
-    mut snapshots: Dict[str, Path] = {}
+    scratch = io_result(TemporaryDirectory.try_new_with(".capture-", "", Some(directory)))?
+    mut snapshots: Dict[str, RetainedArtifact] = {}
     for artifact in artifacts:
         if not artifact.path.is_file():
             return Err(f"missing {generation} {artifact.name}: {artifact.path.0}")
-        retained = directory.joinpath(artifact.name)
-        _ = io_result(artifact.path.copy(retained, true, true))?
-        snapshots[artifact.name] = retained
+        predecessor = match for_successor and artifact.name == BUILDER_COMPONENT:
+            true => None
+            false => previous.get(artifact.name)
+        snapshots[artifact.name] = retain_artifact(
+            artifact.path, scratch.path().joinpath(artifact.name), directory.joinpath(artifact.name), predecessor,
+        )?
     return Ok(snapshots)
+
+
+def retain_artifact(
+    source: Path, staged: Path, retained: Path, previous: Option[RetainedArtifact],
+) -> Result[RetainedArtifact, str]:
+    """Publish a relative reference to equal evidence or an independent snapshot of newly observed bytes."""
+    mut requested_digest = ""
+    if let Some(predecessor) = previous:
+        requested_digest = digest(source)?
+        if requested_digest == predecessor.sha256:
+            target = Path(f"../{predecessor.path.parent().name()}/{predecessor.path.name()}")
+            io_result(staged.symlink_to(target))?
+            _ = io_result(staged.replace(retained))?
+            return Ok(RetainedArtifact(path=retained, sha256=requested_digest))
+    _ = io_result(source.copy(staged, true, true))?
+    observed = digest(staged)?
+    if requested_digest != "" and requested_digest != observed:
+        return Err(f"{source.0}: fixed-point artifact changed during capture")
+    io_result(staged.chmod(true))?
+    _ = io_result(staged.replace(retained))?
+    return Ok(RetainedArtifact(path=retained, sha256=observed))
 
 
 def rebuild_generation(context: NativeContext, evidence: Path, builder: Path, generation: str) -> Result[Path, str]:
@@ -140,25 +189,12 @@ def build_generation(context: NativeContext, evidence: Path, builder: Path, gene
     return Ok(built.executable)
 
 
-def compare_generations(
-    artifacts: list[Artifact],
-    second: Dict[str, Path],
-    third: Dict[str, Path],
-) -> Result[list[str], str]:
-    """Return every named component whose generation-two and generation-three snapshots differ byte for byte."""
-    mut mismatches: list[str] = []
-    for artifact in artifacts:
-        if not same_bytes(second[artifact.name], third[artifact.name])?:
-            mismatches.append(artifact.name)
-    return Ok(mismatches)
-
-
 def write_evidence(
     evidence: Path,
     artifacts: list[Artifact],
-    first: Dict[str, Path],
-    second: Dict[str, Path],
-    third: Dict[str, Path],
+    first: Dict[str, RetainedArtifact],
+    second: Dict[str, RetainedArtifact],
+    third: Dict[str, RetainedArtifact],
     mismatches: list[str],
 ) -> Result[None, str]:
     """Write all three SHA-256 digest sets and the exact generation-two/generation-three comparison."""
@@ -166,9 +202,9 @@ def write_evidence(
         "component\tgeneration_one_sha256\tgeneration_two_sha256\tgeneration_three_sha256\ttwo_equals_three\tpath",
     ]
     for artifact in artifacts:
+        name = artifact.name
         lines.append(
-            f"{artifact.name}\t{digest(first[artifact.name])?}\t{digest(second[artifact.name])?}\t{digest(
-                third[artifact.name],
-            )?}\t{artifact.name not in mismatches}\t{artifact.path.0}",
+            f"{name}\t{first[name].sha256}\t{second[name].sha256}\t{third[name].sha256}"
+            + f"\t{name not in mismatches}\t{artifact.path.0}",
         )
     return write(evidence.joinpath("generation-bytes.tsv"), "\n".join(lines) + "\n")

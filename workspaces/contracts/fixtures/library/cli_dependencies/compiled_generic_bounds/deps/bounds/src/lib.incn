@@ -61,6 +61,11 @@ pub trait Labeled:
         """Call the receiver's selected implementation from the inherited default."""
         return f"<{self.text()}>"
 
+    @staticmethod
+    def metadata() -> int:
+        """Return the same associated default from a provider or a consumer adopter."""
+        return 42
+
     def set(mut self, value: str) -> None:
         """Replace the receiver's label."""
         pass

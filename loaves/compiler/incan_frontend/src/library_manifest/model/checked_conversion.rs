@@ -144,7 +144,7 @@ pub(super) fn alias_export_from_checked(package_name: &str, export: &CheckedAlia
         projected_function: export
             .projected_function
             .as_ref()
-            .map(|function| function_export_from_checked(package_name, function)),
+            .map(|function| function_export_from_checked(package_name, function, ParameterDefaults::Public)),
     }
 }
 
@@ -368,33 +368,53 @@ pub(super) fn implementation_trait_bound_from_info(
     }
 }
 
+/// Which call contract a checked parameter projection must carry.
+#[derive(Clone, Copy)]
+pub(crate) enum ParameterDefaults {
+    /// External Loaf consumers may omit defaults represented in the public API.
+    Public,
+    /// Readers of the editable namespace may omit any default declared by the checked callable.
+    SourceNamespace,
+}
+
+impl ParameterDefaults {
+    /// Project parameters for the selected reader. A source namespace carries the checked omission bit even when
+    /// the executable default lives only in the callable's retained Body IR companion.
+    pub(crate) fn project(
+        self,
+        params: &[CallableParam],
+        defaults: &[Option<CheckedParamDefault>],
+    ) -> Vec<ParamExport> {
+        params
+            .iter()
+            .enumerate()
+            .filter_map(|param| {
+                let (idx, param) = param;
+                let default = defaults
+                    .get(idx)
+                    .and_then(|default| default.as_ref())
+                    .and_then(param_default_from_checked);
+                let has_default = match self {
+                    Self::Public if !defaults.is_empty() => default.is_some(),
+                    Self::Public | Self::SourceNamespace => param.has_default,
+                };
+                Some(ParamExport {
+                    name: param.name.clone()?,
+                    ty: type_ref_from_resolved(&param.ty),
+                    surface_type_name: param.surface_type_name.clone(),
+                    kind: param_kind_from_ast(param.kind),
+                    has_default,
+                    is_mut: param.is_mut,
+                    default,
+                })
+            })
+            .collect()
+    }
+}
+
 /// Convert checked callable parameters into library-manifest parameter records.
 pub fn params_from_checked(params: &[CallableParam], defaults: &[Option<CheckedParamDefault>]) -> Vec<ParamExport> {
-    params
-        .iter()
-        .enumerate()
-        .filter_map(|param| {
-            let (idx, param) = param;
-            let default = defaults
-                .get(idx)
-                .and_then(|default| default.as_ref())
-                .and_then(param_default_from_checked);
-            let has_default = if defaults.is_empty() {
-                param.has_default
-            } else {
-                default.is_some()
-            };
-            Some(ParamExport {
-                name: param.name.clone()?,
-                ty: type_ref_from_resolved(&param.ty),
-                surface_type_name: param.surface_type_name.clone(),
-                kind: param_kind_from_ast(param.kind),
-                has_default,
-                is_mut: param.is_mut,
-                default,
-            })
-        })
-        .collect()
+    ParameterDefaults::Public.project(params, defaults)
 }
 
 /// Convert an AST parameter kind into a library-manifest parameter kind.
@@ -484,8 +504,12 @@ pub(super) fn property_from_checked(package_name: &str, property: &CheckedProper
     }
 }
 
-/// Convert a checked source function export into manifest metadata, including the materializable default subset.
-pub(crate) fn function_export_from_checked(package_name: &str, export: &CheckedFunctionExport) -> FunctionExport {
+/// Project a checked function with the call contract required by the selected consumer.
+pub(crate) fn function_export_from_checked(
+    package_name: &str,
+    export: &CheckedFunctionExport,
+    defaults: ParameterDefaults,
+) -> FunctionExport {
     let mut projected = FunctionExport {
         ownership: export
             .ownership
@@ -494,7 +518,7 @@ pub(crate) fn function_export_from_checked(package_name: &str, export: &CheckedF
         name: export.name.clone(),
         emitted_name: export.emitted_name.clone(),
         type_params: export.type_params.iter().map(type_param_from_checked).collect(),
-        params: params_from_checked(&export.params, &export.param_defaults),
+        params: defaults.project(&export.params, &export.param_defaults),
         return_type: type_ref_from_resolved(&export.return_type),
         is_async: export.is_async,
     };

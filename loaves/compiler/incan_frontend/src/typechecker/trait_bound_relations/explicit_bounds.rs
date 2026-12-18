@@ -147,7 +147,12 @@ impl TypeChecker {
         if let Some(placeholder_name) = self.active_type_param_name(ty) {
             return self.active_type_param_satisfies_bound_info(placeholder_name, bound, bindings);
         }
-        if self.trait_self_satisfies_own_bound(ty, bound, bindings) {
+        if matches!(ty, ResolvedType::SelfType)
+            && self
+                .trait_self_bound_arguments(bound)
+                .iter()
+                .any(|active| self.trait_self_bound_args_match(active, bound, bindings))
+        {
             return true;
         }
         if bound.name == builtin_traits::as_str(TraitId::Awaitable) {
@@ -238,34 +243,16 @@ impl TypeChecker {
         Self::numeric_operator_returns(ty, op, rhs, output)
     }
 
-    /// Return whether an open `Self` inside a trait default satisfies that trait with the same type arguments.
-    ///
-    /// `Self` represents the eventual adopter while the default body is checked, so no concrete adoption record
-    /// exists yet. The active trait declaration is nevertheless the exact contract every adopter must satisfy. This
-    /// admits only that declaration and its own open generic parameters; another trait or another instantiation must
-    /// still be proved independently.
-    fn trait_self_satisfies_own_bound(
-        &self,
-        ty: &ResolvedType,
-        required: &TypeBoundInfo,
-        bindings: &HashMap<String, ResolvedType>,
-    ) -> bool {
-        if !matches!(ty, ResolvedType::SelfType) {
-            return false;
-        }
-        let Some(active) = self.active_trait_self_bound(required) else {
-            return false;
+    /// Return the instantiations of the required trait guaranteed by an open trait-default `Self`.
+    /// The checked supertrait closure substitutes arguments at each edge, and declaration identity excludes
+    /// unrelated traits with the same spelling. A trait may inherit more than one instantiation.
+    fn trait_self_bound_arguments(&self, required: &TypeBoundInfo) -> Vec<Vec<ResolvedType>> {
+        let Some(trait_name) = &self.current_trait_name else {
+            return Vec::new();
         };
-        Self::trait_self_bound_args_match(&active, required, bindings)
-    }
-
-    /// Return the active trait instantiation that an open trait-default `Self` is guaranteed to adopt.
-    ///
-    /// This is also the source relation generic call inference uses to close a method type parameter from `Self`.
-    /// The trait identity is checked before exposing arguments so a distinct same-shaped trait grants no capability.
-    pub(in crate::typechecker) fn active_trait_self_bound(&self, required: &TypeBoundInfo) -> Option<TypeBoundInfo> {
-        let trait_name = self.current_trait_name.as_ref()?;
-        let trait_info = self.lookup_semantic_trait_info(trait_name)?;
+        let Some(trait_info) = self.lookup_semantic_trait_info(trait_name) else {
+            return Vec::new();
+        };
         let active = TypeBoundInfo {
             name: trait_name.clone(),
             source_name: self.trait_bound_source_name(trait_name),
@@ -278,37 +265,72 @@ impl TypeChecker {
             implementation_type_params: Vec::new(),
             inferred: false,
         };
-        let mut resolved_required = required.clone();
-        if resolved_required.module_path.is_none() {
-            resolved_required.module_path = self.trait_bound_module_path(&required.name);
+        let mut required = required.clone();
+        if required.module_path.is_none() {
+            required.module_path = self.trait_bound_module_path(&required.name);
         }
-        if resolved_required.source_name.is_none() {
-            resolved_required.source_name = self.trait_bound_source_name(&required.name);
+        if required.source_name.is_none() {
+            required.source_name = self.trait_bound_source_name(&required.name);
         }
-        self.type_bound_names_match(&active, &resolved_required)
-            .then_some(active)
+        if self.type_bound_names_match(&active, &required) {
+            return vec![active.type_args];
+        }
+        self.semantic_supertrait_closure(trait_name)
+            .into_iter()
+            .filter_map(|(name, type_args)| {
+                let (module_path, source_name) = self.resolve_bound_trait_path(&name).unzip();
+                let candidate = TypeBoundInfo {
+                    name,
+                    source_name,
+                    type_args,
+                    module_path,
+                    implementation_type_params: Vec::new(),
+                    inferred: false,
+                };
+                self.type_bound_names_match(&candidate, &required)
+                    .then_some(candidate.type_args)
+            })
+            .collect()
     }
 
-    /// Compare an active trait's open parameters with the required bound after call-site inference.
-    ///
-    /// Ordinary compatibility deliberately admits open type variables. That is too broad here: `Self` satisfies only
-    /// the same closed trait instantiation, so an uninferred or differently instantiated argument must not pass.
+    /// Infer an argument list from `Self` only when its matching bounds agree on the instantiation.
+    pub(in crate::typechecker) fn unique_trait_self_bound_arguments(
+        &self,
+        required: &TypeBoundInfo,
+    ) -> Option<Vec<ResolvedType>> {
+        let mut candidates = self.trait_self_bound_arguments(required).into_iter();
+        let first = candidates.next()?;
+        candidates.all(|arguments| arguments == first).then_some(first)
+    }
+
+    /// Compare the active trait's arguments with the inferred arguments of the required bound.
+    /// The call's substitutions apply to its own binders. An equally named binder on the active trait stays open.
+    /// A named placeholder inferred from the default's body denotes the same parameter as its type variable.
     fn trait_self_bound_args_match(
-        active: &TypeBoundInfo,
+        &self,
+        active: &[ResolvedType],
         required: &TypeBoundInfo,
         bindings: &HashMap<String, ResolvedType>,
     ) -> bool {
         if required.type_args.is_empty() {
             return true;
         }
-        active.type_args.len() == required.type_args.len()
-            && active
-                .type_args
-                .iter()
-                .zip(&required.type_args)
-                .all(|(actual, expected)| {
-                    substitute_resolved_type(actual, bindings) == substitute_resolved_type(expected, bindings)
-                })
+        active.len() == required.type_args.len()
+            && active.iter().zip(&required.type_args).all(|(actual, expected)| {
+                let expected = substitute_resolved_type(expected, bindings);
+                if *actual == expected {
+                    return true;
+                }
+                let expected = crate::resolved_type_subst::map_resolved_type_leaves(&expected, &|leaf| {
+                    let ResolvedType::Named(name) = leaf else {
+                        return None;
+                    };
+                    self.active_type_param_name(leaf)
+                        .is_some()
+                        .then(|| ResolvedType::TypeVar(name.clone()))
+                });
+                *actual == expected
+            })
     }
 
     /// Delegate a source-trait bound through a canonical ownership view when that view exposes the whole trait.

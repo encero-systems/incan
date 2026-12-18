@@ -15,8 +15,8 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{ArgumentElement, GlobalPlace, Operand as SourceOperand, OwnershipFact, PlaceElem};
 
 use crate::collections::{
-    collection_arguments, collection_name, collection_reference, declare_collection_runtime, is_owned_collection,
-    owned_runtime_operand, refuse_undisplayed_key,
+    collection_arguments, collection_name, collection_reference, declare_collection_runtime,
+    dictionary_index_formatter, is_owned_collection, owned_runtime_operand,
 };
 use crate::computed_statics::{
     guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static, static_owner,
@@ -179,8 +179,8 @@ pub fn field_copier(
     )
 }
 
-/// A read-only collection call's static receiver: the static's slot, the reference its accessor receives, the field
-/// path from the stored value to the collection (empty when the static is the dictionary) and the collection's type.
+/// A read-only collection call's static receiver, with the cell's slot, the reference its accessor receives,
+/// the field path from the cell to the collection, and the collection's type. A root collection has no fields.
 pub struct GuardedCollection {
     slot: usize,
     root: PlanType,
@@ -188,8 +188,19 @@ pub struct GuardedCollection {
     pub collection: PlanType,
 }
 
-/// The guarded static a read-only collection call's receiver names: a dictionary static, or a dictionary or set field
-/// of a model static. None for any other receiver, which keeps its ordinary read.
+impl GuardedCollection {
+    /// Borrow the hashed collection that occupies the entire static cell.
+    pub(crate) fn at_root(slot: usize, collection: PlanType) -> Self {
+        Self {
+            slot,
+            root: collection_reference(&collection, false),
+            fields: Vec::new(),
+            collection,
+        }
+    }
+}
+
+/// Resolve the guarded receiver of a read-only hashed collection call: the static itself or one of its model fields.
 pub fn guarded_collection(
     builder: &Builder,
     arguments: &[ArgumentElement],
@@ -212,16 +223,7 @@ pub fn guarded_collection(
     }
     let ty = static_carrier(builder, global)?;
     if read.place.projection.is_empty() {
-        // The native storage cell admits a dictionary itself as an accessor's receiver, not a set.
-        if !matches!(ty, PlanType::Dict(..)) {
-            return Ok(None);
-        }
-        return Ok(Some(GuardedCollection {
-            slot,
-            root: collection_reference(&ty, false),
-            fields: Vec::new(),
-            collection: ty,
-        }));
+        return Ok(matches!(ty, PlanType::Dict(..) | PlanType::Set(_)).then(|| GuardedCollection::at_root(slot, ty)));
     }
     let PlanType::Model(index, name) = &ty else {
         return Ok(None);
@@ -256,6 +258,7 @@ pub struct GuardedOperation<'a> {
 
 /// Call one read-only operation on a guarded static collection, writing its result to `destination`. The operands
 /// are already evaluated; the accessor borrows the collection under the shared guard and only the result leaves it.
+/// Indexing initializes computed storage before evaluating its key. Method calls initialize it here.
 pub fn guarded_collection_call(
     builder: &mut Builder,
     receiver: &GuardedCollection,
@@ -265,20 +268,23 @@ pub fn guarded_collection_call(
 ) -> Result<(), String> {
     let GuardedOperation {
         operation,
-        parameters,
+        mut parameters,
         result,
         operands,
     } = request;
     if parameters.len() != operands.len() {
         return Err("unsupported Body IR guarded collection arity".into());
     }
-    refuse_undisplayed_key(builder, &receiver.collection, operation)?;
     let mut admitted = Vec::with_capacity(operands.len());
     for (operand, parameter) in operands.into_iter().zip(&parameters) {
         match owned_runtime_operand(builder, operand, parameter, span)? {
             Some(operand) => admitted.push(operand),
             None => return Err("unsupported Body IR collection runtime argument coercion".into()),
         }
+    }
+    if let Some((parameter, formatter)) = dictionary_index_formatter(builder, &receiver.collection, operation, span)? {
+        parameters.push(parameter);
+        admitted.push(formatter);
     }
     let reference = collection_reference(&receiver.collection, false);
     let mut declared = vec![reference.clone()];
@@ -293,7 +299,7 @@ pub fn guarded_collection_call(
     let accessor = collection_accessor(&name, receiver, reference, callee, &parameters, &result, span);
     builder.synthesized.push(accessor);
     let declaration = &builder.program.statics[receiver.slot];
-    if is_computed_static(declaration) {
+    if operation != "get" && is_computed_static(declaration) {
         let owner_module = static_owner(declaration);
         initialize_module_statics(builder, &owner_module, span);
     }
@@ -306,8 +312,7 @@ pub fn guarded_collection_call(
     Ok(())
 }
 
-/// The accessor of one guarded collection operation: it borrows the collection out of its receiver (or receives the
-/// dictionary itself) and calls the runtime operation with the forwarded operands.
+/// Call the runtime operation on a guarded collection, borrowing a field when the collection is nested in its cell.
 fn collection_accessor(
     name: &str,
     receiver: &GuardedCollection,
@@ -361,17 +366,21 @@ fn collection_accessor(
 /// The slot and dictionary type of a dictionary static whose native cell takes a keyed write under its exclusive
 /// guard; None for any other static, which keeps its snapshot write.
 pub fn guarded_dictionary_static(builder: &Builder, global: &GlobalPlace) -> Result<Option<(usize, PlanType)>, String> {
+    Ok(guarded_hashed_static(builder, global)?.filter(|(_, ty)| matches!(ty, PlanType::Dict(..))))
+}
+
+/// Resolve a guarded set or dictionary root by its checked declaration identity.
+fn guarded_hashed_static(builder: &Builder, global: &GlobalPlace) -> Result<Option<(usize, PlanType)>, String> {
     let slot = static_slot(&builder.program.statics, global)?;
     if !has_native_static_cell(&builder.program.statics[slot]) {
         return Ok(None);
     }
     let ty = static_carrier(builder, global)?;
-    Ok(matches!(ty, PlanType::Dict(..)).then_some((slot, ty)))
+    Ok(matches!(ty, PlanType::Dict(..) | PlanType::Set(_)).then_some((slot, ty)))
 }
 
-/// The dictionary static an insertion's exclusive receiver names, when its native cell takes the entry under its
-/// guard; None for any other receiver, which keeps its ordinary route and refusals.
-pub fn guarded_dictionary_receiver(
+/// Resolve a native hashed collection cell when a checked exclusive receiver names the whole static.
+pub fn guarded_hashed_receiver(
     builder: &Builder,
     arguments: &[ArgumentElement],
 ) -> Result<Option<(usize, PlanType)>, String> {
@@ -384,36 +393,34 @@ pub fn guarded_dictionary_receiver(
     if !read.place.projection.is_empty() || read.fact != OwnershipFact::MutBorrow {
         return Ok(None);
     }
-    guarded_dictionary_static(builder, global)
+    guarded_hashed_static(builder, global)
 }
 
-/// Insert one evaluated entry into a dictionary static under its exclusive guard. The dictionary is neither loaded nor
-/// stored: the accessor borrows it in place and the runtime inserts the key and value.
+/// Insert evaluated elements into a set or dictionary static in place under its exclusive guard.
 pub fn guarded_insert(
     builder: &mut Builder,
     slot: usize,
     ty: &PlanType,
-    key: Operand,
-    value: Operand,
+    operands: Vec<Operand>,
     span: &SourceSpan,
 ) -> Result<(), String> {
     let types = collection_arguments(ty);
-    if types.len() != 2 {
-        return Err("unsupported Body IR guarded dictionary insert arity".into());
+    if types.len() != operands.len() {
+        return Err("unsupported Body IR guarded collection insert arity".into());
     }
-    let mut admitted = Vec::with_capacity(2);
-    for (operand, parameter) in [key, value].into_iter().zip(&types) {
+    let mut admitted = Vec::with_capacity(operands.len());
+    for (operand, parameter) in operands.into_iter().zip(&types) {
         match owned_runtime_operand(builder, operand, parameter, span)? {
             Some(operand) => admitted.push(operand),
             None => return Err("unsupported Body IR collection element coercion".into()),
         }
     }
-    guarded_dictionary_write(builder, slot, ty, "insert", &types, admitted, span)
+    guarded_hashed_write(builder, slot, ty, "insert", &types, admitted, span)
 }
 
-/// Mutate a dictionary static in its native cell by forwarding evaluated operands under its exclusive guard.
+/// Mutate a set or dictionary static by forwarding evaluated operands under its exclusive guard.
 #[allow(clippy::too_many_arguments)] // The selected cell, runtime operation and its typed operands.
-pub fn guarded_dictionary_write(
+pub fn guarded_hashed_write(
     builder: &mut Builder,
     slot: usize,
     ty: &PlanType,

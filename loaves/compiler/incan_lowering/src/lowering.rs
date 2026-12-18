@@ -6,7 +6,7 @@
 //! validation, and plan assembly; program entries, function frames and each construct's lowering live in their own
 //! modules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -210,6 +210,8 @@ pub struct UnitInputs<'a> {
     pub overflow_checks: bool,
     pub scalar_products: Option<String>,
     pub scalar_bodies: &'a [(CompilerNodeId, String)],
+    /// Native crate names from the unit descriptor, including crates used through values alone.
+    pub linked_native_crates: &'a BTreeSet<String>,
     /// Checker-qualified generic method names for this invocation.
     pub member_owners: &'a Arc<BTreeMap<CanonicalSymbolId, String>>,
     pub record_report: Option<String>,
@@ -312,8 +314,15 @@ fn lowered_plan(
     program.dependency_diagnostics = Arc::clone(inputs.dependency_diagnostics);
     let mut emitted_frames = no_emitted_frames();
     // 2. Lower ordinary frames and static initializers exactly once.
+    let (checked_links, linked) = if inputs.scalar_products.is_some() {
+        let checked = crate::plan_product_inputs::linked_crates(&context);
+        let linked = Arc::new(checked.union(inputs.linked_native_crates).cloned().collect());
+        (checked, linked)
+    } else {
+        (BTreeSet::new(), Arc::default())
+    };
     let instance_products = instance_transport(
-        &context,
+        Arc::clone(&linked),
         inputs.scalar_products.clone(),
         &scalar_bodies,
         inputs.record_report.clone(),
@@ -338,6 +347,8 @@ fn lowered_plan(
         &scalar_bodies,
         inputs.record_report.as_deref(),
         admissions,
+        &checked_links,
+        linked,
     )?;
     drop(ordinary);
     let statics = lower_computed_statics(

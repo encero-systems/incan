@@ -118,7 +118,51 @@ pub enum IncanType {
     /// Canonical checked source trait represented by a type token; it has no standalone runtime storage.
     ///
     /// Appended so every earlier serialized discriminant remains unchanged.
-    Trait(CanonicalSymbolId),
+    Trait(TraitTokenIdentity),
+}
+
+/// The canonical identity of a source trait retained only inside a type token.
+///
+/// A token can pass through checking, Body IR and native layout readers. They share its immutable identity and
+/// serialize the original canonical value where a type record carries it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TraitTokenIdentity(std::sync::Arc<CanonicalSymbolId>);
+
+impl From<CanonicalSymbolId> for TraitTokenIdentity {
+    /// Move the checker-selected identity into the storage shared by its token readers.
+    fn from(identity: CanonicalSymbolId) -> Self {
+        Self(std::sync::Arc::new(identity))
+    }
+}
+
+impl std::ops::Deref for TraitTokenIdentity {
+    type Target = CanonicalSymbolId;
+
+    /// Borrow the exact checked declaration without recomputing its provenance.
+    fn deref(&self) -> &CanonicalSymbolId {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for TraitTokenIdentity {
+    /// Keep diagnostic rendering identical to the canonical identity.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.0.as_ref(), formatter)
+    }
+}
+
+impl Serialize for TraitTokenIdentity {
+    /// Persist the canonical identity in the ordinary type-token variant.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TraitTokenIdentity {
+    /// Restore the same canonical identity carried by a checked type token.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        CanonicalSymbolId::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// Physical Rust storage of compiler-owned builtin values. These paths identify the existing native ABI, not a

@@ -8,9 +8,12 @@ entries and removed cases whose only visible child is a target directory are ski
 and empty areas are refused.
 """
 
+from rust::std::primitive import u128 as RustU128
+from rust::std::str import FromStr
 from std.fs import Path
 from std.fs.file import _decode_text
 from std.io import IoError
+from std.uuid import UUID
 from timing import work, work_clock
 from files import io_result, make_directory, read, read_bytes, write
 from fixture_dependencies import staged_dependencies
@@ -20,6 +23,9 @@ from fixture_input import FixtureInput
 # directory in each one. The runner writes it before any case is prepared; its family workers share the scratch and
 # read the same number.
 const FRESH_RUN_FILE: str = ".fresh-project-run"
+# Legacy run numbers fit in an int. Use the high bit to keep the new numbers outside that range.
+const FRESH_RUN_NAMESPACE: u128 = 170141183460469231731687303715884105728u128
+const FRESH_RUN_LIMIT: u128 = 340282366920938463463374607431768211455u128
 # The manifest every single-file and module fixture runs under.
 pub const MINIMAL_MANIFEST: str = "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
 # The manifest a testing fixture runs under: a project with no program.
@@ -213,12 +219,15 @@ pub def materialize_copy(fixture: Fixture, directory: Path) -> Result[Path, str]
 
 
 pub def begin_fresh_run(scratch: Path) -> Result[None, str]:
-    """Number a new runner invocation in `scratch`, before any case is prepared, for its `fresh-project:` cases."""
+    """Seed each new scratch counter from a UUID and advance the counter when the scratch is retained."""
     make_directory(scratch)?
-    previous = fresh_run(scratch)
-    mut next = 1
-    if previous != "0":
-        next = int(previous) + 1
+    previous = RustU128.from_str(fresh_run(scratch)).map_err((error) => str(error))?
+    if previous == FRESH_RUN_LIMIT:
+        return Err("the fresh-project run counter is exhausted")
+    mut next = previous + 1u128
+    if previous < FRESH_RUN_NAMESPACE:
+        identity = UUID.v4().map_err((error) => error.message())?
+        next = identity.to_int() | FRESH_RUN_NAMESPACE
     return write(scratch.joinpath(FRESH_RUN_FILE), f"{next}\n")
 
 

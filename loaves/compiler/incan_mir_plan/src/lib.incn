@@ -75,8 +75,6 @@ pub from rust::incan_mir_plan_native import (
     decode_product_parts,
     restore_named_product,
     valid_ordinal_product,
-    positioned_product_requirements,
-    matches_product,
     encode_scalar,
     decode_scalar,
     product_identities,

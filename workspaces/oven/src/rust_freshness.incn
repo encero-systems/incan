@@ -34,10 +34,12 @@ pub def library_key(
     toolchain: Toolchain,
     compiler: str = "",
     content_symbols: bool = false,
+    state: Option[Path] = None,
 ) -> Result[Key, str]:
     """Identify admitted Rust inputs, or explicitly refuse portable identity while allowing an uncached local bake."""
     match observed_library_key(
-        project, directory, dependencies, arguments, environment, linked, toolchain, compiler, content_symbols,
+        project, directory, dependencies, arguments, environment, linked, toolchain,
+        compiler, content_symbols, state.unwrap_or(directory),
     ):
         Ok(key) => return Ok(key)
         Err(reason) =>
@@ -56,6 +58,7 @@ def observed_library_key(
     toolchain: Toolchain,
     compiler: str,
     content_symbols: bool,
+    state: Path,
 ) -> Result[Key, str]:
     """
     Key the actual compiler inputs; unavailable dependency evidence prevents reuse.
@@ -70,7 +73,7 @@ def observed_library_key(
     text = read(dependencies)?
     paths, variables = dependency_inputs(text)?
     selected = source_paths(project, dependencies, arguments, paths)?
-    mut ledger = load_ledger(directory.joinpath("observations.crumb"))
+    mut ledger = load_ledger(state.joinpath("observations.crumb"), raw_only=true)
     mut selected_compiler = compiler.clone()
     if selected_compiler == "":
         selected_compiler = compiler_fingerprint(toolchain)?
@@ -303,15 +306,12 @@ pub def dependency_arguments(arguments: list[str], dependencies: Path) -> list[s
     return without_emission(arguments) + ["--emit", f"dep-info={dependencies.0}"]
 
 
-pub def session_environment_arguments(dependencies: Path) -> Result[list[str], str]:
+pub def session_environment_arguments(names: list[str]) -> list[str]:
     """Select only the environment names reported by rustc's dependency scan for this compilation session."""
-    # No Rust compile passes these yet: the 0.6.0-dev.14 seed's driver compiles the release's support closure and
-    # refuses `--incan-rust-session-environment`. From dev.16 on, once the dev.15 bundle is the seed, they can.
-    _, names = dependency_inputs(read(dependencies)?)?
     mut arguments: list[str] = []
     for name in sorted(names):
         arguments.extend(["--incan-rust-session-environment", name])
-    return Ok(arguments)
+    return arguments
 
 
 pub def graph_arguments(arguments: list[str]) -> list[str]:
@@ -339,6 +339,7 @@ pub def compilation_observations(
     arguments: list[str],
     linked: list[str],
     toolchain: Toolchain,
+    scanned_sources: Option[list[str]] = None,
 ) -> Result[Dict[str, str], str]:
     """
     Capture inputs before compiling so later file changes cannot be vouched for by a completed build.
@@ -350,25 +351,33 @@ pub def compilation_observations(
     mut paths = authored_files(project, set())?
     paths.extend([toolchain.driver] + rust_fact_files(toolchain.rust_abi) + [native.path for native in toolchain.externs])
     paths.extend(linked + extern_paths(arguments))
-    # The previous compilation's list only adds early observations: one that cannot be read or parsed adds none, and
-    # `inputs_unchanged` then refuses proof for any dependency the new list names that was not observed here.
-    if dependencies.is_file():
-        match dependencies.read_text("utf-8", "strict"):
-            Err(_) => pass
-            Ok(text) =>
-                match dependency_inputs(text):
-                    Err(_) => pass
-                    Ok(inputs) =>
-                        external, _ = inputs
-                        listed = source_paths(project, dependencies, arguments, external)?
-                        # A stale scan lists files that are no inputs any more; the compilation records its own.
-                        if removed_input(listed)? is None:
-                            paths.extend(listed)
+    # A caller that just scanned already has the source list. A retained scan may be absent, unreadable, or stale.
+    external = match scanned_sources:
+        Some(sources) => Some(sources)
+        None => retained_dependency_sources(dependencies)
+    if let Some(sources) = external:
+        listed = source_paths(project, dependencies, arguments, sources)?
+        if removed_input(listed)? is None:
+            paths.extend(listed)
     # 2. Retain their metadata before the compiler can read them.
     mut observations: Dict[str, str] = {}
     for path in paths:
         observations[path] = observe(Path(path))?.stamp
     return Ok(observations)
+
+
+def retained_dependency_sources(dependencies: Path) -> Option[list[str]]:
+    """Offer prior dep-info for early observation. The final freshness check still requires every reported input."""
+    if not dependencies.is_file():
+        return None
+    match dependencies.read_text("utf-8", "strict"):
+        Err(_) => return None
+        Ok(text) =>
+            match dependency_inputs(text):
+                Err(_) => return None
+                Ok(inputs) =>
+                    sources, _ = inputs
+                    return Some(sources)
 
 
 pub def inputs_unchanged(

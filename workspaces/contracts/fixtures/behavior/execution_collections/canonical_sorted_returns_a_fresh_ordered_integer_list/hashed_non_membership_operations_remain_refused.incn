@@ -1,4 +1,4 @@
-# Former case hashed_non_membership_operations_remain_refused: dictionaries index and update, sets and dictionaries iterate silently and display or compare structurally, and tuple keys support membership
+# Former case hashed_non_membership_operations_remain_refused: dictionaries index and update, sets and dictionaries iterate silently and display or compare structurally, and hashable tuples support dictionary lookup and set membership
 
 """Observe dictionary operations and structural hashed-container behavior."""
 def program_result() -> int:
@@ -50,6 +50,42 @@ def tuple_dict_key() -> bool:
     return (1, 2) not in values
 
 
+def tuple_dictionary_operations() -> None:
+    """Hashable tuple keys work with optional, defaulted, indexed and in-place reads."""
+    key = ("registry", "package")
+    missing = ("registry", "other")
+    mut values = {key: 1}
+    assert values.get(key) == Some(1)
+    assert values.get(missing) is None
+    assert values.get(missing, 3) == 3
+    assert values.get(key, 3) == 1
+    assert values[key] == 1
+    assert values.keys() == [key]
+    assert values.values() == [1]
+    assert values.contains_key(key)
+    assert not values.contains_key(missing)
+    values.insert(key, 2)
+    copied = {**values, missing: 3}
+    assert copied[key] == 2
+    assert copied[missing] == 3
+    values.clear()
+    assert len(values) == 0
+
+    mut rows = {(3, true): [7]}
+    rows[(3, true)].append(8)
+    assert rows[(3, true)] == [7, 8]
+    mut seen = {(3, true)}
+    seen.add((4, false))
+    assert (3, true) in seen
+    assert (4, false) in seen
+    assert (3, false) not in seen
+    wide = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+    widest = {wide: 1}
+    assert widest[wide] == 1
+    nested = {((1, 2), true): 1}
+    assert nested.get(((1, 2), true)) == Some(1)
+
+
 pub def main() -> None:
     """Print the fixture values in the expected order."""
     println(program_result())
@@ -62,3 +98,4 @@ pub def main() -> None:
     println(dict_equality())
     println(tuple_set_key())
     println(tuple_dict_key())
+    tuple_dictionary_operations()

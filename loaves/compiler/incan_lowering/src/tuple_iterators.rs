@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{
     CalleeKind, ExternalFunction, ListLeaf, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan,
-    TerminatorKind, TupleElement, assign as plan_assign, tuple_element_type,
+    TerminatorKind, TupleElement, ZipElement, assign as plan_assign, tuple_element_type,
 };
 use incan_semantics_core::IncanType;
 
@@ -12,7 +12,7 @@ use crate::plan_indices::table_position;
 use crate::tuples::tuple_element;
 
 /// Recognize a zip owner or its retained poll reference.
-pub fn zip_shape(ty: &PlanType) -> Option<(TupleElement, TupleElement)> {
+pub fn zip_shape(ty: &PlanType) -> Option<(ZipElement, ZipElement)> {
     match ty {
         PlanType::ZipIterator(left, right)
         | PlanType::ZipIteratorRef(left, right)
@@ -118,11 +118,11 @@ pub fn zip_next(builder: &mut Builder, receiver: Place, output: &Place, span: &S
     let Some((left, right)) = zip_shape(&builder.locals[table_position(receiver.local)].ty) else {
         return Err("unsupported Body IR zip poll receiver".into());
     };
-    let element = PlanType::Tuple(vec![left.clone(), right.clone()]);
+    let element = PlanType::Tuple(vec![(*left).clone(), (*right).clone()]);
     if builder.locals[table_position(output.local)].ty != element {
         return Err("unsupported Body IR zip IterNext destination".into());
     }
-    let leaf = ListLeaf::Tuple(vec![left.clone(), right.clone()]);
+    let leaf = ListLeaf::Tuple(vec![(*left).clone(), (*right).clone()]);
     let storage_type = PlanType::List(leaf.clone(), 1);
     let buffer_type = PlanType::ListMutRef(leaf, 1);
     let storage = temporary(builder, storage_type.clone(), span);

@@ -2,11 +2,11 @@
 
 use super::{
     CheckedExportKind, CheckedExportProjection, CheckedNamedExport, LIBRARY_MANIFEST_FORMAT, LibraryContractMetadata,
-    LibraryExports, LibraryIdentityGraph, LibraryManifest, LibraryManifestError, Path, RawLibraryManifest,
-    SoftKeywordExports, alias_export_from_checked, class_export_from_checked, const_export_from_checked,
-    enum_export_from_checked, function_export_from_checked, model_export_from_checked, newtype_export_from_checked,
-    partial_export_from_checked, rewrite_type_ref_names, static_export_from_checked, trait_export_from_checked,
-    type_alias_export_from_checked, validate_raw_manifest,
+    LibraryExports, LibraryIdentityGraph, LibraryManifest, LibraryManifestError, ParameterDefaults, Path,
+    RawLibraryManifest, SoftKeywordExports, alias_export_from_checked, class_export_from_checked,
+    const_export_from_checked, enum_export_from_checked, function_export_from_checked, model_export_from_checked,
+    newtype_export_from_checked, partial_export_from_checked, rewrite_type_ref_names, static_export_from_checked,
+    trait_export_from_checked, type_alias_export_from_checked, validate_raw_manifest,
 };
 
 impl LibraryManifest {
@@ -80,7 +80,7 @@ impl LibraryExports {
             match &export.kind {
                 CheckedExportKind::Function(function_export) => {
                     model.functions.push(super::with_checked_type_origins(
-                        function_export_from_checked(package_name, function_export),
+                        function_export_from_checked(package_name, function_export, ParameterDefaults::Public),
                         &export.identity.type_origins,
                     ));
                 }

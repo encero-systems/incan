@@ -9,7 +9,8 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{EnumDeclaration as SourceEnumDeclaration, NominalDeclaration};
 use incan_semantics_core::{
-    IncanCallableParam, IncanCallableParamKind, IncanType, RuntimeBuiltinType, SemanticSourceTargetKind,
+    IncanCallableParam, IncanCallableParamKind, IncanPrimitiveType, IncanType, RuntimeBuiltinType,
+    SemanticSourceTargetKind,
 };
 
 use crate::closures::semantic_input;
@@ -138,12 +139,15 @@ pub fn native_source_type(
             return Ok(PlanType::TypeToken(vec![resolve(represented, source_file)?]));
         }
         IncanType::Trait(identity) => {
-            return Ok(PlanType::Trait(authored_plan_symbol_id(
-                identity,
-                source_file,
-                &constructors.source_files,
-                &constructors.package_versions,
-            )?));
+            return Ok(PlanType::Trait(
+                authored_plan_symbol_id(
+                    identity,
+                    source_file,
+                    &constructors.source_files,
+                    &constructors.package_versions,
+                )?
+                .into(),
+            ));
         }
         IncanType::Unsupported(description) => return Err(format!("unsupported Body IR type {description}")),
         IncanType::NativeBuiltin(RuntimeBuiltinType::ValidationError) => return Ok(PlanType::ValidationError),
@@ -557,7 +561,7 @@ fn numeric_newtype_iterator(
     None
 }
 
-/// Admit an enum set element or dictionary key only when its retained layout hashes.
+/// Reuse the checked key's native layout and retain the derive evidence required by nominal keys.
 fn hashed_leaf(
     constructors: &ConstructorIndex,
     nominals: &[NominalDeclaration],
@@ -565,6 +569,21 @@ fn hashed_leaf(
     ty: &IncanType,
     intrinsics: &[EnumDeclaration],
 ) -> Result<ListLeaf, String> {
+    let structural = match ty {
+        IncanType::Tuple(_)
+        | IncanType::Primitive(IncanPrimitiveType::Numeric(_) | IncanPrimitiveType::FrozenBytes) => true,
+        IncanType::Generic { base, .. } => {
+            matches!(
+                collection_type(base),
+                Some(CollectionTypeId::Tuple | CollectionTypeId::List)
+            )
+        }
+        _ => false,
+    };
+    if structural {
+        let native = native_source_type(constructors, nominals, enums, &[], ty, intrinsics, "")?;
+        return collection_leaf(&native);
+    }
     if let Some(found) = enum_type(enums, ty) {
         return match found {
             PlanType::Enum(index, name) => {
@@ -596,7 +615,7 @@ fn hashed_leaf(
         }
         return Err(format!("unsupported Body IR unretained carrier hashed key {ty}"));
     }
-    hashed_element(nominals, ty)
+    hashed_element(constructors, nominals, ty)
 }
 
 /// Only Option, Result and Union can name a retained intrinsic carrier.
@@ -673,7 +692,7 @@ fn pair_layout(
         return None;
     }
     match layout_tuple_type(constructors, nominals, enums, unions, elements, intrinsics) {
-        Ok(PlanType::Tuple(pair)) => Some(PlanType::ZipIterator(pair[0].clone(), pair[1].clone())),
+        Ok(PlanType::Tuple(pair)) => Some(PlanType::ZipIterator(pair[0].clone().into(), pair[1].clone().into())),
         _ => None,
     }
 }

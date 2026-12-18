@@ -1,8 +1,8 @@
 use super::{
     ApiCallableMetadata, ApiDeclaration, ApiDocstringEntry, ApiDocstringReturn, CHECKED_API_METADATA_SCHEMA_VERSION,
     CheckedApiMetadata, CheckedApiMetadataPackage, CheckedExportKind, CheckedMethod, Declaration, DecoratorArgMetadata,
-    DecoratorCallArgMetadata, DecoratorValue, PartialTargetKindExport, SafeMetadataValue, TypeChecker, TypeRef,
-    canonical_identity_export, collect_checked_api_metadata, collect_checked_public_exports,
+    DecoratorCallArgMetadata, DecoratorValue, ParameterDefaults, PartialTargetKindExport, SafeMetadataValue,
+    TypeChecker, TypeRef, canonical_identity_export, collect_checked_api_metadata, collect_checked_public_exports,
     materialize_checked_api_public_namespaces, method_export_from_api, methods, model_export_from_api,
     type_ref_from_resolved, validate_checked_api_docstrings,
 };
@@ -656,6 +656,7 @@ pub class Writer:
         &checker,
         &["demo".to_string()],
         "Writer",
+        ParameterDefaults::Public,
     );
     assert_eq!(api_methods.len(), 2);
     assert_eq!(
@@ -779,6 +780,7 @@ pub class Parser:
         &checker,
         &["demo".to_string()],
         "Parser",
+        ParameterDefaults::Public,
     );
     assert_eq!(api_methods.len(), 2);
     assert_eq!(

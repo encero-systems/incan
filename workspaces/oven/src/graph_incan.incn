@@ -307,7 +307,7 @@ pub def prepared_unit(
         ready.externs = [item for item in ready.externs if item.name != name] + [native]
         ready.search.append(Path(native.path).parent().0)
     if supports_rust_records(toolchain):
-        append_linked_record_sets(ready.externs, ready.rust_crates, ready.rust_abi)?
+        append_linked_record_sets(ready.externs, ready.rust_crates, ready.rust_abi, toolchain.driver)?
     return Ok(ready)
 
 

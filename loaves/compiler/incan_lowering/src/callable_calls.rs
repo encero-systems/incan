@@ -38,7 +38,7 @@ use crate::reflection::lower_static_field_metadata;
 use crate::statements::is_nominal_type;
 use crate::string_conversion::string_conversion_callee;
 use crate::traits::{close_trait_dispatch_arguments, instantiate_type, instantiated_for_adoption, is_lazy_method_body};
-use crate::type_parameters::{indexed_static_type_arguments, instantiate, request_instance, substitute};
+use crate::type_parameters::{indexed_associated_type_arguments, instantiate, request_instance, substitute};
 use crate::validated_constructors::lower_validated_constructor;
 use crate::value_enum_methods::{lower_value_enum_from_value, lower_value_enum_ordinal_encoding};
 use crate::value_enums::value_enum_from_value_owner;
@@ -73,23 +73,31 @@ pub fn carrier_callable_operand(
     Ok(value)
 }
 
-/// Close checked call arguments in their trait scope and method scope, then require admitted carriers.
-pub fn checked_type_arguments(builder: &Builder, arguments: &[IncanType]) -> Result<Vec<IncanType>, String> {
+/// Close checked call arguments in their trait and method scopes without demanding a runtime value layout.
+fn close_type_arguments(builder: &Builder, arguments: &[IncanType]) -> Result<Vec<IncanType>, String> {
     let retained = close_trait_dispatch_arguments(&builder.trait_environment, arguments.to_vec());
-    let mut closed = Vec::with_capacity(retained.len());
-    for argument in &retained {
-        let concrete = substitute(argument, &builder.type_parameters, &builder.type_arguments)
-            .map_err(|reason| format!("{reason} in checked call arguments of {}", builder.name))?;
+    retained
+        .iter()
+        .map(|argument| {
+            substitute(argument, &builder.type_parameters, &builder.type_arguments)
+                .map_err(|reason| format!("{reason} in checked call arguments of {}", builder.name))
+        })
+        .collect()
+}
+
+/// Close checked call arguments where dispatch requires the arguments' admitted native carriers.
+pub fn checked_type_arguments(builder: &Builder, arguments: &[IncanType]) -> Result<Vec<IncanType>, String> {
+    let closed = close_type_arguments(builder, arguments)?;
+    for concrete in &closed {
         native_source_type(
             builder.constructors(),
             builder.nominals(),
             builder.enums(),
             &builder.unions,
-            &concrete,
+            concrete,
             &builder.intrinsics,
             "",
         )?;
-        closed.push(concrete);
     }
     Ok(closed)
 }
@@ -166,7 +174,7 @@ pub fn lower_named_target(
     lower_local_call(module, builder, target, body, arguments, destination, span)
 }
 
-/// Schedule the checker-selected closed frame, refusing every unadmitted type argument before use.
+/// Schedule the checker-selected closed frame. Its signature and operations resolve the layouts they actually use.
 fn lower_type_parameter_call(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -177,8 +185,8 @@ fn lower_type_parameter_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     static_receiver_owner(builder, module, target)?;
-    let indexed = indexed_static_type_arguments(builder.constructors(), target)?;
-    let closed = checked_type_arguments(builder, &indexed)?;
+    let mut closed = indexed_associated_type_arguments(builder.constructors(), target.receiver_type.as_ref(), &[])?;
+    closed.extend(close_type_arguments(builder, &target.type_args)?);
     let typed_body = instantiate(body, &closed, &[])?;
     let owned = owned_callable_slots(builder, body, &typed_body, arguments, &target.binding, 0)?;
     let concrete_body = if owned.is_empty() {
@@ -211,25 +219,19 @@ fn is_trait_associated_target(module: &BodyIrModule, target: &NamedCallableTarge
     }
 }
 
-/// Close an associated call's checked receiver and return its retained nominal owner when present.
+/// Resolve the retained nominal owner of an already closed associated receiver, when present.
 fn static_receiver_owner(
     builder: &Builder,
     module: &BodyIrModule,
     target: &NamedCallableTarget,
 ) -> Result<Option<PlanType>, String> {
-    let Some(template) = &target.receiver_type else {
+    let Some(receiver) = &target.receiver_type else {
         return Ok(None);
     };
-    let retained = match &builder.trait_environment {
-        Some(instantiation) => instantiate_type(template, &instantiation.receiver_type, &instantiation.arguments),
-        None => template.clone(),
-    };
-    let closed = substitute(&retained, &builder.type_parameters, &builder.type_arguments)
-        .map_err(|reason| format!("{reason} in static receiver of {}", target.name))?;
-    if let Some(owner) = enum_type(&module.enum_declarations, &closed) {
+    if let Some(owner) = enum_type(&module.enum_declarations, receiver) {
         return Ok(Some(owner));
     }
-    match model_type(builder.constructors(), &module.nominal_declarations, &closed, "")? {
+    match model_type(builder.constructors(), &module.nominal_declarations, receiver, "")? {
         PlanType::Model(owner, name) => Ok(Some(PlanType::Model(owner, name))),
         _ => Err("unsupported Body IR nonnominal static receiver".into()),
     }
@@ -352,20 +354,31 @@ pub fn lower_callable_result(
 
 /// Select the concrete implementation of a trait associated call after closing its bounded receiver.
 ///
-/// Close the receiver and the checked trait arguments in the caller's frame, then use the same implementation
-/// records as instance dispatch. A default is selected by both its adopter and its trait arguments.
+/// Close the receiver before dispatch and preserve it on the target so specialization sees its owner arguments.
+/// Close trait arguments in the same frame and select any default by its adopter and those arguments.
 fn static_receiver_target<'a>(
     module: &BodyIrModule,
     builder: &Builder,
     target: &'a NamedCallableTarget,
 ) -> Result<(Cow<'a, NamedCallableTarget>, Option<usize>), String> {
-    if target.receiver_type.is_none()
-        || (target.trait_arguments.is_none() && !is_trait_associated_target(module, target))
-    {
+    let Some(receiver) = &target.receiver_type else {
         return Ok((Cow::Borrowed(target), None));
+    };
+    let retained = match &builder.trait_environment {
+        Some(frame) => instantiate_type(receiver, &frame.receiver_type, &frame.arguments),
+        None => receiver.clone(),
+    };
+    let closed = substitute(&retained, &builder.type_parameters, &builder.type_arguments)
+        .map_err(|reason| format!("{reason} in static receiver of {}", target.name))?;
+    let mut target = Cow::Borrowed(target);
+    if closed != *receiver {
+        target.to_mut().receiver_type = Some(closed);
     }
-    let Some(owner) = static_receiver_owner(builder, module, target)? else {
-        return Ok((Cow::Borrowed(target), None));
+    if target.trait_arguments.is_none() && !is_trait_associated_target(module, &target) {
+        return Ok((target, None));
+    }
+    let Some(owner) = static_receiver_owner(builder, module, &target)? else {
+        return Ok((target, None));
     };
     let arguments = target
         .trait_arguments
@@ -381,14 +394,14 @@ fn static_receiver_target<'a>(
         selected.adoption.as_deref(),
     )?;
     if Some(&selected.identity) == target.canonical.as_ref() {
-        return Ok((Cow::Borrowed(target), body_index));
+        return Ok((target, body_index));
     }
-    let mut resolved = target.clone();
+    let resolved = target.to_mut();
     resolved.direct_call_id = body_index
         .or_else(|| builder.program.body_indices.unique(&selected.identity))
         .map(|index| module.bodies[index].direct_call_id.clone());
     resolved.canonical = Some(selected.identity);
-    Ok((Cow::Owned(resolved), body_index))
+    Ok((target, body_index))
 }
 
 /// Find the associated default specialized to the selected owner and adoption of the shared trait slot.

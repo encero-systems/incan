@@ -16,7 +16,7 @@ from home_paths import installation_catalog
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from engine_client import service_generation, service_identity
 from pub::incan_platform.file_limits import open_file_limits
-from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, open_entropy, session_id
+from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, open_entropy, session_id, wait_for_reads
 from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with, recorded_identity
 from engine_service import greet
 from engine_channel import Channel, SendOutcome, is_control
@@ -30,7 +30,7 @@ from scratch import close_resident_scratch, open_resident_scratch, scratch_direc
 from std.testing import fixture as test_fixture
 from home import owners_dir
 from resident_endpoints import recorded_socket
-from engine_wire import Refusal, RefusalKind, joined, zero_id
+from engine_wire import CONTROL, Header, Refusal, RefusalKind, encode_header, joined, zero_id
 from engine_protocol_fixtures import (
     await_service, detail, json_text_is, linked_home, owner_stop, release_service_result,
 )
@@ -977,7 +977,7 @@ def serve_under_descriptor_pressure(store: Path, identity: Identity, trace: Path
         pauses += len(io_result(path.read_text("utf-8", "strict"))?.split(pause)) - 1
     assert pauses == 1, f"one continuous descriptor shortage produced {pauses} trace events"
     assert not callers[79].transport.readable()?, "the last caller did not wait for a descriptor"
-    drain_reply(existing)?
+    drain_during_descriptor_pressure(existing)?
     for waiting in callers:
         mut channel = waiting.clone()
         welcome = channel.receive().map_err(detail)?
@@ -1005,9 +1005,28 @@ def stop_low_limit_engine(mut channel: Channel) -> Result[None, str]:
     return Ok(None)
 
 
+def drain_during_descriptor_pressure(mut channel: Channel) -> Result[None, str]:
+    """Make a full engine wait for the rest of a valid frame on an already authenticated connection."""
+    tag, body = Message.Drain(Drain(reason="descriptor pressure probe")).encode().map_err(detail)?
+    header = Header(
+        tag=tag, flags=CONTROL, session=channel.session, request=zero_id(), sequence=channel.sent, length=len(body),
+    )
+    channel.transport.write_part(encode_header(header).map_err(detail)?, "engine header")?
+    if wait_for_reads([channel.transport.descriptor()], 250)?:
+        return Err("engine closed the existing connection while waiting for the Drain body at the descriptor limit")
+    channel.transport.write_part(body, "engine body")?
+    channel.sent += 1
+    return expect_drain_reply(channel)
+
+
 def drain_reply(mut channel: Channel) -> Result[None, str]:
-    """Exercise an existing connection's control lane without asking the engine for more descriptors."""
+    """Exercise the control lane on a caller's original socket."""
     _ = channel.send(zero_id(), Message.Drain(Drain(reason="descriptor pressure probe"))).map_err(detail)?
+    return expect_drain_reply(channel)
+
+
+def expect_drain_reply(mut channel: Channel) -> Result[None, str]:
+    """Consume the engine's Drain event and return the event's data credit."""
     reply = channel.receive().map_err(detail)?
     match reply.message:
         Message.Event(value) =>

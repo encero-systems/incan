@@ -34,7 +34,10 @@ pub fn generator_type(ty: &IncanType) -> Option<Result<PlanType, String>> {
         && let Ok(PlanType::Tuple(elements)) = iterator_pair_type(&args[0])
         && elements.len() == 2
     {
-        return Some(Ok(PlanType::ZipIterator(elements[0].clone(), elements[1].clone())));
+        return Some(Ok(PlanType::ZipIterator(
+            elements[0].clone().into(),
+            elements[1].clone().into(),
+        )));
     }
     match generator_item(&args[0]) {
         Ok((leaf, depth)) => Some(Ok(PlanType::Generator(leaf, depth))),

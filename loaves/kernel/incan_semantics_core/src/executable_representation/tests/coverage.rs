@@ -1,5 +1,7 @@
 //! Version refusal, public membership, dependency coverage and fragment index tests.
 
+use std::sync::Arc;
+
 use super::super::crumb_projection::{self, Kind};
 use super::{
     BTreeSet, Body, CallableParam, CallableParamDefault, CanonicalSymbolId, CompilerNodeId, CoverageReason,
@@ -166,7 +168,7 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
     let entry = identity("read", 1);
     let mut reader = body("read", 1);
     reader.return_type = carrier.clone();
-    reader.block.stmts.push(Statement {
+    Arc::make_mut(&mut reader.block).stmts.push(Statement {
         span: reader.span,
         kind: StatementKind::Return { value: Some(read) },
     });
@@ -236,7 +238,7 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// An implementation catalog includes private and ordinary compiled callables with their actual frames.
+/// An implementation catalog includes private and ordinary compiled callables, sharing equal values within each frame.
 #[test]
 fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
     let mut compiled = body("compiled", 1);
@@ -266,6 +268,9 @@ fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
         assert!(!projected);
         let start = usize::try_from(range.offset)?;
         let end = start + usize::try_from(range.length)?;
+        assert_eq!(expected.name, identity.declaration_name);
+        assert_eq!(expected.span, identity.declaration_span);
+        crumb_projection::assert_distinct_body_slots(&contents[start..end], &expected.name)?;
         let actual: Body = crumb_projection::read(Kind::CheckedBody, &contents[start..end])?;
         assert_eq!(&actual, expected);
     }
@@ -309,7 +314,7 @@ fn unresolved_named_fields_are_uncovered_and_synthesized_projections_remain_cove
     let mut unresolved = body("unresolved", 1);
     let mut place = Place::from_local(LocalId(0));
     place.projection.push(PlaceElem::field("private_secret", None));
-    unresolved.block.stmts.push(Statement {
+    Arc::make_mut(&mut unresolved.block).stmts.push(Statement {
         span: unresolved.span,
         kind: StatementKind::Return {
             value: Some(Operand::place(place.clone(), OwnershipFact::Copy, false)),
@@ -317,7 +322,7 @@ fn unresolved_named_fields_are_uncovered_and_synthesized_projections_remain_cove
     });
     let mut structural = body("structural", 2);
     place.projection = vec![PlaceElem::structural_field("0")];
-    structural.block.stmts.push(Statement {
+    Arc::make_mut(&mut structural.block).stmts.push(Statement {
         span: structural.span,
         kind: StatementKind::Return {
             value: Some(Operand::place(place, OwnershipFact::Copy, false)),
@@ -371,7 +376,9 @@ fn linked_callable_moves_its_frame_without_copying_implementation() -> Result<()
 
     let mut function = Box::new(body("compiled", 1));
     function.type_parameters.clear();
-    function.block.stmts.push(call(identity("callee", 2)));
+    Arc::make_mut(&mut function.block)
+        .stmts
+        .push(call(identity("callee", 2)));
     let original = std::ptr::from_ref(function.as_ref());
     assert_eq!(
         LoafCallable::compiled_identity(&function),
@@ -394,9 +401,9 @@ fn compiled_contract_excludes_native_implementation() -> Result<(), Box<dyn std:
     native.origin = SymbolOrigin::RustCrate(vec!["serde_json".into()]);
     let mut compiled = body("compiled", 1);
     compiled.type_parameters.clear();
-    compiled.block.stmts.push(call(native.clone()));
+    Arc::make_mut(&mut compiled.block).stmts.push(call(native.clone()));
     let mut governed = body("governed", 2);
-    governed.block.stmts.push(call(native));
+    Arc::make_mut(&mut governed.block).stmts.push(call(native));
     let bytes = publish(
         &module(vec![compiled, governed]),
         &BTreeSet::from([identity("compiled", 1), identity("governed", 2)]),
@@ -617,11 +624,15 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
         name: "missing_and_unsupported_dependencies_are_uncovered_transitively",
         source: "caller",
         check: |_source, mut caller| {
-            caller.block.stmts.push(call(identity("private_secret", 2)));
+            Arc::make_mut(&mut caller.block)
+                .stmts
+                .push(call(identity("private_secret", 2)));
             let mut dependent = body("dependent", 3);
-            dependent.block.stmts.push(call(identity("caller", 1)));
+            Arc::make_mut(&mut dependent.block)
+                .stmts
+                .push(call(identity("caller", 1)));
             let mut unsupported = body("unsupported", 4);
-            unsupported.block.stmts.push(Statement {
+            Arc::make_mut(&mut unsupported.block).stmts.push(Statement {
                 span: unsupported.span,
                 kind: StatementKind::Unsupported {
                     description: "never serialized".into(),
@@ -680,8 +691,8 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
         source: "alpha",
         check: |_source, mut alpha| {
             let mut beta = body("beta", 2);
-            alpha.block.stmts.push(call(identity("beta", 2)));
-            beta.block.stmts.push(call(identity("alpha", 1)));
+            Arc::make_mut(&mut alpha.block).stmts.push(call(identity("beta", 2)));
+            Arc::make_mut(&mut beta.block).stmts.push(call(identity("alpha", 1)));
             let public = BTreeSet::from([identity("alpha", 1), identity("beta", 2)]);
             let forward = publish(&module(vec![alpha.clone(), beta.clone()]), &public)?;
             let reverse = publish(&module(vec![beta, alpha]), &public)?;
@@ -696,8 +707,8 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
         source: "alpha",
         check: |_source, mut alpha| {
             let mut beta = body("beta", 2);
-            alpha.block.stmts.push(call(identity("beta", 2)));
-            beta.block.stmts.push(call(identity("alpha", 1)));
+            Arc::make_mut(&mut alpha.block).stmts.push(call(identity("beta", 2)));
+            Arc::make_mut(&mut beta.block).stmts.push(call(identity("alpha", 1)));
             let public = BTreeSet::from([identity("alpha", 1)]);
             let forward = publish(&module(vec![alpha.clone(), beta.clone()]), &public)?;
             let reverse = publish(&module(vec![beta, alpha]), &public)?;
@@ -767,8 +778,10 @@ fn publication_reports_one_public_refusal_at_the_audited_statement() -> Result<(
     let mut exported = body("exported", 1);
     let helper = body("private_helper", 2);
     let site = HirSourceSpan::new(145, 153);
-    exported.block.stmts.push(call(identity("private_helper", 2)));
-    exported.block.stmts.push(Statement {
+    Arc::make_mut(&mut exported.block)
+        .stmts
+        .push(call(identity("private_helper", 2)));
+    Arc::make_mut(&mut exported.block).stmts.push(Statement {
         span: site,
         kind: StatementKind::Unsupported {
             description: "test audit refusal".into(),

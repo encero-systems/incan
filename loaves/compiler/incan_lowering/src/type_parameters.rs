@@ -143,14 +143,6 @@ pub fn static_type_arguments(module: &BodyIrModule, target: &NamedCallableTarget
     Ok(arguments)
 }
 
-/// Close an associated call from compact template arity authority after source declarations leave execution context.
-pub fn indexed_static_type_arguments(
-    constructors: &ConstructorIndex,
-    target: &NamedCallableTarget,
-) -> Result<Vec<IncanType>, String> {
-    indexed_associated_type_arguments(constructors, target.receiver_type.as_ref(), &target.type_args)
-}
-
 /// Validate the checked receiver and place its arguments before the call's own arguments.
 pub fn indexed_associated_type_arguments(
     constructors: &ConstructorIndex,
@@ -378,7 +370,10 @@ pub fn callable_storage_arguments(
 }
 
 /// Keep source nominal arguments semantic; their declared generic value fields already retain owning storage.
-fn source_nominal_storage(owners: &BTreeMap<String, CanonicalSymbolId>, ty: &IncanType) -> Result<IncanType, String> {
+fn source_nominal_storage(
+    owners: &incan_semantics_core::body_ir::IdentityScope,
+    ty: &IncanType,
+) -> Result<IncanType, String> {
     let close = |inner: &IncanType| source_nominal_storage(owners, inner);
     match ty {
         IncanType::Generic { base, args } => {
@@ -417,7 +412,7 @@ fn source_nominal_storage(owners: &BTreeMap<String, CanonicalSymbolId>, ty: &Inc
 }
 
 /// Read the frame's checked scope, where a direct alias takes precedence over a computed carrier.
-pub fn source_nominal_owner(owners: &BTreeMap<String, CanonicalSymbolId>, name: &str) -> bool {
+pub fn source_nominal_owner(owners: &incan_semantics_core::body_ir::IdentityScope, name: &str) -> bool {
     if let Some(identity) = owners.get(name) {
         return source_nominal_identity(identity);
     }

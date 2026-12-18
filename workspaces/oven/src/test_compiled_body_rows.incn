@@ -3,7 +3,13 @@ A program's compiled output has as many rows as the program has owners and modul
 reads them back one row file at a time, so neither side bounds their number (#3685).
 """
 
-from pub::internal_models import CompiledBodyFallback, CompiledBodyOutputs, encode_compiled_body_rows
+from pub::internal_models import (
+    CompiledBodyFallback,
+    CompiledBodyOutput,
+    CompiledBodyOutputs,
+    CompiledBodyValue,
+    encode_compiled_body_rows,
+)
 from compiler_body_rows import read_compiled_body_outputs
 from publication import publish_binary
 from scratch import scratch_directory
@@ -42,3 +48,51 @@ pub def test_a_compiled_output_past_the_former_row_bound_is_written_and_read() -
 def owner_name(index: int) -> str:
     """An owner name whose text order is its index order."""
     return "owner_" + str(10000 + index)
+
+
+pub def test_a_writable_row_payload_can_be_stored_at_the_matches_last_use() -> None:
+    """#4598. The list takes the mutated row when the matched binding has no later read."""
+    mut values: list[CompiledBodyValue] = []
+    mut output = body_output()
+    match output:
+        CompiledBodyOutput.Value(mut value) =>
+            value.body_ir = b"stored"
+            values.append(value)
+        _ => assert false, "expected a value row"
+    assert len(values) == 1
+    assert values[0].body_ir == b"stored"
+
+
+pub def test_a_writable_row_payload_stays_linked_when_the_match_subject_is_read_again() -> None:
+    """#4598. Later matches see the writes and the list owns the value as it was at append."""
+    mut values: list[CompiledBodyValue] = []
+    mut output = body_output()
+    match output:
+        CompiledBodyOutput.Value(mut value) =>
+            value.body_ir = b"stored"
+            values.append(value)
+        _ => assert false, "expected a value row"
+    match output:
+        CompiledBodyOutput.Value(mut value) =>
+            assert value.body_ir == b"stored"
+            value.body_ir = b"changed again"
+        _ => assert false, "expected the original value row"
+    assert len(values) == 1
+    assert values[0].body_ir == b"stored"
+
+
+def body_output() -> CompiledBodyOutput:
+    """Construct a value row with a body distinguishable from either update."""
+    return CompiledBodyOutput.Value(
+        CompiledBodyValue(
+            module="src/main.incn",
+            name="main",
+            identity="main",
+            declaration=b"",
+            local=b"",
+            final=b"",
+            body_ir=b"original",
+            dependency_reads=[],
+            scope_names=[],
+        ),
+    )

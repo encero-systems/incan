@@ -335,9 +335,7 @@ pub(super) fn shared_declared_type_identities(facts: &TypeCheckInfo) -> &bir::Sh
 /// A projected name carries its original canonical owner; conflicting owners never grant a short binding.
 /// Qualified source references and native paths from structural storage add their declaration identities without
 /// replacing a source binding.
-pub(super) fn retained_type_identities(
-    facts: &TypeCheckInfo,
-) -> std::collections::BTreeMap<String, super::CanonicalSymbolId> {
+fn retained_type_identities(facts: &TypeCheckInfo) -> std::collections::BTreeMap<String, super::CanonicalSymbolId> {
     let mut identities = facts.declarations.named_type_identities.clone();
     // A re-exporting module can resolve a qualified source spelling to a public route different from the provider's
     // own retained aliases. Keep that exact checked route so Body IR projects parameters, locals and match subjects

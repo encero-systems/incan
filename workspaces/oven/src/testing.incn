@@ -4,12 +4,14 @@ test in its own process, every invocation afresh, under the runner options of on
 """
 
 from rust::std::cell import RefCell
-from rust::std::env import temp_dir
+from rust::std::env import temp_dir, var_os
+from rust::std::ffi import OsString
 from rust::std::fs import File
 from rust::std::process import Child, Command, Stdio, id as process_id
 from rust::std::io import Write, stderr, stdout
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
+from rust::std::os::unix::ffi import OsStringExt
 from rust::std::os::unix::process import CommandExt
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
@@ -18,7 +20,8 @@ from std.json import JsonValue
 from files import parse_json, read, read_bytes
 from bakery import bakery, fact_file
 from incan_units import Made, ProgramLaunch, make_unit, stored_executable, test_report, test_source_name
-from pub::incan_platform.children import spawn_unmasked
+from pub::incan_platform.children import ChildTerminal, spawn_unmasked, terminal_from_status
+from exit_status import signal_text
 from intake import read_project, source_root_of
 from json_fields import array, text_field
 from observation import trace_launch
@@ -145,9 +148,10 @@ pub def run_collected(binary: Path, file: str) -> Result[i32, str]:
     return run_session(collected_cases(binary, file, file)?, RunnerOptions(), 0)
 
 
-pub def run_rust_harness(binary: Path, project: Path) -> Result[i32, str]:
+pub def run_rust_harness(binary: Path, project: Path, rustc: str) -> Result[i32, str]:
     """Report each discovered Rust unit test with the same outcome and exit semantics as Incan tests."""
-    return run_session(rust_cases(binary, project)?, RunnerOptions(), 0)
+    built = BuiltBinary(view=binary.0, launch=binary.0)
+    return run_session(selected_rust_cases(built, project, rustc)?, RunnerOptions(), 0)
 
 
 pub model TestCase:
@@ -165,6 +169,8 @@ pub model TestCase:
     pub selected: Option[ProgramLaunch] = None
     # The directory a Rust harness runs in; empty for an Incan test.
     pub project: str = ""
+    # The compiler that built this Rust harness.
+    pub rustc: Option[str] = None
     pub skip: Option[str] = None
     pub xfail: Option[str] = None
     pub slow: bool = false
@@ -242,15 +248,18 @@ pub model TestCase:
             ),
         )
 
-    pub def judged(self, item: Running, passed: bool, elapsed: int, runner: RunnerOptions) -> Result[Finished, str]:
+    pub def judged(
+        self, item: Running, terminal: ChildTerminal, elapsed: int, runner: RunnerOptions,
+    ) -> Result[Finished, str]:
         """
         One ended test's outcome under its collected policy.
 
         1. An exact selection that ran no native test failed, whatever its status.
         2. A Rust test its harness ignored is skipped.
         3. An expected failure holds when it fails and does not when it passes, unless `--run-xfail` runs it plainly.
-        4. Any other test passed or failed by its status.
+        4. Any other test passed or failed by its status; a failure a signal caused names the signal as its reason.
         """
+        passed = terminal.succeeded()
         printed = read_bytes(item.output)?
         complained = read_bytes(item.errors)?
         mut finished = Finished(outcome=self.outcome(Status.Passed, "", elapsed), output=printed, errors=complained)
@@ -278,6 +287,8 @@ pub model TestCase:
         # 4. Any other test holds when it passed.
         if not passed:
             finished.outcome.status = Status.Failed
+            if let ChildTerminal.Signaled(signal) = terminal:
+                finished.outcome.reason = f"ended by {signal_text(signal)}"
         return Ok(finished)
 
     pub def timed_out(self, item: Running, elapsed: int, limit: int) -> Result[Finished, str]:
@@ -288,10 +299,8 @@ pub model TestCase:
         return Ok(Finished(outcome=self.outcome(Status.Failed, reason, elapsed), output=printed, errors=complained))
 
     pub def command(self) -> Command:
-        """Bind the compiled executable while retaining the ordinary test name as its argument zero."""
-        mut command = Command.new(self.executable())
-        command.arg0(self.binary)
-        return command
+        """Prepare the same executable and Rust compiler selection used for discovery."""
+        return test_command(self.executable(), self.binary, self.rustc)
 
     pub def executable(self) -> str:
         """Return the exact executable owned by this case, or the file an explicit caller supplied."""
@@ -321,6 +330,7 @@ pub model TestCase:
     pub def group_finished(
         self,
         item: Running,
+        terminal: ChildTerminal,
         printed: str,
         tail: str,
         elapsed: int,
@@ -329,7 +339,7 @@ pub model TestCase:
         """
         One case of an ended file group, settled from its markers as `judged` settles a test of its own.
 
-        1. A case the group never finished failed, with the group's own error output.
+        1. A case the group never finished failed, with the group's own error output and the signal that ended it.
         2. An expected failure inverts the observed outcome, unless `--run-xfail` runs it plainly.
         3. Any other case holds when its end marker says it passed; a failure shows the message it was raised with.
         """
@@ -342,7 +352,10 @@ pub model TestCase:
         if not found.finished:
             finished.outcome.status = Status.Failed
             finished.errors = read_bytes(item.errors)?
-            finished.note = f"{self.binary} ended before {self.member} finished\n"
+            mut ending = "ended"
+            if let ChildTerminal.Signaled(signal) = terminal:
+                ending = f"was ended by {signal_text(signal)}"
+            finished.note = f"{self.binary} {ending} before {self.member} finished\n"
             return Ok(finished)
         # 2. An expected failure inverts the observed outcome.
         match self.xfail:
@@ -450,24 +463,11 @@ def names(test: JsonValue, field: str) -> list[str]:
     return found
 
 
-pub def rust_cases(binary: Path, project: Path) -> Result[list[TestCase], str]:
-    """The tests a Rust harness lists, which is their inventory authority rather than source scanning."""
-    return listed_rust_cases(binary, project, None)
-
-
-pub def selected_rust_cases(built: BuiltBinary, project: Path) -> Result[list[TestCase], str]:
-    """List and later run the same Rust harness, with its ordinary name for reporting."""
+pub def selected_rust_cases(built: BuiltBinary, project: Path, rustc: str) -> Result[list[TestCase], str]:
+    """List the exact Rust harness and retain its compiler selection for every discovered test."""
     selected = ProgramLaunch.rust_harness(built.launch, built.view, built.temporary)
-    return listed_rust_cases(Path(built.view), project, Some(selected))
-
-
-def listed_rust_cases(binary: Path, project: Path, selected: Option[ProgramLaunch]) -> Result[list[TestCase], str]:
-    """Ask the selected harness for the exact tests it compiled."""
-    mut program = binary.0.clone()
-    if let Some(launch) = selected:
-        program = launch.program
-    mut command = Command.new(program)
-    command.arg0(binary.0)
+    binary = Path(built.view)
+    mut command = test_command(selected.program, binary.0, Some(rustc))
     command.arg("--list").arg("--format").arg("terse").current_dir(project.0)
     output = command.output().map_err((error) => f"cannot list {binary.0}: {error}")?
     if not output.status.success():
@@ -480,10 +480,25 @@ def listed_rust_cases(binary: Path, project: Path, selected: Option[ProgramLaunc
         cases.append(
             TestCase(
                 file=binary.name(), label=binary.name(), name=name, native=name,
-                binary=binary.0, project=project.0, selected=selected,
+                binary=binary.0, project=project.0, selected=Some(selected), rustc=Some(rustc),
             ),
         )
     return Ok(cases)
+
+
+def test_command(program: str, logical: str, rustc: Option[str]) -> Command:
+    """Keep the harness's logical name and give Rust tests the compiler that built them."""
+    mut command = Command.new(program)
+    command.arg0(logical)
+    if let Some(compiler) = rustc:
+        # RUSTC covers explicit lookup. PATH covers subprocesses that invoke rustc by name.
+        mut search = OsString.from_vec(Path(compiler).parent().0.encode())
+        search.push(":")
+        match var_os("PATH"):
+            Some(inherited) => _ = search.push(inherited)
+            None => _ = search.push("/usr/bin:/bin")
+        command.env("RUSTC", compiler).env("PATH", search)
+    return command
 
 
 def reason(test: JsonValue, marker: str) -> Option[str]:
@@ -645,22 +660,22 @@ def reaped(
     mut running: list[Running] = []
     for index in range(len(active)):
         item = active[index].clone()
-        mut ended: Option[bool] = None
+        mut ended: Option[ChildTerminal] = None
         if index == 0 and full and unlimited(selected, active, runner):
             status = item.child.borrow_mut().wait().map_err((error) => str(error))?
-            ended = Some(status.success())
+            ended = Some(terminal_from_status(status))
         else:
             match item.child.borrow_mut().try_wait().map_err((error) => str(error))?:
-                Some(status) => ended = Some(status.success())
+                Some(status) => ended = Some(terminal_from_status(status))
                 None => pass
         elapsed = int(item.started.elapsed().as_millis())
         limit = selected[item.position].limit(runner) * group_size(item)
         match ended:
-            Some(passed) =>
+            Some(terminal) =>
                 if len(item.members) > 0:
-                    settle_group(selected, item, elapsed, runner, settled)?
+                    settle_group(selected, item, terminal, elapsed, runner, settled)?
                 else:
-                    settled[item.position] = Some(selected[item.position].judged(item, passed, elapsed, runner)?)
+                    settled[item.position] = Some(selected[item.position].judged(item, terminal, elapsed, runner)?)
             None =>
                 if limit > 0 and elapsed >= limit:
                     _ = item.child.borrow_mut().kill()
@@ -908,6 +923,7 @@ def joined(lines: list[str]) -> str:
 def settle_group(
     selected: list[TestCase],
     item: Running,
+    terminal: ChildTerminal,
     elapsed: int,
     runner: RunnerOptions,
     mut settled: list[Option[Finished]],
@@ -922,7 +938,7 @@ def settle_group(
         mut after = ""
         if index == last:
             after = tail
-        settled[member] = Some(selected[member].group_finished(item, printed, after, elapsed, runner)?)
+        settled[member] = Some(selected[member].group_finished(item, terminal, printed, after, elapsed, runner)?)
     return Ok(None)
 
 

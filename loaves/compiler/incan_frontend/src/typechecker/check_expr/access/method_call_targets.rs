@@ -184,7 +184,8 @@ impl TypeChecker {
         } else {
             self.rust_canonical_path_for_receiver_type(base_ty).or_else(|| {
                 let source_builtin_method = (*base_ty == ResolvedType::Str
-                    && string_methods::from_str(call.method).is_some())
+                    && (string_methods::from_str(call.method).is_some()
+                        || call.method == string_methods::as_str(string_methods::StringMethodId::Slice)))
                     || (*base_ty == ResolvedType::Bytes && bytes_methods::from_str(call.method).is_some())
                     || result_callback.is_some();
                 if source_list_method || source_builtin_method {

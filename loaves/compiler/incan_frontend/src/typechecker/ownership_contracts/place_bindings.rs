@@ -5,8 +5,8 @@ use incan_semantics_core::SemanticSourceTargetKind;
 use super::{Expr, Span, Spanned, TypeCheckInfo, TypeChecker};
 
 mod call_inputs;
-pub(super) use call_inputs::required_alias_accesses;
 pub(in crate::typechecker) use call_inputs::{PendingAccess, PendingSlot};
+pub(super) use call_inputs::{required_alias_accesses, settle_builtin_stores};
 
 impl TypeChecker {
     /// Check a computed property that declares a place binding using its implicit receiver.

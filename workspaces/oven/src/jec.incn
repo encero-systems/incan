@@ -1,5 +1,6 @@
 """Keep the existing JEC call surface as an adapter over platform observations."""
 
+from rust::std::string import String as RustString
 from pub::incan_platform.trace import Clock, Operation
 from trace_adapter import work_clock, work
 
@@ -18,7 +19,7 @@ pub def text_size(content: Borrowed[str], clock: Option[Clock]) -> int:
     """Count UTF-8 payload bytes only for an enabled observation."""
     match clock:
         None => return 0
-        Some(_) => return int(content.len())
+        Some(_) => return int(RustString.len(content))
 
 
 pub def invocation_key(arguments: list[str]) -> str:

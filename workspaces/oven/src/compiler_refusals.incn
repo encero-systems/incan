@@ -25,8 +25,11 @@ from driver_command import driver_command
 from compiler_worker import Completion, captured_resident, observe_plan_module_dispatch, show_compiler_warnings
 from files import json_text, open_stream, read_bytes
 from observation import trace
-from core_process import capture_command, status_code
+from core_process import capture_command
+from exit_status import status_code
 from publication import publish_binary
+from preparation_evidence import CompilerRejection
+from rust_target import decoded
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_freshness import Key, artifact_available, artifact_files, fingerprint, unit_key
@@ -51,7 +54,28 @@ const ENTRY_SOURCE: str = "{incan.oven:entry-source}"
 const MAX_STATUS: int = 255
 
 
+pub model CompilationStatus:
+    """The status relayed to the caller and its normal rejection when requested by a comparison."""
+
+    pub code: i32
+    pub rejection: Option[CompilerRejection] = None
+
+
 pub def compile_or_replay(
+    unit: UnitDescription,
+    toolchain: Toolchain,
+    invocation: list[str],
+    options: list[str],
+    store: Path,
+    key: Key,
+    reason: str,
+) -> Result[i32, str]:
+    """Compile or replay a unit for a caller that needs only the reported exit status."""
+    outcome = compile_or_replay_status(unit, toolchain, invocation, options, store, key, reason)?
+    return Ok(outcome.code)
+
+
+pub def compile_or_replay_status(
     unit: UnitDescription,
     toolchain: Toolchain,
     invocation: list[str],
@@ -61,7 +85,7 @@ pub def compile_or_replay(
     reason: str,
     checked_warnings: Option[Path] = None,
     selected_rust: str = "",
-) -> Result[i32, str]:
+) -> Result[CompilationStatus, str]:
     """
     Preserve compiler outcomes and retain only certified, normally exited refusals of unchanged inputs.
 
@@ -75,10 +99,11 @@ pub def compile_or_replay(
     # 1. Replay a complete matching refusal unless a caller requested compiler side effects.
     refused = refusal_identity(key, selected_rust)?
     cacheable = key.refusal == "" and ordinary_compilation() and complete_artifacts(unit)?
+    requested = unit.preparation is not None
     if cacheable:
         if let Some(refusal) = load_outcome(store, refused, unit.project_root, unit.source)?:
             trace(f"unit {unit.package} {unit.kind}: replayed refusal")
-            return show(refusal, toolchain.console)
+            return compilation_status(refusal, toolchain.console, requested, true)
     # 2. The worker and a single process capture the same streams; only the compiler's receipt certifies a refusal.
     trace(f"unit {unit.package} {unit.kind}: compiled ({reason})")
     certificate = fresh_certificate(store, refused, checked_warnings is not None)?
@@ -86,16 +111,29 @@ pub def compile_or_replay(
     withdraw(companion)
     refusal = completed(toolchain, invocation + ["--certify", certificate.0] + options)?
     # 3. Publish a certified refusal only if the complete input identity is still unchanged.
-    if cacheable and refusal.exited and refusal.code == 1 and certified(certificate, REFUSAL_RECEIPT):
-        if still_keyed(unit, toolchain, key):
-            _ = retain_outcome(store, refused, "refusal", outcome_name(unit, ""), refusal, unit)
+    is_refusal = (cacheable or requested) and refusal.exited and refusal.code == 1
+    verified = is_refusal and certified(certificate, REFUSAL_RECEIPT)
+    if cacheable and verified and still_keyed(unit, toolchain, key):
+        _ = retain_outcome(store, refused, "refusal", outcome_name(unit, ""), refusal, unit)
     withdraw(certificate)
     if let Some(destination) = checked_warnings:
         if refusal.exited and refusal.code == 0 and companion.is_file():
             warning_bytes = read_bytes(companion)?
             publish_binary(destination, warning_bytes)?
     withdraw(companion)
-    return show(refusal, toolchain.console)
+    return compilation_status(refusal, toolchain.console, requested, verified)
+
+
+def compilation_status(
+    outcome: Completion, console: str, requested: bool, certified: bool,
+) -> Result[CompilationStatus, str]:
+    """Relay the original streams and keep normal rejection text only when comparison evidence needs it."""
+    code = show(outcome, console)?
+    if requested and outcome.exited and code == 1:
+        return Ok(CompilationStatus(
+            code=code, rejection=Some(CompilerRejection(diagnostic=decoded(outcome.error), certified=certified)),
+        ))
+    return Ok(CompilationStatus(code=code))
 
 
 pub def warning_identity(key: Key) -> Result[str, str]:

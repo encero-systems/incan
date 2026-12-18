@@ -233,7 +233,7 @@ fn native_checked_type_unchecked(ty: &CheckedType) -> Result<IncanType, String> 
             pointee: Box::new(first(pointee)?),
         },
         CheckedType::NativeCChar => IncanType::NativeCChar,
-        CheckedType::Trait(identity) => IncanType::Trait(native_canonical_symbol_id(identity)?),
+        CheckedType::Trait(identity) => IncanType::Trait(native_canonical_symbol_id(identity)?.into()),
     })
 }
 

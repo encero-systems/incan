@@ -1,14 +1,17 @@
 //! Shared views of native owners: a field binding or traversal cursor that every use only reads.
 
+use incan_semantics_core::body_ir::NominalLookup;
+
+use std::sync::Arc;
+
 use super::{
-    Candidate, CanonicalSymbolId, FieldTypes, HashSet, IncanType, ReadContext, Signatures, bir, readonly, walk,
-    walk_mut, whole_type,
+    Candidate, FieldTypes, HashSet, IncanType, ReadContext, Signatures, bir, readonly, walk, walk_mut, whole_type,
 };
 use crate::body_ir::SemanticSourceTargetKind;
 use incan_semantics_core::SymbolOrigin;
 
 /// Only native owners with retained declaration identity participate; source models and open types keep their ABI.
-fn native_owner(ty: &IncanType, identities: &std::collections::BTreeMap<String, CanonicalSymbolId>) -> bool {
+fn native_owner(ty: &IncanType, identities: &dyn NominalLookup) -> bool {
     let (name, checked_path) = match ty {
         IncanType::Named(name) => (name, false),
         IncanType::Generic { base: name, .. } | IncanType::RustInteropPath(name) => (name, true),
@@ -16,10 +19,11 @@ fn native_owner(ty: &IncanType, identities: &std::collections::BTreeMap<String, 
     };
     let declaration_name = name.rsplit("::").next().unwrap_or(name);
     identities
-        .get(name)
+        .binding(name)
         .or_else(|| {
             identities
-                .values()
+                .entries()
+                .map(|(_, binding)| binding)
                 .find(|identity| identity.declaration_name == declaration_name)
         })
         .is_some_and(|identity| {
@@ -95,7 +99,7 @@ pub(super) fn retain_cursors(
             continue;
         }
         body.locals[index].ty = reference;
-        walk_mut(&mut body.block.stmts, &mut |statement| {
+        walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
             if let bir::StatementKind::Assign {
                 place,
                 rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),

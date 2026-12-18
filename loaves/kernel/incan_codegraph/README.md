@@ -23,7 +23,11 @@ This crate deliberately has no dependency on compiler internals, graph databases
 
 ## Portable Loaf artifacts
 
-`artifact::encode_graph` projects compiler records into `.incngraph` version 5. The first Crumb row holds the graph version and the package origins reached by references, calls, and imports. `artifact::read_origins` reads that row alone. The following Crumb directory row holds the shared field names and each record's kind, ID, offset, and length. Each of the 16 record kinds has a Crumb model and an independently decodable row. Declaration IDs derive from compiler-proven span-free identities, and physical source roots become Loaf-relative anchors. Query output projects the selected rows to JSON.
+`artifact::encode_graph`, `artifact::write_owned_graph`, and the incremental `artifact::GraphEncoder` write layout 9. The first Crumb row holds the layout version, wire schema version, and package origins reached by references, calls, and imports. `artifact::read_origins` needs only that row. One `crumb-columns/1` set follows. Graph record kinds use compiler-owned field identities and typed cells, including nested records. A registry's key and descriptor use the checked owner's types and source field identities, including types defined in another Loaf.
+
+Strings and labels use dictionaries, integers use frame-of-reference packing, and flags use runs. Digests embedded in identities are interned as 32 raw bytes. Origins, canonical and stable identities, names, signatures, and string lists are referenced by ordinal. An order column restores export order. An ID lookup uses the sorted index and returns matches in export order, reusing each admitted block for the request. Declaration IDs derive from compiler-proven span-free identities. Source paths are stored relative to the Loaf.
+
+The reader checks the origins row and column directories at open. Queries read the selected fields, along with order or identity index data needed by the query. A published layout-8 graph stays readable through the same query interface. A layout-8 registry graph without checked owner type descriptions stays in layout 8 until it can be re-exported from the owner.
 
 The wire schema and binary layout versions are separate. A reader rejects incompatible versions and malformed payloads; consumers must not silently replace a corrupt published graph with a new source export.
 

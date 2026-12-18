@@ -230,10 +230,12 @@ fn attach_signature_loans(
             function.signature_lifetimes.clone_from(&signature.lifetimes);
         }
         if !signature.linked.is_empty() {
-            let arguments = body
-                .nominal_instantiation
-                .iter()
-                .map(|binding| {
+            function.generic_loans =
+                crate::signature_lifetimes::plan_signature_loans(signature.linked.iter(), |slot| {
+                    let binding = body
+                        .nominal_instantiation
+                        .get(slot)
+                        .ok_or("missing nominal signature argument")?;
                     native_source_type(
                         &program.constructors,
                         &module.nominal_declarations,
@@ -243,9 +245,7 @@ fn attach_signature_loans(
                         intrinsics,
                         file,
                     )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            function.generic_loans = signature.linked.iter().map(|loan| loan.plan(&arguments)).collect();
+                })?;
         }
     }
     Ok(())

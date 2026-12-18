@@ -30,12 +30,12 @@ from pub::incan_platform.store import (
 )
 from store_path_conversion import snapshot, store_path
 from features import FeatureRequest
-from observation import SourceReading, children, observe, trace
+from observation import ReachRead, SourceReading, children, observe, trace
 from request_environment import environment_value
 from rust_freshness import environment_observation, refresh_environment
 from unit import describe, discovered_project
-from unit_freshness import collect_program_reach, fingerprint
-from unit_sources import SourceGraph, recorded_reach
+from unit_freshness import collected_program_reach, fingerprint
+from unit_sources import SourceGraph, recorded_program_reach, recorded_reach
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import store_result
@@ -239,11 +239,8 @@ pub def observe_submit(
     # 2. Every engine request starts at its selected source, and build and run select the same program inputs: the verb
     #    is an execution action, not a compiled identity. The unit's recorded source graphs bound its reach once they
     #    exist.
-    mut reach = recorded_reach(source, submit.input_selection)
-    if reach is None and discover_standalone:
-        match first_standalone_reach(source, submit.input_selection, selected):
-            Ok(found) => reach = found
-            Err(reason) => trace(f"source graph unavailable for {source.0}: {reason}")
+    #    A first standalone collection hands the capture the sources it read, so each is read once (#4577).
+    reach, reach_reads = select_capture_reach(source, submit.input_selection, previous, selected, discover_standalone)
     request = CaptureRequest(
         roots=[source.0],
         selection=InputSelection(command="run", profile=submit.input_selection, features=diagnostic_features()?),
@@ -253,7 +250,7 @@ pub def observe_submit(
         defer_environment=defer_compiler_inputs,
     )
     checking = begin_work()
-    captured = capture(request, previous, admitted, probe_only)?
+    captured = capture(request, previous, admitted, probe_only, reach_reads)?
     record_work(Operation.EngineCaptureInputs, source.0, checking)
     match captured.epoch:
         None =>
@@ -275,23 +272,72 @@ pub def observe_submit(
             )))
 
 
-def first_standalone_reach(source: Path, profile: str, selected: Borrowed[SelectedHome]) -> Result[Option[SourceGraph], str]:
+def select_capture_reach(
+    source: Path,
+    profile: str,
+    previous: Borrowed[Option[BuildEpoch]],
+    selected: Borrowed[SelectedHome],
+    discover: bool,
+) -> tuple[Option[SourceGraph], Dict[str, ReachRead]]:
     """
-    Use the compiler's collection before capturing an ordinary file beside unrelated standalone programs.
+    Prefer recorded lookups and only collect a standalone graph when neither capture nor unit proved the reach. A
+    collection also returns the sources it read.
+    """
+    standalone, recorded = recorded_program_reach(source, profile)
+    if recorded is not None:
+        return (recorded, {})
+    if standalone:
+        if let Some(retained) = retained_entry_reach(previous, source.0):
+            return (Some(retained), {})
+        if discover:
+            match first_standalone_reach(source, profile, selected):
+                Ok(found) => return found
+                Err(reason) => trace(f"source graph unavailable for {source.0}: {reason}")
+    return (None, {})
+
+
+def retained_entry_reach(previous: Borrowed[Option[BuildEpoch]], source: str) -> Option[SourceGraph]:
+    """Recover the entry-only reach of a successful standalone capture that needed no local graph."""
+    let epoch: Borrowed[BuildEpoch] = match previous:
+        Some(found) => found
+        None => return None
+    if len(epoch.listings) > 0 or len(epoch.declarations) > 0:
+        return None
+    mut found_entry = false
+    for item in epoch.inputs:
+        if item.role == InputRole.ToolchainPin:
+            continue
+        if item.role != InputRole.Root or item.path != source:
+            return None
+        found_entry = true
+    if not found_entry:
+        return None
+    for item in epoch.absent:
+        if item.role != InputRole.Manifest:
+            return None
+    return Some(SourceGraph(read=[source], absent=[]))
+
+
+def first_standalone_reach(
+    source: Path, profile: str, selected: Borrowed[SelectedHome],
+) -> Result[tuple[Option[SourceGraph], Dict[str, ReachRead]], str]:
+    """
+    Use the compiler's collection before capturing an ordinary file beside unrelated standalone programs, with the
+    sources the collection read for the capture.
 
     A file with no other source and no directory beside it can import no local module: its reach is the file, so no
     collection runs and the request touches no frozen input and prepares no unit.
     """
     if discovered_project(source)? is not None:
-        return Ok(None)
+        return Ok((None, {}))
     beside = children(source.parent(), ".incn")?
     if len(beside.directories) == 0 and beside.files == [source.name()]:
-        return Ok(None)
+        return Ok((None, {}))
     before = observe(source)?.stamp
     unit = describe(source, profile, FeatureRequest(), direct=true, selected_standard=Some(selected.standard))?
-    collected = collect_program_reach(unit, selected.toolchain)?
+    collected = collected_program_reach(unit, selected.toolchain, true)?
     if observe(source)?.stamp != before:
-        return Ok(None)
+        return Ok((None, {}))
     return Ok(collected)
 
 
@@ -302,13 +348,13 @@ def diagnostic_features() -> Result[list[str], str]:
         None => return Ok([])
 
 
-pub def after_projection(captured: CapturedRequest) -> Result[CapturedRequest, str]:
+pub def after_projection(captured: CapturedRequest, entry_only: bool = false) -> Result[CapturedRequest, str]:
     """
     Capture post-projection metadata before the atomic commit; refuse semantic changes during production.
 
     1. A request that publishes nothing has nothing to refresh.
-    2. A request captured by listing whose unit recorded its first source graph meanwhile is published with that
-       graph's reach when it captures the same identity, so the first rerun captures exactly what was published.
+    2. Use the source reach proved by the result when it captures the same identity. A native index hit can
+       prove the reach without recording a local source graph. The first repeat checks the published reach.
     3. Otherwise capture the request's own reach again. Settle changed directory stamps before reading listings.
        Refuse publication if input contents changed.
     """
@@ -317,7 +363,7 @@ pub def after_projection(captured: CapturedRequest) -> Result[CapturedRequest, s
         return Ok(captured)
     # 2. The same inputs by name instead of by listing.
     if captured.reach is None:
-        if let Some(graphed) = graph_published(captured)?:
+        if let Some(graphed) = capture_selected_reach(captured, entry_only)?:
             return Ok(graphed)
     # 3. The reach the request was captured with.
     checked = capture(recaptured(captured, captured.reach), Some(captured.epoch), captured.selected.admitted)?
@@ -423,9 +469,12 @@ def below_frozen_root(path: Path, frozen: set[str]) -> bool:
     return false
 
 
-def graph_published(captured: CapturedRequest) -> Result[Option[CapturedRequest], str]:
-    """The request refreshed with its unit's newly recorded graph reach, when that reach captures the same identity."""
-    reach = recorded_reach(Path(captured.epoch.roots[0]), captured.epoch.selection.profile)
+def capture_selected_reach(captured: CapturedRequest, entry_only: bool) -> Result[Option[CapturedRequest], str]:
+    """Refresh the request with its selected unit's source reach when that reach captures the same identity."""
+    source = captured.epoch.roots[0]
+    reach = match entry_only:
+        true => Some(SourceGraph(read=[source], absent=[]))
+        false => recorded_reach(Path(source), captured.epoch.selection.profile)
     if reach is None:
         return Ok(None)
     graphed = capture(recaptured(captured, reach), Some(captured.epoch), captured.selected.admitted)?

@@ -27,7 +27,6 @@ from native_build import (
     build_standard_packages,
     build_support_tool,
     driver_selection_environment,
-    project_name,
     publish_support,
     readmit_build_home,
     require_unique_runtime_root,
@@ -36,7 +35,7 @@ from native_build import (
     standard_profiles,
 )
 from oven_tests import default_jobs, host_memory, shared_memory
-from registry_checksums import prepare_seed_registry, read_registry_supply
+from registry_checksums import link_seed_entries, prepare_seed_registry, read_registry_supply
 from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target
 from release_registry_supply import clear_relink_registry_scratch, complete_registry_supply
 from release_residents import ReleaseResidents
@@ -227,7 +226,8 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
        provider home as the driver.
     3. Start a candidate home beside the installation, as a release starts its candidate home from its seed, with that
        Oven or the home's own, and install the driver there.
-    4. Rebuild the support crates and the standard Loaves there with the relinked compiler.
+    4. Rebuild the support crates and standard Loaves with the relinked compiler. When relinking across a seed
+       source boundary, use a helper built from the candidate's source and native providers.
     5. Pack the candidate's toolchain with the release's own pack, install the archive into the candidate with its
        own install, and build and run one program through the candidate's Oven and compiler.
     6. Commit as a release install does: the candidate's Oven installs the archive into the home and selects their
@@ -261,11 +261,15 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     if relink.standard:
         helper = Some(build_support_tool(tools, Path(relink.helper_home))?)
     compiler_home = relink.compiler_home()
-    prepared = prepare_relink_build(relink, context, toolchain, seed_version, seed, helper, rebuild_native)?
+    prepared = prepare_relink_build(relink, context, toolchain, seed_version, helper, rebuild_native)?
     outcome = compile_relink(relink, prepared, sysroot, source, started)
+    mut candidate_support: Result[Option[Path], str] = Ok(helper)
+    if outcome.is_ok() and relink.install and seed != "" and get_or("INCAN_DRIVER_INSTALL", "1") != "0":
+        candidate_support = prepare_candidate_support(prepared).map((built) => Some(built))
     if rebuild_native:
         remove_resident_scratch(Path(builder), prepared.home)?
     built, before_compile, compiled, schema, conductor = outcome?
+    helper = candidate_support?
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
         return Ok(built)
     if relink.install:
@@ -298,45 +302,18 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     return Ok(built)
 
 
-def source_closure_helper(
-    relink: Relink, context: NativeContext, toolchain: Path, seed: str, helper: Path,
-) -> Result[Path, str]:
-    """
-    Match the private source closure's publication reader to its producer. The seed compiler still builds that
-    closure. When it publishes JSON headers, its own helper owns those headers and the candidate helper consumes
-    only the new compiler's typed headers.
-    """
-    if seed == "":
-        return Ok(helper)
-    name = project_name(relink.repo.joinpath("loaves/stdlib/primitives/loaf.toml"))?
-    header = toolchain.joinpath(f"loaves/{name}/release/{name}.incnlib")
-    file = io_result(header.open("rb"))?
-    prefix = io_result(file.read_exact(4))?
-    if prefix == b"CRMB":
-        return Ok(helper)
-    if prefix[:1] != b"{":
-        return Err(f"unrecognized seed library header: {header.0}")
-
-    seed_lane = context.lane.joinpath("seed-support").joinpath(seed)
-    make_directory(seed_lane)?
-    source = seed_lane.joinpath("incan")
-    if not source.exists():
-        clone_relink_source(relink.repo, source, seed)?
-    revision = command_text("git", ["-C", source.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
-    changes = command_text("git", ["-C", source.0, "status", "--porcelain", "--untracked-files=no"])?.strip()
-    if revision != seed or changes != "":
-        return Err(f"source closure helper requires a clean seed checkout at {seed}: {source.0}")
-    mut tools = context.with_repo(source)
-    tools.lane = seed_lane
-    tools.stdlib = source.joinpath("loaves/stdlib").0
-    tools.evidence = context.evidence.joinpath("seed-support")
+pub def prepare_candidate_support(prepared: NativeContext) -> Result[Path, str]:
+    """Build the support reader with the candidate Oven's sources and admitted native providers."""
+    mut tools = prepared.clone()
+    tools.lane = prepared.lane.joinpath("candidate-tools")
+    tools.evidence = prepared.evidence.joinpath("candidate-tools")
     make_directory(tools.evidence)?
-    return build_support_tool(tools, Path(relink.helper_home))
+    return build_support_tool(tools, prepared.home)
 
 
 def prepare_relink_build(
     relink: Relink, context: NativeContext, toolchain: Path, seed_version: str,
-    seed: str, helper: Option[Path], rebuild_native: bool,
+    helper: Option[Path], rebuild_native: bool,
 ) -> Result[NativeContext, str]:
     """Prepare the current source tree with the refreshed compiler home or its private native generation."""
     if not rebuild_native:
@@ -345,22 +322,19 @@ def prepare_relink_build(
     match helper:
         None => return Err("rebuilding the native generation requires the native support builder")
         Some(support) =>
-            source_helper = source_closure_helper(relink, context, toolchain, seed, support)?
             temporary = io_result(TemporaryDirectory.try_new())?
             scratch = io_result(temporary.persist())?
             mut bootstrap = context.clone()
             bootstrap.home = scratch
             bootstrap.seed_driver_home = relink.toolchain_home.0
-            match publish_relink_providers(bootstrap, toolchain, seed_version, support, source_helper):
+            match publish_relink_providers(bootstrap, toolchain, seed_version, support):
                 Ok(_) => return Ok(bootstrap)
                 Err(reason) =>
                     remove_resident_scratch(Path(context.builder), scratch)?
                     return Err(reason)
 
 
-def publish_relink_providers(
-    context: NativeContext, seed: Path, seed_version: str, support: Path, source_helper: Path,
-) -> Result[None, str]:
+def publish_relink_providers(context: NativeContext, seed: Path, seed_version: str, support: Path) -> Result[None, str]:
     """Build the candidate's native support, then qualify the seed compiler's standard Loaf publications."""
     toolchain = context.toolchain_directory()
     seed_candidate_toolchain(seed, toolchain)?
@@ -370,7 +344,7 @@ def publish_relink_providers(
     publish_support(context, support)?
     require_unique_runtime_root(context)?
     profiles = standard_profiles(StandardGeneration.SourceClosure)
-    return build_standard_packages(context, source_helper, "relink-bootstrap-", profiles)
+    return build_standard_packages(context, support, "relink-bootstrap-", profiles)
 
 
 def compile_relink(
@@ -543,13 +517,17 @@ pub def seed_candidate_toolchain(seed: Path, candidate: Path) -> Result[None, st
     """
     Start a candidate toolchain directory from a seed toolchain, as a release's candidate home and a home relink's
     candidate both start: its manifest selects the seed's artifacts by absolute identity, without the seed's compiler
-    records, which describe the seed's Loaves; its standard Loaves and native generations are the seed's, linked. The
-    candidate builds its own beside them, and nothing it writes reaches the seed.
+    records, which describe the seed's Loaves. It links the seed's standard Loaves, native generations, and compiled
+    registry entries. The candidate builds its own beside them, and nothing it writes reaches the seed.
     """
     make_directory(candidate)?
     mut manifest = read_manifest(seed)?
     _ = json_result(manifest.remove("compiler_records"))?
     replace_text(candidate.joinpath("toolchain.json"), release_seed_manifest(manifest, seed, candidate)?)?
+    closure = registry_text(manifest, "registry_units")
+    if closure != "":
+        named = absolute(closure, seed.0)
+        link_seed_entries(Path(named), candidate.joinpath("registry"))?
     share_seed_tree(seed, candidate, "loaves")?
     return share_seed_generations(seed, candidate, "native")
 
@@ -912,7 +890,7 @@ def absolute_fields(manifest: JsonValue, base: str, sysroot: Option[str]) -> Res
         extern["path"] = JsonValue.string(absolute(manifest_text(entry, "path")?, base))
         externs.append(JsonValue.object(extern))
     fields["externs"] = JsonValue.array(externs)
-    for key in ["registry_units", "registry_lock"]:
+    for key in ["registry_units", "registry_lock", "c_compiler"]:
         match manifest.get(key):
             Some(value) =>
                 text = value.as_str().unwrap_or("")
@@ -1015,6 +993,7 @@ pub def install_driver(
     fields["search_index_crumb"] = JsonValue.bool(true)
     fields["checked_body_counts_crumb"] = JsonValue.bool(true)
     fields["captured_source_inputs"] = JsonValue.bool(true)
+    fields["captured_source_checks"] = JsonValue.bool(true)
     fields["worker_protocol_crumb"] = JsonValue.bool(true)
     fields["unit_descriptor_crumb"] = JsonValue.bool(true)
     fields["graph_executable_crumb"] = JsonValue.bool(true)

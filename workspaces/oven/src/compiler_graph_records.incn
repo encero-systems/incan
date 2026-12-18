@@ -604,6 +604,7 @@ pub def select_namespace_records(
 
 pub def reusable_checker_records(
     selected: Snapshot, profile: str, slots: Option[OutputSlots], executable: bool = true, cutoff: EditCutoff = EditCutoff(),
+    invalid_frames: list[str] = [],
 ) -> Result[tuple[list[ReusableRecord], list[ReusableRecord], list[ReusableRecord]], str]:
     """Validate the selected checker families against one pinned snapshot, sharing their exact input reads."""
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
@@ -615,6 +616,7 @@ pub def reusable_checker_records(
         if let Some(selected_slots) = slots:
             mut current = selected_slots.clone()
             current.identity_profile = EXECUTABLE_BODY_PROFILE
+            current.excluded.extend(invalid_frames)
             body_slots = Some(current)
         bodies = select_family_records(selected, "body-ir", profile, body_slots, verified, false, cutoff)?
     return Ok((locals, finals, bodies))

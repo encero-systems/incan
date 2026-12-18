@@ -6,6 +6,7 @@ version = "0.1.0"
 blake2 = { loaf = "crates-io/blake2", version = "0.10" }
 blake3 = { loaf = "crates-io/blake3", version = "1" }
 byteorder = { loaf = "crates-io/byteorder", version = "1" }
+cc = { loaf = "crates-io/cc", version = "=1.2.57", default-features = false }
 crc-fast = { loaf = "crates-io/crc-fast", version = "1" }
 crc32fast = { loaf = "crates-io/crc32fast", version = "1" }
 encoding_rs = { loaf = "crates-io/encoding_rs", version = "0.8" }

@@ -20,7 +20,9 @@ use std::io;
 use std::sync::OnceLock;
 
 pub use filesystem_status::{anonymous_input_clock, read_followed_status, read_opened_status, volume_scratch};
-pub use process_boundary::{dial_nonblocking, peer_pid, process_stamp, spawn_unmasked, wait_socket, write_socket};
+pub use process_boundary::{
+    ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked, wait_socket, write_socket,
+};
 
 mod process_boundary;
 
@@ -385,18 +387,15 @@ pub fn process_tree_text(root: i64) -> io::Result<String> {
 /// adapter's columns.
 ///
 /// Linux reports no physical footprint, so the current footprint is `VmRSS` and the lifetime maximum `VmHWM`, as
-/// [`process_table_text`] reads them; CPU time is user plus system time from `/proc/<pid>/stat`. Descendants are found
-/// by their parent in `/proc`. A descendant that exits while the tree is read is omitted. A root that cannot be read,
-/// such as one that has exited, and a tree over the process limit are errors.
+/// [`process_table_text`] reads them; CPU time is the process's scheduler clock ([`linux_cpu_time`]). Descendants are
+/// found by their parent in `/proc`. A descendant that exits while the tree is read is omitted. A root that cannot be
+/// read, such as one that has exited, and a tree over the process limit are errors.
 #[cfg(target_os = "linux")]
 pub fn process_tree_text(root: i64) -> io::Result<String> {
     let root = u32::try_from(root).map_err(io::Error::other)?;
-    // SAFETY: `sysconf` reads a configuration value and has no preconditions.
-    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).map_err(io::Error::other)?;
     let read = |pid: u32| {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        linux_tree_row(pid, &status, &stat, ticks)
+        linux_tree_row(pid, &status, linux_cpu_time(pid)?)
     };
     let mut table =
         read(root).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("process {root} has ended")))?;
@@ -439,17 +438,16 @@ fn linux_parent(status: &str) -> Option<u32> {
         .and_then(|value| value.trim().parse().ok())
 }
 
-/// One process-tree row from a process's `/proc/<pid>/status` and `/proc/<pid>/stat` records, its CPU time converted
-/// from `ticks` clock ticks per second to nanoseconds. A process that has exited becomes none: a zombie holds no memory
-/// and runs no more.
+/// One process-tree row from a process's `/proc/<pid>/status` record and its CPU time in nanoseconds. A process that
+/// has exited becomes none: a zombie holds no memory and runs no more.
 #[cfg(any(target_os = "linux", test))]
-fn linux_tree_row(pid: u32, status: &str, stat: &str, ticks: u64) -> Option<String> {
+fn linux_tree_row(pid: u32, status: &str, cpu: u128) -> Option<String> {
     let field = |name: &str| {
         status
             .lines()
             .find_map(|line| line.strip_prefix(name)?.strip_prefix(':').map(str::trim))
     };
-    if ticks == 0 || field("State").is_some_and(|state| state.starts_with('Z') || state.starts_with('X')) {
+    if field("State").is_some_and(|state| state.starts_with('Z') || state.starts_with('X')) {
         return None;
     }
     let bytes = |name: &str| {
@@ -458,13 +456,31 @@ fn linux_tree_row(pid: u32, status: &str, stat: &str, ticks: u64) -> Option<Stri
             .unwrap_or(0)
             .saturating_mul(1024)
     };
-    // The command name in parentheses may hold spaces. The fields after it start with the state, so user and system
-    // time are its twelfth and thirteenth.
-    let mut after = stat.rsplit_once(')')?.1.split_whitespace();
-    let user: u64 = after.nth(11)?.parse().ok()?;
-    let system: u64 = after.next()?.parse().ok()?;
-    let cpu = u128::from(user.saturating_add(system)) * 1_000_000_000 / u128::from(ticks);
     Some(format!("{pid}\t{}\t{}\t{cpu}\n", bytes("VmRSS"), bytes("VmHWM")))
+}
+
+/// The CPU time, user plus system, that the Linux process `pid` and all of its threads have used, in nanoseconds, or
+/// none once it has ended.
+///
+/// This is the process's scheduler clock, which counts in nanoseconds. The user and system times of
+/// `/proc/<pid>/stat` count in clock ticks, usually 100 a second, so they cannot tell a process that used 10 ms apart
+/// from one that used a few microseconds.
+#[cfg(target_os = "linux")]
+fn linux_cpu_time(pid: u32) -> Option<u128> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    let mut clock: libc::clockid_t = 0;
+    // SAFETY: the pointer addresses a writable clock id.
+    if unsafe { libc::clock_getcpuclockid(pid, &raw mut clock) } != 0 {
+        return None;
+    }
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the pointer addresses a writable `timespec`.
+    if unsafe { libc::clock_gettime(clock, &raw mut time) } != 0 {
+        return None;
+    }
+    let seconds = u128::try_from(time.tv_sec).ok()?;
+    let nanoseconds = u128::try_from(time.tv_nsec).ok()?;
+    Some(seconds * 1_000_000_000 + nanoseconds)
 }
 
 /// Refuse process-tree observation where the platform has no per-process resource implementation.
@@ -698,19 +714,41 @@ mod tests {
         assert_eq!(linux_process_row(9, zombie, 501), None);
     }
 
-    /// A Linux process's status and stat records become one process-tree row: resident and peak bytes, and user plus
-    /// system time in nanoseconds; its parent is read from the status record, and an exited process becomes no row.
+    /// A Linux process's status record and CPU time become one process-tree row: resident and peak bytes, and the CPU
+    /// time in nanoseconds; its parent is read from the status record, and an exited process becomes no row.
     #[test]
     fn a_linux_process_record_becomes_one_tree_row() {
         let status = "Name:\tincan\nState:\tS (sleeping)\nPPid:\t41\nVmHWM:\t    2048 kB\nVmRSS:\t    1024 kB\n";
-        let stat = "42 (incan worker) S 41 42 42 0 -1 4194304 10 0 0 0 150 50 0 0 20 0 1 0 100 0 0";
         assert_eq!(
-            super::linux_tree_row(42, status, stat, 100).as_deref(),
-            Some("42\t1048576\t2097152\t2000000000\n")
+            super::linux_tree_row(42, status, 2_000_000_123).as_deref(),
+            Some("42\t1048576\t2097152\t2000000123\n")
         );
         assert_eq!(super::linux_parent(status), Some(41));
         let zombie = "Name:\tincan\nState:\tZ (zombie)\nPPid:\t1\n";
-        assert_eq!(super::linux_tree_row(9, zombie, stat, 100), None);
+        assert_eq!(super::linux_tree_row(9, zombie, 2_000_000_123), None);
+    }
+
+    /// A Linux process's CPU time advances in steps far finer than a clock tick (10 ms at 100 a second), and a process
+    /// that has ended and been reaped has none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_cpu_time_reads_below_one_clock_tick() -> Result<(), Box<dyn std::error::Error>> {
+        let own = std::process::id();
+        let first = super::linux_cpu_time(own).ok_or("no CPU time for this process")?;
+        let mut next = first;
+        while next == first {
+            next = super::linux_cpu_time(own).ok_or("no CPU time for this process")?;
+        }
+        assert!(
+            next - first < 1_000_000,
+            "the CPU time advanced by {} ns at once",
+            next - first
+        );
+        let mut child = std::process::Command::new("true").spawn()?;
+        let ended = child.id();
+        child.wait()?;
+        assert_eq!(super::linux_cpu_time(ended), None);
+        Ok(())
     }
 
     /// A started child that leads its own process group ends at its owner's group kill, with that signal as its status.

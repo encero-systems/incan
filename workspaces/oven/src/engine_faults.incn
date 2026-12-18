@@ -1,20 +1,29 @@
 """
 An internal switch for the engine's crash matrix: it ends one engine process at one named boundary of a request, as a
-crash there would, so a test can prove that each boundary completes durably or rolls back with every lock released.
+crash there would, so a test can prove that each boundary completes durably or rolls back with every lock released. It
+can also hold the process at the boundary, so a test can change a file between two steps of one request.
 
-The switch names an arming file whose content names the boundary. The first process to reach that boundary removes
-the file and ends; every later process, the same engine's next settlement included, carries on. It is read only at
-the boundaries. Unset, it costs one environment lookup there; a file that names no boundary is never removed.
+The switch names an arming file whose content names the boundary, or `pause` and the boundary. The first process to
+reach that boundary removes the file and ends, or holds there until the test removes the marker the hold writes beside
+the arming file; every later process, the same engine's next settlement included, carries on. It is read only at the
+boundaries. Unset, it costs one environment lookup there; a file that names no boundary is never removed.
 """
 
 from rust::std::process import exit
+from rust::std::thread import sleep
+from rust::std::time import Duration
 from std.environ import get_or
 from std.fs import Path
+from files import write
 
 # The internal setting a crash-matrix test gives the engine it starts; no command or document offers it.
 const FAULT_SETTING: str = "INCAN_ENGINE_INTERNAL_FAULT"
 # The status a process ended by the switch exits with, which no ordinary end uses.
 const FAULT_STATUS: i32 = 86
+# The word before a boundary's name that holds the process there instead of ending it.
+const PAUSE: str = "pause"
+# A held process carries on after this many polls of its marker, 10 milliseconds apart, if no test resumes it.
+const HOLD_POLLS: int = 6000
 
 
 pub enum FaultBoundary(str):
@@ -38,14 +47,27 @@ pub enum FaultBoundary(str):
 
 pub def fault_at(boundary: FaultBoundary) -> None:
     """
-    End this process with status 86 when the arming file names `boundary` and this process is the one that removes
-    it; otherwise do nothing.
+    End this process with status 86 when the arming file names `boundary`, or hold it there when the file names
+    `pause` and `boundary`, if this process is the one that removes the file; otherwise do nothing.
     """
     armed = get_or(FAULT_SETTING, "")
     if armed == "":
         return
     match Path(armed).read_text("utf-8", "strict"):
         Ok(named) =>
-            if named.strip() == boundary.value() and Path(armed).unlink().is_ok():
+            selected = named.strip()
+            if selected == boundary.value() and Path(armed).unlink().is_ok():
                 exit(FAULT_STATUS)
+            if selected == f"{PAUSE} {boundary.value()}" and Path(armed).unlink().is_ok():
+                hold(Path(f"{armed}.paused"))
         Err(_) => pass
+
+
+def hold(marker: Path) -> None:
+    """Write `marker` and wait until the test removes it, or until a minute has passed, then carry on."""
+    if write(marker, "paused").is_err():
+        return
+    mut polls = 0
+    while marker.exists() and polls < HOLD_POLLS:
+        sleep(Duration.from_millis(10))
+        polls += 1

@@ -13,9 +13,9 @@ use incan_mir_plan_native::{
     NominalKind, NominalReference, PlacedRecord, PlanFunctionRecord, PositionChange, ProductNominal,
     RestoreApplicability, RestoredSlot, SourceSpan, UnitNominals, WirePositions, decode_lowering_event,
     decode_plan_function_record, decode_product_parts, encode_evaluated_lowering_refusal, encode_lowering_event,
-    encode_lowering_refusal, encode_plan_function_record, encode_product, matches_product, open_lowering_event,
+    encode_lowering_refusal, encode_plan_function_record, encode_product, open_lowering_event,
     open_plan_function_record, place_mapped_product_record, place_product_record, plan_function_digest,
-    positioned_product_requirements, product_nominals, resolve_nominals, unresolved_nominal,
+    product_nominals, resolve_nominals, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
@@ -468,10 +468,14 @@ fn valid_record(encoded: &[u8], inputs: &[String]) -> bool {
 
 /// A finalized product and the prior reference slots selected by its encoded declaration order.
 pub struct FinalizedPlanProduct {
-    /// The exact product published for the selected function.
-    pub encoded: Vec<u8>,
+    /// Replacement bytes when the captured product differed from the selected function.
+    pub replacement: Option<Vec<u8>>,
     /// The prior slots in final order when re-encoding changes the reference table.
     pub reference_order: Option<Vec<usize>>,
+    /// Helper frames named by the captured product, in emission order.
+    pub frames: Vec<String>,
+    /// The captured product's digest for the carrier evidence.
+    pub captured_digest: String,
 }
 
 /// Retain the whole-program plan's final function under a keyed product's unchanged inputs and lowering demand.
@@ -488,34 +492,42 @@ pub fn finalized_plan_product(
     reused: bool,
     references: Vec<NominalReference>,
     positions: &[(i64, i64)],
-    frames: &[Function],
     reported: &[u8],
+    resolve_frames: impl FnOnce(&[String]) -> Result<Vec<Function>, String>,
 ) -> Result<FinalizedPlanProduct, String> {
-    // 1. The event key names the product by its complete producer inputs.
+    // 1. The event and the retained file witness the same capture under its producer inputs.
     let path = Path::new(directory).join(format!("{key}.incnfunction"));
-    let encoded = std::fs::read(&path).map_err(|error| format!("cannot read plan-function product {error}"))?;
-    let record = decode_plan_function_record(&encoded)?;
-    let file = function.span.file.to_string();
+    if std::fs::read(&path).map_err(|error| format!("cannot read plan-function product {error}"))? != reported {
+        return Err(format!(
+            "plan-function {} event disagrees with its retained capture",
+            function.name
+        ));
+    }
+    let record = decode_plan_function_record(reported)?;
+    if record.digest != plan_function_digest(&record.function, &record.requests)? {
+        return Err("plan-function product digest disagrees with its capture".into());
+    }
     let mapping = WirePositions::new(PositionChange::PlaceAt(
         positions.into(),
         String::new(),
         0,
-        file.clone(),
+        function.span.file.to_string(),
         function.span.line,
     ));
-    let (current, demand, identities) = positioned_product_requirements(&record.function, &mapping, &references)?;
-    // 2. Captured and restored products already passed schema and position admission. Compare the exact whole-plan
-    // bytes, including floating-point bits and helper frames, before keeping that proof under its original key.
-    if reported == encoded && matches_product(&current, function, &demand, &identities, frames, &references)? {
-        if record.digest != plan_function_digest(&record.function, &record.requests)? {
-            return Err("plan-function product digest disagrees with its capture".into());
-        }
-        return Ok(FinalizedPlanProduct {
-            encoded,
-            reference_order: None,
-        });
+    let placed = place_product_record(&record.function, &mapping)?;
+    let mut finalized = FinalizedPlanProduct {
+        replacement: None,
+        reference_order: None,
+        frames: placed.frame_names().map(str::to_owned).collect(),
+        captured_digest: record.digest,
+    };
+    // 2. Compare the positioned capture to the final stored shape once, before writing any replacement.
+    let frames = resolve_frames(&finalized.frames)?;
+    let (matches, demand) = placed.matches_final_function(function, &frames, &references)?;
+    if matches {
+        return Ok(finalized);
     }
-    let whole = product_nominals(function, &demand, frames)?;
+    let whole = product_nominals(function, &demand, &frames)?;
     let mut nominals = Vec::with_capacity(whole.len());
     let mut order = Vec::with_capacity(whole.len());
     for reference in &whole {
@@ -524,7 +536,7 @@ pub fn finalized_plan_product(
             .rposition(|candidate| reference.is_bound_by(candidate))
         {
             Some(position) => {
-                nominals.push(identities[position].clone());
+                nominals.push(placed.nominals()[position].clone());
                 order.push(position);
             }
             None => {
@@ -542,15 +554,12 @@ pub fn finalized_plan_product(
         &demand,
         &nominals,
         positions,
-        frames,
+        &frames,
         &record.requests,
     )?;
     finish_producer(retried, "produced");
-    if last == encoded {
-        return Ok(FinalizedPlanProduct {
-            encoded,
-            reference_order: None,
-        });
+    if last == reported {
+        return Ok(finalized);
     }
     // 3. A reused product was already final when retained, so any difference is a lowering defect, never a refresh.
     if reused {
@@ -561,10 +570,9 @@ pub fn finalized_plan_product(
     }
     publish_record(directory, &record.inputs, &last)?;
     let reordered = order.iter().copied().ne(0..references.len());
-    Ok(FinalizedPlanProduct {
-        encoded: last,
-        reference_order: reordered.then_some(order),
-    })
+    finalized.replacement = Some(last);
+    finalized.reference_order = reordered.then_some(order);
+    Ok(finalized)
 }
 
 /// A product restored once from its selected module page and its exact native publication identity.
@@ -675,17 +683,21 @@ fn input_difference(stored: &[String], current: &[String]) -> &'static str {
 }
 
 /// Restore an admitted product whose declarations resolved in the current unit: its function, the runtime it demands
-/// and the helper frames it carries, from the record already read. A product that does not restore is a miss.
+/// and the helper frames it carries, from the record already read. Retain the exact refusal for callers that
+/// authenticated a complete module rather than selecting a scalar cache candidate.
 pub fn admitted_function(
     function: &AdmittedPlanFunction,
     resolved: &[NominalReference],
     linked: &BTreeSet<String>,
     runtime_scope: &BodyIrModule,
-) -> Option<RestoredSlot> {
+) -> Result<RestoredSlot, String> {
     let placed = match function {
         AdmittedPlanFunction::Bound(placed) => placed,
         AdmittedPlanFunction::Independent(slot) => {
-            return resolved.is_empty().then(|| RestoredSlot {
+            if !resolved.is_empty() {
+                return Err("independent Plan slot has resolved declarations".into());
+            }
+            return Ok(RestoredSlot {
                 slot: slot.clone(),
                 runtime: Vec::new(),
                 frames: Vec::new(),
@@ -695,7 +707,7 @@ pub fn admitted_function(
     };
     let allow = |path: &str| sealed_runtime_path(runtime_scope, path);
     let pending = (!runtime_scope.runtime_binding_scopes.is_empty()).then_some(&allow as &dyn Fn(&str) -> bool);
-    placed.restore_slot(resolved, linked, pending).ok()
+    placed.restore_slot(resolved, linked, pending)
 }
 
 /// Admit deferred call demands only during ordinary planning, where the current sealed scope will resolve them.

@@ -180,11 +180,11 @@ impl BodyBuilder<'_, '_> {
         {
             return std::sync::Arc::clone(base);
         }
-        let mut identities: BTreeMap<String, CanonicalSymbolId> = base.as_ref().clone();
+        let mut identities: BTreeMap<String, CanonicalSymbolId> = base.to_owned_bindings();
         for (name, identity) in &self.contextual_type_identities {
             identities.entry(name.clone()).or_insert_with(|| identity.clone());
         }
-        std::sync::Arc::new(identities)
+        incan_semantics_core::body_ir::IdentityScope::share(identities)
     }
 }
 

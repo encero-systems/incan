@@ -1,4 +1,4 @@
-# behavior: captured closures retain their environments in callable annotations, arguments, returns and union members; named functions remain callable from union members, lists and fields (#2256)
+# behavior: callable storage preserves closure captures and named functions, including returned closures over scalar fields (#2256, #4301)
 # expect-stdout:
 #   6
 #   6
@@ -32,6 +32,15 @@ class Acc:
     pub def scaled(self) -> int:
         g: (int) -> int = (x) => x * self.base
         return g(2)
+
+
+model Calculator:
+    base: int
+
+    def adder(self) -> (int) -> int:
+        """Return a closure that owns the scalar read from this model."""
+        base = self.base
+        return (value) => value + base
 
 
 def apply(f: (int) -> int, x: int) -> int:
@@ -107,3 +116,5 @@ def main() -> None:
     assert extracted_replacement(stored)(7) == 12
     assert extracted_replacement("text")(7) == 14
     println(replacement("text"), replacement(callback), replacement(double), replacement(stored))
+    calculator_add = Calculator(base=3).adder()
+    assert calculator_add(4) == 7

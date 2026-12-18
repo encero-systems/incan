@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use incan_semantics_core::body_ir::SharedIdentities;
+use incan_semantics_core::body_ir::{IdentityScope, SharedIdentities};
 use incan_semantics_core::executable_representation::ExecutableRepresentationError;
+use incan_semantics_core::{CanonicalSymbolId, TraitTokenIdentity};
 
 use crate::numeric_conversions::recorded_length;
 
@@ -304,6 +305,33 @@ impl<K: Project + Ord, T: Project> Project for BTreeMap<K, T> {
         Ok(result)
     }
 }
+impl Project for IdentityScope {
+    /// Encode checked and native bindings in their common, sorted nominal map form.
+    fn project(&self) -> Cell {
+        Cell::Map(
+            self.iter()
+                .map(|(name, binding)| (name.project(), binding.project()))
+                .collect(),
+        )
+    }
+
+    /// Admit the same flat map and duplicate-key checks used for other checked typed maps.
+    fn restore(value: Cell) -> Result<Self, String> {
+        BTreeMap::<String, CanonicalSymbolId>::restore(value).map(Self::from)
+    }
+}
+
+impl Project for TraitTokenIdentity {
+    /// Project the original canonical identity for a type token in a checked namespace.
+    fn project(&self) -> Cell {
+        (**self).project()
+    }
+
+    /// Restore the canonical identity through the same namespace schema.
+    fn restore(value: Cell) -> Result<Self, String> {
+        CanonicalSymbolId::restore(value).map(Self::from)
+    }
+}
 
 /// Arrange a record's fields in the order of the `expected` member identities and return their cells. Fields may arrive
 /// in any order; a field count other than `N` or a missing identity is refused.
@@ -348,6 +376,35 @@ macro_rules! model { ($ty:ty { $($f:ident : $id:literal),* $(,)? }) => {impl Pro
     /// Restore the model from a record cell carrying exactly its member identities, in any order.
     fn restore(value: Cell) -> Result<Self,String> { let Cell::Record(fields)=value else{return Err(concat!("expected namespace model ",stringify!($ty)).into())}; let [$($f),*]=read_fields(fields,[$($id),*])?; Ok(Self{$($f:Project::restore($f)?),*}) }
 }}; }
+/// Project the required fields and emit the collection extension only when it has checked values.
+macro_rules! model_with_empty {
+    ($ty:ty { $($f:ident : $id:literal),* $(,)? ; $extra:ident : $extra_id:literal $(,)? }) => {
+        impl Project for $ty {
+            fn project(&self) -> Cell {
+                let Self { $($f),*, $extra } = self;
+                let mut fields = vec![$(($id, $f.project())),*];
+                if !$extra.is_empty() {
+                    fields.push(($extra_id, $extra.project()));
+                }
+                Cell::Record(fields)
+            }
+
+            fn restore(value: Cell) -> Result<Self, String> {
+                let Cell::Record(mut fields) = value else {
+                    return Err(concat!("expected namespace model ", stringify!($ty)).into());
+                };
+                let $extra = fields
+                    .iter()
+                    .position(|(id, _)| *id == $extra_id)
+                    .map(|index| Project::restore(fields.swap_remove(index).1))
+                    .transpose()?
+                    .unwrap_or_default();
+                let [$($f),*] = read_fields(fields, [$($id),*])?;
+                Ok(Self { $($f: Project::restore($f)?),*, $extra })
+            }
+        }
+    };
+}
 /// Implement [`Project`] for a sum type: each variant is a tagged `Cell::Variant` whose payload fields, positional
 /// or named, travel under fixed member identities.
 ///

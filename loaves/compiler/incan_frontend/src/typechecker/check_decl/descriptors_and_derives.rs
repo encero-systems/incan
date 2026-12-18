@@ -330,8 +330,8 @@ impl TypeChecker {
     ///
     /// The checker owns import resolution and RFC 024 metadata. Body IR must retain the selected Rust paths here,
     /// including TOML bundles and aliases, instead of compensating for their source spellings in plan lowering.
-    /// Descriptor checks structural snapshots but emits no Rust macro. A derive with no expansion stays named so
-    /// the direct admission predicate refuses it rather than silently discarding behavior.
+    /// Descriptor and pure Incan traits emit no Rust macro. An unresolved derive stays named so the direct
+    /// admission predicate refuses it rather than silently discarding behavior.
     pub(super) fn body_ir_native_derive_selection(&mut self, selection: &[String]) -> Vec<String> {
         let mut result = Vec::new();
         for name in selection {
@@ -344,31 +344,18 @@ impl TypeChecker {
                 }
                 continue;
             }
-            let mut paths = Vec::new();
-            if let Some(module) = self.module_path_for_imported_name(name)
-                && let Some(traits) = self.lookup_derivable_traits(&module)
-            {
-                for trait_name in traits {
-                    let (trait_module, declared_name) = self.derivable_trait_target(&module, &trait_name);
-                    paths.extend(self.body_ir_trait_derive_paths(&trait_module, &declared_name));
-                }
-            } else {
-                let path = self.derive_trait_path(name);
-                if let Some((trait_name, module)) = path.split_last() {
-                    paths = self.body_ir_trait_derive_paths(module, trait_name);
-                }
-            }
-            if paths.is_empty() {
+            let paths = self.body_ir_protocol_derive_paths(name).unwrap_or_else(|| {
                 let imported = self.rust_import_path_for_local_name(name);
                 let candidate = imported.as_deref().unwrap_or(name);
-                if imported.is_some() && matches!(candidate, "serde::Serialize" | "serde::Deserialize") {
-                    paths.push(candidate.to_owned());
+                let path = if imported.is_some() && matches!(candidate, "serde::Serialize" | "serde::Deserialize") {
+                    candidate.to_owned()
                 } else if let Some(path) = self.checked_native_derive_macro(candidate) {
-                    paths.push(path);
+                    path
                 } else {
-                    paths.push(name.clone());
-                }
-            }
+                    name.clone()
+                };
+                vec![path]
+            });
             for path in paths {
                 if self.checked_native_derive_macro(&path).is_some() {
                     self.type_info.derivations.native_macro_paths.insert(path.clone());
@@ -379,6 +366,26 @@ impl TypeChecker {
             }
         }
         result
+    }
+
+    /// Resolve a checked RFC 024 selection to native paths. An empty expansion is a valid pure Incan adoption.
+    fn body_ir_protocol_derive_paths(&mut self, name: &str) -> Option<Vec<String>> {
+        let path = self.derive_trait_path(name);
+        if let Some((trait_name, module)) = path.split_last()
+            && !module.is_empty()
+            && self.imported_trait_is_derivable(module, trait_name)
+        {
+            let (owner, declared_name) = self.derivable_trait_target(module, trait_name);
+            return Some(self.body_ir_trait_derive_paths(&owner, &declared_name));
+        }
+        let module = self.module_path_for_imported_name(name)?;
+        let traits = self.lookup_derivable_traits(&module)?;
+        let mut paths = Vec::new();
+        for trait_name in traits {
+            let (owner, declared_name) = self.derivable_trait_target(&module, &trait_name);
+            paths.extend(self.body_ir_trait_derive_paths(&owner, &declared_name));
+        }
+        Some(paths)
     }
 
     /// Return the Rust derive metadata of one checked trait, from its source module or its Loaf, in declaration order.

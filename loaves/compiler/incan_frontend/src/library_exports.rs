@@ -3,7 +3,8 @@
 //! These types represent the public API surface extracted from typechecked symbols, so later stages (like `.incnlib`
 //! manifest writing) can consume a stable, semantic model.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::ast::{
     AliasDecl, ClassDecl, Declaration, DictEntry, EnumDecl, Expr, FunctionDecl, ImportDecl, ImportItem, ImportKind,
@@ -327,6 +328,7 @@ pub struct CheckedFunctionExport {
     pub is_async: bool,
 }
 
+/// The checked declaration and module bindings behind a public export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedExportIdentity {
     /// Provider-local declaration path that owns the semantic identity being exported.
@@ -337,9 +339,8 @@ pub struct CheckedExportIdentity {
     pub canonical: Option<CanonicalSymbolId>,
     /// The declaring checker's source signature for this exact callable.
     pub source_signature: Option<incan_semantics_core::stable_identity::DeclarationSignature>,
-    /// Checked foreign nominal bindings available while this export was projected; only referenced type leaves
-    /// are serialized, so unrelated implementation imports do not become artifact metadata.
-    pub type_origins: std::collections::BTreeMap<String, crate::library_manifest::NominalTypeOriginExport>,
+    /// The checked module's shared foreign nominal bindings. Publication serializes only the leaves this export uses.
+    pub type_origins: Arc<BTreeMap<String, crate::library_manifest::NominalTypeOriginExport>>,
 }
 
 impl CheckedExportIdentity {
@@ -681,15 +682,8 @@ impl CheckedNamedExport {
     /// avoids relabeling a renamed declaration as a direct export whose public name no longer matches its canonical
     /// declaration. The entrypoint candidate is matched by canonical identity; a lone candidate under the name is
     /// adopted without one, and with no candidate at all the renamed provider identity stands.
-    pub fn projected_through_reexport(
-        &self,
-        exported_name: &str,
-        entrypoint_exports: Option<&HashMap<String, Vec<CheckedNamedExport>>>,
-    ) -> Self {
+    pub fn projected_through_reexport(&self, exported_name: &str, candidates: &[&CheckedNamedExport]) -> Self {
         let mut projected = self.renamed(exported_name);
-        let Some(candidates) = entrypoint_exports.and_then(|exports| exports.get(exported_name)) else {
-            return projected;
-        };
         let checked_projection = candidates
             .iter()
             .find(|candidate| candidate.identity.canonical == self.identity.canonical)
@@ -701,11 +695,14 @@ impl CheckedNamedExport {
     }
 }
 
-/// Group checked exports by public source name while preserving same-name function overload entries.
-pub fn checked_exports_by_name(exports: Vec<CheckedNamedExport>) -> HashMap<String, Vec<CheckedNamedExport>> {
-    let mut grouped: HashMap<String, Vec<CheckedNamedExport>> = HashMap::new();
+/// Name index borrowing a module's checked exports in their original overload order.
+pub type CheckedExportsByName<'a> = HashMap<&'a str, Vec<&'a CheckedNamedExport>>;
+
+/// Group references by public source name so lookup and manifest publication use the same checked values.
+pub fn checked_exports_by_name(exports: &[CheckedNamedExport]) -> CheckedExportsByName<'_> {
+    let mut grouped = CheckedExportsByName::new();
     for export in exports {
-        grouped.entry(export.name.clone()).or_default().push(export);
+        grouped.entry(&export.name).or_default().push(export);
     }
     grouped
 }

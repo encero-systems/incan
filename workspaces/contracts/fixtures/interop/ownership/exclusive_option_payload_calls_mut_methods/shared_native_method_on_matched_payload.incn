@@ -1,0 +1,38 @@
+from rust::std::rc import Rc
+
+
+model Witness:
+    value: int
+
+
+model Request:
+    selected: Option[Rc[Witness]]
+
+
+model Staging:
+    request: Request
+    retained: Option[Rc[Witness]]
+    changed: list[int]
+
+    def retain(mut self) -> Result[None, str]:
+        """Read the selected witness and retain its handle in a second field."""
+        if let Some(value) = self.request.selected:
+            observed = value.as_ref()
+            self.changed.extend(records(observed)?)
+            self.retained = Some(value)
+        return Ok(None)
+
+
+def records(witness: Borrowed[Witness]) -> Result[list[int], str]:
+    """Read the witness through a shared loan."""
+    return Ok([witness.value])
+
+
+pub def main() -> None:
+    """Check that the payload reaches owned storage and its original field stays readable."""
+    request = Request(selected=Some(Rc.new(Witness(value=7))))
+    mut staging = Staging(request=request, retained=None, changed=[])
+    assert staging.retain().is_ok()
+    assert staging.request.selected is not None
+    assert staging.changed == [7]
+    assert staging.retained is not None

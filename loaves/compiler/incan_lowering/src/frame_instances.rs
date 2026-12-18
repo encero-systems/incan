@@ -35,7 +35,9 @@ use crate::runtime_calls::{
     GovernedFrames, RuntimeInventories, redirect_runtime_calls, retain_runtime_instances, runtime_redirects,
 };
 use crate::runtime_requirements::RuntimeRetention;
-use crate::signature_lifetimes::{LinkedLoan, SignatureLayouts, generic_loans, stored_signature_lifetimes};
+use crate::signature_lifetimes::{
+    SignatureLayouts, SignatureLoan, generic_loan_occurrences, plan_signature_loans, stored_signature_lifetimes,
+};
 use crate::type_parameters::merge_instance_requests;
 use crate::type_parameters::{Instance, callable_storage_arguments, enqueue_instances, instance_queue, instantiate};
 use crate::unions::collect_unions;
@@ -167,7 +169,7 @@ fn instance_signature(
     templates: &BodyIrModule,
     constructors: &ConstructorIndex,
     request: &Instance,
-) -> Result<(Vec<Vec<String>>, Vec<LinkedLoan>), String> {
+) -> Result<(Vec<Vec<String>>, Vec<SignatureLoan>), String> {
     let parameters = &request.body.type_parameters;
     let lifetimes = stored_signature_lifetimes(&request.body, parameters, &request.arguments, templates, constructors)?;
     let layouts = SignatureLayouts {
@@ -220,7 +222,7 @@ struct InstanceFrame<'a> {
     role: DecoratorFrame,
     storage_arguments: &'a [IncanType],
     lifetimes: Vec<Vec<String>>,
-    linked_loans: Vec<LinkedLoan>,
+    linked_loans: Vec<SignatureLoan>,
     source: &'a str,
     file: &'a str,
 }
@@ -344,18 +346,22 @@ fn lower_instance_frame(
     Ok(pending)
 }
 
-/// Retain the same canonical argument storage used by native instantiation for signature-loan verification.
+/// Resolve the native storage of each binder the signature uses. A metadata-only type argument has no storage slot.
 fn instance_loans(
     program: &ProgramContext,
     context: &BodyIrModule,
     request: &Instance,
-    linked: &[LinkedLoan],
+    linked: &[SignatureLoan],
     unions: &[IncanType],
     intrinsics: &[EnumDeclaration],
 ) -> Result<Vec<GenericLoan>, String> {
-    let mut retained = Vec::with_capacity(request.arguments.len());
-    for argument in &request.arguments {
-        retained.push(native_source_type(
+    let occurrences = generic_loan_occurrences(&request.body);
+    plan_signature_loans(occurrences.iter().chain(linked), |slot| {
+        let argument = request
+            .arguments
+            .get(slot)
+            .ok_or("missing instance signature argument")?;
+        native_source_type(
             &program.constructors,
             &context.nominal_declarations,
             &context.enum_declarations,
@@ -363,11 +369,8 @@ fn instance_loans(
             argument,
             intrinsics,
             "",
-        )?);
-    }
-    let mut loans = generic_loans(&request.body, &retained);
-    loans.extend(linked.iter().map(|loan| loan.plan(&retained)));
-    Ok(loans)
+        )
+    })
 }
 
 /// Keep the checked execution role and last matching source owner, refusing an instance without provenance.

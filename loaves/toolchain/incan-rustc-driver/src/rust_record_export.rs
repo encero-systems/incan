@@ -1,5 +1,6 @@
 //! Prepare the bounded native declaration set for a compiler graph activation.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
@@ -15,7 +16,7 @@ use incan_driver::sources::captured_source_options;
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::parsed_module::ParsedModule;
-use incan_frontend::rust_abi_cache::{NativeFacts, NativeLookup, encode_native_facts};
+use incan_frontend::rust_abi_cache::{NativeFacts, NativeLookup, encode_native_facts, select_rust_type};
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustTraitAssoc, RustVisibility, rust_thread_safety_key};
 use serde::Serialize;
 
@@ -66,13 +67,18 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         &published,
         &dependencies.externs,
     ));
-    let routes = type_route_demand(
-        session.loaves(),
-        &paths,
-        &uncovered,
-        &unit.rust_crates,
-        &dependencies.externs,
-    );
+    let routes = tracing::trace_span!(
+        target: "incan::invocation", "rust_record_export::type_route_demand", paths = paths.len(),
+    )
+    .in_scope(|| {
+        type_route_demand(
+            session.loaves(),
+            &paths,
+            &uncovered,
+            &unit.rust_crates,
+            &dependencies.externs,
+        )
+    });
     session.loaves().validate_demands()?;
     let native = if uncovered.is_empty() && routes.missing.is_empty() && routes.types.is_empty() {
         NativeFacts::new()
@@ -91,7 +97,11 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     inventory.extend(native.items.keys().filter(|path| !path.starts_with('\0')).cloned());
     let directory = Path::new(output);
     let payload = directory.join("facts.rustabi");
-    std::fs::write(&payload, encode_native_facts(&native)?)?;
+    let bytes = tracing::trace_span!(
+        target: "incan::invocation", "rust_record_export::encode_abi", items = native.items.len(),
+    )
+    .in_scope(|| encode_native_facts(&native))?;
+    std::fs::write(&payload, bytes)?;
     let mut index = Arc::clone(session.loaves());
     Arc::make_mut(&mut index).add_rust_fact_cache(&uncovered, LoafIndex::read_rust_abi_cache(&payload)?);
     write_slots(&index, &inventory, directory)?;
@@ -127,7 +137,8 @@ fn type_route_demand<'a>(
         };
     }
 
-    let known = index.rust_public_roots().collect::<std::collections::BTreeMap<_, _>>();
+    let roots = index.rust_public_roots().collect::<Vec<_>>();
+    let known = roots.iter().copied().collect::<std::collections::BTreeMap<_, _>>();
     types.retain(|(definition, id)| {
         !definition.split_once("::").is_some_and(|(root, _)| {
             known
@@ -148,9 +159,10 @@ fn type_route_demand<'a>(
     };
     types.retain(|(path, id)| {
         !missing.is_empty()
-            || index
-                .select_rust_type(path, *id)
-                .is_some_and(|path| index.rust_abi_item(&path).is_none())
+            || matches!(
+                select_rust_type(path, *id, roots.iter().copied()),
+                Some(Cow::Owned(selected)) if index.rust_abi_item(&selected).is_none()
+            )
     });
     TypeRouteDemand { index, types, missing }
 }
@@ -325,13 +337,17 @@ fn write_slots(
     paths: &BTreeSet<String>,
     directory: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let _writing = tracing::trace_span!(
+        target: "incan::invocation", "rust_record_export::write_slots", inventory = paths.len(),
+    )
+    .entered();
     let mut file = io::BufWriter::new(std::fs::File::create(directory.join("selectors.jsonl"))?);
-    for path in paths {
-        // The installed compiler binds these frozen namespaces through the same ABI reader.
-        if matches!(path.split("::").next(), Some("std" | "core" | "alloc")) {
-            continue;
-        }
-        let lookup = index.rust_abi_record(path);
+    // The installed compiler binds these frozen namespaces through the same ABI reader.
+    let paths = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|path| !matches!(path.split("::").next(), Some("std" | "core" | "alloc")));
+    for (path, lookup) in index.rust_abi_records(paths) {
         let slot = match lookup.as_ref() {
             Some(lookup) => selected_slot(path, lookup)?,
             None => SelectedSlot {

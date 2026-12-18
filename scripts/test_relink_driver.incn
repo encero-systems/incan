@@ -8,8 +8,9 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from pub::internal_models.unit_admission import decode_unit_admission
+from pub::internal_models_bindings.unit_admission import decode_unit_admission, encode_unit_admission
 from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY
+from pub::incan_platform.resident_processes import remove_resident_scratch
 from native_build import runtime_root, share_seed_generations
 from registry_checksums import REGISTRY_CHECKSUMS
 from relink_driver import (
@@ -166,6 +167,7 @@ def test_release_driver_build_uses_the_readmitted_predecessor() -> Result[None, 
     """
     1. Prepare an unfinished installation with the installed provider trees and an observing builder.
     2. Run the relink's build step once with a stage driver, then with a candidate driver, in the same nested home.
+    3. End the engine those builds started by the identity it recorded in the nested home's Bakery, on every path.
     """
     # 1. Keep the fixture's installed registry paths relative, as the real packed providers name them.
     installed = Path(get_or("INCAN_HOME", ""))
@@ -188,13 +190,19 @@ def test_release_driver_build_uses_the_readmitted_predecessor() -> Result[None, 
     mut manifest = json_result(JsonValue.parse(read(seed.joinpath("toolchain.json"))?))?
     _ = json_result(manifest.remove("compiler_records"))?
     # 2. Each probe checks the manifest and the driver selected by the ordinary build route.
+    mut probed: Result[None, str] = Ok(None)
     for generation in ["stage", "candidate"]:
-        require_handoff_driver(relink, toolchain, manifest, generation)?
-    return Ok(None)
+        probed = require_handoff_driver(relink, toolchain, manifest, generation)
+        if probed.is_err():
+            break
+    # 3. The fixture's Oven started the engine, so `oven owner stop` reaches it through the Bakery's records.
+    released = remove_resident_scratch(installed.joinpath("bin/incan"), root)
+    probed?
+    return released
 
 
 def require_handoff_driver(relink: Relink, toolchain: Path, manifest: JsonValue, generation: str) -> Result[None, str]:
-    """Give each driver a distinct observable path and build fresh source through the release relink entry point."""
+    """Build fresh source through the release relink and check which driver launches as its compiler worker."""
     root = relink.repo
     driver = root.joinpath(generation)
     executable(driver, HANDOFF_DRIVER.replace("GENERATION", generation))?
@@ -205,22 +213,30 @@ def require_handoff_driver(relink: Relink, toolchain: Path, manifest: JsonValue,
     write_manifest(toolchain, json_result(JsonValue.object(fields).to_pretty_json())?)?
     write(root.joinpath("probe.incn"), f"def main() -> None:\n    println(\"{generation}\")\n")?
     write(root.joinpath("used"), "")?
+    # A failed check returns rather than asserts, so the caller still ends the engine the build started.
     match run(relink):
         Ok(_) => return Err("the fixture must stop after the probe build")
-        Err(reason) => assert "driver build failed" in reason, reason
+        Err(reason) =>
+            if "driver build failed" not in reason:
+                return Err(reason)
     log = read(relink.log)?
-    assert "handoff probe built" in log, log
+    if "handoff probe built" not in log:
+        return Err(log)
     compiler = relink.toolchain_home.joinpath("compiler-build").joinpath(TOOLCHAIN_DIRECTORY)
-    assert manifest_path(compiler, "driver")? == driver.0
-    used = read(root.joinpath("used"))?
-    assert used.strip() == generation, f"expected {generation} from the admitted page, saw {used}"
+    if manifest_path(compiler, "driver")? != driver.0:
+        return Err(f"the compiler home does not name the {generation} driver")
+    used = read(root.joinpath("used"))?.strip()
+    if used == "":
+        return Err(f"expected worker {generation} from the admitted page")
+    for selected in used.split("\n"):
+        if selected != generation:
+            return Err(f"expected worker {generation} from the admitted page, saw {selected}")
     return Ok(None)
 
 
 const HANDOFF_BUILDER: str = """#!/bin/sh
 root=$(dirname "$0")
 if [ "$1" = --internal-readmit ]; then exec "$root/oven" "$@"; fi
-export HANDOFF_OBSERVATION="$root/used"
 OVEN_ENGINE_BINARY="$root/oven" "$root/oven" build "$root/probe.incn" --profile release || exit 1
 echo 'handoff probe built'
 exit 1
@@ -228,8 +244,9 @@ exit 1
 
 
 const HANDOFF_DRIVER: str = """#!/bin/sh
-if [ -n "$HANDOFF_OBSERVATION" ]; then printf '%s\n' GENERATION > "$HANDOFF_OBSERVATION"; fi
-exec "$(dirname "$0")/real-driver" "$@"
+root=${0%/*}
+if [ "$1" = --resident ]; then printf '%s\n' GENERATION >> "$root/used"; fi
+exec "$root/real-driver" "$@"
 """
 
 
@@ -418,17 +435,11 @@ def test_the_compiler_home_readmits_a_direct_registry_extern_by_its_link_spellin
     for spelling in [artifact, physical]:
         located = hexlify(sha256.digest(spelling.0.encode("utf-8")))
         current = directory.joinpath(f"{located}.crumb")
-        mut admitted = ""
-        if current.is_file():
-            raw = io_result(current.read_bytes())?
-            proof = decode_unit_admission(raw, spelling.0)?
-            assert proof.refusal == ""
-            admitted = proof.identity
-        else:
-            legacy = directory.joinpath(f"{located}.json")
-            document = json_result(JsonValue.parse(read(legacy)?))?
-            admitted = required_text(document, "unit")?
-        assert admitted == identity, f"{spelling.0}: expected {identity}, admitted {admitted}"
+        raw = io_result(current.read_bytes())?
+        proof = decode_unit_admission(raw, spelling.0)?
+        assert proof.refusal == ""
+        assert encode_unit_admission(spelling.0, proof)? == raw
+        assert proof.identity == identity, f"{spelling.0}: expected {identity}, admitted {proof.identity}"
     return Ok(None)
 
 
@@ -936,8 +947,8 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
 
 def test_a_home_relink_keeps_the_homes_oven_when_the_sources_match() -> Result[None, str]:
     """
-    With a matching Oven source identity, the relink proceeds directly to candidate driver installation, here as far
-    as the fixture driver's identity check.
+    A matching source identity keeps the home's Oven. It builds the seed helper for bootstrap, then the candidate
+    driver and the helper for the candidate's native providers. The fixture stops at the driver's identity check.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
@@ -948,7 +959,7 @@ def test_a_home_relink_keeps_the_homes_oven_when_the_sources_match() -> Result[N
             stopped = "relink stopped before its commit, and the home is unchanged: "
             assert reason.startswith(stopped + "standard Rust ABI driver identity failed"), reason
     observed = read(root.joinpath("requests"))?
-    assert observed == "source\nhelper:seed\ndriver:candidate\n", observed
+    assert observed == "source\nhelper:seed\ndriver:candidate\nhelper:candidate\n", observed
     return Ok(None)
 
 

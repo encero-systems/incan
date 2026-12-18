@@ -212,6 +212,8 @@ pub enum HashRemedy {
     CustomEquality,
     /// A builtin such as `float` or `set[int]`, which cannot take derives.
     Builtin,
+    /// A native tuple with more elements than the supported Eq and Hash arity.
+    TupleArity(usize),
     /// A type parameter of the calling function: its declaration adds the bounds, which its own callers then meet.
     TypeParameter,
 }
@@ -229,6 +231,9 @@ fn hash_remedy_hint(holder_type: &str, missing: &[&str], remedy: HashRemedy) -> 
         HashRemedy::Builtin => {
             format!("'{holder_type}' cannot derive them; use a type that implements Eq and Hash, such as int or str")
         }
+        HashRemedy::TupleArity(max) => format!(
+            "Tuples implement Eq and Hash through {max} elements. Group the elements into smaller nested tuples"
+        ),
         HashRemedy::TypeParameter => format!(
             "Bound the type parameter in its declaration: '{holder_type} with ({})'",
             missing.join(", ")

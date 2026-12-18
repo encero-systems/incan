@@ -1,6 +1,7 @@
 """The filenames of durable Rust declaration sets in their native publication layout."""
 
 from std.fs import Path
+from home_paths import installed, installed_native_state
 from toolchain_types import NativeCrate
 
 
@@ -10,10 +11,26 @@ pub def declaration_set(graph: Path) -> Path:
 
 
 pub def linked_record_path(native: NativeCrate) -> Path:
-    """Locate the record set by the archive's published crate name, regardless of the consumer's alias."""
+    """Locate the shipped record set for the selected Rust artifact."""
+    return declaration_set(linked_graph_path(native))
+
+
+pub def linked_graph_path(native: NativeCrate) -> Path:
+    """Locate the graph by the archive's published crate name, regardless of the consumer's alias."""
     artifact = Path(native.path)
     name = artifact.name().split(".")[0].split("-")[0]
     native_name = match name.startswith("lib"):
         true => name[3:]
         false => native.name
-    return declaration_set(artifact.parent().joinpath(native_name + ".incngraph"))
+    return artifact.parent().joinpath(native_name + ".incngraph")
+
+
+pub def linked_record_paths(native: NativeCrate) -> Result[list[Path], str]:
+    """Name the shipped and possible home-refreshed record paths for the same native binding."""
+    graph = linked_graph_path(native)
+    original = declaration_set(graph)
+    directory = Path(native.path).parent()
+    if not installed(directory):
+        return Ok([original])
+    state = installed_native_state(directory)?
+    return Ok([original, declaration_set(state.joinpath(graph.name()))])

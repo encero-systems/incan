@@ -1,4 +1,4 @@
-# behavior: bounded static methods retain Result types, package aliases retain the public fields of error results, and Self in a generic trait default satisfies that same trait bound (#2774)
+# behavior: bounded static methods retain result types and Self satisfies its own and inherited trait bounds (#2774, #4436)
 # expect-accepted:
 
 from std.traits.convert import TryFrom
@@ -25,6 +25,37 @@ trait CheckReconstruct:
     @staticmethod
     def through_default[E, S with CheckSource[E]](mut source: S) -> Result[Self, E]:
         return Self.__reconstruct__(source)
+
+
+trait Root[T]:
+    pass
+
+
+def describe_root[T with Root[int]]() -> int:
+    return 42
+
+
+def retain[T with Root[E], E](value: T) -> Option[E]:
+    return None
+
+
+trait Middle[T] with Root[T]:
+    pass
+
+
+trait Direct with Root[int]:
+    @staticmethod
+    def answer() -> int:
+        return describe_root[Self]()
+
+
+trait Leaf with Middle[int]:
+    @staticmethod
+    def answer() -> int:
+        return describe_root[Self]()
+
+    def value(self) -> Option[int]:
+        return retain(self)
 
 
 model CheckItem with CheckReconstruct:

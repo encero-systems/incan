@@ -239,7 +239,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 ### IN15 One fact, one home: the toolchain version
 
 - Source: `.agents/skills/review/SKILL.md`, Checklist 8 ("Single source of truth is preserved"); `.agents/learnings.md`, "Single-source plans prevent split brain".
-- Search: `rg -n -F '0.6.0-dev.15' -g '*.incn' -g '*.rs' -g '!**/fixtures/**'`
+- Search: `rg -n -F '0.6.0-dev.16' -g '*.incn' -g '*.rs' -g '!**/fixtures/**'`
 - Homes: `TOOLCHAIN` in `workspaces/oven/src/home_paths.incn`, `TOOLCHAIN_VERSION` in `scripts/release_support.incn` and `TOOLCHAIN_NAME` in `workspaces/benchmarks/benchmark_support.incn`; the other three are examples: one in rustdoc and two in a comment and a docstring of `workspaces/contracts/src/compare.incn`. Real: none; the spellings beside the homes now read them.
 
 ### IN16 Failure messages that name no subject
@@ -253,7 +253,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `workspaces/docs-site/docs/language/reference/explicit_ownership.md`, "Annotation names" and "Native calls": Incan spells borrowed access `Borrowed[T]` and `BorrowedMut[T]`; `&T` and `&mut T` are the Rust signatures they map to.
 - Search: `rg -n -P '(^|[(,=\[:]\s*)&(mut\s+)?[A-Za-z_]|&mut\b|: &\w|-> &\w' -g '*.incn' -g '!**/fixtures/**'`
-- Review: all 104. Real: none. Each hit but one is Rust source or rustc output that an Incan program holds as text: the checker artifact codec generator (90), the glob-import tool's test (7) and Oven fixtures and tests (6). The last is an HTML `&gt;` entity in the learning-journey check. Most of the 2,337 hits at `dd3ee72d8` were in `loaves/compiler/incan_mir_lowering`, which has since been removed.
+- Review: all 104. Real: none. Each hit but one is Rust source or rustc output that an Incan program holds as text: the checker artifact codec generator (90), the glob-import tool's test (7) and Oven fixtures and tests (6). The last is an HTML `&gt;` entity in the learning-journey check. Most of the 2,337 hits at `dd3ee72d8` were in the Incan-authored lowering, which the Rust `loaves/compiler/incan_lowering` has since replaced.
 
 ## Markdown and process rules
 

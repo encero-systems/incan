@@ -1,8 +1,10 @@
 //! Reading a unit's sources: bounded source reads and authored-file discovery.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::diagnostics::CliDiagnosticFailure;
 use crate::error::{CliError, CliResult};
@@ -15,6 +17,60 @@ use sha2::{Digest, Sha256};
 ///
 /// Files larger than this are rejected to prevent out-of-memory conditions during compilation.
 const MAX_SOURCE_SIZE: u64 = 100 * 1024 * 1024;
+
+/// Owned source texts left by import discovery under one Oven capture's private directory lease.
+struct ImportCapture {
+    directory: PathBuf,
+    texts: BTreeMap<String, String>,
+}
+
+/// Import discovery and checking can use different threads in the same resident.
+static IMPORT_CAPTURE: Mutex<Option<ImportCapture>> = Mutex::new(None);
+
+/// Move discovery's already read module texts into the resident transfer slot. The next collection can consume
+/// them only under the same capture. Retention is bounded by the maximum size of one ordinary source read.
+pub fn retain_import_capture(directory: &Path, texts: impl IntoIterator<Item = (String, String)>) -> CliResult<()> {
+    let mut remaining = MAX_SOURCE_SIZE;
+    let texts = texts
+        .into_iter()
+        .filter(|(_, text)| {
+            let Ok(size) = u64::try_from(text.len()) else {
+                return false;
+            };
+            if size > remaining {
+                return false;
+            }
+            remaining -= size;
+            true
+        })
+        .collect();
+    let mut capture = IMPORT_CAPTURE
+        .lock()
+        .map_err(|_| CliError::failure("resident import capture is poisoned"))?;
+    *capture = Some(ImportCapture {
+        directory: directory.to_path_buf(),
+        texts,
+    });
+    Ok(())
+}
+
+/// End the transfer when the resident finishes the consuming activation or enters idle retirement.
+pub fn discard_import_capture() {
+    if let Ok(mut capture) = IMPORT_CAPTURE.lock() {
+        *capture = None;
+    }
+}
+
+/// Consume the previous import reading by private capture and logical path, without copying its source text.
+fn take_import_capture(directory: &Path, logical: &str) -> CliResult<Option<String>> {
+    let mut current = IMPORT_CAPTURE
+        .lock()
+        .map_err(|_| CliError::failure("resident import capture is poisoned"))?;
+    if current.as_ref().is_some_and(|capture| capture.directory != directory) {
+        *current = None;
+    }
+    Ok(current.as_mut().and_then(|capture| capture.texts.remove(logical)))
+}
 
 #[derive(Debug, Clone)]
 struct SourceReadFailure {
@@ -140,6 +196,9 @@ pub fn captured_source_options(arguments: &[String]) -> Result<(Option<&Path>, &
 /// Read the snapshot for one logical source path from this activation's private directory. Only paths the engine
 /// already read have snapshots; a missing member leaves the ordinary source reader in charge of that path.
 pub fn read_captured_source(directory: &Path, logical: &str) -> CliResult<Option<String>> {
+    if let Some(source) = take_import_capture(directory, logical)? {
+        return Ok(Some(source));
+    }
     let name = format!("{:x}.source", Sha256::digest(logical.as_bytes()));
     let file = match fs::File::open(directory.join(name)) {
         Ok(file) => file,

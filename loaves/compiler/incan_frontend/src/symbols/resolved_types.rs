@@ -193,7 +193,7 @@ pub enum ResolvedType {
     ///
     /// A trait has no standalone value or storage representation. Keeping its declaration identity here prevents
     /// aliases, facades and compiled-package imports from being re-resolved by their local spelling after checking.
-    Trait(incan_semantics_core::CanonicalSymbolId),
+    Trait(incan_semantics_core::TraitTokenIdentity),
     /// Generic type with arguments
     Generic(String, Vec<ResolvedType>),
     /// Function type, including rest-parameter shape when known.

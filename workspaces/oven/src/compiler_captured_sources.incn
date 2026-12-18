@@ -73,7 +73,7 @@ pub model PreparedSourceInputs:
     # The (origin, module) pairs whose positioned code differs from the raw source the selected graph holds.
     pub moved: list[Tuple[str, str]] = []
 
-    pub def changes_plan_inputs(self) -> Result[bool, str]:
+    pub def changes_plan_inputs(self, origin: str) -> Result[bool, str]:
         """
         Whether the capture changes something the selected graph's retained plans were made from, as each family
         declares it (`SourceFamily.plan_reading`). A native Bakery hit publishes these projections without plans of
@@ -81,9 +81,11 @@ pub model PreparedSourceInputs:
 
         Changed provider call shapes keep the hit: when they reach checked callers, the hit rechecks those callers
         (`recheck_provider_callers`) and republishes what they need.
+        Project declaration spans witness executable frames before lowering. The native image has resolved those
+        locators. The capture still publishes their changes so the next request cannot open a stale frame.
         """
         for key in self.keys:
-            match source_family(key)?.plan_reading():
+            match source_family(key)?.plan_reading(key.origin == origin):
                 PlanReading.Read => return Ok(true)
                 PlanReading.Positions =>
                     if (key.origin, key.identity) in self.moved:
@@ -257,10 +259,11 @@ model SourceStaging:
         mut records: list[SourceProjectionRecord] = []
         for facet in projection.placements.keys():
             records.append(projection.placements[facet])
-        # Only another unit's checked bodies read a declaration's span: a dependency's module stages it.
+        self.stage_witnessed_declaration_spans(projection, identity, local)?
         if not local:
             for facet in projection.spans.keys():
-                records.append(projection.spans[facet])
+                if facet in projection.placements:
+                    records.append(projection.spans[facet])
         for owner in projection.owners:
             records.extend([owner, signature_record(owner)])
         for record in records:
@@ -276,6 +279,22 @@ model SourceStaging:
         slot = encode_record_key(record.key)?
         if stage_changed_projection(self.selected, self.prepared, slot, record, self.positioned)?:
             self.changed.append(record.key)
+        return Ok(None)
+
+    def stage_witnessed_declaration_spans(
+        mut self, projection: Borrowed[SourceProjection], identity: tuple[str, str], local: bool,
+    ) -> Result[None, str]:
+        """Refresh witnessed locators beside the editable package's existing owner projections."""
+        family = SourceFamily.OwnerSpan.value()
+        prefix = f"{family}\t{SOURCE_PROFILE}\t{identity[0]}\t{identity[1]}\t"
+        for slot in store_result(keys_with_prefix(self.selected, prefix))?:
+            key = decode_record_key(slot).map_err((_) => f"a malformed selected key under {prefix}")?
+            if key.facet in projection.spans:
+                if local or key.facet not in projection.placements:
+                    self.staged(projection.spans[key.facet])?
+            else:
+                stage_delete(self.prepared, slot)
+                self.changed.append(key)
         return Ok(None)
 
     def pinned(mut self) -> Result[None, str]:
@@ -383,7 +402,9 @@ def stage_source_input(
             return Ok((reading.text, reading.positioned_digest))
 
     # An uncaptured projection still uses filesystem text semantics, derived from the same byte read as the witness.
+    reading = begin_work()
     content = read_bytes(path)?
+    record_work(Operation.FileRead, path.0, reading, len(content))
     digest = hexlify(sha256.digest(content))
     if digest != input.digest:
         return Err(f"captured source {path.0}: file bytes differ from their input digest")

@@ -27,8 +27,8 @@ fn namespace_scopes_round_trip_and_restore_shared_bindings() -> Result<(), Box<d
     let mut second = body("second", 2);
     let third = body("third", 3);
     let bindings = BTreeMap::from([("Provider".into(), identity("Provider", 17))]);
-    first.named_type_identities = Arc::new(bindings.clone());
-    second.named_type_identities = Arc::new(bindings);
+    first.named_type_identities = crate::body_ir::IdentityScope::share(bindings.clone());
+    second.named_type_identities = crate::body_ir::IdentityScope::share(bindings);
     let mut source = module(vec![first, second, third]);
     let native = crate::body_ir::rust_item_identity("std::fs::File").ok_or("missing test carrier")?;
     let mut nominal = crate::body_ir::native_opaque_nominal(&native, 0).ok_or("missing nominal layout")?;
@@ -107,7 +107,8 @@ fn body(name: &str, ordinal: usize) -> Body {
         block: Block {
             scope: ScopeId(0),
             stmts: Vec::new(),
-        },
+        }
+        .into(),
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: false,

@@ -114,7 +114,8 @@ impl BodyBuilder<'_, '_> {
     /// Produce a Copy value of the referent or retain its checked borrow. The source proof rejects consuming or
     /// escaping uses, so this cannot manufacture ownership from a loan. The one transfer it admits is a read-only
     /// local alias of a whole place consumed at its last use, which moves that place under its own permission. A
-    /// field read at such a use keeps its checked borrow.
+    /// field read at such a use keeps its checked borrow. A byte-slice call borrows its owner in source flow, while
+    /// lowering the call produces the native slice operand.
     pub(in super::super) fn lower_checked_borrow_value(
         &mut self,
         expression: &ast::Spanned<ast::Expr>,
@@ -122,6 +123,9 @@ impl BodyBuilder<'_, '_> {
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Operand> {
         let source = self.checked_borrow_source(expression)?;
+        if source.is_ok() && crate::typechecker::byte_slice_view(self.type_info, expression).is_some() {
+            return None;
+        }
         let result = (|| {
             let source = source?;
             let place = self.lower_expr_to_place(expression, scope, out);

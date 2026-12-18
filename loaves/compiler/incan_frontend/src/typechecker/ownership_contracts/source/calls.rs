@@ -276,19 +276,28 @@ impl Builder<'_> {
                 && !self.transparent_selected_call_argument(value)
                 && !self.builtin_list_concat_argument(value)
             {
-                self.require_source_profile(Unavailable {
-                    span: value.span,
-                    reason: "a non-Copy builtin method argument needs checked ownership transfer materialization"
-                        .into(),
-                })?;
                 let slot = operation
-                    .and_then(|method| builtin_input(method, self.checker.type_info.expr_type(receiver.span), index))
-                    .ok_or(Unavailable {
+                    .and_then(|method| builtin_input(method, self.checker.type_info.expr_type(receiver.span), index));
+                let settles_store = matches!(slot, Some(BuiltinInput::Store(_))) && self.builtin_store_owner(value);
+                if !settles_store {
+                    self.require_source_profile(Unavailable {
                         span: value.span,
-                        reason: "builtin method store has no checked argument slot".into(),
+                        reason: "a non-Copy builtin method argument needs checked ownership transfer materialization"
+                            .into(),
                     })?;
+                }
+                let slot = slot.ok_or(Unavailable {
+                    span: value.span,
+                    reason: "builtin method store has no checked argument slot".into(),
+                })?;
                 incoming = match slot {
-                    BuiltinInput::Store(destination) => self.stored_value(value, destination, incoming)?,
+                    BuiltinInput::Store(destination) => {
+                        let outgoing = self.stored_value(value, destination, incoming)?;
+                        if settles_store {
+                            self.record_builtin_store(value, &outgoing);
+                        }
+                        outgoing
+                    }
                     BuiltinInput::Extend(element) => self.extend_stored_values(value, element, incoming)?,
                     BuiltinInput::Observe => self.expression(value, incoming, false)?,
                 };
@@ -872,26 +881,25 @@ impl Builder<'_> {
             && !self.checker.type_holds_native_loan(result)
     }
 
-    /// Whether the selected call at `span` returns fresh storage: an ordinary call without parameters, or an Explicit
-    /// call whose contract declares an owned result with no result source.
-    fn independent_source_call_result(&self, span: Span) -> bool {
+    /// Determine whether the selected source call produces a value that can back an invocation-local borrow.
+    /// The call itself still has to evaluate and retain all checked receiver and argument accesses.
+    fn independent_source_call_result(&self, span: Span, result: &ResolvedType) -> bool {
         self.checker
             .type_info
             .protocols
             .explicit_input_calls
             .get(&span)
             .is_some_and(|call| {
+                let Ok(contract) = self.selected_call_contract(call) else {
+                    return false;
+                };
+                let explicitly_owned = call.kind == super::super::InputCallKind::Explicit
+                    && contract.is_some_and(|contract| contract.result_source.is_none())
+                    && crate::ownership_metadata::owned_result(contract).is_ok_and(|result| result.is_some());
                 (call.kind == super::super::InputCallKind::Ordinary && call.parameters.is_empty())
-                    || (call.kind == super::super::InputCallKind::Explicit
-                        && self
-                            .selected_call_contract(call)
-                            .ok()
-                            .and_then(|contract| crate::ownership_metadata::owned_result(contract).ok())
-                            .flatten()
-                            .is_some()
-                        && self
-                            .selected_call_contract(call)
-                            .is_ok_and(|contract| contract.is_some_and(|contract| contract.result_source.is_none())))
+                    || explicitly_owned
+                    || (self.closed_source_call_result(call, contract, result)
+                        && !self.checker.type_holds_native_loan(result))
             })
     }
 
@@ -951,7 +959,7 @@ impl Builder<'_> {
             .is_some();
         let fresh_projection =
             super::call_results::call_result_projection(&self.checker.type_info, expression).is_some();
-        let independent_source_result = self.independent_source_call_result(expression.span);
+        let independent_source_result = self.independent_source_call_result(expression.span, ty);
         let independent_callable_result = self.checker.held_function_result_has_no_loan(expression.span, ty);
         let standard_path_join_result = match &expression.node {
             Expr::MethodCall(inner_receiver, _, _, inner_arguments) => self

@@ -17,6 +17,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 
 use incan_driver::invocation_inputs::{InvocationInputs, InvocationScope};
+use incan_driver::sources::discard_import_capture;
 use incan_worker_host_native::{
     ActivationOutcome, CallerWatch, CompileRequest, WorkerActivation, WorkerCommand, WorkerHost,
 };
@@ -49,6 +50,12 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
                 let watch = incan_worker_host_native::caller_watch(&mut host)
                     .map(|watch| Abandonment::watch(watch, request.retire_after));
                 let outcome = activate(&request, &host);
+                if !matches!(
+                    (&request.command, &outcome),
+                    (WorkerCommand::RustImports, ActivationOutcome::Exited(0))
+                ) {
+                    discard_import_capture();
+                }
                 let keep_path_artifacts = !request.retire_after && matches!(&outcome, ActivationOutcome::Exited(_));
                 incan_frontend::loaf_index::settle_retained_loaves(keep_path_artifacts);
                 timing.mark("worker_compiled");
@@ -140,7 +147,7 @@ fn run(
         WorkerCommand::Check => crate::check(arguments, true)?,
         WorkerCommand::Format => crate::format(arguments)?,
         WorkerCommand::SourceFiles => crate::source_files(arguments)?,
-        WorkerCommand::RustImports => crate::rust_imports::export(arguments).map(|()| 0)?,
+        WorkerCommand::RustImports => crate::rust_imports::export(arguments, true).map(|()| 0)?,
     };
     Ok(ActivationOutcome::Exited(status.into()))
 }
@@ -149,6 +156,7 @@ fn run(
 fn release_idle() {
     use crate::native_timing::release_idle_owner;
 
+    discard_import_capture();
     release_idle_owner("external verification", crate::adapter::release_external_verification);
     release_idle_owner("checked pages", crate::frontend::decoded_pages::release);
     release_idle_owner(

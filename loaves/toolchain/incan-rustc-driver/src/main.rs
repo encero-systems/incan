@@ -107,7 +107,7 @@ const CHECK_CERTIFICATE: &str = "incan.compiler-check/1\n";
 
 const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH | \
                      --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | \
-                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --rust-library-records SYSROOT DIRECTORY CRATE... | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
+                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [--captured-sources DIRECTORY] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --rust-library-records SYSROOT DIRECTORY CRATE... | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
                      OPTIONS: --rustc-arg ARG, --library, --no-codegraph, --inspection, --shared-native DIR, --toolchain-root DIR, --bakery-root DIR, --graph-body-records PATH, --graph-body-output PATH (native artifacts and ABI caches come from UNIT)";
 
 /// Compile an Incan unit (`--unit`, or serially from a `--resident` worker, with rustc in a fresh driver process that
@@ -203,7 +203,7 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
         Some("--rust-abi") => rust_facts_output(&args[1..], RustFactsOutput::Cache),
         Some("--rust-library-records") => rust_facts_output(&args[1..], RustFactsOutput::LibraryRecords),
-        Some("--rust-imports") => rust_imports::export(&args[1..]),
+        Some("--rust-imports") => rust_imports::export(&args[1..], false),
         Some("--prepare-rust-records") => rust_record_export::prepare(&args[1..]),
         Some("--rust-record-demand") => rust_record_export::demand(&args[1..]),
         Some("--emit-model") => model_emit::emit(&args[1..]),
@@ -529,8 +529,12 @@ fn checked_bodies_report(
 /// With `--editor-document`, which needs `--format json`, the report also carries the editor document of the unit's
 /// root module (`incan.editor-document/1`).
 ///
+/// With `--captured-sources DIRECTORY`, every module the capture read is checked from the bytes the engine staged
+/// there, as a build reads them, so the report and its receipt describe the captured bytes; a module without a staged
+/// copy is read from disk.
+///
 /// With `--graph-body-output PATH`, a program check publishes the graph bodies and checker report before
-/// certification. This request accepts captured source input and uses the ordinary text result.
+/// certification and uses the ordinary text result.
 pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn std::error::Error>> {
     native_timing::observe_frontend(false);
     let [path, sysroot, rest @ ..] = arguments else {
@@ -564,20 +568,17 @@ pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn
     }
     let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
     let mut unit = UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
+    unit.captured_sources = captured_sources.map(Path::to_path_buf);
     let dependencies = frontend::dependencies_with_check_products(&unit, options, true)?;
     if dependencies.requests_graph_body_output() {
         if format != DiagnosticOutputFormat::Text || bodies_report.is_some() || retain_editor_modules || editor_document
         {
             return Err("checked graph output is a separate program product from diagnostic and editor reports".into());
         }
-        unit.captured_sources = captured_sources.map(Path::to_path_buf);
         frontend::publish_checked_program(unit, dependencies, resident)?;
         certify_check(certificate);
         println!("✓ Type check passed!");
         return Ok(0);
-    }
-    if captured_sources.is_some() {
-        return Err("captured sources require checked graph output".into());
     }
     let rust = dependencies.rust_facts();
     let decoded_before = frontend::decoded_pages::decodes();

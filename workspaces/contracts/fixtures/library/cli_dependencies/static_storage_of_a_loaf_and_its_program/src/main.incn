@@ -1,4 +1,4 @@
-# behavior: a path-dependency Loaf's int static and the program's own int static are separate storage
+# behavior: a Loaf initializes its private static through a sibling value enum and keeps its counter separate from the program's static
 # expect-stdout:
 #   1
 #   2

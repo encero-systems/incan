@@ -100,6 +100,34 @@ pub(super) fn read<T: DeserializeOwned>(kind: Kind, bytes: &[u8]) -> Result<T, E
     T::deserialize(deserialize::Restore(projection)).map_err(|error| malformed(format!("{model}: {error}")))
 }
 
+/// Inspect the stored table before restoration expands its shared nodes into logical values.
+#[cfg(test)]
+pub(super) fn assert_distinct_body_slots(bytes: &[u8], repeated_name: &str) -> Result<(), String> {
+    let (selector, model) = Kind::CheckedBody.model();
+    let projection = decode_executable_publication(&selector.to_vec(), &model.to_owned(), &bytes.to_vec())?;
+    let Metadata::List(table) = projection else {
+        return Err("checked body is missing its shared value table".into());
+    };
+    let [Metadata::List(slots), Metadata::Integer(_)] = table.as_slice() else {
+        return Err("checked body is missing its slots or root reference".into());
+    };
+    for (position, value) in slots.iter().enumerate() {
+        assert!(
+            !slots[..position].contains(value),
+            "checked slot {position} duplicates an earlier value"
+        );
+    }
+    let occurrences = slots
+        .iter()
+        .filter(|value| matches!(value, Metadata::Text(name) if name == repeated_name));
+    assert_eq!(
+        occurrences.count(),
+        1,
+        "the callable and its canonical identity share one name slot"
+    );
+    Ok(())
+}
+
 /// Whether a prefix announces the standard Crumb row envelope used by this representation.
 pub(super) fn is_crumb(bytes: &[u8]) -> bool {
     bytes.starts_with(HEADER)

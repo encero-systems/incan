@@ -407,7 +407,7 @@ pub(super) fn offset_width(length: usize) -> usize {
 }
 
 /// Read one key: an absolute restart, a positive numeric difference, or a maximal raw prefix and suffix.
-fn next_key(
+pub(super) fn next_key(
     node: KeyType,
     index: usize,
     previous: Option<&Value>,
@@ -577,10 +577,11 @@ pub(super) fn in_range(signed: bool, width: usize, negative: bool, magnitude: u1
 
 /// Deduplicate keys by their canonical cells and sort them by stored comparison.
 pub(super) fn sorted_keys(node: KeyType, values: Vec<Value>) -> Option<Vec<(Vec<u8>, Value)>> {
+    let mut seen = std::collections::HashSet::with_capacity(values.len());
     let mut distinct: Vec<(Vec<u8>, Value)> = Vec::with_capacity(values.len());
     for value in values {
         let cell = key_cell(node, &value)?;
-        if !distinct.iter().any(|(seen, _)| *seen == cell) {
+        if seen.insert(cell.clone()) {
             distinct.push((cell, value));
         }
     }
@@ -634,19 +635,19 @@ pub(super) fn encode_keys(node: KeyType, values: Vec<Value>) -> Option<Vec<u8>> 
 }
 
 /// Lay out a width byte, little-endian offsets and the concatenated cells.
-pub(super) fn indexed(cells: &[Vec<u8>]) -> Vec<u8> {
-    let total: usize = cells.iter().map(Vec::len).sum();
+pub(super) fn indexed(cells: &[impl AsRef<[u8]>]) -> Vec<u8> {
+    let total: usize = cells.iter().map(|cell| cell.as_ref().len()).sum();
     let width = offset_width(total);
     // The width is 1, 2, 4 or 8 bytes, so its low byte is its whole value.
     let mut output = vec![width.to_le_bytes()[0]];
     let mut position = 0usize;
     output.extend_from_slice(&recorded_length(position).to_le_bytes()[..width]);
     for cell in cells {
-        position += cell.len();
+        position += cell.as_ref().len();
         output.extend_from_slice(&recorded_length(position).to_le_bytes()[..width]);
     }
     for cell in cells {
-        output.extend_from_slice(cell);
+        output.extend_from_slice(cell.as_ref());
     }
     output
 }

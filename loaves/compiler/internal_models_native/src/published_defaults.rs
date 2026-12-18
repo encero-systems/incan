@@ -21,7 +21,6 @@ use crate::crumb_rows::ModelField;
 use crate::namespace_order::NamespaceOrder;
 use crate::overload_members::{MethodLookup, MethodReads};
 use crate::record_scope::{DEFAULT_READ_BYTES, RecordKey, RecordRequest};
-use crate::unit_admission::PayloadAdmission;
 
 /// Publish each `function -> Type = value` as the associated function an Incan construction calls for the field it
 /// leaves out. Each function is named `__incan_default_` followed by its field's name.
@@ -120,9 +119,4 @@ published_defaults!(RecordKey {
 
 published_defaults!(RecordRequest {
     __incan_default_byte_limit -> i64 = DEFAULT_READ_BYTES,
-});
-
-published_defaults!(PayloadAdmission {
-    __incan_default_facts -> String = String::new(),
-    __incan_default_refusal -> String = String::new(),
 });

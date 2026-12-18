@@ -53,11 +53,6 @@ pub(super) fn checked_attempt(
         runtime_binding_scopes,
         resolved,
     } = analyzed.prepare_body_inputs(request)?;
-    if observes_graph {
-        // Return freed checker workspace before allocating the authored Body IR.
-        incan_platform_clock::release_free_heap();
-    }
-
     let AnalyzedAttempt {
         session,
         modules,
@@ -74,6 +69,7 @@ pub(super) fn checked_attempt(
         &session,
         request,
         graph_body_records.publishes_namespace_planning(),
+        collects_codegraph,
     )?;
     program.reach_retained_calls(
         &modules,
@@ -160,7 +156,7 @@ pub(super) fn checked_attempt(
 fn resolve_attempt_loaves(
     request: &AttemptRequest<'_>,
     session: &CompilationSession,
-    analysis: &CompilationAnalysis,
+    analysis: &mut CompilationAnalysis,
     modules: &[incan_frontend::ParsedModule],
     entry: usize,
     requested: &mut BTreeSet<CanonicalSymbolId>,
@@ -229,10 +225,13 @@ struct CheckedBodyInputs {
 }
 
 impl AnalyzedAttempt {
-    /// Resolve the declarations the authored Body IR can consume after checking releases decoded Rust facts.
+    /// Resolve the declarations the authored Body IR can consume after returning freed checker workspace.
     fn prepare_body_inputs(&mut self, request: &AttemptRequest<'_>) -> Result<CheckedBodyInputs, String> {
         // The checked facts own the Rust information they use. Dependency discovery reads Loaf declarations.
         self.session.loaves().release_resolved_rust_items();
+        if request.graph_body_output.is_some() {
+            incan_platform_clock::release_free_heap();
+        }
         let _invocation = tracing::trace_span!(
             target: "incan::invocation",
             "incan_rustc_driver::prepare_body_ir_inputs"
@@ -248,7 +247,7 @@ impl AnalyzedAttempt {
         let resolved = resolve_attempt_loaves(
             request,
             &self.session,
-            &self.analysis,
+            &mut self.analysis,
             &self.modules,
             self.entry,
             &mut requested,
@@ -572,9 +571,11 @@ impl AttemptObservers {
         observes_graph: bool,
         collects_codegraph: bool,
     ) -> Result<CheckedPublication, String> {
-        if observes_graph && !collects_codegraph {
+        if !collects_codegraph {
             analysis.release_source_check_facts();
-            incan_platform_clock::release_free_heap();
+            if observes_graph {
+                incan_platform_clock::release_free_heap();
+            }
         }
         let cacheable_bodies =
             lowering_inputs(self.callable_products, modules, own_bodies, &analysis, &reads_by_module)?;
@@ -633,6 +634,7 @@ impl ProgramBodies {
         session: &CompilationSession,
         request: &AttemptRequest<'_>,
         publishes_planning: bool,
+        collects_codegraph: bool,
     ) -> Result<incan_driver::body_ir::CompilationNamespacePlan, String> {
         self.namespace_planning = modules
             .iter()
@@ -654,6 +656,7 @@ impl ProgramBodies {
             &mut self.files,
             request.receipt,
             defer_executables,
+            collects_codegraph,
         )
     }
 

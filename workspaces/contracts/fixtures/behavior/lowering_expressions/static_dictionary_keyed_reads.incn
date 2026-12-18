@@ -1,4 +1,4 @@
-# behavior: a keyed read of a static dictionary reads the stored entry for text and integer keys and for scalar, text, list and model values
+# behavior: a keyed read of a static dictionary reads scalar, text, list and model entries and compares list values by contents (#4403)
 # expect-stdout:
 #   7
 #   seven
@@ -35,6 +35,10 @@ def main() -> None:
     println(NAMES[COUNTS["a"]])
     row = ROWS["r"]
     println(f"{len(row)} {row[2]}")
+    assert ROWS["r"] == [10, 20, 30]
+    assert [10, 20, 31] != ROWS["r"]
+    assert row == ROWS["r"]
+    assert ROWS["r"] == ROWS["r"]
     println(f"{title_of(key("front"))} {len(PAGES[key("front")].spans)}")
     println(PAGES["page-front"].spans[1])
     COUNTS["a"] = COUNTS["a"] + 2

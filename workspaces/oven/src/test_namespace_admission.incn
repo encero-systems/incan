@@ -21,13 +21,10 @@ from compiler_body_keys import namespace_key
 from compiler_captured_sources import source_origin
 from compiler_executable_metadata import namespace_digests, typed_namespace_reader
 from compiler_graph_records import reusable_evaluation
-from engine_client import service_generation, service_identity
-from engine_endpoint import connect_with
-from engine_messages import Message, Stop
-from engine_wire import Refusal, zero_id
 from features import FeatureRequest
 from files import parse_json, write
 from json_fields import required_int, required_items, required_text
+from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from store_path_conversion import store_path
@@ -39,27 +36,187 @@ pub def test_an_unchanged_namespace_is_admitted_by_its_header_and_a_changed_cont
     """Track which namespace interfaces checking opens after the callee or caller changes.
 
     An internal callee edit leaves its caller checked. Repeated caller edits reuse the authenticated callee interface.
-    A changed call contract rechecks the caller and the next caller edit opens the replacement. Every run prints 3.
+    A changed call contract rechecks the caller and the next caller edit opens the replacement. A separate caller
+    edit must still be able to omit both a computed default and a literal default. Every run prints 3.
     """
     scratch = scratch_directory()?
     root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    exercise_computed_default(binary, root.joinpath("computed-default"))?
     project = root.joinpath("project")
     io_result(project.mkdir(true, true))?
     main = project.joinpath("main.incn")
     write(main, caller_source("println(str(first(box)))"))?
     callee = project.joinpath("scale.incn")
     write(callee, callee_source("return item.value"))?
-    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     store = root.joinpath("store")
     exercised = exercise_admission(binary, root, store, main, callee)
     if store.joinpath("CURRENT").is_file():
-        match stop_engine(store, binary):
+        match stop_example_engine(binary, store):
             Err(cleanup) =>
                 match exercised:
                     Err(error) => return Err(f"{error}; engine cleanup failed: {cleanup}")
                     Ok(_) => return Err(cleanup)
             Ok(_) => pass
     return exercised
+
+
+pub def test_a_retained_namespace_reads_a_moved_model_field() -> Result[None, str]:
+    """
+    A release build retains a reader's executable namespace and Plan. After a docstring moves a defaulted field,
+    a second release build can carry the Plan. Debug then needs the current executable namespace and its checked
+    supplier (#3581).
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    provider = root.joinpath("model_def.incn")
+    reader = root.joinpath("reader.incn")
+    main = root.joinpath("main.incn")
+    store = root.joinpath("store")
+    observations = root.joinpath("observations")
+    io_result(observations.mkdir(true, true))?
+    declaration = "pub model Item:\n    pub value: int = 3\n\npub def make() -> Item:\n    return Item(value=3)\n"
+    write(provider, '"""A short note."""\n' + declaration)?
+    write(
+        reader, "from model_def import Item\n\npub def read(item: Borrowed[Item]) -> int:\n"
+        + "    return len(list(set([item.value, 1, 2])))\n",
+    )?
+    write(
+        main, "from model_def import make\nfrom reader import read\n\ndef main() -> None:\n    println(read(make()))\n",
+    )?
+
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    _ = run(binary, store, main, observations, "field-before-move", profile="release")?
+    write(provider, '"""A slightly longer note."""\n' + declaration)?
+    _ = run(binary, store, main, observations, "field-plan-after-move", profile="release")?
+    _ = run(binary, store, main, observations, "field-after-move")?
+    return stop_example_engine(binary, store)
+
+
+pub def test_a_retained_namespace_follows_moved_declarations() -> Result[None, str]:
+    """Keep the caller fixed while each declaration moves in its own warm project (#3581)."""
+    cases = [
+        ("model-constructor", "Item", "pub model Item:\n    pub value: int = 3\n", "Item().value", ""),
+        ("class-constructor", "Item", "pub class Item:\n    pub value: int = 3\n", "Item().value", ""),
+        (
+            "class-field", "make",
+            "pub class Item:\n    pub value: int = 3\n\npub def make() -> Item:\n    return Item()\n",
+            "make().value", "",
+        ),
+        (
+            "class-parent", "Parent", "pub class Parent:\n    pub value: int\n",
+            "Child(value=3).value", "class Child extends Parent:\n    pub tag: int = 0\n\n",
+        ),
+        (
+            "class-parent-slot", "Parent",
+            "pub class Parent:\n    pub value: int\n    pub def get(self) -> int:\n        return self.value\n",
+            "3", "class Child extends Parent:\n    pub tag: int = 0\n\n",
+        ),
+        ("value-enum-variant", "Kind", "pub enum Kind(int):\n    Three = 3\n", "Kind.Three.value()", ""),
+        (
+            "enum-variant", "Kind", "pub enum Kind:\n    Three(int)\n",
+            "match Kind.Three(3):\n        Kind.Three(n) => n", "",
+        ),
+        (
+            "fieldless-enum", "Kind", "pub enum Kind:\n    Three\n",
+            "match Kind.Three:\n        Kind.Three => 3", "",
+        ),
+        ("function", "get", "pub def get() -> int:\n    return 3\n", "get()", ""),
+        (
+            "method", "make",
+            "pub model Item:\n    pub value: int\n    pub def get(self) -> int:\n        return self.value\n"
+            + "\npub def make() -> Item:\n    return Item(value=3)\n",
+            "make().get()", "",
+        ),
+        (
+            "static-method", "Item",
+            "pub model Item:\n    pub value: int\n    @staticmethod\n    pub def make() -> Item:\n"
+            + "        return Item(value=3)\n",
+            "Item.make().value", "",
+        ),
+        (
+            "property", "make",
+            "pub class Item:\n    pub value: int = 3\n    pub property count -> int:\n        return self.value\n"
+            + "\npub def make() -> Item:\n    return Item()\n",
+            "make().count", "",
+        ),
+        (
+            "trait-default", "Counted", "pub trait Counted:\n    def get(self) -> int:\n        return 3\n",
+            "Thing(value=3).get()", "model Thing with Counted:\n    value: int\n\n",
+        ),
+        (
+            "trait-layout", "Counted", "pub trait Counted:\n    def get(self) -> int:\n        return 3\n",
+            "3", "model Thing with Counted:\n    value: int\n\n",
+        ),
+        (
+            "trait-required-field", "Counted",
+            "@requires(value: int)\npub trait Counted:\n    def get(self) -> int:\n        return self.value\n",
+            "Thing(value=3).get()", "model Thing with Counted:\n    value: int\n\n",
+        ),
+        ("constant", "VALUE", "pub const VALUE: int = 3\n", "VALUE", ""),
+        ("static", "VALUE", "pub static VALUE: int = 3\n", "VALUE", ""),
+        (
+            "type-alias", "Number", "pub type Number = int\n", "identity(3)",
+            "def identity(n: Number) -> Number:\n    return n\n\n",
+        ),
+        ("newtype", "Number", "pub type Number = newtype int\n", "Number(3).0", ""),
+        (
+            "rusttype", "Name",
+            "from rust::std::string import String as RustString\n\npub type Name = rusttype RustString\n",
+            'Name.from("ada").len()', "",
+        ),
+        ("capability", "Named", 'pub capability Named:\n    description = "Named capability"\n', "3", ""),
+        (
+            "marker-trait", "Counted", "pub trait Counted:\n    pass\n",
+            "Thing(value=3).value", "model Thing with Counted:\n    value: int\n\n",
+        ),
+        ("alias", "pick", "pub def get() -> int:\n    return 3\n\npub pick = alias get\n", "pick()", ""),
+        ("partial", "pick", "pub def get(n: int) -> int:\n    return n\n\npub pick = partial get(n=3)\n", "pick()", ""),
+    ]
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    for name, imported, declaration, expression, extra in cases:
+        moved_declaration(binary, name, imported, declaration, expression, extra)?
+    # Move only one member. The owning enum and the other member keep their exact byte ranges.
+    before = "pub enum Kind(int):\n    # a\n    Three = 3\n    # longer note\n    Four = 4\n"
+    after = "pub enum Kind(int):\n    # longer note\n    Three = 3\n    # a\n    Four = 4\n"
+    moved_declaration(binary, "one-variant", "Kind", before, "Kind.Three.value()", "", moved=Some(after))?
+    return Ok(None)
+
+
+def moved_declaration(
+    binary: str, name: str, imported: str, declaration: str, expression: str, extra: str, moved: Option[str] = None,
+) -> Result[None, str]:
+    """Build the moved declaration in the original profile and another, then check for zero evaluations on repeat."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    provider = root.joinpath("provider.incn")
+    main = root.joinpath("main.incn")
+    store = root.joinpath("store")
+    observations = root.joinpath("observations")
+    io_result(observations.mkdir(true, true))?
+    before, after = match moved:
+        Some(edited) => (declaration, edited)
+        None => (
+            '"""Short note."""\n' + declaration,
+            '"""A longer note with the declarations below it."""\n' + declaration,
+        )
+    write(provider, before)?
+    write(
+        root.joinpath("reader.incn"),
+        f"from provider import {imported}\n\n{extra}pub def read() -> int:\n    return {expression}\n",
+    )?
+    write(main, "from reader import read\n\ndef main() -> None:\n    println(read())\n")?
+
+    _ = run(binary, store, main, observations, name + "-before", profile="release")?
+    write(provider, after)?
+    _ = run(binary, store, main, observations, name + "-same", profile="release")?
+    _ = run(binary, store, main, observations, name + "-other")?
+    repeat = match run(binary, store, main, observations, name + "-repeat", report=true)?:
+        Some(proof) => proof
+        None => return Err(f"{name} repeat did not produce an engine report")
+    for field in ["unit_evaluations", "body_evaluations", "body_ir_evaluations", "plan_function_evaluations"]:
+        assert integer_field(repeat, field)? == 0, f"{name} repeat evaluated {field}"
+    return stop_example_engine(binary, store)
 
 
 def caller_source(line: str) -> str:
@@ -72,6 +229,31 @@ def callee_source(first: str) -> str:
     declarations and owners stay the same in every edit, so only the body, and with it `first`'s settled call
     contract, can change."""
     return f"pub model Box:\n    pub value: int\n\ndef take(item: Box) -> Box:\n    return item\n\npub def first(item: Box) -> int:\n    {first}\n"
+
+
+def exercise_computed_default(binary: str, root: Path) -> Result[None, str]:
+    """Keep the caller's omitted arguments valid when an edit makes it read the retained provider signature."""
+    observations = root.joinpath("observations")
+    io_result(observations.mkdir(true, true))?
+    write(
+        root.joinpath("loaf.toml"),
+        '[project]\nname = "computed_default"\nversion = "0.1.0"\n\n[project.scripts]\nmain = "main.incn"\n',
+    )?
+    write(
+        root.joinpath("values.incn"),
+        "pub def read(spared: Result[list[int], str] = Ok([]), verbose: bool = false) -> int:\n"
+        + "    return match spared:\n        Ok(items) => 3 + len(items)\n        Err(_) => -1\n",
+    )?
+    main = root.joinpath("main.incn")
+    store = root.joinpath("store")
+    caller = "from values import read\n\ndef main() -> None:\n"
+    write(main, caller + "    println(read())\n")?
+    run(binary, store, main, observations, "computed-default-cold", profile="release")?
+    write(main, caller + "    println(read() + 0)\n")?
+    edited = run(binary, store, main, observations, "computed-default-caller-edit", profile="release")
+    stopped = stop_example_engine(binary, store)
+    edited?
+    return stopped
 
 
 def exercise_admission(binary: str, root: Path, store: Path, main: Path, callee: Path) -> Result[None, str]:
@@ -411,11 +593,11 @@ def counts_of(directory: Path) -> Result[Counts, str]:
 
 
 def run(
-    binary: str, store: Path, main: Path, observations: Path, name: str, report: bool = false,
+    binary: str, store: Path, main: Path, observations: Path, name: str, report: bool = false, profile: str = "debug",
 ) -> Result[Option[JsonValue], str]:
     """Run the program through the records engine, keeping its optional proof separate from stdout."""
     mut invocation = Command.new(binary)
-    invocation.arg("run").arg(main.0)
+    invocation.arg("run").arg(main.0).args(["--profile", profile])
     invocation.env("INCAN_BAKERY", store.0)
     invocation.env("INCAN_ENGINE_TRACE", observations.0).env("INCAN_NATIVE_TIMING", "handoff")
     invocation.env("INCAN_ENGINE_REQUEST", f"namespace-admission-{name}")
@@ -485,26 +667,6 @@ def checked_modules(directory: Path, module: str) -> Result[int, str]:
                     count += 1
             None => continue
     return Ok(count)
-
-
-def stop_engine(store: Path, binary: str) -> Result[None, str]:
-    """Stop the records engine serving `store`, and require its acknowledgment."""
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    mut channel = connect_with(store, identity, binary).map_err(detail)?
-    channel.send(zero_id(), Message.Stop(Stop(reason="namespace admission proof completed"))).map_err(detail)?
-    stopped = channel.receive().map_err(detail)?
-    match stopped.message:
-        Message.Event(value) =>
-            assert value.status == "Stopping"
-        _ => return Err("namespace admission proof did not stop its engine")
-    _ = channel.transport.close()
-    return Ok(None)
-
-
-def detail(refusal: Refusal) -> str:
-    """Expose typed test failures through the Oven harness's textual error boundary."""
-    return refusal.detail
 
 
 @test_fixture(autouse=true)

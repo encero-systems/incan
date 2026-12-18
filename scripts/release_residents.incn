@@ -19,6 +19,8 @@ pub model ReleaseResidents:
     pub oven: Path
     pub home: Path
     pub bakery: str = ""
+    # A cold measurement retires its compiler pool without waiting for unrelated engines in the home.
+    pub compilers_only: bool = false
     # The installed verifier can launch the same private executable in several additional bakeries.
     pub private_oven: bool = false
     # A release's contract cases can select their own Bakery under the census scratch tree.
@@ -71,6 +73,7 @@ model ResidentScope:
     bakeries: list[str]
     stores: list[str]
     ovens: list[str]
+    compilers_only: bool
 
     @staticmethod
     def locate(residents: ReleaseResidents, phase_bakeries: list[Path]) -> Result[ResidentScope, str]:
@@ -96,7 +99,9 @@ model ResidentScope:
             if bakery not in stores:
                 stores.append(bakery)
                 bakeries.append(bakery)
-        return Ok(ResidentScope(home=home, bakeries=bakeries, stores=stores, ovens=ovens))
+        return Ok(ResidentScope(
+            home=home, bakeries=bakeries, stores=stores, ovens=ovens, compilers_only=residents.compilers_only,
+        ))
 
     def wait(self) -> Result[list[ResidentProcess], str]:
         """Observe exit without signaling any process."""
@@ -113,14 +118,25 @@ model ResidentScope:
 
     def owns(self, command: str) -> bool:
         """Identify compilers by their owner directory even when their executable came from another home."""
-        if let Some(home) = worker_home(command):
-            return home == self.home.0
+        if self.compilers_only:
+            return compiler_worker_of(command, self.home, self.stores)
+        if let Some(owner) = worker_home(command):
+            return owner == self.home.0
         if let Some(store) = engine_store(command):
             return store in self.stores or private_store(command, self.ovens) is not None
         if let Some(store) = snapshot_worker_bakery(command):
             if store in self.stores:
                 return true
         return command.startswith(self.home.joinpath(TOOLCHAINS).0 + "/")
+
+
+pub def compiler_worker_of(command: str, home: Path, stores: list[str]) -> bool:
+    """Match an ordinary worker's home or a snapshot worker's selected Bakery."""
+    if let Some(owner) = worker_home(command):
+        return owner == home.0
+    if let Some(store) = snapshot_worker_bakery(command):
+        return store in stores
+    return false
 
 
 def private_store(command: str, ovens: list[str]) -> Option[str]:

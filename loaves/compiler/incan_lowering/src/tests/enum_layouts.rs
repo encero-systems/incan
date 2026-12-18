@@ -2,7 +2,6 @@
 //! use spells is the one instantiated, and a use with another number of arguments is refused.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration, EnumVariantDeclaration, NominalDeclaration};
 use incan_semantics_core::{
@@ -42,7 +41,7 @@ fn source_enum(name: &str, parameters: &[&str], fields: Vec<IncanType>) -> EnumD
             fields,
         }],
         derives: Vec::new(),
-        named_type_identities: Arc::new(identities),
+        named_type_identities: incan_semantics_core::body_ir::IdentityScope::share(identities),
     }
 }
 

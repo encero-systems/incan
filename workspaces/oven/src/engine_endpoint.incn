@@ -2,9 +2,10 @@
 
 from rust::std::env::consts import OS
 from rust::std::fs import metadata
-from rust::std::io import Error
+from rust::std::io import Error, Write, stderr
 from rust::std::os::unix::fs import MetadataExt
 from rust::std::process import id
+from rust::std::string import String as RustString
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
@@ -27,10 +28,14 @@ from trace_adapter import flush as flush_observations
 const STARTUP_SECONDS: int = 15
 # A full listen queue sends no notification when the next dial can succeed.
 const DIAL_RETRY_MS: u64 = 25
+# A caller whose engine stream ended waits this long for that engine to release its lifetime lock.
+const ENDING_SECONDS: int = 5
 # The coordinator gives an anonymous incoming connection this long to identify itself with Hello.
 pub const HANDSHAKE_SECONDS: u64 = 5
 # The time an engine may spend settling work it had already started when it accepted Stop.
 const STOP_SECONDS: u64 = 600
+# How often a stop that waits for an engine says on standard error what it waits for.
+const STOP_REPORT_SECONDS: u64 = 15
 # Each running engine's identity record: `identity-` and its endpoint's short name.
 const IDENTITY_RECORD: str = "identity-"
 # The line of an identity record that holds each field, in the order `record_identity` writes them.
@@ -52,13 +57,52 @@ pub model ServiceEndpoint:
     pub record: str
     pub identity_record: str
 
-    pub def wait_for_exit(self, deadline: Instant) -> Result[None, Refusal]:
-        """Require the acknowledged engine to relinquish its lifetime lock by the caller's deadline."""
+    pub def wait_for_exit(self, deadline: Instant, stopping: Stopping = Stopping()) -> Result[None, Refusal]:
+        """
+        Require the acknowledged engine to relinquish its lifetime lock by the caller's deadline. While it waits, it
+        says on standard error what the engine is still finishing: at once when the engine named a request, and every
+        `STOP_REPORT_SECONDS` after that.
+        """
+        started = Instant.now()
+        mut next_report = STOP_REPORT_SECONDS
+        if stopping.unfinished != "":
+            next_report = 0
         while not service_available(self.lock)?:
             if Instant.now() >= deadline:
-                return Err(transport(f"an engine asked to stop still holds {self.lock} after the stop deadline"))
+                state = stopping.state()
+                return Err(transport(f"{stopping.name()} still holds {self.lock} after the stop deadline; it {state}"))
+            waited = started.elapsed().as_secs()
+            if waited >= next_report:
+                stopping.report(waited)
+                next_report = waited + STOP_REPORT_SECONDS
             sleep(Duration.from_millis(20))
         return Ok(None)
+
+
+pub model Stopping:
+    """An engine that answered a stop: its process, when its socket names one, and the requests it still finishes."""
+
+    pub engine: Option[int] = None
+    # One line for each request the engine is still finishing, as the engine described it; empty for none.
+    pub unfinished: str = ""
+
+    pub def name(self) -> str:
+        """The engine, as a report names it."""
+        match self.engine:
+            Some(pid) => return f"engine {pid}"
+            None => return "the engine"
+
+    pub def state(self) -> str:
+        """What the engine is still doing, for one report line."""
+        if self.unfinished == "":
+            return "has no request left"
+        return "is finishing " + "; ".join(self.unfinished.split("\n"))
+
+    pub def report(self, waited: u64) -> None:
+        """Say on standard error what the stop waits for; a closed standard error cannot be told."""
+        mut err = stderr()
+        line = f"waiting for {self.name()}, which {self.state()} (waited {waited} s)\n"
+        _ = err.write_all(RustString.from(line).into_bytes())
 
 
 model EngineStart:
@@ -222,7 +266,8 @@ def starting_engine(selected: Borrowed[ServiceEndpoint]) -> Option[ProcessWatch]
     if let Ok(text) = start_record(selected).read_text("utf-8", "strict"):
         fields = text.strip().split("\n")
         if len(fields) == 2 and process_number(fields[0]) and process_number(fields[1]):
-            return Some(ProcessWatch(pid=int(fields[0]), stamp=int(fields[1]), role="engine"))
+            if let Ok(watch) = ProcessWatch.recorded(int(fields[0]), int(fields[1]), "engine"):
+                return Some(watch)
     return None
 
 
@@ -391,9 +436,20 @@ pub def transport(detail: str) -> Refusal:
     return Refusal(kind=RefusalKind.Transport, detail=detail)
 
 
-pub def engine_gone(root: Path, identity: Identity) -> Result[bool, Refusal]:
-    """Whether the engine of `root` for `identity` has exited: no process holds its lifetime lock."""
-    return service_available(endpoint(root, identity)?.lock)
+pub def engine_ending(root: Path, identity: Identity) -> Result[bool, Refusal]:
+    """
+    Whether the engine of `root` for `identity` is ending: no process holds its lifetime lock now or within
+    `ENDING_SECONDS`. An ending engine's streams close as its process exits, a moment before the system releases its
+    lock, so a caller that has just read the end of the engine's stream can still find the lock held. An engine that
+    holds the lock past the bound runs on.
+    """
+    lock = endpoint(root, identity)?.lock
+    began = Instant.now()
+    while not service_available(lock)?:
+        if int(began.elapsed().as_secs()) >= ENDING_SECONDS:
+            return Ok(false)
+        sleep(Duration.from_millis(2))
+    return Ok(true)
 
 
 def service_available(path: str) -> Result[bool, Refusal]:
@@ -458,12 +514,12 @@ pub def stop_engines(root: Path) -> Result[int, Refusal]:
             return Err(
                 Refusal(kind=RefusalKind.Identity, detail=f"engine identity record {record.0} names another engine"),
             )
-        ask_to_stop(selected, identity)?
+        stopping = ask_to_stop(selected, identity)?
         # 3. It has stopped once its lifetime lock is free.
         deadline = Instant.now().checked_add(Duration.from_secs(STOP_SECONDS)).ok_or(
             transport("cannot represent the engine stop deadline"),
         )?
-        selected.wait_for_exit(deadline)?
+        selected.wait_for_exit(deadline, stopping)?
         stopped += 1
     return Ok(stopped)
 
@@ -485,19 +541,25 @@ pub def recorded_identity(root: Path, record: Path) -> Result[Identity, Refusal]
     )
 
 
-def ask_to_stop(selected: ServiceEndpoint, identity: Identity) -> Result[None, Refusal]:
-    """Greet the engine where it listens and ask it to stop; it answers `Stopping` and ends after its current work."""
+def ask_to_stop(selected: ServiceEndpoint, identity: Identity) -> Result[Stopping, Refusal]:
+    """
+    Greet the engine where it listens and ask it to stop; it answers `Stopping` with the requests it is still
+    finishing, and ends after them.
+    """
     mut socket = selected.socket.clone()
     if let Some(recorded) = recorded_endpoint(selected.record):
         socket = recorded
     connected = dial(socket).map_err(transport)?
     mut channel = handshake(Channel(transport=connected), identity, selected.lock)?
+    mut engine: Option[int] = None
+    if let Ok(peer) = channel.transport.peer():
+        engine = peer.pid
     _ = channel.send(zero_id(), Message.Stop(Stop(reason="oven owner stop")))?
     answered = channel.receive()?
     _ = channel.transport.close()
     match answered.message:
         Message.Event(event) =>
             if event.status == "Stopping":
-                return Ok(None)
+                return Ok(Stopping(engine=engine, unfinished=event.trace_handle))
             return Err(transport(f"the engine answered stop with {event.status}"))
         _ => return Err(transport("the engine did not answer stop"))

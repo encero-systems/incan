@@ -48,11 +48,27 @@ pub model CompilerSourceCapture:
             return Ok(CompilerSourceCapture(path=directory.path().0, directory=Some(directory)))
         return Ok(CompilerSourceCapture())
 
+    @staticmethod
+    pub def stage_check(
+        toolchain: Toolchain, readings: Option[Rc[Dict[str, SourceReading]]],
+    ) -> Result[CompilerSourceCapture, str]:
+        """Stage a check's captured sources as a build's, when the installed compiler checks from staged sources."""
+        if not toolchain.captured_source_checks:
+            return Ok(CompilerSourceCapture())
+        return CompilerSourceCapture.stage(toolchain, readings)
+
 
 pub def captured_source_arguments(toolchain: Toolchain) -> list[str]:
     """Pass the source directory only for an invocation with staged captures and an installed compiler that reads it."""
     if toolchain.captured_source_inputs and toolchain.captured_source_directory != "":
         return ["--captured-sources", toolchain.captured_source_directory]
+    return []
+
+
+pub def captured_check_arguments(toolchain: Toolchain) -> list[str]:
+    """A check passes the staged source directory only to an installed compiler that checks from staged sources."""
+    if toolchain.captured_source_checks:
+        return captured_source_arguments(toolchain)
     return []
 
 

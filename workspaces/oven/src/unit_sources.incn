@@ -33,6 +33,7 @@ from pub::incan_platform.trace import Operation
 from jec import begin, record
 
 const GRAPH_SCHEMA: str = "incan.oven.source-graph/2"
+const SOURCE_PROGRAM: str = "source-program"
 # The scopes one record keeps: a unit is asked for under its description before and after preparation.
 const RECORDED_SCOPES: int = 4
 
@@ -126,28 +127,35 @@ def unit_graph_location(unit: UnitDescription) -> Path:
     mut kind = unit.kind.clone()
     if kind == "program" and unit.package != "":
         if unit.project_library is None:
-            kind = "source-program"
+            kind = SOURCE_PROGRAM
         else:
             kind = "linked-program"
     return graph_location(unit.project_root, unit.profile, kind, unit.source)
 
 
 pub def recorded_reach(source: Path, profile: str) -> Option[SourceGraph]:
+    """Read the recorded source-only program reach after native selection."""
+    _, reach = recorded_program_reach(source, profile)
+    return reach
+
+
+pub def recorded_program_reach(source: Path, profile: str) -> tuple[bool, Option[SourceGraph]]:
     """
-    Every file the recorded graphs of the program at `source` read and every absent path they probed, under each
-    scope of its source-only graph. Without a readable record, the request captures the source root.
+    Find whether the program is standalone and which paths its recorded compiler graph read or probed absent.
 
     The program's project is the directory of the nearest `loaf.toml`, else the file's own, as its description
     finds it. A capture checks these paths itself, so their recorded digests are not consulted here.
     """
     mut project = source.parent()
-    mut kind = "program"
+    mut standalone = true
     for candidate in manifest_candidates(source):
         if candidate.is_file():
             project = candidate.parent()
-            kind = "source-program"
+            standalone = false
             break
-    return recorded_graph_reach(graph_location(project.0, profile, kind, source.0))
+    # Standalone units also have a package name derived from their source stem.
+    graph = recorded_graph_reach(graph_location(project.0, profile, SOURCE_PROGRAM, source.0))
+    return (standalone, graph)
 
 
 pub def recorded_linked_reach(project: Path, source: Path, profile: str) -> Option[SourceGraph]:

@@ -85,6 +85,14 @@ impl RefusalReceipt {
         }
     }
 
+    /// Certify refusals derived from checked source, excluding selected product or report I/O failures.
+    fn lowering(&self, error: &incan_lowering::LoweringError) {
+        use incan_lowering::LoweringError::{Loaf, Refused};
+        if matches!(error, Refused(_) | Loaf(_)) {
+            self.deterministic();
+        }
+    }
+
     /// Keep resource and source-reading failures retryable; only source diagnostics authorize replay.
     fn diagnostic(&self, failure: CliDiagnosticFailure) -> String {
         if failure.reproducible() {
@@ -694,14 +702,16 @@ fn prepare_native_executable_surface(program: &CheckedProgram) -> Result<Option<
 
 /// Lend each publishing fragment the exact source that the check retained for its module.
 fn publication_sources<'a>(
-    program: &'a CheckedProgram,
+    authored: &'a [BodyIrModule],
+    files: &'a [String],
+    sources: &'a [String],
     project_root: &Path,
 ) -> BTreeMap<&'a str, incan_semantics_core::executable_representation::PublicationSource<'a>> {
     use incan_semantics_core::executable_representation::PublicationSource;
 
-    program.modules[program.own..]
+    authored
         .iter()
-        .zip(program.files[program.own..].iter().zip(&program.sources[program.own..]))
+        .zip(files.iter().zip(sources))
         .filter_map(|(module, (file, text))| {
             let file = Path::new(file);
             let relative = file
@@ -721,7 +731,8 @@ fn publication_sources<'a>(
 
 /// Preserve ordinary-frame lowering while resolving only the authenticated runtime declarations it selects.
 /// Mark planning and runtime settlement before their respective heap releases so traces attribute each interval to
-/// its owner. A lowering refusal or missing program entry receives the same deterministic certificate.
+/// its owner. Source refusals and a missing program entry receive deterministic certificates.
+/// The unit descriptor supplies the native crate names used to admit retained Plan products.
 fn lower_compilation_plan(
     program: &mut CheckedProgram,
     kind: UnitKind,
@@ -737,6 +748,7 @@ fn lower_compilation_plan(
     runtime_records: &mut RuntimePlanRecords,
     admissions: &mut PlanAdmissions,
     records: &incan_frontend::checker_records::GraphBodyRecords,
+    externs: &[(String, PathBuf)],
 ) -> Result<crate::plan::Plan, Box<dyn std::error::Error>> {
     tracing::debug!(target: "incan::invocation", modules = program.modules.len(),
         module_body_entries = program.modules.iter().map(|module| module.bodies.len()).sum::<usize>(),
@@ -763,6 +775,7 @@ fn lower_compilation_plan(
         recorded_layouts,
         receipt,
         loaves,
+        externs,
     };
     let completion = RuntimeCompletion {
         kind: &kind_name,
@@ -820,7 +833,7 @@ fn lower_compilation_plan(
                 let plan = ready
                     .finish(&tests, linked_static_exports, published_unions)
                     .map_err(|error| {
-                        receipt.deterministic();
+                        receipt.lowering(&error);
                         checked_program::executable_diagnostics::lowering_refusal(error, program, loaves)
                     })?;
                 if let Some(plan) = plan {
@@ -846,6 +859,7 @@ struct LoweringRequest<'a> {
     recorded_layouts: Arc<RecordedLayouts>,
     receipt: &'a RefusalReceipt,
     loaves: &'a [UnitLoaf],
+    externs: &'a [(String, PathBuf)],
 }
 
 /// One lowering attempt: resume a preserved continuation over the modules its runtime requirements changed, or plan
@@ -878,6 +892,7 @@ fn plan_lowering_attempt(
             let inputs = SourceInputs {
                 scalar_products: request.native_products.clone(),
                 scalar_bodies: std::mem::take(&mut program.cacheable_bodies),
+                linked_native_crates: request.externs.iter().map(|(name, _)| name.clone()).collect(),
                 member_owners: Arc::new(std::mem::take(&mut program.member_owners)),
                 sources: std::mem::take(&mut program.sources),
                 files: std::mem::take(&mut program.files),
@@ -897,7 +912,7 @@ fn plan_lowering_attempt(
         }
     };
     planned.map_err(|error| {
-        request.receipt.deterministic();
+        request.receipt.lowering(&error);
         checked_program::executable_diagnostics::lowering_refusal(error, program, request.loaves).into()
     })
 }
@@ -921,18 +936,25 @@ fn lower_authored_modules(
     files: &mut Vec<String>,
     receipt: &RefusalReceipt,
     defer_executables: bool,
+    keep_source_facts: bool,
 ) -> Result<incan_driver::body_ir::CompilationNamespacePlan, String> {
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::build_body_ir", modules = modules.len())
             .entered();
     let own = bodies.len();
-    let rebound =
-        incan_driver::body_ir::lower_compilation_modules(modules, analysis, session, bodies, defer_executables)
-            .map_err(|error| match error {
-                incan_driver::body_ir::BodyIrError::CallableInputs(failure)
-                | incan_driver::body_ir::BodyIrError::NamespaceBody(failure) => receipt.diagnostic(*failure),
-                error => error.to_string(),
-            })?;
+    let rebound = incan_driver::body_ir::lower_compilation_modules(
+        modules,
+        analysis,
+        session,
+        bodies,
+        defer_executables,
+        keep_source_facts,
+    )
+    .map_err(|error| match error {
+        incan_driver::body_ir::BodyIrError::CallableInputs(failure)
+        | incan_driver::body_ir::BodyIrError::NamespaceBody(failure) => receipt.diagnostic(*failure),
+        error => error.to_string(),
+    })?;
     for (module, body_ir) in modules.iter().zip(&bodies[own..]) {
         validate_retained_storage(&module.ast, &body_ir)
             .map_err(|error| format!("{}: {error}", module.file_path.display()))?;
@@ -962,6 +984,7 @@ fn census_complete(
             &SourceInputs {
                 scalar_products: None,
                 scalar_bodies: Vec::new(),
+                linked_native_crates: BTreeSet::new(),
                 member_owners: Arc::default(),
                 sources: program.sources.clone(),
                 files: program.files.clone(),
@@ -992,6 +1015,7 @@ fn census_complete(
             &SourceInputs {
                 scalar_products: None,
                 scalar_bodies: Vec::new(),
+                linked_native_crates: BTreeSet::new(),
                 member_owners: Arc::default(),
                 sources: program.sources.clone(),
                 files: program.files.clone(),

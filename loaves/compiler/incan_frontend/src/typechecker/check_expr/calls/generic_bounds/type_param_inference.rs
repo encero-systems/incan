@@ -240,7 +240,7 @@ impl TypeChecker {
             ResolvedType::Named(name) => self.unique_nominal_trait_arguments(name, &[], bound),
             ResolvedType::Generic(name, arguments) => self.unique_nominal_trait_arguments(name, arguments, bound),
             ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => self.source_bound_arguments(inner, bound),
-            ResolvedType::SelfType => self.active_trait_self_bound(bound).map(|active| active.type_args),
+            ResolvedType::SelfType => self.unique_trait_self_bound_arguments(bound),
             _ => None,
         }
     }

@@ -1,8 +1,8 @@
 //! Collection of traits and capabilities, and the supertrait graph.
 
 use super::{
-    CapabilityDecl, CapabilityInfo, CapabilityRequirement, HashMap, HashSet, ResolvedType, Span, Spanned, Symbol,
-    SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeChecker, Visibility, capability_description_text,
+    CapabilityDecl, CapabilityInfo, CapabilityRequirement, HashMap, HashSet, ResolvedType, ScopeKind, Span, Spanned,
+    Symbol, SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeChecker, Visibility, capability_description_text,
     collect_method_aliases, collect_method_overloads, collect_methods_from_overloads, collect_properties,
     dotted_path_segments, errors, substitute_resolved_type, type_param_subst_map,
 };
@@ -10,14 +10,18 @@ use super::{
 impl TypeChecker {
     /// Register a trait declaration with its method signatures, supertraits, and requirements.
     pub(super) fn collect_trait(&mut self, tr: &TraitDecl, span: Span) {
-        let mut method_overloads = collect_method_overloads(&tr.methods, self, None, &tr.type_params, false);
+        let (mut method_overloads, properties) =
+            self.with_signature_binders(ScopeKind::Trait, &tr.type_params, |checker| {
+                let methods = collect_method_overloads(&tr.methods, checker, None, &tr.type_params, false);
+                let properties = collect_properties(&tr.properties, checker, None, &tr.type_params);
+                (methods, properties)
+            });
         // A method declared in a trait takes the trait's visibility: public for a `pub` trait, and otherwise the
         // trait's module, the only one that can name it (#2570).
         for method in method_overloads.values_mut().flatten() {
             method.scope = super::method_visibility::trait_method_scope(tr.visibility);
         }
         let mut methods = collect_methods_from_overloads(&method_overloads);
-        let properties = collect_properties(&tr.properties, self, None, &tr.type_params);
         let method_aliases = collect_method_aliases(&tr.method_aliases, self, &mut methods, &mut method_overloads);
         self.collect_method_partials(&tr.name, &tr.method_partials, &mut methods, &mut method_overloads);
         let requires = self.extract_requires(&tr.decorators);
@@ -182,7 +186,7 @@ impl TypeChecker {
         }
     }
 
-    /// After all declarations are collected: detect supertrait cycles and fill `supertrait_closure`.
+    /// Detect supertrait cycles and compute closures over the visible declarations and their checked provider edges.
     pub fn finalize_supertrait_graph(&mut self) {
         self.supertrait_closure.clear();
         let edges = self.supertrait_name_adjacency();
@@ -205,7 +209,7 @@ impl TypeChecker {
             return;
         }
         for name in trait_names {
-            let closure = self.expand_supertraits_transitively(&name);
+            let closure = self.expand_semantic_supertraits_transitively(&name);
             self.supertrait_closure.insert(name, closure);
         }
     }
@@ -221,36 +225,6 @@ impl TypeChecker {
             }
         }
         map
-    }
-
-    /// Transitive supertraits of `trait_name`, with type arguments substituted along each edge.
-    pub(super) fn expand_supertraits_transitively(&self, trait_name: &str) -> Vec<(String, Vec<ResolvedType>)> {
-        let mut result: Vec<(String, Vec<ResolvedType>)> = Vec::new();
-        let mut seen = HashSet::new();
-        let mut work: Vec<(String, Vec<ResolvedType>)> = Vec::new();
-        let Some(root) = self.lookup_trait_info(trait_name) else {
-            return result;
-        };
-        work.extend(root.supertraits.clone());
-        while let Some((sup_name, sup_args)) = work.pop() {
-            let key = format!(
-                "{sup_name}<{}>",
-                sup_args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(",")
-            );
-            if !seen.insert(key) {
-                continue;
-            }
-            result.push((sup_name.clone(), sup_args.clone()));
-            let Some(sup_info) = self.lookup_trait_info(&sup_name) else {
-                continue;
-            };
-            let subst = type_param_subst_map(&sup_info.type_params, &sup_args);
-            for (ss_name, ss_args) in &sup_info.supertraits {
-                let mapped: Vec<ResolvedType> = ss_args.iter().map(|t| substitute_resolved_type(t, &subst)).collect();
-                work.push((ss_name.clone(), mapped));
-            }
-        }
-        result
     }
 
     /// Merge `@requires` fields from transitive supertraits into each trait symbol (RFC 042).

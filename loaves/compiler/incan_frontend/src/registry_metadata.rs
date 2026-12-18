@@ -5,6 +5,9 @@
 //! complete checked projection used by package tooling.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use incan_semantics_core::registry_value_types::RegistryValueTypes;
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +17,9 @@ use incan_semantics_core::{SemanticRegistrySubjectKind, SemanticRegistryValue};
 
 /// Wire-schema version for the checked-registry package projection.
 pub const CHECKED_REGISTRY_METADATA_SCHEMA_VERSION: u32 = 1;
+
+/// Module name used for the library entrypoint in the published registry projection.
+pub const LIBRARY_REGISTRY_ENTRY_MODULE: &str = "lib";
 
 /// Checked registry metadata embedded in a source inspection result or `.incnlib` artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +68,9 @@ pub struct CheckedRegistryEntry {
     pub registry_public: bool,
     pub key: CheckedRegistryValue,
     pub descriptor: CheckedRegistryValue,
+    /// Closed types from the owner, for graph publication without changing the metadata wire contract.
+    #[serde(skip)]
+    pub owner_types: Option<Arc<RegistryValueTypes>>,
     pub subject_kind: CheckedRegistrySubjectKind,
     pub subject_identity: String,
     pub registration_anchor: CheckedRegistrySourceAnchor,
@@ -195,6 +204,7 @@ pub fn collect_checked_registry_metadata(
         entries.push(CheckedRegistryEntry {
             registry_identity,
             registry_public,
+            owner_types: description.owner_types.clone(),
             key: checked_registry_value(&description.key),
             descriptor: checked_registry_value(&description.descriptor),
             subject_kind: description.subject_kind.into(),
@@ -275,6 +285,7 @@ fn checked_explicit_entry(
     CheckedRegistryEntry {
         registry_identity: format!("{module_identity}::{}", entry.registry_name),
         registry_public,
+        owner_types: entry.owner_types.clone(),
         key: checked_registry_value(&entry.key),
         descriptor: checked_registry_value(&entry.descriptor),
         subject_kind: entry.subject_kind.into(),
@@ -477,6 +488,18 @@ impl From<SemanticRegistrySubjectKind> for CheckedRegistrySubjectKind {
             SemanticRegistrySubjectKind::Method => Self::Method,
             SemanticRegistrySubjectKind::CompilationUnit => Self::CompilationUnit,
             SemanticRegistrySubjectKind::Package => Self::Package,
+        }
+    }
+}
+
+impl From<CheckedRegistrySubjectKind> for SemanticRegistrySubjectKind {
+    /// Recover the subject kind of a checked definition imported from a compiled Loaf.
+    fn from(kind: CheckedRegistrySubjectKind) -> Self {
+        match kind {
+            CheckedRegistrySubjectKind::Function => Self::Function,
+            CheckedRegistrySubjectKind::Method => Self::Method,
+            CheckedRegistrySubjectKind::CompilationUnit => Self::CompilationUnit,
+            CheckedRegistrySubjectKind::Package => Self::Package,
         }
     }
 }

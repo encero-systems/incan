@@ -13,7 +13,8 @@ use std::collections::HashSet;
 
 const NAMESPACE_REFERENCE_PAGE: &str = "namespace-references.crumb";
 const NAMESPACE_HEADER_REFERENCE_PAGE: &str = "namespace-header-references.crumb";
-pub const NAMESPACE_IDENTITY_PROFILE: &str = "incan.editable-namespace-crumb/9";
+/// Select namespaces with the omission rights of the source callable signature.
+pub const NAMESPACE_IDENTITY_PROFILE: &str = "incan.editable-namespace-crumb/10";
 /// Record family for the namespace interface used by checking and lowering.
 pub const NAMESPACE_INTERFACE_FAMILY: &str = "namespace-checked-interface";
 const ROW: &[u8] = b"nsrefs\x00";

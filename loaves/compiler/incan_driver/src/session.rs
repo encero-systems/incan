@@ -46,8 +46,9 @@ pub struct CompilationAnalysis {
     pub(crate) imports: Arc<SourceModuleImports>,
     source_receivers: Vec<Option<Arc<SourceReceivers>>>,
     pub(crate) callable_inputs: crate::body_ir::CallableInputChecks,
-    type_info_by_path: BTreeMap<PathBuf, Arc<TypeCheckInfo>>,
-    type_info_by_module_path: BTreeMap<Vec<String>, Arc<TypeCheckInfo>>,
+    type_infos: Vec<Arc<TypeCheckInfo>>,
+    type_info_by_path: BTreeMap<PathBuf, usize>,
+    type_info_by_module_path: BTreeMap<Vec<String>, usize>,
     semantic_snapshots_by_path: BTreeMap<PathBuf, incan_semantics_core::SemanticModuleSnapshot>,
     namespace_bodies: NamespaceBodies,
     pub(crate) namespace_package_roots: BTreeSet<incan_semantics_core::CanonicalSymbolId>,
@@ -55,9 +56,12 @@ pub struct CompilationAnalysis {
 }
 
 impl CompilationAnalysis {
-    /// Return the checked facts of one collected source file.
+    /// Return the checked facts of one collected source file. Native compilation keeps only its outstanding
+    /// source-diagnostic and call-settlement facts after it builds the module's Body IR.
     pub fn type_info_for_path(&self, path: &Path) -> Option<&TypeCheckInfo> {
-        self.type_info_by_path.get(path).map(Arc::as_ref)
+        self.type_info_by_path
+            .get(path)
+            .map(|&index| self.type_infos[index].as_ref())
     }
 
     /// Return the checked facts of one compiler module identity.
@@ -65,7 +69,9 @@ impl CompilationAnalysis {
     /// Identity is distinct from a source file path because the test runner may create multiple compiler modules rooted
     /// at the same file.
     pub fn type_info_for_module_path(&self, path: &[String]) -> Option<&TypeCheckInfo> {
-        self.type_info_by_module_path.get(path).map(Arc::as_ref)
+        self.type_info_by_module_path
+            .get(path)
+            .map(|&index| self.type_infos[index].as_ref())
     }
 
     /// Return portable HIR and semantic fact snapshots keyed by source path.
@@ -73,10 +79,22 @@ impl CompilationAnalysis {
         &self.semantic_snapshots_by_path
     }
 
+    /// Release the facts a source module's final Body IR reader consumed. The editor keeps its own analysis
+    /// and never enters this boundary. Several synthetic modules sharing a path retire that path together.
+    pub(crate) fn release_module_body_facts(&mut self, path: &Path) {
+        if let Some(&index) = self.type_info_by_path.get(path)
+            && let Some(facts) = Arc::get_mut(&mut self.type_infos[index])
+        {
+            facts.release_body_ir_facts();
+        }
+    }
+
     /// Release source facts after Body IR construction and checked call settlement.
     /// Namespace admission and lowering witnesses remain available to graph publication.
     pub fn release_source_check_facts(&mut self) {
         self.source_receivers = Vec::new();
+        self.callable_inputs = Default::default();
+        self.type_infos.clear();
         self.type_info_by_path.clear();
         self.type_info_by_module_path.clear();
     }
@@ -138,16 +156,18 @@ impl CompilationAnalysis {
     }
 
     /// Validate inherited receiver arguments in the same authenticated selection the request passes to lowering.
+    /// Validation is the last reader of the source receiver facts, so it takes their ownership from the analysis.
     pub fn validate_receiver_inheritance(
-        &self,
+        &mut self,
         selection: &ReceiverSelection,
         modules: &[ParsedModule],
         published: &[incan_semantics_core::body_ir::BodyIrModule],
         package: Option<&str>,
     ) -> Result<(), CliDiagnosticFailure> {
+        let source_receivers = std::mem::take(&mut self.source_receivers);
         selection.validate(
             modules,
-            &self.source_receivers,
+            &source_receivers,
             |index| self.namespace_bodies.declarations(&modules[index].file_path),
             |index| {
                 let source = &modules[index].file_path;
@@ -523,13 +543,15 @@ impl CompilationSession {
         let mut semantic_snapshots_by_path = BTreeMap::new();
         let mut namespace_bodies = BTreeMap::new();
         let selected = checked.namespace_bodies.into_iter().zip(checked.header_admitted);
-        for ((module, type_info), (namespace_body, header)) in modules.iter().zip(checked.type_infos).zip(selected) {
+        for (index, ((module, type_info), (namespace_body, header))) in
+            modules.iter().zip(&checked.type_infos).zip(selected).enumerate()
+        {
             if collect_semantic_snapshots {
-                let snapshot = build_semantic_module_snapshot_v0(&module.ast, &module.path_segments, &type_info);
+                let snapshot = build_semantic_module_snapshot_v0(&module.ast, &module.path_segments, type_info);
                 semantic_snapshots_by_path.insert(module.file_path.clone(), snapshot);
             }
-            type_info_by_path.insert(module.file_path.clone(), Arc::clone(&type_info));
-            type_info_by_module_path.insert(module.path_segments.clone(), type_info);
+            type_info_by_path.insert(module.file_path.clone(), index);
+            type_info_by_module_path.insert(module.path_segments.clone(), index);
             if let Some(header) = header {
                 namespace_bodies.insert(
                     module.file_path.clone(),
@@ -545,6 +567,7 @@ impl CompilationSession {
             imports,
             source_receivers: checked.source_receivers,
             callable_inputs: checked.callable_inputs,
+            type_infos: checked.type_infos,
             type_info_by_path,
             type_info_by_module_path,
             semantic_snapshots_by_path,

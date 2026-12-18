@@ -246,7 +246,7 @@ impl NamespaceBodies {
             .map(|(module, source_import)| {
                 self.entries
                     .remove(&module.file_path)
-                    .map(|entry| entry.into_planning(&self.records, source_import))
+                    .map(|entry| entry.into_planning(&self.records, source_import.is_some()))
                     .transpose()
             })
             .collect()

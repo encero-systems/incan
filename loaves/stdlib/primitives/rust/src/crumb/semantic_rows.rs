@@ -981,7 +981,7 @@ pub(super) fn parse_key(key: &[u8], record: bool, budget: &mut Budget) -> Result
 }
 
 /// Parse one complete canonical selector spelling N.
-fn parse_type(text: &str, budget: &mut Budget) -> Result<Node, Refused> {
+pub(super) fn parse_type(text: &str, budget: &mut Budget) -> Result<Node, Refused> {
     budget.bytes(text.len().saturating_mul(4))?;
     let mut position = 0;
     let node = type_node(text.as_bytes(), &mut position, budget)?;

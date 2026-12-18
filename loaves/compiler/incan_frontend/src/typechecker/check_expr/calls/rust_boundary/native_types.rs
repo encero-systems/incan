@@ -3,7 +3,9 @@
 use super::{
     CollectionTypeId, Expr, HashMap, ResolvedType, RustFunctionSig, RustItemKind, Span, Spanned, ToTokens, TypeChecker,
 };
+use crate::symbols::source_nominal_argument;
 use incan_lang::lang::types::collections;
+use incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX;
 
 impl TypeChecker {
     /// Project a signature-proven native reference result onto Incan's ordinary borrowed-value surface while the
@@ -40,6 +42,8 @@ impl TypeChecker {
     /// Preserve the ordinary source scalar/collection projection while restoring source owners from structural
     /// native substitution. Rendering an inferred source model to a Rust display must not turn it into a foreign
     /// item; native references and collection views keep the source projection already selected for this call.
+    /// An applied Rust owner keeps checked source arguments when its display names that same owner. A separately
+    /// selected source alias keeps its own path.
     pub(in crate::typechecker::check_expr) fn rust_source_result_type(
         &self,
         native: &ResolvedType,
@@ -47,13 +51,23 @@ impl TypeChecker {
     ) -> ResolvedType {
         match (native, source) {
             (ResolvedType::Named(_) | ResolvedType::TypeVar(_), _) => native.clone(),
-            (ResolvedType::Generic(base, _), ResolvedType::RustPath(_))
+            (ResolvedType::Generic(base, arguments), ResolvedType::RustPath(display))
                 if base == "[]"
                     || self.lookup_semantic_type_info(base).is_some()
                     || matches!(
                         Self::rust_collection_id_from_display_base(base),
                         Some(CollectionTypeId::FrozenList | CollectionTypeId::FrozenDict | CollectionTypeId::FrozenSet)
-                    ) =>
+                    )
+                    || (display
+                        .strip_prefix(base)
+                        .is_some_and(|tail| tail.trim_start().starts_with('<'))
+                        && arguments.iter().any(|argument| {
+                            source_nominal_argument(argument, &|name| {
+                                name.starts_with(NOMINAL_CARRIER_KEY_PREFIX)
+                                    || self.public_library_type_identities.contains_key(name)
+                                    || self.transitive_pub_types.contains_key(name)
+                            })
+                        })) =>
             {
                 native.clone()
             }

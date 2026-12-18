@@ -6,7 +6,7 @@
 //! unsupported effects retain ordinary source checking. A header alone
 //! never authorizes skipping a body check.
 
-use std::collections::BTreeMap;
+use incan_semantics_core::body_ir::NominalLookup;
 
 use incan_semantics_core::stable_identity::{StableDeclarationId, StableDeclarationLocation, StableIdentityProjection};
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
@@ -208,7 +208,7 @@ impl CheckedCallableInterface {
     /// frame name. Nominal leaves use the accepting checker's bindings; an unproven carrier is a cache miss.
     pub fn signature_digest(
         &self,
-        bindings: &BTreeMap<String, CanonicalSymbolId>,
+        bindings: &dyn NominalLookup,
         projection: &StableIdentityProjection,
     ) -> Result<String, LibraryManifestError> {
         self.validate()?;

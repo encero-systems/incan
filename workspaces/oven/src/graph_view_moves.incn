@@ -22,6 +22,7 @@ from compiler_graph_records import (
 from compiler_graph_rows import read_pointer
 from compiler_owner_retirement import OWNER_FAMILIES, retire_stale_readers
 from compiler_plan_values import LOWERING_PROFILE
+from compiler_source_projection import position_only_frame_read
 from pub::incan_platform.error_text import store_result
 
 # Where a request stages each evaluation's read receipt; every evaluation it made has one.
@@ -62,8 +63,8 @@ pub def settle_on_moved_view(
 ) -> Result[MovedView, str]:
     """
     Validate `transaction`, staged against `base`, against the locked `current` view. When every read holds, retire its
-    readers of effective changes, except the readers the transaction writes or kept as `base` named them. Bind the
-    reconciled transaction to the same revision the publisher holds.
+    readers of effective changes. Kept checked outputs remain selected while their stale executable frames are
+    withdrawn. Bind the reconciled transaction to the same revision the publisher holds.
     """
     written = set([write.as_ref().key for write in transaction.writes])
     fresh = fresh_evaluations(transaction)?
@@ -277,7 +278,10 @@ def unvalidated_readers(
     for input in direct:
         mut readers: list[DirectReader] = []
         for reader in input.readers:
-            if reader.profile == CHECKER_PROFILE and reader.output.identity in kept:
+            if (
+                reader.profile == CHECKER_PROFILE and reader.output.identity in kept
+                and not position_only_frame_read(input.input, reader.output)
+            ):
                 value_key = encode_record_key(reader.output)?
                 match store_result(get(base, output_index_key(reader.profile, value_key)?))?:
                     Some(pointer) =>

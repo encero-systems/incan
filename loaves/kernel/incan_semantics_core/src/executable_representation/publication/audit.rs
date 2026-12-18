@@ -5,7 +5,7 @@ use super::{
     CallableParamDefault, CallableTarget, Callee, CanonicalSymbolId, CoverageReason, DictEntry,
     FieldlessEnumVariantTarget, FormatPart, IncanType, MethodTarget, Operand, Pattern, Place, PlaceElem, PlaceRoot,
     PublicationAudit, Rvalue, Statement, StatementKind, SymbolOrigin, TryErrorRouting, binder_belongs_to,
-    declaration_id, generated_value_enum_member_owner, generic_metadata_belongs_to, is_well_formed_source_binding,
+    declaration_id, generic_metadata_belongs_to, is_well_formed_source_binding,
 };
 use crate::{CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, body_ir::ConstructorTarget};
 
@@ -98,7 +98,7 @@ impl<'a> PublicationAudit<'a> {
         module: &'a BodyIrModule,
         library: &'a str,
         eligible: &'a BTreeSet<CanonicalSymbolId>,
-        checked_nominal_types: &'a BTreeMap<String, CanonicalSymbolId>,
+        checked_nominal_types: &'a dyn crate::body_ir::NominalLookup,
     ) -> Self {
         // ---- Declarations: source-owned nominal identities ----
         let mut nominal_types = BTreeMap::new();
@@ -144,7 +144,6 @@ impl<'a> PublicationAudit<'a> {
             eligible,
             nominal_types,
             checked_nominal_types,
-            value_enum_declarations: &module.value_enum_declarations,
             nominal_declarations: &module.nominal_declarations,
             native_types: crate::body_ir::held_rust_items(std::slice::from_ref(module))
                 .into_iter()
@@ -177,13 +176,7 @@ impl<'a> PublicationAudit<'a> {
         match &identity.origin {
             SymbolOrigin::Package { library, .. } => {
                 if library == self.library && !self.eligible.contains(identity) {
-                    if let Some(mut owner) =
-                        generated_value_enum_member_owner(identity, self.value_enum_declarations, self.library)
-                    {
-                        self.identity(&mut owner, true)?;
-                    } else {
-                        return Err(CoverageReason::PrivateDependency);
-                    }
+                    return Err(CoverageReason::PrivateDependency);
                 }
                 if required {
                     self.requirements.insert(identity.clone());
@@ -284,7 +277,7 @@ impl<'a> PublicationAudit<'a> {
     /// select an exact native identity already present in the executable storage inventory.
     pub(super) fn named_type(&mut self, name: &str) -> Result<(), CoverageReason> {
         let local = self.nominal_types.get(name);
-        let checked = self.checked_nominal_types.get(name);
+        let checked = self.checked_nominal_types.binding(name);
         if matches!((local, checked), (Some(local), Some(checked)) if local != checked) {
             return Err(CoverageReason::UnresolvedReference);
         }

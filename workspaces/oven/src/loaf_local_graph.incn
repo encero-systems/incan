@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from std.json import JsonValue
+from clove_units import CloveCompileSelection, select_clove_compiles
 from rust::std::ops import Index
 from rust::std::primitive import usize
 from observation import trace
@@ -235,7 +236,15 @@ pub model LocalDemand:
                             registry.append(request(edge, edge_features, defaults, edge.alias)?)
                             aliases.append(edge.alias)
                 _ => return Err(f"unsupported native local source for {edge.alias}")
+        mut clove: Option[CloveCompileSelection] = None
+        if let Some(facet) = intent.c_facet:
+            target = match self.domain:
+                DependencyDomain.Host => configuration.host_configuration()
+                DependencyDomain.Target => configuration
+            manifest = Path(self.project).joinpath("loaf.toml").0
+            clove = Some(select_clove_compiles(facet, target, manifest)?)
         facet = LocalFacet(
+            clove=clove,
             project=self.project,
             domain=self.domain,
             features=features,
@@ -435,6 +444,7 @@ pub model LocalFacet:
     pub registry: list[JsonValue]
     # The aliases of the active registry edges, in the order of `registry`.
     pub registry_aliases: list[str]
+    pub clove: Option[CloveCompileSelection] = None
     # The Loaf's declared name and version, which name its compiled unit the same way in every checkout.
     pub package: str = ""
     pub version: str = ""

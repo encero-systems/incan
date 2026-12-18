@@ -11,12 +11,14 @@ from std.primitives.locking import LockGuard
 from bakery import bakery, claim, fact_member, find, lookup, prior_size, reached, seal, staging, view, view_directory
 from bakery import selected_library_directory
 from bakery_records import Fact
-from bakery_roots import register_root
+from bakery_roots import lease_unit, register_root
 from files import make_directory
 from observation import trace
 from rust_build import BuiltUnit
 from unit_freshness import fingerprint
 from unit_publication import record_payload, record_path
+from view_directory import view_test_dependencies
+from pub::incan_platform.process_lease import ProcessLease
 
 
 pub def stored_library(unit: BuiltUnit) -> Result[Option[BuiltUnit], str]:
@@ -47,10 +49,12 @@ pub def claim_rust(store: Path, name: str) -> Result[LockGuard, str]:
 
 pub def view_prior_evidence(
     store: Path, name: str, directory: Path, evidence: Path, executable: Option[str] = None,
-) -> Result[None, str]:
+    private_test_view: bool = false,
+) -> Result[Option[ProcessLease], str]:
     """
     Restore the last verified dependency evidence for an empty view. A binary reads only its scan into a private
     location. A Rust library keeps its full view because an analysis-only graph refresh can reuse the native output.
+    Private test views return the prior unit's lease for the caller to hold while it validates or refreshes the view.
     The caller rederives the producer key before any binary can be reused.
     """
     if evidence.is_file():
@@ -58,6 +62,9 @@ pub def view_prior_evidence(
     identity = match lookup(store, name)?:
         None => return Ok(None)
         Some(selected) => selected
+    held = match private_test_view:
+        true => Some(lease_unit(store, identity)?)
+        false => None
     fact = match find(store, identity)?:
         None => return Ok(None)
         Some(selected) => selected
@@ -75,18 +82,20 @@ pub def view_prior_evidence(
             if len(fact.files) != 2 or not program or not scan:
                 return Err(f"bakery {identity[:12]}: invalid binary evidence members for {name}")
             view(store, fact, scan_name, evidence)?
-        None => _ = view_directory(store, fact, directory)?
+        None => place_rust_view(store, fact, directory, private_test_view)?
     trace(f"bakery {identity[:12]}: viewed prior evidence of {name}")
-    return Ok(None)
+    return Ok(held)
 
 
-pub def baked_rust(store: Path, identity: str, directory: Path, project: str, name: str) -> Result[bool, str]:
+pub def baked_rust(
+    store: Path, identity: str, directory: Path, project: str, name: str, private_test_view: bool = false,
+) -> Result[bool, str]:
     """View the baked unit of `identity` into `directory` as `name`'s current result; false when it is not baked."""
     match find(store, identity)?:
         None => return Ok(false)
         Some(fact) =>
             register_root(store, project, name, [identity])?
-            view_directory(store, fact, directory)?
+            place_rust_view(store, fact, directory, private_test_view)?
             return Ok(true)
 
 
@@ -101,6 +110,7 @@ pub def seal_rust(
     evidence: list[Path],
     project: str,
     linked: list[str],
+    private_test_view: bool = false,
 ) -> Result[Fact, str]:
     """
     Bake a completed Rust unit from the outputs rustc left in `directory`, then make `directory` its view.
@@ -118,8 +128,17 @@ pub def seal_rust(
     reaches = reached(store, [Path(artifact).parent().0 for artifact in linked])?
     fact = seal(store, identity, staged, "rust", name, reaches, "rust unit")?
     register_root(store, project, name, [identity])?
-    view_directory(store, fact, directory)?
+    place_rust_view(store, fact, directory, private_test_view)?
     return Ok(fact)
+
+
+def place_rust_view(store: Path, fact: Fact, directory: Path, private_test_view: bool) -> Result[None, str]:
+    """Use read-only bindings only inside the executing verifier's owned scratch."""
+    if private_test_view:
+        _ = view_test_dependencies(store, fact, directory)?
+    else:
+        _ = view_directory(store, fact, directory)?
+    return Ok(None)
 
 
 def clone_into(source: Path, directory: Path) -> Result[None, str]:

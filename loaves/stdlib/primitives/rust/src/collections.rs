@@ -367,42 +367,67 @@ pub fn list_slice<T: Clone>(list: &[T], start: Option<i64>, end: Option<i64>, st
     out
 }
 
-/// Get a dict value by key (Python-style `d[key]`).
-///
-/// Mirrors `HashMap::get` by accepting borrowed probe keys (`&Q`) as long as the stored key type can borrow as `Q`.
-/// This keeps generated lookups ergonomic for `Dict[str, V]`, where source-level string literals and borrowed `str`
-/// probes should work without forcing owned `String` materialization at every index site.
-///
-/// ## Panics
-/// - `KeyError: '{key}' not found in dict` if missing.
+/// Read a dictionary value through the seed compiler's borrowed lookup, using Display for missing keys.
 #[inline]
 pub fn dict_get<'a, K, Q, V>(map: &'a HashMap<K, V>, key: &Q) -> &'a V
 where
     K: Borrow<Q> + Eq + Hash,
     Q: Eq + Hash + Display + ?Sized,
 {
-    match map.get(key) {
-        Some(v) => v,
-        None => raise(key_not_found_in_dict(key)),
-    }
+    dict_get_with_key_text(map, key, ToString::to_string)
 }
 
-/// Get a mutable dict value by key, the place `d[key]` names when a method call, an assignment or a loop changes the
-/// stored value in place.
-///
-/// The probe borrows the way [`dict_get`]'s does.
-///
-/// ## Panics
-/// - `KeyError: '{key}' not found in dict` if missing.
+/// Borrow a dictionary value mutably, using Display for missing keys.
 #[inline]
 pub fn dict_get_mut<'a, K, Q, V>(map: &'a mut HashMap<K, V>, key: &Q) -> &'a mut V
 where
     K: Borrow<Q> + Eq + Hash,
     Q: Eq + Hash + Display + ?Sized,
 {
+    dict_get_mut_with_key_text(map, key, ToString::to_string)
+}
+
+/// Get a dict value by key (Python-style `d[key]`).
+///
+/// Mirrors `HashMap::get` by accepting borrowed probe keys (`&Q`) as long as the stored key type can borrow as `Q`.
+/// This keeps generated lookups ergonomic for `Dict[str, V]`, where source-level string literals and borrowed `str`
+/// probes should work without forcing owned `String` materialization at every index site.
+/// The formatter is called only on a miss, so probing needs only equality and hashing.
+///
+/// ## Panics
+/// - `KeyError: '{key}' not found in dict` if missing.
+#[inline]
+pub fn dict_get_with_key_text<'a, K, Q, V>(map: &'a HashMap<K, V>, key: &Q, key_text: fn(&Q) -> String) -> &'a V
+where
+    K: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
+{
+    match map.get(key) {
+        Some(v) => v,
+        None => raise(key_not_found_in_dict(&key_text(key))),
+    }
+}
+
+/// Get a mutable dict value by key, the place `d[key]` names when a method call, an assignment or a loop changes the
+/// stored value in place.
+///
+/// The probe and missing-key formatter follow [`dict_get_with_key_text`]'s contract.
+///
+/// ## Panics
+/// - `KeyError: '{key}' not found in dict` if missing.
+#[inline]
+pub fn dict_get_mut_with_key_text<'a, K, Q, V>(
+    map: &'a mut HashMap<K, V>,
+    key: &Q,
+    key_text: fn(&Q) -> String,
+) -> &'a mut V
+where
+    K: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
+{
     match map.get_mut(key) {
         Some(v) => v,
-        None => raise(key_not_found_in_dict(key)),
+        None => raise(key_not_found_in_dict(&key_text(key))),
     }
 }
 

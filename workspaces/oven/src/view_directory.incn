@@ -1,6 +1,6 @@
 """Assemble, admit, and repair a Bakery directory view under its filesystem lock."""
 
-from rust::std::fs import OpenOptions, Permissions, copy as copy_file, metadata, rename, set_permissions
+from rust::std::fs import OpenOptions, Permissions, copy as copy_file, metadata, read_link, rename, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::process import id
 from std.encoding.hex import hexlify
@@ -30,14 +30,29 @@ const RECORD_SUFFIX: str = ".oven-unit"
 
 pub def view_directory(store: Path, fact: Fact, destination: Path, prefix: str = "") -> Result[bool, str]:
     """Make a whole-unit or prefix view. Return whether this call replaced the destination."""
+    return publish_directory_view(store, fact, destination, prefix, false)
+
+
+pub def view_test_dependencies(store: Path, fact: Fact, destination: Path) -> Result[bool, str]:
+    """Bind read-only dependencies in verifier-owned scratch, keeping intact views and independent mutable evidence."""
+    canonical = io_result(store.resolve())?
+    return publish_directory_view(canonical, fact, destination, "", true)
+
+
+def publish_directory_view(
+    store: Path, fact: Fact, destination: Path, prefix: str, link_test_inputs: bool,
+) -> Result[bool, str]:
+    """Publish the selected placement under the standard view lock and work observation."""
     clock = begin_work()
     held = write_view_lock(destination)?
-    viewed = view_unit_directory(store, fact, destination, prefix)
+    viewed = view_unit_directory(store, fact, destination, prefix, link_test_inputs)
     record_work(Operation.BakeryView, destination.0, clock)
     return viewed
 
 
-def view_unit_directory(store: Path, fact: Fact, destination: Path, prefix: str = "") -> Result[bool, str]:
+def view_unit_directory(
+    store: Path, fact: Fact, destination: Path, prefix: str = "", link_test_inputs: bool = false,
+) -> Result[bool, str]:
     """
     Make the directory `destination` a view of a whole unit, or of its files below `prefix`.
 
@@ -57,7 +72,7 @@ def view_unit_directory(store: Path, fact: Fact, destination: Path, prefix: str 
         same_identity
         and not destination.is_symlink()
         and destination.is_dir()
-        and all_same(store, files, destination, prefix)
+        and all_same(store, files, destination, prefix, link_test_inputs)
     ):
         return Ok(false)
     # 2. Only the publisher can write the copies before their receipts are bound.
@@ -69,7 +84,13 @@ def view_unit_directory(store: Path, fact: Fact, destination: Path, prefix: str 
     for file in files:
         target = staged.joinpath(relative_to(file.path, prefix))
         make_directory(target.parent())?
-        clone(payload_path(store, file.digest), target, file.program)?
+        source = payload_path(store, file.digest)
+        if link_test_inputs and test_dependency_input(file):
+            if not payload_current(store, file):
+                return Err(f"{source.0}: cannot bind an unverified test dependency")
+            io_result(target.symlink_to(source))?
+        else:
+            clone(source, target, file.program)?
     if prefix == "":
         write_view(staged, ViewSelection(identity=fact.identity))?
     admit_views(files, staged, prefix, Some(destination))?
@@ -99,6 +120,8 @@ def retain_directory_files(files: list[FactFile], staged: Path, prefix: str) -> 
         if is_record(file):
             continue
         path = staged.joinpath(relative_to(file.path, prefix))
+        if path.is_symlink():
+            continue
         if let Some(info) = query_status(path, required=true)?:
             tick = max([info.modified_ns, info.changed_ns])
             if tick > newest:
@@ -197,16 +220,35 @@ def matched_view_stamp(source: Path, view: Path, digest: str, just_published: bo
     return Some(stamp)
 
 
-def all_same(store: Path, files: list[FactFile], view: Path, prefix: str) -> bool:
-    """Whether a directory view still holds an unchanged clone of each of the unit's files."""
+def all_same(store: Path, files: list[FactFile], view: Path, prefix: str, link_test_inputs: bool) -> bool:
+    """Keep verified writable members, and accept verified links only in private test dependency views."""
     for file in files:
         target = view.joinpath(relative_to(file.path, prefix))
+        source = payload_path(store, file.digest)
         if is_record(file):
             if not target.is_file():
                 return false
-        elif not same_file(payload_path(store, file.digest), target, file.digest):
+        elif target.is_symlink():
+            if not link_test_inputs or not test_dependency_input(file):
+                return false
+            match read_link(target.0):
+                Ok(link) =>
+                    if str(link.to_string_lossy().into_owned()) != source.0 or not payload_current(store, file):
+                        return false
+                Err(_) => return false
+        elif not same_file(source, target, file.digest):
             return false
     return true
+
+
+def test_dependency_input(file: FactFile) -> bool:
+    """Select private test dependencies that readers can bind to a sealed archive, graph, or checked body."""
+    return not file.program and (
+        file.path.endswith(".rlib")
+        or file.path.endswith(".incngraph")
+        or file.path.endswith(".incngraph.rustabi")
+        or file.path.endswith(".incnchecked")
+    )
 
 
 pub def restore_recorded_view(artifact: Path) -> Result[bool, str]:

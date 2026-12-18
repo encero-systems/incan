@@ -1,4 +1,4 @@
-# behavior: the modules of a path-dependency Loaf supply traits to @derive by the names their __derives__ lists, declared or imported under another spelling, beside the stdlib json derive (RFC 024)
+# behavior: a dependency Loaf supplies derive bundles and qualified pure Incan or Rust-backed traits (#4435) through aliases of its root and modules (#4443, RFC 024).
 # expect-stdout:
 #   yaml
 #   {"value":1}
@@ -9,14 +9,26 @@
 #   schema
 #   {"value":11}
 #   12
+#   schema
 
 from std.serde import json
+import pub::caselib as root
 import pub::caselib.yaml as yaml
 import pub::caselib.schema as schema
 import pub::caselib.formats as formats
 import pub::caselib.formats as aliases
 import pub::caselib.descriptions as descriptions
 import pub::caselib.relayed_formats as relayed_formats
+
+
+@derive(root)
+model RootBundle:
+    value: int
+
+
+@derive(root.RootLabel)
+model RootMember:
+    value: int
 
 
 @derive(json, yaml)
@@ -26,6 +38,11 @@ model Payload:
 
 @derive(schema)
 model Schematic:
+    value: int
+
+
+@derive(schema.Named)
+model NamedOnly:
     value: int
 
 
@@ -42,6 +59,8 @@ def name[T with schema.Named](value: T) -> str:
 
 
 def main() -> None:
+    assert RootBundle(value=1).root_label() == "root"
+    assert RootMember(value=1).root_label() == "root"
     println(encode_yaml(Payload(value=1)))
     println(encode_json(Payload(value=1)))
     println(name(Schematic(value=1)))
@@ -55,6 +74,7 @@ def main() -> None:
     match relayed_formats.restore[Relayed]('{"value":12}'):
         Ok(value) => println(value.value)
         Err(error) => println(error)
+    println(name(NamedOnly(value=1)))
 
 
 @derive(formats)

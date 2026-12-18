@@ -16,6 +16,7 @@ from request_environment import get_or
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.error_text import io_result
+from exit_status import waited_status
 
 pub const TARGET_SELECTION: str = "INCAN_TARGET"
 pub const TOOLCHAIN_HOST_SELECTION: str = "INCAN_TOOLCHAIN_HOST"
@@ -185,9 +186,7 @@ pub def run_for_target(request: TargetRequest) -> Result[i32, str]:
     else:
         child.env(TARGET_SELECTION, request.triple)
     status = child.status().map_err((error) => f"cannot run the {request.triple} build: {error}")?
-    match status.code():
-        Some(code) => return Ok(code)
-        None => return Ok(1)
+    return Ok(waited_status(status, request.arguments[1], f"the {request.triple} {request.arguments[1]}"))
 
 
 pub def baked_selection(context: str, version: str, host_domain: bool) -> str:

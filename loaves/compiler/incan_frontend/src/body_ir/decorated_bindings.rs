@@ -383,7 +383,8 @@ fn initializer(
     body.block = bir::Block {
         scope,
         stmts: statements,
-    };
+    }
+    .into();
     body.callable_representation = Some(bir::CallableRepresentation {
         function_pointer_locals: builder.function_pointer_locals,
         closure_holding_locals: Vec::new(),
@@ -576,7 +577,7 @@ fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option
     };
     let argument_values = forwarded_arguments(&body);
     let stmts = wrapper_statements(&body, callable, result, global, argument_values);
-    body.block = bir::Block { scope, stmts };
+    body.block = bir::Block { scope, stmts }.into();
     body.callable_representation = Some(bir::CallableRepresentation {
         function_pointer_locals: vec![callable],
         closure_holding_locals: Vec::new(),

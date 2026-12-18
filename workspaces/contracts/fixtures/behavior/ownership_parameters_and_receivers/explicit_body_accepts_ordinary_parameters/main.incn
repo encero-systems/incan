@@ -1,4 +1,4 @@
-# behavior: 10 former ownership parameters and receivers cases run in order, each program from its own module: explicit_body_accepts_ordinary_parameters, explicit_body_accepts_owned_call_results, explicit_body_accepts_set_construction, explicit_body_accepts_static_calls, explicit_carried_views_bind_locals, explicit_carried_views_bound_carrier, explicit_carried_views_bound_carrier_try, explicit_carried_views_branches_and_loops, explicit_carried_views_discarded, explicit_carried_views_error_payload
+# behavior: explicit input bodies accept local views after calls on independent owned temporaries (#4437)
 # expect-stdout:
 #  2
 #  2

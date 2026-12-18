@@ -217,6 +217,7 @@ fn inputs(corpus: &Corpus, step: &Step, directories: &StepDirectories) -> Result
         overflow_checks: step.overflow_checks,
         scalar_products,
         scalar_bodies: step.scalar_bodies.clone(),
+        linked_native_crates: Default::default(),
         member_owners: Default::default(),
         linked_static_exports: Default::default(),
         record_report: step

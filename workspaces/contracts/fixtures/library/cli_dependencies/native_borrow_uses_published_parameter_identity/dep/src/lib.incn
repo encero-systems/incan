@@ -1,0 +1,2 @@
+pub model Entry:
+    pub name: str

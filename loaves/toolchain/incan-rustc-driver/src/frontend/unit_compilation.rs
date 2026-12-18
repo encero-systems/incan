@@ -8,6 +8,7 @@ use super::{
     prepare_loaf_publication, prepare_native_executable_surface, publication_sources, publish_native_unions,
     reached_names, report_uncovered_declarations,
 };
+use incan_driver::loaf_publication::{LoafPublicationStage, PreparedLoafPublication};
 
 /// Compile one unit with the invocation's immutable-input retention policy; source checking and native execution
 /// remain fresh for both short-lived and resident callers. A leading `--certify PATH` option names where a refusal
@@ -77,11 +78,17 @@ struct CheckedUnit<'a> {
 /// A unit's lowered plan, with the executable surface and native unions its library publication needs.
 struct LoweredUnit {
     plan: crate::plan::Plan,
-    surface: Option<PreparedSurface>,
+    surface: Option<StagedLibrarySurface>,
     published_unions: Vec<NativeUnionDeclaration>,
     tests: serde_json::Value,
     plan_admissions: PlanAdmissions,
     runtime_records: RuntimePlanRecords,
+}
+
+/// The encoded library surface and its privately staged checked implementations.
+struct StagedLibrarySurface {
+    surface: PreparedSurface,
+    stage: LoafPublicationStage,
 }
 
 /// Native inputs and the small execution state needed after checked source and record publication finish.
@@ -218,27 +225,36 @@ impl CheckedUnit<'_> {
             &mut runtime_records,
             &mut plan_admissions,
             &self.dependencies.graph_body_records,
+            &self.dependencies.externs,
         )?;
-        let surface = fragments
-            .zip(program.manifest.as_ref())
-            .map(|(surface, manifest)| {
-                let sources = publication_sources(program, &self.project_root);
-                let native_export = |identity: &CanonicalSymbolId| {
-                    let name = incan_semantics_core::encode_incan_symbol_identity(identity);
-                    plan.exports.iter().any(|export| export.name == name)
-                };
-                let surface = surface
-                    .encode(manifest, true, native_export, &sources, &program.modules[program.own..])
-                    .map_err(|error| error.to_string())?;
-                report_uncovered_declarations(manifest, &surface, &sources);
-                Ok::<_, String>(surface)
-            })
-            .transpose()?;
-        // The compiled Loaf surface publishes checked implementation bodies from the authored modules.
+        let surface = if let (Some(surface), Some(manifest)) = (fragments, program.manifest.as_ref()) {
+            // The Plan has consumed the provider modules. The archive reads only authored implementations.
+            let authored = std::mem::take(&mut program.modules).split_off(program.own);
+            let sources = publication_sources(
+                &authored,
+                &program.files[program.own..],
+                &program.sources[program.own..],
+                &self.project_root,
+            );
+            let native_export = |identity: &CanonicalSymbolId| {
+                let name = incan_semantics_core::encode_incan_symbol_identity(identity);
+                plan.exports.iter().any(|export| export.name == name)
+            };
+            let directory = self.output.parent().ok_or("library output has no directory")?;
+            let mut stage = LoafPublicationStage::new(directory).map_err(|error| error.to_string())?;
+            let surface = stage
+                .encode_checked_archive(&manifest.name, |archive| {
+                    surface.encode(manifest, true, native_export, &sources, &authored, archive)
+                })
+                .map_err(|error| error.to_string())?;
+            report_uncovered_declarations(manifest, &surface, &sources);
+            Some(StagedLibrarySurface { surface, stage })
+        } else {
+            None
+        };
         if program.manifest.is_some() {
-            checked_program::return_retained_namespaces(program, &self.dependencies.graph_body_records);
+            // Library attempts publish their bodies to the Loaf archive and keep no resident namespace bodies.
             self.dependencies.graph_body_records.settle_namespace_retention();
-            drop(std::mem::take(&mut program.modules));
             incan_platform_clock::release_free_heap();
         }
         self.timing.mark("plan_lowered");
@@ -270,6 +286,8 @@ impl CheckedUnit<'_> {
             runtime_records,
         } = lowered;
         let dependencies = self.dependencies;
+        drop(dependencies.graph_body_records);
+        drop(dependencies.namespace_pages);
         let native_inputs = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::prepare_native_inputs",
         )
@@ -283,13 +301,16 @@ impl CheckedUnit<'_> {
             &reached_names(&self.program),
             &dependencies.anchors,
         )?;
+        drop(self.loaves);
+        let body_evaluations = self.program.body_evaluations;
+        let captured_texts = checked_program::take_captured_texts(&mut self.program);
         let closure = |manifest: &LibraryManifest| LoafNativeClosure {
             externs: native_externs.clone(),
             search: std::mem::take(&mut self.published_search),
             macro_externs: macro_externs(manifest, &dependencies.externs, &self.loaf_links),
         };
         let publication = library_publication(
-            &mut self.program,
+            self.program,
             published_unions,
             self.output,
             surface,
@@ -302,15 +323,15 @@ impl CheckedUnit<'_> {
             target: "incan::invocation", "incan_rustc_driver::release_planning_context",
         )
         .entered();
-        let body_evaluations = self.program.body_evaluations;
-        let captured_texts = checked_program::take_captured_texts(&mut self.program);
-        drop(self.program);
-        drop(dependencies.graph_body_records);
-        drop(dependencies.namespace_pages);
         // Native compilation consumes the Plan and the selected libraries. Keep the generation-guarded path views
         // for the next edit, but retire this request's decoded installed groups before the footprint decision.
         incan_frontend::loaf_index::settle_retained_loaves(true);
-        // Return freed frontend pages before allocating publication buffers or checking the native handoff limit.
+        // Stage publication before rustc starts. Native compilation consumes its plan while the encoded Loaf
+        // members wait on disk for native success.
+        let publication = publication
+            .map(|(stage, publication)| stage.finish(publication))
+            .transpose()?;
+        // Return frontend and publication buffers before checking the native handoff limit.
         incan_platform_clock::release_free_heap();
         self.timing.mark("frontend_heap_released");
         drop(release);
@@ -458,37 +479,33 @@ impl incan_lowering::PlanDependencySource for PlanDependencies {
 }
 
 /// A library unit's prepared Loaf publication beside its output: its manifest with the published native unions, its
-/// native closure, executable surface and install record. Other units publish nothing.
+/// native closure, executable surface and install record. Drop the checked program before constructing the
+/// publication records. Other units publish nothing.
 fn library_publication(
-    program: &mut CheckedProgram,
+    mut program: CheckedProgram,
     published_unions: Vec<NativeUnionDeclaration>,
     output: &Path,
-    surface: Option<PreparedSurface>,
+    surface: Option<StagedLibrarySurface>,
     anchors: &NativeAnchors,
     closure: impl FnOnce(&LibraryManifest) -> LoafNativeClosure,
-) -> Result<Option<(PathBuf, incan_driver::loaf_publication::PreparedLoafPublication)>, String> {
+) -> Result<Option<(LoafPublicationStage, PreparedLoafPublication)>, String> {
     let Some(mut manifest) = program.manifest.take() else {
         return Ok(None);
     };
     publish_native_unions(&mut manifest, published_unions).map_err(|error| error.to_string())?;
-    let directory = output.parent().ok_or("library output has no directory")?.to_path_buf();
+    let directory = output.parent().ok_or("library output has no directory")?;
     let closure = closure(&manifest);
     let loaves = std::mem::take(&mut program.dependencies.loaves);
+    let graph = program.graph.take();
+    drop(program);
     let mut checker = incan_frontend::typechecker::TypeChecker::new();
     checker.set_loaves(Arc::clone(&loaves));
     let install = checker.loaf_install_record(&manifest.name, &manifest);
     drop(checker);
     loaves.validate_demands().map_err(|error| error.to_string())?;
     drop(loaves);
-    let prepared = prepare_loaf_publication(
-        &directory,
-        manifest,
-        surface.ok_or("library plan has no prepared executable surface")?,
-        &closure,
-        anchors,
-        program.graph.as_deref(),
-        Some(&install),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(Some((directory, prepared)))
+    let StagedLibrarySurface { surface, stage } = surface.ok_or("library plan has no prepared executable surface")?;
+    let prepared = prepare_loaf_publication(directory, manifest, surface, &closure, anchors, graph, Some(&install))
+        .map_err(|error| error.to_string())?;
+    Ok(Some((stage, prepared)))
 }

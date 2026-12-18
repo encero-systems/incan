@@ -17,8 +17,7 @@ use crate::checked_values::{scalar_operand, target_read};
 use crate::closure_lifting::synthesize;
 use crate::closures::callable_copy_type;
 use crate::collections::{
-    begin_collection, collection_arguments, collection_name, collection_reference, finish_collection,
-    insert_collection, is_collection, is_owned_collection, owned_runtime_operand,
+    begin_collection, collection_arguments, finish_collection, insert_collection, is_collection, is_owned_collection,
 };
 use crate::computed_statics::{
     guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static, linked_static,
@@ -37,7 +36,7 @@ use crate::hashed_collections::dictionary_value_read;
 use crate::layout_types::{mutable_receiver_type, native_source_type, shared_receiver_type};
 use crate::list_methods::set_list_element;
 use crate::list_values::{list_assignment, list_base_place, list_index_operand, projected_element_read, value_operand};
-use crate::lists::{is_owned_list, list_element};
+use crate::lists::list_element;
 use crate::lowering::Inventories;
 use crate::matches::read_generic_decorator;
 use crate::models::{field_path, model_type};
@@ -46,7 +45,10 @@ use crate::options::none_operand;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::statements::is_nominal_type;
-use crate::static_guards::{FieldCopy, field_copier, field_copy, guarded_dictionary_static, guarded_insert};
+use crate::static_guards::{
+    FieldCopy, GuardedCollection, GuardedOperation, field_copier, field_copy, guarded_collection_call,
+    guarded_dictionary_static, guarded_insert,
+};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::type_parameters::merge_instance_requests;
 
@@ -120,7 +122,7 @@ pub fn lower_computed_statics(
                 )?;
                 cells.push(cell);
             }
-            StaticInitializer::List(_) | StaticInitializer::Dict(_) => {
+            StaticInitializer::List(_) | StaticInitializer::Dict(_) | StaticInitializer::Set(_) => {
                 let owner = static_owner(declaration);
                 let mut file = "";
                 for (index, candidate) in owners.iter().enumerate() {
@@ -282,7 +284,10 @@ fn lower_literal_static(
 
 /// Whether a loaded static value owns resources its frame must drop, rather than being a plain copy.
 pub fn snapshot_owns(ty: &PlanType) -> bool {
-    if numeric_carrier(ty) || matches!(ty, PlanType::Bool | PlanType::Unit) || frozen_observation_type(ty) {
+    if numeric_carrier(ty)
+        || matches!(ty, PlanType::Bool | PlanType::Unit | PlanType::Decimal)
+        || frozen_observation_type(ty)
+    {
         return false;
     }
     !callable_copy_type(ty)
@@ -487,18 +492,9 @@ fn guarded_field(
     Ok(Some((output, owned)))
 }
 
-/// One synthesized StaticMethod accessor: its name, borrowed receiver, result and the call it makes.
-struct StaticReader {
-    name: String,
-    receiver: PlanType,
-    result: PlanType,
-    callee: CalleeKind,
-}
-
 /// Clone the one value a key selects in a guarded dictionary, without copying the dictionary.
 ///
-/// The key is evaluated before its accessor takes the shared storage guard, and only the selected value is cloned
-/// under it. Text, numeric and boolean keys are read this way; any other key keeps the snapshot read and its refusals.
+/// Evaluate the key before the accessor takes the shared guard. Only the selected value is cloned under the guard.
 fn read_guarded_dictionary_entry(
     builder: &mut Builder,
     value: &SourcePlace,
@@ -509,94 +505,32 @@ fn read_guarded_dictionary_entry(
     if !matches!(owner, PlanType::Dict(..)) {
         return Ok(None);
     }
-    let types = collection_arguments(owner);
-    if types.len() != 2 {
-        return Ok(None);
-    }
-    if types[0] != PlanType::String && types[0] != PlanType::Bool && !numeric_carrier(&types[0]) {
-        return Ok(None);
-    }
     let Some(PlaceElem::Index(index)) = value.projection.first() else {
         return Ok(None);
     };
+    let [key_type, result]: [PlanType; 2] = collection_arguments(owner)
+        .try_into()
+        .map_err(|_| "invalid static dictionary key and value layout")?;
     if is_computed_static(&builder.program.statics[slot]) {
         let owner_module = static_owner(&builder.program.statics[slot]);
         initialize_module_statics(builder, &owner_module, span);
     }
     let key = value_operand(builder, index, span)?;
-    let Some(admitted) = owned_runtime_operand(builder, key, &types[0], span)? else {
-        return Err("unsupported Body IR collection runtime argument coercion".into());
+    let output = temporary(builder, result.clone(), span);
+    let receiver = GuardedCollection::at_root(slot, owner.clone());
+    let nominal = is_nominal_type(&result);
+    let request = GuardedOperation {
+        operation: "get",
+        parameters: vec![key_type],
+        result,
+        operands: vec![key],
     };
-    let reference = collection_reference(owner, false);
-    let path = format!("incan_native_runtime::{}", collection_name(owner, "get")?);
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: types.clone(),
-        parameters: vec![reference.clone(), types[0].clone()],
-        return_type: types[1].clone(),
-        span: span.clone(),
-    });
-    let name = format!(
-        "{}__incan_static_entry_{slot}_{}",
-        builder.name,
-        builder.synthesized.len()
-    );
-    let reader = StaticReader {
-        name: name.clone(),
-        receiver: reference,
-        result: types[1].clone(),
-        callee: CalleeKind::Instantiated(path, types.clone()),
-    };
-    builder.synthesized.push(static_entry_reader(reader, &types[0], span));
-    let output = temporary(builder, types[1].clone(), span);
-    let callee = guarded_static_call(builder, slot, name, false)?;
-    terminate_call(builder, callee, vec![admitted], output.clone(), span);
-    // The cloned value is a new owner, as the value a snapshot's lookup clones is.
-    let entry = &types[1];
-    if *entry == PlanType::String || is_owned_collection(entry) || is_nominal_type(entry) || is_owned_list(entry) {
+    guarded_collection_call(builder, &receiver, request, output.clone(), span)?;
+    // Guarded method callers account for nominal results themselves. An index read owns the selected nominal copy.
+    if nominal {
         builder.owned.push(output.local);
     }
     Ok(Some(output))
-}
-
-/// Look one key up in the borrowed dictionary while the enclosing StaticMethod accessor keeps its guard alive.
-fn static_entry_reader(reader: StaticReader, key: &PlanType, span: &SourceSpan) -> Function {
-    let invocation = TerminatorKind::Call(
-        Callee {
-            kind: reader.callee,
-            span: span.clone(),
-        },
-        vec![
-            read_place(plan_place(1, span), false, span),
-            read_place(plan_place(2, span), snapshot_owns(key), span),
-        ],
-        plan_place(0, span),
-        1,
-        Unwind::Continue,
-    );
-    let local = |ty: &PlanType| Local {
-        ty: ty.clone(),
-        span: span.clone(),
-    };
-    let parameter = |name: &str, ty: &PlanType| Parameter {
-        name: name.into(),
-        ty: ty.clone(),
-        span: span.clone(),
-    };
-    Function::new(
-        reader.name,
-        vec![
-            parameter("__incan_receiver", &reader.receiver),
-            parameter("__incan_key", key),
-        ],
-        reader.result.clone(),
-        vec![local(&reader.result), local(&reader.receiver), local(key)],
-        vec![
-            plan_block(Vec::new(), invocation, span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    )
 }
 
 /// Load a guarded snapshot; only computed storage enters module initialization before the load.
@@ -1164,7 +1098,7 @@ fn write_static_entry(
     let key = element_operand(builder, index, &types[0], span)?;
     // A dictionary static's own cell takes the one entry under its exclusive guard, so nothing else is copied.
     if let Some((slot, ty)) = guarded_dictionary_static(builder, global)? {
-        return guarded_insert(builder, slot, &ty, key, argument, span);
+        return guarded_insert(builder, slot, &ty, vec![key, argument], span);
     }
     let receiver = list_base_place(builder, destination, span)?;
     insert_collection(builder, &receiver, vec![key, argument], span)?;

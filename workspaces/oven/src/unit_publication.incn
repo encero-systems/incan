@@ -8,7 +8,7 @@ from json_fields import array_value, required_text, string_value
 from std.json import JsonValue
 from observation import Observation, file_digest, matches_recorded_digest, observe, verify_watched_payload
 from publication import publish, publish_binary
-from pub::internal_models.unit_admission import encode_unit_admission, decode_unit_admission
+from pub::internal_models_bindings.unit_admission import encode_unit_admission, decode_unit_admission
 from home_paths import home
 from payload_types import PayloadAdmission
 from frozen_inputs import payload as frozen_payload
@@ -67,7 +67,7 @@ pub def verified_payload(path: Path) -> Result[PayloadAdmission, str]:
     if let Some(proof) = frozen_payload(path)?:
         return Ok(proof)
     location = available_record(path)?
-    record = match read_evidence(location, path):
+    mut record = match read_evidence(location, path):
         Ok(value) => value
         Err(reason) =>
             if not location.is_file():
@@ -75,20 +75,20 @@ pub def verified_payload(path: Path) -> Result[PayloadAdmission, str]:
             return Err(reason)
     if admitted_registry_identity(path)? == Some(record.identity):
         return Ok(record)
-    if let Some(proof) = current_payload(path, record)?:
-        return Ok(proof)
+    if refresh_payload(path, record)?:
+        return Ok(record)
     return Err(f"{path.0}: published payload changed; admission is required")
 
 
-def current_payload(path: Path, mut proof: PayloadAdmission) -> Result[Option[PayloadAdmission], str]:
-    """Rebind an earlier loose receipt only after checking its digest against the current stable file."""
+def refresh_payload(path: Path, mut proof: PayloadAdmission) -> Result[bool, str]:
+    """Rebind the caller's receipt when its digest still covers the current stable file."""
     current = observe(path)?.stamp
     if not matches_recorded_digest(path, proof.observation, current, proof.payload)?:
-        return Ok(None)
+        return Ok(false)
     if current != proof.observation:
         proof.observation = current
         write_imported(path, proof)?
-    return Ok(Some(proof))
+    return Ok(true)
 
 
 pub def relocate_payload(path: Path, admission: PayloadAdmission) -> Result[None, str]:
@@ -162,6 +162,22 @@ pub def record_verified_payload(
     )
 
 
+pub def record_imported_payload(
+    path: Path, identity: str, payload: str, observation: str, provenance: list[str],
+) -> Result[None, str]:
+    """Keep a verified native relocation in the requesting home, preserving transported source origins."""
+    if observe(path)?.stamp != observation:
+        return Err(f"{path.0}: verified payload changed before admission")
+    verify_watched_payload(path, observation)
+    mut proof = PayloadAdmission(identity=identity, payload=payload, observation=observation, provenance=provenance)
+    if record_path(path).is_file():
+        transported = read_evidence(record_path(path), path)?
+        if transported.identity == identity and transported.payload == payload:
+            proof.provenance = transported.provenance
+            proof.facts = transported.facts
+    return write_imported(path, proof)
+
+
 pub def source_origins(path: Path) -> Result[list[str], str]:
     """Read a payload's original source provenance for relocating its retained dependency evidence."""
     if not record_path(path).is_file():
@@ -183,7 +199,8 @@ pub def published_identity(path: Path) -> Result[str, str]:
         if let Some(entry) = admitted_registry_identity(path)?:
             return Ok(entry)
         return Err(missing_producer(path))
-    if let Some(proof) = current_payload(path, read_evidence(record, path)?)?:
+    mut proof = read_evidence(record, path)?
+    if refresh_payload(path, proof)?:
         return accepted_identity(proof)
     return Err(f"{path.0}: published payload changed; admission is required")
 
@@ -454,7 +471,8 @@ pub def published_facts(path: Path) -> Result[Option[str], str]:
     record = available_record(path)?
     if not record.is_file():
         return Ok(None)
-    if let Some(proof) = current_payload(path, read_evidence(record, path)?)?:
+    mut proof = read_evidence(record, path)?
+    if refresh_payload(path, proof)?:
         if proof.facts != "":
             return Ok(Some(proof.facts))
     return Ok(None)

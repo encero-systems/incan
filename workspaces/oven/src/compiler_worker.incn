@@ -28,12 +28,13 @@ from pub::incan_worker_host.record_protocol import (
     record_frame,
 )
 from observation import trace, trace_boundary
-from core_process import issuing_oven, resident_directory, set_environment, status_code, wait_for_command
+from core_process import issuing_oven, resident_directory, set_environment, wait_for_command
+from exit_status import status_code
 from resident_endpoints import Endpoint, bindable, prepare_directory, record_socket, socket_prefix, worker_record
 from decimal_text import digits_only
 from toolchain import Toolchain
 from request_directory import working_directory
-from request_environment import environment_value, seed_driver_selected, temporary_root
+from request_environment import environment_value, temporary_root
 from unit_freshness import compiler_fingerprint, fingerprint
 from driver_command import driver_command
 from compiler_plan_values import canonical_digest
@@ -382,10 +383,6 @@ def connection_for(toolchain: Toolchain) -> Result[tuple[Connection, str, FileLo
     2. Prefer a listening idle worker in any existing slot, independent of this command's jobs limit.
     3. Open an unclaimed slot when they are all busy. The home memory budget handles admission.
     """
-    # The 0.6.0-dev.14 seed's driver reads no activation header, so while a release still selects it, compilations
-    # take the cold path. From dev.16 on, once the dev.15 bundle is the seed, its driver serves them here.
-    if seed_driver_selected():
-        return Err("the release's seed driver reads no activation header")
     # 1. Keep all sockets under the same prefix so shutdown finds the whole home's pool.
     environment = compiler_launch_environment(toolchain)?
     generation = launch_generation(toolchain, compiler_fingerprint(toolchain)?, environment)?

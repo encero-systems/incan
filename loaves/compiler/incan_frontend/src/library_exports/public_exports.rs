@@ -1,5 +1,7 @@
 //! Collection of checked public exports, ownership contracts, export identities, and import and alias exports.
 
+use std::sync::Arc;
+
 use super::{
     AliasDecl, CanonicalSymbolId, CheckedAliasExport, CheckedExportIdentity, CheckedExportKind, CheckedFunctionExport,
     CheckedNamedExport, Declaration, DefaultPathContext, ImportDecl, ImportItem, ImportKind, Program, ResolvedType,
@@ -54,9 +56,9 @@ pub fn collect_checked_public_exports(program: &Program, checker: &TypeChecker) 
         exports.extend(declaration_exports(decl, checker));
     }
 
-    let type_origins = checker.checked_nominal_type_origins();
+    let type_origins = Arc::new(checker.checked_nominal_type_origins());
     for export in &mut exports {
-        export.identity.type_origins.clone_from(&type_origins);
+        export.identity.type_origins = Arc::clone(&type_origins);
         export.identity.source_signature = export
             .identity
             .canonical
@@ -270,7 +272,10 @@ pub(super) fn checked_alias_exports(alias: &AliasDecl, checker: &TypeChecker) ->
     let projected_function = checked_projected_function_export(&alias.name, &symbol.kind);
     let projected_type = match &symbol.kind {
         SymbolKind::Type(_) => Some(ResolvedType::Named(alias.name.clone())),
-        SymbolKind::Trait(_) => identity.canonical.clone().map(ResolvedType::Trait),
+        SymbolKind::Trait(_) => identity
+            .canonical
+            .clone()
+            .map(|identity| ResolvedType::Trait(identity.into())),
         _ => None,
     };
     vec![CheckedNamedExport {
@@ -375,7 +380,10 @@ pub(super) fn checked_import_export_from_symbol_kind(
     }
     let projected_function = symbol_kind.and_then(|kind| checked_projected_function_export(&exported_name, kind));
     let projected_type = match symbol_kind {
-        Some(SymbolKind::Trait(_)) => identity.canonical.clone().map(ResolvedType::Trait),
+        Some(SymbolKind::Trait(_)) => identity
+            .canonical
+            .clone()
+            .map(|identity| ResolvedType::Trait(identity.into())),
         _ => checker
             .checked_nominal_type_origins()
             .contains_key(&exported_name)

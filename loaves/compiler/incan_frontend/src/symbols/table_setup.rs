@@ -2,9 +2,10 @@
 
 use super::{
     BuiltinFnId, CallableParam, CanonicalSymbolId, CollectionTypeId, FunctionInfo, HashMap, HashSet, InventoryRevision,
-    ParamKind, ResolvedType, Scope, ScopeKind, Span, Symbol, SymbolId, SymbolKind, SymbolOrigin, SymbolTable, TraitId,
-    TraitInfo, TypeInfo, UNION_TYPE_NAME, VariantInfo, builtins, canonical_builtin_function_identity, collections,
-    constructors, conventions, numerics, stringlike, surface_types, traits,
+    ParamKind, ResolvedType, Scope, ScopeKind, SemanticSourceTargetKind, Span, Symbol, SymbolId, SymbolKind,
+    SymbolOrigin, SymbolTable, TraitId, TraitInfo, TypeInfo, UNION_TYPE_NAME, VariantInfo, builtins,
+    canonical_builtin_function_identity, collections, constructors, conventions, numerics, stringlike, surface_types,
+    traits,
 };
 
 impl SymbolTable {
@@ -73,6 +74,18 @@ impl SymbolTable {
     /// absence as "unproven" and fail closed rather than reconstruct an identity from the symbol's spelling.
     pub fn identity_of(&self, id: SymbolId) -> Option<&CanonicalSymbolId> {
         self.identities.get(&id)
+    }
+
+    /// Whether this symbol is the generic binder selected by lexical lookup.
+    pub(crate) fn is_generic_binder(&self, id: SymbolId) -> bool {
+        self.identity_of(id)
+            .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::GenericBinder)
+    }
+
+    /// Whether a selected binder belongs to a collected signature rather than the rigid declaration body.
+    pub(super) fn is_signature_binder(&self, id: SymbolId) -> bool {
+        self.get(id)
+            .is_some_and(|symbol| self.scopes[symbol.scope].signature_binders)
     }
 
     /// Return the canonical root identity for one builtin function registry entry.

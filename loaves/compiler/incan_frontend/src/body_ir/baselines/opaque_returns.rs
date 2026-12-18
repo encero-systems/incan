@@ -1,5 +1,7 @@
 //! Retain the concrete ABI of local opaque trait returns without changing legacy typecheck facts.
 
+use std::sync::Arc;
+
 use super::{CanonicalSymbolId, IncanType, ResolvedType, SemanticSourceTargetKind, TypeCheckInfo, bir};
 
 /// One source function whose checked trait contract has a single proven nominal carrier.
@@ -34,7 +36,7 @@ pub(super) fn retain(module: &mut bir::BodyIrModule, carriers: &[Carrier]) {
         {
             body.return_type = selected.concrete.clone();
         }
-        retain_call_results(&mut body.block, &mut body.locals, carriers);
+        retain_call_results(Arc::make_mut(&mut body.block), &mut body.locals, carriers);
     }
 }
 

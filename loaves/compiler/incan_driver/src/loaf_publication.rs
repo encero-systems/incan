@@ -5,10 +5,11 @@
 //! [`crate::session::CompilationSession::analyze_unit`] visits it; nothing here checks again.
 
 mod exports;
+mod staged;
 pub(crate) mod vocab;
 
 use incan_loaf_names::artifact_stem;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,7 +30,7 @@ use incan_frontend::ast::{Declaration, ImportKind, Visibility};
 use incan_frontend::contract_metadata::{CanonicalModelBundle, ContractMetadataPackage};
 use incan_frontend::diagnostics;
 use incan_frontend::library_exports::{
-    CheckedNamedExport, checked_exports_by_name, collect_checked_made_private_types, collect_checked_public_exports,
+    CheckedNamedExport, collect_checked_made_private_types, collect_checked_public_exports,
 };
 use incan_frontend::library_manifest::fact_set::FACT_SET_EXTENSION;
 use incan_frontend::library_manifest::install_record::LoafInstallRecord;
@@ -42,7 +43,8 @@ use incan_frontend::loaf_index::{LoafNativeClosure, NativeAnchors};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::registry_metadata::{
     CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, CheckedRegistryMetadataModule, CheckedRegistryMetadataPackage,
-    CheckedRegistryPackageIdentity, collect_checked_registry_metadata, materialize_registry_reexport_projections,
+    CheckedRegistryPackageIdentity, LIBRARY_REGISTRY_ENTRY_MODULE, collect_checked_registry_metadata,
+    materialize_registry_reexport_projections,
 };
 use incan_frontend::rust_abi_cache::NativeDeclaration;
 use incan_frontend::typechecker::{TypeCheckInfo, TypeChecker};
@@ -54,13 +56,9 @@ use incan_semantics_core::executable_representation::{
     prepare_surface_fragments,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
+pub use staged::{LoafPublicationStage, StagedLoafPublication};
 
-/// Encoded Loaf artifacts retained across native compilation without retaining checked modules or Body IR.
-///
-/// Writing remains a separate operation so a failed native compilation cannot publish a partial library. The
-/// manifest is written last, preserving its role as the completeness marker for the sibling artifact set. It
-/// serializes, so a fresh rustc process can publish it once native compilation succeeds there.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// Encoded Loaf artifacts, ready for immediate writing or private staging before native compilation.
 pub struct PreparedLoafPublication {
     name: String,
     surface: Vec<u8>,
@@ -77,41 +75,50 @@ pub struct PreparedLoafPublication {
 impl PreparedLoafPublication {
     /// Publish the prepared artifact set beside a successfully compiled rlib, with the manifest written last.
     pub fn write(self, dir: &Path) -> CliResult<()> {
-        let write = |file: String, bytes: &[u8]| {
-            let path = dir.join(file);
-            fs::write(&path, bytes)
-                .map_err(|error| CliError::failure(format!("cannot write {}: {error}", path.display())))
-        };
-        write(format!("{}.incnbody", artifact_stem(&self.name)), &self.surface)?;
-        let archive = format!(
-            "{}.{}",
-            artifact_stem(&self.name),
-            incan_frontend::loaf_index::CHECKED_BODY_ARCHIVE_EXTENSION
-        );
-        if !self.checked_bodies.is_empty() {
-            write(archive, &self.checked_bodies)?;
-        } else {
-            let path = dir.join(archive);
-            if path.exists() {
-                fs::remove_file(&path)
-                    .map_err(|error| CliError::failure(format!("cannot withdraw {}: {error}", path.display())))?;
+        for (name, contents) in self.members() {
+            let path = dir.join(name);
+            match contents {
+                Some(bytes) => write_member(&path, &bytes)?,
+                None => withdraw_member(&path)?,
             }
         }
-        let graph_path = dir.join(format!("{}.incngraph", artifact_stem(&self.name)));
-        if let Some(graph) = self.graph {
-            fs::write(&graph_path, graph)
-                .map_err(|error| CliError::failure(format!("cannot write {}: {error}", graph_path.display())))?;
-        } else if graph_path.exists() {
-            fs::remove_file(&graph_path)
-                .map_err(|error| CliError::failure(format!("cannot withdraw {}: {error}", graph_path.display())))?;
-        }
-        write(format!("{}.native.json", artifact_stem(&self.name)), &self.closure)?;
-        write(
-            format!("{}.{FACT_SET_EXTENSION}", artifact_stem(&self.name)),
-            &self.fact_set,
-        )?;
-        write(format!("{}.incnfacts", artifact_stem(&self.name)), &self.facts)?;
-        write(format!("{}.incnlib", artifact_stem(&self.name)), &self.manifest)
+        Ok(())
+    }
+
+    /// Move each encoded member in publication order. An absent optional member withdraws its older view, and
+    /// the manifest closes the set as its completeness marker.
+    fn members(self) -> [(String, Option<Vec<u8>>); 7] {
+        let stem = artifact_stem(&self.name);
+        let checked = incan_frontend::loaf_index::CHECKED_BODY_ARCHIVE_EXTENSION;
+        [
+            (format!("{stem}.incnbody"), Some(self.surface)),
+            (
+                format!("{stem}.{checked}"),
+                (!self.checked_bodies.is_empty()).then_some(self.checked_bodies),
+            ),
+            (format!("{stem}.incngraph"), self.graph),
+            (format!("{stem}.native.json"), Some(self.closure)),
+            (format!("{stem}.{FACT_SET_EXTENSION}"), Some(self.fact_set)),
+            (format!("{stem}.incnfacts"), Some(self.facts)),
+            (format!("{stem}.incnlib"), Some(self.manifest)),
+        ]
+    }
+}
+
+/// Write one encoded artifact at the chosen private or final path.
+fn write_member(path: &Path, bytes: &[u8]) -> CliResult<()> {
+    fs::write(path, bytes).map_err(|error| CliError::failure(format!("cannot write {}: {error}", path.display())))
+}
+
+/// Remove an optional artifact that this completed publication no longer supplies.
+fn withdraw_member(path: &Path) -> CliResult<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CliError::failure(format!(
+            "cannot withdraw {}: {error}",
+            path.display()
+        ))),
     }
 }
 
@@ -119,8 +126,6 @@ impl PreparedLoafPublication {
 pub struct PublicationFacts {
     /// The package identity every declaration of the unit carries.
     package: String,
-    /// Checked public exports by module key, then by source name.
-    exports_by_module: HashMap<String, HashMap<String, Vec<CheckedNamedExport>>>,
     /// Checked public exports by source module, in checking order.
     exports_by_source_module: Vec<(Vec<String>, Vec<CheckedNamedExport>)>,
     /// Migration refusals for private nominal types, across every checked source module.
@@ -142,6 +147,8 @@ pub struct PublicationFacts {
     rust_declarations: BTreeMap<String, NativeDeclaration>,
     /// The unit-wide extraction is shared by all checked modules and contributes its storage records once.
     retained_thread_safety: bool,
+    /// Storage owners already visited through the library's Rust re-exports.
+    reexported_storage_owners: BTreeSet<String>,
 }
 
 impl PublicationFacts {
@@ -149,7 +156,6 @@ impl PublicationFacts {
     pub fn new(package: &str) -> Self {
         Self {
             package: package.to_string(),
-            exports_by_module: HashMap::new(),
             exports_by_source_module: Vec::new(),
             made_private_types: Vec::new(),
             api_modules: Vec::new(),
@@ -158,6 +164,7 @@ impl PublicationFacts {
             rust_items: BTreeMap::new(),
             rust_declarations: BTreeMap::new(),
             retained_thread_safety: false,
+            reexported_storage_owners: BTreeSet::new(),
             inspection: false,
             readable_api: false,
         }
@@ -197,7 +204,7 @@ impl PublicationFacts {
             .extend(collect_checked_made_private_types(&module.ast, &published_module_path));
         let registry_path = match (entry, self.inspection) {
             (false, _) => module.path_segments.clone(),
-            (true, false) => vec!["lib".to_string()],
+            (true, false) => vec![LIBRARY_REGISTRY_ENTRY_MODULE.to_string()],
             (true, true) => module
                 .file_path
                 .file_stem()
@@ -218,9 +225,7 @@ impl PublicationFacts {
             &self.package,
         ));
         self.exports_by_source_module
-            .push((module.path_segments.clone(), exports.clone()));
-        self.exports_by_module
-            .insert(module_key(&module.path_segments), checked_exports_by_name(exports));
+            .push((module.path_segments.clone(), exports));
     }
 
     /// Retain each exact queried native surface once across checked modules, sharing its inspected metadata until the
@@ -261,6 +266,10 @@ impl PublicationFacts {
                 paths.insert(canonical);
             }
         }
+        paths.extend(checker.loaves.reexported_thread_safety_paths(
+            public_paths.iter().map(String::as_str),
+            &mut self.reexported_storage_owners,
+        ));
         for path in paths {
             // The installed toolchain already supplies these complete ABI caches; copying them into every Loaf
             // inflates manifests without adding a dependency-owned fact.
@@ -311,7 +320,7 @@ impl PublicationFacts {
         }
 
         // ---- Public names and their identities ----
-        let selected = LibraryReexportResolver::new(&self.exports_by_module)
+        let selected = LibraryReexportResolver::new(&self.exports_by_source_module)
             .resolve(entry)
             .map_err(|errors| {
                 let rendered = errors
@@ -323,6 +332,7 @@ impl PublicationFacts {
                 CliError::failure(rendered.trim_end())
             })?;
         let mut manifest = LibraryManifest::from_checked_exports(&self.package, &unit.version, &selected);
+        drop(selected);
         manifest.contract_metadata.record_package = unit.record_package_identity();
         self.made_private_types.sort_by(|left, right| {
             left.module_path
@@ -339,13 +349,9 @@ impl PublicationFacts {
         // A project's shared library publishes its package-internal section; no other Loaf does (DD-0007). It lists
         // the defaults its public family leaves required, which the units of its own package may omit.
         if unit.program_checks {
-            let exports = self
-                .exports_by_source_module
-                .iter()
-                .flat_map(|(_, exports)| exports.iter().cloned())
-                .collect::<Vec<_>>();
-            let mut section = PackageInternalExports::new().with_source_defaults(&self.package, &exports);
+            let mut section = PackageInternalExports::new();
             for (module_path, exports) in &self.exports_by_source_module {
+                section = section.with_source_defaults(&self.package, exports);
                 if let Some(module) = modules.iter().find(|module| &module.path_segments == module_path) {
                     section = section.with_member_partials(&self.package, &module.ast, exports);
                 }
@@ -434,7 +440,17 @@ pub fn prepare_executable_surface(
     native_storage: bool,
 ) -> CliResult<PreparedSurface> {
     let surface = prepare_executable_fragments(manifest, bodies, native_storage)?;
-    surface.encode(manifest, native_storage, |_| false, &BTreeMap::new(), bodies)
+    let mut archive = Vec::new();
+    let mut encoded = surface.encode(
+        manifest,
+        native_storage,
+        |_| false,
+        &BTreeMap::new(),
+        bodies,
+        &mut archive,
+    )?;
+    encoded.checked_bodies = archive;
+    Ok(encoded)
 }
 
 /// Checked Loaf fragments and the exact public identities used to select them.
@@ -445,7 +461,8 @@ pub struct LoafSurfaceFragments {
 }
 
 impl LoafSurfaceFragments {
-    /// Encode checked fragments and bind a generic newtype to its native item only when the plan exports it.
+    /// Encode checked fragments and write checked bodies to the caller's archive sink. A generic newtype keeps an
+    /// exact native item only when the plan exports it.
     pub fn encode(
         self,
         manifest: &LibraryManifest,
@@ -453,6 +470,7 @@ impl LoafSurfaceFragments {
         native_export: impl Fn(&CanonicalSymbolId) -> bool,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
         bodies: &[BodyIrModule],
+        checked_archive: &mut dyn std::io::Write,
     ) -> CliResult<PreparedSurface> {
         let linked_layout = |fragment: &mut incan_semantics_core::executable_representation::ExecutableDeclaration| {
             if let Some(model) = fragment.nominal_mut()
@@ -467,13 +485,14 @@ impl LoafSurfaceFragments {
         };
         let surface = self
             .fragments
-            .encode(
+            .encode_to(
                 &manifest.name,
                 &manifest.version,
                 &self.public,
                 native_storage.then_some(&linked_layout),
                 sources,
                 native_storage.then_some(bodies),
+                checked_archive,
             )
             .map_err(|error| {
                 CliError::failure(format!(
@@ -562,14 +581,14 @@ pub fn report_uncovered_declarations(
 
 /// Prepare a Loaf's artifact set using the same executable surface that selected its native bindings.
 /// The native closure names inputs from the current home's `anchors`, so homes sharing a bakery publish the same
-/// closure bytes. The manifest stays the final completeness marker.
+/// closure bytes. The caller transfers its optional encoded graph. The manifest stays the final completeness marker.
 pub fn prepare_loaf_publication(
     dir: &Path,
     mut manifest: LibraryManifest,
     prepared_surface: PreparedSurface,
     closure: &LoafNativeClosure,
     anchors: &NativeAnchors,
-    graph: Option<&[u8]>,
+    graph: Option<Vec<u8>>,
     install: Option<&LoafInstallRecord>,
 ) -> CliResult<PreparedLoafPublication> {
     let name = manifest.name.clone();
@@ -632,7 +651,7 @@ pub fn prepare_loaf_publication(
         name,
         surface,
         checked_bodies,
-        graph: graph.map(<[u8]>::to_vec),
+        graph,
         closure,
         manifest: encoded,
         facts: facts.receipt,
@@ -650,7 +669,16 @@ pub fn write_loaf(
     graph: Option<&[u8]>,
 ) -> CliResult<()> {
     let surface = prepare_executable_surface(&manifest, bodies, false)?;
-    prepare_loaf_publication(dir, manifest, surface, closure, anchors, graph, None)?.write(dir)
+    prepare_loaf_publication(
+        dir,
+        manifest,
+        surface,
+        closure,
+        anchors,
+        graph.map(<[u8]>::to_vec),
+        None,
+    )?
+    .write(dir)
 }
 
 /// Mark the native paths that enter a consumer's public name resolution before its own Rust scope.

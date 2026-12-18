@@ -205,7 +205,7 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
     let input = directory.join("lib.rs");
     let output = directory.join("provider_native.incngraph");
     let source = format!(
-        "{OWN}\npub struct Constants;\nimpl Constants {{ pub const COUNT: i64 = 3; pub const fn value() -> i64 {{ Self::COUNT }} }}\npub const fn count() -> i64 {{ Constants::value() }}\nmod values {{ pub struct Carrier; }}\npub use values::Carrier;\npub fn carrier() -> Carrier {{ Carrier }}\npub fn foreign(value: producer_bridge::Value) -> producer_bridge::Value {{ value }}"
+        "{OWN}\npub struct Constants;\nimpl Constants {{ pub const COUNT: i64 = 3; pub const fn value() -> i64 {{ Self::COUNT }} }}\npub const fn count() -> i64 {{ Constants::value() }}\nmod values {{ pub struct Carrier; }}\npub use values::Carrier;\npub trait LocalEvidence {{ type Output; }}\nimpl<T: Copy> LocalEvidence for T {{ type Output = Carrier; }}\npub fn carrier() -> Carrier {{ Carrier }}\npub fn foreign(value: producer_bridge::Value) -> producer_bridge::Value {{ value }}"
     );
     fs::write(&input, source)?;
     crate::rust_codegraph::export(&[
@@ -228,6 +228,25 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
         .ok_or("missing published Rust carrier")?;
     assert_eq!(carrier.item.visibility, incan_lang::interop::RustVisibility::Public);
     assert!(carrier.item.definition_path.is_none());
+    let RustItemKind::Type(info) = carrier.item.kind else {
+        return Err("published carrier has no type metadata".into());
+    };
+    let template = info
+        .implemented_traits
+        .iter()
+        .find(|item| item.path == "provider_native::LocalEvidence")
+        .ok_or("carrier did not retain the blanket implementation")?;
+    let evidence = cache
+        .get("provider_native::LocalEvidence")?
+        .ok_or("missing published trait")?;
+    let RustItemKind::Trait(evidence) = evidence.kind else {
+        return Err("published evidence is not a trait".into());
+    };
+    assert!(evidence.implementations.contains(template));
+    assert_eq!(
+        template.associated_type_bindings[0].value_path,
+        "provider_native::Carrier"
+    );
     let function = cache
         .get("provider_native::carrier")?
         .ok_or("missing carrier function")?;
@@ -328,17 +347,24 @@ fn check_bound_signatures(
         )?;
         let encoded = encode_native_facts(&facts)?;
         index.add_rust_fact_cache(&BTreeSet::new(), Arc::new(RustAbiCache::decode_owned(encoded)?));
-        let selected = index.rust_abi_record(path).ok_or("missing selected Rust record")?;
-        assert_eq!(selected.declaration, raw.declaration);
-        assert_eq!(
-            selected.signature_row()?.ok_or("missing selected signature")?.signature,
-            raw.signature_row()?.ok_or("missing defining signature")?.signature,
-        );
-        let incan_lang::interop::RustItemKind::Function(function) = selected.item.kind else {
-            return Err("bound carrier is not a Rust function".into());
+        let absent = "provider_native::Missing";
+        let selected = index.rust_abi_records([path, absent, path]).collect::<Vec<_>>();
+        let [(first_path, Some(first)), (absent_path, None), (last_path, Some(last))] = selected.as_slice() else {
+            return Err("selected Rust records lost a row or admitted the absent path".into());
         };
-        assert_eq!(function.return_type, expected);
-        assert_eq!(function.params[0].type_display, expected);
+        assert_eq!((*first_path, *absent_path, *last_path), (path, absent, path));
+        for selected in [first, last] {
+            assert_eq!(selected.declaration, raw.declaration);
+            assert_eq!(
+                selected.signature_row()?.ok_or("missing selected signature")?.signature,
+                raw.signature_row()?.ok_or("missing defining signature")?.signature,
+            );
+            let RustItemKind::Function(function) = &selected.item.kind else {
+                return Err("bound carrier is not a Rust function".into());
+            };
+            assert_eq!(function.return_type, expected);
+            assert_eq!(function.params[0].type_display, expected);
+        }
     }
     Ok(())
 }

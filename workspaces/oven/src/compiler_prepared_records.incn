@@ -253,12 +253,10 @@ pub class PreparedBodyRecordSource with RecordSource:
         return self.select_value(scope, request, value, Some(hexlify(sha256.digest(physical))))
 
     def select_value(
-        self, scope: Borrowed[ReadScope], request: Borrowed[RecordRequest], value: bytes,
+        self, scope: Borrowed[ReadScope], request: Borrowed[RecordRequest], value: Borrowed[bytes],
         revision: Option[str],
     ) -> RecordRead:
         """Hash the complete logical value in place and own only the selected bytes returned to the caller."""
-        # The value comes in owned because the 0.6.0-dev.14 seed builds Oven and cannot lend a borrowed `bytes` to
-        # `sha256.digest`. Once the dev.15 bundle is the seed, from dev.16 on, it can be `Borrowed[bytes]` again.
         selected = match selected_record_bytes(value, request):
             Some(result) => result
             None => return RecordRead.Failed(ReadFault.InvalidEvidence)
@@ -386,7 +384,7 @@ pub class PreparedBodyRecordSource with RecordSource:
 
     pub def retained_namespace_plan(
         mut self, mut orders: LoweringOrders, selected: Option[Snapshot], cutoff: EditCutoff, module: str,
-        demand: RecordKey, plan_reads: PlanReads,
+        demand: RecordKey, namespace_digest: str, plan_reads: PlanReads,
     ) -> Result[tuple[list[RecordRequest], LoweringOrder], str]:
         """Restore the existing checked reads of a namespace-backed scalar that lowered again."""
         graph = match selected:
@@ -409,7 +407,12 @@ pub class PreparedBodyRecordSource with RecordSource:
                     continue
             if key != namespace and key != interface and key != member_key(origin, key.identity):
                 return Err("a retained namespace plan names another checked supplier")
-            self.select_namespace_supplier(graph, cutoff, key, evidence.semantic_digest)?
+            # A full-namespace input follows the exact frame dispatched for this event. The previous demand can
+            # name a different physical frame when a model locator moved and the intervening Plan stayed reusable.
+            digest = match key == namespace:
+                true => namespace_digest
+                false => evidence.semantic_digest
+            self.select_namespace_supplier(graph, cutoff, key, digest)?
             reads.append(prepared_product_request(key))
         if len(reads) == 0:
             return Err("a retained namespace plan has no checked supplier")
@@ -431,7 +434,7 @@ pub class PreparedBodyRecordSource with RecordSource:
                 self.selected_namespace_digests[encoded] = supplier.value_digest
                 self.add(encoded, supplier.value)
         if self.selected_namespace_digests[encoded] != expected:
-            return Err("a retained namespace plan's checked supplier changed")
+            return Err(f"a retained namespace plan's checked supplier changed for {key.family} {key.identity}")
         return Ok(None)
 
     pub def retained_member_product(

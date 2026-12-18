@@ -625,7 +625,7 @@ impl SourceAccesses<'_, '_> {
         self.retained_source(iter, consume)
     }
 
-    /// Validate one method call according to its selected lazy, builtin-list, native or ordinary invocation policy.
+    /// Validate one method call using its selected view, lazy, builtin-list, native, or ordinary access policy.
     fn method_access(
         &mut self,
         expression: &Spanned<Expr>,
@@ -659,7 +659,9 @@ impl SourceAccesses<'_, '_> {
             }
             return Ok(());
         }
-        if let Some(receiver) = super::super::builtins::builtin_str_encode_receiver(self.proof.facts, expression) {
+        if let Some(receiver) = super::super::builtins::byte_slice_view(self.proof.facts, expression)
+            .or_else(|| super::super::builtins::builtin_str_encode_receiver(self.proof.facts, expression))
+        {
             self.expression(receiver, false)?;
             return Ok(());
         }

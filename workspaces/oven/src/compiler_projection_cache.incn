@@ -7,6 +7,7 @@ from compiler_source_projection import (
     SourceProjection,
     SourceProjectionRecord,
     compiled_owner_source,
+    declaration_position_records,
     project_source_file,
     signature_record,
 )
@@ -75,17 +76,16 @@ pub def cached_editable_dependency_signature_record(
     return Ok(signature_record(compiled_owner_source(projections[key], module, name, identity)?))
 
 
-pub def cached_editable_dependency_span_record(
+pub def cached_editable_dependency_span_records(
     projections: Borrowed[Dict[str, SourceProjection]],
     package: str,
     module: str,
     name: str,
     identity: str,
-) -> Result[SourceProjectionRecord, str]:
-    """Select an editable dependency declaration's span, its absolute offset and byte length, from the same cache."""
+) -> Result[list[SourceProjectionRecord], str]:
+    """Select the positions a dependency's executable declaration uses from its one cached source projection."""
     key = editable_dependency_projection_key(package, module)
-    owner = compiled_owner_source(projections[key], module, name, identity)?
-    return Ok(projections[key].spans[owner.key.facet])
+    return declaration_position_records(projections[key], module, name, identity, include_default=true)
 
 
 pub def cached_editable_dependency_header_record(

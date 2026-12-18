@@ -398,6 +398,7 @@ fn empty_graph(owner: &CanonicalSymbolId, span: Span) -> Graph {
         pending_alias_accesses: Vec::new(),
         place_binding_read_only_indices: BTreeMap::new(),
         prospective_store_reads: BTreeSet::new(),
+        builtin_store_reads: BTreeSet::new(),
         pattern_reads: BTreeMap::new(),
         dependent_locals: BTreeMap::new(),
         dependent_values: BTreeSet::new(),
@@ -854,9 +855,8 @@ impl<'a> Builder<'a> {
         ))
     }
 
-    /// Evaluate a method call: a checker-resolved variant or enum-view constructor builds its value, a builtin
-    /// `str.encode` and a builtin place method follow their builtin access rules, and every other call applies its
-    /// selected callable's access facts.
+    /// Evaluate a method call using its selected variant, builtin access, or callable access. A byte slice view
+    /// reads the receiver's storage, and the enclosing expression can retain that same place.
     fn method_call_expression(
         &mut self,
         expression: &Spanned<Expr>,
@@ -899,6 +899,9 @@ impl<'a> Builder<'a> {
         }
         if self.selected_constructor_fields(expression.span).is_some() {
             return self.model_construction(expression, arguments, expression.span, incoming);
+        }
+        if let Some(receiver) = super::builtins::byte_slice_view(&self.checker.type_info, expression) {
+            return self.expression(receiver, incoming, false);
         }
         if let Some(receiver) = super::builtins::builtin_str_encode_receiver(&self.checker.type_info, expression) {
             let incoming = self.expression(receiver, incoming, false)?;
@@ -1131,12 +1134,11 @@ impl<'a> Builder<'a> {
             && !self.checker.type_holds_borrow(result_ty)
             && !self.checker.type_holds_native_loan(result_ty);
         let builtin_text = *result_ty == ResolvedType::Str && self.checker.is_builtin_text_slice_base(base_ty);
-        let builtin_bytes = *result_ty == ResolvedType::Bytes
-            && (matches!(base_ty, ResolvedType::Bytes) || super::super::helpers::is_frozen_bytes(base_ty));
+        let builtin_bytes = *result_ty == ResolvedType::Bytes && self.checker.is_builtin_bytes_slice_base(base_ty);
         if !builtin_list && !builtin_text && !builtin_bytes {
             return Err(Unavailable {
                 span,
-                reason: "slice needs builtin borrow-free list or text facts".into(),
+                reason: "slice needs builtin borrow-free list, text, or bytes facts".into(),
             });
         }
         let mut outgoing = self.expression(base, incoming, false)?;

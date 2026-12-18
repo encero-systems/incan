@@ -53,7 +53,7 @@ pub use model::{
     TypeBoundExport, TypeParamExport, TypeRef, VocabDesugarerArtifact, VocabExports, VocabProvenance,
     param_default_from_checked, params_from_checked,
 };
-pub(crate) use model::{function_export_from_checked, validate_source_signature};
+pub(crate) use model::{ParameterDefaults, function_export_from_checked, validate_source_signature};
 pub(crate) use native_publication::NativeLibraryReader;
 pub use native_publication::{select_rust_declaration, write_rust_library_records};
 pub use ownership::OwnershipExport;

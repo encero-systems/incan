@@ -12,6 +12,7 @@ use incan_semantics_core::body_ir::{
 use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_operand;
 use crate::collections::{borrow_collection, collection_arguments, is_collection};
+use crate::dictionary_key_text::dictionary_key_text;
 use crate::element_borrows::shared_list_element;
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{Builder, appended_field, dereferenced_place, place_type, read_place, temporary, value_type};
@@ -343,18 +344,25 @@ fn dictionary_element(
         )
     } else {
         (
-            "incan_std_primitives::collections::dict_get",
+            "incan_std_primitives::collections::dict_get_with_key_text",
             borrow_collection(builder, &container, false, span)?,
         )
     };
     let receiver_type = value_type(builder, &receiver)?;
+    let mut parameters = vec![receiver_type, probe_reference.clone()];
+    let mut operands = vec![receiver, probe];
+    if !frozen {
+        let (ty, formatter) = dictionary_key_text(builder, &probe_type, probe_reference, span);
+        parameters.push(ty);
+        operands.push(formatter);
+    }
     instantiated_external_call(
         builder,
         path,
         vec![key, probe_type, value.clone()],
-        vec![receiver_type, probe_reference],
+        parameters,
         reference,
-        vec![receiver, probe],
+        operands,
         output.clone(),
         span,
     )?;

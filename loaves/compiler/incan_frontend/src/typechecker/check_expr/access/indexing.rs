@@ -294,7 +294,7 @@ impl TypeChecker {
     }
 
     /// Report an index whose checked type is not an integer where the receiver is indexed by position.
-    fn require_int_index(&mut self, index_ty: &ResolvedType, index: &Spanned<Expr>) {
+    pub(super) fn require_int_index(&mut self, index_ty: &ResolvedType, index: &Spanned<Expr>) {
         if !is_intlike_for_index(index_ty) {
             self.errors.push(errors::index_type_mismatch(
                 "int",
@@ -378,6 +378,7 @@ impl TypeChecker {
             };
         }
 
+        let bytes = self.is_builtin_bytes_slice_base(&base_ty);
         match base_ty {
             ty if self.is_user_operator_receiver(&ty) => {
                 let errors_before = self.errors.len();
@@ -393,16 +394,12 @@ impl TypeChecker {
                     ResolvedType::Unknown
                 })
             }
-            ty if self.is_builtin_text_slice_base(&ty) || matches!(ty, ResolvedType::Bytes) || is_frozen_bytes(&ty) => {
+            ty if self.is_builtin_text_slice_base(&ty) || bytes => {
                 // Reuse the already checked components so their diagnostics retain their original spans.
                 self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
                 self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
                 self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
-                if matches!(ty, ResolvedType::Bytes) || is_frozen_bytes(&ty) {
-                    ResolvedType::Bytes
-                } else {
-                    ResolvedType::Str
-                }
+                if bytes { ResolvedType::Bytes } else { ResolvedType::Str }
             }
             ResolvedType::Generic(name, args) => match collection_type_id(name.as_str()) {
                 Some(CollectionTypeId::List) => {
@@ -428,6 +425,15 @@ impl TypeChecker {
         }
         let value = self.explicit_ownership_value_type_ref(ty).unwrap_or(ty);
         matches!(value, ResolvedType::Str) || is_frozen_str(value)
+    }
+
+    /// Recognize builtin bytes storage from its checked type. A borrowed or frozen base is read into a fresh slice.
+    pub(in crate::typechecker) fn is_builtin_bytes_slice_base(&self, ty: &ResolvedType) -> bool {
+        let value = match ty {
+            ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => inner.as_ref(),
+            ty => self.explicit_ownership_value_type_ref(ty).unwrap_or(ty),
+        };
+        matches!(value, ResolvedType::Bytes) || is_frozen_bytes(value)
     }
 
     /// Refuse slice syntax on a value whose type defines no slicing (#3885): a dict, a set, a tuple, an `Option`, a

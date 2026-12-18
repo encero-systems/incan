@@ -1,5 +1,7 @@
 //! Module seed construction: source storage, body contracts, published declarations, and source body lowering.
 
+use std::sync::Arc;
+
 use super::{
     BodyIrContext, BodyIrLoweringFacts, CanonicalSymbolId, CompilerNodeId, ContextModules, HashMap, HashSet, IncanType,
     LocalFieldlessEnumDeclarations, LocalNominalDeclarations, LocalValueEnumDeclarations, RetainedTypeLeaf,
@@ -483,7 +485,7 @@ pub(super) fn apply_top_level_input_contract_refusal(program: &ast::Program, bod
     };
 
     for body in bodies {
-        body.block.stmts.insert(
+        Arc::make_mut(&mut body.block).stmts.insert(
             0,
             bir::Statement {
                 kind: bir::StatementKind::Unsupported {

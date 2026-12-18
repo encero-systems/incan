@@ -22,6 +22,7 @@ use crate::library_exports::{
     CheckedPartialExport, CheckedPartialTargetKind, CheckedPresetValue, CheckedProperty, CheckedTraitExport,
     CheckedTypeAliasExport, CheckedTypeBound, CheckedTypeParam, collect_checked_public_exports,
 };
+use crate::library_manifest::ParameterDefaults;
 use crate::library_manifest::{
     CanonicalIdentityExport, ClassExport, EnumExport, EnumValueExport, EnumValueTypeExport, EnumVariantAliasExport,
     EnumVariantExport, FieldExport, FieldRequirementExport, FunctionExport, ImplementationAssociatedTypeExport,
@@ -47,6 +48,7 @@ mod partial_defaults;
 mod public_namespaces;
 mod type_names;
 
+pub(crate) use checked_collection::collect_checked_namespace_api;
 pub use checked_collection::{collect_checked_api_alias_metadata, collect_checked_api_metadata};
 use declaration_builders::{
     api_class, api_const, api_enum, api_function, api_model, api_newtype, api_partial, api_trait, api_type_alias,

@@ -172,7 +172,7 @@ fn restore_steps(stored: &[StoredFieldStep], remap: &mut NominalRemap) -> Result
 fn store_constant(value: &Constant, remap: &mut NominalRemap) -> Result<StoredConstant, String> {
     Ok(match value {
         Constant::Int(value) => StoredConstant::Int(*value),
-        Constant::Float(value) => StoredConstant::Float(*value),
+        Constant::Float(value) => StoredConstant::Float(value.to_bits()),
         Constant::Bool(value) => StoredConstant::Bool(*value),
         Constant::Unit => StoredConstant::Unit,
         Constant::Text(value) => StoredConstant::Text(value.clone()),
@@ -219,7 +219,7 @@ fn restore_frozen_values(values: &[StoredFrozenValue], remap: &mut NominalRemap)
 fn restore_constant(value: &StoredConstant, remap: &mut NominalRemap) -> Result<Constant, String> {
     Ok(match value {
         StoredConstant::Int(value) => Constant::Int(*value),
-        StoredConstant::Float(value) => Constant::Float(*value),
+        StoredConstant::Float(bits) => Constant::Float(f64::from_bits(*bits)),
         StoredConstant::Bool(value) => Constant::Bool(*value),
         StoredConstant::Unit => Constant::Unit,
         StoredConstant::Text(value) => Constant::Text(value.clone()),

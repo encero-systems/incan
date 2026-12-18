@@ -1,7 +1,17 @@
 """The options of `scripts/verify_installation.incn`, which verifies a toolchain that is already installed."""
 
+from std.environ import get_or
 from std.fs import Path
 from release_support import positive
+
+
+pub const RECLAIM_VERIFICATION_WORK: str = "INCAN_RELEASE_RECLAIM_VERIFICATION_WORK"
+pub const TEST_DEPENDENCY_VIEW_PROJECT: str = "OVEN_TEST_DEPENDENCY_VIEW_PROJECT"
+
+
+pub def disposable_verification_views() -> bool:
+    """Select read-only dependency placement only in verification work the release owns and will reclaim."""
+    return get_or(str(RECLAIM_VERIFICATION_WORK), "") == "1"
 
 
 pub model VerificationOptions:

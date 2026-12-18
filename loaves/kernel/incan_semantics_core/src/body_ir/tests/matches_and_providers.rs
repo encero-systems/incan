@@ -1,5 +1,7 @@
 //! Match rendering, provider operation plans, constants and argument binding wire tags.
 
+use std::sync::Arc;
+
 use super::{
     AggregateKind, ArgumentBinding, ArgumentElement, Body, BoundArgument, Callee, Constant, HirSourceSpan, LocalId,
     MatchArm, Operand, OwnershipFact, Pattern, PatternBinding, Place, ProviderOperationPlan, Rvalue, Statement,
@@ -123,7 +125,7 @@ const MATCHES_AND_PROVIDERS_BODY_CASES: &[MutRow<Body, String>] = &[
                 },
                 span: HirSourceSpan::new(0, 1),
             };
-            body.block.stmts.insert(0, match_stmt);
+            Arc::make_mut(&mut body.block).stmts.insert(0, match_stmt);
             let snapshot = body.render_snapshot();
 
             assert!(
@@ -157,7 +159,7 @@ const MATCHES_AND_PROVIDERS_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "a_provider_operation_call_renders_its_plan",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::Call {
@@ -191,7 +193,7 @@ const MATCHES_AND_PROVIDERS_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "match_rvalue_snapshot_is_deterministic",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::Assign {
@@ -217,7 +219,7 @@ const MATCHES_AND_PROVIDERS_BODY_CASES: &[MutRow<Body, String>] = &[
     MutRow {
         name: "bytes_constants_and_range_aggregates_render_distinctly",
         check: |mut body| {
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 0,
                 Statement {
                     kind: StatementKind::Assign {
@@ -227,7 +229,7 @@ const MATCHES_AND_PROVIDERS_BODY_CASES: &[MutRow<Body, String>] = &[
                     span: HirSourceSpan::new(0, 1),
                 },
             );
-            body.block.stmts.insert(
+            Arc::make_mut(&mut body.block).stmts.insert(
                 1,
                 Statement {
                     kind: StatementKind::Assign {

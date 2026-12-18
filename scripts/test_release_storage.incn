@@ -1,0 +1,222 @@
+"""Verify that release phases reclaim only products with no remaining reader."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, read, write
+from release_helpers import reclaim_release_scratch
+from release_reference import SEED_BRIDGE_SOURCE, SEED_TOOL_SOURCE, seed_projection_scratch
+from release_run import release_paths
+from release_support import check_baseline, parse_release_options
+from release_verification import fixed_point_before_verification, packed_build_scratch
+from verify_fixed_point import Artifact, snapshot_generation
+from verify_installation import (
+    Installation,
+    VerificationPhase,
+    reclaim_census_scratch,
+    record_verification_phase,
+    verification_invocations,
+    verification_phase_plans,
+)
+
+const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+
+
+def test_fixed_point_retains_equal_bytes_once_and_keeps_mismatches() -> Result[None, str]:
+    """Keep the physical generation paths and failure bytes while sharing already retained equal content."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    driver = root.joinpath("driver")
+    floor = root.joinpath("floor")
+    oven = root.joinpath("oven")
+    artifacts = [
+        Artifact(name="driver", path=driver), Artifact(name="floor", path=floor), Artifact(name="oven", path=oven),
+    ]
+    write(driver, "unchanged driver")?
+    write(floor, "first floor")?
+    write(oven, "same Oven bytes")?
+    first = snapshot_generation(root, artifacts, "one")?
+    write(floor, "changed floor")?
+    second = snapshot_generation(root, artifacts, "two", first, for_successor=true)?
+    third = snapshot_generation(root, artifacts, "three", second)?
+    write(driver, "another driver")?
+    assert root.joinpath("two/driver").is_symlink()
+    assert second["driver"].sha256 == first["driver"].sha256
+    assert read(root.joinpath("two/driver"))? == "unchanged driver"
+    assert not root.joinpath("two/floor").is_symlink()
+    assert first["floor"].sha256 != second["floor"].sha256
+    assert read(first["floor"].path)? == "first floor"
+    assert read(second["floor"].path)? == "changed floor"
+    assert not root.joinpath("two/oven").is_symlink()
+    assert third["oven"].path.is_symlink()
+    assert read(third["driver"].path)? == "unchanged driver"
+    return Ok(None)
+
+
+def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> Result[None, str]:
+    """Reclaim shipped-only projects and any build home no remaining phase can read."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path())
+    arguments = [SHA, paths.output.0]
+    oven_target = paths.source.joinpath("workspaces/oven/target")
+    support = paths.lane.joinpath("support-build")
+    lsp_target = paths.source.joinpath("loaves/toolchain/incan-lsp/target")
+    helper = paths.lane.joinpath("out/native-builds/toolchain-native")
+    archive = paths.bundle.joinpath("toolchain.tar.zst")
+    built_bakery = paths.home.joinpath("bakery")
+    verifier_bakery = paths.output.joinpath("verification-home/bakery")
+    seed_tools = paths.output.joinpath(SEED_TOOL_SOURCE)
+    bridge = paths.output.joinpath(SEED_BRIDGE_SOURCE)
+    for output in [oven_target, support, lsp_target, built_bakery, verifier_bakery, seed_tools, bridge]:
+        make_directory(output)?
+        write(output.joinpath("artifact"), "build output")?
+    for evidence in [helper, archive, paths.output.joinpath("receipt.json")]:
+        make_directory(evidence.parent())?
+        write(evidence, "retained output")?
+
+    fixed_point = parse_release_options(arguments + ["--prove-fixed-point"])?
+    assert fixed_point_before_verification(paths, fixed_point, verifier_bakery.0)
+    assert not fixed_point_before_verification(paths, fixed_point, built_bakery.0)
+    assert not fixed_point_before_verification(paths, fixed_point, "/caller/bakery")
+    assert len(seed_projection_scratch(paths, true)) == 0
+    projections = seed_projection_scratch(paths, fixed_point.keep_trees)
+    assert [item.0 for item in projections] == [seed_tools.0, bridge.0]
+    reclaim_release_scratch(paths.output, "seed-source-projections", projections)?
+    assert not seed_tools.exists() and not bridge.exists() and paths.source.is_dir()
+    disposable = packed_build_scratch(paths, fixed_point, Some(verifier_bakery.0))
+    assert [item.0 for item in disposable] == [lsp_target.0, support.0]
+    reclaim_release_scratch(paths.output, "packed-build-scratch", disposable)?
+    assert not lsp_target.exists() and not support.exists()
+    assert oven_target.is_dir() and built_bakery.is_dir() and helper.is_file()
+    assert archive.is_file() and paths.output.joinpath("receipt.json").is_file()
+
+    ordinary = parse_release_options(arguments)?
+    assert not fixed_point_before_verification(paths, ordinary, verifier_bakery.0)
+    assert paths.home.0 not in [item.0 for item in packed_build_scratch(paths, ordinary, Some(built_bakery.0))]
+    assert paths.home.0 not in [item.0 for item in packed_build_scratch(paths, ordinary, Some("/caller/bakery"))]
+    ordinary_scratch = packed_build_scratch(paths, ordinary, Some(verifier_bakery.0))
+    assert paths.home.0 in [item.0 for item in ordinary_scratch]
+    reclaim_release_scratch(paths.output, "packed-build-scratch", ordinary_scratch)?
+    assert not paths.home.exists() and verifier_bakery.is_dir() and archive.is_file()
+
+    kept = parse_release_options(arguments + ["--keep-trees"])?
+    kept_proof = parse_release_options(arguments + ["--keep-trees", "--prove-fixed-point"])?
+    adopted = parse_release_options(arguments + ["--verify-installed", "signed"])?
+    adopted_proof = parse_release_options(arguments + ["--verify-installed", "signed", "--prove-fixed-point"])?
+    assert not fixed_point_before_verification(paths, kept_proof, verifier_bakery.0)
+    assert not fixed_point_before_verification(paths, adopted_proof, verifier_bakery.0)
+    assert len(packed_build_scratch(paths, kept, None)) == 0
+    assert len(packed_build_scratch(paths, adopted, None)) == 0
+    assert paths.home.0 in [item.0 for item in packed_build_scratch(paths, ordinary, None)]
+    return Ok(None)
+
+
+def test_verification_targets_stay_until_every_consumer_finishes() -> Result[None, str]:
+    """Keep live shared targets in either completion order, then retain only source and gate evidence."""
+    for rust_finishes_first in [true, false]:
+        temporary = io_result(TemporaryDirectory.try_new())?
+        root = temporary.path().joinpath("source")
+        evidence = temporary.path().joinpath("ci")
+        oven_target = root.joinpath("workspaces/oven/target")
+        compiler_source = root.joinpath("loaves/compiler")
+        rust_target = compiler_source.joinpath("target")
+        incan_loaf = compiler_source.joinpath("incan_only")
+        incan_target = incan_loaf.joinpath("target")
+        for directory in [evidence, oven_target, rust_target, incan_target, incan_loaf.joinpath("tests")]:
+            make_directory(directory)?
+        write(oven_target.joinpath("helper"), "oven")?
+        write(rust_target.joinpath("library"), "rust")?
+        write(incan_target.joinpath("test"), "incan")?
+        write(incan_loaf.joinpath("tests/test_smoke.incn"), "source")?
+        write(compiler_source.joinpath("loaf.toml"), "source")?
+        write(evidence.joinpath("rust-facet-projects.txt"), "loaves/compiler\n")?
+        write(evidence.joinpath("contracts.log"), "census")?
+        home = temporary.path().joinpath("home")
+        installation = Installation(
+            root=root, home=home, oven=home.joinpath("bin/incan"), lsp=home.joinpath("bin/incan-lsp"), run=evidence,
+            jobs=1, timeout_seconds=1,
+        )
+        record_verification_phase(installation, VerificationPhase.Oven, 1.0, true)?
+        assert oven_target.is_dir() and rust_target.is_dir()
+        if rust_finishes_first:
+            record_verification_phase(installation, VerificationPhase.RustFacets, 1.0, true)?
+            assert oven_target.is_dir() and rust_target.is_dir()
+            record_verification_phase(installation, VerificationPhase.DriverIntegration, 1.0, true)?
+        else:
+            record_verification_phase(installation, VerificationPhase.DriverIntegration, 1.0, true)?
+            assert not oven_target.exists() and rust_target.is_dir()
+            record_verification_phase(installation, VerificationPhase.RustFacets, 1.0, true)?
+        assert not oven_target.exists() and not rust_target.exists() and not incan_target.exists()
+        assert compiler_source.joinpath("loaf.toml").is_file() and evidence.joinpath("contracts.log").is_file()
+        reclaimed = io_result(evidence.joinpath("verification-reclaimed.tsv").read_text("utf-8", "strict"))?
+        assert reclaimed == "bytes/reclaimed/oven-target\t4\nbytes/reclaimed/loaf-test-targets\t9\n"
+    return Ok(None)
+
+
+def test_short_execution_views_retire_with_their_owning_gates() -> Result[None, str]:
+    """The test inventories share their views, and independent gates release only their own short paths."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    private = root.joinpath("v")
+    evidence = root.joinpath("ci")
+    make_directory(evidence)?
+    write(evidence.joinpath("test-execution-root.txt"), private.0 + "\n")?
+    mut installation = Installation(
+        root=root, home=root, oven=Path("/usr/bin/true"), lsp=root.joinpath("lsp"), run=evidence, jobs=1,
+        timeout_seconds=1, test_state=private.0,
+    )
+    plans = verification_phase_plans(installation.jobs)
+    invocations = verification_invocations(installation, plans, installation.jobs)?
+    execution_root = "OVEN_TEST_EXECUTION_ROOT"
+    test_views = Path(invocations[1].environment[execution_root])
+    assert invocations[2].environment[execution_root] == test_views.0
+    driver_views = Path(invocations[3].environment[execution_root])
+    census_views = Path(invocations[4].environment[execution_root])
+    assert driver_views.0 != test_views.0 and census_views.0 != test_views.0
+    write(test_views.joinpath("test"), "shared")?
+    write(driver_views.joinpath("identity"), "driver")?
+
+    installation.test_state = test_views.0
+    record_verification_phase(installation, VerificationPhase.Oven, 1.0, false)?
+    assert test_views.is_dir()
+    installation.test_state = driver_views.0
+    record_verification_phase(installation, VerificationPhase.DriverIntegration, 1.0, false)?
+    assert not driver_views.exists() and test_views.is_dir() and census_views.is_dir()
+    installation.test_state = test_views.0
+    record_verification_phase(installation, VerificationPhase.RustFacets, 1.0, false)?
+    assert not test_views.exists() and census_views.is_dir()
+
+    installation.test_state = root.0
+    record_verification_phase(installation, VerificationPhase.Memory, 1.0, false)?
+    assert root.is_dir(), "standalone verifier phase removed the caller's root"
+    return Ok(None)
+
+
+def test_passing_census_releases_fixture_work_after_retaining_verdicts() -> Result[None, str]:
+    """Keep refused census fixtures and reclaim passing ones while the remaining gates can run."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    evidence = temporary.path()
+    scratch = evidence.joinpath("scratch")
+    make_directory(scratch)?
+    write(scratch.joinpath("fixture"), "work")?
+    installation = Installation(
+        root=evidence, home=evidence, oven=Path("/usr/bin/true"), lsp=evidence.joinpath("lsp"), run=evidence,
+        jobs=1, timeout_seconds=1,
+    )
+    baseline = "behavior/a/a\n"
+    leading = (
+        "PASS behavior/a/a\nPASS check/a/a\nPASS library/a/a\nPASS interop/a/a\n"
+        + "PASS testing/a/a\nPASS project/a/a\n"
+    )
+    graph = "graph/incan/relationships"
+    failed = leading + f"FAIL format/a/a\nPASS {graph}\ntotal: 7 passed, 1 failed, 0 pending\n"
+    pending = leading + f"PASS format/a/a\nPEND {graph}\ntotal: 7 passed, 0 failed, 1 pending\n"
+    for incomplete in [failed, pending]:
+        reclaim_census_scratch(installation, check_baseline(baseline, incomplete)?)?
+        assert scratch.is_dir()
+    passed = leading + f"PASS format/a/a\nPASS {graph}\ntotal: 8 passed, 0 failed, 0 pending\n"
+    write(evidence.joinpath("contracts.log"), passed)?
+    write(evidence.joinpath("counts.json"), "{\"passed\":8}\n")?
+    reclaim_census_scratch(installation, check_baseline(baseline, passed)?)?
+    assert not scratch.exists()
+    assert evidence.joinpath("contracts.log").is_file() and evidence.joinpath("counts.json").is_file()
+    return Ok(None)

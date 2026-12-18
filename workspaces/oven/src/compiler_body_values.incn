@@ -15,10 +15,11 @@ from pub::internal_models.namespace_references import (
     namespace_layout_reference_filename,
     namespace_reference_filename,
 )
-from pub::internal_models.records import ReadReceipt, RecordKey, encode_record_key
+from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, encode_record_key
 from pub::incan_mir_plan import LoweringEvent
 from pub::internal_models.namespace_order import NamespaceOrder, decode_namespace_order
 from compiler_body_keys import EXECUTABLE_BODY_PROFILE, IDENTITY_PROFILE, NAMESPACE_IDENTITY_PROFILE
+from compiler_source_projection import project_span
 from compiler_namespace_layouts import select_layout_references
 from compiler_owner_records import read_body_frame
 from compiler_plan_reads import PlanReads
@@ -67,6 +68,7 @@ pub model SelectedBodyRecord:
     pub final: bytes
     pub body_ir: bytes
     pub semantic_root: str = ""
+    pub project_declaration_spans: list[RecordKey] = []
 
 
 pub model SelectedBodyPage:
@@ -88,7 +90,7 @@ pub model NamespaceInventory:
     """An exact namespace page and the modules for which every peer in its certified cycle was selected."""
 
     pub pages: list[SelectedBodyPage] = []
-    pub complete: set[str] = set()
+    pub complete: Dict[str, str] = {}
 
 
 pub def select_namespace_inventory_except(
@@ -107,7 +109,7 @@ pub def select_namespace_inventory_except(
     slots = OutputSlots(origin=origin, identity_profile=NAMESPACE_IDENTITY_PROFILE, excluded=invalid,
         included=reachable_modules)
     mut orders: Dict[str, NamespaceOrder] = {}
-    mut modules: Dict[str, str] = {}
+    mut modules: Dict[str, tuple[str, str]] = {}
     mut references: list[NamespaceReference] = []
     mut selection = NamespaceRecordSelection()
     frames = PlanReads(shared_graph_inputs=true)
@@ -148,7 +150,7 @@ pub def select_namespace_inventory_except(
                     orders[certificate] = order
         if module not in orders[certificate].members:
             return Err("namespace selection is outside its certified cycle")
-        modules[module] = certificate
+        modules[module] = (certificate, record.value_digest)
     if len(references) > 0:
         inventory.pages.append(SelectedBodyPage(key=namespace_reference_filename(), value=encode_namespace_references(references)?))
     # Stage companion references for the same selected namespaces.
@@ -167,13 +169,13 @@ pub def select_namespace_inventory_except(
         if len(previous) > 0:
             inventory.pages.append(SelectedBodyPage(key=namespace_layout_candidate_filename(), value=encode_namespace_references(previous)?))
     for module in modules.keys():
-        certificate = modules[module]
+        certificate, digest = modules[module]
         mut complete = true
         for peer in orders[certificate].members:
-            if modules.get(peer, "") != certificate:
+            if peer not in modules or modules[peer][0] != certificate:
                 complete = false
         if complete:
-            inventory.complete.add(module)
+            inventory.complete[module] = digest
     return Ok(inventory)
 
 
@@ -195,10 +197,11 @@ def namespace_companion_references(
 
 
 pub model NamespacePlanDemand:
-    """A scalar's selected demand when its checker authority is the restored namespace."""
+    """A witnessed scalar demand that supplies a declaration's reads from its restored checked namespace."""
 
     pub module: str
     pub key: RecordKey
+    pub namespace_digest: str
 
 
 pub model CoveredBodyOwners:
@@ -237,17 +240,30 @@ pub model CoveredBodyOwners:
 pub def invalid_namespace_modules(selected: Snapshot, changed: list[RecordKey], profile: str) -> Result[list[str], str]:
     """Select namespace records reached by this request's changed source projections or imported signatures."""
     selected_readers = select_edit_readers(selected, changed, [profile], false)?
-    return Ok(reached_namespaces(selected_readers.direct, profile))
+    return Ok(reached_namespaces(selected_readers.direct, profile).executable)
 
 
-pub def reached_namespaces(inputs: Borrowed[list[InputReaders]], profile: str) -> list[str]:
-    """Name the directly affected namespaces from the shared selection."""
-    mut modules: set[str] = set()
+pub model ReachedNamespaces:
+    """Namespaces whose executable or Plan inputs changed."""
+
+    pub executable: list[str] = []
+    pub plans: list[str] = []
+
+
+pub def reached_namespaces(inputs: Borrowed[list[InputReaders]], profile: str) -> ReachedNamespaces:
+    """Keep independent Plan products available when only a resolved declaration locator in Body IR moved."""
+    mut executable: set[str] = set()
+    mut plans: set[str] = set()
     for input in inputs:
         for reader in input.readers:
             if reader.profile == profile and reader.output.family == "namespace":
-                modules.add(reader.output.identity)
-    return sorted([module for module in modules])
+                executable.add(reader.output.identity)
+                if not project_span(input.input, reader.output.origin):
+                    plans.add(reader.output.identity)
+    return ReachedNamespaces(
+        executable=sorted([module for module in executable]),
+        plans=sorted([module for module in plans]),
+    )
 
 
 pub def select_body_values(
@@ -284,13 +300,16 @@ pub def select_body_inventory_except(
     mint_body_ir: bool = false,
     cutoff: EditCutoff = EditCutoff(),
     plan_reach: Option[PlanImportReach] = None,
+    invalid_frames: list[str] = [],
 ) -> Result[list[SelectedBodyRecord], str]:
     """
     Select this project origin's complete owners except those reached by its current source changes. Under the
     edit's `cutoff`, only owners that read a changed record, directly or through other readers, are validated again.
     """
     slots = Some(OutputSlots(origin=origin, identity_profile=IDENTITY_PROFILE, excluded=invalid, plan_reach=plan_reach))
-    locals, finals, bodies = reusable_checker_records(selected, profile, slots, cutoff=cutoff)?
+    locals, finals, bodies = reusable_checker_records(
+        selected, profile, slots, cutoff=cutoff, invalid_frames=invalid_frames,
+    )?
     return paired_records(locals, finals, bodies, profile, mint_body_ir)
 
 
@@ -333,13 +352,19 @@ def paired_records(
             continue
         mut frame = b""
         mut semantic_root = ""
+        mut spans: list[RecordKey] = []
         if owner in body_positions:
-            index = body_positions[owner]
-            frame = read_body_frame(bodies[index].key, profile, bodies[index].value)?
-            semantic_root = bodies[index].key.context
+            body: Borrowed[ReusableRecord] = bodies[body_positions[owner]]
+            frame = read_body_frame(body.key, profile, body.value)?
+            semantic_root = body.key.context
+            for witness in body.receipt.witnesses:
+                if let ReadWitness.Found(prior, _) = witness:
+                    if project_span(prior.request.key, body.key.origin):
+                        spans.append(prior.request.key)
         if len(frame) > 0 or allow_checking_pair:
             selected_records.append(SelectedBodyRecord(identity=local.key.identity, local=local.value,
-                final=finals[final_positions[owner]].value, body_ir=frame, semantic_root=semantic_root))
+                final=finals[final_positions[owner]].value, body_ir=frame, semantic_root=semantic_root,
+                project_declaration_spans=spans))
     return Ok(selected_records)
 
 
@@ -375,22 +400,33 @@ pub def body_owners_reading(selected: Snapshot, changed: list[RecordKey], profil
     """Select body owners whose prior evaluations read keys with changed values staged by the current request."""
     semantic = [key for key in changed if key.family != "owner-placement"]
     readers = select_edit_readers(selected, semantic, [profile], false)?
-    return Ok(reached_body_owners(readers.direct, profile))
+    return Ok(reached_body_owners(readers.direct, profile).checking)
 
 
-pub def reached_body_owners(inputs: Borrowed[list[InputReaders]], profile: str) -> list[str]:
-    """Name affected checked bodies, keeping the placement exception on the exact changed input."""
+pub model ReachedBodyOwners:
+    """Checked pairs and executable frames that read a changed input."""
+
+    pub checking: list[str] = []
+    pub frames: list[str] = []
+
+
+pub def reached_body_owners(inputs: Borrowed[list[InputReaders]], profile: str) -> ReachedBodyOwners:
+    """Distinguish changes requiring checked facts from project locators that affect only the executable frame."""
     # A position edit can restamp a selected executable frame against today's syntax.
-    # Only changed semantic inputs withdraw an owner's checked pair from the compiler. A path dependency's changed
-    # declaration span is one: a checked body names that declaration by it, and no restamp of its own frame moves it.
+    # A moved project declaration locator withdraws its executable frame while the semantic checker pair can bind the
+    # current declaration. Existing path dependency spans also witness the checked pair.
     mut owners: set[str] = set()
+    mut frames: set[str] = set()
     for input in inputs:
         if input.input.family == "owner-placement":
             continue
         for reader in input.readers:
             if reader.profile == profile and reader.output.family in ["local", "final", "body-ir"]:
-                owners.add(reader.output.identity)
-    return sorted([owner for owner in owners])
+                if reader.output.family == "body-ir" and project_span(input.input, reader.output.origin):
+                    frames.add(reader.output.identity)
+                else:
+                    owners.add(reader.output.identity)
+    return ReachedBodyOwners(checking=sorted([owner for owner in owners]), frames=sorted([owner for owner in frames]))
 
 
 pub def publish_body_values(

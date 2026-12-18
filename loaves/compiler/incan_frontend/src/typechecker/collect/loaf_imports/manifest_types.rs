@@ -236,7 +236,7 @@ impl TypeChecker {
                 .iter()
                 .map(|bound| {
                     (
-                        bound.name.clone(),
+                        self.published_supertrait_key(bound),
                         bound
                             .type_args
                             .iter()
@@ -259,6 +259,28 @@ impl TypeChecker {
                 })
                 .collect(),
         }
+    }
+
+    /// Select a published supertrait through the provider's existing deferred declaration layout.
+    /// Standard declarations retain their registered spellings so inherited slots share one dispatch identity.
+    fn published_supertrait_key(&self, bound: &TypeBoundExport) -> String {
+        let Some(module) = bound.module_path.as_deref().filter(|path| {
+            path.first()
+                .is_some_and(|root| root == crate::typechecker::PUBLIC_LIBRARY_NAMESPACE)
+        }) else {
+            return bound.name.clone();
+        };
+        let name = bound.source_name.as_deref().unwrap_or(&bound.name);
+        let Some(identity) = self.package_trait_declaration(module, name) else {
+            return bound.name.clone();
+        };
+        let incan_semantics_core::SymbolOrigin::Package { library, module_path } = &identity.origin else {
+            return bound.name.clone();
+        };
+        if incan_lang::lang::standard_packages::standard_package_namespace_policy(library).is_some() {
+            return bound.name.clone();
+        }
+        Self::declaration_type_key(library, module_path, &identity.declaration_name)
     }
 
     /// Convert manifest trait adoption metadata, falling back to legacy trait-name-only manifests.

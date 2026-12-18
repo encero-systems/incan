@@ -5,6 +5,7 @@
 
 use crate::body_ir::ContextModules;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::{CanonicalSymbolId, IncanPrimitiveType, IncanType, bir};
 use crate::typechecker::TypeCheckInfo;
@@ -526,7 +527,7 @@ fn retain_body_calls(
     let mut visited = 0;
     let mut ended = Vec::new();
     let mut copies = HashMap::new();
-    walk_calls_mut(&mut body.block.stmts, &mut |statement| {
+    walk_calls_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
         closure_reads::retain_function_item_adapter(statement, locals, signatures, candidates);
         if let Some(inputs) = facts.and_then(|facts| facts.call_input_overlaps(statement.span)) {
             let prepared = call_copies::prepare(statement, locals, signatures, field_types, candidates, inputs);
@@ -539,9 +540,9 @@ fn retain_body_calls(
         }
         visited += 1;
     });
-    ended_loans::drop_after_last_loans(body, signatures, candidates, &ended);
+    ended_loans::drop_after_last_loans(body, signatures, candidates, &field_types.places, &ended);
     if !copies.is_empty() {
-        call_copies::insert(&mut body.block.stmts, &mut copies);
+        call_copies::insert(&mut Arc::make_mut(&mut body.block).stmts, &mut copies);
     }
 }
 
