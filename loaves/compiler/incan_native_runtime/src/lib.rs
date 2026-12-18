@@ -22,6 +22,7 @@ mod frozen_collections;
 mod frozen_text;
 mod generators;
 mod generic_decorators;
+mod initialization_claims;
 mod integer_helpers;
 mod lists;
 mod model_values;
