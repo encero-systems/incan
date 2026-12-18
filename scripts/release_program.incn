@@ -51,7 +51,7 @@ from release_support import (
     Step,
     append_timing,
     append_timing_file,
-    installed_builder_bakery,
+    builder_bakery,
     native_generations,
     check_baseline,
     counts_json,
@@ -120,7 +120,8 @@ from release_receipts import (
 )
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import (
-    fixed_point_before_verification, packed_build_scratch, remove_passing_work_trees, verification_bakery,
+    fixed_point_before_verification, fixed_point_retirement, packed_build_scratch, remove_passing_work_trees,
+    verification_bakery,
     verified_installation,
 )
 from release_verifier_teardown import finish_installed_verifier
@@ -163,7 +164,7 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
     5. Join the seed census that defines the integration inventory and passing outcomes.
     6. Install the bundle into a second home, then measure memory and the candidate census once in that context.
     7. When requested, rebuild DD-0010's five named artifacts and require byte identity. This gate runs before
-       phase 6 if the installed verification has no compatible candidate build units to read.
+       phase 6 when the release can retire the proof's work trees and hand its Bakery to the verifier.
 
     The release workflow signs between phases 4 and 6, in a job that runs nothing built here, so it invokes this twice:
     `--stamp-signer` stamps and leaves out phase 6; `--verify-installed BUNDLE` runs phases 1, 5 and 6 on the bundle
@@ -200,13 +201,16 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
         run.paths.bundle.joinpath("toolchain.tar.zst"), run.target, run.root.joinpath(RECORDS), run.paths.output,
     )?
 
-    # Select the verifier's Bakery from generation one before the proof changes its native set.
-    home = verification_bakery(run.paths).parent()
-    reuse = installed_builder_bakery(get_or("INCAN_BAKERY", ""), run.paths.home, home, carried)?
-    early_proof = fixed_point_before_verification(run.paths, run.options, reuse)
+    # Every consumer asks for its own admitted unit identity in the existing build Bakery.
+    reuse = match adopted or run.options.stamp_signer:
+        true => verification_bakery(run.paths).0
+        false => builder_bakery(get_or("INCAN_BAKERY", ""), run.paths.home)
+    early_proof = fixed_point_before_verification(run.options)
     if early_proof:
         reclaim_packed_build_scratch(run, Some(reuse))?
-        fixed_point_phase(run, candidate.context, fixed_point_driver(candidate)?)?
+        fixed_point_phase(
+            run, candidate.context, fixed_point_driver(candidate)?, verifier_bakery=Some(reuse),
+        )?
 
     # Installed verification takes its source and launcher from the committed checkout and packed archive.
     mut installation: Option[PreparedInstallation] = None
@@ -249,7 +253,7 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
         reclaim(run, "verified-source", [run.paths.source])?
     elif run.options.prove_fixed_point and not early_proof:
         fixed_point_phase(run, candidate.context, fixed_point_driver(candidate)?)?
-    elif not early_proof:
+    else:
         reclaim(run, "qualified-build-inputs", [run.paths.home, run.paths.source])?
     complete_receipt(run, counts, verification_receipt, evidence)?
     return Ok(run.paths.output.joinpath(RELEASE_RECEIPT))
@@ -272,11 +276,12 @@ def fixed_point_driver(candidate: Candidate) -> Result[Path, str]:
 
 def fixed_point_phase(
     run: ReleaseRun, context: NativeContext, driver: Path, build_invocation: Option[str] = None,
+    verifier_bakery: Option[str] = None,
 ) -> Result[None, str]:
     """Open the fixed-point gate, prove it with the selected generation, and reclaim its inputs on success."""
     phase(run, FIXED_POINT_PHASE, build_invocation)?
     prove_fixed_point(context, driver)?
-    return reclaim(run, "fixed-point-work", [run.paths.lane, run.paths.home, run.paths.source])
+    return reclaim(run, "fixed-point-work", fixed_point_retirement(run.paths, verifier_bakery)?)
 
 
 def resume_fixed_point(options: ReleaseOptions) -> Result[Path, str]:
@@ -795,7 +800,7 @@ def prepare_installation(
     mut environment = installed_environment
     toolchain = verification_toolchain(home)?
     if native_generations(toolchain)? != carried:
-        return Err("installed native generations differ from the packed inventory used to select Bakery reuse")
+        return Err("installed native generations differ from the packed inventory")
     inputs = census_inputs(
         home.joinpath("bin/incan"),
         home.joinpath("bin/incan-lsp"),
@@ -808,10 +813,7 @@ def prepare_installation(
         true => "0"
         false => "1"
     environment["INCAN_BUILDER_HOME"] = run.paths.home.0
-    # The installed tests reuse the release units from the bakery the builds above compiled into, while the
-    # installation carries the native generations those units link.
-    if reuse == home.joinpath("bakery").0:
-        println("installed verification: the build links natives the installation lacks; it reuses no build unit")
+    # Oven selects the installed compiler and native inputs before looking up each unit's full key.
     environment["INCAN_BUILDER_BAKERY"] = reuse
     environment["INCAN_BUILDER_SOURCE"] = run.paths.source.0
     return Ok(PreparedInstallation(verification=verification, home=home, environment=environment, inputs=inputs))

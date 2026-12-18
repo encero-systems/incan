@@ -8,7 +8,7 @@ from release_reference import SEED_BRIDGE_SOURCE, SEED_TOOL_SOURCE, seed_project
 from relink_seed_standard import SEED_STANDARD_SOURCE
 from release_run import release_paths
 from release_support import check_baseline, parse_release_options
-from release_verification import fixed_point_before_verification, packed_build_scratch
+from release_verification import fixed_point_before_verification, fixed_point_retirement, packed_build_scratch
 from verify_fixed_point import Artifact, snapshot_generation
 from verify_installation import (
     Installation,
@@ -76,9 +76,14 @@ def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> R
         write(evidence, "retained output")?
 
     fixed_point = parse_release_options(arguments + ["--prove-fixed-point"])?
-    assert fixed_point_before_verification(paths, fixed_point, verifier_bakery.0)
-    assert not fixed_point_before_verification(paths, fixed_point, built_bakery.0)
-    assert not fixed_point_before_verification(paths, fixed_point, "/caller/bakery")
+    assert fixed_point_before_verification(fixed_point)
+    compiled_native = paths.home.joinpath("toolchains")
+    make_directory(compiled_native)?
+    make_directory(built_bakery)?
+    retired = [path.0 for path in fixed_point_retirement(paths, Some(built_bakery.0))?]
+    assert set(retired) == set([paths.lane.0, paths.source.0, compiled_native.0])
+    caller = fixed_point_retirement(paths, Some("/caller/bakery"))?
+    assert [path.0 for path in caller] == [paths.lane.0, paths.source.0, paths.home.0]
     assert len(seed_projection_scratch(paths, true)) == 0
     projections = seed_projection_scratch(paths, fixed_point.keep_trees)
     assert [item.0 for item in projections] == [seed_tools.0, bridge.0, seed_standard.0]
@@ -93,7 +98,7 @@ def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> R
     assert archive.is_file() and paths.output.joinpath("receipt.json").is_file()
 
     ordinary = parse_release_options(arguments)?
-    assert not fixed_point_before_verification(paths, ordinary, verifier_bakery.0)
+    assert not fixed_point_before_verification(ordinary)
     assert paths.home.0 not in [item.0 for item in packed_build_scratch(paths, ordinary, Some(built_bakery.0))]
     assert paths.home.0 not in [item.0 for item in packed_build_scratch(paths, ordinary, Some("/caller/bakery"))]
     ordinary_scratch = packed_build_scratch(paths, ordinary, Some(verifier_bakery.0))
@@ -105,8 +110,8 @@ def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> R
     kept_proof = parse_release_options(arguments + ["--keep-trees", "--prove-fixed-point"])?
     adopted = parse_release_options(arguments + ["--verify-installed", "signed"])?
     adopted_proof = parse_release_options(arguments + ["--verify-installed", "signed", "--prove-fixed-point"])?
-    assert not fixed_point_before_verification(paths, kept_proof, verifier_bakery.0)
-    assert not fixed_point_before_verification(paths, adopted_proof, verifier_bakery.0)
+    assert not fixed_point_before_verification(kept_proof)
+    assert not fixed_point_before_verification(adopted_proof)
     assert len(packed_build_scratch(paths, kept, None)) == 0
     assert len(packed_build_scratch(paths, adopted, None)) == 0
     assert paths.home.0 in [item.0 for item in packed_build_scratch(paths, ordinary, None)]

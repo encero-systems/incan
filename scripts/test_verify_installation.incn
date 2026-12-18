@@ -9,7 +9,7 @@ from std.environ import get_or
 from std.tempfile import TemporaryDirectory
 from oven_test_program import PROJECT_RESERVATION_BYTES, selected_builder_bakery
 from release_memory import guarded_release_memory, release_launch_reserve, small_release_host
-from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, installed_builder_bakery, native_generations
+from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, native_generations
 from std.fs import Path
 from verify_installation import (
     CENSUS_WORKER_RESERVATION_BYTES,
@@ -138,12 +138,8 @@ def test_the_installed_census_must_pass_the_language_server_contract() -> Result
     return Ok(None)
 
 
-def test_installed_tests_reuse_build_units_only_while_the_installation_has_their_natives() -> Result[None, str]:
-    """
-    A unit the build compiled names the native generations of the build home it linked. Installed verification asks
-    the builder's bakery only while the installed toolchain carries every native generation the build home holds;
-    otherwise it asks the installation's own bakery, so no unit naming a generation the installation lacks is reused.
-    """
+def test_extra_builder_natives_do_not_hide_the_build_bakery() -> Result[None, str]:
+    """The build Bakery remains selectable with both shared and unshipped native generations."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     build = root.joinpath("build-home")
@@ -156,10 +152,12 @@ def test_installed_tests_reuse_build_units_only_while_the_installation_has_their
     for generation in ["runtime-a", "std-b", "std-c"]:
         make_directory(carried.joinpath(generation))?
     selected = root.joinpath("release-bakery")
-    generations = native_generations(generation_directory)?
-    assert installed_builder_bakery(selected.0, build, installed, generations)? == selected.0
+    make_directory(selected)?
+    assert native_generations(generation_directory)? == ["runtime-a", "std-b", "std-c"]
     make_directory(built.joinpath("seed-runtime"))?
-    assert installed_builder_bakery(selected.0, build, installed, generations)? == installed.joinpath("bakery").0
+    assert native_generations(built.parent())? == ["runtime-a", "seed-runtime", "std-b"]
+    named = builder_bakery(selected.0, build)
+    assert selected_builder_bakery(named, build.0) == selected.0
     return Ok(None)
 
 

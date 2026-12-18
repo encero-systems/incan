@@ -555,23 +555,6 @@ pub def builder_bakery(configured: str, builder_home: Path) -> str:
     return builder_home.joinpath("bakery").0
 
 
-pub def installed_builder_bakery(
-    configured: str, builder_home: Path, installed_home: Path, carried: list[str],
-) -> Result[str, str]:
-    """
-    The bakery installed verification may reuse the build's units from. A unit names the native generations of the
-    home it linked, and a release's build home links its seed's support generations while its archive carries newly
-    identified ones; a unit reused across that difference names natives the installation lacks. So the builder's
-    bakery serves only while the installed toolchain carries every native generation the build home holds, and the
-    installation's own bakery otherwise. The selected generation is the one read for the installed census.
-    """
-    built = native_generations(builder_home.joinpath(TOOLCHAIN_DIRECTORY))?
-    for generation in built:
-        if generation not in carried:
-            return Ok(installed_home.joinpath("bakery").0)
-    return Ok(builder_bakery(configured, builder_home))
-
-
 pub def native_generations(toolchain: Path) -> Result[list[str], str]:
     """The sorted native generation names in a build, archive, or installation."""
     native = toolchain.joinpath("native")
