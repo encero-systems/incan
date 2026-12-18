@@ -10,7 +10,7 @@ use crate::diagnostics::errors;
 use crate::module::{ExportedSymbol, canonicalize_source_module_segments};
 use crate::symbols::{ModuleInfo, Symbol, SymbolId, SymbolKind, SymbolTable, TypeInfo};
 use crate::typechecker::collect::loaf_imports::LoafImport;
-use crate::typechecker::{ImportedRegistryDefinitionInfo, PartialProjectionInfo, TypeChecker};
+use crate::typechecker::{PartialProjectionInfo, TypeChecker};
 use incan_lang::lang::stdlib::{self, is_typechecker_only_stdlib};
 use incan_semantics_core::CanonicalSymbolId;
 
@@ -565,6 +565,14 @@ impl TypeChecker {
         }
 
         if let Some(member) = target {
+            if matches!(kind, SymbolKind::Static(_))
+                && let Some(definition) = self.source_registry_definition(&member.identity)
+            {
+                self.type_info
+                    .registry
+                    .imported_definitions
+                    .insert(local_name.clone(), definition);
+            }
             self.type_info
                 .declarations
                 .resolved_import_identities
@@ -588,19 +596,6 @@ impl TypeChecker {
             );
         }
         self.record_imported_function_binding(&local_name, &kind);
-        if matches!(kind, SymbolKind::Static(_))
-            && let Some((definition, owner_module_path)) =
-                self.dependency_registry_definition_for_path(resolved_module, &item.name)
-        {
-            self.type_info.registry.imported_definitions.insert(
-                local_name.clone(),
-                ImportedRegistryDefinitionInfo {
-                    definition,
-                    owner_module_path,
-                    owner_binding: item.name.clone(),
-                },
-            );
-        }
         if let Some(mut projection) = projection {
             projection.name.clone_from(&local_name);
             self.type_info.record_partial_projection(projection);

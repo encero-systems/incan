@@ -49,6 +49,28 @@ pub struct RegistryDefinitionInfo {
     pub is_public: bool,
 }
 
+impl RegistryDefinitionInfo {
+    /// Combine proven registry subjects with the owning static's resolved signature, including nominal carriers.
+    pub(in crate::typechecker) fn from_static_type(
+        ty: &ResolvedType,
+        subjects: Vec<SemanticRegistrySubjectKind>,
+        is_public: bool,
+    ) -> Option<Self> {
+        let ResolvedType::Generic(_, arguments) = ty else {
+            return None;
+        };
+        let [key_type, descriptor_type] = arguments.as_slice() else {
+            return None;
+        };
+        Some(Self {
+            key_type: key_type.clone(),
+            descriptor_type: descriptor_type.clone(),
+            subjects,
+            is_public,
+        })
+    }
+}
+
 /// A public registry definition imported from the source module that owns its `Registry.define(...)` declaration.
 ///
 /// This fact carries the defining contract across an import boundary without inserting a second definition into the

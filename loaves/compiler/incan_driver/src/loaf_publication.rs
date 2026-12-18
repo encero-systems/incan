@@ -43,7 +43,8 @@ use incan_frontend::loaf_index::{LoafNativeClosure, NativeAnchors};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::registry_metadata::{
     CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, CheckedRegistryMetadataModule, CheckedRegistryMetadataPackage,
-    CheckedRegistryPackageIdentity, collect_checked_registry_metadata, materialize_registry_reexport_projections,
+    CheckedRegistryPackageIdentity, LIBRARY_REGISTRY_ENTRY_MODULE, collect_checked_registry_metadata,
+    materialize_registry_reexport_projections,
 };
 use incan_frontend::rust_abi_cache::NativeDeclaration;
 use incan_frontend::typechecker::{TypeCheckInfo, TypeChecker};
@@ -203,7 +204,7 @@ impl PublicationFacts {
             .extend(collect_checked_made_private_types(&module.ast, &published_module_path));
         let registry_path = match (entry, self.inspection) {
             (false, _) => module.path_segments.clone(),
-            (true, false) => vec!["lib".to_string()],
+            (true, false) => vec![LIBRARY_REGISTRY_ENTRY_MODULE.to_string()],
             (true, true) => module
                 .file_path
                 .file_stem()

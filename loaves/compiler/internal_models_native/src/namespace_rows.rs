@@ -4,15 +4,14 @@ use crate::callable_schema::{CALLABLE_PRODUCT, callable_descriptions};
 use crate::crumb_rows::{field_value, operation_budget, required_value};
 use crate::graph_crumb_fields::{graph_read_budget, graph_read_budget_at_depth, items, text};
 use crate::namespace_schema::{
-    NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA, namespace_descriptions,
-    namespace_field_is_canonical, namespace_root,
+    NAMESPACE_INTERFACE_DESCRIPTION, NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA, REGISTRY_SUBJECTS,
+    checked_namespace_interface_description, namespace_descriptions_with_registries, namespace_field_is_canonical,
+    namespace_root,
 };
-use crate::plan_wire_rows::{
-    PreparedWireReader, admit_wire, read_wire, wire_field, write_wire, write_wire_with_budget,
-};
+use crate::plan_wire_rows::{PreparedWireReader, read_wire, wire_field, write_wire, write_wire_with_budget};
 use internal_models_bindings::{
-    Budget, IntegerValue, MapEntry, MappedView, Projection, RowAdmission, RowRead, Value, ValueField, binary_message,
-    codec_allowance, crumb_message, depth_allowance, read_field_at, refusal, settle, value_hash,
+    AbsentPolicy, Budget, IntegerValue, MapEntry, MappedView, Projection, RowAdmission, RowRead, Value, ValueField,
+    binary_message, codec_allowance, crumb_message, depth_allowance, refusal, settle, value_hash,
 };
 use std::sync::LazyLock;
 
@@ -85,7 +84,11 @@ fn fields(values: &[NamespaceField]) -> Result<Vec<ValueField>, String> {
         .map(|field| {
             let key = selector(field.identity)?;
             let canonical = namespace_field_is_canonical(&key);
-            Ok(field_value(&key, logical(&field.value)?, canonical))
+            let mut projected = field_value(&key, logical(&field.value)?, canonical);
+            if field.identity == REGISTRY_SUBJECTS {
+                projected.absent = AbsentPolicy::Empty;
+            }
+            Ok(projected)
         })
         .collect()
 }
@@ -263,8 +266,36 @@ pub struct PreparedNamespaceReader {
 }
 crate::incan_debug::incan_debug!(PreparedNamespaceReader { reader });
 
-static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> =
-    LazyLock::new(|| PreparedWireReader::create(&namespace_root(), &namespace_descriptions(), "checked namespace"));
+static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+    PreparedWireReader::create(
+        &namespace_root(),
+        &namespace_descriptions_with_registries(false),
+        "checked namespace",
+    )?
+    .with_revision(
+        NAMESPACE_INTERFACE_DESCRIPTION,
+        checked_namespace_interface_description(true),
+    )
+});
+static REGISTRY_NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+    PreparedWireReader::create(
+        &namespace_root(),
+        &namespace_descriptions_with_registries(true),
+        "checked namespace",
+    )
+});
+
+/// Encode the extended root only when this interface contributes a registry contract.
+fn namespace_writer(root: &NamespaceAtom) -> Result<&'static PreparedWireReader, String> {
+    let has_registries = matches!(root, NamespaceAtom::Fields(fields)
+        if fields.iter().any(|field| field.identity == REGISTRY_SUBJECTS));
+    let writer = if has_registries {
+        &REGISTRY_NAMESPACE_WIRE
+    } else {
+        &NAMESPACE_WIRE
+    };
+    writer.as_ref().map_err(Clone::clone)
+}
 
 impl PreparedNamespaceReader {
     /// Share the namespace's immutable dictionary with other readers and the writer.
@@ -382,15 +413,12 @@ pub fn identify_prepared_namespace_view(
 
 /// Encode a checked namespace interface.
 pub fn encode_namespace_interface(root: &NamespaceAtom) -> Result<Vec<u8>, String> {
-    NAMESPACE_WIRE
-        .as_ref()
-        .map_err(Clone::clone)?
-        .write(logical(root)?, &mut graph_read_budget()?)
+    namespace_writer(root)?.write(logical(root)?, &mut graph_read_budget()?)
 }
 
 /// Decode a checked namespace interface without a prepared reader.
 pub fn decode_namespace_interface(encoded: &[u8]) -> Result<NamespaceAtom, String> {
-    atom(&read_wire(encoded, &namespace_root(), &namespace_descriptions())?)
+    PreparedNamespaceReader::create()?.decode(encoded)
 }
 
 /// Encode compiler logical cells using the caller's exact Crumb root and reference closure.
@@ -481,16 +509,7 @@ crate::incan_debug::incan_debug!(NamespaceIdentity { name, path });
 
 /// Read the checked namespace identity without constructing declarations for an unused lookup table.
 pub fn namespace_identity(encoded: &[u8], schema: u32) -> Result<NamespaceIdentity, String> {
-    let mut budget = graph_read_budget()?;
-    let rows = admit_wire(encoded, &namespace_descriptions(), &mut budget)?;
-    // Only CheckedNamespaceInterface declares module_name in the closed namespace dictionary.
-    let mut field = |identity: &[u8]| {
-        read_field_at(&rows, 0, &identity.to_vec(), &mut budget).map_err(|error| binary_message(&error))
-    };
-    let name = text(&field(NAMESPACE_MODULE_NAME)?)?;
-    check_schema(&field(NAMESPACE_SCHEMA)?, schema)?;
-    let path = module_path(&field(NAMESPACE_MODULE_PATH)?)?;
-    Ok(NamespaceIdentity { name, path })
+    PreparedNamespaceReader::create()?.identity(encoded, schema)
 }
 
 /// The full installable namespace and its RFC 124 canonical logical-value digest.
@@ -507,10 +526,7 @@ crate::incan_debug::incan_debug!(NamespacePublication {
 /// Hash the same checked rows the compiler emits; canonical field selection preserves expansion identity.
 pub fn publish_namespace_interface(root: &NamespaceAtom) -> Result<NamespacePublication, String> {
     let value = logical(root)?;
-    let interface = NAMESPACE_WIRE
-        .as_ref()
-        .map_err(Clone::clone)?
-        .write(value.clone(), &mut graph_read_budget()?)?;
+    let interface = namespace_writer(root)?.write(value.clone(), &mut graph_read_budget()?)?;
     let mut budget = operation_budget(0)?;
     let semantic = value_hash(value, &Projection::Canonical, &mut budget, false).map_err(|e| crumb_message(&e))?;
     Ok(NamespacePublication {

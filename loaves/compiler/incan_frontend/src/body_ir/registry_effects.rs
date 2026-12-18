@@ -47,14 +47,13 @@ pub(super) fn helper_identities(info: &TypeCheckInfo) -> Vec<CanonicalSymbolId> 
     identities
 }
 
-/// Match every physical function description against its complete checked attachment and declaration spans.
-/// The checker selects `Local { binding }` directly for this declarative argument; it is not an expression read and
-/// therefore has no reference-span identity. This frontend projection resolves that retained local binding once.
-fn function_attachment<'a>(
+/// Match a physical function description to its checked declaration, argument spans and selected static.
+fn function_attachment(
+    program: &ast::Program,
     declaration: &ast::Spanned<ast::Declaration>,
     decorator: &ast::Spanned<ast::Decorator>,
-    info: &'a TypeCheckInfo,
-) -> Option<(&'a str, &'a str)> {
+    info: &TypeCheckInfo,
+) -> Option<(CanonicalSymbolId, IncanType)> {
     let ast::Declaration::Function(function) = &declaration.node else {
         return None;
     };
@@ -66,22 +65,38 @@ fn function_attachment<'a>(
     else {
         return None;
     };
-    info.registry.descriptions.iter().find(|entry| {
+    let entry = info.registry.descriptions.iter().find(|entry| {
         entry.subject_kind == SemanticRegistrySubjectKind::Function
             && entry.declaration_name == function.name
             && entry.declaration_span == declaration.span
             && entry.decorator_span == decorator.span
             && entry.key_span == key.span
             && entry.descriptor_span == descriptor.span
-            && matches!(&entry.registry, RegistryDescriptionRegistry::Local { binding } if binding == &entry.registry_name)
             && matches!(&registry.node, ast::Expr::Ident(name) if name == &entry.registry_name)
-            && info.declarations.declaration_identities.values().any(|identity| {
-                identity.kind == SemanticSourceTargetKind::Static && identity.declaration_name == entry.registry_name
-            })
-    }).map(|entry| (entry.registry_name.as_str(), entry.declaration_name.as_str()))
+    })?;
+    let (identity, ty) = match &entry.registry {
+        RegistryDescriptionRegistry::Local { binding } => {
+            let (storage, span) = program
+                .declarations
+                .iter()
+                .find_map(|declaration| match &declaration.node {
+                    ast::Declaration::Static(storage) if &storage.name == binding => Some((storage, declaration.span)),
+                    _ => None,
+                })?;
+            (
+                info.declarations.declaration_identities.get(&span)?,
+                registry_descriptions::initialization_type(storage, info)?,
+            )
+        }
+        RegistryDescriptionRegistry::Imported { .. } => (
+            info.resolved_identity(registry.span)?,
+            parameter_types::checked_semantic_type(info.expr_type(registry.span)?, info),
+        ),
+    };
+    (identity.kind == SemanticSourceTargetKind::Static).then(|| (identity.clone(), ty))
 }
 
-/// Refuse every executable body when a checked description has no exact retained effect, including imported targets.
+/// Refuse every executable body when a checked description has no exact retained effect.
 /// This keeps partial or stale facts from turning into a quietly empty registry when another type becomes supported.
 pub(super) fn refuse_unretained_functions(program: &ast::Program, info: &TypeCheckInfo, bodies: &mut [bir::Body]) {
     for entry in &info.registry.descriptions {
@@ -94,14 +109,8 @@ pub(super) fn refuse_unretained_functions(program: &ast::Program, info: &TypeChe
                     return false;
                 };
                 function.decorators.iter().any(|decorator| {
-                    function_attachment(declaration, decorator, info)
-                        == Some((entry.registry_name.as_str(), entry.declaration_name.as_str()))
-                        && program.declarations.iter().any(|declaration| match &declaration.node {
-                            ast::Declaration::Static(storage) if storage.name == entry.registry_name => {
-                                registry_descriptions::initialization_type(storage, info).is_some()
-                            }
-                            _ => false,
-                        })
+                    decorator.span == entry.decorator_span
+                        && function_attachment(program, declaration, decorator, info).is_some()
                 })
             });
         if retained {
@@ -112,7 +121,7 @@ pub(super) fn refuse_unretained_functions(program: &ast::Program, info: &TypeChe
                 0,
                 bir::Statement {
                     kind: bir::StatementKind::Unsupported {
-                        description: "function registry description without exact local attachment facts".to_owned(),
+                        description: "function registry description without exact attachment facts".to_owned(),
                     },
                     span: entry.decorator_span,
                 },
@@ -140,19 +149,31 @@ pub(super) fn collect(
     let span = ast::Span::new(last.span.end.saturating_sub(1), last.span.end).with_expansion(last.span.expansion);
     let scope = builder.new_scope(None, hir_span(span));
     let mut stmts = Vec::new();
+    let mut effect_owner = None;
     for declaration in &program.declarations {
         let ast::Declaration::Function(function) = &declaration.node else {
             continue;
         };
         for decorator in &function.decorators {
-            let Some((registry, name)) = function_attachment(declaration, decorator, facts.type_info) else {
+            let Some((identity, ty)) = function_attachment(program, declaration, decorator, facts.type_info) else {
                 continue;
             };
+            let Some(owner) = facts
+                .type_info
+                .declarations
+                .declaration_identities
+                .get(&declaration.span)
+            else {
+                continue;
+            };
+            let Some(global) = builder.global_place(identity, ty) else {
+                continue;
+            };
+            effect_owner.get_or_insert(owner);
             append_description(
                 &mut builder,
-                program,
-                registry,
-                name,
+                global,
+                &function.name,
                 decorator,
                 &helper,
                 scope,
@@ -163,9 +184,10 @@ pub(super) fn collect(
     if stmts.is_empty() {
         return;
     }
-    let Some(mut canonical) = statics.first().map(|storage| storage.canonical.clone()) else {
+    let Some(mut canonical) = effect_owner.cloned() else {
         return;
     };
+    canonical.kind = SemanticSourceTargetKind::Static;
     canonical.declaration_name = "__incan_checked_registry_effects".to_owned();
     canonical.declaration_span = hir_span(span);
     if statics
@@ -199,39 +221,15 @@ pub(super) fn collect(
 
 /// Evaluate the checked key and descriptor before acquiring the actual registry's mutable guard.
 /// Capture a scalar or text key before descriptor evaluation can change the key's global storage.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The checked source, selected registry identity and mutable statement sink have independent lifetimes."
-)]
 fn append_description(
     builder: &mut BodyBuilder<'_, '_>,
-    program: &ast::Program,
-    registry: &str,
+    global: bir::GlobalPlace,
     name: &str,
     decorator: &ast::Spanned<ast::Decorator>,
     helper: &CanonicalSymbolId,
     scope: bir::ScopeId,
     out: &mut Vec<bir::Statement>,
 ) {
-    let Some(storage) = program
-        .declarations
-        .iter()
-        .find_map(|declaration| match &declaration.node {
-            ast::Declaration::Static(storage) if storage.name == registry => Some((storage, declaration.span)),
-            _ => None,
-        })
-    else {
-        return;
-    };
-    let Some(identity) = builder.type_info.declarations.declaration_identities.get(&storage.1) else {
-        return;
-    };
-    let Some(ty) = registry_descriptions::initialization_type(storage.0, builder.type_info) else {
-        return;
-    };
-    let Some(global) = builder.global_place(identity.clone(), ty) else {
-        return;
-    };
     let [
         _,
         ast::DecoratorArg::Positional(key),

@@ -267,7 +267,7 @@ model! { CheckedApiMetadata {
     declarations: 0x35e2c3de6980,
 } }
 
-model! { CheckedNamespaceInterface {
+model_with_empty! { CheckedNamespaceInterface {
     schema: 0xdf0ad6e43880,
     module_name: 0x2c9684b961b6,
     module_path: 0x815194995bb8,
@@ -280,6 +280,7 @@ model! { CheckedNamespaceInterface {
     compiled_libraries: 0x91722588bb63,
     compiled_providers: 0xf60c79ee3714,
     compiled_types: 0x16796a348aef,
+    ; registry_subjects: 0x258fb42405b7,
 } }
 
 sum! { DecoratorArgMetadata {

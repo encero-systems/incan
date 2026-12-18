@@ -1,3 +1,6 @@
+from std.registry import Registry, SubjectKind
+
+
 @derive(Clone, Eq)
 pub type ProbeId = newtype str:
     """The identity of one probe."""
@@ -17,3 +20,6 @@ pub model ProbeDescriptor:
 
 pub const SUMMARY: str = "probe"
 pub const FORMS: FrozenList[str] = ["a", "b"]
+
+
+pub static imported_probes: Registry[ProbeId, ProbeDescriptor] = Registry.define(subjects=[SubjectKind.Function])

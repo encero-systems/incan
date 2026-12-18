@@ -1,0 +1,15 @@
+# behavior: a function describes a compiled Loaf registry using the owner's nominal key and descriptor types (#4603)
+# expect-stdout:
+#   17
+#   1
+
+from std.registry import describe
+from pub::owner import functions as catalog_functions, FunctionId as Key, FunctionSpec as Spec
+
+@describe(catalog_functions, Key("local"), Spec(values=None))
+def probe() -> int:
+    return 17
+
+def main() -> None:
+    println(probe())
+    println(len(catalog_functions.loaded_entries()))
