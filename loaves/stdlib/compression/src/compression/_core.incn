@@ -20,15 +20,26 @@ pub enum Codec(str):
     Bz2 = "bz2"
     Lzma = "lzma"
     Snappy = "snappy"
+    Brotli = "brotli"
 
     @staticmethod
     pub def all() -> list[Codec]:
         """
         Return the stable codec order used by default autodetection filters.
 
-        Raw Snappy block compression is intentionally absent because it has no framing signature.
+        Raw Snappy block compression is intentionally absent because it has no framing signature. Raw deflate and
+        Brotli are listed and never match, for the same reason.
         """
-        return [Codec.Gzip, Codec.Zlib, Codec.Deflate, Codec.Zstd, Codec.Bz2, Codec.Lzma, Codec.Snappy]
+        return [
+            Codec.Gzip,
+            Codec.Zlib,
+            Codec.Deflate,
+            Codec.Zstd,
+            Codec.Bz2,
+            Codec.Lzma,
+            Codec.Snappy,
+            Codec.Brotli,
+        ]
 
 
 @derive(Clone)

@@ -11,7 +11,7 @@ The Incan standard library as SDK components, one directory per component, each 
 | `primitives/` | `std.primitives`, `std.features`, `std.prelude`, `std.registry`, `std.result`, `std.reflection`, `std.this`, `std.derives`, `std.traits`, `std.runtime` | `incan_std_primitives` (foundational contracts plus error, reflection, validation, text, numeric, collection, iterator, frozen-value, async and file mechanisms) | crc32fast, hmac, memmap2, rustix, serde, serde_json, sha2, tempfile, tokio |
 | `system/` | `std.environ`, `std.io`, `std.tempfile`, `std.fs` | — | byteorder, encoding_rs, rustix, tempfile |
 | `codecs/` | `std.checksum`, `std.encoding` | — | crc32fast |
-| `compression/` | `std.compression` | — | flate2, zstd, bzip2, xz2, snap |
+| `compression/` | `std.compression` | — | flate2, zstd, bzip2, xz2, snap, brotli |
 | `data/` | `std.collections`, `std.graph`, `std.hash`, `std.json`, `std.toml`, `std.math`, `std.uuid`, `std.datetime`, `std.regex`, `std.serde` | `incan_std_data` (JSON traits and value, the `std.serde` facade, the ordinal-map key helpers) | serde, serde_json, toml, toml_edit, serde_path_to_error, xxhash-rust, libm, rand, regex, the eight hash crates |
 | `async/` | `std.async` | `incan_std_async` (tasks, timers, races, channels, synchronization) | tokio (rt-multi-thread, macros, time, sync, net) |
 | `observability/` | `std.logging`, `std.telemetry` | — | — |

@@ -59,6 +59,12 @@
     "crates-io/aho-corasick": {
       "1.1.5": "sha256:c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
     },
+    "crates-io/alloc-no-stdlib": {
+      "3.0.0": "sha256:c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+    },
+    "crates-io/alloc-stdlib": {
+      "0.3.0": "sha256:0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+    },
     "crates-io/ar_archive_writer": {
       "0.5.3": "sha256:73cd58deff2140a0a8eae87e417bd01db68a33e148aa93d1e8cd837e55e312b6"
     },
@@ -92,6 +98,12 @@
     },
     "crates-io/block-buffer": {
       "0.10.4": "sha256:3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
+    },
+    "crates-io/brotli": {
+      "9.0.0": "sha256:f8b851b75c23ca7873623d612fe49bd1989aeb03d08fb9432187eb253d3d4c6b"
+    },
+    "crates-io/brotli-decompressor": {
+      "6.0.1": "sha256:941cd9bd4ddab83cb46fa5a2d428f1c857b24ac78cb876cf7beb710840934bd7"
     },
     "crates-io/byteorder": {
       "1.5.0": "sha256:1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
@@ -654,6 +666,20 @@
         "checksum": "sha256:0bb5687a63a524060ba74d9a4cd65397c9f2b15f85ebd258de0c9b2138f74443"
       }
     },
+    "crates-io/alloc-no-stdlib": {
+      "3.0.0": {
+        "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+        "revision": "1",
+        "checksum": "sha256:c948d434772e82e8dd515eeb034559ce4f3774c33b0a4616335dd64ad7125e9a"
+      }
+    },
+    "crates-io/alloc-stdlib": {
+      "0.3.0": {
+        "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+        "revision": "1",
+        "checksum": "sha256:a4e0fefcf730fb4c10b5a8d460135af030dc617e875f1370938fce82e2670b10"
+      }
+    },
     "crates-io/ar_archive_writer": {
       "0.5.3": {
         "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
@@ -734,6 +760,20 @@
         "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
         "revision": "1",
         "checksum": "sha256:eb17330ea0f7dca1f278bffeb5cc51971ed3c3a7dbaedada91dc4eec53ae4d92"
+      }
+    },
+    "crates-io/brotli": {
+      "9.0.0": {
+        "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+        "revision": "1",
+        "checksum": "sha256:01288f35249e75e82feecb2f0efddb5b1275b26ecbce4deb8227c49ad3ad0622"
+      }
+    },
+    "crates-io/brotli-decompressor": {
+      "6.0.1": {
+        "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+        "revision": "1",
+        "checksum": "sha256:426309c74f1d9fb74ce24d4c9c827aa07d277eb376f83c44d0f75762de3ec43c"
       }
     },
     "crates-io/byteorder": {
@@ -1966,6 +2006,7 @@
     }
   },
   "feature_defaults": {
+    "sha256:01288f35249e75e82feecb2f0efddb5b1275b26ecbce4deb8227c49ad3ad0622": true,
     "sha256:0740c17a91f9322696dd72fdf54d6362b8da024f51503fdf812fc2646a4c8bc8": true,
     "sha256:087707dbaf31d7d481b10009041c8f20b78c250a26aab4b66c95c0b612f5d53e": true,
     "sha256:0ec45c714e76bae79e52d56caad56620d2a29fcfad763a8907b4ee8459dd8d37": false,
@@ -1986,6 +2027,7 @@
     "sha256:3fec3f472ffb15d260e8fc2fe33ed7601db935fcfc7cf5a9b277af6967cc3e71": true,
     "sha256:405994e5f86abb92b3b656cbb9274970d78a4ccbe0b9f9a668837e7597499d42": false,
     "sha256:40971d95319b33e7192a86aa653c0b481305c6a354be19019cf11fb2ad42e6e1": true,
+    "sha256:426309c74f1d9fb74ce24d4c9c827aa07d277eb376f83c44d0f75762de3ec43c": true,
     "sha256:473de2dc09cc841b00be5df209ec51d14867bcd8458a1c00d83d5c53e9451d78": true,
     "sha256:4b41410051a0ba2f0f21a6481da5772be6e8012e9b6cf01d0d8a8df920b8d66b": true,
     "sha256:4d7ffe123c33e55b6759221f54747124ec6e40b88834f3ec282de175aa4a8cb1": true,
@@ -2006,11 +2048,13 @@
     "sha256:8aaf6eed3d6cbe70c2c20d5b5b7ae889dedcd02ae07b00de2bb3e1d988af4181": true,
     "sha256:97d66404ea74bbfbfbb01bc31452bf82a1f43a64dd67f3393ff00ac166311fa6": true,
     "sha256:a20fdbb5d7137fe531c5d236b4937552dd8af6214a4fb7a555df8d40bc70d001": true,
+    "sha256:a4e0fefcf730fb4c10b5a8d460135af030dc617e875f1370938fce82e2670b10": false,
     "sha256:a8a606533b95b09dae0cef1dc2652b46c0cf9b8b87b2aab87daae57ed482affb": true,
     "sha256:ad1cee7b2daf1af4bbf3a3df74bd9bc46b0a38bfd247da9b52aed8a78ccc9c4c": false,
     "sha256:ad2aa575b4ada5a72e37b75e7948379c4c11348c4553418823b84c7092292d61": true,
     "sha256:ae789eaa0e36412c14e7e3281290f89943435182d264841a5bb1cf41dc6cbb6c": true,
     "sha256:b74c31642bd8a568063d94c7c909a0ff87eab1eaadb920774e61c9ce546976ae": true,
+    "sha256:c948d434772e82e8dd515eeb034559ce4f3774c33b0a4616335dd64ad7125e9a": false,
     "sha256:d7e650cb89cb5ec37720cc7c6d73009a160db66efc77d1085a38cfe006780e17": true,
     "sha256:d8fb134fce081f3df28654a548970d4d596498160d12ce434f55607983b06504": false,
     "sha256:e228a896c225a63367dbe72932652f278e60ff8714c7c2788f044e923ea91224": false,

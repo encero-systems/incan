@@ -7,7 +7,7 @@ from std.compression import Codec, CompressionError, decompress_auto, gzip, zstd
 from std.io import BytesIO
 ```
 
-Compression is not archive handling. Use `std.compression` for byte streams such as gzip, zstd, bzip2, XZ/LZMA, or Snappy. Archive containers such as ZIP and TAR have entry names, permissions, directory traversal risks, and extraction rules that belong in archive-specific APIs.
+Compression is not archive handling. Use `std.compression` for byte streams such as gzip, zstd, bzip2, XZ/LZMA, Snappy, or Brotli. Archive containers such as ZIP and TAR have entry names, permissions, directory traversal risks, and extraction rules that belong in archive-specific APIs.
 
 ## Choose the Codec at the Boundary
 
@@ -23,6 +23,7 @@ Prefer an explicit codec whenever the format is known from a protocol, file exte
 | existing `.xz` / LZMA-family files                                      | `lzma`       |
 | framed Snappy streams                                                   | `snappy`     |
 | raw Snappy blocks required by a storage format                          | `snappy.raw` |
+| `br` HTTP payloads and WOFF2 compressed data                            | `brotli`     |
 
 Do not silently try codecs in a loop. If the format is ambiguous, use the explicit autodetection helpers so the policy is visible at the call site.
 

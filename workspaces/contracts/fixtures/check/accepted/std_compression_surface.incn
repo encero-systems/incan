@@ -1,7 +1,7 @@
 # behavior: the public std.compression surface checks: every codec, streaming and automatic decompression
 # expect-accepted:
 
-from std.compression import Codec, CompressionError, bz2, deflate, decompress_auto, decompress_auto_stream, gzip, lzma, snappy, zlib, zstd
+from std.compression import Codec, CompressionError, brotli, bz2, deflate, decompress_auto, decompress_auto_stream, gzip, lzma, snappy, zlib, zstd
 from std.compression.snappy.raw import compress as raw_snappy_compress, decompress as raw_snappy_decompress
 from std.fs import Path
 from std.io import BytesIO, IoError
@@ -74,6 +74,7 @@ def exercise_compression() -> Result[None, CompressionError]:
     assert_round_trip("lzma", data, lzma.decompress(lzma_data)?)
     assert_round_trip("snappy", data, snappy.decompress(snappy_data)?)
     assert_round_trip("snappy.raw", data, raw_snappy_decompress(raw_snappy_compress(data, None)?)?)
+    assert_round_trip("brotli", data, brotli.decompress(brotli.compress(data, None)?)?)
 
     assert_auto(zlib_data, Codec.Zlib, data)?
     assert_auto(zstd_data, Codec.Zstd, data)?
@@ -117,6 +118,12 @@ def exercise_compression() -> Result[None, CompressionError]:
     lzma_plain = BytesIO()
     lzma.decompress_stream(BytesIO(lzma_stream.getvalue()), lzma_plain, 2)?
     assert lzma_plain.getvalue() == data
+
+    brotli_stream = BytesIO()
+    brotli.compress_stream(BytesIO(data), brotli_stream, None, 3)?
+    brotli_plain = BytesIO()
+    brotli.decompress_stream(BytesIO(brotli_stream.getvalue()), brotli_plain, 2)?
+    assert brotli_plain.getvalue() == data
 
     snappy_stream = BytesIO()
     snappy.compress_stream(BytesIO(data), snappy_stream, None, 3)?

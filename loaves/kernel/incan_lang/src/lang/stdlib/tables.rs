@@ -301,6 +301,7 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
             "lzma",
             "snappy",
             "snappy.raw",
+            "brotli",
         ],
         typechecker_only: false,
     },

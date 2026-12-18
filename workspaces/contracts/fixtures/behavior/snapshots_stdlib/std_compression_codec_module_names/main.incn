@@ -8,7 +8,8 @@
 #   lzma true true
 #   snappy true true
 #   raw snappy true true
-#   files 7
+#   brotli true true
+#   files 8
 
 from gzip_names import refusal_line as gzip_line, no_file as gzip_file
 from zlib_names import refusal_line as zlib_line, no_file as zlib_file
@@ -18,6 +19,7 @@ from bz2_names import refusal_line as bz2_line, no_file as bz2_file
 from lzma_names import refusal_line as lzma_line, no_file as lzma_file
 from snappy_names import refusal_line as snappy_line, no_file as snappy_file
 from raw_names import refusal_line as raw_line
+from brotli_names import refusal_line as brotli_line, no_file as brotli_file
 
 
 def main() -> None:
@@ -30,6 +32,7 @@ def main() -> None:
     println(lzma_line(junk))
     println(snappy_line(junk))
     println(raw_line(b"\xff\xff\xff\xff\xff"))
+    println(brotli_line(junk))
     files = [
         gzip_file(),
         zlib_file(),
@@ -38,6 +41,7 @@ def main() -> None:
         bz2_file(),
         lzma_file(),
         snappy_file(),
+        brotli_file(),
     ]
     mut empty = 0
     for slot in files:

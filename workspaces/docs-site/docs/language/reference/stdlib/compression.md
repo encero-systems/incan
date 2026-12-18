@@ -23,10 +23,13 @@ Use explicit codec modules when the data format is known. Use autodetection only
 | `lzma` | XZ/LZMA-family streams |
 | `snappy` | framed Snappy |
 | `snappy.raw` | raw Snappy blocks for advanced interop |
+| `brotli` | one Brotli stream (RFC 7932) |
 
 Each top-level codec namespace exposes one-shot helpers: `compress(payload, level=None)` and `decompress(payload)`.
 
 Decoding gzip, bzip2 or xz input, one-shot or streaming, decodes every concatenated member. zlib and raw deflate input with bytes after the end of its stream is refused with `invalid_data`, and input that ends inside a stream is refused with `truncated_input`. Autodetection decodes as the detected codec does.
+
+Brotli input is one stream. Malformed input, input that ends inside the stream, and bytes after the end of the stream are each refused with `invalid_data`.
 
 The default `snappy` namespace uses framed Snappy. Raw Snappy is available under `std.compression.snappy.raw` and is not part of autodetection.
 
@@ -46,6 +49,7 @@ Every required codec module exposes stream helpers over `std.io.BytesIO` and `st
 | ----- | ---------------- |
 | `gzip`, `zlib`, `deflate`, `bz2`, `lzma` | `0` through `9` |
 | `zstd` | `-7` through `22` |
+| `brotli` | `0` through `11`; the default is `11` |
 | `snappy`, `snappy.raw` | no configurable level |
 
 Codecs with numeric levels return `CompressionError(kind="invalid_level", ...)` for out-of-range values. Snappy returns `CompressionError(kind="unsupported_option", ...)` when a level is supplied.
@@ -58,7 +62,7 @@ Autodetection is explicit and decompression-only.
 
 The `allowed` list is binding. An empty list or a payload whose signature does not match any allowed codec returns `CompressionError(kind="unsupported_codec", ...)`.
 
-Autodetection uses signatures and framing bytes only. It does not inspect file extensions, paths, or MIME types, and never selects raw deflate or raw Snappy.
+Autodetection uses signatures and framing bytes only. It does not inspect file extensions, paths, or MIME types, and never selects raw deflate, raw Snappy or Brotli. `Codec.all()` contains `Codec.Deflate` and `Codec.Brotli`, and neither ever matches.
 
 ## Errors
 

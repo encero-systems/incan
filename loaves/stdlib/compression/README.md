@@ -4,7 +4,7 @@ SDK component `stdlib-compression`; its Incan sources live in `src/` beside this
 
 Namespace roots: `std.compression`
 
-Runtime crates: flate2, zstd, bzip2, xz2, snap
+Runtime crates: flate2, zstd, bzip2, xz2, snap, brotli
 
 ```text
 stdlib/compression/
