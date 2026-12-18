@@ -241,7 +241,6 @@ impl CompilationSession<'_> {
             output,
             identity,
             kind,
-            archive_reuse,
             overflow_checks,
             &all,
             "2024",
