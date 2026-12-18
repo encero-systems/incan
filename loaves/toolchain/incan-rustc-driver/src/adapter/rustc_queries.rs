@@ -210,19 +210,17 @@ fn track_definition<'tcx, 'plan>(
     def: LocalDefId,
     plan: &'plan PlanReader,
 ) -> Option<TrackedDefinition<'tcx, 'plan>> {
-    let direct = tcx.opt_item_name(def.to_def_id()).map(|name| name.as_str().to_owned());
-    let parent = tcx
-        .opt_item_name(tcx.parent(def.to_def_id()))
-        .map(|name| name.as_str().to_owned());
-    let tracked = super::late_hir::adopted_name(def)
-        .and_then(|name| plan.function_input(name.as_str()))
+    let input = super::late_hir::selected_owner(tcx, def, plan)
+        .and_then(|(_, owner)| plan.function_input(&owner.name))
         .or_else(|| {
-            direct
-                .as_deref()
-                .and_then(|name| plan.function_input(name).or_else(|| plan.alias_input(name)))
+            let name = tcx.opt_item_name(def.to_def_id())?;
+            plan.function_input(name.as_str())
+                .or_else(|| plan.alias_input(name.as_str()))
         })
-        .or_else(|| parent.as_deref().and_then(|name| plan.function_input(name)));
-    let input = tracked?;
+        .or_else(|| {
+            let name = tcx.opt_item_name(tcx.parent(def.to_def_id()))?;
+            plan.function_input(name.as_str())
+        })?;
     let hir = tcx.local_def_id_to_hir_id(def);
     let attrs = tcx.hir_attr_map(hir.owner);
     Some(TrackedDefinition { input, hir, attrs })

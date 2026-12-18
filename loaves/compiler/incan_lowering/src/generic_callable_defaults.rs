@@ -81,7 +81,6 @@ pub(crate) fn named_default_suppliers(
             continue;
         };
         let omitted = selected_omissions(module, &builder.program, template, bound.slot, input_count)?
-            .slots
             .into_iter()
             .collect::<Vec<_>>();
         let (supplier, witness) = supplier_witness(module, Some(&builder.program), source, &omitted)?;
@@ -370,7 +369,6 @@ pub(crate) fn declared_defaults(
         let (_, arity) = default_target(frame.module, &source)?;
         let omitted = projected_omissions(frame.module, frame.program, target, selected.parameter, arity)?
             .ok_or("generic callable has no checked omission witness")?
-            .slots
             .into_iter()
             .collect::<Vec<_>>();
         let (supplier, witness) = supplier_witness(frame.module, Some(frame.program), &source, &omitted)?;
@@ -393,10 +391,10 @@ fn projected_omissions(
     target: &Body,
     parameter: usize,
     arity: usize,
-) -> Result<Option<OmissionDemand>, String> {
+) -> Result<Option<BTreeSet<usize>>, String> {
     let mut pending = vec![(target, parameter)];
     let mut seen = BTreeSet::new();
-    let mut demand = OmissionDemand::default();
+    let mut demand = BTreeSet::new();
     while let Some((template, parameter)) = pending.pop() {
         if !seen.insert((&template.direct_call_id, parameter)) {
             continue;
@@ -409,15 +407,14 @@ fn projected_omissions(
         };
         if uses.mutable {
             if std::ptr::eq(template, target) {
-                return Ok(Some(OmissionDemand::default()));
+                return Ok(Some(BTreeSet::new()));
             }
             continue;
         }
         for (required, explicit) in &uses.invokes {
             if *required <= arity {
-                demand.direct |= std::ptr::eq(template, target) && (!explicit.is_empty() || *required < arity);
-                demand.slots.extend(explicit.iter().copied());
-                demand.slots.extend(*required..arity);
+                demand.extend(explicit.iter().copied());
+                demand.extend(*required..arity);
             }
         }
         for (callee, parameter) in &uses.forwards {
@@ -441,7 +438,7 @@ fn selected_omissions(
     template: &Body,
     slot: usize,
     arity: usize,
-) -> Result<OmissionDemand, String> {
+) -> Result<BTreeSet<usize>, String> {
     if let Some(omitted) = projected_omissions(module, program, template, slot, arity)? {
         return Ok(omitted);
     }
@@ -641,7 +638,7 @@ pub(crate) fn current_default_requests(
         };
         if let Some(program) = program {
             match projected_omissions(module, program, template, selected.slot, input_count) {
-                Ok(Some(demand)) => return demand.slots.into_iter().eq(selected.omitted.iter().copied()),
+                Ok(Some(demand)) => return demand.into_iter().eq(selected.omitted.iter().copied()),
                 Err(_) => return false,
                 Ok(None) if template.block.stmts.is_empty() => return false,
                 Ok(None) => {}
@@ -670,7 +667,7 @@ pub(crate) fn specialize_default_calls(
             .local;
         let (target, input_count) = default_target(module, &selected.source)?;
         let observed = selected_omissions(module, program, body, selected.slot, input_count)?;
-        if observed.slots.iter().copied().ne(selected.omitted.iter().copied()) {
+        if observed.iter().copied().ne(selected.omitted.iter().copied()) {
             return Err("closed frame differs from the checked callable default request".into());
         }
         if selected.demanded() {

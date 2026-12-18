@@ -1,6 +1,7 @@
 //! Project a Rust fact through the admitted Loaf's shared lookup and cache.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use incan_lang::interop::RustItemMetadata;
 
@@ -40,7 +41,7 @@ impl LoafIndex {
         &self,
         canonical_path: &str,
         project_item: impl Fn(&RustItemMetadata) -> T,
-        read_cache: impl Fn(&RustAbiCache, &str) -> Result<Option<T>, RustAbiCacheError>,
+        mut read_cache: impl FnMut(&Arc<RustAbiCache>, &str) -> Result<Option<T>, RustAbiCacheError>,
     ) -> Option<T> {
         let owner = canonical_path.strip_prefix("dyn ").unwrap_or(canonical_path);
         let root = owner.split("::").next().unwrap_or(owner);
