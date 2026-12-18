@@ -8,9 +8,12 @@ use std::sync::{Arc, Mutex};
 
 use incan_driver::session::CompilationSession;
 use incan_frontend::executable_resolution::PublishedCallableFiles;
+use incan_frontend::library_manifest::compiler_records::{AuthoredDeclarationSources, AuthoredSource};
 use incan_frontend::loaf_index::LoafIndex;
+use incan_frontend::module::{canonicalize_library_declaration_module_path, canonicalize_source_module_segments};
 use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
 use incan_lowering::{AuthoredProductInputs, RecordedLayouts};
+use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::executable_representation::{
     CompiledSurfaceBodies, CoverageReason, ExecutableDiagnosticFacts, PublishedSource,
 };
@@ -359,12 +362,7 @@ impl NativeTrialReceipt {
             .take()
             .map(|value| value.open(&self.staging))
             .transpose()?;
-        let sources = std::mem::take(&mut self.sources)
-            .into_iter()
-            .zip(&self.files)
-            .enumerate()
-            .map(|(slot, (source, file))| source.open(&self.staging, capture.as_deref(), slot, file))
-            .collect::<Result<Vec<_>, _>>()?;
+        let sources = self.open_sources(&unit, &modules, capture.as_deref(), publication.is_some())?;
         let mut program = self.program(modules, sources, Arc::clone(session.loaves()), &unit.package);
         let surface = publication.map(
             |NativePublication {
@@ -455,11 +453,76 @@ impl NativeTrialReceipt {
             .collect()
     }
 
+    /// Reopen checked texts and bind their verified digests to Oven's authored Loaf inputs in the same pass.
+    fn open_sources(
+        &mut self,
+        unit: &UnitDescription,
+        modules: &[BodyIrModule],
+        capture: Option<&Path>,
+        publish: bool,
+    ) -> Result<(Vec<String>, AuthoredDeclarationSources), String> {
+        let authored_inputs = unit
+            .authored_source_inputs
+            .as_deref()
+            .filter(|_| publish)
+            .map(|inputs| (inputs, format!("pub::{}::", unit.package)));
+        let mut authored = AuthoredDeclarationSources::new();
+        let texts = std::mem::take(&mut self.sources)
+            .into_iter()
+            .zip(self.files.iter().zip(modules))
+            .enumerate()
+            .map(|(slot, (source, (file, module)))| {
+                let (text, digest) = source.open(&self.staging, capture, slot, file)?;
+                if let Some((inputs, prefix)) = authored_inputs.as_ref().filter(|_| slot >= self.own) {
+                    let path = Path::new(file)
+                        .strip_prefix(&unit.project_root)
+                        .ok()
+                        .and_then(Path::to_str)
+                        .ok_or_else(|| format!("checked source is outside the declaring Loaf: {file}"))?;
+                    let expected = inputs
+                        .get(path)
+                        .ok_or_else(|| format!("checked source has no authored input receipt: {path}"))?;
+                    if digest.unwrap_or_else(|| Sha256::digest([]).into()) != *expected {
+                        return Err(format!(
+                            "checked source differs from the selected authored input: {path}"
+                        ));
+                    }
+                    let owner = module
+                        .module_id
+                        .path()
+                        .strip_prefix(prefix.as_str())
+                        .ok_or_else(|| format!("checked source module is outside the declaring Loaf: {file}"))?;
+                    let segments = if owner == "<module>" {
+                        Vec::new()
+                    } else {
+                        owner.split("::").map(str::to_owned).collect()
+                    };
+                    let owner =
+                        canonicalize_library_declaration_module_path(&canonicalize_source_module_segments(&segments));
+                    if authored
+                        .insert(
+                            owner,
+                            AuthoredSource {
+                                path: path.to_owned(),
+                                digest: *expected,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(format!("checked authored module is supplied more than once: {path}"));
+                    }
+                }
+                Ok(text)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok((texts, authored))
+    }
+
     /// Move the invocation's checked values into the same owned program used by in-process native compilation.
     fn program(
         self,
         modules: Vec<incan_semantics_core::body_ir::BodyIrModule>,
-        sources: Vec<String>,
+        (sources, authored_declaration_sources): (Vec<String>, AuthoredDeclarationSources),
         loaves: Arc<incan_frontend::loaf_index::LoafIndex>,
         package: &str,
     ) -> CheckedProgram {
@@ -478,6 +541,7 @@ impl NativeTrialReceipt {
             files: self.files,
             captured_source_paths: self.captured_source_paths,
             native_documentation: self.native_documentation,
+            authored_declaration_sources,
             signature_documentation: None,
             entry: self.entry,
             own: self.own,

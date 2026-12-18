@@ -56,16 +56,16 @@ impl NativeSourceReceipt {
             .collect()
     }
 
-    /// Restore the exact string once from its bounded input, retaining the original logical source name.
+    /// Restore the exact string once and return the verified digest for its checked publication owner.
     pub(super) fn open(
         self,
         directory: &Path,
         capture: Option<&Path>,
         slot: usize,
         file: &str,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<[u8; 32]>), String> {
         let (source, expected) = match self {
-            Self::Empty => return Ok(String::new()),
+            Self::Empty => return Ok((String::new(), None)),
             Self::Captured(expected) => {
                 let capture = capture.ok_or("checked native source has no captured directory")?;
                 let source = incan_driver::sources::read_captured_source(capture, file)
@@ -84,7 +84,7 @@ impl NativeSourceReceipt {
         if observed != expected {
             return Err(format!("checked native source changed: {file}"));
         }
-        Ok(source)
+        Ok((source, Some(observed)))
     }
 }
 
