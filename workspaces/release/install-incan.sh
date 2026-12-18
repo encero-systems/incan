@@ -48,29 +48,15 @@ has_command() {
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --manifest)
-      [ "$#" -ge 2 ] || fail "--manifest requires a value"
-      manifest_ref="$2"
-      shift 2
-      ;;
-    --target)
-      [ "$#" -ge 2 ] || fail "--target requires a value"
-      target_override="$2"
-      shift 2
-      ;;
-    --archive)
-      [ "$#" -ge 2 ] || fail "--archive requires a value"
-      archive_override="$2"
-      shift 2
-      ;;
-    --incan-home)
-      [ "$#" -ge 2 ] || fail "--incan-home requires a value"
-      incan_home="$2"
-      shift 2
-      ;;
-    --bin-dir)
-      [ "$#" -ge 2 ] || fail "--bin-dir requires a value"
-      bin_dir="$2"
+    --manifest|--target|--archive|--incan-home|--bin-dir)
+      [ "$#" -ge 2 ] || fail "$1 requires a value"
+      case "$1" in
+        --manifest) manifest_ref="$2" ;;
+        --target) target_override="$2" ;;
+        --archive) archive_override="$2" ;;
+        --incan-home) incan_home="$2" ;;
+        --bin-dir) bin_dir="$2" ;;
+      esac
       shift 2
       ;;
     --skip-rust)
@@ -456,16 +442,6 @@ mkdir -p "$extract_dir"
 printf 'Extracting toolchain archive...\n'
 tar -xzf "$archive_file" -C "$extract_dir"
 
-while IFS= read -r command_name; do
-  [ -n "$command_name" ] || continue
-  command_path="$(json_command_path "$manifest_file" "$target" "$command_name")"
-  [ -n "$command_path" ] || command_path="bin/${command_name}"
-  source_path="${extract_dir}/${command_path}"
-  [ -f "$source_path" ] || fail "archive did not contain ${command_name} at ${command_path}"
-done <<COMMANDS
-$(json_commands "$manifest_file")
-COMMANDS
-
 [ -f "${extract_dir}/share/incan/sdk/sdk-inventory.json" ] \
   || fail "archive did not contain share/incan/sdk/sdk-inventory.json"
 for support_crate in incan_lang incan_derive incan_std_primitives incan_std_data incan_std_async incan_std_web incan_std_testing incan_vocab incan_web_macros; do
@@ -473,29 +449,46 @@ for support_crate in incan_lang incan_derive incan_std_primitives incan_std_data
 done
 [ -f "${extract_dir}/crates/Cargo.toml" ] || fail "archive did not contain crates/Cargo.toml"
 
-mkdir -p "$(dirname "$toolchain_dir")" "$bin_dir"
-mv "$extract_dir" "$toolchain_dir"
-
+# Check every input and destination before publishing the version.
+commands="$(json_commands "$manifest_file")"
+links=() sources=() previous=()
 while IFS= read -r command_name; do
   [ -n "$command_name" ] || continue
   command_path="$(json_command_path "$manifest_file" "$target" "$command_name")"
-  [ -n "$command_path" ] || command_path="bin/${command_name}"
-  source_path="${toolchain_dir}/${command_path}"
+  command_path="${command_path:-bin/${command_name}}"
+  source_path="${extract_dir}/${command_path}"
+  [ -f "$source_path" ] || fail "archive did not contain ${command_name} at ${command_path}"
   chmod +x "$source_path"
-  link_path="${bin_dir}/${command_name}"
-  if [ -e "$link_path" ] && [ ! -L "$link_path" ]; then
-    fail "refusing to replace non-symlink command path: ${link_path}"
-  fi
-  ln -sfn "$source_path" "$link_path"
-  printf 'Linked %s -> %s\n' "$link_path" "$source_path"
-done <<COMMANDS
-$(json_commands "$manifest_file")
-COMMANDS
+  links+=("${bin_dir}/${command_name}") sources+=("${toolchain_dir}/${command_path}")
+done <<< "$commands"
+links+=("${incan_home}/current") sources+=("$toolchain_dir")
+for link_path in "${links[@]}"; do
+  [ ! -e "$link_path" ] || [ -L "$link_path" ] || fail "refusing to replace non-symlink path: ${link_path}"
+  old_target=""
+  if [ -L "$link_path" ]; then old_target="$(readlink "$link_path")"; fi
+  previous+=("$old_target")
+done
 
-current_link="${incan_home}/current"
-if [ -e "$current_link" ] && [ ! -L "$current_link" ]; then
-  fail "refusing to replace non-symlink current toolchain path: ${current_link}"
-fi
-ln -sfn "$toolchain_dir" "$current_link"
+# Restore links already switched if a subsequent publication step fails.
+rollback() {
+  local index
+  for ((index=published-1; index>=0; index--)); do
+    if [ -n "${previous[index]}" ]; then
+      ln -sfn "${previous[index]}" "${links[index]}"
+    else
+      rm -f "${links[index]}"
+    fi
+  done
+  mv "$toolchain_dir" "$extract_dir"
+}
+
+mkdir -p "$(dirname "$toolchain_dir")" "$bin_dir"
+mv "$extract_dir" "$toolchain_dir"
+published=0
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then rollback; fi; rm -rf "$tmp_dir"' EXIT
+for ((index=0; index<${#links[@]}; index++)); do
+  published=$((published + 1))
+  ln -sfn "${sources[index]}" "${links[index]}"
+done
 
 printf 'Installed Incan toolchain %s into %s\n' "$toolchain_version" "$toolchain_dir"
