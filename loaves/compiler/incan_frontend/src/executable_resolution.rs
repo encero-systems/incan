@@ -35,8 +35,6 @@ mod published_callable;
 
 pub use published_callable::{PublishedCallableFiles, PublishedCallableLease, PublishedCallableRanges};
 
-use incan_semantics_core::executable_representation::PublishedBodyRange;
-
 mod native_symbols;
 pub use native_symbols::resolve_loaf_native_symbols;
 
