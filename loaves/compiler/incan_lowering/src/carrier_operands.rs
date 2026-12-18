@@ -13,7 +13,7 @@ use crate::builtin_calls::{clone_enum_reference, clone_model_reference, coerce_n
 use crate::callable_calls::carrier_callable_operand;
 use crate::callable_values::owned_callable_value;
 use crate::calls::instantiated_external_call;
-use crate::checked_values::{reference_read_fact, scalar_place};
+use crate::checked_values::{clone_nominal_operand, reference_read_fact, scalar_place};
 use crate::closures::function_assignment;
 use crate::compiler_record_adapters::semantic_key_matches_native;
 use crate::decls::library_enum_item;
@@ -179,6 +179,16 @@ pub fn boundary_plan_operand(
         }
         (PlanType::EnumRef(owner, name), PlanType::Enum(target_owner, _)) if owner == target_owner => {
             return Ok(clone_enum_reference(builder, value, *owner, name, span));
+        }
+        (PlanType::ModelMutRef(owner, name), PlanType::Model(target_owner, target_name))
+        | (PlanType::EnumMutRef(owner, name), PlanType::Enum(target_owner, target_name))
+            if owner == target_owner
+                && name == target_name
+                && let OperandKind::Copy(place) | OperandKind::Move(place) = value.kind =>
+        {
+            // The owned destination snapshots the current payload while the pattern remains a writable view.
+            let referent = dereferenced_place(&place, target.clone(), span)?;
+            return clone_nominal_operand(builder, referent, span);
         }
         _ => {}
     }
