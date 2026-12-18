@@ -1,4 +1,4 @@
-# RFC 105: `oven architect` rule engine for design, safety, idiom, maintainability, and risk findings
+# RFC 105: `oven architect` rule engine for design, safety, idiom, maintainability, efficiency, and risk findings
 
 - **Status:** Planned
 - **Created:** 2026-05-24
@@ -22,7 +22,7 @@
 
 ## Summary
 
-This RFC proposes `oven architect` as a deterministic code-advice command for direct Incan source and for Oven-managed projects authored in Incan, Rust, or both. The command reports evidence-backed findings across architecture, safety, idiom usage, maintainability, and deterministic risk signals by running maintainable rules over the shared compiler-backed codegraph defined by RFC 106. The central goal is not to create a broad subjective linter, but to create a durable rule authoring surface where new advice can be added cheaply, tested precisely, calibrated against real projects, and consumed by humans, agents, editors, and CI without relying on model inference for core detection.
+This RFC proposes `oven architect` as a deterministic code-advice command for direct Incan source and for Oven-managed projects authored in Incan, Rust, or both. The command reports evidence-backed findings across architecture, safety, idiom usage, maintainability, efficiency, and deterministic risk signals by running maintainable rules over the shared compiler-backed codegraph defined by RFC 106. The central goal is not to create a broad subjective linter, but to create a durable rule authoring surface where new advice can be added cheaply, tested precisely, calibrated against real projects, and consumed by humans, agents, editors, and CI without relying on model inference for core detection.
 
 ## Core model
 
@@ -31,7 +31,7 @@ This RFC proposes `oven architect` as a deterministic code-advice command for di
 3. **Provenance is preserved:** Every source-backed fact and finding retains whether the source is authored, generated, external, or projected, plus its source facet and selected project authority. Generated Rust is not an independently authored implementation merely because it is visible to the graph.
 4. **Rules interpret facts:** Each rule consumes typed fact views and emits findings with qualified rule names, priorities, categories, confidence, evidence, suggestions, and risks. A rule declares the fact capabilities and languages it supports rather than assuming every source owner is Incan.
 5. **Findings are advisory by default:** Architect findings are not compiler errors. They describe design pressure or code-shape opportunities with enough evidence for a human or agent to decide whether to act. RFC 127 assigns catalog levels (`allow`, `warn`, `deny`, and `forbid`) that may make selected findings fail `oven architect`; that enforcement remains tooling policy and never turns the finding into a compiler error.
-6. **Categories are explicit:** Architecture findings, safety findings, idiom findings, maintainability findings, and risk findings remain separate in qualified rule names and profiles even when they share one command.
+6. **Categories are explicit:** Architecture findings, safety findings, idiom findings, maintainability findings, efficiency findings, and risk findings remain separate in qualified rule names and profiles even when they share one command.
 7. **Broad collection, precise classification:** The command should scan the requested scope broadly and emit evidence-backed findings across categories. Confidence, category, profile, baseline, and priority decide presentation and action pressure; they should not erase valid findings up front merely because the finding is local, optional, or not architectural.
 8. **Rule authoring is a product surface:** The feature is only maintainable if adding a rule means using stable typed facts and reusable queries, not hand-parsing raw graph nodes or reimplementing per-language syntax walks.
 9. **Peer context is explicit:** Projects may declare locally meaningful peer groups such as command handlers, lowering passes, adapters, registries, or generators. A broad category may contain several valid peer groups; names and filesystem position are useful signals, not sufficient proof of membership or intent.
@@ -43,21 +43,24 @@ Incan and Rust already have syntax checks, semantic checks, formatters, tests, a
 
 The first experiments with an architecture-advice command showed that deterministic rules can surface useful pressure when they report concrete source evidence and classify action pressure separately from proof strength. Repeated match dispatch can reveal a growing operation boundary. Fail-fast calls inside public APIs can reveal recoverability problems. Body-shape facts can also support maintainability findings such as compound-assignment candidates, single-use trivial helpers, append-only list builders that could become comprehensions, or `Result` matches that could use RFC 070 combinators.
 
+Wasteful designs are pressure the existing tools also miss. A program can parse, typecheck and pass its tests while doing the same work many times over. Incan's own 0.6 toolchain carried such designs. A storage collector re-read and re-parsed the same 215 KB manifest once per view for every live reader, about a million line parses per reader. Every reader that ended left a lease file behind, so each collection opened and locked more than ten thousand files to find a few dozen live ones. Installed verification ran a whole-store collection after every phase. Records were decoded whole to read one field, and a key check built one string per character. None of these was caught by a check: each was found by profiling a release step that had become hours slower. Each is a local shape that checked facts can show: a read of durable data inside a loop whose arguments do not depend on the loop, a whole-collection traversal reached once per item, a resource acquired without a release on every exit path. Architect should report those shapes before they reach a profiler.
+
 Without a formal rule engine, each new check risks becoming a one-off command-private or language-private syntax walk with custom parsing, inconsistent output, and ad hoc severity. That path does not scale, especially when the same project can contain authored Incan and Rust. The value is in a shared substrate: one Oven-selected project graph, one bilingual codegraph, one typed query layer, one finding model, one de-duplication path, and many small rules that are easy to review and calibrate.
 
 This feature also matters for agent workflows. Agents can already make broad refactoring suggestions, but those suggestions are often expensive to verify and easy to overfit. `oven architect` should provide deterministic evidence that an agent can use as grounding: exact files, lines, matched domains, shared patterns, call sites, usage counts, and counterexample risks. A model may summarize or prioritize findings, but the core detection should remain inspectable and reproducible.
 
 ## Goals
 
-- Define `oven architect` as the umbrella command for deterministic design, safety, idiom, maintainability, and risk-signal advice.
+- Define `oven architect` as the umbrella command for deterministic design, safety, idiom, maintainability, efficiency, and risk-signal advice.
 - Provide a stable finding model with qualified rule name, category, priority, confidence, evidence, pressure, suggestions, risks, and machine-readable output.
 - Provide direct Incan file and directory scanning outside a Loaf, and Oven-selected package or workspace scanning inside a Loaf, with deterministic source, module, and finding de-duplication across Incan and Rust facets. The same finding model should support PR-diff and graph-snapshot scopes.
 - Treat Rust-only, Incan-only, and mixed Loaves as first-class project analysis scopes.
 - Preserve language, source role, source facet, generation provenance, and selected Oven project authority in graph facts and finding evidence.
-- Establish rule categories and profiles so users can run architecture-only, safety-only, idiom-only, maintainability-only, risk-only, or all-rule scans.
+- Establish rule categories and profiles so users can run architecture-only, safety-only, idiom-only, maintainability-only, efficiency-only, risk-only, or all-rule scans.
 - Establish a maintainable rule authoring surface based on typed facts and reusable queries over codegraph data.
-- Extend codegraph body facts as needed for rule families such as match dispatch, call sites, references, assignment/update shapes, helper usage, loop-builder shapes, and result-match shapes.
+- Extend codegraph body facts as needed for rule families such as match dispatch, call sites, references, assignment/update shapes, helper usage, loop-builder shapes, result-match shapes, loop context, storage effects, and resource lifetimes.
 - Include maintainability findings in scope when they have clear evidence, useful counterexamples, and calibrated confidence.
+- Include efficiency findings for work a design repeats or does not need when checked facts show the shape, with measured profiles as optional evidence rather than the detection source.
 - Include deterministic risk findings when local inputs such as coverage, churn, ownership, co-change, or decision records are available, while keeping risk evidence separate from architecture recommendations.
 - Keep detection deterministic; no language model is required for core finding generation.
 - Support text output for humans and stable JSON output for tools, agents, editors, and CI.
@@ -76,7 +79,8 @@ This feature also matters for agent workflows. Agents can already make broad ref
 - This RFC does not attempt to infer developer intent from names alone.
 - This RFC does not make a similarity score, inferred peer membership, or outlier classification an architectural finding by itself.
 - This RFC does not allow an exploratory baseline to fail CI by default, silently update itself from a scan, or promote an observed pattern into a deterministic rule automatically.
-- This RFC does not require every possible maintainability rule or risk signal.
+- This RFC does not require every possible maintainability rule, efficiency rule, or risk signal.
+- This RFC does not predict running time or replace profiling. Efficiency rules report work that a design repeats or does not need; they do not estimate cost from input sizes they cannot see.
 - This RFC does not itself define automatic rewrites or apply fixes. RFC 127 defines the separate `oven architect --fix` mode over catalog findings.
 - This RFC does not itself decide whether a reported finding should be fixed in the current change. RFC 127 preserves that separation through explicit `--fix` invocation and per-rule fix policy; other findings remain decisions for the user, CI, or a fix loop.
 - This RFC does not define a public plugin ABI for third-party binary rule packages.
@@ -144,12 +148,13 @@ Suggestion: Consider a format-handler registry if adding one format requires sho
 Risk: Keep exhaustive local matches if the format set is closed, the operations are genuinely local, and cross-format registration would obscure control flow.
 ```
 
-Architect findings use categories. Architecture findings describe design pressure. Safety findings describe failure or recoverability risk. Idiom findings describe opportunities to use Incan features more directly. Maintainability findings describe local readability, cleanup, or code-shape pressure. Risk findings describe deterministic prioritization evidence such as churn, weak coverage, co-change, or ownership spread.
+Architect findings use categories. Architecture findings describe design pressure. Safety findings describe failure or recoverability risk. Idiom findings describe opportunities to use Incan features more directly. Maintainability findings describe local readability, cleanup, or code-shape pressure. Efficiency findings describe work a design repeats or does not need. Risk findings describe deterministic prioritization evidence such as churn, weak coverage, co-change, or ownership spread.
 
 ```text
 safety.fail_fast_boundary_call
 idiom.result_combinator_candidate
 maintainability.single_use_trivial_helper
+efficiency.loop_invariant_read
 risk.untested_hotspot
 arch.repeated_match_dispatch
 ```
@@ -200,6 +205,22 @@ match parsed:
 
 The finding can suggest `parsed.map(clean)` because one branch transforms the `Ok` payload and the `Err` branch passes through unchanged.
 
+An efficiency finding names the repeated work and how often it repeats, in source terms rather than in seconds.
+
+```incan
+for entry in manifest.views:
+    selected = read_manifest(root, generation, digest, entry.view)?
+```
+
+Only the selected view depends on the loop. The file that `read_manifest` reads and parses is chosen by `root`, `generation` and `digest`, which do not.
+
+```text
+[P2] Durable read repeated inside a loop
+Pressure: `read_manifest` reads and parses the same file once per item of `manifest.views`; only its view argument depends on the loop.
+Suggestion: Read the manifest once before the loop and select each view from the parsed value.
+Risk: Keep the read inside the loop if each iteration must observe changes another writer makes to the file.
+```
+
 ## Reference-level explanation
 
 ### Command behavior
@@ -220,7 +241,7 @@ The requested scope is the scan boundary. Maintainability findings are not limit
 
 The report must have one typed Incan model contract independent of its rendering. The command must provide text and JSON renderers; JSON is one projection, not the semantic authority or the required representation for every consumer. Other explicit renderers may use YAML or TOML without changing findings, rule identities or coverage. This RFC defines required information and compatibility semantics, not an exact serialization schema.
 
-The command should provide `--profile` with at least `architecture`, `safety`, `idioms`, `maintainability`, `risk`, `experimental`, and `all`. The default profile must include all stable supported rule categories, with category, profile and priority filters explicit. Experimental rules remain opt-in, including when all is selected. A missing frontend capability must be visible as missing coverage rather than silently dropping the affected rule family. `experimental` is opt-in and may contain peer-baseline review candidates; `all` excludes it unless the user requests it explicitly.
+The command should provide `--profile` with at least `architecture`, `safety`, `idioms`, `maintainability`, `efficiency`, `risk`, `experimental`, and `all`. The default profile must include all stable supported rule categories, with category, profile and priority filters explicit. Experimental rules remain opt-in, including when all is selected. A missing frontend capability must be visible as missing coverage rather than silently dropping the affected rule family. `experimental` is opt-in and may contain peer-baseline review candidates; `all` excludes it unless the user requests it explicitly.
 
 ### Finding model
 
@@ -280,6 +301,17 @@ Safety rules describe recoverability, fail-fast behavior, partial handling, unch
 Idiom rules describe opportunities to use a language or standard-library feature more directly. The first stable idiom rules are Incan-specific: Result combinator candidates, iterator adapter candidates, generator/comprehension candidates, and compound assignment candidates. Rust-local style and expression advice remains with Rust tooling unless Architect can add project-wide context that the language linter does not have.
 
 Maintainability rules describe local readability, cleanup, or code-shape pressure. Single-use trivial helpers, repeated literals, unnecessary wrappers, long branch-heavy functions, broad type plumbing, parallel fixture lists, and append-only builders belong here when detected with concrete evidence.
+
+Efficiency rules describe work that a design repeats or does not need. Examples:
+
+- a read or parse of durable data inside a loop whose selecting arguments do not depend on the loop;
+- a whole-collection or whole-store traversal reached once per item, phase or test;
+- a whole record decoded where the body uses one field;
+- a string built per character in a loop;
+- nested scans over two growing collections where a map would serve;
+- a lock, lease, worker or temporary file acquired without a release on every exit path, so that state grows with history rather than with live use.
+
+An efficiency finding reports the shape and its multiplier in source terms, such as "once per item of `manifest.views`". It does not claim a running time. A supplied profile may raise the finding's priority, as coverage evidence does for risk rules; a missing profile is absent evidence, not proof that the code is cheap.
 
 Risk rules describe deterministic prioritization evidence rather than recommendations by themselves. Untested hotspots, churn, ownership spread, co-change without structural edges, decision staleness, and code-age volatility belong here when the required local inputs are available. Risk findings must expose raw contributing measures and caveats rather than only a composite score.
 
@@ -363,6 +395,14 @@ Function body summary facts should identify simple shapes such as single-return 
 
 Result-match facts should identify branch-preserving transformations only when the matched expression is known to be a `Result[T, E]` or the syntactic shape is unambiguous enough for an idiom finding with appropriate confidence.
 
+Efficiency rules need loop, effect and resource facts:
+
+- **Loop context:** call-site facts must record the enclosing loops and which arguments depend on each loop's variables.
+- **Callee summaries:** for each function, conservatively and through calls, whether it reads or writes durable storage, traverses the whole of a collection or store it is given, or decodes a whole record.
+- **Resource pairing:** each acquisition of a lock, lease, worker or temporary file is paired with the releases reachable from it.
+
+A summary that cannot be established stays unknown, and the rule is disabled for that owner rather than guessing.
+
 Risk rules may consume optional process facts such as git churn, ownership, co-change, coverage reports, and decision records when available. Missing optional inputs must be represented as absent evidence, not as zero risk.
 
 ### Suppression and baselining
@@ -377,7 +417,7 @@ Suppressions and baselines must preserve qualified rule name and evidence identi
 
 ### Profiles
 
-Profiles let users choose the kind of advice they want. `architecture` should include cross-cutting design pressure. `safety` should include fail-fast and recoverability risk. `idioms` should include feature-usage opportunities. `maintainability` should include local readability, cleanup, and code-shape findings. `risk` should include deterministic prioritization evidence. `all` should include every non-experimental rule.
+Profiles let users choose the kind of advice they want. `architecture` should include cross-cutting design pressure. `safety` should include fail-fast and recoverability risk. `idioms` should include feature-usage opportunities. `maintainability` should include local readability, cleanup, and code-shape findings. `efficiency` should include repeated or unneeded work. `risk` should include deterministic prioritization evidence. `all` should include every non-experimental rule.
 
 Rules may belong to more than one profile only when that does not blur the category. For example, a public fail-fast boundary call is a safety finding even if it also has architecture implications.
 
@@ -411,6 +451,16 @@ RFC 127's `comprehension_over_loop` catalog entry reports append-only list build
 
 `maintainability.unreachable_public_surface` reports a public declaration with no production reachability when the selected project graph is complete enough to support that claim. Unresolved Rust dynamic dispatch must remain affected or unknown according to RFC 106's lower-bound reachability rule; absence of a statically resolved caller is not sufficient by itself.
 
+`efficiency.loop_invariant_read` reports a call that reads or parses durable data inside a loop when the arguments that select the data do not depend on the loop. The finding names the loop as the multiplier. A read that must observe another writer's changes between iterations is a counterexample.
+
+`efficiency.per_item_whole_traversal` reports a traversal of a whole collection or store that is reached once per item, phase or test of an enclosing loop or sequence.
+
+`efficiency.whole_decode_for_field` reports a full record decode whose result is used only for fields that a field-level read of the same record type provides.
+
+`efficiency.per_character_string` reports a loop over a string's characters that builds or compares a one-character string at each step where a byte- or code-point-level operation exists.
+
+`efficiency.unreleased_resource` reports a lock, lease, worker or temporary file that an operation acquires without a release on every exit path.
+
 `risk.untested_hotspot` reports files, modules, declarations, or architecture findings with high change frequency and weak test or coverage evidence when those process facts are available. The rule must expose the contributing churn and coverage facts rather than only a score.
 
 ## Alternatives considered
@@ -443,6 +493,8 @@ The codegraph fact model will grow. If facts are added without a typed query lay
 
 Some maintainability findings are subjective. A helper that looks unnecessary may carry important domain meaning. A loop that could be a comprehension may be clearer as a loop when side effects are about to be added. The finding model must make room for this uncertainty through confidence and risk text.
 
+Efficiency rules see shapes, not sizes. A loop-invariant read over three items costs nothing measurable, while the same shape over a thousand views cost a release hours. Rules report the multiplier in source terms and leave priority to evidence such as declared collection bounds or a supplied profile, rather than marking every repeated call urgent.
+
 Project-wide scanning may be slower than entry-point scanning, especially for mixed Loaves whose Rust facts require compiler-grade inspection. The implementation should reuse Oven and codegraph identities where possible and leave room for caching, but correctness and evidence take priority over premature optimization.
 
 ## Implementation architecture
@@ -451,7 +503,7 @@ This section is non-normative.
 
 The recommended internal shape is a layered pipeline: direct-source or Oven project selection, Incan and Rust semantic fact extraction into the shared RFC 106 graph, provenance-preserving typed fact views, query indexes, project peer context and boundary metadata, independent rule modules, finding normalization, de-duplication, profile filtering, and text/JSON rendering.
 
-Oven should supply project selection and operational authority, not semantic interpretation. The Incan and Rust frontend infrastructure should produce source facts through the codegraph layer. Architect should own neither parsing, typechecking, Rust project reconstruction, nor Loaf resolution. Architect rules should operate over typed views such as declarations, cross-language identities, reachability, match dispatch sites, call sites, references, assignment/update candidates, usage counts, loop-builder shapes, and result-match shapes.
+Oven should supply project selection and operational authority, not semantic interpretation. The Incan and Rust frontend infrastructure should produce source facts through the codegraph layer. Architect should own neither parsing, typechecking, Rust project reconstruction, nor Loaf resolution. Architect rules should operate over typed views such as declarations, cross-language identities, reachability, match dispatch sites, call sites, references, assignment/update candidates, usage counts, loop-builder shapes, result-match shapes, loop contexts, effect summaries, and resource lifetimes.
 
 The rule engine should provide a small metadata contract for rule authors. A rule should declare its code, category, default priority, confidence, profiles, applicability, supported languages or capabilities, required facts, accepted source roles, and explanation. A rule should receive a query context and emit findings. Project peer context is separate from rule metadata: it describes locally meaningful comparable scopes and declared boundary intent, and must preserve whether each claim is declared, derived, or experimental.
 
@@ -465,7 +517,7 @@ Experimental peer-baseline analysis is a consumer of the same fact and query lay
 
 - **Oven project model**: Inside a Loaf, Architect must consume Oven's selected workspace members, authored source facets, dependencies, generated inputs, source roles, and graph authority without becoming a second resolver.
 - **Incan parser / AST**: No new user syntax is required, but Incan source traversal must expose enough body shapes for codegraph facts.
-- **Incan typechecker / Symbol resolution**: Rules may need checked public API metadata, resolved imports, type facts for `Result` shapes, and symbol usage information.
+- **Incan typechecker / Symbol resolution**: Rules may need checked public API metadata, resolved imports, type facts for `Result` shapes, symbol usage information, and the loop, effect and resource facts that efficiency rules require.
 - **Rust inspection / compiler facts**: Rust-only and mixed Loaves require declaration, reference, call, visibility, reachability, public-contract, and provenance facts in the same RFC 106 identities and relationships used for Incan. Dynamic Rust reachability must retain RFC 106's lower-bound semantics.
 - **IR Lowering**: No required impact.
 - **Emission**: No required impact.
