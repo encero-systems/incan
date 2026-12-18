@@ -228,7 +228,7 @@ model! { CheckedRegistryEntry {
     subject_anchor: 0x2a2ae6969351,
     provenance: 0x96d815328a42,
     reexport_paths: 0x504aceeb2dbe,
-} }
+} default [owner_types] }
 
 model! { CheckedRegistryReexport {
     path: 0xa0af9f865bf6,
