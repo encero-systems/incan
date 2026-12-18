@@ -129,7 +129,7 @@ pub def write_receipt(
     if run.options.prove_fixed_point:
         compiler_build = "native-fixed-point"
     mut parity = JsonValue.null()
-    if outcome == "passed":
+    if outcome == "passed" and not run.options.build_stage:
         parity = JsonValue.bool(true)
     mut reference = JsonValue.null()
     origin = run.paths.output.joinpath(REFERENCE_ORIGIN)
@@ -158,7 +158,10 @@ pub def write_receipt(
         )
         json_result(value.set("stage_seed", stage))?
     if not verification.is_null():
-        json_result(value.set("verification", verification))?
+        field = match run.options.build_stage:
+            true => "stage_installation"
+            false => "verification"
+        json_result(value.set(field, verification))?
     if let Some(evidence) = driver_evidence:
         evidence.attach(value)?
     return write_json(run.paths.output.joinpath(RELEASE_RECEIPT), value)

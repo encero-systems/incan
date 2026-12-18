@@ -11,6 +11,9 @@ from release_receipts import RELEASE_RECEIPT
 from release_run import ReleaseSeed
 from release_support import digest, full_sha, seed_toolchain_directory
 
+pub const STAGE_INSTALLED: str = "stage-installed"
+pub const STAGE_INSTALLATION_SCHEMA: str = "incan.stage-installation/1"
+
 const BUNDLE_ARCHIVE: str = "toolchain.tar.zst"
 
 
@@ -49,13 +52,17 @@ pub def select_release_seed(
 def verify_stage_release(
     release: Path, source: str, target: str, published: str, expected: str, home: Path, lsp: Path,
 ) -> Result[None, str]:
-    """Bind the stage archive and its qualified release to the selected installed generation."""
+    """Bind the stage archive and its installation evidence to the selected installed generation."""
     receipt = read_json(release.joinpath(RELEASE_RECEIPT))?
     require_stage_field(receipt, "schema", "incan.release-rehearsal/1", "stage receipt schema")?
     require_stage_field(receipt, "source_sha", source, "stage receipt source commit")?
     require_stage_field(receipt, "host", target, "stage receipt host")?
     require_stage_field(receipt, "outcome", "passed", "stage receipt outcome")?
-    require_stage_field(receipt, "phase", "complete", "stage receipt terminal phase")?
+    terminal = required_text(receipt, "phase")?
+    field, schema = match terminal:
+        STAGE_INSTALLED => ("stage_installation", str(STAGE_INSTALLATION_SCHEMA))
+        "complete" => ("verification", "incan.verified-installation/1")
+        _ => return Err(f"stage receipt terminal phase {terminal} does not prove installation")
     require_stage_field(receipt, "published_seed", published, "stage receipt published seed")?
     if receipt.get("stage_seed").is_some():
         return Err("stage receipt must name the published seed directly")
@@ -64,10 +71,10 @@ def verify_stage_release(
     actual = "sha256:" + digest(release.joinpath("bundle").joinpath(BUNDLE_ARCHIVE))?
     if actual != expected:
         return Err(f"stage bundle digest {actual} differs from pinned {expected}")
-    verification = json_result(receipt.require("verification")).map_err(
-        (_) => "stage receipt has no installed verification identity. Release with --retain-verified-home",
+    verification = json_result(receipt.require(field)).map_err(
+        (_) => "stage receipt has no installed identity. Release with --build-stage or --retain-verified-home",
     )?
-    require_stage_field(verification, "schema", "incan.verified-installation/1", "stage installation schema")?
+    require_stage_field(verification, "schema", schema, "stage installation schema")?
     require_stage_field(verification, "source_sha", source, "stage installation source commit")?
     generation = home.joinpath(seed_toolchain_directory(home)?)
     require_installed_member(verification, "manifest_sha256", generation.joinpath("toolchain.json"))?
@@ -91,3 +98,16 @@ def require_stage_field(value: JsonValue, key: str, expected: str, detail: str) 
     if found != expected:
         return Err(f"{detail} {found} differs from expected {expected}")
     return Ok(None)
+
+
+pub def stage_installation(home: Path, source: str) -> Result[JsonValue, str]:
+    """Record the exact installed members a second-step release authenticates before using this seed."""
+    generation = home.joinpath(seed_toolchain_directory(home)?)
+    return Ok(JsonValue.object({
+        "schema": JsonValue.string(STAGE_INSTALLATION_SCHEMA),
+        "home": JsonValue.string(home.name()),
+        "source_sha": JsonValue.string(source),
+        "manifest_sha256": JsonValue.string(digest(generation.joinpath("toolchain.json"))?),
+        "launcher_sha256": JsonValue.string(digest(home.joinpath("bin/incan"))?),
+        "lsp_sha256": JsonValue.string(digest(home.joinpath("bin/incan-lsp"))?),
+    }))

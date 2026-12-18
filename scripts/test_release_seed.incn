@@ -6,7 +6,7 @@ from std.tempfile import TemporaryDirectory
 from build_toolchain_pin import BuildToolchainPin, StagePin
 from check_support import io_result, json_result, make_directory, write
 from release_receipts import RELEASE_RECEIPT
-from release_seed import select_release_seed
+from release_seed import STAGE_INSTALLED, select_release_seed, stage_installation
 from release_support import digest, parse_release_options, write_json
 
 const TARGET: str = "aarch64-apple-darwin"
@@ -45,8 +45,25 @@ def test_release_admits_the_stage_installation_named_by_its_pin() -> Result[None
     receipt_path = root.joinpath(RELEASE_RECEIPT)
     write_json(receipt_path, receipt)?
     options = parse_release_options([TOP, "out", "--seed-source", STAGE, "--stage-seed-release", root.0])?
+    assert options.prove_fixed_point
+    assert parse_release_options([TOP, "out", "--stage-seed-release", root.0, "--stamp-signer"]).is_err()
     selected = select_release_seed(pin, TARGET, options.seed_source, home, lsp, options.stage_seed_release)?
     assert selected.source == STAGE and selected.stage_bundle == pinned and selected.published == reference
+    built = parse_release_options([STAGE, "out", "--build-stage"])?
+    assert built.build_stage and not built.prove_fixed_point
+    for incompatible in ["--prove-fixed-point", "--fixed-point-only", "--stamp-signer"]:
+        assert parse_release_options([STAGE, "out", "--build-stage", incompatible]).is_err()
+    assert parse_release_options([STAGE, "out", "--build-stage", "--stage-seed-release", root.0]).is_err()
+
+    json_result(receipt.set("phase", JsonValue.string(STAGE_INSTALLED)))?
+    json_result(receipt.set("stage_installation", stage_installation(home, STAGE)?))?
+    write_json(receipt_path, receipt)?
+    assert select_release_seed(pin, TARGET, STAGE, home, lsp, root.0)?.stage_bundle == pinned
+    json_result(receipt.set("phase", JsonValue.string("packed")))?
+    write_json(receipt_path, receipt)?
+    assert "does not prove installation" in refusal(pin, TARGET, home, lsp, root)
+    json_result(receipt.set("phase", JsonValue.string(STAGE_INSTALLED)))?
+    write_json(receipt_path, receipt)?
     assert "has no bundle digest for x86_64-unknown-linux-gnu" in refusal(
         pin, "x86_64-unknown-linux-gnu", home, lsp, root,
     )
