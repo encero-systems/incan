@@ -8,9 +8,12 @@ scalar arithmetic is Montgomery multiplication; points are Jacobian with Montgom
 
 from std.encoding.hex import unhexlify
 from error_text import encoding_result
+from montgomery import (
+    LIMB_BITS, Modulus, add_modular, bit_of, compare, from_montgomery, inverted, is_zero,
+    modulus, multiply, subtract_modular, subtracted, to_montgomery,
+)
+from montgomery import number_big as number
 
-const LIMB_BITS: int = 24
-const LIMB_MASK: int = 16777215
 
 
 pub enum Curve(str):
@@ -18,17 +21,6 @@ pub enum Curve(str):
 
     P256 = "P-256"
     P384 = "P-384"
-
-
-model Modulus:
-    """An odd modulus with its Montgomery constants."""
-
-    value: list[int]
-    # The negated inverse of the lowest limb, modulo the limb base.
-    inverse: int
-    # The Montgomery form of one, and the square of the Montgomery radix.
-    one: list[int]
-    radix_squared: list[int]
 
 
 model Domain:
@@ -147,151 +139,11 @@ def parameter(text: str) -> Result[bytes, str]:
     return encoding_result(unhexlify(text))
 
 
-def modulus(value: list[int]) -> Modulus:
-    """Derive an odd modulus's Montgomery constants: Newton's iteration for the limb inverse, doubling for the radix."""
-    mut inverse: int = 1
-    for _ in range(6):
-        product = (value[0] * inverse) & LIMB_MASK
-        inverse = (inverse * ((LIMB_MASK + 3 - product) & LIMB_MASK)) & LIMB_MASK
-    limbs = len(value)
-    mut power: list[int] = [0 for _ in range(limbs)]
-    power[0] = 1
-    mut one: list[int] = []
-    for step in range(2 * LIMB_BITS * limbs):
-        if step == LIMB_BITS * limbs:
-            one = power.clone()
-        power = add_modular(power, power, value)
-    return Modulus(value=value, inverse=(LIMB_MASK + 1 - inverse) & LIMB_MASK, one=one, radix_squared=power)
-
-
-def number(octets: bytes, limbs: int) -> list[int]:
-    """Read big-endian octets into `limbs` limbs; the callers bound the length."""
-    mut value: list[int] = [0 for _ in range(limbs)]
-    count = len(octets)
-    for index in range(count):
-        position = count - 1 - index
-        limb = index // 3
-        if limb < limbs:
-            shift = 8 * (index % 3)
-            value[limb] = value[limb] | (int(octets[position]) << shift)
-    return value
-
-
-def is_zero(value: list[int]) -> bool:
-    """Return whether every limb is zero."""
-    for limb in value:
-        if limb != 0:
-            return false
-    return true
-
-
-def compare(left: list[int], right: list[int]) -> int:
-    """Order two numbers of equal limb count: negative, zero or positive."""
-    for offset in range(len(left)):
-        index = len(left) - 1 - offset
-        if left[index] > right[index]:
-            return 1
-        if left[index] < right[index]:
-            return -1
-    return 0
-
-
-def subtracted(left: list[int], right: list[int]) -> list[int]:
-    """Subtract modulo the limb count's range; the callers know the true difference fits."""
-    mut result: list[int] = [0 for _ in range(len(left))]
-    mut borrow: int = 0
-    for index in range(len(left)):
-        difference = left[index] + LIMB_MASK + 1 - right[index] - borrow
-        result[index] = difference & LIMB_MASK
-        borrow = 1 - (difference >> LIMB_BITS)
-    return result
-
-
 def reduced(value: list[int], bound: list[int]) -> list[int]:
     """Subtract `bound` once when `value` reaches it."""
     if compare(value, bound) >= 0:
         return subtracted(value, bound)
     return value
-
-
-def add_modular(left: list[int], right: list[int], bound: list[int]) -> list[int]:
-    """Add two reduced numbers modulo `bound`."""
-    mut result: list[int] = [0 for _ in range(len(left))]
-    mut carry: int = 0
-    for index in range(len(left)):
-        total = left[index] + right[index] + carry
-        result[index] = total & LIMB_MASK
-        carry = total >> LIMB_BITS
-    if carry != 0 or compare(result, bound) >= 0:
-        return subtracted(result, bound)
-    return result
-
-
-def subtract_modular(left: list[int], right: list[int], bound: list[int]) -> list[int]:
-    """Subtract two reduced numbers modulo `bound`."""
-    if compare(left, right) >= 0:
-        return subtracted(left, right)
-    return subtracted(left, subtracted(right, bound))
-
-
-def multiply(left: list[int], right: list[int], bound: Modulus) -> list[int]:
-    """Montgomery multiplication, coarsely integrated operand scanning."""
-    limbs = len(bound.value)
-    mut window: list[int] = [0 for _ in range(limbs + 2)]
-    for outer in range(limbs):
-        mut carry: int = 0
-        for inner in range(limbs):
-            total = window[inner] + left[inner] * right[outer] + carry
-            window[inner] = total & LIMB_MASK
-            carry = total >> LIMB_BITS
-        top = window[limbs] + carry
-        window[limbs] = top & LIMB_MASK
-        window[limbs + 1] = top >> LIMB_BITS
-        quotient = (window[0] * bound.inverse) & LIMB_MASK
-        carry = (window[0] + quotient * bound.value[0]) >> LIMB_BITS
-        for inner in range(1, limbs):
-            total = window[inner] + quotient * bound.value[inner] + carry
-            window[inner - 1] = total & LIMB_MASK
-            carry = total >> LIMB_BITS
-        folded = window[limbs] + carry
-        window[limbs - 1] = folded & LIMB_MASK
-        window[limbs] = window[limbs + 1] + (folded >> LIMB_BITS)
-    result: list[int] = window[0:limbs]
-    if window[limbs] != 0 or compare(result, bound.value) >= 0:
-        return subtracted(result, bound.value)
-    return result
-
-
-def to_montgomery(value: list[int], bound: Modulus) -> list[int]:
-    """Enter Montgomery form."""
-    return multiply(value, bound.radix_squared, bound)
-
-
-def from_montgomery(value: list[int], bound: Modulus) -> list[int]:
-    """Leave Montgomery form."""
-    mut unit: list[int] = [0 for _ in range(len(value))]
-    unit[0] = 1
-    return multiply(value, unit, bound)
-
-
-def inverted(value: list[int], bound: Modulus) -> list[int]:
-    """Invert a nonzero Montgomery value modulo a prime, by raising it to the prime less two."""
-    mut two: list[int] = [0 for _ in range(len(value))]
-    two[0] = 2
-    exponent = subtracted(bound.value, two)
-    mut result = bound.one.clone()
-    for offset in range(LIMB_BITS * len(exponent)):
-        bit = LIMB_BITS * len(exponent) - 1 - offset
-        result = multiply(result, result, bound)
-        if bit_of(exponent, bit):
-            result = multiply(result, value, bound)
-    return result
-
-
-def bit_of(value: list[int], bit: int) -> bool:
-    """Read one bit of a number."""
-    shift = bit % LIMB_BITS
-    return ((value[bit // LIMB_BITS] >> shift) & 1) == 1
 
 
 def on_curve(field: Modulus, b: list[int], x: list[int], y: list[int]) -> bool:
