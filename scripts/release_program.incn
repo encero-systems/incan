@@ -127,7 +127,7 @@ from release_verification import (
 from release_verifier_teardown import finish_installed_verifier
 from relink import DriverBuild, Relink, release_relink
 from verify_fixed_point import prove_fixed_point
-from verification_options import RECLAIM_VERIFICATION_WORK
+from verification_options import RECLAIM_VERIFICATION_WORK, RETAIN_VERIFICATION_BAKERY, RETIRE_BUILDER_BAKERY
 
 
 def main() -> None:
@@ -812,6 +812,13 @@ def prepare_installation(
     environment[str(RECLAIM_VERIFICATION_WORK)] = match run.options.keep_trees:
         true => "0"
         false => "1"
+    environment[str(RETAIN_VERIFICATION_BAKERY)] = match run.options.retain_verified_home:
+        true => "1"
+        false => "0"
+    release_owned = not run.options.keep_trees and get_or("INCAN_BAKERY", "") == ""
+    environment[str(RETIRE_BUILDER_BAKERY)] = match release_owned and reuse == run.paths.home.joinpath("bakery").0:
+        true => "1"
+        false => "0"
     environment["INCAN_BUILDER_HOME"] = run.paths.home.0
     # Oven selects the installed compiler and native inputs before looking up each unit's full key.
     environment["INCAN_BUILDER_BAKERY"] = reuse

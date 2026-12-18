@@ -27,6 +27,7 @@ from verify_installation import (
     verification_phase_arguments,
     verification_phase_names,
     verification_phase_plans,
+    verification_reader_plans,
 )
 from check_support import io_result, make_directory, read, repository_from_working_directory, write
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
@@ -191,6 +192,10 @@ def test_installed_gates_share_the_home_until_memory_measurement() -> Result[Non
     for jobs in [1, 2, 6]:
         names = verification_phase_names(jobs)
         assert names[verification_gate_width(jobs):] == ["memory"]
+    plans = verification_phase_plans(1)
+    assert [plan.phase.value() for plan in verification_reader_plans(plans, true)] == [
+        "relocation", "oven", "rust-facets", "release-script-tests", "driver-integration",
+    ]
     assert verification_phase_arguments("census", Path("/run"), 2, 900)[3] == "2"
     temporary = io_result(TemporaryDirectory.try_new())?
     run = temporary.path()

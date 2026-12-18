@@ -1,7 +1,6 @@
 """Verify one installed release toolchain against this checkout's complete contract and native-test surface."""
 
 from rust::std::env import current_exe, temp_dir
-from rust::std::mem import drop
 from rust::std::process import Command, exit
 from rust::std::string import String as RustString
 from rust::std::time import Instant
@@ -58,9 +57,16 @@ from release_support import (
     write_json,
 )
 from shared_residents import shared_places
-from verification_bakery_storage import collect_verification_phase, verification_bakery_barrier
+from verification_bakery_storage import (
+    collect_retained_verification_bakery, owned_verification_builder, retire_used_builder_bakery,
+)
 from verification_options import (
-    RECLAIM_VERIFICATION_WORK, TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, parse_verification_options,
+    RECLAIM_VERIFICATION_WORK,
+    RETAIN_VERIFICATION_BAKERY,
+    RETIRE_BUILDER_BAKERY,
+    TEST_DEPENDENCY_VIEW_PROJECT,
+    disposable_verification_views,
+    parse_verification_options,
 )
 from rust_std_dispatch import require_rust_std_dispatch
 
@@ -162,6 +168,8 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
     phase_started = Instant.now()
     report, suites = run_concurrent_gates(installation)?
     retain_phase_timing(installation, "concurrent-gates", phase_started)?
+    if disposable_verification_views() and get_or(str(RETAIN_VERIFICATION_BAKERY), "") == "1":
+        collect_retained_verification_bakery(installation.home, installation.run, timeout_seconds)?
 
     # 3. The caller receives one durable evidence directory even on hosts with shared temporary storage.
     summary = baseline_summary(report) + f"; {suites} Rust facet suites\n"
@@ -207,7 +215,10 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     plans = verification_phase_plans(jobs)
     executable = current_exe().map_err((error) => error.to_string())?
     verifier = pin_phase_verifier(Path(executable.to_string_lossy().into_owned()), Path(installation.test_state))?
-    ordinary = [plan for plan in plans if plan.phase != VerificationPhase.Memory]
+    disposable = get_or(str(RETIRE_BUILDER_BAKERY), "") == "1"
+    owned_bakery = owned_verification_builder(installation.home, release_builder_bakery(), disposable)
+    split_census = guarded_release_memory(physical) > 0 and owned_bakery is not None
+    ordinary = verification_reader_plans(plans, split_census)
     exclusive = [plan for plan in plans if plan.phase == VerificationPhase.Memory]
     invocations = verification_invocations(installation, ordinary, jobs)?
     isolated = verification_invocations(installation, exclusive, jobs)?
@@ -222,6 +233,14 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     )
     failed = run_all_failures(verifier.0, invocations, width, memory, len(ordinary), Some(between))?
     mut names = [verification_phase_name(ordinary[index].phase) for index in failed]
+    if len(failed) == 0:
+        if let Some(bakery) = owned_bakery:
+            retire_used_builder_bakery(bakery, installation.oven)?
+    if split_census:
+        census = [plan for plan in plans if plan.phase == VerificationPhase.Census]
+        invocation = verification_invocations(installation, census, jobs)?
+        if len(run_all_failures(verifier.0, invocation, 1, memory, 1)?) != 0:
+            names.append(verification_phase_name(VerificationPhase.Census))
     between.retire()?
     if len(run_all_failures(verifier.0, isolated, 1, memory, 1)?) != 0:
         names.append(verification_phase_name(VerificationPhase.Memory))
@@ -238,6 +257,20 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
         read(installation.run.joinpath("rust-facet-count.txt"))?.strip(),
     )
     return Ok((report, suites))
+
+
+pub def verification_reader_plans(
+    plans: list[VerificationPhasePlan], split_census: bool,
+) -> list[VerificationPhasePlan]:
+    """On a constrained host, let the final build-Bakery reader hand off to the separate Census Bakery."""
+    ordinary = [plan for plan in plans if plan.phase != VerificationPhase.Memory]
+    if not split_census:
+        return ordinary
+    readers = [
+        plan for plan in ordinary if plan.phase not in [VerificationPhase.Census, VerificationPhase.DriverIntegration]
+    ]
+    return readers + [plan for plan in ordinary if plan.phase == VerificationPhase.DriverIntegration]
+
 
 
 pub def verification_invocations(
@@ -434,9 +467,6 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
     timeout_seconds = phase_positive(arguments[PHASE_TIMEOUT_ARGUMENT], "timeout")?
     installation = phase_installation(run, jobs, timeout_seconds, phase != VerificationPhase.ReleaseScripts)?
     reclaim = disposable_verification_views()
-    held = match reclaim:
-        true => Some(io_result(verification_bakery_barrier(installation.home).lock_shared())?)
-        false => None
     started = Instant.now()
     trace = verification_release_trace()?
     name = verification_phase_name(phase)
@@ -452,29 +482,9 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
         (Some(selected), Some(opened)) => selected.finish(opened)
         (Some(selected), None) => selected.complete()
         _ => Ok(None)
-    recorded = outcome.and_then((_) => finished).and_then(
+    return outcome.and_then((_) => finished).and_then(
         (_) => record_verification_phase(installation, phase, started.elapsed().as_secs_f64(), reclaim),
     )
-    drop(held)
-    if reclaim and phase != VerificationPhase.Relocation:
-        collected = collect_verification_phase(
-            installation.home, installation.run, name, installation.timeout_seconds,
-            may_retire_phase_residents(run, phase),
-        )
-        if let Err(reason) = collected:
-            if let Err(failure) = recorded:
-                return Err(f"{failure}\n{reason}")
-            return Err(reason)
-    return recorded
-
-
-def may_retire_phase_residents(run: Path, phase: VerificationPhase) -> bool:
-    """Keep the direct-driver workers until the Census that can reuse their work has finished."""
-    match phase:
-        VerificationPhase.DriverIntegration => return false
-        VerificationPhase.Census | VerificationPhase.Memory => return true
-        _ =>
-            return not run.joinpath("driver-integration").is_dir() or phase_timing(run, VerificationPhase.Census).is_file()
 
 
 pub def record_verification_phase(

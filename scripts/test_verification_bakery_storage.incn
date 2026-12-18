@@ -1,4 +1,4 @@
-"""Verify installed gate collection with a private Bakery and real Oven test units."""
+"""Verify terminal installed Bakery collection with a private Bakery and real Oven test units."""
 
 from std.environ import get_or
 from std.fs import Path
@@ -8,7 +8,9 @@ from pub::incan_platform.store.disk import root as disk_root
 from check_support import io_result, make_directory, read, write
 from release_residents import ReleaseResidents
 from release_support import Step, require_step, tree_bytes
-from verification_bakery_storage import collect_verification_phase
+from verification_bakery_storage import (
+    collect_retained_verification_bakery, owned_verification_builder, retire_used_builder_bakery,
+)
 
 
 def test_gate_reclaims_completed_worker_payloads_and_keeps_shared_units() -> Result[None, str]:
@@ -23,7 +25,26 @@ def test_gate_reclaims_completed_worker_payloads_and_keeps_shared_units() -> Res
     io_result(oven.symlink_to(installed.joinpath("bin/incan")))?
     bakery = home.joinpath("bakery")
     residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
-    return residents.finish(check_collected_payloads(residents, root))
+    residents.finish(check_collected_payloads(residents, root))?
+    return check_owned_retirement(home, oven, root)
+
+
+def check_owned_retirement(home: Path, oven: Path, root: Path) -> Result[None, str]:
+    """Retirement removes only the assigned build Bakery after its readers finish."""
+    builder = root.joinpath("build-home/bakery")
+    neighbor = builder.parent().joinpath("evidence")
+    for path in [builder, neighbor]:
+        make_directory(path)?
+        write(path.joinpath("artifact"), "work")?
+    assert owned_verification_builder(home, neighbor.0, true) is None
+    assert owned_verification_builder(home, builder.0, false) is None
+    match owned_verification_builder(home, builder.0, true):
+        None => return Err("release-owned build Bakery was not selected")
+        Some(owned) => retire_used_builder_bakery(owned, oven)?
+    assert not builder.exists()
+    assert neighbor.joinpath("artifact").is_file()
+    assert home.joinpath("bakery/CURRENT").is_file()
+    return Ok(None)
 
 
 def check_collected_payloads(residents: ReleaseResidents, root: Path) -> Result[None, str]:
@@ -49,7 +70,9 @@ def check_collected_payloads(residents: ReleaseResidents, root: Path) -> Result[
     payloads = Path(residents.bakery).joinpath("payloads")
     before = tree_bytes(payloads)?
     io_result(finished.remove_tree())?
-    collect_verification_phase(residents.home, root, "oven", 120, retire_residents=true)?
+    collect_retained_verification_bakery(residents.home, root, 120)?
+    assert root.joinpath("bakery-collection-retained.log").is_file()
+    assert not root.joinpath("bakery-collection-oven-roots.log").exists()
     after = tree_bytes(payloads)?
     assert after < before, f"finished Oven test payloads were retained: {before} -> {after}"
     current = snapshot(store).map_err((error) => error.message())?
