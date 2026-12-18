@@ -123,12 +123,15 @@ def publish_support(repository: Path) -> Result[None, str]:
     return publish(manifest, json_text(document)?)
 
 
-pub def describe_standard(repository: Path, package: str, profile: str) -> Result[None, str]:
+pub def describe_standard(
+    repository: Path, package: str, profile: str, include_crate_name: bool = false,
+) -> Result[None, str]:
     """
     Describe one standard source unit without rebuilding the installed generation's Rust facets.
 
     1. Resolve the repository path before matching its native facets, then prepare the exact installed inputs.
-    2. Stage its vocabulary worker and emit the compiler's unit description.
+    2. Stage its vocabulary worker and emit the compiler's unit description. For a candidate build, include the
+       native crate name the candidate will publish.
     """
     # 1. Standard providers retain their admitted compiled dependencies.
     root = repository.resolve().map_err((error) => f"cannot {error.message()}")?
@@ -140,7 +143,14 @@ pub def describe_standard(repository: Path, package: str, profile: str) -> Resul
     ready = bind_request_rust_records(prepared_source_unit(project, stdlib, profile, toolchain)?, toolchain)?
     # 2. Only standard publication stages a vocabulary worker.
     stage_standard_worker(ready)?
-    println(json_text(ready.to_json(toolchain.typed_unit_descriptions()))?)
+    unit = ready.to_json(toolchain.typed_unit_descriptions())
+    if include_crate_name:
+        println(json_text(JsonValue.object({
+            "unit": unit,
+            "crate_name": JsonValue.string(native_crate_name(ready.package)),
+        }))?)
+    else:
+        println(json_text(unit)?)
     return Ok(None)
 
 

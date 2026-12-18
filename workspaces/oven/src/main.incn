@@ -317,7 +317,7 @@ def dispatch_internal_command(command: str, rest: list[str]) -> bool:
         if len(rest) != 3:
             argument_error(command, "expected REPOSITORY PACKAGE PROFILE")
             return true
-        match describe_standard(Path(rest[0]), rest[1], rest[2]):
+        match describe_standard(Path(rest[0]), rest[1], rest[2], include_crate_name=true):
             Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
             Ok(_) => return true
         return true

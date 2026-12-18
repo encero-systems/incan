@@ -112,6 +112,7 @@ model PreparedStandardPackage:
 
     package: str
     name: str
+    crate_name: str
     profile: str
     unit: Path
     staged: Path
@@ -543,12 +544,7 @@ def prepare_standard_package(
     phase = f"{phase_prefix}std-{package}-{profile}"
     environment = {"SELFBUILD_LIBRARY_OUTPUT": staged.0, "SELFBUILD_ADMITTED_STDLIB": admitted.0}
     arguments = [context.repo.0, package, profile]
-    prepared = match candidate:
-        true => helper_json(
-            context, Path(context.builder), ["--internal-describe-standard"] + arguments, environment,
-            f"{phase}-describe",
-        )?
-        false => helper_json(context, helper, arguments, environment, f"{phase}-describe")?
+    prepared, crate_name = describe_prepared_standard(context, helper, name, arguments, environment, phase, candidate)?
     write_json(unit, prepared)?
     mut publisher = StandardPublisher.Seed
     if candidate:
@@ -561,6 +557,7 @@ def prepare_standard_package(
         PreparedStandardPackage(
             package=package,
             name=name,
+            crate_name=crate_name,
             profile=profile,
             unit=unit,
             staged=staged,
@@ -568,9 +565,23 @@ def prepare_standard_package(
             requested_graph=requested_graph,
             publisher=publisher,
             temporary=temporary,
-            child=compile_library_step(context, driver, sysroot, unit, name, staged, phase)?,
+            child=compile_library_step(context, driver, sysroot, unit, crate_name, staged, phase)?,
         ),
     )
+
+
+def describe_prepared_standard(
+    context: NativeContext, helper: Path, name: str, arguments: list[str], environment: Dict[str, str], phase: str,
+    candidate: bool,
+) -> Result[tuple[JsonValue, str], str]:
+    """Use the crate name of the toolchain that will compile and publish this prepared unit."""
+    if not candidate:
+        prepared = helper_json(context, helper, arguments, environment, f"{phase}-describe")?
+        return Ok((prepared, native_crate_name(name)))
+    prepared = helper_json(
+        context, Path(context.builder), ["--internal-describe-standard"] + arguments, environment, f"{phase}-describe",
+    )?
+    return Ok((json_result(prepared.require("unit"))?, manifest_text(prepared, "crate_name")?))
 
 
 def select_standard_package(package: PreparedStandardPackage) -> Result[None, str]:
@@ -608,7 +619,7 @@ def build_standard_wave(
     mut completed: set[str] = set()
     mut deferred: list[ReservedStep] = []
     for package in prepared:
-        if package.staged.joinpath(f"lib{native_crate_name(package.name)}.rustc-handoff").is_file():
+        if package.staged.joinpath(f"lib{package.crate_name}.rustc-handoff").is_file():
             publication = standard_publication(context, helper, package)
             deferred.append(ReservedStep(child=publication, reservation=STANDARD_RESERVATION_BYTES))
             completed.add(package.name)
@@ -655,14 +666,13 @@ def compile_library_step(
     driver: Path,
     sysroot: Path,
     unit: Path,
-    name: str,
+    crate_name: str,
     output: Path,
     phase: str,
 ) -> Result[Step, str]:
     """Describe one native library compiler child that retains its graph from the same checked activation."""
     arguments_file = Path(f"{unit.0}.arguments")
     flags = lines(read(arguments_file)?)
-    crate_name = native_crate_name(name)
     arguments = [
         "--unit", unit.0, crate_name, output.joinpath(f"lib{crate_name}.rlib").0, sysroot.0, "--library",
     ] + flags
@@ -691,7 +701,8 @@ def compile_library(
     phase: str,
 ) -> Result[None, str]:
     """Compile one prepared unit through the candidate driver with its exact emitted native arguments."""
-    return require_native_step(context, compile_library_step(context, driver, sysroot, unit, name, output, phase)?)
+    child = compile_library_step(context, driver, sysroot, unit, native_crate_name(name), output, phase)?
+    return require_native_step(context, child)
 
 
 def prepared_standard_step(
