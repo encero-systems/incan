@@ -60,8 +60,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Transfer each owner at the read no later statement follows on any path, instead of copying it there.
     ///
     /// An owner is a non-Copy value this frame holds by value in a source binding, an owned parameter or a temporary:
-    /// never a receiver, caller-owned parameter storage, a capture or an unresolved reference. Its scope-exit drop
-    /// stays, and rustc elaborates it to the paths that still own the value (DD-0018).
+    /// never a receiver, caller-owned parameter storage, a borrowed iteration item, a capture or an unresolved
+    /// reference. Its scope-exit drop stays, and rustc elaborates it to the paths that still own the value
+    /// (DD-0018).
     pub(in crate::body_ir) fn transfer_at_last_reads(&mut self, statements: &mut [bir::Statement]) {
         let cursor_payloads = self.settle_derived_cursors(statements);
         let owners = self
@@ -74,7 +75,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 )
             })
             .filter(|local| !matches!(local.ty, IncanType::Ref(_)) && !self.reads_as_copy(&local.ty))
-            .filter(|local| !self.is_borrowed_parameter(local.id))
+            .filter(|local| !self.is_borrowed_parameter(local.id) && !self.borrowed_iteration_items.contains(&local.id))
             .map(|local| local.id)
             .collect::<HashSet<_>>();
         if owners.is_empty() {

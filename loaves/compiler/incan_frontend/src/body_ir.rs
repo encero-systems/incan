@@ -494,6 +494,8 @@ struct BodyBuilder<'type_info, 'source> {
     /// The evaluated place a compound field or index assignment writes, keyed by the read duplicated by the parser.
     /// Reusing it keeps the receiver and any index in written order.
     compound_place_target: Option<CompoundPlaceTarget>,
+    /// Iteration locals backed by exclusive element references in native lowering.
+    borrowed_iteration_items: HashSet<bir::LocalId>,
     /// Active normalized loop scopes for checked transfers and loop-local storage.
     loop_scopes: Vec<bir::ScopeId>,
     /// Active conditional bodies that constrain checked explicit transfers.
