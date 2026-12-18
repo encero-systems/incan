@@ -165,11 +165,20 @@ pub def test_graph_identity_ignores_table_and_edge_order() -> Result[None, str]:
 
 pub def test_two_versions_of_one_loaf_remain_distinct() -> Result[None, str]:
     """Exact edge versions and compiled entries distinguish two compatibility classes with one Loaf name."""
-    lock = example_lock()?
+    mut lock = example_lock()?
     matches = [entry for entry in lock.loaves if entry.name == "crates-io/getrandom"]
     assert len(matches) == 2
     assert sorted([entry.version for entry in matches]) == ["0.2.17", "0.3.4"]
     assert graph_identity(lock)? == lock.graph
+    original_stamp = lock.toolchain.identity
+    lock.toolchain.identity = "different-build"
+    assert graph_identity(lock)? != lock.graph, "the full closure omitted the compiler stamp"
+    lock.toolchain.identity = original_stamp
+    assert graph_identity(lock)? == lock.graph
+    # Hold the compiler stamp fixed and change only the selected producer and the exact edge to it.
+    lock.loaves[0].dependencies[2].entry = "replacement"
+    lock.loaves[3].entry = "replacement"
+    assert graph_identity(lock)? != lock.graph, "the exact producer identity was discarded"
     return Ok(None)
 
 
