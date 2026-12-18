@@ -85,7 +85,9 @@ pub def publish_prepared(arguments: list[str], open_callables: bool = false) -> 
         return Ok(None)
     native_name = native_crate_name(unit.package)
     is_program = unit.kind == "program"
-    stem = native_name if is_program else "lib" + native_name
+    stem = match is_program:
+        true => native_name
+        false => "lib" + native_name
     packet = directory.joinpath(f"{stem}.rustc-handoff")
     if packet.is_file():
         compiled = macro_handoff_status(toolchain, packet)
@@ -97,7 +99,9 @@ pub def publish_prepared(arguments: list[str], open_callables: bool = false) -> 
         if unit_key(unit, toolchain)?.digest != key.digest:
             return Err("prepared unit inputs changed while compiling")
     # Checking-only interfaces have no native library; their emission mode already distinguishes their identity.
-    artifacts = [directory.joinpath(native_name)] if is_program else published_artifact_files(directory, unit.package)?
+    artifacts = match is_program:
+        true => [directory.joinpath(native_name)]
+        false => published_artifact_files(directory, unit.package)?
     outputs = [artifact for artifact in artifacts if artifact.is_file()]
     if len(outputs) == 0:
         return Err("native compilation published no unit payloads")
