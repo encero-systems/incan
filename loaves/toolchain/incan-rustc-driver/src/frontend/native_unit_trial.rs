@@ -275,8 +275,9 @@ impl CheckedUnit<'_> {
                     NativeSurface::Staged(surface) => surface,
                     NativeSurface::Fragments(fragments) => {
                         let authored = program.own..;
+                        let modules = std::mem::take(&mut program.modules).split_off(program.own);
                         let sources = publication_sources(
-                            &program.modules[authored.clone()],
+                            &modules,
                             &program.files[authored.clone()],
                             &program.sources[authored.clone()],
                             &self.project_root,
@@ -296,7 +297,7 @@ impl CheckedUnit<'_> {
                                     native_export,
                                     &sources,
                                     CompiledSurfaceBodies {
-                                        modules: &program.modules[authored],
+                                        modules: &modules,
                                         archived: &|body| match spool {
                                             Some(spool) => spool.encoded_callable(body),
                                             None => Ok(None),
