@@ -15,6 +15,7 @@ pub model RunnerOptions:
     """One test invocation's runner policy; the defaults run every collected test once, in order, one at a time."""
 
     pub list: bool = false
+    pub rust_only: bool = false
     # A `-k` keyword expression, matched against each test's identifier.
     pub keyword: str = ""
     # A `-m` marker expression, matched against each test's markers.
@@ -56,6 +57,7 @@ const DIGITS: FrozenList[str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9
 # Runner flags, by every spelling.
 const FLAGS: FrozenList[str] = [
     "--list",
+    "--rust-only",
     "--strict-markers",
     "--slow",
     "-x",
@@ -112,6 +114,8 @@ def apply_flag(mut runner: RunnerOptions, name: str) -> None:
     """Set one runner flag."""
     if name == "--list":
         runner.list = true
+    elif name == "--rust-only":
+        runner.rust_only = true
     elif name == "--strict-markers":
         runner.strict_markers = true
     elif name == "--slow":

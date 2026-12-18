@@ -822,7 +822,8 @@ def run_oven_tests(installation: Installation, span: Option[ReleaseSpan]) -> Res
 
 def run_rust_facets(installation: Installation) -> Result[int, str]:
     """
-    Run every production Loaf test suite that owns a Rust facet, retaining one log per project.
+    Run each production Rust facet suite and retain one log per project. The Oven inventory already owns the
+    data Loaf's Incan test, so only that Loaf uses Rust-only selection.
 
     The rustc-driver facet is not a duplicate of producing the release driver: its test harness runs seven unit tests
     that a release binary build does not execute.
@@ -843,6 +844,9 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
         project = manifest.parent()
         relative = project.0[len(installation.root.0) + 1:]
         label = relative.replace("/", "-")
+        mut arguments = ["test", project.0, "--profile", "release"]
+        if relative == "loaves/stdlib/data":
+            arguments.append("--rust-only")
         mut environment_for_project = environment.clone()
         if private_dependencies:
             environment_for_project[str(TEST_DEPENDENCY_VIEW_PROJECT)] = project.0
@@ -851,7 +855,7 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
                 child=Step(
                     name=relative,
                     executable=installation.oven.0,
-                    arguments=["test", project.0, "--profile", "release"],
+                    arguments=arguments,
                     environment=environment_for_project,
                     remove_environment=["RUSTC_BOOTSTRAP"],
                     directory=Some(installation.root),

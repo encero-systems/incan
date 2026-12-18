@@ -59,11 +59,13 @@ mode = "permissive"
 """
     write(project.joinpath("loaf.toml"), manifest)?
     write(project.joinpath("src/lib.rs"), rust_compiler_test())?
+    make_directory(project.joinpath("tests"))?
+    write(project.joinpath("tests/test_incan.incn"), incan_fixture("def test_incan() -> None:", "assert false"))?
 
     # 2. Only the test child should see the compiler selected by Oven for the build.
     oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     output = Command.new(oven)
-        .args(["test", project.0, "--fail-on-empty"])
+        .args(["test", project.0, "--fail-on-empty", "--rust-only"])
         .env("PATH", f"{tools.0}:{get_or("PATH", "/usr/bin:/bin")}")
         .env("RUSTC", decoy.0)
         .env("EXPECTED_RUSTC", rust_compiler(load_toolchain()?))
@@ -71,6 +73,8 @@ mode = "permissive"
         .output()
         .map_err((error) => str(error))?
     assert output.status.success(), decoded(output.stdout) + decoded(output.stderr)
+    assert "selects_compiler" in decoded(output.stdout)
+    assert "test_incan" not in decoded(output.stdout)
     return Ok(None)
 
 

@@ -920,6 +920,8 @@ def tested(options: Options, runner: RunnerOptions) -> Result[i32, str]:
     mut collected = Collected()
     if path.joinpath("loaf.toml").is_file():
         collected = project_cases(options, runner)?
+    elif runner.rust_only:
+        return Err("--rust-only requires a Loaf directory with a Rust facet")
     elif path.is_dir():
         collected = module_cases(options, runner, directory_test_sources(path)?, path)?
     else:
@@ -934,7 +936,11 @@ def project_cases(options: Options, runner: RunnerOptions) -> Result[Collected, 
     """
     declared = rust_facet(options.path, false)?
     facet = declared.kind != "" or len(declared.binaries) > 0
-    sources = test_sources(Path(options.path))?
+    if runner.rust_only and not facet:
+        return Err("--rust-only requires a Loaf directory with a Rust facet")
+    sources = match runner.rust_only:
+        true => []
+        false => test_sources(Path(options.path))?
     if not facet and len(sources) == 0:
         return Err(f"{options.path}: the Loaf has no test_*.incn modules and no Rust facet tests")
     mut collected = Collected()
@@ -945,6 +951,8 @@ def project_cases(options: Options, runner: RunnerOptions) -> Result[Collected, 
             cases = selected_rust_cases(binary, Path(options.path), request.rustc, policy, options.profile)?
             for test_case in cases:
                 collected.cases.append(test_case)
+    if runner.rust_only:
+        return Ok(collected)
     modules = module_cases(options, runner, sources, Path(options.path))?
     for test_case in modules.cases:
         collected.cases.append(test_case)

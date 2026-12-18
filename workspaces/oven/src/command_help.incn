@@ -310,6 +310,7 @@ def unit_help(surface: str, command: str) -> str:
             options + [
                 "  --mode MODE           Select observe, permissive, or governed (default governed).",
                 "  --allow GRANTS        Request checked capability grants. Repeatable.",
+                "  --rust-only           Collect only the selected Loaf's Rust facet tests.",
                 "  --locked              Refuse a missing or stale oven.lock.",
             ] + runner_help_lines(),
             f"{surface} test tests/test_example.incn",
