@@ -245,6 +245,8 @@ impl FunctionSlot {
             signature_lifetimes: source.signature_lifetimes.clone(),
             generic_loans: source.generic_loans.clone(),
             retained_result_source: source.retained_result_source,
+            open_parameters: source.open_parameters.clone(),
+            open_owner: source.open_owner.clone(),
         });
     }
 
