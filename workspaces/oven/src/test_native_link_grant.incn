@@ -3,6 +3,7 @@
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.fs import Path
+from compiler_runtime import compiler_executables
 from core_process import CompilerGrant, capture_compiler
 from files import make_directory, write
 from native_macro_handoff import linked_archive_reach
@@ -23,7 +24,10 @@ pub def test_a_contained_compiler_reads_only_the_archives_its_link_line_names() 
     assert directories == [search.0]
     candidates = ["/usr/lib", "/System/Library", "/lib", "/lib64", "/usr/lib64", "/etc/ld.so.cache"]
     system = [path for path in candidates if Path(path).exists()]
-    grant = CompilerGrant(read=archives + system, directories=directories, write=[], execute=["/bin/cat"])
+    reads = archives + system
+    # A dynamically linked `cat` starts only when its ELF loader may be executed, as every governed compiler's does.
+    execute = compiler_executables(reads, ["/bin/cat"])?
+    grant = CompilerGrant(read=reads, directories=directories, write=[], execute=execute)
     assert read_contained(named, grant)? == "named archive", "the named archive was not readable"
     assert read_contained(unnamed, grant)? == "", "an archive the link line does not name was readable"
     return Ok(None)
