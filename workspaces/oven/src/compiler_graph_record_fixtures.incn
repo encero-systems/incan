@@ -60,6 +60,25 @@ pub def projected_owner(
     return Err("fixture projection is missing owner " + owner)
 
 
+pub def verify_statement_boundaries() -> Result[None, str]:
+    """Only real declarations start owners, even after flush-left code-like text in a callable's string."""
+    branches = (
+        "def result(first: bool, second: bool) -> int:\n"
+        + "    if first:\n        pass\n    else:\n        pass\n"
+        + "    if second:\n        return 1\n    else:\n        return 2\n"
+    )
+    branch_projection = project_source("package", "src/branches.incn", branches)?
+    assert [owner.key.facet for owner in branch_projection.owners] == ["result"]
+
+    manifest = "def manifest() -> str:\n    return \"\"\"\n[project]\ndef pretend():\n\"\"\""
+    helper = "def helper() -> int:\n    return 42"
+    projection = project_source("package", "src/manifest.incn", manifest + "\n\n" + helper + "\n")?
+    assert [owner.key.facet for owner in projection.owners] == ["manifest", "helper"]
+    assert projection.header.text == ""
+    assert projected_owner(projection, "manifest")?.text == manifest
+    assert projected_owner(projection, "helper")?.text == helper
+    return Ok(None)
+
 
 pub def verify_documentation_changes_no_record(
     original: str,
