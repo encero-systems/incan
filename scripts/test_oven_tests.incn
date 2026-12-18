@@ -674,7 +674,7 @@ def check_opening_invocations(root: Path) -> Result[None, str]:
     selected = root.joinpath("104-test_bakery-trace")
     assert selected.is_dir()
     assert read(observed)? == selected.0 + "\n1\n"
-    return check_opening_trace(root.joinpath("trace"), opening + [observed])
+    return check_opening_trace(root.joinpath("trace"), [item.log for item in planned] + [opening[0]])
 
 
 def read_scheduler_trace(directory: Path) -> Result[list[JsonValue], str]:
@@ -696,12 +696,10 @@ def check_opening_trace(directory: Path, expected: list[Path]) -> Result[None, s
     for start in starts:
         fields = json_result(start.require("fields"))?
         invocation = required_text(fields, "invocation")?
-        pid = required_int(fields, "child_pid")?
-        assert pid > 0
         waited = required_int(fields, "admission_wait_ns")?
         if len(invocations) == 0:
             first_wait = waited
-        if invocation == expected[len(expected) - 1].0:
+        if Path(invocation).name() == "104-test_bakery.log":
             assert waited > first_wait, "the observed invocation had to wait beyond the opening wave"
         assert trace_text(start, "parent") == get_or("INCAN_RELEASE_TRACE_PARENT", "")
         identifier = trace_text(start, "id")
@@ -713,7 +711,10 @@ def check_opening_trace(directory: Path, expected: list[Path]) -> Result[None, s
         assert exit_code == 0
         began = required_int(start, "time_ns")?
         ended = required_int(ends[0], "time_ns")?
-        assert ended > began
+        terminal = json_result(ends[0].require("fields"))?
+        assert required_int(terminal, "child_pid")? > 0
+        assert required_int(terminal, "duration_ns")? == ended - began
+        assert required_text(terminal, "outcome")? == "passed"
         invocations.append(invocation)
     assert sorted(invocations) == sorted([log.0 for log in expected])
     return Ok(None)

@@ -6,6 +6,8 @@ from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.resident_processes import remove_resident_scratch
+from release_trace import ReleaseTrace, finish_traced_result
+from release_support import begin_step_trace
 from check_support import io_result, make_directory, read, write
 from oven_test_program import (
     Invocation, PROJECT_RESERVATION_BYTES, file_lines, host_memory, listed_tests,
@@ -32,6 +34,7 @@ pub model ScriptTests:
     pub evidence: Path
     pub jobs: int
     pub timeout_seconds: int
+    pub trace: Option[ReleaseTrace] = None
 
     pub def run(self) -> Result[None, str]:
         """
@@ -67,14 +70,15 @@ pub model ScriptTests:
         write(logs.joinpath("prerequisites.tsv"), prerequisites)?
         planned = self.plan(declared.sources, logs, scratch, search)?
         _ = io_result(temporary.persist())?
-        failed = match run_all_failures(self.oven.0, planned, self.jobs, memory, len(planned)):
+        failed = match run_all_failures(self.oven.0, planned, self.jobs, memory, len(planned), trace=self.trace):
             Ok(positions) => positions
             Err(message) =>
                 return Err(f"{GATE}: {message}; logs: {logs.0}; scratch retained at {scratch.0}")
 
         # 3. Write results in inventory order before propagating a test refusal.
         written = retain_results(logs, planned, failed)
-        remove_resident_scratch(self.oven, scratch)?
+        cleanup = begin_step_trace(self.trace, "release-script-scratch")?
+        finish_traced_result(self.trace, cleanup, remove_resident_scratch(self.oven, scratch))?
         return written
 
     def plan(self, sources: list[Path], logs: Path, scratch: Path, search: str) -> Result[list[Invocation], str]:

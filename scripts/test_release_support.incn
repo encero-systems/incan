@@ -66,7 +66,7 @@ from verify_installation import (
 )
 from relink import absolute_manifest
 from release_source import validate_seed_bridge
-from release_receipts import release_receipt
+from release_receipts import phase_timings, release_receipt
 from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, is_sha256, prepare_seed_registry
 from registry_supply import qualify_registry_modes
 from registry_resolution_screen import screen_registry
@@ -827,7 +827,8 @@ def test_release_trace_uses_invocation_records_and_phase_parent_links() -> Resul
     installed = trace.begin("installed-ci")?
     child = ReleaseTrace.linked(directory, installed.id, "scripts/verify_installation.incn")?
     relocation = child.begin("relocation")?
-    child.finish(relocation)?
+    child.finish(relocation, outcome="refused")?
+    incomplete = child.begin("interrupted-worker")?
     child.complete()?
     trace.finish(installed)?
     trace.complete()?
@@ -853,6 +854,17 @@ def test_release_trace_uses_invocation_records_and_phase_parent_links() -> Resul
     linked_processes = [record for record in process_records if json_optional_text(record, "executable") == "scripts/verify_installation.incn"]
     assert len(linked_processes) == 1
     assert json_text(linked_processes[0], "parent")? == installed_id
+    linked = phase_timings("trace", trace.invocation())
+    assert required_text(linked, "root_stream")? == trace.invocation()
+    matching = [record for record in records if json_optional_text(record, "id") == relocation.id]
+    endings = [record for record in matching if json_optional_text(record, "kind") == "end"]
+    assert len(endings) == 1
+    fields = json_result(endings[0].require("fields"))?
+    assert required_text(fields, "outcome")? == "refused"
+    duration = json_result(json_result(fields.require("duration_ns"))?.expect_int())?
+    assert duration >= 0
+    open_records = [record for record in records if json_optional_text(record, "id") == incomplete.id]
+    assert len(open_records) == 1 and json_optional_text(open_records[0], "kind") == "begin"
     return Ok(None)
 
 

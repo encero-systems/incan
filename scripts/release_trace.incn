@@ -1,0 +1,274 @@
+"""Process-owned phase durations in the existing invocation trace format."""
+
+from rust::std::cell import RefCell
+from rust::std::fs import OpenOptions
+from rust::std::io import Write
+from rust::std::mem import drop
+from rust::std::ops import Deref, DerefMut
+from rust::std::process import id
+from rust::std::rc import Rc
+from rust::std::time import Instant, SystemTime, UNIX_EPOCH
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from check_support import json_result, make_directory, write
+
+
+pub const RELEASE_TRACE_DIR: str = "INCAN_RELEASE_TRACE_DIR"
+pub const RELEASE_TRACE_PARENT: str = "INCAN_RELEASE_TRACE_PARENT"
+
+
+pub model ReleaseSpan:
+    """One open release invocation span, identified within its process-owned trace stream."""
+
+    pub id: str
+    pub started_ns: int
+
+
+model ReleaseTraceState:
+    """Mutable invocation stream state shared by every phase and step handle in one release process."""
+
+    path: Path
+    started: Instant
+    process: int
+    epoch: int
+    inherited_parent: str
+    next_id: int = 1
+    active_phase: Option[ReleaseSpan] = None
+    root: Option[ReleaseSpan] = None
+
+
+pub model ReleaseTrace:
+    """
+    Own one process's release trace and its active phase parent.
+
+    The stream uses the compiler invocation schema so the existing Where the Time Went parser can combine release
+    orchestration and compiler spans without a release-only adapter. Each process owns one file, every step attaches to
+    the phase active when it starts, and phase transitions close the previous phase before opening the next.
+    """
+
+    state: Rc[RefCell[ReleaseTraceState]]
+
+    @staticmethod
+    pub def open(directory: Path) -> Result[ReleaseTrace, str]:
+        """Create one process-owned invocation stream and publish its clock origin before any spans."""
+        return Ok(ReleaseTrace(state=open_release_trace_state(directory, "", "scripts/release.incn", Instant.now())?))
+
+    @staticmethod
+    pub def release(directory: Path, started: Instant) -> Result[ReleaseTrace, str]:
+        """Record one wall-time root and the setup already performed before the output became writable."""
+        trace = ReleaseTrace(state=open_release_trace_state(directory, "", "scripts/release.incn", started)?)
+        mut held = trace.state.as_ref().borrow_mut()
+        mut state = held.deref_mut()
+        root = trace_begin(state, "release", "", at_origin=true)?
+        mut fields: Dict[str, JsonValue] = {}
+        projection = get_or("INCAN_RELEASE_SEED_PROJECTION_NS", "")
+        if projection != "" and len(projection) <= 18:
+            if len([digit for digit in projection if digit not in "0123456789"]) == 0:
+                fields["seed_projection_ns"] = JsonValue.int(int(projection))
+        setup = trace_begin(state, "setup", root.id, fields, at_origin=true)?
+        trace_write_end(state, setup, "passed")?
+        state.root = Some(root)
+        drop(held)
+        return Ok(trace)
+
+    @staticmethod
+    pub def linked(directory: Path, parent: str, executable: str) -> Result[ReleaseTrace, str]:
+        """Create one process-owned stream whose root spans attach to a span in another process."""
+        if parent == "":
+            return Err("a linked release trace needs a parent span identity")
+        return Ok(ReleaseTrace(state=open_release_trace_state(directory, parent, executable, Instant.now())?))
+
+    pub def phase(self, name: str) -> Result[None, str]:
+        """Close the preceding release phase and open one root phase span."""
+        mut held = self.state.as_ref().borrow_mut()
+        mut state = held.deref_mut()
+        if let Some(active) = state.active_phase:
+            trace_write_end(state, active, "passed")?
+        span = trace_begin(state, name, root_parent(state))?
+        state.active_phase = Some(span)
+        return Ok(None)
+
+    pub def invocation(self) -> str:
+        """Return the unique trace filename for this invocation."""
+        held = self.state.as_ref().borrow()
+        return held.deref().path.name()
+
+    pub def begin(
+        self,
+        name: str,
+        fields: Dict[str, JsonValue] = {},
+        file: str = "scripts/release.incn",
+    ) -> Result[ReleaseSpan, str]:
+        """Open a step below the active phase or inherited parent and record its optional inputs."""
+        mut held = self.state.as_ref().borrow_mut()
+        mut state = held.deref_mut()
+        mut parent = root_parent(state)
+        if let Some(active) = state.active_phase:
+            parent = str(active.id)
+        return trace_begin(state, name, parent, fields, file)
+
+    pub def finish(self, span: ReleaseSpan, fields: Dict[str, JsonValue] = {}, outcome: str = "passed") -> Result[None, str]:
+        """Close a previously opened step span with any observed result fields."""
+        mut held = self.state.as_ref().borrow_mut()
+        return trace_write_end(held.deref_mut(), span, outcome, fields)
+
+    pub def finish_result[T](self, span: ReleaseSpan, result: Result[T, str]) -> Result[T, str]:
+        """Settle an executed span while preserving both the operation and instrumentation failures."""
+        outcome = match result:
+            Ok(_) => "passed"
+            Err(_) => "refused"
+        recorded = self.finish(span, outcome=outcome)
+        return traced_result(result, recorded)
+
+    pub def complete(self, outcome: str = "passed") -> Result[None, str]:
+        """Close the final phase and invocation root, leaving an abruptly interrupted span open."""
+        mut held = self.state.as_ref().borrow_mut()
+        mut state = held.deref_mut()
+        if let Some(active) = state.active_phase:
+            trace_write_end(state, active, outcome)?
+            state.active_phase = None
+        if let Some(root) = state.root:
+            trace_write_end(state, root, outcome)?
+            state.root = None
+        return Ok(None)
+
+    pub def directory(self) -> Path:
+        """Locate this process's trace directory when linking a child invocation."""
+        held = self.state.as_ref().borrow()
+        return held.deref().path.parent()
+
+
+pub def finish_traced_result[T](
+    trace: Option[ReleaseTrace], span: Option[ReleaseSpan], outcome: Result[T, str],
+) -> Result[T, str]:
+    """Record the result when optional step tracing is enabled."""
+    if let (Some(selected), Some(opened)) = (trace, span):
+        return selected.finish_result(opened, outcome)
+    return outcome
+
+
+pub def traced_result[T](result: Result[T, str], recorded: Result[None, str]) -> Result[T, str]:
+    """Preserve the operation's failure if its timing could also not be written."""
+    match (result, recorded):
+        (Ok(value), Ok(_)) => return Ok(value)
+        (Err(reason), Ok(_)) => return Err(reason)
+        (Ok(_), Err(reason)) => return Err(reason)
+        (Err(reason), Err(timing)) => return Err(reason + "\nrelease timing: " + timing)
+
+
+def root_parent(state: Borrowed[ReleaseTraceState]) -> str:
+    """Use the invocation's local root if it owns one, otherwise attach to its inherited process span."""
+    match state.root:
+        Some(root) => return str(root.id)
+        None => return str(state.inherited_parent)
+
+
+def open_release_trace_state(
+    directory: Path,
+    parent: str,
+    executable: str,
+    started: Instant,
+) -> Result[Rc[RefCell[ReleaseTraceState]], str]:
+    """Open one unique invocation stream and return its private shared state."""
+    make_directory(directory)?
+    epoch = epoch_nanoseconds()?
+    process = int(id())
+    path = directory.joinpath(f"{process}-{epoch}.jsonl")
+    mut parent_value = JsonValue.null()
+    if parent != "":
+        parent_value = JsonValue.string(parent)
+    process_record = JsonValue.object(
+        {"schema": JsonValue.string("incan.invocations/1"), "kind": JsonValue.string("process"), "pid": JsonValue.int(
+            process,
+        ), "epoch_ns": JsonValue.int(epoch - int(started.elapsed().as_nanos())), "parent": parent_value, "executable": JsonValue.string(executable), "thread": JsonValue.string(
+            "main",
+        ), "time_ns": JsonValue.int(0)},
+    )
+    write(path, json_result(process_record.to_json())? + "\n")?
+    return Ok(
+        Rc.new(
+            RefCell.new(ReleaseTraceState(path=path, started=started, process=process, epoch=epoch, inherited_parent=parent)),
+        ),
+    )
+
+
+def trace_begin(
+    mut state: BorrowedMut[ReleaseTraceState],
+    name: str,
+    parent: str,
+    fields: Dict[str, JsonValue] = {},
+    file: str = "scripts/release.incn",
+    at_origin: bool = false,
+) -> Result[ReleaseSpan, str]:
+    """Allocate and publish one begin record with an optional release-phase parent."""
+    identifier = f"release:{state.process}:{state.epoch}:{state.next_id}"
+    state.next_id += 1
+    mut parent_value = JsonValue.null()
+    if parent != "":
+        parent_value = JsonValue.string(parent)
+    clock = match at_origin:
+        true => 0
+        false => int(state.started.elapsed().as_nanos())
+    trace_write(
+        state,
+        JsonValue.object(
+            {"kind": JsonValue.string("begin"), "id": JsonValue.string(identifier), "parent": parent_value, "function": JsonValue.string(
+                name,
+            ), "file": JsonValue.string(file), "line": JsonValue.null(), "fields": JsonValue.object(fields)},
+        ),
+        clock,
+    )?
+    return Ok(ReleaseSpan(id=identifier, started_ns=clock))
+
+
+def trace_write_end(
+    state: Borrowed[ReleaseTraceState], span: ReleaseSpan, outcome: str, fields: Dict[str, JsonValue] = {},
+) -> Result[None, str]:
+    """Publish a terminal outcome and elapsed monotonic time for the matching begin record."""
+    clock = int(state.started.elapsed().as_nanos())
+    mut completed = fields
+    completed["outcome"] = JsonValue.string(outcome)
+    completed["duration_ns"] = JsonValue.int(clock - span.started_ns)
+    return trace_write(
+        state, JsonValue.object(
+            {"kind": JsonValue.string("end"), "id": JsonValue.string(span.id), "fields": JsonValue.object(completed)},
+        ), clock,
+    )
+
+
+def trace_write(state: Borrowed[ReleaseTraceState], value: JsonValue, clock: int) -> Result[None, str]:
+    """Append one complete record without rereading the process's existing stream."""
+    mut record = json_result(value.expect_object())?
+    record["pid"] = JsonValue.int(state.process)
+    record["thread"] = JsonValue.string("main")
+    record["time_ns"] = JsonValue.int(clock)
+    row = json_result(JsonValue.object(record).to_json())? + "\n"
+    mut options = OpenOptions.new()
+    options.append(true)
+    mut output = options.open(state.path.0).map_err((error) => f"cannot open release trace: {error}")?
+    return output.write_all(row.encode()).map_err((error) => f"cannot write release trace: {error}")
+
+
+def epoch_nanoseconds() -> Result[int, str]:
+    """Read one Unix clock origin for an invocation-compatible process record."""
+    return SystemTime
+        .now()
+        .duration_since(UNIX_EPOCH)
+        .map((duration) => int(duration.as_nanos()))
+        .map_err((error) => str(error))
+
+
+pub def begin_invocation_trace(
+    trace: Option[ReleaseTrace], name: str, log: str, position: int, worker: str, wait_ns: int,
+) -> Result[Option[ReleaseSpan], str]:
+    """Record the queue wait separately from the invocation duration and link its evidence log."""
+    if let Some(selected) = trace:
+        fields = {
+            "invocation": JsonValue.string(log),
+            "position": JsonValue.int(position),
+            "worker": JsonValue.string(worker),
+            "admission_wait_ns": JsonValue.int(wait_ns),
+        }
+        return Ok(Some(selected.begin(name, fields, "scripts/oven_tests.incn")?))
+    return Ok(None)

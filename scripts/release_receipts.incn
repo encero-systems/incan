@@ -5,7 +5,8 @@ stopped in, and the passed receipt a finished run writes.
 
 from std.fs import Path
 from std.json import JsonValue
-from check_support import json_result, required_text
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, json_result, required_text
 from portable_driver_pair import DriverReceipts
 from release_helpers import read_json
 from release_run import ReleaseRun
@@ -66,8 +67,8 @@ pub def release_receipt(
 
 pub def phase(run: ReleaseRun, name: str, build_invocation: Option[str] = None) -> Result[None, str]:
     """Publish a running receipt naming the phase before any of its work starts."""
-    _ = record_tree_sample(run.paths.output, run.paths.output.joinpath("tree-samples.tsv"), f"before-{name}")?
     run.trace.phase(name)?
+    _ = record_tree_sample(run.paths.output, run.paths.output.joinpath("tree-samples.tsv"), f"before-{name}")?
     if let Some(built) = build_invocation:
         return write_fixed_point_receipt(run, built, RUNNING)
     return write_receipt(run, name, RUNNING, None, None, JsonValue.null(), JsonValue.null())
@@ -84,9 +85,10 @@ pub def write_fixed_point_receipt(run: ReleaseRun, built: str, outcome: str) -> 
             "outcome": JsonValue.string(outcome),
             "build_invocation": JsonValue.string(built),
             "proof_invocation": JsonValue.string(run.trace.invocation()),
+            "phase_timings": phase_timings("../trace", run.trace.invocation()),
         },
     )
-    return write_json(run.paths.output.joinpath(FIXED_POINT_RESUME).joinpath(RELEASE_RECEIPT), value)
+    return replace_release_receipt(run.paths.output.joinpath(FIXED_POINT_RESUME).joinpath(RELEASE_RECEIPT), value)
 
 
 pub def refused(run: ReleaseRun, message: str) -> str:
@@ -150,6 +152,7 @@ pub def write_receipt(
         parity,
         reference,
     )
+    json_result(value.set("phase_timings", phase_timings("trace", run.trace.invocation())))?
     if run.seed.published != "":
         json_result(value.set("published_seed", JsonValue.string(run.seed.published)))?
     if run.seed.stage_bundle != "":
@@ -164,4 +167,24 @@ pub def write_receipt(
         json_result(value.set(field, verification))?
     if let Some(evidence) = driver_evidence:
         evidence.attach(value)?
-    return write_json(run.paths.output.joinpath(RELEASE_RECEIPT), value)
+    return replace_release_receipt(run.paths.output.joinpath(RELEASE_RECEIPT), value)
+
+
+pub def phase_timings(directory: str, invocation: str) -> JsonValue:
+    """Locate the stable process streams that carry elapsed time and outcomes for this receipt."""
+    return JsonValue.object(
+        {
+            "schema": JsonValue.string("incan.invocations/1"),
+            "directory": JsonValue.string(directory),
+            "root_stream": JsonValue.string(invocation),
+        },
+    )
+
+
+def replace_release_receipt(path: Path, value: JsonValue) -> Result[None, str]:
+    """Publish a complete receipt atomically beside its per-process trace streams."""
+    temporary = io_result(TemporaryDirectory.try_new_with(".receipt-", "", Some(path.parent())))?
+    staged = temporary.path().joinpath(RELEASE_RECEIPT)
+    write_json(staged, value)?
+    _ = io_result(staged.replace(path))?
+    return Ok(None)
