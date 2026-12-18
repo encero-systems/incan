@@ -241,19 +241,28 @@ def test_source_refusals_and_collection() -> Result[None, str]:
 
 
 model StoredNames:
+    """Include both private and public stored names, with declaration order distinct from storage order."""
+
     pub z: str
     x: str = "hidden"
 
 
 enum StoredChoice:
+    """Keep the selected variant's name and its text payload in the generated shape."""
+
     Selected(str)
 
 
-type StoredLabel = newtype str
-type StoredCount = newtype int[gt=0, le=12]
+type StoredLabel = newtype str:
+    """Restore a distinct label through its underlying stored text."""
+
+type StoredCount = newtype int[gt=0, le=12]:
+    """Validate the restored integer against the newtype's exclusive lower and inclusive upper bounds."""
 
 
 model WrittenValue with Reconstruct:
+    """Override the generated record policy with an authored scalar representation."""
+
     value: str
 
     def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
@@ -274,6 +283,8 @@ model WrittenValue with Reconstruct:
 
 
 model WrappedWrittenValue:
+    """Use a nested value's authored representation through a generated parent hook."""
+
     pub stored: WrittenValue
 
 
@@ -382,20 +393,28 @@ def test_generated_stored_members() -> Result[None, str]:
 
 
 model LayeredField:
+    """Preserve outer and inner optional states independently for one stored field."""
+
     pub value: Option[Option[int]]
 
 
 model IndependentFields:
+    """Restore a required integer even when its separate optional neighbor is absent."""
+
     pub x: Option[int]
     pub z: int
 
 
 model NarrowInteger:
+    """Require the stored integer to fit the field's signed eight-bit range."""
+
     pub value: i8
 
 
 @derive(Validate)
 model ValidatedText:
+    """Validate the completed stored record and retain the original validation failure."""
+
     pub text: str
 
     def validate(self) -> Result[ValidatedText, ValidationError]:
@@ -469,10 +488,14 @@ def test_generated_final_validation() -> Result[None, str]:
 
 
 model EmptyDefault:
+    """Use the declared empty list when the source permits the absent field to default."""
+
     pub labels: list[str] = []
 
 
 model CurrentDefault:
+    """Keep an authored text default distinct from a source-supplied value or absence."""
+
     pub label: str = "current"
 
 
@@ -494,6 +517,8 @@ def test_generated_default_policy() -> Result[None, str]:
 
 
 model GeneratedReferences:
+    """Lend a collection of stored references through the generated walker."""
+
     values: list[ReferenceValue] = []
 
 
