@@ -67,7 +67,7 @@ def view_unit_directory(
     if prefix != "":
         files = [file for file in fact.files if file.path.startswith(prefix + "/")]
     mut archive: Option[AuthoredLibraryArchive] = None
-    if prefix == "" and not link_rust_inputs:
+    if prefix == "" and not link_test_inputs:
         archive = authored_library_archive(fact)?
     if let Some(authored) = archive:
         files = [file for file in files if not authored.replaces(file)]
