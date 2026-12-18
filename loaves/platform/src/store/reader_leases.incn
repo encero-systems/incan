@@ -1,0 +1,92 @@
+"""Scoped snapshot reader leases share a stable name while registration is serialized by the lifecycle gate."""
+
+from rust::std::fs import File, OpenOptions
+from rust::std::io import ErrorKind
+from rust::std::os::fd import AsFd
+from rust::std::path import absolute
+from rust::rustix::fs import FlockOperation, flock
+from rust::incan_platform_clock import RetiringReader
+from rust::incan_std_primitives::locking import LockGuard as NativeLockGuard
+from std.primitives.locking import LockGuard
+from loaf.store.path import StoreIoError, StorePath as Path
+
+
+@derive(Clone)
+pub enum ReaderLease:
+    """An owned registration for an exact snapshot and view."""
+
+    Disk(RetiringReader)
+    Memory(LockGuard)
+
+
+pub enum ReaderStatus:
+    """Whether an observed lease disappeared, is held, or is safe to retire under the registration gate."""
+
+    Absent
+    Live
+    Ended(LockGuard)
+
+
+pub def acquire_reader(path: Path, gate: Path) -> Result[ReaderLease, StoreIoError]:
+    """Take a snapshot lease while the caller owns the lifecycle gate."""
+    if path.placement != "disk":
+        return Ok(ReaderLease.Memory(path.store_lock_shared()?))
+    entry = absolute_entry(lock_entry(path))?
+    lifecycle = absolute_entry(lock_entry(gate))?
+    name = entry.value
+    file = shared_reader(entry).map_err((error) => StoreIoError(path=name, detail=error))?
+    return Ok(ReaderLease.Disk(RetiringReader.new(file, name, lifecycle.value)))
+
+
+pub def probe_reader(path: Path) -> Result[ReaderStatus, StoreIoError]:
+    """Observe an existing snapshot lease without recreating a name retired by another reader."""
+    entry = lock_entry(path)
+    if path.placement == "disk":
+        name = entry.value
+        return disk_probe(entry).map_err((error) => StoreIoError(path=name, detail=error))
+    if not entry.is_file():
+        return Ok(ReaderStatus.Absent)
+    match path.store_try_lock_exclusive()?:
+        Some(free) => return Ok(ReaderStatus.Ended(free))
+        None => return Ok(ReaderStatus.Live)
+
+
+pub def lock_entry(path: Path) -> Path:
+    """Identify the sibling used for this logical lock by both placements."""
+    return path.parent().joinpath(f".{path.name()}.incan.lock")
+
+
+def absolute_entry(path: Path) -> Result[Path, StoreIoError]:
+    """Keep cleanup independent of any working-directory change after registration."""
+    if path.value.startswith("/"):
+        return Ok(path)
+    label = path.value
+    name = absolute(label).map_err((error) => StoreIoError(path=label, detail=str(error)))?
+    return Ok(path.at(name.to_string_lossy().into_owned()))
+
+
+def shared_reader(entry: Path) -> Result[File, str]:
+    """Open or reuse the registered name while the lifecycle gate serializes creators and removal."""
+    mut options = OpenOptions.new()
+    options.read(true).write(true).create(true).truncate(false)
+    file = options.open(entry.value).map_err((error) => str(error))?
+    flock(file.as_fd(), FlockOperation.LockShared).map_err((error) => str(error))?
+    return Ok(file)
+
+
+def disk_probe(entry: Path) -> Result[ReaderStatus, str]:
+    """Try an exclusive lock on the named inode, distinguishing disappearance from contention."""
+    mut options = OpenOptions.new()
+    options.read(true).write(true)
+    match options.open(entry.value):
+        Err(error) =>
+            if error.kind() == ErrorKind.NotFound:
+                return Ok(ReaderStatus.Absent)
+            return Err(str(error))
+        Ok(file) =>
+            match flock(file.as_fd(), FlockOperation.NonBlockingLockExclusive):
+                Ok(_) => return Ok(ReaderStatus.Ended(LockGuard(NativeLockGuard.file(file))))
+                Err(error) =>
+                    if error.kind() == ErrorKind.WouldBlock:
+                        return Ok(ReaderStatus.Live)
+                    return Err(str(error))

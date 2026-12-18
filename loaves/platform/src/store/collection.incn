@@ -3,6 +3,7 @@ Explicit collection of a segment store's obsolete layouts and unreferenced paylo
 pages of mostly-dead index packs are rewritten in bounded packs.
 """
 
+from rust::std::mem import drop
 from rust::std::process import id
 from loaf.store import (
     HOME_VIEW,
@@ -29,7 +30,8 @@ from loaf.store.history import HistorySelection, current_revision, settle_all, s
 from loaf.store.history_state import HistoryPolicy
 from loaf.store.index import IndexCursor, Location, page_directory, page_file, page_working_bytes, read_transient_page
 from loaf.store.repacking import Repacking
-from loaf.store.path import StorePath as Path, directory_entry_bytes
+from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_bytes
+from loaf.store.reader_leases import ReaderStatus, probe_reader
 from loaf.store.releases import recover_releases
 from loaf.store.relocated_frames import fragment_path, frame_key
 from loaf.store.retention_roots import RetainedRoot, selected_root
@@ -273,7 +275,7 @@ def repack_views(root: Path, latest: Snapshot, staged: Path, working_bytes: int)
 def collect_handshake(root: Path, latest: Snapshot, mut marked: Marked) -> Result[list[Snapshot], StoreError]:
     """Capture new live roots, or expire all other descriptors under the short registration gate."""
     gate = root.joinpath("locks/lifecycle").store_lock_exclusive().map_err((error) => io_failure(root, error))?
-    pending = live_snapshots(root, marked)?
+    pending = live_snapshots(root, marked, retire_ended=true)?
     if len(pending) > 0:
         return Ok(pending)
     registry = root.joinpath("RETAINED")
@@ -289,23 +291,31 @@ pub def registered_readers(root: Path) -> Result[list[Snapshot], StoreError]:
     return live_snapshots(root, Marked(work=WorkBudget.open(COLLECTION_WORK_BYTES)?))
 
 
-def live_snapshots(root: Path, mut marked: Marked) -> Result[list[Snapshot], StoreError]:
+def live_snapshots(root: Path, mut marked: Marked, retire_ended: bool = false) -> Result[list[Snapshot], StoreError]:
     """Resolve immutable manifest descriptors only for locks the OS proves live; never infer liveness from a PID."""
     leases = root.joinpath("leases")
     if not leases.is_dir():
         return Ok([])
     mut pending: list[Snapshot] = []
-    children, directory_bytes = admitted_children(leases, marked.work)?
-    for path in children:
+    mut children = CollectionDirectory.open(leases, marked.work)?
+    while let Some(path) = children.next()?:
         name = path.name()
-        if not name.startswith(".") or not name.endswith(".incan.lock"):
+        if not name.startswith(".") or not name.endswith(".incan.lock") or path.is_symlink():
             return Err(failure(StoreFailure.Integrity, path.value, "unexpected lease entry"))
         token = name[1:len(name) - 11]
-        if token in marked.roots:
+        if token in marked.roots and not retire_ended:
             continue
         logical = leases.joinpath(token)
-        free = logical.store_try_lock_exclusive().map_err((error) => io_failure(logical, error))?
-        if free is not None:
+        match probe_reader(logical).map_err((error) => io_failure(logical, error))?:
+            ReaderStatus.Absent => continue
+            ReaderStatus.Ended(free) =>
+                # Only the collector holds the registration gate while retiring an ended reader.
+                if retire_ended and lease_coordinates_valid(token):
+                    path.store_unlink().map_err((error) => io_failure(path, error))?
+                drop(free)
+                continue
+            ReaderStatus.Live => pass
+        if token in marked.roots:
             continue
         fields = token.split("-")
         if len(fields) != 3 or len(fields[LEASE_VIEW_PART]) != 64:
@@ -334,8 +344,30 @@ def live_snapshots(root: Path, mut marked: Marked) -> Result[list[Snapshot], Sto
                     retain_name(marked.work, marked.roots, token)?
                     retain_name(marked.work, marked.files, manifest_path(root, generation, fields[LEASE_MANIFEST_PART]).value)?
                     marked.work.release(manifest_bytes)?
-    marked.work.release(directory_bytes)?
     return Ok(pending)
+
+
+def lease_coordinates_valid(token: str) -> bool:
+    """Recognize the names a snapshot can register before cleaning up an ended lease."""
+    fields = token.split("-")
+    if len(fields) != 3 or not lease_digest(fields[LEASE_VIEW_PART]):
+        return false
+    match natural(fields[LEASE_GENERATION_PART]):
+        None => return false
+        Some(generation) =>
+            if generation == 0:
+                return fields[LEASE_MANIFEST_PART] == ""
+            return lease_digest(fields[LEASE_MANIFEST_PART])
+
+
+def lease_digest(name: str) -> bool:
+    """Check the canonical spelling produced when a lease names a SHA-256 digest."""
+    if len(name) != 64:
+        return false
+    for character in name:
+        if character not in "0123456789abcdef":
+            return false
+    return true
 
 
 def remember_holder(mut marked: Marked, latest: Snapshot, selected: Snapshot) -> Result[None, StoreError]:
@@ -485,16 +517,29 @@ def reserve_decode(work: WorkBudget, length: int, object: str) -> Result[int, St
     return Ok(bytes)
 
 
-def admitted_children(directory: Path, work: WorkBudget) -> Result[tuple[list[Path], int], StoreError]:
-    """Keep only a directory inventory that fits before the next collection phase starts."""
-    match directory.store_children_bounded(work.remaining()).map_err((error) => io_failure(directory, error))?:
-        None => return Err(failure(StoreFailure.Busy, directory.value, "directory inventory exceeds working allowance"))
-        Some(paths) =>
-            mut bytes = 0
-            for path in paths:
-                bytes += directory_entry_bytes(path.value)
-            work.reserve(bytes, directory.value)?
-            return Ok((paths, bytes))
+class CollectionDirectory:
+    """Charge the current child against the collection allowance until the caller advances."""
+
+    pub work: WorkBudget
+    pub cursor: StoreDirectory
+    charge: int = 0
+
+    @staticmethod
+    pub def open(directory: Path, work: WorkBudget) -> Result[CollectionDirectory, StoreError]:
+        """Start a directory scan with no retained inventory."""
+        cursor = directory.store_open_children().map_err((error) => io_failure(directory, error))?
+        return Ok(CollectionDirectory(work=work, cursor=cursor))
+
+    pub def next(mut self) -> Result[Option[Path], StoreError]:
+        """Replace one admitted entry and give back its reservation at the end of the scan."""
+        self.work.release(self.charge)?
+        self.charge = 0
+        if let Some(path) = self.cursor.next().map_err((error) => io_failure(self.cursor.directory, error))?:
+            bytes = directory_entry_bytes(path.value)
+            self.work.reserve(bytes, path.value)?
+            self.charge = bytes
+            return Ok(Some(path))
+        return Ok(None)
 
 
 def reserve_current_manifest(root: Path, work: WorkBudget) -> Result[None, StoreError]:
@@ -532,8 +577,8 @@ def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed
         directory = root.joinpath(name)
         if not directory.is_dir():
             continue
-        paths, directory_bytes = admitted_children(directory, marked.work)?
-        for path in paths:
+        mut paths = CollectionDirectory.open(directory, marked.work)?
+        while let Some(path) = paths.next()?:
             if path.value in marked.files:
                 continue
             mut suffix = ".seg"
@@ -555,7 +600,6 @@ def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed
             result.files += 1
             result.bytes += size
         sync_directory(directory)?
-        marked.work.release(directory_bytes)?
     result.revisions = [removed[key] for key in sorted([key for key in removed.keys()])]
     return Ok(result)
 
@@ -681,7 +725,8 @@ def read_payload_references(
 def physical_payloads(root: Path, retained: dict[str, str], work: WorkBudget) -> Result[list[StoredPayload], StoreError]:
     """Measure files in the same canonical payload namespace the sweep visits."""
     mut result: list[StoredPayload] = []
-    for file in payload_files(root, work)?:
+    mut files = PayloadDirectory.open(root, work)?
+    while let Some(file) = files.next()?:
         mut reference = ""
         if not file.temporary:
             reference = retained.get(file.digest, "")
@@ -715,25 +760,40 @@ def payload_size(path: Path) -> Result[int, StoreError]:
     return info.store_size().map_err((error) => io_failure(path, error))
 
 
-def payload_files(root: Path, work: WorkBudget) -> Result[list[PayloadPlacement], StoreError]:
-    """List named payloads and interrupted preparation files without following symlinks."""
-    mut result: list[PayloadPlacement] = []
-    directory = root.joinpath("payloads")
-    if not directory.is_dir():
-        return Ok(result)
-    prefixes, prefix_bytes = admitted_children(directory, work)?
-    for prefix in prefixes:
-        if not prefix.is_dir() or prefix.is_symlink():
-            continue
-        paths, directory_bytes = admitted_children(prefix, work)?
-        for path in paths:
-            if not path.is_symlink() and path.is_file():
-                if let Some(file) = payload_placement(path, prefix.name()):
-                    work.reserve(directory_entry_bytes(path.value), "physical payload inventory")?
-                    result.append(file)
-        work.release(directory_bytes)?
-    work.release(prefix_bytes)?
-    return Ok(result)
+class PayloadDirectory:
+    """Visit one payload prefix and one file within it without retaining either directory's inventory."""
+
+    pub prefixes: Option[CollectionDirectory] = None
+    files: Option[CollectionDirectory] = None
+    prefix: str = ""
+    pub work: WorkBudget
+
+    @staticmethod
+    pub def open(root: Path, work: WorkBudget) -> Result[PayloadDirectory, StoreError]:
+        """Treat a Bakery without a payload directory as an empty inventory."""
+        directory = root.joinpath("payloads")
+        if not directory.is_dir():
+            return Ok(PayloadDirectory(work=work))
+        prefixes = CollectionDirectory.open(directory, work)?
+        return Ok(PayloadDirectory(prefixes=Some(prefixes), work=work))
+
+    pub def next(mut self) -> Result[Option[PayloadPlacement], StoreError]:
+        """Yield the next recognized committed file or interrupted preparation."""
+        loop:
+            if let Some(files) = self.files.as_mut():
+                while let Some(path) = files.next()?:
+                    if not path.is_symlink() and path.is_file():
+                        if let Some(file) = payload_placement(path, self.prefix):
+                            return Ok(Some(file))
+            self.files = None
+            if let Some(prefixes) = self.prefixes.as_mut():
+                while let Some(prefix) = prefixes.next()?:
+                    if prefix.is_dir() and not prefix.is_symlink():
+                        self.prefix = prefix.name()
+                        self.files = Some(CollectionDirectory.open(prefix, self.work)?)
+                        break
+            if self.files is None:
+                return Ok(None)
 
 
 def payload_placement(path: Path, prefix: str) -> Option[PayloadPlacement]:
@@ -755,7 +815,8 @@ def sweep_payloads(root: Path, marked: set[str], work: WorkBudget) -> Result[Rec
     """Unlink unreferenced content only while holding its exclusive preparation lock; live producers win the race."""
     mut result = Reclaimed()
     mut touched: set[str] = set()
-    for file in payload_files(root, work)?:
+    mut files = PayloadDirectory.open(root, work)?
+    while let Some(file) = files.next()?:
         if not file.temporary and file.digest in marked:
             continue
         leases = root.joinpath("payload-leases")

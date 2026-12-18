@@ -3,14 +3,12 @@
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.directory_retention import RetainedRuntimeReceipt
 from store_selection_records import encode_binding, read_binding
-from rust::std::sync import Arc
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from std.primitives.locking import LockGuard
 from std.hash import sha256
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.trace import Clock
@@ -25,7 +23,7 @@ from files import json_text
 from unit_publication import published_identity
 from rust_target import compiler_version, deployment_target
 from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value, selected_value
-from pub::incan_platform.store import Snapshot, begin, commit, delete, get, lease, put
+from pub::incan_platform.store import ReaderLease, Snapshot, begin, commit, delete, get, lease, put
 from store_path_conversion import claim, snapshot
 from toolchain_types import InstalledCompiler, NativeCrate, Toolchain
 from installation_capability import (
@@ -55,16 +53,18 @@ model ReadScope:
     """One pinned bakery revision and, for a short CLI command, its selected installation page."""
 
     revision: str = ""
-    held: Option[Arc[LockGuard]] = None
+    held: Option[ReaderLease] = None
     command: bool = false
     validated: str = ""
     directory: str = ""
 
-    def pin(mut self, view: Snapshot) -> Result[Arc[LockGuard], str]:
+    def pin(mut self, view: Snapshot) -> Result[ReaderLease, str]:
         """Share one lease across readers of the same immutable view; a different view replaces its guard."""
         revision = f"{view.root.value}\n{view.generation}\n{view.digest}\n{view.view}"
         if self.revision != revision:
-            self.held = Some(Arc.new(store_result(lease(view))?))
+            self.held = match view.pin.clone():
+                Some(pin) => Some(pin)
+                None => Some(store_result(lease(view))?)
             self.revision = revision
         match self.held:
             None => return Err("installation read scope has no lease")
@@ -84,6 +84,12 @@ model ReadScope:
         """Return a resident process to selecting the admitted page for its next request."""
         self.command = false
         self.forget()
+
+    def close(mut self) -> None:
+        """End the process's installation interest before exit bypasses static destruction."""
+        self.held = None
+        self.revision = ""
+        self.end_command()
 
     def remember(mut self, key: str, directory: Path) -> None:
         """Record the admitted page generation selected for this command."""
@@ -107,6 +113,11 @@ pub def begin_command() -> None:
 pub def end_command() -> None:
     """End a resident request's frozen-input capture, including after a failed preparation."""
     SCOPE.end_command()
+
+
+pub def close_scope() -> None:
+    """Drop the process-owned installation lease at the CLI exit boundary."""
+    SCOPE.close()
 
 
 pub def admitted_identity(directory: Path) -> Result[Option[str], str]:

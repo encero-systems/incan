@@ -1,6 +1,11 @@
 """Placement-neutral paths used by the shared segment-store engine."""
 
 from rust::std::cell import RefCell
+from rust::std::collections import BTreeSet
+from rust::std::fs import ReadDir, read_dir
+from rust::std::iter import Iterator
+from rust::std::ops import RangeFrom
+from rust::std::path import Path as RustPath
 from rust::std::rc import Rc
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
@@ -37,6 +42,7 @@ pub class StoreContext:
     pub files: dict[str, MemoryFile]
     pub directories: set[str]
     pub leases: dict[str, LockGuard]
+    pub child_names: BTreeSet[str] = BTreeSet.new()
     pub file_generation: int = 0
     pub usage: SpoolUsage = SpoolUsage()
 
@@ -129,6 +135,7 @@ pub model StorePathOps:
     pub lock_exclusive: Callable[(StoreContextRef, str) -> Result[LockGuard, str]]
     pub try_lock_exclusive: Callable[(StoreContextRef, str) -> Result[Option[LockGuard], str]]
     pub digest: Callable[(StoreContextRef, str, str) -> Result[bytes, str]]
+    pub memory_children: bool = false
 
 
 @derive(Clone)
@@ -255,6 +262,14 @@ pub model StorePath:
             Some(paths) => return Ok(Some([self.at(path) for path in paths]))
             None => return Ok(None)
 
+    pub def store_open_children(self) -> Result[StoreDirectory, StoreIoError]:
+        """Open an inventory whose retained names do not grow with the number of entries."""
+        opened = match self.operations.memory_children:
+            true => open_memory_children(self.context.clone(), self.value)
+            false => open_disk_children(self.value)
+        children = opened.map_err((detail) => self.io_error(detail))?
+        return Ok(StoreDirectory(directory=self, children=children, context=self.context.clone()))
+
     pub def store_stat(self) -> Result[StorePathStat, StoreIoError]:
         """Read object metadata and retain only the length the substrate consumes."""
         length = self.operations.length
@@ -352,6 +367,21 @@ pub model StorePath:
         return StoreIoError(path=self.value, detail=detail)
 
 
+pub class StoreDirectory:
+    """A placement directory visited incrementally, allowing the caller to remove the entry it just visited."""
+
+    pub directory: StorePath
+    pub children: ChildNames
+    pub context: StoreContextRef
+
+    pub def next(mut self) -> Result[Option[StorePath], StoreIoError]:
+        """Read one direct child, preserving its placement and its directory's read errors."""
+        match self.children.next(self.context.clone()):
+            Ok(Some(path)) => return Ok(Some(self.directory.at(path)))
+            Ok(None) => return Ok(None)
+            Err(detail) => return Err(StoreIoError(path=self.directory.value, detail=detail))
+
+
 pub def spool_bytes(context: StoreContextRef, data: bytes) -> Result[MappedFile, str]:
     """Own small payloads or write larger ones through the placement's temporary allocator."""
     size = len(data)
@@ -392,3 +422,58 @@ pub def record_spool_bytes(context: StoreContextRef, size: int, temporary: bool)
             spilled=current.usage.spilled,
         )
     restore_context(context, current)
+
+
+# NUL cannot be part of a path. It separates parent names and gives an inclusive range a strict successor.
+const CHILD_KEY_BOUNDARY: str = "\u{0}"
+
+
+pub class ChildNames:
+    """One host directory stream or a position in the memory placement's ordered names."""
+
+    pub disk: Option[Rc[RefCell[ReadDir]]] = None
+    pub prefix: str = ""
+    pub following: str = ""
+
+    pub def next(mut self, context: StoreContextRef) -> Result[Option[str], str]:
+        """Advance before giving the caller a name it can remove."""
+        if let Some(reader) = self.disk:
+            mut stream = reader.borrow_mut()
+            if let Some(entry) = stream.next():
+                child = entry.map_err((error) => str(error))?
+                return Ok(Some(child.path().to_string_lossy().into_owned()))
+            return Ok(None)
+        current = take_context(context.clone())
+        bounds: RangeFrom[str] = RangeFrom(start=self.following.clone())
+        mut remaining = current.child_names.range[str, RangeFrom[str]](bounds)
+        next_name = match remaining.next():
+            Some(key) => Some(str(key))
+            None => None
+        restore_context(context, current)
+        if let Some(key) = next_name:
+            if key.startswith(self.prefix):
+                self.following = key + CHILD_KEY_BOUNDARY
+                return Ok(Some(key[len(self.prefix):]))
+        return Ok(None)
+
+
+pub def open_disk_children(path: str) -> Result[ChildNames, str]:
+    """Visit direct children through the host's open directory, without retaining its past entries."""
+    reader = read_dir(RustPath.new(path)).map_err((error) => str(error))?
+    return Ok(ChildNames(disk=Some(Rc.new(RefCell.new(reader)))))
+
+
+pub def open_memory_children(context: StoreContextRef, path: str) -> Result[ChildNames, str]:
+    """Seek straight to this parent's first child in the ordered namespace."""
+    current = take_context(context.clone())
+    exists = path in current.directories
+    restore_context(context, current)
+    if not exists:
+        return Err("directory does not exist")
+    prefix = child_key(path, "")
+    return Ok(ChildNames(prefix=prefix, following=prefix))
+
+
+pub def child_key(parent: str, path: str) -> str:
+    """Group each directory's immediate names together regardless of the ordering of its descendants."""
+    return parent + CHILD_KEY_BOUNDARY + path

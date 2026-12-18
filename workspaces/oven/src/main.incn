@@ -65,6 +65,7 @@ from inline_source import inline, inline_arguments
 from resident_stop import stop_residents
 from observation import trace_boundary
 from installation_page import begin_command as begin_installation_command
+from installation_page import close_scope as close_installation_scope
 from home_views import selected_home_view
 from graph_inspection import inspect_codegraph, options as graph_options
 from library_facts_inspection import inspect_facts, parse_facts
@@ -133,8 +134,9 @@ def main() -> None:
 
 
 def finish_command() -> None:
-    """Reap the CLI's native compiler before closing its trace, including on an explicit exit."""
+    """Retire the CLI's owned compiler and installation lease, including on an explicit exit."""
     retire_native_macro_worker()
+    close_installation_scope()
     finish_trace()
 
 

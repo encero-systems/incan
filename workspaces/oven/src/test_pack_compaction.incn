@@ -2,16 +2,19 @@
 
 from pub::incan_platform.store.collection import collect_records as platform_collect_records
 from rust::std::env import current_exe
+from rust::std::mem import drop
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
-from pub::incan_platform.store import HOME_VIEW, admit_manifest, begin, commit, delete, get, put
+from pub::incan_platform.store import HOME_VIEW, admit_manifest, begin, commit, delete, get, lease_token, put
 from pub::incan_platform.store import snapshot as platform_snapshot
 from pub::incan_platform.store.collection import collect_layouts as platform_collect_layouts, registered_readers
 from pub::incan_platform.store.index import REFERENCE_DIGEST_PART, REFERENCE_LENGTH_PART, REFERENCE_PACK_PART, read_page
 from pub::incan_platform.store.manifest import manifest_path
+from pub::incan_platform.store.memory import root as memory_root
 from pub::incan_platform.store.path import StorePath
 from pub::incan_platform.store.releases import manage_layouts
+from pub::incan_platform.store.reader_leases import lock_entry
 from pub::incan_platform.store.retention_roots import retention_marker, selected_root
 from scratch import scratch_directory
 from store_path_conversion import collect_layouts, snapshot, store_path
@@ -60,6 +63,67 @@ pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     println(
         f"pack compaction: {before.packs} packs, {before.size} bytes, {before.live} live; kept {after.packs} packs, {after.size} bytes, {after.live} live",
     )
+    return Ok(None)
+
+
+pub def test_collection_streams_ended_leases_and_preserves_a_live_reader() -> Result[None, str]:
+    """
+    Exceed the previous whole-directory allowance with ended lease entries. Collection retires the entries while
+    leaving a leased old generation readable. Ordinary drop removes the lease name once that reader ends.
+    """
+    verify_memory_directory_cursor()?
+    scratch = scratch_directory()?
+    root = store_path(scratch.path().joinpath("bakery"))
+    empty = store_result(platform_snapshot(root))?
+    held = store_result(commit(put(begin(empty), "asset", b"before")))?
+    directory = root.joinpath("leases")
+    registered = lock_entry(directory.joinpath(lease_token(held)))
+    assert registered.is_file(), "the running reader has no registered name"
+    publish_while_reader_runs(root)?
+    manifest = "".join(list.repeat("a", 64))
+    view = "".join(list.repeat("b", 64))
+    for index in range(26000):
+        # A previous installation or a terminated process can leave the zero-byte registration behind.
+        old = directory.joinpath(f".{index + 100}-{manifest}-{view}.incan.lock")
+        store_io_result(old.store_write_bytes(b""))?
+    allowance = 1048576
+    report = store_result(platform_collect_records(root, (_key, _value) => Ok([]), false, allowance))?
+    assert report.mark_peak_bytes <= allowance
+    remaining = store_io_result(directory.store_children())?
+    assert len(remaining) == 1 and remaining[0].value == registered.value
+    assert store_result(get(held, "asset"))? == Some(b"before")
+    drop(held)
+    assert not registered.exists(), "an ended reader left its registration behind"
+    return Ok(None)
+
+
+def verify_memory_directory_cursor() -> Result[None, str]:
+    """Visit sibling names in order after removing a child, without crossing into a neighboring directory."""
+    root = memory_root()
+    directory = root.joinpath("scan")
+    neighbor = root.joinpath("scan0")
+    store_io_result(directory.store_mkdir(false, false))?
+    store_io_result(neighbor.store_mkdir(false, false))?
+    child = directory.joinpath("child")
+    following = directory.joinpath("child.ext")
+    for path in [child, following, neighbor.joinpath("child")]:
+        store_io_result(path.store_write_bytes(b""))?
+    mut cursor = store_io_result(directory.store_open_children())?
+    match store_io_result(cursor.next())?:
+        Some(path) => assert path.value == child.value
+        None => return Err("the memory cursor skipped its first child")
+    store_io_result(child.store_unlink())?
+    match store_io_result(cursor.next())?:
+        Some(path) => assert path.value == following.value
+        None => return Err("the memory cursor skipped the next sibling")
+    assert store_io_result(cursor.next())? is None
+    return Ok(None)
+
+
+def publish_while_reader_runs(root: StorePath) -> Result[None, str]:
+    """Close all transient snapshots from a newer publication before collecting the old reader's generation."""
+    latest = store_result(platform_snapshot(root))?
+    _ = store_result(commit(put(begin(latest), "asset", b"after")))?
     return Ok(None)
 
 

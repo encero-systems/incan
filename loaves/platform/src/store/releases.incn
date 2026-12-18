@@ -1,6 +1,5 @@
 """Track exact managed layout reachability and reclaim released objects in bounded increments."""
 
-from rust::std::mem import drop
 from loaf.store import Snapshot, ViewRoot, lease_coordinates, lease_token, read_manifest, snapshot, sync_durable
 from loaf.store import marked_current, store_format
 from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
@@ -9,6 +8,7 @@ from loaf.store.files import place_synced, sync_directory
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import REFERENCE_PACK_PART, read_page
 from loaf.store.path import StorePath as Path
+from loaf.store.reader_leases import ReaderStatus, probe_reader
 from loaf.store.release_state import Reference, ReleaseState, load_reference, release_directory, settle, tracked
 from loaf.store.release_state import recover_legacy
 from loaf.store.relocated_frames import EvacuationCursor, frame_key, segment_for_extent, segment_path
@@ -150,12 +150,9 @@ def reclaim_one(root: Path, mut graph: ReleaseState, key: str) -> Result[None, S
         return Ok(None)
     if key.startswith("v:"):
         lease = root.joinpath("leases").joinpath(key[2:])
-        if lease.parent().joinpath(f".{key[2:]}.incan.lock").is_file():
-            match lease.store_try_lock_exclusive().map_err((error) => io_failure(lease, error))?:
-                None =>
-                    graph.enqueue(key)
-                    return Ok(None)
-                Some(free) => drop(free)
+        if let ReaderStatus.Live = probe_reader(lease).map_err((error) => io_failure(lease, error))?:
+            graph.enqueue(key)
+            return Ok(None)
     graph.set_reference(key, None)
     if not key.startswith("p:"):
         graph.retire_file(key)
