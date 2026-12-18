@@ -67,6 +67,7 @@ mod method_visibility;
 mod models;
 mod newtypes;
 mod registry_decorators;
+mod registry_value_types;
 mod static_type_sharing;
 mod statics_and_registries;
 mod trait_adoptions;
