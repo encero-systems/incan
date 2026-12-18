@@ -210,7 +210,8 @@ pub def prepare_compiled_bodies(
 
     1. Authenticate the bounded sidecar through the shared checker codec.
     2. Stage each source projection and declaration value before any body receipt reads them.
-    3. Stage local, final and Body IR evaluations in the caller's request transaction.
+    3. Stage local, final, Body IR and lowering evaluations in the caller's request transaction.
+    4. Retire removed owners after staging the current evaluations and their module pages.
     """
     # 1. The sidecar is invocation output, not an authority until this graph publication succeeds.
     authenticated = authenticate_compiled_bodies(unit, output, retained, restored, restored_body_ir, covered, ranked_methods)?
@@ -235,9 +236,9 @@ pub def prepare_compiled_bodies(
     record_work(Operation.EngineGraphStaging, "compiled-source-staging", staging_sources)
     order = authenticated.order
     executable, local_receipts = stage_compiled_scope_and_namespaces(
-        staged, authenticated, origin, selected, changed_sources, retained, cutoff, plan_output is not None,
-        provider_shapes,
+        staged, authenticated, origin, selected, retained, cutoff, plan_output is not None, provider_shapes,
     )?
+    # 3. Stage the current checker and lowering outputs.
     staging_bodies = begin_work()
     mut body_roots = BodyRootSelection(enabled=report_roots, restored=set(restored_body_ir))
     published = stage_compiled_body_values(
@@ -283,7 +284,6 @@ pub def prepare_compiled_bodies(
         provider_shapes, authenticated.project_sources,
     )?
     record_work(Operation.EngineGraphStaging, "compiled-lowering-staging", staging_lowering)
-    record_work(Operation.EngineGraphStaging, output.0, staging)
     lowering_demands, selected_roots, lowered_functions = match lowering:
         Ok(stage) => stage
         Err(stale) =>
@@ -291,6 +291,13 @@ pub def prepare_compiled_bodies(
                 transaction=staged.transaction, bodies=0, fallbacks=0, checking_evaluations=0, body_ir_evaluations=0,
                 stale=Some(stale),
             ))
+    # 4. Retire only slots that still have no successor after folding the current Plan modules.
+    if let Some(prior) = selected:
+        retire_missing_functions(
+            prior, staged.transaction, origin, changed_sources, staged.projections, staged.rechecked, authenticated.outputs,
+        )?
+        retire_missing_methods(prior, staged.transaction, origin, changed_sources, authenticated.outputs)?
+    record_work(Operation.EngineGraphStaging, output.0, staging)
     return Ok(
         PreparedCompiledBodies(
             transaction=staged.transaction,
@@ -307,7 +314,7 @@ pub def prepare_compiled_bodies(
 
 def stage_compiled_scope_and_namespaces(
     mut staged: BorrowedMut[StagedCompiledBodySources], authenticated: Borrowed[AuthenticatedCompiledBodies],
-    origin: str, selected: Option[Snapshot], changed_sources: list[RecordKey], retained: list[SelectedBodyRecord],
+    origin: str, selected: Option[Snapshot], retained: list[SelectedBodyRecord],
     cutoff: EditCutoff, has_plan: bool, provider_shapes: Borrowed[ProviderCallShapeSelection],
 ) -> Result[tuple[ExecutableCallInputs, PublicationLocalReceipts], str]:
     """Stage scope, namespace order and namespaces in the same transaction as their dependent bodies."""
@@ -322,9 +329,6 @@ def stage_compiled_scope_and_namespaces(
         if position.evidence not in staged_certificates:
             stage_put(staged.transaction, "incan.compiler.namespace-order\t" + position.evidence, position.certificate)
             staged_certificates.add(position.evidence)
-    if let Some(prior) = selected:
-        retire_missing_functions(prior, staged.transaction, origin, changed_sources, staged.projections, staged.rechecked, authenticated.outputs)?
-        retire_missing_methods(prior, staged.transaction, origin, changed_sources, authenticated.outputs)?
     executable = staged.source.stage_call_contracts(staged.transaction, origin, authenticated.outputs.namespaces)?
     mut local_receipts = PublicationLocalReceipts.open(selected, has_plan)
     mut dependencies = namespace_dependency_reads(
