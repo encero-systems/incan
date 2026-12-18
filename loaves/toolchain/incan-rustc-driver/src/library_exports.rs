@@ -13,6 +13,7 @@ use crate::error::PlanError;
 use crate::native_declarations::{CallableDeclarations, NativeUnitDeclarations};
 use incan_frontend::library_manifest::{LibraryManifest, TypeRef};
 use incan_frontend::loaf_index::LoafIndex;
+use incan_mir_plan_native::{EnumDeclaration, ModelDeclaration, PlanExport};
 use incan_semantics_core::body_ir::{loaf_crate_name, loaf_item_path};
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, encode_checked_declaration_property};
 

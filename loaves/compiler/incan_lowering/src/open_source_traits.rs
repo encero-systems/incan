@@ -165,7 +165,7 @@ impl SourceTraitItems {
                 }
                 let mut output = slot.output.clone();
                 scope.qualify(&mut output);
-                // A checked value placeholder contributes a slot without an executable default.
+                // The checked signature identifies defaults before their executable bodies are reopened.
                 let default = default_names(identity, slot, bodies)?;
                 let helper = default.as_ref().map(|(_, helper)| helper.clone());
                 let method = layout(slot, &inputs, &output, &parameters, constructors, module, helper)
@@ -257,11 +257,6 @@ fn default_names(
     let Some((body, _, _)) = bodies.get(&slot.canonical).copied().flatten().filter(|_| slot.default) else {
         return Ok(None);
     };
-    if body.block.stmts.is_empty()
-        && body.return_type != IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit)
-    {
-        return Ok(None);
-    }
     item_names(body, Some(owner)).map(Some).ok_or_else(|| {
         format!(
             "source trait {}.{} has no stable checked default identity",
