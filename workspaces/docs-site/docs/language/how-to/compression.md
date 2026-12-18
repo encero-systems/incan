@@ -7,7 +7,7 @@ from std.compression import Codec, CompressionError, decompress_auto, gzip, zstd
 from std.io import BytesIO
 ```
 
-Compression is not archive handling. Use `std.compression` for byte streams such as gzip, zstd, bzip2, XZ/LZMA, or Snappy. Archive containers such as ZIP and TAR have entry names, permissions, directory traversal risks, and extraction rules that belong in archive-specific APIs.
+Compression is not archive handling. Use `std.compression` for byte streams such as gzip, zstd, bzip2, XZ/LZMA, Snappy, or Brotli. Archive containers such as ZIP and TAR have entry names, permissions, directory traversal risks, and extraction rules that belong in archive-specific APIs.
 
 ## Choose the Codec at the Boundary
 
@@ -23,6 +23,7 @@ Prefer an explicit codec whenever the format is known from a protocol, file exte
 | existing `.xz` / LZMA-family files                                      | `lzma`       |
 | framed Snappy streams                                                   | `snappy`     |
 | raw Snappy blocks required by a storage format                          | `snappy.raw` |
+| `br` HTTP payloads and WOFF2 compressed data                            | `brotli`     |
 
 Do not silently try codecs in a loop. If the format is ambiguous, use the explicit autodetection helpers so the policy is visible at the call site.
 
@@ -122,7 +123,7 @@ target.flush()?
 println(codec)
 ```
 
-Autodetection uses signatures and framing bytes. It does not inspect file extensions, paths, or MIME types. Raw deflate and raw Snappy are not guessed because they do not have reliable frame signatures.
+Autodetection uses signatures and framing bytes. It does not inspect file extensions, paths, or MIME types. Raw deflate, raw Snappy and Brotli are not guessed because they do not have reliable frame signatures.
 
 ## Handle Compression Errors at the Same Boundary
 
@@ -137,6 +138,8 @@ match gzip.decompress(payload):
 ```
 
 Common categories include `invalid_data`, `truncated_input`, `unsupported_codec`, `unsupported_option`, `invalid_level`, `invalid_chunk_size`, `io`, and `backend`.
+
+On `truncated_input`, the input ended before the stream did: a caller reading from a network or a partial file can wait for more bytes or retry the transfer instead of rejecting the source. On `invalid_data`, the bytes themselves are wrong. Brotli draws that line at the stream's last meta-block: input that stops before it is `truncated_input`, and a malformed field is `invalid_data` even when the input is also short.
 
 ## Keep Compression Separate from Related Work
 

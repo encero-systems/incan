@@ -1,0 +1,313 @@
+"""
+Brotli compression helpers.
+
+This module writes and reads single Brotli streams (RFC 7932) through the `brotli` backend. A Brotli stream has no
+signature, so it is never autodetected: callers name this module when they know the format.
+
+Decoding drives the backend's streaming decoder call directly, so a refusal follows from the decoder's state when the
+input runs out, never from the wording of a backend message: a decoder that still expects the stream's last meta-block
+reports `truncated_input`, and a decoder that rejected a field, or finished while input remained, reports
+`invalid_data`.
+"""
+
+from rust::std::io import Cursor, Read
+from rust::brotli import BrotliDecompressStream, BrotliResult, BrotliState, CompressorReader
+from rust::brotli::enc import StandardAlloc
+pub from std.compression._core import Codec, CompressionError
+from std.compression._core import (
+    _codec_error,
+    _io_error,
+    _level_or_default,
+    _validate_chunk_size,
+    _write_sink_bytes,
+)
+pub from std.fs import File
+from std.io import _BytesIO
+
+# The reference encoder's default sliding window, as a base-two logarithm of its size in bytes.
+const _WINDOW_BITS: u32 = 22
+# Bytes of input buffered between a source and the codec.
+const _BUFFER_BYTES: int = 4096
+# First size of a decoder's output buffer, which doubles each time the decoder fills it.
+const _FIRST_OUTPUT_BYTES: int = 4096
+
+
+pub def compress(data: bytes, level: Option[int] = None) -> Result[bytes, CompressionError]:
+    """
+    Compress bytes as one Brotli stream.
+
+    Args:
+        data: Plain input bytes.
+        level: Optional Brotli quality from 0 through 11; `None` selects 11.
+
+    Returns:
+        `Ok(bytes)` with a complete Brotli stream, or `Err(CompressionError)` for invalid levels or codec failures.
+    """
+    mut reader = CompressorReader.new(Cursor.new(data), _buffer_size(), _quality(level)?, _WINDOW_BITS)
+    mut out: bytes = b""
+    match reader.read_to_end(out):
+        Ok(_) => return Ok(out)
+        Err(err) => return Err(_codec_error(Codec.Brotli, "compress", err.to_string()))
+
+
+pub def decompress(data: bytes) -> Result[bytes, CompressionError]:
+    """
+    Decompress one Brotli stream.
+
+    Args:
+        data: Brotli-compressed bytes.
+
+    Returns:
+        `Ok(bytes)` with the decompressed payload, or `Err(CompressionError)` with `kind == "truncated_input"` for
+        input that ends before the stream's last meta-block, and `kind == "invalid_data"` for malformed input, even
+        when it is also short, and for bytes after the end of the stream.
+    """
+    mut state = BrotliState.new(StandardAlloc.default(), StandardAlloc.default(), StandardAlloc.default())
+    mut available_in: usize = len(data).saturating_resize[usize]()
+    mut input_offset: usize = 0
+    mut out: bytes = b""
+    out.resize(_FIRST_OUTPUT_BYTES.saturating_resize[usize](), 0)
+    mut filled: usize = 0
+    mut total_out: usize = 0
+    while true:
+        mut available_out: usize = len(out).saturating_resize[usize]() - filled
+        result = BrotliDecompressStream(
+            available_in,
+            input_offset,
+            data,
+            available_out,
+            filled,
+            out,
+            total_out,
+            state,
+        )
+        match result:
+            BrotliResult.NeedsMoreOutput => out.resize(len(out).saturating_resize[usize]() * 2, 0)
+            # The decoder took all of `data` and still expects the stream's last meta-block.
+            BrotliResult.NeedsMoreInput => return Err(_truncated_error("decompress"))
+            BrotliResult.ResultFailure => return Err(_invalid_data_error("decompress"))
+            BrotliResult.ResultSuccess =>
+                if available_in != 0:
+                    return Err(_trailing_bytes_error("decompress"))
+                out.resize(filled, 0)
+                return Ok(out)
+
+
+pub def compress_stream(
+    source: Union[_BytesIO, File],
+    target: Union[_BytesIO, File],
+    level: Option[int] = None,
+    chunk_size: int = 65536,
+) -> Result[None, CompressionError]:
+    """
+    Compress a binary stream as one Brotli stream.
+
+    Args:
+        source: `BytesIO` or `File` positioned at plain input bytes.
+        target: `BytesIO` or `File` that receives Brotli bytes.
+        level: Optional Brotli quality from 0 through 11; `None` selects 11.
+        chunk_size: Positive number of compressed bytes to move per step.
+
+    Returns:
+        `Ok(None)` after streaming the Brotli payload, or `Err(CompressionError)`.
+    """
+    _validate_chunk_size(Some(Codec.Brotli), "compress_stream", chunk_size)?
+    quality = _quality(level)?
+    if isinstance(source, _BytesIO):
+        return _compress_bytesio_stream(source, target, quality, chunk_size)
+    elif isinstance(source, File):
+        return _compress_file_stream(source, target, quality, chunk_size)
+
+
+pub def decompress_stream(
+    source: Union[_BytesIO, File],
+    target: Union[_BytesIO, File],
+    chunk_size: int = 65536,
+) -> Result[None, CompressionError]:
+    """
+    Decompress a binary stream holding one Brotli stream.
+
+    Args:
+        source: `BytesIO` or `File` positioned at Brotli bytes.
+        target: `BytesIO` or `File` that receives plain bytes.
+        chunk_size: Positive number of decompressed bytes to move per step.
+
+    Returns:
+        `Ok(None)` after streaming the payload, or `Err(CompressionError)` with the kinds `decompress` reports.
+        `target` may already hold part of the payload when a refusal is reported.
+    """
+    _validate_chunk_size(Some(Codec.Brotli), "decompress_stream", chunk_size)?
+    return _decompress_source_stream(source, target, chunk_size)
+
+
+def _quality(level: Option[int]) -> Result[u32, CompressionError]:
+    """Convert a requested level into the Brotli quality the backend takes."""
+    selected = _level_or_default(Codec.Brotli, level, 11, 0, 11)?
+    maybe: Option[u32] = selected.try_resize()
+    match maybe:
+        Some(value) => return Ok(value)
+        None => return Err(_codec_error(Codec.Brotli, "compress", "level does not fit u32"))
+
+
+def _buffer_size() -> usize:
+    """Return the adapter buffer size in the width the backend takes."""
+    return _BUFFER_BYTES.saturating_resize[usize]()
+
+
+def _stream_output_size(current: int, chunk_size: int) -> usize:
+    """
+    Size a stream decoder's output buffer.
+
+    An empty buffer starts at `_FIRST_OUTPUT_BYTES` and a full one doubles, so a small payload never allocates a large
+    `chunk_size`; the size never passes `chunk_size`, the most a step moves to the sink.
+    """
+    mut size = _FIRST_OUTPUT_BYTES
+    if current > 0:
+        size = current * 2
+    if size > chunk_size:
+        size = chunk_size
+    return size.saturating_resize[usize]()
+
+
+def _truncated_error(operation: str) -> CompressionError:
+    """Build the refusal for input that ends before the stream's last meta-block is complete."""
+    return CompressionError(
+        kind="truncated_input",
+        codec=Some(Codec.Brotli),
+        operation=operation,
+        detail="brotli input ends before the last meta-block of its stream",
+    )
+
+
+def _invalid_data_error(operation: str) -> CompressionError:
+    """Build the refusal for input whose fields the decoder rejects."""
+    return CompressionError(
+        kind="invalid_data",
+        codec=Some(Codec.Brotli),
+        operation=operation,
+        detail="invalid brotli stream",
+    )
+
+
+def _trailing_bytes_error(operation: str) -> CompressionError:
+    """
+    Build the refusal for bytes that follow a complete Brotli stream.
+
+    A second stream after the first is refused the same way: RFC 7932 defines no container for several streams.
+    """
+    return CompressionError(
+        kind="invalid_data",
+        codec=Some(Codec.Brotli),
+        operation=operation,
+        detail="invalid trailing bytes after brotli stream",
+    )
+
+
+def _read_source(source: Union[_BytesIO, File]) -> Result[bytes, CompressionError]:
+    """Read the next step of Brotli input from a `BytesIO` or `File` source; empty bytes mean the source ended."""
+    if isinstance(source, _BytesIO):
+        match source.read_bytes(_BUFFER_BYTES):
+            Ok(data) => return Ok(data)
+            Err(err) => return Err(_io_error(Some(Codec.Brotli), "decompress_stream", err.message()))
+    elif isinstance(source, File):
+        match source.read_bytes(_BUFFER_BYTES):
+            Ok(data) => return Ok(data)
+            Err(err) => return Err(_io_error(Some(Codec.Brotli), "decompress_stream", err.message()))
+
+
+def _compress_bytesio_stream(
+    source: _BytesIO,
+    target: Union[_BytesIO, File],
+    quality: u32,
+    chunk_size: int,
+) -> Result[None, CompressionError]:
+    """Compress bytes from an in-memory stream into a binary sink."""
+    mut handle = source.handle.borrow_mut()
+    mut reader = CompressorReader.new(Read.by_ref(handle), _buffer_size(), quality, _WINDOW_BITS)
+    while true:
+        mut chunk: bytes = b""
+        match reader.by_ref().take(chunk_size.saturating_resize[u64]()).read_to_end(chunk):
+            Ok(_) =>
+                if len(chunk) == 0:
+                    return Ok(None)
+                _write_sink_bytes(Some(Codec.Brotli), "compress_stream", target, chunk)?
+            Err(err) => return Err(_codec_error(Codec.Brotli, "compress_stream", err.to_string()))
+
+
+def _compress_file_stream(
+    source: File,
+    target: Union[_BytesIO, File],
+    quality: u32,
+    chunk_size: int,
+) -> Result[None, CompressionError]:
+    """Compress bytes from a file stream into a binary sink."""
+    mut handle = source.handle.handle.borrow_mut()
+    mut reader = CompressorReader.new(Read.by_ref(handle), _buffer_size(), quality, _WINDOW_BITS)
+    while true:
+        mut chunk: bytes = b""
+        match reader.by_ref().take(chunk_size.saturating_resize[u64]()).read_to_end(chunk):
+            Ok(_) =>
+                if len(chunk) == 0:
+                    return Ok(None)
+                _write_sink_bytes(Some(Codec.Brotli), "compress_stream", target, chunk)?
+            Err(err) => return Err(_codec_error(Codec.Brotli, "compress_stream", err.to_string()))
+
+
+def _decompress_source_stream(
+    source: Union[_BytesIO, File],
+    target: Union[_BytesIO, File],
+    chunk_size: int,
+) -> Result[None, CompressionError]:
+    """
+    Decode one Brotli stream from a binary source into a binary sink.
+
+    The decoder takes the source in steps of `_BUFFER_BYTES` and writes into an output buffer that moves to the sink
+    each time it holds `chunk_size` bytes. When the source runs out, the decoder's state names the refusal.
+    """
+    mut state = BrotliState.new(StandardAlloc.default(), StandardAlloc.default(), StandardAlloc.default())
+    mut input: bytes = b""
+    mut available_in: usize = 0
+    mut input_offset: usize = 0
+    mut output: bytes = b""
+    output.resize(_stream_output_size(0, chunk_size), 0)
+    mut filled: usize = 0
+    mut total_out: usize = 0
+    while true:
+        mut available_out: usize = len(output).saturating_resize[usize]() - filled
+        result = BrotliDecompressStream(
+            available_in,
+            input_offset,
+            input,
+            available_out,
+            filled,
+            output,
+            total_out,
+            state,
+        )
+        match result:
+            BrotliResult.NeedsMoreOutput =>
+                # The decoder filled the buffer: grow it toward `chunk_size`, or move the full chunk to the sink.
+                if len(output) < chunk_size:
+                    output.resize(_stream_output_size(len(output), chunk_size), 0)
+                else:
+                    _write_sink_bytes(Some(Codec.Brotli), "decompress_stream", target, output)?
+                    filled = 0
+            BrotliResult.NeedsMoreInput =>
+                # The decoder took every byte it was given and still expects the stream's last meta-block.
+                input = _read_source(source)?
+                if len(input) == 0:
+                    return Err(_truncated_error("decompress_stream"))
+                available_in = len(input).saturating_resize[usize]()
+                input_offset = 0
+            BrotliResult.ResultFailure => return Err(_invalid_data_error("decompress_stream"))
+            BrotliResult.ResultSuccess =>
+                # The last meta-block is complete, so neither unread input nor more of the source may follow it.
+                if available_in != 0:
+                    return Err(_trailing_bytes_error("decompress_stream"))
+                rest = _read_source(source)?
+                if len(rest) != 0:
+                    return Err(_trailing_bytes_error("decompress_stream"))
+                if filled != 0:
+                    output.resize(filled, 0)
+                    _write_sink_bytes(Some(Codec.Brotli), "decompress_stream", target, output)?
+                return Ok(None)

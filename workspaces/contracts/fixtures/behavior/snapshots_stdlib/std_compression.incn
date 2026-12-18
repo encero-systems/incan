@@ -1,4 +1,4 @@
-# behavior: every std.compression codec round-trips bytes, decompress_auto detects the codec, streams round-trip through files, and raw snappy round-trips
+# behavior: every std.compression codec round-trips bytes, decompress_auto detects the codec, streams round-trip through files, raw snappy round-trips, brotli refuses input that ends early as truncated and malformed or trailing input as invalid, and brotli is never autodetected
 # expect-stdout:
 #   gzip round trip ok
 #   zlib round trip ok
@@ -8,6 +8,7 @@
 #   lzma round trip ok
 #   snappy round trip ok
 #   raw snappy round trip ok
+#   brotli round trip ok
 #   file stream round trip ok
 #   gzip member rules ok
 #   zstd frame rules ok
@@ -16,10 +17,12 @@
 #   snappy frame rules ok
 #   zlib stream boundary rules ok
 #   deflate stream boundary rules ok
+#   brotli stream boundary rules ok
 
 from std.compression import (
     Codec,
     CompressionError,
+    brotli,
     bz2,
     deflate,
     decompress_auto,
@@ -145,6 +148,12 @@ def zstd_stream(data: bytes) -> Result[bytes, CompressionError]:
     return Ok(target.getvalue())
 
 
+def brotli_stream(data: bytes) -> Result[bytes, CompressionError]:
+    target = BytesIO()
+    brotli.decompress_stream(BytesIO(data), target, 2)?
+    return Ok(target.getvalue())
+
+
 def bz2_stream(data: bytes) -> Result[bytes, CompressionError]:
     target = BytesIO()
     bz2.decompress_stream(BytesIO(data), target, 2)?
@@ -169,6 +178,12 @@ def with_empty(first: bytes, empty: bytes, second: bytes) -> bytes:
 
 def without_last(data: bytes) -> bytes:
     return data[:len(data) - 1]
+
+
+def noise(size: int) -> bytes:
+    """Bytes without long repeats, so their compressed stream spans several of a stream decoder's source reads."""
+    out: bytes = [((index * 7919 + index * index % 251) % 256).wrapping_resize[u8]() for index in range(size)]
+    return out
 
 
 def exercise_gzip_members(first: bytes, second: bytes) -> Result[None, CompressionError]:
@@ -327,6 +342,45 @@ def exercise_deflate_trailing_bytes(first: bytes, second: bytes) -> Result[None,
     return Ok(None)
 
 
+def exercise_brotli_boundaries(first: bytes, second: bytes) -> Result[None, CompressionError]:
+    first_stream = brotli.compress(first)?
+    assert_decoded(brotli_stream(first_stream), first)
+    assert_decoded(brotli.decompress(brotli.compress(second, Some(0))?), second)
+    assert_error_kind(brotli.compress(first, Some(12)), "invalid_level")
+
+    streams = joined(first_stream, brotli.compress(second)?)
+    assert_error_kind(brotli.decompress(streams), "invalid_data")
+    assert_error_kind(brotli_stream(streams), "invalid_data")
+    trailing = joined(first_stream, second)
+    assert_error_kind(brotli.decompress(trailing), "invalid_data")
+    assert_error_kind(brotli_stream(trailing), "invalid_data")
+
+    truncated = without_last(first_stream)
+    assert_error_kind(brotli.decompress(truncated), "truncated_input")
+    assert_error_kind(brotli_stream(truncated), "truncated_input")
+    assert_error_kind(brotli.decompress(b""), "truncated_input")
+    assert_error_kind(brotli_stream(b""), "truncated_input")
+
+    # 0x91 holds a window-size code RFC 7932 reserves, so the decoder refuses the stream at its first byte.
+    corrupt = joined(b"\x91", first_stream[1:])
+    assert_error_kind(brotli.decompress(corrupt), "invalid_data")
+    assert_error_kind(brotli_stream(corrupt), "invalid_data")
+    assert_error_kind(brotli.decompress(without_last(corrupt)), "invalid_data")
+    assert_error_kind(brotli_stream(without_last(corrupt)), "invalid_data")
+
+    long_payload = noise(16384)
+    long_stream = brotli.compress(long_payload)?
+    assert_decoded(brotli.decompress(long_stream), long_payload)
+    assert_decoded(brotli_stream(long_stream), long_payload)
+    long_half = long_stream[:len(long_stream) // 2]
+    assert_error_kind(brotli.decompress(long_half), "truncated_input")
+    assert_error_kind(brotli_stream(long_half), "truncated_input")
+
+    assert_error_kind(auto_bytes(first_stream, Codec.Brotli), "unsupported_codec")
+    assert_error_kind(auto_stream_bytes(first_stream, Codec.Brotli), "unsupported_codec")
+    return Ok(None)
+
+
 def exercise_concatenated_input() -> Result[None, CompressionError]:
     first = b"first "
     second = b"second-payload"
@@ -344,6 +398,8 @@ def exercise_concatenated_input() -> Result[None, CompressionError]:
     println("zlib stream boundary rules ok")
     exercise_deflate_trailing_bytes(first, second)?
     println("deflate stream boundary rules ok")
+    exercise_brotli_boundaries(first, second)?
+    println("brotli stream boundary rules ok")
     return Ok(None)
 
 
@@ -397,6 +453,7 @@ def exercise_compression() -> Result[None, CompressionError]:
     assert_round_trip("lzma", data, lzma.decompress(lzma_data)?)
     assert_round_trip("snappy", data, snappy.decompress(snappy_data)?)
     assert_round_trip("raw snappy", data, raw_snappy_decompress(raw_snappy_compress(data)?)?)
+    assert_round_trip("brotli", data, brotli.decompress(brotli.compress(data, None)?)?)
     return Ok(None)
 
 
