@@ -601,8 +601,8 @@ def captured_source_identity(
     mut roots: CapturedDependencyRoots,
 ) -> Result[Option[Tuple[str, str]], str]:
     """
-    Compare physical paths and keep a linked program's own entry and excluded files under its own authority. A
-    captured source that no longer resolves is refused with its cause.
+    Match dependency ownership against physical roots. A project import retains its authored relative path even
+    when that file points outside the project. A captured source that no longer resolves is refused with its cause.
     """
     normalized = Path(path).resolve().map_err((error) => f"captured source: cannot {error.message()}")?.0
 
@@ -622,6 +622,8 @@ def captured_source_identity(
                 if not project_member or not provides_source(relative):
                     continue
             return Ok(Some((dependency[0], logical_module(relative))))
+    if let Some(relative) = relative_to_root(path, unit.project_root):
+        return Ok(Some((source_origin(unit), relative)))
     if let Some(relative) = captured_relative_path(normalized, unit.project_root)?:
         return Ok(Some((source_origin(unit), relative)))
     return Ok(None)
@@ -630,10 +632,15 @@ def captured_source_identity(
 def captured_relative_path(path: str, root: str) -> Result[Option[str], str]:
     """Resolve the described root with the input's path policy; an unreadable root must refuse reuse."""
     physical = Path(root).resolve().map_err((error) => f"captured source root: cannot {error.message()}")?
-    prefix = physical.0 + "/"
+    return Ok(relative_to_root(path, physical.0))
+
+
+def relative_to_root(path: str, root: str) -> Option[str]:
+    """Keep the selected spelling of a source beneath the given root."""
+    prefix = root + "/"
     if path.startswith(prefix):
-        return Ok(Some(path[len(prefix):]))
-    return Ok(None)
+        return Some(path[len(prefix):])
+    return None
 
 
 def logical_module(relative: str) -> str:

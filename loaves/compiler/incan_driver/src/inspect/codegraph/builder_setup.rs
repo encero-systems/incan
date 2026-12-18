@@ -189,6 +189,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                     name: module_name_for_file(path),
                     path_segments: self.fallback_module_segments(path),
                     file_path: path.to_path_buf(),
+                    physical_import_path: None,
                     source_positions,
                     source,
                     ast,
@@ -228,7 +229,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
         force_degraded: bool,
     ) {
         let degraded = force_degraded || !diagnostics.is_empty();
-        let file_id = self.ensure_file_record(&module.file_path, &module.source, degraded);
+        let file_id = self.ensure_file_record(module.source_anchor(), &module.source, degraded);
         self.collect_module_records_with_degraded(module, &file_id, degraded);
     }
 
