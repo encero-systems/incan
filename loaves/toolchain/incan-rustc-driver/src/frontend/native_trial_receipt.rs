@@ -524,7 +524,7 @@ fn stage_publication(
         .encode(
             manifest,
             true,
-            |_| false,
+            |_| None,
             &sources,
             CompiledSurfaceBodies {
                 modules: &program.modules[program.own..],
