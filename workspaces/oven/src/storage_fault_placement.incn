@@ -145,34 +145,42 @@ pub def finish_trace() -> list[DiskStep]:
 
 
 def join(_context: StoreContextRef, path: str, segment: str) -> str:
+    """Resolve a child name with the disk placement's path rules."""
     return disk_root(path).joinpath(segment).value
 
 
 def parent(_context: StoreContextRef, path: str) -> str:
+    """Return the disk placement's parent spelling for this path."""
     return disk_root(path).parent().value
 
 
 def name(_context: StoreContextRef, path: str) -> str:
+    """Return the final component used by the disk placement."""
     return disk_root(path).name()
 
 
 def exists(_context: StoreContextRef, path: str) -> bool:
+    """Consult the disk placement for the path's current existence."""
     return disk_root(path).exists()
 
 
 def is_file(_context: StoreContextRef, path: str) -> bool:
+    """Consult the disk placement for a regular file at this path."""
     return disk_root(path).is_file()
 
 
 def is_directory(_context: StoreContextRef, path: str) -> bool:
+    """Consult the disk placement for a directory at this path."""
     return disk_root(path).is_dir()
 
 
 def is_symlink(_context: StoreContextRef, path: str) -> bool:
+    """Check the link itself through the disk placement."""
     return disk_root(path).is_symlink()
 
 
 def create_directory(_context: StoreContextRef, path: str, parents: bool, exist_ok: bool) -> Result[None, str]:
+    """Create the directory with disk semantics and trace a newly created name on success."""
     directory = disk_root(path)
     existed = directory.is_dir()
     directory.store_mkdir(parents, exist_ok).map_err((error) => error.detail)?
@@ -182,6 +190,7 @@ def create_directory(_context: StoreContextRef, path: str, parents: bool, exist_
 
 
 def read_all(_context: StoreContextRef, path: str) -> Result[bytes, str]:
+    """Read exact disk bytes without adding a mutation to the trace."""
     return disk_root(path).store_read_bytes().map_err((error) => error.detail)
 
 
@@ -200,17 +209,20 @@ def written(path: str) -> Result[None, str]:
 
 
 def write_all(_context: StoreContextRef, path: str, data: bytes) -> Result[None, str]:
+    """Write exact bytes to disk and trace the successful write with its recoverable content."""
     disk_root(path).store_write_bytes(data).map_err((error) => error.detail)?
     return written(path)
 
 
 def write_segment(_context: StoreContextRef, path: str, data: SegmentData) -> Result[str, str]:
+    """Use the native disk frame writer and trace the bytes it actually wrote."""
     digest = disk_root(path).store_write_segment(data).map_err((error) => error.detail)?
     written(path)?
     return Ok(digest)
 
 
 def children(_context: StoreContextRef, path: str, maximum: int) -> Result[Option[list[str]], str]:
+    """Use the disk provider's bounded listing and preserve its overflow result."""
     entries = disk_root(path).store_children_bounded(maximum).map_err((error) => error.detail)?
     match entries:
         Some(paths) => return Ok(Some([entry.value for entry in paths]))
@@ -218,32 +230,38 @@ def children(_context: StoreContextRef, path: str, maximum: int) -> Result[Optio
 
 
 def length(_context: StoreContextRef, path: str) -> Result[int, str]:
+    """Read the disk placement's logical file length without observing file contents."""
     status = disk_root(path).store_stat().map_err((error) => error.detail)?
     return Ok(status.length)
 
 
 def copy(_context: StoreContextRef, source: str, target: str) -> Result[None, str]:
+    """Copy through disk placement and trace the successful write at the destination."""
     _ = disk_root(source).store_copy(disk_root(target), false, false).map_err((error) => error.detail)?
     return written(target)
 
 
 def set_readonly(_context: StoreContextRef, path: str, readonly: bool) -> Result[None, str]:
+    """Apply the actual disk mode change without treating it as a traced content write."""
     return disk_root(path).store_chmod(readonly).map_err((error) => error.detail)
 
 
 def remove(_context: StoreContextRef, path: str) -> Result[None, str]:
+    """Unlink through disk placement, then record the successful removal."""
     disk_root(path).store_unlink().map_err((error) => error.detail)?
     TRACE.append(DiskAction.Unlink, path)
     return Ok(None)
 
 
 def remove_tree(_context: StoreContextRef, path: str) -> Result[None, str]:
+    """Remove the disk tree, then record the successful removal at its root."""
     disk_root(path).store_remove_tree().map_err((error) => error.detail)?
     TRACE.append(DiskAction.RemoveTree, path)
     return Ok(None)
 
 
 def replace(_context: StoreContextRef, source: str, target: str) -> Result[None, str]:
+    """Perform the disk rename before recording the source and relative destination."""
     _ = disk_root(source).store_replace(disk_root(target)).map_err((error) => error.detail)?
     relative = TRACE.relative(target)
     TRACE.append(DiskAction.Rename, source, relative)
@@ -251,42 +269,51 @@ def replace(_context: StoreContextRef, source: str, target: str) -> Result[None,
 
 
 def flush(_context: StoreContextRef, path: str) -> Result[None, str]:
+    """Request the disk placement's full sync before recording the successful flush."""
     disk_root(path).store_sync().map_err((error) => error.detail)?
     TRACE.append(DiskAction.Flush, path)
     return Ok(None)
 
 
 def order(_context: StoreContextRef, path: str) -> Result[None, str]:
+    """Request the disk placement's ordered sync before recording the successful order operation."""
     disk_root(path).store_sync_ordered().map_err((error) => error.detail)?
     TRACE.append(DiskAction.Order, path)
     return Ok(None)
 
 
 def barrier(_context: StoreContextRef, path: str) -> Result[None, str]:
+    """Use the disk placement's durability barrier and trace it only after success."""
     disk_root(path).store_barrier().map_err((error) => error.detail)?
     TRACE.append(DiskAction.Barrier, path)
     return Ok(None)
 
 
 def map_read(_context: StoreContextRef, path: str) -> Result[MappedFile, str]:
+    """Return the disk provider's mmap with no mutation entry in the loss trace."""
     return disk_root(path).store_map_read().map_err((error) => error.detail)
 
 
 def file_generation(_context: StoreContextRef, path: str) -> Result[Option[str], str]:
+    """Return the disk provider's generation witness, preserving an absent file."""
     return disk_root(path).store_file_generation().map_err((error) => error.detail)
 
 
 def lock_shared(_context: StoreContextRef, path: str) -> Result[LockGuard, str]:
+    """Return the real disk reader guard and let its caller own release."""
     return disk_root(path).store_lock_shared().map_err((error) => error.detail)
 
 
 def lock_exclusive(_context: StoreContextRef, path: str) -> Result[LockGuard, str]:
+    """Return the real disk writer guard and let its caller own release."""
     return disk_root(path).store_lock_exclusive().map_err((error) => error.detail)
 
 
 def try_lock_exclusive(_context: StoreContextRef, path: str) -> Result[Option[LockGuard], str]:
+    """Try the real disk writer lock once and preserve contention as an absent guard."""
     return disk_root(path).store_try_lock_exclusive().map_err((error) => error.detail)
 
 
 def digest(_context: StoreContextRef, path: str, algorithm: str) -> Result[bytes, str]:
+    """Digest the disk bytes using the provider's requested algorithm without a mutation."""
     return disk_root(path).store_digest(algorithm).map_err((error) => error.detail)
