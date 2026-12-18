@@ -198,7 +198,7 @@ impl PositionedNativeHandoff {
                     captured: crate::spans::CapturedSourceInput {
                         directory: capture,
                         documentation: Arc::new(self.native_documentation),
-                        ..Default::default()..Default::default()
+                        ..Default::default()
                     },
                     project_root: &self.project_root,
                 },
