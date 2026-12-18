@@ -1,12 +1,12 @@
 # RFC 181: `std.compression.brotli` — Brotli streams
 
-- **Status:** Draft
+- **Status:** Planned
 - **Created:** 2026-12-18
 - **Author(s):** Danny Meijer (@dannymeijer)
 - **Related:**
     - RFC 061 (`std.compression`), whose codec set and conventions this RFC extends
     - RFC 125 (the Loaf registry), which supplies the backend as adopted Loaves
-- **Issue:** —
+- **Issue:** [#4618](https://github.com/encero-systems/incan/issues/4618)
 - **RFC PR:** —
 - **Written against:** v0.6
 - **Shipped in:** —
@@ -94,13 +94,13 @@ The bytes produced at a given level are not part of the contract. Only their dec
 
 ### Decompression
 
-`decompress` and `decompress_stream` must accept one Brotli stream and must refuse, with `kind == "invalid_data"`:
+`decompress` and `decompress_stream` must accept one Brotli stream. They must refuse:
 
-- input that is not a Brotli stream;
-- input that ends before the stream does;
-- input that continues after the stream ends.
+- input that is not a Brotli stream, with `kind == "invalid_data"`;
+- input that continues after the stream ends, with `kind == "invalid_data"`;
+- input that ends before the stream does, with `kind == "truncated_input"`.
 
-Truncated Brotli input reports `invalid_data` and not `truncated_input`. The other codecs distinguish the two; for Brotli the distinction is not promised.
+A stream ends with the meta-block whose `ISLAST` bit is set (IETF RFC 7932, section 9.2). Input that runs out before that meta-block is complete is truncated. Input with a malformed field before that point is invalid, even if it is also short. The kind must follow from the decoder's state when the input runs out, not from the wording of a backend's error message.
 
 ### Streaming
 
@@ -122,9 +122,9 @@ Truncated Brotli input reports `invalid_data` and not `truncated_input`. The oth
 
 The other codec modules use their format's conventional default. For Brotli that is quality `11`. A lower default would be faster, but it would surprise anyone comparing output size against other Brotli tools, and the level argument is already there for callers who want speed.
 
-### Why truncated input is `invalid_data`
+### Why truncated input is `truncated_input`
 
-Reporting `truncated_input` would require the decoder to tell "needs more bytes" apart from "bytes are wrong" at the point the input ends. Promising that for Brotli would tie the contract to one decoder's internals. `invalid_data` is true in both cases.
+The other codecs tell a cut-off stream apart from a corrupt one, and a caller reading from a network or a partial file acts differently on each: it waits for more bytes or retries the transfer, rather than rejecting the source. Brotli can promise the same distinction without depending on one decoder's internals, because the format itself marks the last meta-block. Every conforming decoder knows whether it has reached that meta-block when the input runs out.
 
 ### Compatibility
 
@@ -142,7 +142,6 @@ The change is additive for programs that do not match on `Codec` exhaustively. A
 
 - The standard packages gain one more backend and its dependency closure, which adds to the size of an installed toolchain.
 - Level `11` is slow on large inputs, and it is the default.
-- Brotli's error reporting is coarser than the other codecs': one kind covers malformed, truncated and trailing input.
 - Every exhaustive `match` over `Codec` needs a new arm.
 
 ## Implementation architecture
@@ -156,11 +155,8 @@ The change is additive for programs that do not match on `Codec` exhaustively. A
 - **LSP / Tooling**: the release's declared registry supply gains the backend and its dependencies; completion picks the module up from the registry.
 - **Documentation**: the `std.compression` reference and how-to list the codec, its levels and its refusals.
 
-## Unresolved questions
+## Design Decisions
 
-- Should `None` select level `11`, or a faster level such as `6`, given that some callers will compress on a request path without choosing a level?
-- Should truncated Brotli input be required to report `truncated_input`, for parity with the other codecs, even though it constrains the decoder?
-- Should `Codec.all()` include `Codec.Brotli`, or should `all()` be redefined as "every autodetectable codec" and lose `Codec.Deflate` as well?
-
-<!-- Rename this section to "Design Decisions" once all questions have been resolved.
-     An RFC cannot move from Draft to Planned until no unresolved questions remain. -->
+- **`None` selects level `11`.** It is the format's reference default, and the level argument is there for callers who compress on a request path.
+- **Truncated Brotli input reports `truncated_input`,** as the other codecs do. The format's `ISLAST` bit defines where a stream ends, so the distinction does not tie the contract to one decoder.
+- **`Codec.all()` includes `Codec.Brotli`.** `all()` stays "every codec", as it already is with `Codec.Deflate`, which is never detected either.
