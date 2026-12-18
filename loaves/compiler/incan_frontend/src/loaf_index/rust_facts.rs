@@ -5,6 +5,7 @@ use crate::rust_abi_cache::{
     CheckedImplementations, LibraryDeclarationKey, NativeDeclaration, NativeLookup, RustAbiCache, RustPublicRoot,
     RustSignatureView, RustTypeIdentity, select_rust_type, type_paths,
 };
+use incan_lang::interop::metadata::rust_lookup_is_frozen;
 use incan_lang::interop::{RustItemKind, RustItemMetadata, rust_thread_safety_key};
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
