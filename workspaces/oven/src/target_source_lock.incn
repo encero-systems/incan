@@ -34,7 +34,7 @@ from loaf_local_graph import (
 from lock_format import (
     LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, lock_path, read_lock, write_lock,
 )
-from project_lock import LockCommand, LockResult, relative_path, root_project, selected_mode
+from project_lock import LockCommand, LockResult, check_source_lock, relative_path, root_project, selected_mode
 from publication import publish
 from registry_source_lock import IssuedSourceGraph, issued_entry, issued_source_resolution, selected_features
 from registry_release_reuse import ReleaseRegistryReuse, release_registry_reuse
@@ -96,7 +96,7 @@ pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result
         Some(value) => value
     # 1. The selected target's configuration decides every active edge; host-domain edges see the build host's.
     toolchain = load_toolchain()?
-    identity = LockToolchain(version=TOOLCHAIN, identity=compiler_fingerprint(toolchain)?)
+    stamp = LockToolchain(version=TOOLCHAIN, identity=compiler_fingerprint(toolchain)?)
     configuration = target_configuration(rust_compiler(toolchain))?
     work = io_result(TemporaryDirectory.try_new())?
     scratch = io_result(work.path().resolve())?
@@ -108,7 +108,10 @@ pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result
     mode = selected_mode(previous, command.mode)
     selected = activate_target_sources(root, configuration, mode, manifests)?
     # 2. A changed lock is published with the archive demands it makes.
-    lock = carrier_lock(root, identity, configuration, mode, selected)?
+    mut lock = carrier_lock(root, stamp, configuration, mode, selected)?
+    if command.check:
+        check_source_lock(path, previous, lock, stamp.identity)?
+        return Ok(LockResult(name=lock.loaves[0].name, version=lock.loaves[0].version, mode=mode, changed=false))
     changed = match previous:
         None => true
         Some(old) => old.format != lock.format or old.mode != lock.mode or old.graph != lock.graph
