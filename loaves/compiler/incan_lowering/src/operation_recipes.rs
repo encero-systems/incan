@@ -527,24 +527,10 @@ impl OperationClosure {
         external: &incan_mir_plan_native::ExternalFunction,
     ) -> Result<(), String> {
         use incan_mir_plan_native::operation_recipe::CallOperation;
-        use incan_mir_plan_native::{Callee, CalleeKind};
         let operands = written_call_operands(call, external.parameters.len(), None, |position| {
             external.parameters.get(position).cloned()
         })?;
-        let effect = self.table.effects.len();
-        let kind = if external.type_arguments.is_empty() {
-            CalleeKind::External(external.path.clone())
-        } else {
-            CalleeKind::Instantiated(external.path.clone(), external.type_arguments.clone())
-        };
-        self.table.effects.push(OperationEffect::Target {
-            callee: Callee {
-                kind,
-                span: external.span.clone(),
-            },
-            external: None,
-            declaration: None,
-        });
+        let effect = self.external_effect(external);
         self.table.operations.push(OperationRecipe {
             address,
             route: OperationRoute::Call(CallOperation::Declared(effect)),
@@ -657,20 +643,7 @@ impl OperationClosure {
             });
             return Ok(());
         };
-        let effect = self.table.effects.len();
-        let kind = if external.type_arguments.is_empty() {
-            incan_mir_plan_native::CalleeKind::External(external.path.clone())
-        } else {
-            incan_mir_plan_native::CalleeKind::Instantiated(external.path.clone(), external.type_arguments.clone())
-        };
-        self.table.effects.push(OperationEffect::Target {
-            callee: incan_mir_plan_native::Callee {
-                kind,
-                span: external.span.clone(),
-            },
-            external: None,
-            declaration: None,
-        });
+        let effect = self.external_effect(external);
         self.table.operations.push(OperationRecipe {
             address,
             route: OperationRoute::Collection(CollectionOperation {
@@ -693,6 +666,87 @@ impl OperationClosure {
             result: OperationResult::Temporary(external.return_type.clone()),
         });
         Ok(())
+    }
+
+    /// Close the receiver's optional view and membership through the one checked selector.
+    pub(crate) fn membership(
+        &mut self,
+        position: Option<usize>,
+        lexical: Option<(
+            &[internal_models_native::namespace_nominal_records::ClosureBranch],
+            usize,
+        )>,
+        receiver: incan_mir_plan_native::PlanType,
+        contains: &incan_mir_plan_native::ExternalFunction,
+        view: Option<&incan_mir_plan_native::ExternalFunction>,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::PlanType;
+        use incan_mir_plan_native::operation_recipe::{MembershipOperation, MembershipView};
+
+        let input = OperationInput::Receiver;
+        let Some(address) = self.fact_address(
+            position.map(|position| (OperationFactKind::Collection, position)),
+            lexical.map(|(branches, statement)| (branches, statement, input)),
+        ) else {
+            return Ok(());
+        };
+        let view = view
+            .map(|view| {
+                let [input] = view.parameters.as_slice() else {
+                    return Err("checked membership view lost its vector loan");
+                };
+                Ok(MembershipView {
+                    effect: self.external_effect(view),
+                    input: input.clone(),
+                })
+            })
+            .transpose()?;
+        let predicate = self.external_effect(contains);
+        let [container, needle] = contains.parameters.as_slice() else {
+            return Err("checked membership has an incompatible native ABI".into());
+        };
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Membership(MembershipOperation {
+                receiver,
+                predicate,
+                view,
+            }),
+            operands: vec![
+                OperationOperand {
+                    source: OperandSource::Receiver,
+                    access: OperandAccess::Shared,
+                    ty: Some(container.clone()),
+                },
+                OperationOperand {
+                    source: OperandSource::Written(0),
+                    access: OperandAccess::Materialize,
+                    ty: Some(needle.clone()),
+                },
+            ],
+            result: OperationResult::Temporary(PlanType::Bool),
+        });
+        Ok(())
+    }
+
+    /// Retain the selected native target without duplicating a second effect occurrence.
+    fn external_effect(&mut self, external: &incan_mir_plan_native::ExternalFunction) -> usize {
+        use incan_mir_plan_native::{Callee, CalleeKind};
+        let kind = if external.type_arguments.is_empty() {
+            CalleeKind::External(external.path.clone())
+        } else {
+            CalleeKind::Instantiated(external.path.clone(), external.type_arguments.clone())
+        };
+        let effect = self.table.effects.len();
+        self.table.effects.push(OperationEffect::Target {
+            callee: Callee {
+                kind,
+                span: external.span.clone(),
+            },
+            external: None,
+            declaration: None,
+        });
+        effect
     }
 
     /// Record the one owning pointer adapter prepared for a written call argument.

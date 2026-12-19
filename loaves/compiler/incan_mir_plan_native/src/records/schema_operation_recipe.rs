@@ -174,6 +174,15 @@ pub(super) static ROUTE: Shape = Shape {
                 field(P2, "2", "enum@6f7068617368"),
             ],
         ),
+        variant(
+            b"member",
+            "Membership",
+            &[
+                field(P0, "0", PLAN_TYPE),
+                field(P1, "1", "u64"),
+                field(P2, "2", "option<tuple<u64,enum@234b6c9b62c7>>"),
+            ],
+        ),
         variant(b"stread", "ScalarRead", SCALAR_CELL),
         variant(b"stwrit", "ScalarWrite", SCALAR_CELL),
         variant(b"decl__", "DeclaredCall", POSITION),

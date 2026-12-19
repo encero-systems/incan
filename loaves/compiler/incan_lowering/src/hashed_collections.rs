@@ -232,6 +232,9 @@ pub fn collection_contains(
     if arguments.len() != 2 {
         return Err("unsupported Body IR collection membership arity".into());
     }
+    if crate::declared_membership::lower(builder, negated, arguments, destination, span)? {
+        return Ok(());
+    }
     if let PlanType::FrozenCollection(name, _) | PlanType::FrozenCollectionRef(name, _) =
         argument_type(builder, arguments, 0, span)?
     {

@@ -160,6 +160,8 @@ pub enum OperationRoute {
     Compare(ComparisonOperation),
     /// Collection storage is set by the selected external or inline instruction.
     Collection(CollectionOperation),
+    /// Predicate over a checked collection and its exact optional view conversion.
+    Membership(MembershipOperation),
     /// Read a checked scalar cell through its selected storage and declaration.
     ScalarRead(ScalarCellOperation),
     /// Replace a checked scalar cell through its selected storage and declaration.
@@ -314,6 +316,26 @@ pub struct CollectionOperation {
     pub effect: Option<usize>,
     /// Special operand and output preparation for a local hashed method.
     pub hash_action: Option<HashAction>,
+}
+
+/// One membership predicate and the exact view a vector receiver supplies to it.
+#[derive(PartialEq)]
+pub struct MembershipOperation {
+    /// The checked receiver's storage before any observation.
+    pub receiver: PlanType,
+    /// Native predicate in the frame effect table.
+    pub predicate: usize,
+    /// The vector-loan conversion, when the receiver is not yet a slice.
+    pub view: Option<MembershipView>,
+}
+
+/// One declared conversion that lends a vector loan as the predicate's slice.
+#[derive(PartialEq)]
+pub struct MembershipView {
+    /// Native call in the frame effect table.
+    pub effect: usize,
+    /// The shared vector loan the selected call accepts.
+    pub input: PlanType,
 }
 
 /// Checked hashed method behavior independent of its admitted parameter and result types.
@@ -550,6 +572,11 @@ impl OperationRoute {
             Self::Collection(collection) => {
                 collection.effect.is_none_or(target)
                     && (collection.hash_action.is_none() || collection.effect.is_some())
+            }
+            Self::Membership(membership) => {
+                operands == 2
+                    && target(membership.predicate)
+                    && membership.view.as_ref().is_none_or(|view| target(view.effect))
             }
             Self::ScalarRead(cell) | Self::ScalarWrite(cell) => {
                 let reads = matches!(self, Self::ScalarRead(_));

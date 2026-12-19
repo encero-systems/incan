@@ -19,9 +19,9 @@ use super::layout::{read_source_span, wire_source_span};
 use super::operation_recipe::{
     BorrowedOperationFrame, CallOperation, ClosureOperation, CollectionOperation, ComparisonInstruction,
     ComparisonOperation, DynamicReceiver, FormatOperation, GuardedArgument, GuardedComparisonBody,
-    GuardedComparisonRecipe, HashAction, OperandAccess, OperandSource, OperationEffect, OperationFrameOrigin,
-    OperationFrameSelector, OperationOperand, OperationRecipe, OperationRefusal, OperationResult, OperationRoute,
-    RaceOperation, RecipePart, ScalarCellOperation,
+    GuardedComparisonRecipe, HashAction, MembershipOperation, MembershipView, OperandAccess, OperandSource,
+    OperationEffect, OperationFrameOrigin, OperationFrameSelector, OperationOperand, OperationRecipe, OperationRefusal,
+    OperationResult, OperationRoute, RaceOperation, RecipePart, ScalarCellOperation,
 };
 use super::wire_body_records::{read_stored_projection, read_stored_type, wire_stored_projection, wire_stored_type};
 use super::wire_function_records::{StoredTarget, read_stored_target, wire_stored_target};
@@ -394,6 +394,16 @@ impl RecipePlacement<'_> {
                     None => alternative(b"collct", fields),
                 }
             }
+            OperationRoute::Membership(membership) => alternative(
+                b"member",
+                vec![
+                    self.write_type(&membership.receiver)?,
+                    ordinal(membership.predicate),
+                    optional(&membership.view, |view| {
+                        Ok(Wire::Tuple(vec![ordinal(view.effect), self.write_type(&view.input)?]))
+                    })?,
+                ],
+            ),
             OperationRoute::ScalarRead(cell) | OperationRoute::ScalarWrite(cell) => alternative(
                 if matches!(route, OperationRoute::ScalarRead(_)) {
                     b"stread"
@@ -472,6 +482,22 @@ impl RecipePlacement<'_> {
                     (b"insert", []) => HashAction::Insert,
                     _ => return Err("invalid closed hashed collection action".into()),
                 }),
+            }),
+            (b"member", [receiver, predicate, view]) => OperationRoute::Membership(MembershipOperation {
+                receiver: self.read_type(&receiver.value)?,
+                predicate: read_ordinal(&predicate.value)?,
+                view: read_optional(&view.value, |values| {
+                    let [value] = values else {
+                        return Err("invalid membership view".into());
+                    };
+                    let [effect, input] = tuple_items(value, 2)? else {
+                        return Err("invalid membership view fields".into());
+                    };
+                    Ok(MembershipView {
+                        effect: read_ordinal(effect)?,
+                        input: self.read_type(input)?,
+                    })
+                })?,
             }),
             (tag @ (b"stread" | b"stwrit"), [helper, literal, slot, target, initialize]) => {
                 let cell = ScalarCellOperation {

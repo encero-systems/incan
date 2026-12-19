@@ -24,16 +24,13 @@ use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
 use crate::hashed_collections::CollectionPoll;
 use crate::layout_types::native_source_type;
-use crate::list_methods::list_contains_declaration;
 use crate::lists::{list_element, list_shape};
 use crate::models::{PlaceTables, field_step_type};
 use crate::nominal_frames::whole_slot;
 use crate::operand_borrows::list_slice_declaration;
 use crate::owned_lists::{list_iterator_next, list_iterator_start};
 use crate::plan_indices::plan_index;
-use crate::slice_inputs::{
-    slice_copy_declaration, slice_element, slice_element_declaration, slice_length_declaration, viewed_list_shape,
-};
+use crate::slice_inputs::{slice_copy_declaration, slice_element, slice_element_declaration, slice_length_declaration};
 use crate::type_parameters::substitute;
 
 /// Retain the checked storage slot and canonical fields that determine the native collection operation.
@@ -188,7 +185,14 @@ fn checked_collection_builtin(
             let input = crate::frame_native_operands::checked_operand(0, source.as_one()?)?;
             (whole_slot(destination?)?, CollectionCallKind::BytesAsSlice(input), None)
         }
-        Callee::Helper(HelperOp::ListContains | HelperOp::ListNotContains) => {
+        Callee::Helper(
+            HelperOp::ListContains
+            | HelperOp::ListNotContains
+            | HelperOp::SetContains
+            | HelperOp::SetNotContains
+            | HelperOp::DictContainsKey
+            | HelperOp::DictNotContainsKey,
+        ) => {
             let [haystack, needle] = args else {
                 return None;
             };
@@ -201,7 +205,7 @@ fn checked_collection_builtin(
             };
             (
                 read.place.local_id()?.index(),
-                CollectionCallKind::Contains(checked_collection_fields(&read.place)?),
+                CollectionCallKind::Contains(checked_collection_loan_fields(body, &read.place)?),
                 literal.then_some(1),
             )
         }
@@ -795,18 +799,13 @@ fn declare_collection_storage(
         let storage = close_field_path(frame, stored, fields, intrinsics)?;
         return declare_borrowed_cursor(frame, storage, item, intrinsics, span, externals, effects);
     }
-    if let CollectionCallKind::Contains(fields)
-    | CollectionCallKind::DictionaryDefault(fields)
+    if let CollectionCallKind::DictionaryDefault(fields)
     | CollectionCallKind::ClonePlace(fields)
     | CollectionCallKind::HashLiteral { fields, .. }
     | CollectionCallKind::StoreField { fields, .. }
     | CollectionCallKind::WriteIndex { fields, .. } = &call.kind
     {
-        let native = if fields.is_empty()
-            && matches!(
-                call.kind,
-                CollectionCallKind::Contains(_) | CollectionCallKind::StoreField { .. }
-            ) {
+        let native = if fields.is_empty() && matches!(call.kind, CollectionCallKind::StoreField { .. }) {
             selected_storage_type(frame, call.local, native)?
         } else {
             native
@@ -1093,24 +1092,6 @@ fn declare_collection_access(
 ) -> Result<(), String> {
     let elements = collection_arguments(&selected);
     match &call.kind {
-        CollectionCallKind::Contains(_) => {
-            let Some((leaf, depth)) = viewed_list_shape(&selected) else {
-                return Ok(());
-            };
-            let element = list_element(&leaf, depth);
-            if call.text_literal.is_some() && element == PlanType::String {
-                externals.push(FrameRuntimeCall::ConcatText.declare(span));
-            }
-            if slice_element(&selected).is_none() {
-                externals.push(list_slice_declaration(
-                    PlanType::ListRef(leaf, depth),
-                    std::slice::from_ref(&element),
-                    false,
-                    span,
-                )?);
-            }
-            externals.push(list_contains_declaration(element, span)?);
-        }
         CollectionCallKind::DictionaryDefault(_) if elements.len() == 2 => {
             let (operation, mut parameters, result) = dictionary_method_signature(&selected, DictMethodId::Get, 3)?;
             parameters.insert(0, collection_reference(&selected, false));

@@ -30,6 +30,26 @@ impl FrameSelection<'_> {
 
         let span = &location(call.start);
         match &call.kind {
+            CollectionCallKind::Contains(fields) => {
+                let receiver = crate::frame_collection_uses::selected_field_type(self, call.local, fields, intrinsics)?;
+                if let Some(selected) = crate::frame_membership::declare(
+                    &receiver,
+                    call.text_literal.is_some(),
+                    span,
+                    &mut dependencies.externals,
+                )? {
+                    dependencies.operations.membership(
+                        position,
+                        lexical,
+                        receiver,
+                        &selected.contains,
+                        selected.view.as_ref(),
+                    )?;
+                    dependencies.externals.extend(selected.view);
+                    dependencies.externals.push(selected.contains);
+                }
+                return Ok(());
+            }
             CollectionCallKind::Length(fields) => {
                 let storage = crate::frame_collection_uses::selected_field_type(self, call.local, fields, intrinsics)?;
                 let signature = if let Some(element) = crate::slice_inputs::slice_element(&storage) {
@@ -59,10 +79,29 @@ impl FrameSelection<'_> {
                     (&mut dependencies.externals, &mut dependencies.calls),
                     (&mut dependencies.stored_items, &mut dependencies.guarded_helpers),
                 )?;
+                if crate::frame_collection_methods::local_list_membership(method)
+                    && let Some((receiver, predicate, view)) = storage
+                {
+                    let predicate = dependencies
+                        .externals
+                        .get(predicate)
+                        .ok_or("membership method lost its native signature")?;
+                    let view = view
+                        .map(|position| {
+                            dependencies
+                                .externals
+                                .get(position)
+                                .ok_or("membership method lost its vector view")
+                        })
+                        .transpose()?;
+                    return dependencies
+                        .operations
+                        .membership(position, lexical, receiver, predicate, view);
+                }
                 let hashed = crate::frame_collection_methods::local_hash_action(method);
                 if crate::frame_collection_methods::closes_list_method(method.method) || hashed.is_some() {
                     let selected = storage
-                        .map(|(storage, signature)| {
+                        .map(|(storage, signature, _)| {
                             dependencies
                                 .externals
                                 .get(signature)

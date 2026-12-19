@@ -113,14 +113,16 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             RecipeOmission::DeferredDefault,
             RecipeOmission::HashLength,
             RecipeOmission::HashInsert,
+            RecipeOmission::VectorMembership,
+            RecipeOmission::HashMembership,
             RecipeOmission::ClosureBinding,
             RecipeOmission::ClosureScalar,
             RecipeOmission::GuardedNone,
             RecipeOmission::ValueCall,
             RecipeOmission::RustCall,
+            RecipeOmission::GenericCallback,
         ],
     )
-            RecipeOmission::GenericCallback,
 }
 
 /// Prepare the checked declaration and spool authorities through the same fixture entry point for both placements.
@@ -166,16 +168,18 @@ enum RecipeOmission {
     DeferredDefault,
     HashLength,
     HashInsert,
+    VectorMembership,
+    HashMembership,
     ClosureBinding,
     ClosureScalar,
     GuardedNone,
     ValueCall,
     RustCall,
+    GenericCallback,
 }
 
 impl RecipeOmission {
     /// Name the exact fixture owner of the mutation.
-    GenericCallback,
     fn owner_suffix(&self) -> &'static str {
         match self {
             Self::Race => "race_answer",
@@ -188,18 +192,20 @@ impl RecipeOmission {
             Self::DeferredDefault => "format_with_deferred_default",
             Self::HashLength => "hash_length",
             Self::HashInsert => "hash_update",
+            Self::VectorMembership => "local_vector_membership",
+            Self::HashMembership => "local_hash_membership",
             Self::ClosureBinding => "formatted_evaluator",
             Self::ClosureScalar => "",
             Self::GuardedNone => "guarded_none_check",
             Self::ValueCall => "invoke_bound_callable",
             Self::RustCall => "call_declared_rust",
+            Self::GenericCallback => "invoke_layout_check",
         }
     }
 
     /// Identify the operation that has to exist before the test can remove it.
     fn selects(&self, route: &incan_mir_plan_native::operation_recipe::OperationRoute) -> bool {
         use incan_mir_plan_native::operation_recipe::{
-            Self::GenericCallback => "invoke_layout_check",
             CallOperation, ComparisonInstruction, FormatOperation, GuardedComparisonBody, HashAction, OperationRoute,
         };
         if matches!(self, Self::GuardedNone) {
@@ -219,7 +225,15 @@ impl RecipeOmission {
                     OperationRoute::Format(FormatOperation::Native(_))
                 )
                 | (Self::HashLength, OperationRoute::Collection(_))
+                | (
+                    Self::VectorMembership | Self::HashMembership,
+                    OperationRoute::Membership(_)
+                )
                 | (Self::ValueCall, OperationRoute::Call(CallOperation::Dynamic { .. }))
+                | (
+                    Self::GenericCallback,
+                    OperationRoute::Call(CallOperation::Dynamic { .. })
+                )
                 | (Self::RustCall, OperationRoute::Call(CallOperation::Declared(_)))
                 | (Self::ClosureBinding, OperationRoute::Closure(_))
                 | (Self::ClosureScalar, OperationRoute::Format(FormatOperation::Native(_)))
@@ -230,14 +244,11 @@ impl RecipeOmission {
         )
     }
 
-                | (
-                    Self::GenericCallback,
-                    OperationRoute::Call(CallOperation::Dynamic { .. })
-                )
     /// Resolve the fixture's lifted owner by its published helper identity.
     fn matches_owner(&self, name: &str) -> bool {
         match self {
             Self::ClosureScalar => name.starts_with("__incan_closure_") && name.contains("formatted_evaluator_s"),
+            Self::GenericCallback => name.contains("invoke_layout_check_named_"),
             _ => name.ends_with(self.owner_suffix()),
         }
     }
@@ -248,7 +259,6 @@ fn verify_collection_recipe_claims(
     frames: PreparedOrdinaryFrames,
     tables: OrdinaryDeclarationTables,
     layouts: std::sync::Arc<RecordedLayouts>,
-            Self::GenericCallback => name.contains("invoke_layout_check_named_"),
     span: incan_mir_plan_native::SourceSpan,
     omissions: &[RecipeOmission],
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -360,16 +370,6 @@ fn without_recipe(
 /// Verify the producer and consumer agree on the authored nominal demand records.
 fn verify_collection_nominal_demands(module: &BodyIrModule) -> Result<(), Box<dyn std::error::Error>> {
     let projected = incan_lowering::namespace_nominal_frames(module);
-    let value_caller = module
-        .bodies
-        .iter()
-        .find(|frame| frame.name == "invoke_bound_callable")
-        .ok_or("missing checked value call fixture")?;
-    let value_facts = projected
-        .iter()
-        .find(|frame| frame.owner == value_caller.direct_call_id.path())
-        .ok_or("missing checked value call demands")?;
-    assert!(
     let callback = projected
         .iter()
         .find(|frame| frame.canonical.declaration_name == "invoke_layout_check")
@@ -382,6 +382,16 @@ fn verify_collection_nominal_demands(module: &BodyIrModule) -> Result<(), Box<dy
         }),
         "generic callback lost the checked call position before specialization"
     );
+    let value_caller = module
+        .bodies
+        .iter()
+        .find(|frame| frame.name == "invoke_bound_callable")
+        .ok_or("missing checked value call fixture")?;
+    let value_facts = projected
+        .iter()
+        .find(|frame| frame.owner == value_caller.direct_call_id.path())
+        .ok_or("missing checked value call demands")?;
+    assert!(
         value_facts
             .demands
             .operation_sites

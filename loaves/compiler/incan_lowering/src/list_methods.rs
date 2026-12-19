@@ -602,17 +602,20 @@ pub(crate) fn collection_signature(
     use incan_mir_plan_native::operation_recipe::{OperationEffect, OperationResult, OperationRoute};
 
     let recipe = claim.recipe();
-    let OperationRoute::Collection(selection) = &recipe.route else {
-        return Err(format!(
-            "invalid Body IR checked vector method receiver in {} at {}:{}:{}",
-            builder.name, span.file, span.line, span.column
-        ));
+    let (receiver, effect) = match &recipe.route {
+        OperationRoute::Collection(selection) => (&selection.receiver, selection.effect),
+        OperationRoute::Membership(selection) => (&selection.receiver, Some(selection.predicate)),
+        _ => {
+            return Err(format!(
+                "invalid Body IR checked vector method receiver in {} at {}:{}:{}",
+                builder.name, span.file, span.line, span.column
+            ));
+        }
     };
     let OperationResult::Temporary(result) = &recipe.result else {
         return Err("checked vector recipe has no result carrier".into());
     };
-    let Some(OperationEffect::Target { callee, .. }) = selection.effect.and_then(|effect| claim.effects().get(effect))
-    else {
+    let Some(OperationEffect::Target { callee, .. }) = effect.and_then(|effect| claim.effects().get(effect)) else {
         return Err("checked vector recipe has no native target".into());
     };
     if recipe.operands.len() != arity {
@@ -634,7 +637,7 @@ pub(crate) fn collection_signature(
         CalleeKind::Instantiated(path, types) => (path.clone(), types.clone()),
         _ => return Err("checked vector method lost its native signature".into()),
     };
-    let lent = matches!(selection.receiver, PlanType::SliceRef(_));
+    let lent = matches!(receiver, PlanType::SliceRef(_));
     Ok((
         lent,
         ExternalFunction {
@@ -1089,6 +1092,9 @@ pub fn lower_list_helper(
 ) -> Result<(), String> {
     if arguments.len() != 2 {
         return Err("unsupported Body IR list membership arity".into());
+    }
+    if crate::declared_membership::lower(builder, negated, arguments, destination, span)? {
+        return Ok(());
     }
     if frozen_sequence_contains(builder, negated, arguments, destination, span)? {
         return Ok(());

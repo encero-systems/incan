@@ -146,6 +146,13 @@ pub(crate) fn closes_list_method(method: CheckedCollectionMethod) -> bool {
     matches!(method, CheckedCollectionMethod::List(method) if method != ListMethodId::Contains)
 }
 
+/// A local or directly projected vector receiver uses the ordinary positioned membership recipe.
+pub(crate) fn local_list_membership(call: &CollectionMethodFacts) -> bool {
+    call.method == CheckedCollectionMethod::List(ListMethodId::Contains)
+        && call.receiver_index.is_none()
+        && call.receiver_path.is_none()
+}
+
 /// Close the local hashed operation when no indexed receiver needs its own observation or mutation plan.
 pub(crate) fn local_hash_action(
     call: &CollectionMethodFacts,
@@ -178,7 +185,7 @@ pub(crate) fn declare_collection_method(
     (owner, span): (&str, &SourceSpan),
     (externals, effects): (&mut Vec<ExternalFunction>, &mut Vec<NativeCallee>),
     callable_helpers: (&mut StoredItemUses, &mut Vec<LiftedDeclaration>),
-) -> Result<Option<(PlanType, usize)>, String> {
+) -> Result<Option<(PlanType, usize, Option<usize>)>, String> {
     let mut receiver_externals = Vec::new();
     let mut receiver_effects = Vec::new();
     let Some((storage, indexed_container)) = method_receiver(
@@ -192,24 +199,18 @@ pub(crate) fn declare_collection_method(
     else {
         return Ok(None);
     };
-    let (declaration, lent_receiver) = match call.method {
+    let (declaration, lent_receiver, membership_view) = match call.method {
         CheckedCollectionMethod::List(ListMethodId::Contains) => {
-            let Some((leaf, depth)) = crate::slice_inputs::viewed_list_shape(&storage) else {
+            let Some(selected) = crate::frame_membership::declare(&storage, false, span, &mut receiver_externals)?
+            else {
                 return Ok(None);
             };
-            let element = crate::lists::list_element(&leaf, depth);
-            if crate::slice_inputs::slice_element(&storage).is_none() {
-                receiver_externals.push(crate::operand_borrows::list_slice_declaration(
-                    PlanType::ListRef(leaf, depth),
-                    std::slice::from_ref(&element),
-                    false,
-                    span,
-                )?);
-            }
-            (
-                Some(crate::list_methods::list_contains_declaration(element, span)?),
-                true,
-            )
+            let view = selected.view.map(|view| {
+                let position = receiver_externals.len();
+                receiver_externals.push(view);
+                position
+            });
+            (Some(selected.contains), true, view)
         }
         CheckedCollectionMethod::List(method) => {
             let count = call.inputs.len() + 1;
@@ -217,6 +218,7 @@ pub(crate) fn declare_collection_method(
                 (
                     crate::slice_inputs::declare_slice_method(method, count, &element, span)?,
                     true,
+                    None,
                 )
             } else {
                 let Some((leaf, depth)) = list_shape(&storage) else {
@@ -227,12 +229,15 @@ pub(crate) fn declare_collection_method(
                         method, &leaf, depth, count, span,
                     )?),
                     false,
+                    None,
                 )
             }
         }
-        CheckedCollectionMethod::Set(_) | CheckedCollectionMethod::Dictionary(_) => {
-            (declare_hashed_method(frame, &storage, call, intrinsics, span)?, false)
-        }
+        CheckedCollectionMethod::Set(_) | CheckedCollectionMethod::Dictionary(_) => (
+            declare_hashed_method(frame, &storage, call, intrinsics, span)?,
+            false,
+            None,
+        ),
     };
     if let Some(declaration) = declaration {
         // Capacity is read as a checked int before execution casts it for the Vec ABI.
@@ -255,11 +260,12 @@ pub(crate) fn declare_collection_method(
                 frame, &container, key, intrinsics, span, externals,
             )?;
         }
+        let view = membership_view.map(|position| externals.len() + position);
         externals.extend(receiver_externals);
         effects.extend(receiver_effects);
         let position = externals.len();
         externals.push(declaration);
-        return Ok(Some((storage, position)));
+        return Ok(Some((storage, position, view)));
     }
     Ok(None)
 }

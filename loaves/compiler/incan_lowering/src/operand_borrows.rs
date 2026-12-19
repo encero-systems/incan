@@ -419,11 +419,22 @@ pub fn list_slice_view(
         return Ok(reference);
     }
     let declared = list_slice_declaration(parameter, elements, mutable, span)?;
+    Ok(emit_declared_slice_view(builder, reference, declared, mutable, span))
+}
+
+/// Emit the selected conversion of an existing vector loan to its declared slice view.
+pub(crate) fn emit_declared_slice_view(
+    builder: &mut Builder,
+    reference: Operand,
+    declared: ExternalFunction,
+    mutable: bool,
+    span: &SourceSpan,
+) -> Operand {
     let output = temporary(builder, declared.return_type.clone(), span);
     let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
     builder.externals.push(declared);
     terminate_call(builder, callee, vec![reference], output.clone(), span);
-    Ok(read_place(output, mutable, span))
+    read_place(output, mutable, span)
 }
 
 /// Declare the slice loan of a vector from its checked reference and exact element storage.

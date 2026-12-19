@@ -38,6 +38,12 @@ pub(crate) fn place_effects(recipe: &mut OperationRecipe, place: impl Fn(usize) 
                 update(effect);
             }
         }
+        OperationRoute::Membership(membership) => {
+            update(&mut membership.predicate);
+            if let Some(view) = &mut membership.view {
+                update(&mut view.effect);
+            }
+        }
         OperationRoute::ScalarRead(read) | OperationRoute::ScalarWrite(read) => {
             update(&mut read.target);
             if let Some(helper) = &mut read.helper {
