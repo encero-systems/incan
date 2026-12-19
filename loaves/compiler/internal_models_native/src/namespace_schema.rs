@@ -15,8 +15,44 @@ pub(crate) const API_DECLARATION_STORAGE: &str = "enum@9708428a03cc";
 /// The additional variant in the checked namespace's callable signature dictionary.
 pub(crate) const SIGNATURE_PARAM: u64 = 0xd6ef_b2b6_32b2;
 
+const CANONICAL_ORIGIN: &[u8] = b"\x18\x1f\xdd\x46\xfc\x4a";
+const MODULE_ORIGIN: &[u8] = b"\xf1\x48\x22\x4a\xe4\x4f";
+const MODULE_ORIGIN_PATH: &[u8] = b"\xcc\x1d\x0d\xe5\xa7\x73";
+const CANONICAL_DECLARATION_NAME: &[u8] = b"\xd6\x3b\xda\xbe\x07\xa6";
+const CANONICAL_DECLARATION_SPAN: &[u8] = b"\xbb\xf0\x73\xbf\x62\xdc";
+const CANONICAL_SPAN_START: &[u8] = b"\xa2\xf1\xbb\x14\xfa\xae";
+
 include!("namespace_schema/shapes_access_mode_to_primitive_type.rs");
 include!("namespace_schema/shapes_incan_type_to_type_ref.rs");
+
+/// Selectors of the canonical fields the executable layout reader projects.
+#[derive(Clone, Debug)]
+pub struct CanonicalLayoutSelectors {
+    /// The origin field of a canonical symbol.
+    pub origin: Vec<u8>,
+    /// The module-owned alternative of a canonical origin.
+    pub module_origin: Vec<u8>,
+    /// The authored path in a module origin.
+    pub module_path: Vec<u8>,
+    /// The name of a canonical declaration.
+    pub name: Vec<u8>,
+    /// The checked source span of a canonical declaration.
+    pub span: Vec<u8>,
+    /// The first source byte of the span.
+    pub start: Vec<u8>,
+}
+
+/// Prepare one owned selector group from the checked namespace's canonical schema definitions.
+pub fn canonical_layout_selectors() -> CanonicalLayoutSelectors {
+    CanonicalLayoutSelectors {
+        origin: CANONICAL_ORIGIN.to_vec(),
+        module_origin: MODULE_ORIGIN.to_vec(),
+        module_path: MODULE_ORIGIN_PATH.to_vec(),
+        name: CANONICAL_DECLARATION_NAME.to_vec(),
+        span: CANONICAL_DECLARATION_SPAN.to_vec(),
+        start: CANONICAL_SPAN_START.to_vec(),
+    }
+}
 
 /// Return the complete reference closure for one checked identity, including its physical provenance.
 pub fn canonical_symbol_descriptions() -> Vec<Description> {

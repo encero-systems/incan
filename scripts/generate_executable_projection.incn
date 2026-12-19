@@ -84,28 +84,24 @@ def shape_head(line: str, head: str, width: int, names: Dict[str, str]) -> Resul
     return Ok((parts[1].split("\"")[0], selector(parts[0].strip(), width, names)?))
 
 
-def selector_names(source: str) -> Result[Dict[str, str], str]:
-    """Read the byte selector definitions authored in the same schema closure."""
+def schema_source(source: str) -> Result[tuple[list[str], Dict[str, str]], str]:
+    """Collect selector definitions and join multiline schema heads, fields, and alternatives."""
     mut names: Dict[str, str] = {}
     prefix = "pub const "
-    for raw in source.split("\n"):
-        line = raw.strip()
-        if line.startswith(prefix):
-            parts = line[len(prefix):].split(": bytes = b\"")
-            if len(parts) == 2 and parts[1].endswith("\""):
-                if parts[0] in names:
-                    return Err("duplicate executable selector: " + parts[0])
-                names[parts[0]] = parts[1][:len(parts[1]) - 1]
-    return Ok(names)
-
-
-def schema_lines(source: str) -> Result[list[str], str]:
-    """Join the authored lines of each schema head, field or alternative before interpreting it."""
     mut lines: list[str] = []
     mut current: list[str] = []
     mut closing = ""
     for raw in source.split("\n"):
         line = raw.strip()
+        if line == "" or line.startswith("#"):
+            continue
+        if closing == "" and line.startswith(prefix):
+            parts = line[len(prefix):].split(": bytes = b\"")
+            if len(parts) == 2 and parts[1].endswith("\""):
+                if parts[0] in names:
+                    return Err("duplicate executable selector: " + parts[0])
+                names[parts[0]] = parts[1][:len(parts[1]) - 1]
+            continue
         if closing != "":
             current.append(line)
             if line.endswith(closing):
@@ -125,7 +121,7 @@ def schema_lines(source: str) -> Result[list[str], str]:
             lines.append(line)
     if closing != "":
         return Err("unclosed executable schema declaration")
-    return Ok(lines)
+    return Ok((lines, names))
 
 
 def finish_model(name: str, members: list[str]) -> Result[list[str], str]:
@@ -173,8 +169,8 @@ def projections(source: str) -> Result[Dict[str, list[str]], str]:
     mut is_model = false
     mut members: list[str] = []
     mut alternatives: list[str] = []
-    names = selector_names(source)?
-    for line in schema_lines(source)?:
+    lines, names = schema_source(source)?
+    for line in lines:
         if line.startswith("return model_description(") or line.startswith("return enum_schema("):
             is_model = line.startswith("return model_description(")
             mut head = "return enum_schema("
@@ -225,7 +221,8 @@ def run(root: Path, check: bool) -> Result[None, str]:
     for name in sorted([name for name in generated.keys()]):
         lines.extend(generated[name])
     expected = "\n".join(lines)
-    target = root.joinpath("loaves/compiler/incan_frontend/src/typechecker/dependency_interface/checked_namespace/wire/executable_projection.rs")
+    namespace = root.joinpath("loaves/compiler/incan_frontend/src/typechecker/dependency_interface/checked_namespace")
+    target = namespace.joinpath("wire/executable_projection.rs")
     if target.is_file() and read(target)? == expected:
         return Ok(None)
     if check:

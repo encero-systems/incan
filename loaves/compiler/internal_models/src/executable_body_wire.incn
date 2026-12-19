@@ -2,7 +2,8 @@
 
 pub from rust::internal_models_native import NamespaceAtom, PreparedWireReader
 from rust::internal_models_native import (
-    checked_projection_fields, decode_checked_projection, decode_checked_projection_view,
+    CanonicalLayoutSelectors, canonical_layout_selectors, checked_projection_fields,
+    decode_checked_projection, decode_checked_projection_view,
     encode_checked_projection, executable_type_descriptions,
 )
 from std.primitives.crumb import Budget
@@ -17,14 +18,20 @@ from std.primitives.crumb.values import IntegerValue, Value, ValueField
 from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedView
 from executable_body_shapes import descriptions as body_descriptions
+from executable_declaration_shapes import (
+    BODY_IR_MODULE_SELECTOR, LAYOUT_FIELD_IDENTITIES, LAYOUT_FIELDS, LAYOUT_IMPLEMENTATION,
+    LAYOUT_METHOD, LAYOUT_METHODS, LAYOUT_PARENT, LAYOUT_REQUIREMENT, LAYOUT_TRAIT_IDENTITY,
+    MODULE_NOMINAL_DECLARATIONS, MODULE_TRAIT_IMPLEMENTATIONS, NOMINAL_CLASS_INHERITANCE,
+    NOMINAL_DECLARATION_SELECTOR, NOMINAL_TRAIT_ADOPTIONS,
+)
 from executable_declaration_shapes import descriptions as declaration_descriptions
 from executable_graph_schema import (
-    EXECUTABLE_NAMESPACE, EXECUTABLE_OWNER, executable_namespace_description, executable_owner_description,
+    EXECUTABLE_BODY_FIELD, EXECUTABLE_NAMESPACE, EXECUTABLE_OWNER,
+    executable_namespace_description, executable_owner_description,
 )
 from crumb_rows import ModelField, model_description
 
 const BODY: bytes = b"\x02\xff\x73\xc4\xb3\x17\x00"
-const MODULE: bytes = b"\x70\x27\x49\xa1\x72\x4a\x00"
 const PLAN_ROSTER: bytes = b"plnrs7\x00"
 const PLAN_DEFAULTS: bytes = b"plndfs\x00"
 pub const EXECUTABLE_GRAPH_INPUT: str = "executable-graph-format"
@@ -63,12 +70,12 @@ pub def decode_executable_body(encoded: Borrowed[bytes]) -> Result[NamespaceAtom
 
 pub def encode_executable_module(value: Borrowed[NamespaceAtom]) -> Result[bytes, str]:
     """Write the checked module's declarations and executable bodies as one typed graph value."""
-    return encode_checked_projection(copy_frozen_bytes(MODULE), shapes(true), value)
+    return encode_checked_projection(copy_frozen_bytes(BODY_IR_MODULE_SELECTOR), shapes(true), value)
 
 
 pub def decode_executable_module(encoded: Borrowed[bytes]) -> Result[NamespaceAtom, str]:
     """Admit the exact graph module shape before exposing its executable fields."""
-    return decode_checked_projection(copy_frozen_bytes(MODULE), shapes(true), encoded)
+    return decode_checked_projection(copy_frozen_bytes(BODY_IR_MODULE_SELECTOR), shapes(true), encoded)
 
 
 def owner_shapes() -> list[Description]:
@@ -128,7 +135,7 @@ pub def prepare_namespace_plan_roster_reader() -> Result[PreparedWireReader, str
         ModelField(identity=b"values", name="computations", storage="list<record@662b734568fa>"),
     ]))
     descriptions.append(model_description(PLAN_ROSTER, "incan.compiler.namespace-plan-roster/7", [
-        ModelField(identity=b"bodyir", name="module", storage="record@702749a1724a"),
+        ModelField(identity=EXECUTABLE_BODY_FIELD, name="module", storage="record@702749a1724a"),
         ModelField(identity=b"deflts", name="defaults", storage="record@706c6e646673"),
         ModelField(identity=b"scopes", name="scope_digests", storage="list<option<binary>>"),
         ModelField(identity=b"slots_", name="scope_slots", storage="list<u64>"),
@@ -163,6 +170,7 @@ pub class ExecutableLayoutReferences:
     dictionary: Dictionary
     module_shape: int
     nominal_shape: int
+    canonical_selectors: CanonicalLayoutSelectors
 
     @staticmethod
     pub def open() -> Result[ExecutableLayoutReferences, str]:
@@ -170,13 +178,18 @@ pub class ExecutableLayoutReferences:
         mut budget = executable_declaration_budget()?
         registry = KindRegistry.create([], budget).map_err((error) => error.message())?
         dictionary = admit_dictionary(namespace_shapes(), registry, budget).map_err((error) => error.message())?
-        module_shape = slot(dictionary, copy_frozen_bytes(MODULE), budget).map_err((error) => error.message())?
-        nominal_shape = slot(dictionary, b"\xc9\x6a\xbe\x55\x3d\xe7\x00", budget).map_err((error) => error.message())?
+        module_shape = slot(dictionary, copy_frozen_bytes(BODY_IR_MODULE_SELECTOR), budget).map_err(
+            (error) => error.message(),
+        )?
+        nominal_shape = slot(dictionary, copy_frozen_bytes(NOMINAL_DECLARATION_SELECTOR), budget).map_err(
+            (error) => error.message(),
+        )?
         return Ok(ExecutableLayoutReferences(
             reader=prepare_executable_namespace_reader()?,
             dictionary=dictionary,
             module_shape=module_shape,
             nominal_shape=nominal_shape,
+            canonical_selectors=canonical_layout_selectors(),
         ))
 
     pub def read(self, view: MappedView) -> Result[list[ExecutableLayoutReference], str]:
@@ -184,18 +197,19 @@ pub class ExecutableLayoutReferences:
         mut budget = executable_declaration_budget()?
         native = self.reader.admit_view(view, budget)?
         rows = RowSet.create(native, [], view)
-        body = match rows.field_view(0, b"bodyir", budget).map_err((error) => error.message())?:
+        selected_body = rows.field_view(0, copy_frozen_bytes(EXECUTABLE_BODY_FIELD), budget)
+        body = match selected_body.map_err((error) => error.message())?:
             Some(body) => body
             None => return Err("executable namespace has no declaration tables")
         let fields: Borrowed[list[StoredField]] = self.dictionary.entries[self.module_shape].fields
         mut cursor = EncodingCursor.create(body).map_err((error) => error.message())?
         index = read_record_index(fields, cursor, budget).map_err((error) => error.message())?
         implementations = project_value(
-            fields, index, b"\xfa\xa7\xa4\xa5\x77\xc9", self.dictionary, budget,
+            fields, index, copy_frozen_bytes(MODULE_TRAIT_IMPLEMENTATIONS), self.dictionary, budget,
         ).map_err((error) => error.message())?
         mut references: list[ExecutableLayoutReference] = []
-        collect_method_slots(references, implementations)?
-        selected_nominals = project_view(fields, index, b"\x3a\x2f\x9f\xd2\xcf\x05", budget)
+        collect_method_slots(references, implementations, self.canonical_selectors)?
+        selected_nominals = project_view(fields, index, copy_frozen_bytes(MODULE_NOMINAL_DECLARATIONS), budget)
         nominals = match selected_nominals.map_err((error) => error.message())?:
             Some(cell) => cell
             None => return Err("executable namespace has no nominal declarations field")
@@ -215,22 +229,28 @@ pub class ExecutableLayoutReferences:
             mut nominal = EncodingCursor.create(cell, origin).map_err((error) => error.message())?
             index = read_record_index(fields, nominal, budget).map_err((error) => error.message())?
             adoptions = project_value(
-                fields, index, b"\x81\x2f\xff\x9c\x3c\xf4", self.dictionary, budget,
+                fields, index, copy_frozen_bytes(NOMINAL_TRAIT_ADOPTIONS), self.dictionary, budget,
             ).map_err((error) => error.message())?
-            collect_adoptions(references, adoptions)?
+            collect_adoptions(references, adoptions, self.canonical_selectors)?
             inherited = project_value(
-                fields, index, b"\xa9\x79\xb0\x14\x16\x76", self.dictionary, budget,
+                fields, index, copy_frozen_bytes(NOMINAL_CLASS_INHERITANCE), self.dictionary, budget,
             ).map_err((error) => error.message())?
             if let Value.Some(parents) = inherited:
                 parent = declaration_fields(parents[0])?
-                add_layout_reference(references, declaration_field(parent, b"\xe4\x71\x25\x96\x8b\x3b")?, "class")?
-                collect_method_slots(references, declaration_field(parent, b"\x3f\x38\x67\x31\x3a\x9d")?)?
+                add_layout_reference(
+                    references, declaration_field(parent, copy_frozen_bytes(LAYOUT_PARENT))?, "class",
+                    self.canonical_selectors,
+                )?
+                collect_method_slots(
+                    references, declaration_field(parent, copy_frozen_bytes(LAYOUT_METHODS))?,
+                    self.canonical_selectors,
+                )?
                 inherited_fields = project_value(
-                    fields, index, b"\xbb\x82\x66\x4e\xde\x2c", self.dictionary, budget,
+                    fields, index, copy_frozen_bytes(LAYOUT_FIELD_IDENTITIES), self.dictionary, budget,
                 ).map_err((error) => error.message())?
                 if let Value.List(canonicals) = inherited_fields:
                     for canonical in canonicals:
-                        add_layout_reference(references, canonical, "field")?
+                        add_layout_reference(references, canonical, "field", self.canonical_selectors)?
         return Ok(None)
 
 
@@ -239,62 +259,72 @@ def executable_declaration_budget() -> Result[Budget, str]:
     return Budget.create(268435456, 16000000, 256).map_err((error) => error.message())
 
 
-def collect_adoptions(mut references: list[ExecutableLayoutReference], adoptions: Value) -> Result[None, str]:
+def collect_adoptions(
+    mut references: list[ExecutableLayoutReference], adoptions: Value, selectors: Borrowed[CanonicalLayoutSelectors],
+) -> Result[None, str]:
     """Keep the trait, its checked slots, and each required field's binding with the adopting layout."""
     if let Value.List(rows) = adoptions:
         for row in rows:
             adoption = declaration_fields(row)?
-            add_layout_reference(references, declaration_field(adoption, b"\x24\xc0\x71\x5f\x72\x4c")?, "trait")?
-            if let Value.Some(methods) = declaration_field(adoption, b"\x3f\x38\x67\x31\x3a\x9d")?:
+            add_layout_reference(
+                references, declaration_field(adoption, copy_frozen_bytes(LAYOUT_TRAIT_IDENTITY))?, "trait", selectors,
+            )?
+            if let Value.Some(methods) = declaration_field(adoption, copy_frozen_bytes(LAYOUT_METHODS))?:
                 if let Value.List(slots) = methods[0]:
                     for method in slots:
-                        add_layout_reference(references, method, "method")?
-            if let Value.List(fields) = declaration_field(adoption, b"\xbf\xe5\xd6\x97\x16\x2d")?:
+                        add_layout_reference(references, method, "method", selectors)?
+            if let Value.List(fields) = declaration_field(adoption, copy_frozen_bytes(LAYOUT_FIELDS))?:
                 for binding in fields:
                     declarations = declaration_fields(binding)?
-                    for identity in [b"\xf8\xdc\xb7\xa1\x3b\xf4", b"\xda\x31\x01\x2c\x40\x33"]:
-                        add_layout_reference(references, declaration_field(declarations, identity)?, "field")?
+                    for identity in [copy_frozen_bytes(LAYOUT_REQUIREMENT), copy_frozen_bytes(LAYOUT_IMPLEMENTATION)]:
+                        add_layout_reference(
+                            references, declaration_field(declarations, identity)?, "field", selectors,
+                        )?
         return Ok(None)
     return Err("executable trait adoptions are not a list")
 
 
-def collect_method_slots(mut references: list[ExecutableLayoutReference], implementations: Value) -> Result[None, str]:
+def collect_method_slots(
+    mut references: list[ExecutableLayoutReference], implementations: Value,
+    selectors: Borrowed[CanonicalLayoutSelectors],
+) -> Result[None, str]:
     """Collect both a method slot and the implementation its layout selects."""
     if let Value.List(rows) = implementations:
         for row in rows:
             fields = declaration_fields(row)?
-            for identity in [b"\x5b\x7e\x6b\xf2\xdc\x4a", b"\xda\x31\x01\x2c\x40\x33"]:
-                add_layout_reference(references, declaration_field(fields, identity)?, "method")?
+            for identity in [copy_frozen_bytes(LAYOUT_METHOD), copy_frozen_bytes(LAYOUT_IMPLEMENTATION)]:
+                add_layout_reference(references, declaration_field(fields, identity)?, "method", selectors)?
         return Ok(None)
     return Err("executable method implementations are not a list")
 
 
 def add_layout_reference(
     mut references: list[ExecutableLayoutReference], canonical: Value, kind: str,
+    selectors: Borrowed[CanonicalLayoutSelectors],
 ) -> Result[None, str]:
     """Read a module-relative address from a checked canonical symbol."""
     fields = declaration_fields(canonical)?
-    origin, arguments = match declaration_field(fields, b"\x18\x1f\xdd\x46\xfc\x4a")?:
+    origin, arguments = match declaration_field(fields, selectors.origin)?:
         Value.Enum(origin, arguments) => (origin, arguments)
         _ => return Err("executable declaration has no canonical origin")
-    if origin != b"\xf1\x48\x22\x4a\xe4\x4f":
+    if origin != selectors.module_origin:
         return Ok(None)
-    parts = match declaration_field(arguments, b"\xcc\x1d\x0d\xe5\xa7\x73")?:
+    parts = match declaration_field(arguments, selectors.module_path)?:
         Value.List(parts) => parts
         _ => return Err("executable declaration has no module path")
     mut module: list[str] = []
     for part in parts:
         module.append(declaration_text(part)?)
-    name = declaration_text(declaration_field(fields, b"\xd6\x3b\xda\xbe\x07\xa6")?)?
-    span = declaration_fields(declaration_field(fields, b"\xbb\xf0\x73\xbf\x62\xdc")?)?
-    start = match declaration_field(span, b"\xa2\xf1\xbb\x14\xfa\xae")?:
+    name = declaration_text(declaration_field(fields, selectors.name)?)?
+    span = declaration_fields(declaration_field(fields, selectors.span)?)?
+    start = match declaration_field(span, selectors.start)?:
         Value.Integer(IntegerValue.Unsigned(start)) => start.saturating_resize[int]()
         _ => return Err("executable declaration has no byte position")
     references.append(ExecutableLayoutReference(module="/".join(module), name=name, start=start, kind=kind))
     return Ok(None)
 
 
-def declaration_field(fields: Borrowed[list[ValueField]], identity: bytes) -> Result[Value, str]:
+def declaration_field(fields: Borrowed[list[ValueField]], identity: Borrowed[bytes]) -> Result[Value, str]:
     """Read one identity-selected field from an admitted checked declaration record."""
     for field in fields:
         if field.identity == identity:

@@ -202,8 +202,9 @@ pub use namespace_rows::{
     publish_namespace_interface,
 };
 pub use namespace_schema::{
-    NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA, canonical_symbol_descriptions,
-    executable_type_descriptions, namespace_descriptions, namespace_field_is_canonical, namespace_root,
+    CanonicalLayoutSelectors, NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA,
+    canonical_layout_selectors, canonical_symbol_descriptions, executable_type_descriptions, namespace_descriptions,
+    namespace_field_is_canonical, namespace_root,
 };
 pub use overload_members::{
     LOOKUP_FILE, MethodLookup, MethodReads, OVERLOAD_MEMBERS, contract_output_suffix, coordinate_output_suffix,
