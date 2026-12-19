@@ -11,6 +11,7 @@ from loaf.store.path import StorePath as Path
 from loaf.store.reader_leases import ReaderStatus, probe_reader
 from loaf.store.release_state import Reference, ReleaseState, load_reference, release_directory, settle, tracked
 from loaf.store.release_state import recover_legacy
+from loaf.store.release_records import ReleaseCoordinate
 from loaf.store.relocated_frames import EvacuationCursor, frame_key, segment_for_extent, segment_path
 from loaf.store.retention_roots import selected_root
 from loaf.store.view_layers import inherited_index
@@ -94,7 +95,7 @@ pub def check_selection(view: Snapshot) -> Result[None, StoreError]:
         return Ok(None)
     # A writer may have selected this manifest before applying its redo. It cannot queue it for release yet.
     current = view.root.joinpath("CURRENT")
-    if current.is_file() and read_text(current)?.strip() == coordinate(view):
+    if current.is_file() and read_text(current)?.strip() == coordinate(view).spelling():
         return Ok(None)
     return Err(failure(StoreFailure.Expired, lease_token(view), "managed snapshot layout was released"))
 
@@ -244,9 +245,9 @@ def selection_key(view: Snapshot) -> str:
     return "v:" + lease_token(view)
 
 
-def coordinate(view: Snapshot) -> str:
-    """Encode the exact CURRENT selection that selects a redo record."""
-    return f"{view.generation} {view.digest}".strip()
+def coordinate(view: Snapshot) -> ReleaseCoordinate:
+    """Bind the exact CURRENT selection that authorizes a redo record."""
+    return ReleaseCoordinate(generation=view.generation, digest=view.digest)
 
 
 def add_selection(mut graph: ReleaseState, view: Snapshot) -> Result[None, StoreError]:

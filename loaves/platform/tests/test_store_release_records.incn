@@ -1,0 +1,68 @@
+"""Managed release records carry a legacy store through an interrupted selection."""
+
+from rust::std::env import current_exe
+from rust::std::process import Command
+from std.primitives.environ import read
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import begin, commit, get, lease_token, put, snapshot
+from loaf.store.disk import root as disk_root
+from loaf.store.path import StorePath
+from loaf.store.release_state import load_reference, release_directory
+
+const CHILD_ROOT: str = "INCAN_TEST_RELEASE_RECORD_ROOT"
+
+
+pub def test_release_records_recover_a_legacy_store_after_current_switches() -> Result[None, str]:
+    """Recover a newly typed redo that was prepared using legacy queue and reference records."""
+    child = read(CHILD_ROOT).unwrap_or("")
+    if child != "":
+        store = disk_root(child).managed()
+        selected = store_result(snapshot(store))?
+        _ = store_result(commit(put(begin(selected), "key", b"interrupted")))?
+        return Err("writer passed the selected interruption point")
+
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0).managed()
+    prior = store_result(commit(put(begin(store_result(snapshot(store))?), "key", b"legacy")))?
+    directory = release_directory(store)
+    reference = "v:" + lease_token(prior)
+    name = hexlify(sha256.digest(reference.encode("utf-8")))
+    edge = f"m:{prior.generation}.{prior.digest[:16]}"
+    write_legacy(directory.joinpath(f"refs/{name[:2]}/{name}"), f"{reference} 1 {edge} p:{prior.index}")?
+    write_legacy(directory.joinpath("queue"), "0 1")?
+    entries = directory.joinpath("entries")
+    store_io_result(entries.store_mkdir(true, true))?
+    write_legacy(entries.joinpath("0"), "p:0")?
+    assert store_result(load_reference(directory, reference))? is not None
+    coordinate = f"{prior.generation} {prior.digest}"
+    write_legacy(directory.joinpath("pending"), f"incan.store.releases/1\n{coordinate}\n0 1\nfalse")?
+
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    mut command = Command.new(executable)
+    command.args(["--exact", "test_release_records_recover_a_legacy_store_after_current_switches", "--test-threads=1"])
+    command.env(CHILD_ROOT, store.value).env("INCAN_STORE_CRASH_AFTER", "current-durable")
+    status = command.status().map_err((error) => str(error))?
+    assert status.code() == Some(86i32), "writer did not exit immediately after the CURRENT flush"
+    pending = directory.joinpath("pending")
+    redo = store_io_result(pending.store_read_bytes())?
+    assert redo[65:69] == b"CRMB", "publication still staged positional release metadata"
+    selected = store_result(snapshot(store))?
+    assert selected.generation == prior.generation + 1
+    assert store_result(get(selected, "key"))? == Some(b"interrupted")
+    assert store_result(get(prior, "key"))? == Some(b"legacy")
+
+    recovered = store_result(commit(put(begin(selected), "next", b"complete")))?
+    assert not pending.exists() and not entries.joinpath("0").exists()
+    queue = store_io_result(directory.joinpath("queue").store_read_bytes())?
+    assert queue[65:69] == b"CRMB"
+    assert store_result(get(recovered, "key"))? == Some(b"interrupted")
+    return Ok(None)
+
+
+def write_legacy(path: StorePath, text: str) -> Result[None, str]:
+    """Write the pre-Crumb checksum followed by the exact historical positional payload."""
+    digest = hexlify(sha256.digest(text.encode("utf-8")))
+    return store_io_result(path.store_write_bytes((digest + "\n" + text).encode("utf-8")))
