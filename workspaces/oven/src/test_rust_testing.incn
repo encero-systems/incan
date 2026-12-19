@@ -226,7 +226,7 @@ def verify_scheduler_policy() -> Result[None, str]:
         [left, right, dependent],
         jobs=2,
         memory=2 * UNIT_RESERVATION_BYTES,
-    )
+    )?
     assert schedule.admit() == [0, 1]
     schedule.finish(0)?
     assert schedule.admit() == [2], "a newly ready unit waited for an unrelated active unit"
@@ -236,7 +236,11 @@ def verify_scheduler_policy() -> Result[None, str]:
 
     lowering = scheduling_facet("incan_lowering")
     ordinary = scheduling_facet("ordinary")
-    mut bounded = RustUnitSchedule.start([lowering, ordinary], jobs=2, memory=LOWERING_RESERVATION_BYTES)
+    oversized = RustUnitSchedule.start([lowering, ordinary], jobs=2, memory=UNIT_RESERVATION_BYTES)
+    match oversized:
+        Ok(_) => return Err("a lowering worker was admitted to a two-GiB budget")
+        Err(reason) => assert "above the" in reason and "incan_lowering" in reason, reason
+    mut bounded = RustUnitSchedule.start([lowering, ordinary], jobs=2, memory=LOWERING_RESERVATION_BYTES)?
     assert bounded.admit() == [0], "lowering shared its six-GiB reservation"
     bounded.finish(0)?
     assert bounded.admit() == [1]

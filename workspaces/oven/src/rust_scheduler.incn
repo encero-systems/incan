@@ -1,5 +1,6 @@
 """Admit ready local Rust units within the host's CPU and declared memory budgets."""
 
+from rust::std::collections import BTreeSet
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
 from rust::std::thread import available_parallelism
@@ -18,94 +19,127 @@ const MEMINFO_VALUE_WORD: int = 1
 const MEMINFO_UNIT_WORD: int = 2
 
 
+class ReadyRustUnits:
+    """Two ordered readiness ranges, one per declared memory reservation."""
+
+    ordinary: BTreeSet[int] = BTreeSet.new()
+    lowering: BTreeSet[int] = BTreeSet.new()
+
+    pub def add(mut self, position: int, reservation: int) -> None:
+        """Place an ordinal in the range of its exact reservation."""
+        if reservation == LOWERING_RESERVATION_BYTES:
+            _ = self.lowering.insert(position)
+        else:
+            _ = self.ordinary.insert(position)
+
+    pub def take(mut self, available: int) -> Option[int]:
+        """Take the earliest ready ordinal among the reservation sizes that fit."""
+        if available < UNIT_RESERVATION_BYTES:
+            return None
+        if available < LOWERING_RESERVATION_BYTES:
+            return self.ordinary.pop_first()
+        match self.lowering.first():
+            None => return self.ordinary.pop_first()
+            Some(large) =>
+                match self.ordinary.first():
+                    Some(small) =>
+                        if small.clone() < large.clone():
+                            return self.ordinary.pop_first()
+                    None => pass
+        return self.lowering.pop_first()
+
+    pub def empty(self) -> bool:
+        """Whether no facet is ready in either reservation range."""
+        return self.ordinary.is_empty() and self.lowering.is_empty()
+
+
 pub class RustUnitSchedule:
-    """
-    Own one dependency scheduler's pending, active and completed partitions.
+    """Admit each target once after its prerequisites finish and its reservation fits."""
 
-    A position appears in exactly one partition. Admission moves only ready positions from pending to active and never
-    exceeds either the selected job count or the host-memory budget. Completion moves exactly one active position to
-    the completed key set, which may make its dependents ready immediately.
-    """
-
-    facets: list[LocalFacet]
-    pending: list[int]
-    active: list[int] = []
-    completed: set[str] = set()
+    remaining: int
+    prerequisites: list[int]
+    dependents: list[list[int]]
+    reservations: list[int]
+    ready: ReadyRustUnits = ReadyRustUnits()
+    active: BTreeSet[int] = BTreeSet.new()
+    held: int = 0
     jobs: int
     memory: int
 
     @staticmethod
-    pub def start(facets: list[LocalFacet], jobs: int = 0, memory: int = -1) -> RustUnitSchedule:
-        """Create a schedule using explicit test bounds or the current host's declared resources."""
+    pub def start(facets: list[LocalFacet], jobs: int = 0, memory: int = -1) -> Result[RustUnitSchedule, str]:
+        """
+        1. Select the execution bounds and check that each facet can fit by itself.
+        2. Index the graph's prerequisite counts and reverse edges.
+        3. Admit initially independent facets to the readiness ranges.
+        """
+        # 1. Reject a demand that can never fit before starting any worker.
         mut selected_jobs = jobs.clone()
         if selected_jobs <= 0:
             selected_jobs = scheduler_jobs()
         mut selected_memory = memory.clone()
         if selected_memory < 0:
             selected_memory = scheduler_memory()
-        return RustUnitSchedule(
-            facets=facets,
-            pending=[position for position in range(len(facets))],
-            jobs=selected_jobs,
-            memory=selected_memory,
-        )
+        reservations = [unit_reservation(facet) for facet in facets]
+        for position in range(len(facets)):
+            if reservations[position] > selected_memory:
+                facet = facets[position]
+                return Err(
+                    f"Rust unit {facet.key()} needs {reservations[position]} bytes, above the {selected_memory}-byte budget",
+                )
+        # 2. A completed facet only visits the edges that name it.
+        positions = {facets[position].key(): position for position in range(len(facets))}
+        mut dependents: list[list[int]] = [[] for _ in facets]
+        for position in range(len(facets)):
+            for edge in facets[position].local:
+                if let Some(prerequisite) = positions.get(edge.key()):
+                    dependents[prerequisite].append(position)
+        # 3. Every other facet enters the readiness ranges when its last prerequisite finishes.
+        prerequisites = [len(facet.local) for facet in facets]
+        mut ready = ReadyRustUnits()
+        for position in range(len(prerequisites)):
+            if prerequisites[position] == 0:
+                ready.add(position, reservations[position])
+        return Ok(RustUnitSchedule(
+            remaining=len(facets), prerequisites=prerequisites, dependents=dependents, reservations=reservations,
+            ready=ready, jobs=selected_jobs, memory=selected_memory,
+        ))
 
     pub def admit(mut self) -> list[int]:
-        """Move every currently ready position that fits beside active reservations into the active partition."""
+        """Move ready positions into the active partition until either resource bound is reached."""
         mut chosen: list[int] = []
-        mut held = self.held_memory()
-        mut count = len(self.active)
-        for position in self.pending:
-            if not self.ready(position) or count >= self.jobs:
-                continue
-            reservation = unit_reservation(self.facets[position])
-            if count > 0 and self.memory > 0 and held + reservation > self.memory:
-                continue
-            chosen.append(position)
-            count += 1
-            held += reservation
-        self.pending = [position for position in self.pending if position not in chosen]
-        self.active.extend(chosen)
+        while self.active_count() < self.jobs:
+            match self.ready.take(self.memory - self.held):
+                None => break
+                Some(position) =>
+                    _ = self.active.insert(position)
+                    self.held += self.reservations[position]
+                    chosen.append(position)
         return chosen
 
     pub def finish(mut self, position: int) -> Result[None, str]:
-        """Move one active position to completed, refusing a completion the schedule did not admit."""
-        if position not in self.active:
+        """Release an active reservation and advance only the completed facet's direct dependents."""
+        if not self.active.remove(position):
             return Err(f"Rust unit scheduler completed inactive position {position}")
-        self.active = [current for current in self.active if current != position]
-        self.completed.add(self.facets[position].key())
+        self.held -= self.reservations[position]
+        self.remaining -= 1
+        for dependent in self.dependents[position]:
+            self.prerequisites[dependent] -= 1
+            if self.prerequisites[dependent] == 0:
+                self.ready.add(dependent, self.reservations[dependent])
         return Ok(None)
 
     pub def done(self) -> bool:
-        """Whether every facet reached the completed partition and no worker remains active."""
-        return len(self.pending) == 0 and len(self.active) == 0
+        """Whether every facet completed."""
+        return self.remaining == 0
 
     pub def stalled(self) -> bool:
-        """Whether pending facets remain but no active or ready facet can advance them."""
-        if len(self.active) > 0 or len(self.pending) == 0:
-            return false
-        for position in self.pending:
-            if self.ready(position):
-                return false
-        return true
+        """Whether unfinished facets have no active or ready prerequisite to advance them."""
+        return not self.done() and self.active.is_empty() and self.ready.empty()
 
     pub def active_count(self) -> int:
         """The number of admitted workers whose terminal completion has not been integrated."""
-        return len(self.active)
-
-    def ready(self, position: int) -> bool:
-        """Whether every local dependency of one pending facet has reached a terminal completion."""
-        for edge in self.facets[position].local:
-            if edge.key() not in self.completed:
-                return false
-        return true
-
-    def held_memory(self) -> int:
-        """Sum the declared reservations of active facets without observing process RSS as policy."""
-        mut total = 0
-        for position in self.active:
-            total += unit_reservation(self.facets[position])
-        return total
+        return int(self.active.len())
 
 
 pub def unit_reservation(facet: LocalFacet) -> int:
