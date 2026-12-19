@@ -7,10 +7,11 @@ use crate::plan::{Callee, CalleeKind, Function, Parameter, Plan, PlanType, Termi
 use incan_driver::invocation_inputs::{InvocationInputs, InvocationScope};
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_mir_plan_native::{
-    AdmittedDefinition, BasicBlock, Local, NATIVE_DEFINITIONS, NativeInterface, admitted_definitions_filename,
-    decode_lowering_event, decode_plan_function_record, decode_plan_module, decode_product,
-    encode_admitted_definitions, encode_lowering_event, encode_native_interface, encode_record_plan,
-    native_interface_filename, source_span,
+    AdmittedDefinition, BasicBlock, Local, LoweringEvent, NATIVE_DEFINITIONS, NativeInterface, PlanFunctionRecord,
+    PlanModuleFunction, PlanModuleValue, admitted_definitions_filename, decode_lowering_event,
+    decode_plan_function_record, decode_plan_module, decode_product, encode_admitted_definitions,
+    encode_lowering_event, encode_native_interface, encode_plan_function_record, encode_plan_module, encode_product,
+    encode_record_plan, native_interface_filename, plan_function_digest, source_span,
 };
 use incan_mir_plan_native::{Constant, Operand, OperandKind, RvalueKind, assign, block, place};
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
@@ -397,40 +398,69 @@ fn native_definitions_give_every_function_an_input_without_an_interface() -> Res
     Ok(())
 }
 
+/// Issue a compact member and scalar witness through the same codecs used by the current producer.
+fn positioned_probe_page(function: &Function) -> Result<Vec<u8>, String> {
+    let binary = encode_product(function, &[], &[], &[])?;
+    let inputs = vec!["probe_run".to_owned()];
+    let requests = Vec::new();
+    let digest = plan_function_digest(&binary, &requests)?;
+    let key = incan_semantics_core::semantic_digest::semantic_digest(&inputs)
+        .map_err(|error| error.to_string())?
+        .trim_start_matches("sha256:")
+        .to_owned();
+    let symbol = "pub::probe::run";
+    let product = encode_plan_function_record(&PlanFunctionRecord {
+        inputs,
+        function: binary,
+        requests,
+        digest,
+    })?;
+    let event = encode_lowering_event(&LoweringEvent {
+        identity: symbol.to_owned(),
+        key: key.clone(),
+        function: function.name.clone(),
+        product,
+        module: "probe".into(),
+        ..LoweringEvent::default()
+    })?;
+    encode_plan_module(&PlanModuleValue {
+        module: "probe".into(),
+        functions: vec![PlanModuleFunction {
+            identity: "checked::probe::run".into(),
+            symbol: symbol.to_owned(),
+            function: function.name.clone(),
+            key,
+            event,
+        }],
+    })
+}
+
 /// Admit selected ordinary and synthetic native functions through one indexed reader with either report form.
 #[test]
 fn compact_members_and_helpers_cover_the_plan_with_both_report_forms() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = include_bytes!("../fixtures/plan_module_selection/70726f6265.incnmodule.positioned");
-    let page = decode_plan_module(bytes)?;
+    let mut plan = plan(&["__incan_probe_helper", "probe_run"]);
+    for function in &mut plan.functions {
+        let function = function.make_mut();
+        function.locals.push(Local {
+            ty: PlanType::Unit,
+            span: function.span.clone(),
+        });
+        function
+            .blocks
+            .push(block(Vec::new(), TerminatorKind::Return, &function.span));
+    }
+    let bytes = positioned_probe_page(&plan.functions[1])?;
+    let page = decode_plan_module(&bytes)?;
     let [member] = page.functions.as_slice() else {
         return Err("the selected probe fixture must hold one function".into());
     };
-    let mut event = decode_lowering_event(&member.event)?;
+    let event = decode_lowering_event(&member.event)?;
     let product = decode_plan_function_record(&event.product)?;
-    event.key = incan_semantics_core::semantic_digest::semantic_digest(&product.inputs)?
-        .trim_start_matches("sha256:")
-        .to_owned();
-    let scalar_event = encode_lowering_event(&event)?;
     assert_eq!(event.identity, member.symbol);
     assert_ne!(member.identity, member.symbol);
     let (function, externals) = decode_product(&product.function, &[])?;
-    let mut plan = plan(&["__incan_probe_helper"]);
-    let helper = plan.functions[0].make_mut();
-    helper.locals.push(Local {
-        ty: PlanType::Unit,
-        span: helper.span.clone(),
-    });
-    helper.blocks.push(BasicBlock {
-        statements: Vec::new(),
-        terminator: Terminator {
-            kind: TerminatorKind::Return,
-            span: helper.span.clone(),
-        },
-        cleanup: false,
-        span: helper.span.clone(),
-    });
-    plan.functions.push(function.into());
-    plan.externals = externals;
+    assert!(externals.is_empty());
+    assert_eq!(function.name, plan.functions[1].name);
     let compact = AdmittedDefinition {
         function: member.function.clone(),
         identity: member.symbol.clone(),
@@ -493,7 +523,7 @@ fn compact_members_and_helpers_cover_the_plan_with_both_report_forms() -> Result
             read(vec![compact.clone()]),
             Err(reason) if reason.contains("repeats compact function")
         ));
-        std::fs::write(report.path().join(format!("{}.event", compact.key)), &scalar_event)?;
+        std::fs::write(report.path().join(format!("{}.event", compact.key)), &member.event)?;
         let legacy = read(Vec::new())?;
         let input = legacy
             .function_input("probe_run")
