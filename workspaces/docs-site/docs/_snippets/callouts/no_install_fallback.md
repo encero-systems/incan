@@ -1,14 +1,6 @@
-!!! note "Contributor source-build fallback"
-    If you are working from a compiler checkout instead of a toolchain install, you can run the repository-built binary directly:
-
-    - from the repository root:
+!!! note "Running from a source checkout"
+    Use an installed toolchain to check or run files in your checkout. Put its `bin` directory on `PATH`. To verify the checkout's standard-library sources, set `INCAN_STDLIB` to the checkout's `loaves/stdlib` directory.
 
     ```bash
-    ./target/release/incan ...
-    ```
-
-    - or via an absolute path (from anywhere):
-
-    ```bash
-    /absolute/path/to/incan run path/to/file.incn
+    incan run path/to/file.incn
     ```
