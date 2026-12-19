@@ -4,7 +4,9 @@ from rust::std::collections import HashMap
 from rust::std::fs import File
 from rust::std::io import BufRead, BufReader, Read
 from rust::std::mem import drop, take
+from rust::std::primitive import u64 as RustU64
 from rust::std::process import ChildStdout, Command, Stdio
+from rust::std::str import FromStr
 from rust::std::string import String as RustString
 from rust::std::vec import Vec
 from std.encoding.hex import hexlify
@@ -299,14 +301,11 @@ def hash_blobs[Rules with SeedSourceRules](
         if len(fields) != 3 or fields[0] != identity or fields[1] != "blob":
             return Err(f"Git did not supply the seed blob for {path}")
         amount = fields[2]
-        if amount == "" or len(amount) > 18:
+        if len(amount) > 18 or amount.startswith("+"):
             return Err(f"Git supplied an invalid seed blob length for {path}")
-        for character in amount:
-            if character not in "0123456789":
-                return Err(f"Git supplied an invalid seed blob length for {path}")
-        size = int(amount)
+        size = RustU64.from_str(amount).map_err((_) => f"Git supplied an invalid seed blob length for {path}")?
         mut data: Vec[u8] = Vec.new()
-        data.resize((size + 1).saturating_resize[usize](), 0u8)
+        data.resize((size + 1u64).saturating_resize[usize](), 0u8)
         reader.read_exact(data.as_mut_slice()).map_err((error) => str(error))?
         if data.pop() != Some(10u8):
             return Err(f"Git did not terminate the seed blob for {path}")
