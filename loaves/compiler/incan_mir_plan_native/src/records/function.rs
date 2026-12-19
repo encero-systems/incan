@@ -1067,7 +1067,7 @@ fn restore_call(
 }
 
 /// Retain direct references, checked instantiations and nominal clones by their owner's product-local ordinal.
-fn store_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredTarget, String> {
+pub(super) fn store_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredTarget, String> {
     Ok(match target {
         CalleeKind::Planned(name) => StoredTarget::Planned(name.clone()),
         CalleeKind::External(path) => StoredTarget::External(store_binding(path)?),
@@ -1140,7 +1140,7 @@ fn store_closure_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result
 }
 
 /// Restore the exact reference kind, selecting its native implementation in this adapter.
-fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<CalleeKind, String> {
+pub(super) fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<CalleeKind, String> {
     Ok(match target {
         StoredTarget::Planned(name) => CalleeKind::Planned(name.clone()),
         StoredTarget::External(identity) => CalleeKind::External(restore_runtime_binding(identity, remap)?),

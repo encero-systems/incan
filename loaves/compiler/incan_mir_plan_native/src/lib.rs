@@ -77,6 +77,7 @@ pub use records::lowering_events::{
     place_admitted_event, placed_admission, projected_definition, read_module_admission, take_lowering_event,
     write_module_placement,
 };
+pub use records::operation_recipe;
 pub use records::plan_function::{
     CHECKED_MEMBER_INSTANCE, LoweringDemands, PlanFunctionRecord, decode_plan_function_record, encode_entry_record,
     encode_lowering_demand, encode_plan_function_record, open_plan_function_record, plan_function_digest,

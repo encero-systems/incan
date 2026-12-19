@@ -1,0 +1,346 @@
+//! Closed native operation instructions owned by a prepared frame.
+
+use std::collections::BTreeSet;
+
+use internal_models_native::namespace_operation_sites::{LexicalSite, OperationAddress, validate_lexical_sites};
+
+use crate::nominal::NominalRemap;
+use crate::positions::WirePositions;
+use crate::wire::{Wire, list, read_list, read_owned_wire, required, wire_fields, write_wire};
+use crate::{Callee, ExternalFunction, PlanType};
+
+use super::schema_operation_recipe::ROOT;
+use super::wire_operation_recipe::RecipePlacement;
+use super::wire_schema::OPERATION_RECIPE_SCHEMA;
+
+/// Encode one bounded root of frame tables in pending order, using the declarations' pre-fold placement.
+pub fn encode_operation_recipe_root(
+    frames: &[FrameOperationRecipes],
+    remap: &mut NominalRemap,
+    externals: &[ExternalFunction],
+) -> Result<Vec<u8>, String> {
+    let mut placement = RecipePlacement {
+        remap,
+        externals,
+        positions: WirePositions::preserve(),
+    };
+    let frames = list(frames, |frame| placement.write_frame(frame))?;
+    write_wire(
+        ROOT,
+        &OPERATION_RECIPE_SCHEMA,
+        Wire::Record(vec![required(b"frames", frames)]),
+    )
+}
+
+/// Admit the owned root bytes against the exact declaration context and refuse malformed operation references.
+pub fn decode_operation_recipe_root(
+    bytes: Vec<u8>,
+    remap: &mut NominalRemap,
+    externals: &[ExternalFunction],
+) -> Result<Vec<FrameOperationRecipes>, String> {
+    let value = read_owned_wire(bytes, ROOT, &OPERATION_RECIPE_SCHEMA)?;
+    let [frames] = wire_fields(&value, 1)? else {
+        return Err("invalid native recipe root".into());
+    };
+    let mut placement = RecipePlacement {
+        remap,
+        externals,
+        positions: WirePositions::preserve(),
+    };
+    let frames = read_list(&frames.value, |frame| placement.read_frame(frame))?;
+    if frames
+        .windows(2)
+        .any(|pair| pair[0].selector.pending >= pair[1].selector.pending)
+    {
+        return Err("unordered or duplicate native recipe owner".into());
+    }
+    Ok(frames)
+}
+
+/// Match a closed recipe frame to its pre-fold declaration and selected checked source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperationFrameSelector {
+    /// Position in the authenticated prepared unit's pending roster.
+    pub pending: usize,
+    /// Selected source position in the same request's source table.
+    pub source: usize,
+    /// Checked declaration address within that source.
+    pub origin: OperationFrameOrigin,
+}
+
+/// A checked frame's declaration role and original position in that role's inventory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationFrameOrigin {
+    /// Ordinary checked callable.
+    Callable(usize),
+    /// Computed static initializer.
+    StaticInitializer(usize),
+    /// Original definition behind a checked decorator.
+    DecoratedOriginal(usize),
+    /// Per-instance decorator computation.
+    DecoratorInitializer(usize),
+    /// Closed specialization whose full identity is paired with the pending roster position.
+    ClosedInstance(usize),
+}
+
+/// One prepared frame's operation table and the effects shared by its declaration and execution.
+#[derive(PartialEq)]
+pub struct FrameOperationRecipes {
+    /// Exact pre-fold owner and selected checked frame.
+    pub selector: OperationFrameSelector,
+    /// Parent-before-child lexical prefixes, local to this frame.
+    pub sites: Vec<LexicalSite>,
+    /// Ordered effects emitted from the frame's own declarations and closed instances.
+    pub effects: Vec<OperationEffect>,
+    /// Operations in checked declaration order.
+    pub operations: Vec<OperationRecipe>,
+}
+
+/// One declaration-issued effect, referred to by frame-local ordinal from its consumers.
+#[derive(PartialEq)]
+pub enum OperationEffect {
+    /// A closed Plan target with its declaration span and any already selected external signature.
+    Target {
+        /// Target and source attribution retained by declaration verification.
+        callee: Callee,
+        /// External slot for a bound runtime call, preserving its exact selected alias.
+        external: Option<usize>,
+    },
+    /// A compiler-issued helper declaration in the frame's closed helper inventory.
+    Helper {
+        /// Original helper position in declaration order.
+        position: usize,
+        /// Root of the evaluator's operations when the helper owns a checked computation.
+        evaluator: Option<internal_models_native::namespace_operation_sites::SiteOrdinal>,
+    },
+    /// An admitted, already scheduled checked instance.
+    Instance(usize),
+}
+
+/// Instructions for reaching one declared operation from its current executable operands.
+#[derive(PartialEq)]
+pub struct OperationRecipe {
+    /// Exact lexical position and input slot used by executable lowering.
+    pub address: OperationAddress,
+    /// Closed action selected at declaration preparation.
+    pub route: OperationRoute,
+    /// Operand instructions in written evaluation order.
+    pub operands: Vec<OperationOperand>,
+    /// Where the operation puts its result.
+    pub result: OperationResult,
+    /// Effect occurrences needed by the operation, in declaration order.
+    pub effects: Vec<usize>,
+}
+
+/// One native selection with a route-specific closed payload.
+#[derive(PartialEq)]
+pub enum OperationRoute {
+    /// Two callbacks in authored order and the constructor that consumes their futures.
+    Race(RaceOperation),
+    /// Compare in the original operand order using a selected comparison family.
+    Compare(ComparisonOperation),
+    /// Collection storage is set by the selected external or inline instruction.
+    Collection(CollectionOperation),
+    /// Execute a selected declaration or a typed dynamic value.
+    Call(CallOperation),
+    /// Render this input using the selected inline, scalar, or native formatter.
+    Format(FormatOperation),
+    /// Inline bookkeeping selected for this checked operation.
+    Inline,
+    /// Emit the declaration-selected refusal at the operation boundary.
+    Refusal(OperationRefusal),
+}
+
+/// Closed native race operation. The common operand and result instructions hold its moves and destination.
+#[derive(PartialEq)]
+pub struct RaceOperation {
+    /// Binding locals in the corresponding checked evaluator.
+    pub bindings: [usize; 2],
+    /// Helper effects supplying the winner callbacks.
+    pub callbacks: [usize; 2],
+    /// Closed constructor target in the same frame's effect inventory.
+    pub constructor: usize,
+}
+
+/// Comparison operator and the closed family that implements it.
+#[derive(PartialEq)]
+pub struct ComparisonOperation {
+    /// Original source comparison operator.
+    pub operator: internal_models_native::namespace_nominal_records::CheckedComparison,
+    /// The selected comparison implementation.
+    pub instruction: ComparisonInstruction,
+}
+
+/// Comparison effects differ in both their input order and storage ownership.
+#[derive(PartialEq)]
+pub enum ComparisonInstruction {
+    /// Primitive scalar comparison.
+    Inline,
+    /// A closed structural comparison on evaluated operands.
+    Native(usize),
+    /// Compare a guarded cell read against the other operand.
+    Guarded {
+        /// Reference to the exact read or comparison target.
+        effect: usize,
+        /// The guarded value is the right authored operand.
+        reversed: bool,
+    },
+}
+
+/// Closed collection operation using an already chosen carrier and native target.
+#[derive(PartialEq)]
+pub struct CollectionOperation {
+    /// Concrete storage carrier of the selected receiver.
+    pub receiver: PlanType,
+    /// Native effect when the selection requires a target.
+    pub effect: Option<usize>,
+}
+
+/// A call to an admitted target or an evaluated callable value.
+#[derive(PartialEq)]
+pub enum CallOperation {
+    /// Target or scheduled instance/helper in the frame's effect inventory.
+    Declared(usize),
+    /// The dynamic operand is evaluated by the executable. Its ABI is already closed.
+    Dynamic {
+        /// Position in the recipe's ordered operand instructions.
+        callee: usize,
+        /// Ordered parameter types followed by the result type.
+        signature: Vec<PlanType>,
+    },
+}
+
+/// Closed formatter instruction for one reached input.
+#[derive(PartialEq)]
+pub enum FormatOperation {
+    /// A literal text segment is appended inline.
+    Text,
+    /// A selected scalar formatter without a separate native target.
+    Scalar {
+        /// Debug formatting uses the checked debug display contract.
+        debug: bool,
+    },
+    /// Render from an admitted runtime or trait formatter target.
+    Native(usize),
+}
+
+/// Structured refusals remain at their original operation and source span.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OperationRefusal {
+    /// The checked operation has an unsupported destination.
+    Destination,
+    /// A selected input cannot be represented in native storage.
+    Operand(usize),
+}
+
+/// One input supplying an operand or previously evaluated value to the operation.
+#[derive(PartialEq)]
+pub struct OperationOperand {
+    /// Origin within the checked statement or earlier recipes.
+    pub source: OperandSource,
+    /// How to acquire its storage.
+    pub access: OperandAccess,
+    /// Concrete type when the access needs an explicit Plan carrier.
+    pub ty: Option<PlanType>,
+}
+
+/// The emitter supplies the current place or expression value identified by this checked input.
+#[derive(PartialEq)]
+pub enum OperandSource {
+    /// Original written argument index.
+    Written(usize),
+    /// The current checked receiver.
+    Receiver,
+    /// A checked local allocated for this frame.
+    Local(usize),
+    /// A default computation in the closed signature's parameter order.
+    Default(usize),
+    /// Result from the given preceding operation's position in this frame.
+    PriorResult(usize),
+}
+
+/// Operand acquisition selected using the declaration's resolved storage and ownership.
+#[derive(PartialEq)]
+pub enum OperandAccess {
+    /// Transfer the value out of its checked storage.
+    Move,
+    /// Copy the value from its unchanged storage.
+    Copy,
+    /// Lend the value read-only.
+    Shared,
+    /// Lend the value exclusively.
+    Exclusive,
+    /// Materialize a value using the closed carrier type.
+    Materialize,
+    /// A checked omission uses the declared default policy.
+    Omitted,
+}
+
+/// Result placement selected before executable lowering creates any native temporary.
+#[derive(PartialEq)]
+pub enum OperationResult {
+    /// The operation supplies no result.
+    None,
+    /// Store into a selected checked local.
+    Local(usize),
+    /// Produce a temporary for a subsequent operation.
+    Temporary(PlanType),
+}
+
+impl FrameOperationRecipes {
+    /// Check addresses, reference kinds and prior-result order before the executable provider sees this frame.
+    pub(super) fn validate(&self) -> Result<(), String> {
+        validate_lexical_sites(&self.sites)?;
+        let mut operations = BTreeSet::new();
+        for (position, operation) in self.operations.iter().enumerate() {
+            if operation.address.site.0 >= self.sites.len() || !operations.insert(operation.address) {
+                return Err("invalid or duplicate native operation address".into());
+            }
+            if operation.effects.iter().any(|&effect| effect >= self.effects.len()) {
+                return Err("native operation names an absent effect".into());
+            }
+            if operation.operands.iter().any(|operand| {
+                matches!(operand.source, OperandSource::PriorResult(prior)
+                    if prior >= position || self.operations[prior].result == OperationResult::None)
+            }) {
+                return Err("native operation names an unavailable result".into());
+            }
+            operation.route.validate(&self.effects, operation.operands.len())?;
+        }
+        for effect in &self.effects {
+            if matches!(effect, OperationEffect::Helper { evaluator: Some(site), .. } if site.0 >= self.sites.len()) {
+                return Err("native recipe helper names an absent evaluator".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl OperationRoute {
+    /// A semantic route can borrow only the effect kinds it is able to execute.
+    fn validate(&self, effects: &[OperationEffect], operands: usize) -> Result<(), String> {
+        let target = |position| matches!(effects.get(position), Some(OperationEffect::Target { .. }));
+        let helper = |position| matches!(effects.get(position), Some(OperationEffect::Helper { .. }));
+        let valid = match self {
+            Self::Race(race) => target(race.constructor) && race.callbacks.into_iter().all(helper),
+            Self::Compare(comparison) => match comparison.instruction {
+                ComparisonInstruction::Inline => true,
+                ComparisonInstruction::Native(effect) | ComparisonInstruction::Guarded { effect, .. } => target(effect),
+            },
+            Self::Collection(collection) => collection.effect.is_none_or(target),
+            Self::Call(CallOperation::Declared(effect)) => *effect < effects.len(),
+            Self::Call(CallOperation::Dynamic { callee, signature }) => *callee < operands && !signature.is_empty(),
+            Self::Format(FormatOperation::Native(effect)) => target(*effect),
+            Self::Format(_) | Self::Inline | Self::Refusal(_) => true,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("native operation has an invalid route reference".into())
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "operation_recipe_tests.rs"]
+mod tests;

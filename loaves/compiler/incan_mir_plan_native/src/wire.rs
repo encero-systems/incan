@@ -1181,7 +1181,20 @@ pub(crate) fn write_wire(key: &[u8], schema: &Schema, value: Wire) -> Result<Vec
 
 /// Authenticate every reachable schema and the sole root selector before interpreting the native payload.
 pub(crate) fn read_wire(encoded: &[u8], key: &[u8], schema: &Schema) -> Result<Wire, String> {
-    let (row, dictionary) = admit_row(encoded, schema, MAX_RECORD_BYTES)?;
+    read_admitted_wire(admit_row(encoded, schema, MAX_RECORD_BYTES)?, key, schema)
+}
+
+/// Admit a bounded root using its owned backing, with no second copy of the encoded extent.
+pub(crate) fn read_owned_wire(encoded: Vec<u8>, key: &[u8], schema: &Schema) -> Result<Wire, String> {
+    read_admitted_wire(admit_owned_row(encoded, schema, MAX_RECORD_BYTES)?, key, schema)
+}
+
+/// Enforce the single-root contract shared by owned and borrowed byte admission.
+fn read_admitted_wire(
+    (row, dictionary): (AdmittedRow, Dictionary),
+    key: &[u8],
+    schema: &Schema,
+) -> Result<Wire, String> {
     if row.records() != 1 || dictionary.entries != schema.len() {
         return Err("native plan wire requires one row and its exact declaration closure".to_owned());
     }
