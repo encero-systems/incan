@@ -1,6 +1,6 @@
 # Oven and Loaves
 
-Oven is the `incan` command line, authored in Incan. It owns project intake, package-feature selection, dependency preparation, execution, formatting requests, graph inspection and toolchain archives.
+One installed program serves two command names. `oven` owns project intake, dependency preparation, execution, and build evidence. `incan` owns diagnostics, formatting, semantic inspection, and toolchain archives. Both names accept `run`, `check`, `test`, and `build`.
 
 ![Oven and Loaves: from a project to its artifacts](oven_and_loaves_flow.svg)
 

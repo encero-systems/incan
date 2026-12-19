@@ -14,6 +14,6 @@ A source unit's project root is the nearest directory at or above the source's p
 
 ## Commands
 
-`run`, `check`, `test` and `describe-unit` require explicit source paths. `build` accepts a source or project directory. `fmt` accepts one or more files or trees.
+Without `PATH`, `run`, `check`, and `build` select the Loaf at or above the current directory. `test` and `fmt` default to the current directory. `oven describe-unit` requires a path. See [CLI path selection](../../tooling/reference/cli_reference.md#usage).
 
 The accepted manifest tables and CLI options are specified in [Project configuration](../../tooling/reference/project_configuration.md) and [CLI reference](../../tooling/reference/cli_reference.md).
