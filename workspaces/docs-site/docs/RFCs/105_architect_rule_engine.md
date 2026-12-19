@@ -45,6 +45,8 @@ The first experiments with an architecture-advice command showed that determinis
 
 Wasteful designs are pressure the existing tools also miss. A program can parse, typecheck and pass its tests while doing the same work many times over. Incan's own 0.6 toolchain carried such designs. A storage collector re-read and re-parsed the same 215 KB manifest once per view for every live reader, about a million line parses per reader. Every reader that ended left a lease file behind, so each collection opened and locked more than ten thousand files to find a few dozen live ones. Installed verification ran a whole-store collection after every phase. Records were decoded whole to read one field, and a key check built one string per character. None of these was caught by a check: each was found by profiling a release step that had become hours slower. Each is a local shape that checked facts can show: a read of durable data inside a loop whose arguments do not depend on the loop, a whole-collection traversal reached once per item, a resource acquired without a release on every exit path. Architect should report those shapes before they reach a profiler.
 
+Correctness defects repeat shapes in the same way. A whole-codebase review of that toolchain found most of its design defects in a handful of them. Lowering declared the helpers a program needs in one walk and created them in another that decided on its own; the two disagreed six times, and three of those disagreements kept whole sets of tests from compiling, Oven's own included. Storage admission dropped every reservation it could not read from its total, so an unreadable record could let a second writer in. A graph export committed its row view before a later step that could still fail. A payload was hashed through one open of its file and copied through another under the first digest. Typed records crossed between the toolchain's own components as JSON, positional fields or hex. Most of this code is Rust. Each shape is visible in checked facts: two selections over one domain whose results must agree, an error arm that produces the absent outcome, a publishing write followed by a fallible step, two acquisitions of one resource.
+
 Without a formal rule engine, each new check risks becoming a one-off command-private or language-private syntax walk with custom parsing, inconsistent output, and ad hoc severity. That path does not scale, especially when the same project can contain authored Incan and Rust. The value is in a shared substrate: one Oven-selected project graph, one bilingual codegraph, one typed query layer, one finding model, one de-duplication path, and many small rules that are easy to review and calibrate.
 
 This feature also matters for agent workflows. Agents can already make broad refactoring suggestions, but those suggestions are often expensive to verify and easy to overfit. `oven architect` should provide deterministic evidence that an agent can use as grounding: exact files, lines, matched domains, shared patterns, call sites, usage counts, and counterexample risks. A model may summarize or prioritize findings, but the core detection should remain inspectable and reproducible.
@@ -294,22 +296,25 @@ Architect should reuse available Clippy information and Rust tooling capabilitie
 
 ### Rule categories
 
-Architecture rules describe design pressure across declarations, modules, domains, language facets, or boundaries. Repeated match dispatch, growing literal domains, registry source-of-truth drift, competing source authorities, cache-key omissions, wrong-layer behavior, cross-language contract drift, disconnected implementations, and operation-boundary pressure belong here.
+Architecture rules describe design pressure across declarations, modules, domains, language facets, or boundaries. Repeated match dispatch, growing literal domains, registry source-of-truth drift, competing source authorities, cache-key omissions, wrong-layer behavior, cross-language contract drift, disconnected implementations, and operation-boundary pressure belong here. So do two sites that select over the same domain on their own when their results must agree, such as a declaration roster and the emission it admits, or a writer's and a reader's field lists; typed values that cross between a project's own owners as untyped carriers; and traversals that skip variants holding the node type they traverse.
 
-Safety rules describe recoverability, fail-fast behavior, partial handling, unchecked assumptions, or public-boundary hazards. A public function that can panic on caller-provided data belongs here.
+Safety rules describe recoverability, fail-fast behavior, partial handling, unchecked assumptions, or public-boundary hazards. A public function that can panic on caller-provided data belongs here. So do errors mapped to an absent or empty outcome, a durable or published change followed by a fallible step that neither undoes nor reports it, inserts that silently replace an earlier entry with the same key, writes to a store's published state that bypass the checks its reader applies, and decisions taken under one acquisition of a resource and acted on under another.
 
 Idiom rules describe opportunities to use a language or standard-library feature more directly. The first stable idiom rules are Incan-specific: Result combinator candidates, iterator adapter candidates, generator/comprehension candidates, and compound assignment candidates. Rust-local style and expression advice remains with Rust tooling unless Architect can add project-wide context that the language linter does not have.
 
-Maintainability rules describe local readability, cleanup, or code-shape pressure. Single-use trivial helpers, repeated literals, unnecessary wrappers, long branch-heavy functions, broad type plumbing, parallel fixture lists, and append-only builders belong here when detected with concrete evidence.
+Maintainability rules describe local readability, cleanup, or code-shape pressure. Single-use trivial helpers, repeated literals, unnecessary wrappers, long branch-heavy functions, broad type plumbing, parallel fixture lists, duplicated function bodies, and append-only builders belong here when detected with concrete evidence.
 
 Efficiency rules describe work that a design repeats or does not need. Examples:
 
 - a read or parse of durable data inside a loop whose selecting arguments do not depend on the loop;
+- the same input read, decoded, hashed or traversed twice within one operation, with no write to it in between;
 - a whole-collection or whole-store traversal reached once per item, phase or test;
-- a whole record decoded where the body uses one field;
+- a deep copy of a collection or nested record made once per item, candidate or cache hit and then only read;
+- a whole record, directory, index, file or keyspace read where the caller uses one field, key, prefix, range or limit of it;
 - a string built per character in a loop;
-- nested scans over two growing collections where a map would serve;
-- a lock, lease, worker or temporary file acquired without a release on every exit path, so that state grows with history rather than with live use.
+- a search by key through one collection once per item of another, or a duplicate check against the list a loop is building, where a map or set built once would serve;
+- facts over a dependency graph recomputed by whole passes until nothing changes, or by a walk that revisits a shared node once per path, where propagation along edges would serve;
+- a lock, lease, worker, child process, thread or temporary file acquired without a release on every exit path, or an entry added to a durable namespace or long-lived collection that nothing reachable removes, so that state grows with history rather than with live use.
 
 An efficiency finding reports the shape and its multiplier in source terms, such as "once per item of `manifest.views`". It does not claim a running time. A supplied profile may raise the finding's priority, as coverage evidence does for risk rules; a missing profile is absent evidence, not proof that the code is cheap.
 
@@ -338,6 +343,8 @@ A peer group is a named set of comparable source owners, such as files, modules,
 Project metadata must be able to represent multiple valid peer groups below one broad role. It must not force a source owner into a single global category merely because its path or name resembles another group.
 
 Peer signatures must expose versioned component facts and their evidence tiers. They may combine compiler-backed declaration kind, parameter and type shape, imports, resolved calls, references, ownership position, body summaries, and source topology. Names and paths may contribute weak context, but the signature must retain the provenance and strength of every fact so a consumer can distinguish checked identity from syntax-only or project-declared context. Unsupported resolution must remain unknown; similarity does not establish semantic equivalence or a forbidden dependency. Authored membership and boundary declarations belong in checked project or declaration metadata selected by the applicable authority. Cached or inferred observations belong in tool state and must not redefine authored intent.
+
+Some rules consume declared intent of this kind: a declaration-and-emission or writer-and-reader pair whose results must agree, a store's validator and its publication route, and the owner that collects retained entries. Where a rule needs such a declaration and the project has none, the rule is disabled for that scope or falls back as its entry says.
 
 An experimental baseline may compare a changed owner with its peer group and report a review candidate only when it explains the comparison: the selected peers, observed differences, relevant source locations, baseline version, and known counterexamples. For example:
 
@@ -395,13 +402,17 @@ Function body summary facts should identify simple shapes such as single-return 
 
 Result-match facts should identify branch-preserving transformations only when the matched expression is known to be a `Result[T, E]` or the syntactic shape is unambiguous enough for an idiom finding with appropriate confidence.
 
-Efficiency rules need loop, effect and resource facts:
+Efficiency and safety rules need loop, effect, resource and agreement facts:
 
-- **Loop context:** call-site facts must record the enclosing loops and which arguments depend on each loop's variables.
-- **Callee summaries:** for each function, conservatively and through calls, whether it reads or writes durable storage, traverses the whole of a collection or store it is given, or decodes a whole record.
-- **Resource pairing:** each acquisition of a lock, lease, worker or temporary file is paired with the releases reachable from it.
+- **Loop context:** call-site facts must record the enclosing loops, which arguments and which receiver depend on each loop's variables, whether the loop appends to a collection that a call in it searches, and whether the loop repeats until a pass changes nothing.
+- **Callee summaries:** for each function, conservatively and through calls, whether it reads or writes durable storage, makes a write visible to other readers at a named path or pointer, traverses or hashes the whole of a collection or store it is given, scans a collection for an element equal to a key, materializes the whole of what it reads, deep-copies its receiver, or turns a declared type into an untyped carrier or back.
+- **Use summaries:** whether a call's result is discarded, only read, or used only through a narrower selection (a field, key, prefix, range or limit), and whether the same reader offers a read for that selection.
+- **Effect order:** within each owner, the order of effect calls and error exits, and whether an error exit undoes an earlier change or reports that it holds.
+- **Resource pairing:** each acquisition of a lock, lease, worker, child process, thread or temporary file, and each insert into a collection or durable namespace that outlives the operation, is paired with the releases or removals reachable from it. Acquisitions carry a resource identity, so that two acquisitions of one file or lock are the same resource, and lock facts name the fields each lock guards.
+- **Agreement facts:** where one site's output decides what another site's products are checked against, or a writer and a reader handle the same record, the facts relate the two sites, derived from data flow and signatures or declared in project metadata (see "Peer context and experimental baselines"). Field-access sets record, per owner, which fields of a record type it writes and which it reads.
+- **Structure facts:** result-match facts record which error variants an arm or combinator discards and what it produces in their place; declarations give type containment (which variants and fields contain a node type); traversals record which bound fields each arm visits; function body summaries carry a body digest normalized for local names and layout.
 
-A summary that cannot be established stays unknown, and the rule is disabled for that owner rather than guessing.
+A summary that cannot be established stays unknown, and the rule is disabled for that owner rather than guessing. These facts are required from the Rust frontend as well as from Incan's. Much of the code these rules target is Rust, and a Rust owner without them is reported as missing coverage for those rules, not as clean.
 
 Risk rules may consume optional process facts such as git churn, ownership, co-change, coverage reports, and decision records when available. Missing optional inputs must be represented as absent evidence, not as zero risk.
 
@@ -433,7 +444,7 @@ Rules should downrank, lower confidence, or route known low-action cases to expl
 
 `arch.repeated_match_dispatch` reports repeated match expressions that dispatch over the same domain and share multiple explicit arms. The rule should report overlap counts and wildcard/default context.
 
-`safety.fail_fast_boundary_call` reports `unwrap`, `expect`, `panic`, `todo`, and `unreachable` inside public or internal boundaries. Public API boundaries should generally be P1. Internal boundaries should generally be P2 unless evidence shows trusted constants or invariant setup.
+`safety.fail_fast_boundary_call` reports `unwrap`, `expect`, `panic`, `todo`, and `unreachable` inside public or internal boundaries. Public API boundaries should generally be P1. Internal boundaries should generally be P2 unless evidence shows trusted constants or invariant setup. A fail-fast call inside a failure handler, such as a panic hook, a drop or an error exit, should generally be P1 whatever its visibility.
 
 `idiom.result_combinator_candidate` reports mechanically recognizable `map_err`, `and_then`, `or_else`, `inspect`, and `inspect_err` shapes. RFC 127's `manual_result_map` catalog entry owns the `map` shape, which must not be emitted under both identities.
 
@@ -449,17 +460,45 @@ RFC 127's `comprehension_over_loop` catalog entry reports append-only list build
 
 `arch.cross_facet_contract_drift` reports an authored Incan/Rust boundary whose independently maintained declarations or registry entries disagree with the checked interop or public-contract relationship. Generated projections are explicitly excluded from peer comparison.
 
+`arch.independent_parallel_selection` reports two sites that each select over the same checked domain when their results must agree: one produces a roster, table, field list or layout, and the other's products are checked against it, looked up in it, or round-trip through it. The finding names the labels or fields one side handles and the other does not, and where the two meet. It requires a derived or declared agreement fact; without one, `arch.repeated_match_dispatch` still applies.
+
+`arch.untyped_internal_boundary` reports a value of a declared record or error type that crosses between two owners of the same selected project as an untyped carrier, such as a JSON tree, delimited text, positional fields, hex or a string error, and is decoded or matched back on the other side. A format another program reads, and an entry point that only renders errors for people, are counterexamples.
+
+`arch.incomplete_traversal` reports a recursive traversal over a syntax or IR node domain that skips a variant, or a field of a handled variant, that contains the traversed node type. A traversal whose scope is declared partial is a counterexample; priority rises when another traversal of the same domain visits the field.
+
+`safety.error_mapped_to_absence` reports a fallible result whose error cases are all turned into the outcome that means absent, empty, default or false, when the error type distinguishes absence from other failures, and a cap whose exhaustion returns the same value as a proven negative. Priority rises when the outcome decides an admission, verification or refusal. Best-effort probes and optional caches are counterexamples.
+
+`safety.effect_before_fallible_step` reports a durable or published change, such as a commit, a rename into place, a truncation or an advanced pointer, followed by a fallible step whose error exit neither undoes the change nor reports that it holds. Writes to a staging area that nothing reads until a later publication are counterexamples.
+
+`safety.silent_overwrite_on_insert` reports an insert into a map or set keyed by a value from its input, inside a loop or collect over that input, when the replaced value is discarded, no duplicate check precedes it, and the keys are not proven unique. Intended last-wins semantics need a suppression with a reason.
+
+`safety.publication_skips_owner_checks` reports a write to a store's published state, such as its current pointer, manifest or root, on a path that does not pass through the validation its reader applies or the publication route the project declares. It requires the declared validator or route.
+
+`safety.check_then_reacquire` reports a decision taken under one acquisition of a resource, such as an open file or a lock guard, and acted on under a second acquisition of the same resource with no recheck between them. A double-checked lookup that repeats the check is a counterexample.
+
+`maintainability.duplicated_body` reports authored functions whose bodies are identical after normalizing local names, comments and layout, or differ only in literals, so that a fix to one leaves the other behind. Bodies below a minimum size, and copies kept apart on purpose across a dependency boundary, are counterexamples.
+
 `maintainability.unreachable_public_surface` reports a public declaration with no production reachability when the selected project graph is complete enough to support that claim. Unresolved Rust dynamic dispatch must remain affected or unknown according to RFC 106's lower-bound reachability rule; absence of a statically resolved caller is not sufficient by itself.
 
 `efficiency.loop_invariant_read` reports a call that reads or parses durable data inside a loop when the arguments that select the data do not depend on the loop. The finding names the loop as the multiplier. A read that must observe another writer's changes between iterations is a counterexample.
 
+`efficiency.repeated_read_in_operation` reports two calls within one operation that read, decode, hash or wholly traverse the same input, with arguments that resolve to the same values and no write to that input between them. A read-back that verifies a write is a counterexample, because the write sits between the reads.
+
 `efficiency.per_item_whole_traversal` reports a traversal of a whole collection or store that is reached once per item, phase or test of an enclosing loop or sequence.
 
-`efficiency.whole_decode_for_field` reports a full record decode whose result is used only for fields that a field-level read of the same record type provides.
+`efficiency.per_item_whole_copy` reports a deep copy of a collection or nested record reached once per item, candidate or cache hit when the copy is only read or only partly used. Copies of shared handles do not count. A trial copy that each candidate changes and discards points to a scoped change record instead.
+
+`efficiency.nested_linear_search` reports a search by key through one collection inside a loop over another, or a duplicate check against the list the loop is building, where a map or set built once over the keys would answer the same question. The finding names both collections. Searches that are not plain key equality, and collections with a declared small bound, are counterexamples.
+
+`efficiency.whole_read_for_selection` reports a read that materializes a whole record, directory, index, file or keyspace when the caller uses only some fields, one key, a prefix, a range or a limit of it, and the same reader offers a read for that selection. A whole read shared by several consumers, or one that an integrity check needs, is a counterexample.
+
+`efficiency.repropagation_without_worklist` reports facts over a dependency graph that a loop recomputes by whole passes until nothing changes, or that a recursive walk recomputes once per path because it keeps no record of finished nodes. A walk whose result depends on the path, such as cycle detection on the current path, is a counterexample.
 
 `efficiency.per_character_string` reports a loop over a string's characters that builds or compares a one-character string at each step where a byte- or code-point-level operation exists.
 
-`efficiency.unreleased_resource` reports a lock, lease, worker or temporary file that an operation acquires without a release on every exit path.
+`efficiency.unreleased_resource` reports a lock, lease, worker, child process, thread or temporary file that an operation acquires without a release on every exit path.
+
+`efficiency.unbounded_retention` reports an entry that an operation adds, under a per-run, per-request, per-path or per-key identity, to a durable namespace or to a collection that outlives the operation, when nothing reachable removes entries of that kind. Records kept by design, such as an audit log or a store with a declared collector, are counterexamples.
 
 `risk.untested_hotspot` reports files, modules, declarations, or architecture findings with high change frequency and weak test or coverage evidence when those process facts are available. The rule must expose the contributing churn and coverage facts rather than only a score.
 
@@ -495,6 +534,8 @@ Some maintainability findings are subjective. A helper that looks unnecessary ma
 
 Efficiency rules see shapes, not sizes. A loop-invariant read over three items costs nothing measurable, while the same shape over a thousand views cost a release hours. Rules report the multiplier in source terms and leave priority to evidence such as declared collection bounds or a supplied profile, rather than marking every repeated call urgent.
 
+Several safety rules see a shape whose intent the code does not state: a last-wins insert, a probe for which any failure means absence, a copy kept apart across a dependency boundary. They rely on uniqueness, ownership and decision-flow evidence, raise priority only where the outcome reaches an admission, verification or publication decision, and leave the rest to suppressions with reasons.
+
 Project-wide scanning may be slower than entry-point scanning, especially for mixed Loaves whose Rust facts require compiler-grade inspection. The implementation should reuse Oven and codegraph identities where possible and leave room for caching, but correctness and evidence take priority over premature optimization.
 
 ## Implementation architecture
@@ -503,7 +544,7 @@ This section is non-normative.
 
 The recommended internal shape is a layered pipeline: direct-source or Oven project selection, Incan and Rust semantic fact extraction into the shared RFC 106 graph, provenance-preserving typed fact views, query indexes, project peer context and boundary metadata, independent rule modules, finding normalization, de-duplication, profile filtering, and text/JSON rendering.
 
-Oven should supply project selection and operational authority, not semantic interpretation. The Incan and Rust frontend infrastructure should produce source facts through the codegraph layer. Architect should own neither parsing, typechecking, Rust project reconstruction, nor Loaf resolution. Architect rules should operate over typed views such as declarations, cross-language identities, reachability, match dispatch sites, call sites, references, assignment/update candidates, usage counts, loop-builder shapes, result-match shapes, loop contexts, effect summaries, and resource lifetimes.
+Oven should supply project selection and operational authority, not semantic interpretation. The Incan and Rust frontend infrastructure should produce source facts through the codegraph layer. Architect should own neither parsing, typechecking, Rust project reconstruction, nor Loaf resolution. Architect rules should operate over typed views such as declarations, cross-language identities, reachability, match dispatch sites, call sites, references, assignment/update candidates, usage counts, loop-builder shapes, result-match shapes, loop contexts, effect summaries, use summaries, effect order, resource lifetimes, agreement and field-access facts, type containment, and normalized body digests.
 
 The rule engine should provide a small metadata contract for rule authors. A rule should declare its code, category, default priority, confidence, profiles, applicability, supported languages or capabilities, required facts, accepted source roles, and explanation. A rule should receive a query context and emit findings. Project peer context is separate from rule metadata: it describes locally meaningful comparable scopes and declared boundary intent, and must preserve whether each claim is declared, derived, or experimental.
 
@@ -517,8 +558,8 @@ Experimental peer-baseline analysis is a consumer of the same fact and query lay
 
 - **Oven project model**: Inside a Loaf, Architect must consume Oven's selected workspace members, authored source facets, dependencies, generated inputs, source roles, and graph authority without becoming a second resolver.
 - **Incan parser / AST**: No new user syntax is required, but Incan source traversal must expose enough body shapes for codegraph facts.
-- **Incan typechecker / Symbol resolution**: Rules may need checked public API metadata, resolved imports, type facts for `Result` shapes, symbol usage information, and the loop, effect and resource facts that efficiency rules require.
-- **Rust inspection / compiler facts**: Rust-only and mixed Loaves require declaration, reference, call, visibility, reachability, public-contract, and provenance facts in the same RFC 106 identities and relationships used for Incan. Dynamic Rust reachability must retain RFC 106's lower-bound semantics.
+- **Incan typechecker / Symbol resolution**: Rules may need checked public API metadata, resolved imports, type facts for `Result` shapes, symbol usage information, and the loop, effect, resource and agreement facts that efficiency and safety rules require.
+- **Rust inspection / compiler facts**: Rust-only and mixed Loaves require declaration, reference, call, visibility, reachability, public-contract, and provenance facts in the same RFC 106 identities and relationships used for Incan. Dynamic Rust reachability must retain RFC 106's lower-bound semantics. Rust owners also need the loop, effect, resource and body summaries that efficiency and safety rules require.
 - **IR Lowering**: No required impact.
 - **Emission**: No required impact.
 - **Stdlib / Runtime (`loaves/stdlib/`)**: No required runtime impact, though stdlib feature surfaces such as Result combinators and iterator adapters inform idiom rules.
