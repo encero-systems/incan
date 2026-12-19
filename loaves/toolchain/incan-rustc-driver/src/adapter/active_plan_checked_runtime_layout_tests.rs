@@ -120,6 +120,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             RecipeOmission::GuardedNone,
             RecipeOmission::ValueCall,
             RecipeOmission::RustCall,
+            RecipeOmission::SourceCall,
             RecipeOmission::GenericCallback,
         ],
     )
@@ -175,6 +176,7 @@ enum RecipeOmission {
     GuardedNone,
     ValueCall,
     RustCall,
+    SourceCall,
     GenericCallback,
 }
 
@@ -199,6 +201,7 @@ impl RecipeOmission {
             Self::GuardedNone => "guarded_none_check",
             Self::ValueCall => "invoke_bound_callable",
             Self::RustCall => "call_declared_rust",
+            Self::SourceCall => "sum_nested",
             Self::GenericCallback => "invoke_layout_check",
         }
     }
@@ -234,7 +237,10 @@ impl RecipeOmission {
                     Self::GenericCallback,
                     OperationRoute::Call(CallOperation::Dynamic { .. })
                 )
-                | (Self::RustCall, OperationRoute::Call(CallOperation::Declared(_)))
+                | (
+                    Self::RustCall | Self::SourceCall,
+                    OperationRoute::Call(CallOperation::Declared(_))
+                )
                 | (Self::ClosureBinding, OperationRoute::Closure(_))
                 | (Self::ClosureScalar, OperationRoute::Format(FormatOperation::Native(_)))
                 | (

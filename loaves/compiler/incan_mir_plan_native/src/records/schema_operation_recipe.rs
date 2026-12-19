@@ -305,6 +305,8 @@ pub(super) static ACCESS: Shape = Shape {
         variant(b"share_", "Shared", &[]),
         variant(b"exclus", "Exclusive", &[]),
         variant(b"materl", "Materialize", &[]),
+        variant(b"owninp", "OwnedInput", &[]),
+        variant(b"infsrd", "InferredShared", &[]),
         variant(b"omit__", "Omitted", &[]),
     ]),
 };

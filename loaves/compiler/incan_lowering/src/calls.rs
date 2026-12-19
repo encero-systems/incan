@@ -31,7 +31,7 @@ use crate::type_parameters::substitute;
 use crate::unions::require_native_union_signature;
 
 #[path = "declared_named_call.rs"]
-mod declared_call;
+pub(crate) mod declared_call;
 
 /// Normalize checked primitive adapters before the existing dispatcher consumes the complete call record.
 pub fn lower_call(

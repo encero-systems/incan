@@ -464,6 +464,10 @@ pub enum OperandAccess {
     Exclusive,
     /// Materialize a value using the closed carrier type.
     Materialize,
+    /// Honor the source's explicit owned-input contract, including its checked Copy case.
+    OwnedInput,
+    /// Lend a stored or freshly prepared carrier using the inferred sharing contract.
+    InferredShared,
     /// A checked omission uses the declared default policy.
     Omitted,
 }

@@ -68,6 +68,21 @@ pub struct CheckedFutureSite {
 }
 
 impl NativeCallFacts {
+    /// Identify an ordinary synchronous source-call candidate before considering its selected declaration.
+    pub fn uses_positioned_source_abi(&self) -> bool {
+        self.target.kind == SemanticSourceTargetKind::Function
+            && matches!(
+                self.target.origin,
+                SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
+            )
+            && self.arguments.is_empty()
+            && self.receiver.is_none()
+            && self.trait_arguments.is_none()
+            && self.future_site.is_none()
+            && !self.native_constructor
+            && self.defaults.is_empty()
+    }
+
     /// Identify an exact named Rust call rather than a method receiver, constructor or future recipe.
     pub fn uses_positioned_rust_abi(&self) -> bool {
         self.target.kind == SemanticSourceTargetKind::RustItem

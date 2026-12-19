@@ -4,7 +4,7 @@ use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, CallableTarget, Callee, MethodTarget, Operand, Place,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
-use internal_models_native::namespace_nominal_records::{CheckedTextInput, NativeCallFacts, is_stored_reconstruction};
+use internal_models_native::namespace_nominal_records::{NativeCallFacts, is_stored_reconstruction};
 
 use super::whole_slot;
 
@@ -104,6 +104,8 @@ pub(crate) fn native_call(
     };
     let defaults = selected_ordinary_defaults(callee, target);
     if matches!(target.origin, SymbolOrigin::Module(_))
+        && !matches!(callee, Callee::Function(CallableTarget::Named(call))
+            if fixed_source_arguments(call, args))
         && operands.is_empty()
         && arguments.is_empty()
         && defaults.is_empty()
@@ -150,15 +152,18 @@ fn checked_bound_operands(
                 || !call.type_args.is_empty()
                 || !associated_owner_arguments(call).is_empty()
                 || call.direct_call_id.is_none();
+            if fixed_source_arguments(call, args) {
+                return Some(crate::frame_native_operands::checked_positional_source_operands(
+                    body,
+                    &call.binding,
+                    args,
+                    needs_literal_selection,
+                ));
+            }
             crate::frame_native_operands::checked_native_operands(body, &call.binding, args)
                 .into_iter()
                 .filter(|input| {
-                    needs_literal_selection
-                        || matches!(input.value, CheckedTextInput::Local { .. })
-                        || matches!(
-                            input.access,
-                            internal_models_native::namespace_nominal_records::CheckedOperandAccess::BytesLiteral { .. }
-                        )
+                    needs_literal_selection || crate::frame_native_operands::source_operand_needs_facts(input)
                 })
                 .collect()
         }
@@ -199,6 +204,22 @@ pub(crate) fn fixed_written_arguments(
                     .binding
                     .slot_arguments()
                     .is_some_and(|slots| slots.len() == args.len()))
+}
+
+/// Authenticate the fixed free-function binding represented by the checked source call projection.
+pub(crate) fn fixed_source_arguments(
+    call: &incan_semantics_core::body_ir::NamedCallableTarget,
+    args: &[ArgumentElement],
+) -> bool {
+    call.canonical.as_ref().is_some_and(|identity| {
+        identity.kind == SemanticSourceTargetKind::Function
+            && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+    }) && call.builtin.is_none()
+        && call.receiver_type.is_none()
+        && call.trait_arguments.is_none()
+        && call.type_args.is_empty()
+        && call.binding.slot_arguments().is_some()
+        && fixed_written_arguments(call, args)
 }
 
 /// Retain source omissions in declaration parameter order, including a method's separate receiver slot.

@@ -29,16 +29,34 @@ pub(crate) fn checked_native_operands(
     binding: &ArgumentBinding,
     arguments: &[ArgumentElement],
 ) -> Vec<NativeOperandFacts> {
-    collect_native_operands(body, binding, arguments, false)
+    collect_native_operands(body, binding, arguments, false, |_| true)
 }
 
-/// Keep every written argument position for a direct, fixed metadata call.
+/// Keep every written argument position for a fixed native call, including an operand with no separate work.
 pub(crate) fn checked_positional_native_operands(
     body: &Body,
     binding: &ArgumentBinding,
     arguments: &[ArgumentElement],
 ) -> Vec<NativeOperandFacts> {
-    collect_native_operands(body, binding, arguments, true)
+    collect_native_operands(body, binding, arguments, true, |_| true)
+}
+
+/// Keep all source binding slots and preserve the existing omission of unevaluated literal facts.
+pub(crate) fn checked_positional_source_operands(
+    body: &Body,
+    binding: &ArgumentBinding,
+    arguments: &[ArgumentElement],
+    keep_literal: bool,
+) -> Vec<NativeOperandFacts> {
+    collect_native_operands(body, binding, arguments, true, |input| {
+        keep_literal || source_operand_needs_facts(input)
+    })
+}
+
+/// An already evaluated source literal has no independent text fact to declare.
+pub(crate) fn source_operand_needs_facts(input: &NativeOperandFacts) -> bool {
+    matches!(input.value, CheckedTextInput::Local { .. })
+        || matches!(input.access, CheckedOperandAccess::BytesLiteral { .. })
 }
 
 /// Project the checked operand facts and, when needed, the binding of an input that has no separate boundary work.
@@ -47,6 +65,7 @@ fn collect_native_operands(
     binding: &ArgumentBinding,
     arguments: &[ArgumentElement],
     retain_inert: bool,
+    keep: impl Fn(&NativeOperandFacts) -> bool,
 ) -> Vec<NativeOperandFacts> {
     let bindings = binding.slot_arguments();
     arguments
@@ -57,16 +76,18 @@ fn collect_native_operands(
                 Some(slots) => slots.get(index)?.slot,
                 None => index,
             };
-            checked_body_operand(body, parameter, argument.as_one()?).or_else(|| {
-                retain_inert.then(|| NativeOperandFacts {
-                    parameter,
-                    value: CheckedTextInput::Other,
-                    fields: Vec::new(),
-                    access: CheckedOperandAccess::Direct,
-                    indexed_field: Vec::new(),
-                    payload_steps: Vec::new(),
+            checked_body_operand(body, parameter, argument.as_one()?)
+                .filter(&keep)
+                .or_else(|| {
+                    retain_inert.then(|| NativeOperandFacts {
+                        parameter,
+                        value: CheckedTextInput::Other,
+                        fields: Vec::new(),
+                        access: CheckedOperandAccess::Direct,
+                        indexed_field: Vec::new(),
+                        payload_steps: Vec::new(),
+                    })
                 })
-            })
         })
         .collect()
 }

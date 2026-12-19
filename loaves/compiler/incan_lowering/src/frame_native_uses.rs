@@ -682,6 +682,7 @@ impl FrameSelection<'_> {
             dependencies.operations.default_parent(position, lexical)
         };
         let address = if input.facts().uses_positioned_rust_abi()
+            || input.facts().uses_positioned_source_abi()
             || crate::frame_source_operands::is_declared_value_call(self.body, input.facts())
         {
             dependencies.operations.fact_address(
@@ -779,7 +780,8 @@ impl FrameSelection<'_> {
                 self.declare_source_future(call, target, (&arguments, &[]), intrinsics, native_owner, &span)?;
             dependencies.guarded_helpers.extend(constructor);
         }
-        if (!call.operands.is_empty()
+        if (call.uses_positioned_source_abi()
+            || !call.operands.is_empty()
             || !call.arguments.is_empty()
                 && matches!(
                     call.target.kind,
@@ -796,6 +798,7 @@ impl FrameSelection<'_> {
                 &mut dependencies.stored_items,
                 &mut dependencies.required_callables,
                 (facts, dependencies.forwarded_defaults, default_bindings),
+                address.map(|address| (&mut dependencies.operations, address)),
             )?
         {
             return Ok(());

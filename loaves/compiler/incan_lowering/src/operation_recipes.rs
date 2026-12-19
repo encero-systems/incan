@@ -505,7 +505,11 @@ impl OperationClosure {
             },
             ty: None,
         };
-        let operands = written_call_operands(call, inputs.len(), Some(callee), |_| None)?;
+        let arguments = call
+            .operands
+            .iter()
+            .map(|input| (input.parameter, OperandAccess::Materialize, None));
+        let operands = written_call_operands(inputs.len(), Some(callee), arguments)?;
         self.table.operations.push(OperationRecipe {
             address,
             route: OperationRoute::Call(CallOperation::Dynamic {
@@ -527,15 +531,64 @@ impl OperationClosure {
         external: &incan_mir_plan_native::ExternalFunction,
     ) -> Result<(), String> {
         use incan_mir_plan_native::operation_recipe::CallOperation;
-        let operands = written_call_operands(call, external.parameters.len(), None, |position| {
-            external.parameters.get(position).cloned()
-        })?;
+        let arguments = call.operands.iter().map(|input| {
+            (
+                input.parameter,
+                OperandAccess::Materialize,
+                external.parameters.get(input.parameter).cloned(),
+            )
+        });
+        let operands = written_call_operands(external.parameters.len(), None, arguments)?;
         let effect = self.external_effect(external);
         self.table.operations.push(OperationRecipe {
             address,
             route: OperationRoute::Call(CallOperation::Declared(effect)),
             operands,
             result: OperationResult::Temporary(external.return_type.clone()),
+        });
+        Ok(())
+    }
+
+    /// Retain the selected source ABI in its bound slots after preparing the same written inputs.
+    pub(crate) fn source_call(
+        &mut self,
+        address: OperationAddress,
+        call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
+        name: String,
+        parameters: Vec<(incan_mir_plan_native::PlanType, incan_semantics_core::IncanInputAccess)>,
+        result: incan_mir_plan_native::PlanType,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::CallOperation;
+        use incan_mir_plan_native::{Callee, CalleeKind};
+        use incan_semantics_core::IncanInputAccess;
+
+        let count = parameters.len();
+        let arguments = call.operands.iter().zip(parameters).map(|(input, (ty, access))| {
+            let access = match access {
+                IncanInputAccess::Inferred => OperandAccess::Materialize,
+                IncanInputAccess::Shared => OperandAccess::Shared,
+                IncanInputAccess::Exclusive => OperandAccess::Exclusive,
+                IncanInputAccess::Owned => OperandAccess::OwnedInput,
+                IncanInputAccess::InferredShared => OperandAccess::InferredShared,
+            };
+            (input.parameter, access, Some(ty))
+        });
+        let operands = written_call_operands(count, None, arguments)?;
+        let effect = self.table.effects.len();
+        self.table.effects.push(OperationEffect::Target {
+            callee: Callee {
+                kind: CalleeKind::Planned(name),
+                span: span.clone(),
+            },
+            external: None,
+            declaration: None,
+        });
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Call(CallOperation::Declared(effect)),
+            operands,
+            result: OperationResult::Temporary(result),
         });
         Ok(())
     }
@@ -937,12 +990,11 @@ fn format_text(address: OperationAddress) -> OperationRecipe {
 
 /// Place checked written positions in the ABI slots without changing the order of the source operands.
 fn written_call_operands(
-    call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
     count: usize,
     receiver: Option<OperationOperand>,
-    carrier: impl Fn(usize) -> Option<incan_mir_plan_native::PlanType>,
+    inputs: impl ExactSizeIterator<Item = (usize, OperandAccess, Option<incan_mir_plan_native::PlanType>)>,
 ) -> Result<Vec<OperationOperand>, String> {
-    if call.operands.len() != count {
+    if inputs.len() != count {
         return Err("checked callable has an incomplete written parameter binding".into());
     }
     let offset = usize::from(receiver.is_some());
@@ -951,15 +1003,15 @@ fn written_call_operands(
         .into_iter()
         .chain(std::iter::repeat_with(|| None).take(count))
         .collect::<Vec<_>>();
-    for (written, bound) in call.operands.iter().enumerate() {
+    for (written, (bound, access, ty)) in inputs.enumerate() {
         let argument = arguments
-            .get_mut(bound.parameter + offset)
+            .get_mut(bound + offset)
             .ok_or("checked callable has an invalid bound slot")?;
         if argument
             .replace(OperationOperand {
                 source: OperandSource::Written(written),
-                access: OperandAccess::Materialize,
-                ty: carrier(bound.parameter),
+                access,
+                ty,
             })
             .is_some()
         {

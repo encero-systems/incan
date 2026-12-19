@@ -312,6 +312,8 @@ impl RecipePlacement<'_> {
             OperandAccess::Shared => b"share_",
             OperandAccess::Exclusive => b"exclus",
             OperandAccess::Materialize => b"materl",
+            OperandAccess::OwnedInput => b"owninp",
+            OperandAccess::InferredShared => b"infsrd",
             OperandAccess::Omitted => b"omit__",
         };
         Ok(Wire::Tuple(vec![
@@ -340,6 +342,8 @@ impl RecipePlacement<'_> {
             (b"share_", []) => OperandAccess::Shared,
             (b"exclus", []) => OperandAccess::Exclusive,
             (b"materl", []) => OperandAccess::Materialize,
+            (b"owninp", []) => OperandAccess::OwnedInput,
+            (b"infsrd", []) => OperandAccess::InferredShared,
             (b"omit__", []) => OperandAccess::Omitted,
             _ => return Err("invalid native recipe operand access".into()),
         };

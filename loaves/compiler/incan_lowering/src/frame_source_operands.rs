@@ -12,6 +12,7 @@ use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameDemandFacts, NativeCallFacts,
     NativeOperandFacts,
 };
+use internal_models_native::namespace_operation_sites::OperationAddress;
 
 use crate::call_arguments::declare_call_parameter_type;
 use crate::callable_item_declarations::StoredItemUses;
@@ -553,6 +554,7 @@ pub(crate) fn declare_source_operands(
         &[crate::generic_callable_defaults::GenericCallableDefault],
         Option<Vec<IncanType>>,
     ),
+    operation: Option<(&mut crate::operation_recipes::OperationClosure, OperationAddress)>,
 ) -> Result<bool, String> {
     let Some(position) = frame.program.body_indices.unique(&call.target) else {
         return Ok(false);
@@ -602,6 +604,22 @@ pub(crate) fn declare_source_operands(
             });
         }
     } else if call.arguments.is_empty() {
+        let positioned = if let Some(operation) = operation
+            && call.uses_positioned_source_abi()
+            && !callee.is_async
+            && !frame.program.constructors.open_callees.contains_key(&call.target)
+            && !frame.program.recorded.is_generator(callee)?
+            && call.operands.len() == callee.params.len()
+        {
+            Some(operation)
+        } else {
+            None
+        };
+        let mut parameters = if positioned.is_some() {
+            Vec::with_capacity(callee.params.len())
+        } else {
+            Vec::new()
+        };
         for input in &call.operands {
             let parameter = callee
                 .params
@@ -627,6 +645,29 @@ pub(crate) fn declare_source_operands(
                 span,
                 externals,
                 effects,
+            )?;
+            if positioned.is_some() {
+                parameters.push((ty, parameter.input_access));
+            }
+        }
+        if let Some((operations, address)) = positioned {
+            let result = native_source_type(
+                &frame.program.constructors,
+                &frame.program.nominals,
+                &frame.program.enums,
+                frame.unions,
+                &callee.return_type,
+                intrinsics,
+                frame.file,
+            )?;
+            let result = crate::closures::return_representation(callee, result)?;
+            operations.source_call(
+                address,
+                call,
+                crate::classes::function_name(frame.module, callee),
+                parameters,
+                result,
+                span,
             )?;
         }
     }

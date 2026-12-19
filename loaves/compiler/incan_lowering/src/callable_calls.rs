@@ -444,6 +444,24 @@ fn lower_local_call(
             }
         }
     }
+    if builder.operation_cursor.is_some()
+        && !body.is_async
+        && !frame.is_generator(&builder.program.recorded)?
+        && crate::nominal_frames::fixed_source_arguments(target, arguments)
+    {
+        let claim =
+            builder.require_operation(internal_models_native::namespace_operation_sites::OperationInput::Callee)?;
+        return crate::calls::declared_call::lower_source(
+            module,
+            builder,
+            &claim,
+            frame,
+            target,
+            arguments,
+            destination,
+            span,
+        );
+    }
     let operands = ordered_arguments(module, builder, &target.binding, arguments, frame, span)?;
     if body.is_async {
         let Some(place) = destination else {
