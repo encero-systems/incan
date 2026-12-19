@@ -17,7 +17,7 @@ use crate::library_declaration_rows::archive::DeclarationIdentities;
 pub(super) fn encode_transport(
     mut ordered: Vec<(String, RecordFamily, Vec<u8>)>,
     shared: Option<&mut SignatureExtentWriter>,
-) -> Result<(Vec<u8>, String), String> {
+) -> Result<(Vec<u8>, String, bool), String> {
     let mut typed_install = false;
     let mut typed_contract = false;
     for (key, family, value) in &ordered {
@@ -120,7 +120,7 @@ pub(super) fn encode_transport(
     let directory_digest = format!("{:x}", Sha256::digest(&index));
     output.extend(index);
     output.extend_from_slice(&length.to_le_bytes());
-    Ok((output, directory_digest))
+    Ok((output, directory_digest, !extents.is_empty()))
 }
 
 /// A census declaration's admitted row and the exact cell needed by signature transport.

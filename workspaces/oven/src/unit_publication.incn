@@ -358,6 +358,18 @@ pub def admit_payload(path: Path) -> Result[None, str]:
     return publish_record(record_path(path), path, identity, expected, before, source_provenance(document)?, recorded_refusal(document)?, recorded_facts(document)?)
 
 
+pub def restate_packed_payload(path: Path, payload: str) -> Result[None, str]:
+    """Restate only a private packing stage's physical digest and preserve its original producer evidence."""
+    destination = record_path(path)
+    document = read_json(destination)?
+    if required_text(document, "schema")? != PUBLICATION_SCHEMA:
+        return Err(f"{destination.0}: unsupported unit publication record")
+    mut fields = json_result(document.expect_object())?
+    fields["payload"] = JsonValue.string(payload)
+    fields["observation"] = JsonValue.string("")
+    return publish(destination, json_text(JsonValue.object(fields))?)
+
+
 pub def record_path(path: Path) -> Path:
     """Keep the producer record with its artifact, outside Apple's directory of debugger images."""
     dwarf = path.parent()

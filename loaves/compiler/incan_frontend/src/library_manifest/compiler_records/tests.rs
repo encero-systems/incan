@@ -381,6 +381,56 @@ fn equal_manifests_give_equal_records_and_digests() -> Result<(), String> {
     );
     check_shared_archive_schema().map_err(|error| error.to_string())?;
     check_shared_archive_identities().map_err(|error| error.to_string())?;
+    check_typed_signature_transport().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// A packed directory requires its admitted atlas locator and retains the original logical declaration bytes.
+fn check_typed_signature_transport() -> Result<(), Box<dyn std::error::Error>> {
+    use internal_models_native::library_fact_archive::encode_shared;
+    use internal_models_native::shared_signature_extents::{SIGNATURE_EXTENTS_FILE, SignatureExtentWriter};
+
+    let root = tempfile::tempdir()?;
+    let loaves = root.path().join("loaves");
+    let profile = loaves.join("prices/release");
+    fs::create_dir_all(&profile)?;
+    let path = profile.join("prices.incnlib");
+    let library = manifest(PRICES, "0.1.0")?;
+    let marker = library.publication_header()?;
+    let publication = sha256_hex(&marker);
+    let set = library.compiler_records(&publication)?;
+    let mut atlas = SignatureExtentWriter::create(&loaves)?;
+    let (archive, directory, external) = encode_shared(
+        set.records
+            .iter()
+            .map(|record| (record.key(), record.family, record.value.clone()))
+            .collect(),
+        &mut atlas,
+    )?;
+    assert!(external, "fixture did not publish positioned signatures");
+    atlas.finish()?;
+    fs::write(&path, marker)?;
+    fs::write(path.with_extension(FACT_SET_EXTENSION), &archive)?;
+    let receipt_path = path.with_extension("incnfacts");
+    let mut receipt = FactSetReceipt {
+        manifest_digest: publication.clone(),
+        record_set_payload: sha256_hex(&archive),
+        record_directory: directory,
+        record_content: set.digests.record_content,
+        semantic_facts: set.digests.semantic_facts,
+        signature_atlas: String::new(),
+    };
+    fs::write(&receipt_path, receipt.encode()?)?;
+    assert!(
+        PublishedFactSet::open_for_read(&path, &publication)
+            .is_err_and(|error| error.to_string().contains("missing its admitted atlas locator"))
+    );
+    receipt.signature_atlas = SIGNATURE_EXTENTS_FILE.into();
+    fs::write(&receipt_path, receipt.encode()?)?;
+    let (mut verified, _) = PublishedFactSet::open_for_read(&path, &publication)?;
+    for record in set.records {
+        assert_eq!(verified.read(&record.key())?, Some(record.value));
+    }
     Ok(())
 }
 

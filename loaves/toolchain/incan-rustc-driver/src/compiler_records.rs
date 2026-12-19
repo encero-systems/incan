@@ -298,6 +298,13 @@ mod export_tests {
             assert!(!output.exists());
         }
         fs::write(&sidecar, prepared.receipt)?;
+        let sidecar = sidecar.to_str().ok_or("receipt path is not UTF-8")?;
+        use internal_models_native::library_fact_archive::published_archive_semantic_facts;
+        assert_eq!(
+            published_archive_semantic_facts(sidecar, &facts.manifest_digest)?,
+            Some(facts.semantic_facts)
+        );
+        assert_eq!(published_archive_semantic_facts(sidecar, &"0".repeat(64))?, None);
         Ok(())
     }
 }

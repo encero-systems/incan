@@ -159,7 +159,7 @@ impl SelectedExtent {
 
 impl MappedExtents {
     /// Bind an external table only from the fixed standard-Loaf profile and its installation's Loaf root.
-    pub(super) fn open(archive: &Path, table: &[u8]) -> Result<Self, String> {
+    pub(super) fn open(archive: &Path, atlas: &str, table: &[u8]) -> Result<Self, String> {
         let mut extents = Vec::new();
         visit_pages(SELECTOR, MODEL, FIELDS, table, |value| {
             let Value::Tuple(fields) = value else {
@@ -201,7 +201,7 @@ impl MappedExtents {
             return Err("shared signature archive has an unrecognized profile".into());
         }
         Ok(Self {
-            path: root.join(SIGNATURE_EXTENTS_FILE),
+            path: root.join(atlas),
             extents,
             mapping: OnceCell::new(),
         })

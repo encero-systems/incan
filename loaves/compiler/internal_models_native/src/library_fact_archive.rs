@@ -60,7 +60,8 @@ const VOCABULARY_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0e";
 const INSTALL_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x0f";
 const INSTALL_IMPLEMENTATION_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x10";
 const CONTRACT_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x11";
-const SHARED_EXTENTS_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x12";
+const LEGACY_EXTENTS_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x12";
+const SHARED_EXTENTS_DIRECTORY_VERSION: &[u8] = b"CRMBfact\x13";
 const NAMED_RECORDS_DOMAIN: &[u8] = b"incan.library.named-records/2\0";
 const CRUMB_REFERENCE_ROW: &[u8] = b"CRMB\x01\x01\x00";
 const MAX_PREFIX: usize = 96;
@@ -277,14 +278,14 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), String>
         .into_iter()
         .map(|record| (record.key(), record.family, record.value))
         .collect();
-    encode_transport(records, None)
+    encode_transport(records, None).map(|(bytes, directory, _)| (bytes, directory))
 }
 
 /// Pack independently authenticated implementation cells beside their owning standard-Loaf archives.
 pub fn encode_shared(
     records: Vec<(String, RecordFamily, Vec<u8>)>,
     writer: &mut SignatureExtentWriter,
-) -> Result<(Vec<u8>, String), String> {
+) -> Result<(Vec<u8>, String, bool), String> {
     encode_transport(records, Some(writer))
 }
 
@@ -643,7 +644,7 @@ impl FactExport {
     /// Select and authenticate the directory without reading any payloads.
     pub fn open(manifest: &Path, manifest_digest: &str) -> Result<Self, String> {
         let receipt = FactSetReceipt::read(manifest, manifest_digest)?;
-        let (set, directory, footer) = PublishedFactSet::open_directory(manifest)?;
+        let (set, directory, footer) = PublishedFactSet::open_directory(manifest, Some(&receipt))?;
         receipt.require_directory(manifest, &set)?;
         Ok(Self {
             set,
@@ -723,11 +724,11 @@ impl FactSetReceipt {
 impl PublishedFactSet {
     /// Open the fact set beside `manifest`, admitting its complete index without reading any record payloads.
     pub fn open(manifest: &Path) -> Result<Self, String> {
-        Self::open_directory(manifest).map(|(set, _, _)| set)
+        Self::open_directory(manifest, None).map(|(set, _, _)| set)
     }
 
     /// Read and validate the bounded directory tail once so export can include those same bytes in its transport hash.
-    fn open_directory(manifest: &Path) -> Result<(Self, Vec<u8>, [u8; 8]), String> {
+    fn open_directory(manifest: &Path, receipt: Option<&FactSetReceipt>) -> Result<(Self, Vec<u8>, [u8; 8]), String> {
         let path = manifest.with_extension(FACT_SET_EXTENSION);
         let read = |source: io::Error| invalid(&path, &source.to_string());
         let mut file = File::open(&path).map_err(read)?;
@@ -750,7 +751,13 @@ impl PublishedFactSet {
             documentation,
             identities,
             signatures,
-        } = decode_directory(&bytes, start, &path).map_err(|error| invalid(&path, &error))?;
+        } = decode_directory(
+            &bytes,
+            start,
+            &path,
+            receipt.map(|receipt| receipt.signature_atlas.as_str()),
+        )
+        .map_err(|error| invalid(&path, &error))?;
         let set = Self {
             file,
             entries,
@@ -771,7 +778,7 @@ impl PublishedFactSet {
     /// Authenticate the directory without reading unrelated record bytes. Each subsequent read verifies its own range.
     pub fn open_for_read(manifest: &Path, manifest_digest: &str) -> Result<(Self, FactSetReceipt), String> {
         let receipt = FactSetReceipt::read(manifest, manifest_digest)?;
-        let set = Self::open(manifest)?;
+        let (set, _, _) = Self::open_directory(manifest, Some(&receipt))?;
         receipt.require_directory(manifest, &set)?;
         Ok((set, receipt))
     }
@@ -904,9 +911,28 @@ impl PublishedEntry {
     }
 }
 
-/// Restore the logical key order and contiguous ranges without touching any record payloads.
-fn decode_directory(bytes: &[u8], end: u64, archive: &Path) -> Result<Directory, String> {
-    let external = bytes.strip_prefix(SHARED_EXTENTS_DIRECTORY_VERSION);
+/// Decode the selected format and resolve its atlas authority before opening any directory fields.
+fn directory_header<'a, 'b>(
+    bytes: &'a [u8],
+    locator: Option<&'b str>,
+) -> Result<(DirectoryProfile, &'a [u8], Option<&'b str>), String> {
+    let legacy = bytes.strip_prefix(LEGACY_EXTENTS_DIRECTORY_VERSION);
+    let positioned = bytes.strip_prefix(SHARED_EXTENTS_DIRECTORY_VERSION);
+    let external = positioned.or(legacy);
+    let atlas = if positioned.is_some() {
+        Some(
+            locator
+                .filter(|name| *name == shared_signature_extents::SIGNATURE_EXTENTS_FILE)
+                .ok_or("shared signature directory is missing its admitted atlas locator")?,
+        )
+    } else if legacy.is_some() {
+        Some(shared_signature_extents::SIGNATURE_EXTENTS_FILE)
+    } else {
+        if locator.is_some_and(|name| !name.is_empty()) {
+            return Err("inline signature directory has an external atlas locator".into());
+        }
+        None
+    };
     let contract = external.or_else(|| bytes.strip_prefix(CONTRACT_DIRECTORY_VERSION));
     let (profile, data) = if let Some(data) = contract {
         let (&flags, rest) = data.split_first().ok_or("missing contract directory flags")?;
@@ -950,19 +976,25 @@ fn decode_directory(bytes: &[u8], end: u64, archive: &Path) -> Result<Directory,
                 .ok_or("unsupported library fact directory")?,
         )
     };
+    Ok((profile, data, atlas))
+}
+
+/// Restore the logical key order and contiguous ranges without touching any record payloads.
+fn decode_directory(bytes: &[u8], end: u64, archive: &Path, locator: Option<&str>) -> Result<Directory, String> {
+    let (profile, data, atlas) = directory_header(bytes, locator)?;
     let (kinds, data) = read_symbols(data)?;
     let (identities, data) = read_symbols(data)?;
     let (signatures, schemas_and_ranges) = if profile.shared_implementations() {
         let (table, data) = read_directory_table(data)?;
-        if external.is_none()
+        if atlas.is_none()
             && !kinds
                 .iter()
                 .any(|kind| kind == RecordFamily::TraitImplementation.as_str())
         {
             return Err("invalid library signature directory".into());
         }
-        let signatures = if external.is_some() {
-            SignatureCells::Mapped(MappedExtents::open(archive, table)?)
+        let signatures = if let Some(atlas) = atlas {
+            SignatureCells::Mapped(MappedExtents::open(archive, atlas, table)?)
         } else {
             let signatures = decode_library_signature_cells(table)?;
             if signatures.is_empty() || signatures.windows(2).any(|pair| pair[0] >= pair[1]) {

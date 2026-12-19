@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use internal_models_native::library_fact_archive::{FACT_SET_EXTENSION, FactSetReceipt, encode_shared};
 use internal_models_native::library_fact_families::RecordFamily;
 use internal_models_native::shared_signature_extents::{SIGNATURE_EXTENTS_FILE, SignatureExtentWriter};
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// Oven selects the stage only for its private portable pack. Ordinary compiler exports never modify inputs.
@@ -61,15 +60,17 @@ impl SignaturePack {
         records: Vec<(String, RecordFamily, Vec<u8>)>,
         mut facts: FactSetReceipt,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (archive, directory) = encode_shared(records, &mut self.writer)?;
+        let (archive, directory, external) = encode_shared(records, &mut self.writer)?;
         let facts_path = manifest.with_extension("incnfacts");
         let payload = format!("{:x}", Sha256::digest(&archive));
         facts.record_directory = directory;
-        facts.record_set_payload = payload.clone();
+        facts.record_set_payload = payload;
+        if external {
+            facts.signature_atlas = SIGNATURE_EXTENTS_FILE.to_owned();
+        }
         let facts = facts.encode()?;
-        replace_transport(&manifest.with_extension(FACT_SET_EXTENSION), &archive, &payload)?;
-        let facts_digest = format!("{:x}", Sha256::digest(&facts));
-        replace_transport(&facts_path, &facts, &facts_digest)
+        replace_transport(&manifest.with_extension(FACT_SET_EXTENSION), &archive)?;
+        replace_transport(&facts_path, &facts)
     }
 
     /// Complete the newly published atlas before the archive selects it.
@@ -78,20 +79,14 @@ impl SignaturePack {
     }
 }
 
-/// Restate the exact physical bytes while preserving the original compilation's producer and semantic receipt.
-fn replace_transport(path: &Path, bytes: &[u8], digest: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("no staged Loaf file name")?;
-    let publication = path.with_file_name(format!("{name}.oven-unit"));
-    let mut metadata: Value = serde_json::from_slice(&fs::read(&publication)?)?;
-    let fields = metadata.as_object_mut().ok_or("invalid staged unit publication")?;
-    fields.insert("payload".into(), json!(digest));
-    fields.insert("observation".into(), json!(""));
-    let pending = path.with_file_name(format!(".{name}.signature-pending"));
-    fs::write(&pending, bytes)?;
-    fs::rename(pending, path)?;
-    fs::write(publication, serde_json::to_vec(&metadata)?)?;
+/// Replace only the transported bytes. The packing owner restates its original producer receipts.
+fn replace_transport(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let parent = path.parent().ok_or("staged transport has no publication directory")?;
+    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+    pending.write_all(bytes)?;
+    pending.as_file().set_permissions(fs::metadata(path)?.permissions())?;
+    pending.persist(path)?;
     Ok(())
 }

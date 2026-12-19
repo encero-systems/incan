@@ -644,6 +644,7 @@ fn seal_loaf_facts(set: CompilerRecordSet, manifest_digest: String) -> Result<Pr
         record_content: set.digests.record_content,
         record_directory: directory,
         record_set_payload: sha256_hex(&records),
+        signature_atlas: String::new(),
     }
     .encode()
     .map_err(LibraryManifestError::Serialize)?;
