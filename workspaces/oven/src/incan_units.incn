@@ -80,6 +80,7 @@ from unit_compiler import (
     CheckedBodyCounts,
     checked_body_counts,
     PreparedUnitCompletion,
+    UnitCompileOptions,
     check_executable_records,
     compile_prepared_unit_completion,
     crate_name,
@@ -696,8 +697,10 @@ def compile_staged(
 ) -> Result[PreparedUnitCompletion, str]:
     """Compile a unit to its staged name and retain its successful dispatch authority."""
     return compile_prepared_unit_completion(
-        unit, toolchain, staged, Some(key), reason, shared, graph_body_records, records_directory, checked_warnings,
-        report_directory,
+        unit, toolchain, staged, Some(key), UnitCompileOptions(
+            reason=reason, development=shared, graph_body_records=graph_body_records,
+            records_directory=records_directory, checked_warnings=checked_warnings, report_directory=report_directory,
+        ),
     )
 
 

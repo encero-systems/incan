@@ -121,7 +121,10 @@ pub def compile_prepared_unit(
 ) -> Result[i32, str]:
     """Compile one prepared unit and return its status to callers that only need the exit code."""
     completed = compile_prepared_unit_completion(
-        unit, toolchain, output, known_key, reason, development, graph_body_records, records_directory, checked_warnings,
+        unit, toolchain, output, known_key, UnitCompileOptions(
+            reason=reason, development=development, graph_body_records=graph_body_records,
+            records_directory=records_directory, checked_warnings=checked_warnings,
+        ),
     )?
     return Ok(completed.code)
 
@@ -136,45 +139,32 @@ pub model NativeLibraryReuse:
     pub private_inputs: Option[TemporaryDirectory] = None
 
 
+pub model UnitCompileOptions:
+    """Optional linkage, compiler products and replay authority for a prepared unit."""
+
+    pub reason: str = "no stored build"
+    pub development: bool = false
+    pub graph_body_records: Option[list[SelectedBodyPage]] = None
+    pub records_directory: Option[Path] = None
+    pub checked_warnings: Option[Path] = None
+    pub report_directory: Option[Path] = None
+    pub library_checked_output: Option[Path] = None
+    pub provider_counts: Option[bool] = None
+    pub caller_activation: Option[CallerActivation] = None
+    pub native_library_reuse: Option[NativeLibraryReuse] = None
+
+
 pub def compile_prepared_unit_completion(
-    unit: UnitDescription,
-    toolchain: Toolchain,
-    output: Path,
-    known_key: Option[Key] = None,
-    reason: str = "no stored build",
-    development: bool = false,
-    graph_body_records: Option[list[SelectedBodyPage]] = None,
-    records_directory: Option[Path] = None,
-    checked_warnings: Option[Path] = None,
-    report_directory: Option[Path] = None,
-    library_checked_output: Option[Path] = None,
-    provider_counts: Option[bool] = None,
-    caller_activation: Option[CallerActivation] = None,
-    native_library_reuse: Option[NativeLibraryReuse] = None,
+    unit: UnitDescription, toolchain: Toolchain, output: Path, known_key: Option[Key] = None,
+    mut options: UnitCompileOptions = UnitCompileOptions(),
 ) -> Result[PreparedUnitCompletion, str]:
     """
-    Compile one prepared unit without dependency selection or recursive preparation.
-
-    1. Validate the selected Plan authority, publish the description, and prepare the output directory.
-    2. Select profile flags, the native-closure anchors a capable driver takes and any requested shared development
-       linkage.
-    3. Compile or replay a certified refusal under the complete source identity.
+    1. Validate the selected Plan and publish the prepared unit description.
+    2. Assemble native arguments and prepare request-owned compiler product paths.
+    3. Dispatch or replay a certified refusal, then verify the completed product.
     """
-    # 1. A rejected selection leaves every request input and output path intact.
-    if let Some(path) = library_checked_output:
-        if unit.kind != "library" or graph_body_records is not None:
-            return Err("library checked output requires an ordinary library compiler request")
-        if not toolchain.supports_library_checked_local or unit.publication_profile() is None:
-            return Err("library checked output requires the selected library publication profile")
-        if path.exists() or checker_record_report_path(path).exists():
-            return Err("library checked output requires a fresh request-owned path")
-    mut plan_selection_digest: Option[str] = None
-    let selected_records: Borrowed[Option[list[SelectedBodyPage]]] = graph_body_records
-    match selected_records:
-        Some(records) => plan_selection_digest = selected_plan_module_digest(records)?
-        None => pass
-    if plan_selection_digest is not None and not toolchain.supports_plan_module_selection_digest:
-        return Err("the installed driver cannot accept a plan module selection")
+    # 1. A rejected selection leaves the description and output paths intact.
+    plan_selection_digest = validate_unit_selection(unit, toolchain, options)?
     mut key = Key(digest="", parts=[])
     match known_key:
         Some(value) =>
@@ -188,8 +178,70 @@ pub def compile_prepared_unit_completion(
     )?
     trace_boundary("unit_written")
     output.parent().mkdir(true, true).map_err((error) => f"{output.parent().0}: {error.message()}")?
-    # 2. Native flags match the profile and the caller's explicit linkage request; published closures are anchored.
+    # 2. Keep the selected dependency and report owners through compiler settlement.
     executable = unit.kind in ["program", "test"]
+    mut native = prepared_native_arguments(
+        unit, toolchain, output, key, path, compiled, executable, plan_selection_digest, options,
+    )?
+    capture = provider_count_scratch(
+        options.provider_counts, unit.kind == "library", output, unit.mixed_rust is not None,
+    )
+    tally = provider_count_report(capture)
+    if let Some(report) = tally:
+        native += ["--checked-body-counts", report.0]
+    mut previous_native_inputs: list[str] = []
+    let retained_inputs: Borrowed[Option[NativeLibraryReuse]] = options.native_library_reuse
+    if let Some(reuse) = retained_inputs:
+        native += ["--native-library-reuse", reuse.argument]
+        previous_native_inputs = reuse.files
+    invocation = ["--unit", path.0, compiled, output.0, toolchain.sysroot]
+    # 3. Refusal replay preserves the owner's request-local console routing.
+    trace_boundary("compiler_request")
+    outcome = compile_or_replay_status(
+        unit, toolchain, invocation, native, bakery()?, key, options.reason, take(options.checked_warnings),
+        selected_rust, take(options.caller_activation), previous_native_inputs,
+    )?
+    if outcome.code != 0:
+        return Ok(PreparedUnitCompletion(code=outcome.code, rejection=outcome.rejection))
+    verify_mixed_rust(unit, toolchain, output)?
+    if executable:
+        normalize_release_executable(output, unit.profile)?
+    if get_or("INCAN_ENGINE_TRACE", "") != "":
+        if let Some(checked_output) = options.library_checked_output:
+            if let Err(reason) = checker_record_counts(checked_output, issued_unit=Some(path)):
+                trace(f"library checker census incomplete for {path.0}: {reason}")
+    return Ok(PreparedUnitCompletion(
+        code=0, plan_module_selection_digest=plan_selection_digest,
+        provider_body_count=completed_provider_count(capture, tally, path),
+    ))
+
+
+def validate_unit_selection(
+    unit: UnitDescription, toolchain: Toolchain, options: Borrowed[UnitCompileOptions],
+) -> Result[Option[str], str]:
+    """Accept only a matching compiler capability and fresh path for the requested checked products."""
+    if let Some(path) = options.library_checked_output:
+        if unit.kind != "library" or options.graph_body_records is not None:
+            return Err("library checked output requires an ordinary library compiler request")
+        if not toolchain.supports_library_checked_local or unit.publication_profile() is None:
+            return Err("library checked output requires the selected library publication profile")
+        if path.exists() or checker_record_report_path(path).exists():
+            return Err("library checked output requires a fresh request-owned path")
+    mut plan_selection_digest: Option[str] = None
+    let selected_records: Borrowed[Option[list[SelectedBodyPage]]] = options.graph_body_records
+    match selected_records:
+        Some(records) => plan_selection_digest = selected_plan_module_digest(records)?
+        None => pass
+    if plan_selection_digest is not None and not toolchain.supports_plan_module_selection_digest:
+        return Err("the installed driver cannot accept a plan module selection")
+    return Ok(plan_selection_digest)
+
+
+def prepared_native_arguments(
+    unit: UnitDescription, toolchain: Toolchain, output: Path, key: Key, path: Path, compiled: str,
+    executable: bool, plan_selection_digest: Option[str], options: Borrowed[UnitCompileOptions],
+) -> Result[list[str], str]:
+    """Assemble native flags and publish checked input pages for the exact prepared descriptor."""
     source_prefix = match toolchain.supports_native_library_reuse and unit.kind == "library":
         true => f"{SOURCE_PREFIX}/loaves/{compiled}"
         false => SOURCE_PREFIX
@@ -204,21 +256,21 @@ pub def compile_prepared_unit_completion(
     )? + anchor_arguments(toolchain.closure_anchors)? + shared_arguments(
         unit,
         toolchain,
-        development,
+        options.development,
     )? + archive_arguments(unit.c_archives)
     native.extend(mixed_rust_arguments(unit, output)?)
     if toolchain.codegraph_on_request:
         native.append("--no-codegraph")
     if unit.open_native_callables:
         native.append("--open-native-callables")
-    let active: Borrowed[Option[CallerActivation]] = caller_activation
+    let active: Borrowed[Option[CallerActivation]] = options.caller_activation
     if let Some(activation) = active:
         native += ["--rust-caller-activation", activation.argument()?]
     if let Some(digest) = plan_selection_digest:
         native += ["--plan-module-selection-digest", digest]
-    mut plan_report = report_directory.clone()
-    if let Some(records) = graph_body_records:
-        records_path = records_directory.unwrap_or(Path(f"{path.0}.graph-body-records"))
+    mut plan_report = options.report_directory.clone()
+    if let Some(records) = options.graph_body_records:
+        records_path = options.records_directory.unwrap_or(Path(f"{path.0}.graph-body-records"))
         mut observed_reference: Option[str] = None
         if get_or("INCAN_NATIVE_TIMING", "") == "handoff" and get_or("INCAN_ENGINE_TRACE", "") != "":
             observed_reference = Some(namespace_reference_filename())
@@ -232,7 +284,7 @@ pub def compile_prepared_unit_completion(
         discard_graph_body_output(output_path)?
         discard_file(checker_record_report_path(output_path))
         native += ["--graph-body-output", output_path.0]
-        if report_directory is None:
+        if options.report_directory is None:
             report = plan_record_report_path(unit, key, toolchain.typed_unit_descriptions())
             if report.exists():
                 remove_dir_all(report.0).map_err((error) => f"cannot replace plan record report {report.0}: {error}")?
@@ -240,37 +292,9 @@ pub def compile_prepared_unit_completion(
             plan_report = Some(report)
     if let Some(report) = plan_report:
         native += ["--plan-record-report", report.0]
-    if let Some(checked_output) = library_checked_output:
+    if let Some(checked_output) = options.library_checked_output:
         native += ["--graph-body-output", checked_output.0]
-    capture = provider_count_scratch(provider_counts, unit.kind == "library", output, unit.mixed_rust is not None)
-    tally = provider_count_report(capture)
-    if let Some(report) = tally:
-        native += ["--checked-body-counts", report.0]
-    mut previous_native_inputs: list[str] = []
-    let retained_inputs: Borrowed[Option[NativeLibraryReuse]] = native_library_reuse
-    if let Some(reuse) = retained_inputs:
-        native += ["--native-library-reuse", reuse.argument]
-        previous_native_inputs = reuse.files
-    invocation = ["--unit", path.0, compiled, output.0, toolchain.sysroot]
-    # 3. Refusal replay preserves the owner's request-local console routing.
-    trace_boundary("compiler_request")
-    outcome = compile_or_replay_status(
-        unit, toolchain, invocation, native, bakery()?, key, reason, checked_warnings, selected_rust,
-        caller_activation, previous_native_inputs,
-    )?
-    if outcome.code != 0:
-        return Ok(PreparedUnitCompletion(code=outcome.code, rejection=outcome.rejection))
-    verify_mixed_rust(unit, toolchain, output)?
-    if executable:
-        normalize_release_executable(output, unit.profile)?
-    if get_or("INCAN_ENGINE_TRACE", "") != "":
-        if let Some(checked_output) = library_checked_output:
-            if let Err(reason) = checker_record_counts(checked_output, issued_unit=Some(path)):
-                trace(f"library checker census incomplete for {path.0}: {reason}")
-    return Ok(PreparedUnitCompletion(
-        code=0, plan_module_selection_digest=plan_selection_digest,
-        provider_body_count=completed_provider_count(capture, tally, path),
-    ))
+    return Ok(native)
 
 
 def provider_count_scratch(

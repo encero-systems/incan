@@ -63,7 +63,9 @@ from intake import ManifestReader
 from native_closure_input import NativeClosureInput
 from native_references import closure_reference, native_anchors
 from authored_source_receipt import publish_authored_inputs
-from loaf.unit_compiler import NativeLibraryReuse, PreparedUnitCompletion, compile_prepared_unit_completion
+from loaf.unit_compiler import (
+    NativeLibraryReuse, PreparedUnitCompletion, UnitCompileOptions, compile_prepared_unit_completion,
+)
 from provider_body_work import ProviderBodyWork
 from callable_products import retain_callable_products
 from preparation_evidence import PreparationEvidence
@@ -426,12 +428,14 @@ def bake_library(
         toolchain,
         staged.joinpath(output.name()),
         Some(base),
-        library_reason(store, library),
-        checked_warnings=warning_companion,
-        library_checked_output=rows,
-        provider_counts=provider_counts,
-        caller_activation=activation.clone(),
-        native_library_reuse=native_reuse,
+        UnitCompileOptions(
+            reason=library_reason(store, library),
+            checked_warnings=warning_companion,
+            library_checked_output=rows,
+            provider_counts=provider_counts,
+            caller_activation=activation.clone(),
+            native_library_reuse=native_reuse,
+        ),
     )?
     if compiled.code != 0:
         _ = staged.remove_tree()
@@ -579,10 +583,10 @@ def compile_unbaked(
         toolchain,
         staged.joinpath(output.name()),
         Some(key),
-        key.refusal,
-        provider_counts=provider_counts,
-        caller_activation=activation,
-        native_library_reuse=native_reuse,
+        UnitCompileOptions(
+            reason=key.refusal, provider_counts=provider_counts, caller_activation=activation,
+            native_library_reuse=native_reuse,
+        ),
     )?
     if compiled.code != 0:
         return Ok(compiled)
