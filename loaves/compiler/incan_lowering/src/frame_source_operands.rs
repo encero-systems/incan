@@ -425,28 +425,12 @@ fn checked_dynamic_arguments(
     elements: &[ArgumentElement],
 ) -> Option<Vec<NativeOperandFacts>> {
     let arguments = binding.slot_arguments()?;
-    if elements.len() != arguments.len() {
+    if elements.len() != arguments.len() || elements.iter().any(|element| element.as_one().is_none()) {
         return None;
     }
-    arguments
-        .iter()
-        .zip(elements)
-        .map(|(bound, written)| {
-            let value = written.as_one()?;
-            Some(
-                crate::frame_native_operands::checked_body_operand(body, bound.slot, value).unwrap_or_else(|| {
-                    NativeOperandFacts {
-                        parameter: bound.slot,
-                        value: CheckedTextInput::Other,
-                        fields: Vec::new(),
-                        access: CheckedOperandAccess::Direct,
-                        indexed_field: Vec::new(),
-                        payload_steps: Vec::new(),
-                    }
-                }),
-            )
-        })
-        .collect()
+    Some(crate::frame_native_operands::checked_positional_native_operands(
+        body, binding, elements,
+    ))
 }
 
 /// Authenticate an owning higher-order call through a compiler temporary by its enclosing declaration and slot.
@@ -478,9 +462,13 @@ pub(crate) fn is_declared_value_call(body: &Body, call: &NativeCallFacts) -> boo
     call.uses_callable_parameter() && call.receiver.is_some_and(|slot| has_declared_callable_slot(body, slot))
 }
 
-/// Keep annotations that fix the receiver before a specialized result can change it.
+/// Preserve callable parameters whose ABI will be closed by the selected frame, including an imported template.
 fn has_declared_callable_slot(body: &Body, slot: usize) -> bool {
     crate::closures::declared_pointer_slot(body, slot)
+        || body.params.iter().any(|parameter| {
+            parameter.local.index() == slot
+                && matches!(parameter.ty.callable_view_signature(), IncanType::Function { .. })
+        })
         || body
             .locals
             .get(slot)

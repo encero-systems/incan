@@ -120,6 +120,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             RecipeOmission::RustCall,
         ],
     )
+            RecipeOmission::GenericCallback,
 }
 
 /// Prepare the checked declaration and spool authorities through the same fixture entry point for both placements.
@@ -174,6 +175,7 @@ enum RecipeOmission {
 
 impl RecipeOmission {
     /// Name the exact fixture owner of the mutation.
+    GenericCallback,
     fn owner_suffix(&self) -> &'static str {
         match self {
             Self::Race => "race_answer",
@@ -197,6 +199,7 @@ impl RecipeOmission {
     /// Identify the operation that has to exist before the test can remove it.
     fn selects(&self, route: &incan_mir_plan_native::operation_recipe::OperationRoute) -> bool {
         use incan_mir_plan_native::operation_recipe::{
+            Self::GenericCallback => "invoke_layout_check",
             CallOperation, ComparisonInstruction, FormatOperation, GuardedComparisonBody, HashAction, OperationRoute,
         };
         if matches!(self, Self::GuardedNone) {
@@ -227,6 +230,10 @@ impl RecipeOmission {
         )
     }
 
+                | (
+                    Self::GenericCallback,
+                    OperationRoute::Call(CallOperation::Dynamic { .. })
+                )
     /// Resolve the fixture's lifted owner by its published helper identity.
     fn matches_owner(&self, name: &str) -> bool {
         match self {
@@ -241,6 +248,7 @@ fn verify_collection_recipe_claims(
     frames: PreparedOrdinaryFrames,
     tables: OrdinaryDeclarationTables,
     layouts: std::sync::Arc<RecordedLayouts>,
+            Self::GenericCallback => name.contains("invoke_layout_check_named_"),
     span: incan_mir_plan_native::SourceSpan,
     omissions: &[RecipeOmission],
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -362,6 +370,18 @@ fn verify_collection_nominal_demands(module: &BodyIrModule) -> Result<(), Box<dy
         .find(|frame| frame.owner == value_caller.direct_call_id.path())
         .ok_or("missing checked value call demands")?;
     assert!(
+    let callback = projected
+        .iter()
+        .find(|frame| frame.canonical.declaration_name == "invoke_layout_check")
+        .ok_or("missing generic callable template's declaration projection")?;
+    assert!(
+        callback.demands.operation_sites.as_ref().is_some_and(|sites| {
+            sites.operations.iter().any(|operation| {
+                operation.address.input == internal_models_native::namespace_operation_sites::OperationInput::Callee
+            })
+        }),
+        "generic callback lost the checked call position before specialization"
+    );
         value_facts
             .demands
             .operation_sites
