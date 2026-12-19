@@ -589,6 +589,8 @@ pub struct TypeChecker {
     checked_bodies: Vec<std::sync::Arc<body_check::CheckedBodyView>>,
     /// Locally settled open-value diagnostics rendered at the legacy final stage.
     body_open_diagnostics: Vec<CompileError>,
+    /// Match results with provisional carrier types, checked again after contextual constraints settle.
+    open_match_values: HashSet<Span>,
     /// Completed declaration/default/initializer outputs, separate from callable statement outputs.
     checked_declarations: Vec<std::sync::Arc<body_check::CheckedBodyView>>,
     /// Declaration-family records emitted at their settlement boundary, before any module product observes them.

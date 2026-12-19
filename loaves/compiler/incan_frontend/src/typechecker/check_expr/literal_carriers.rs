@@ -52,13 +52,13 @@ impl TypeChecker {
         // Each child takes the corresponding part of this literal's checked storage type, never a spelling-based
         // reconstruction or the type of an unrelated use of the value.
         match (&value.node, &checked) {
-            (Expr::Paren(inner), _) => self.retain_literal_carrier_types(inner, &checked),
+            (Expr::Paren(inner), _) => self.record_settled_branch_values(inner, &checked),
             (Expr::List(entries), ResolvedType::Generic(name, args))
                 if collection_type_id(name) == Some(CollectionTypeId::List) && args.len() == 1 =>
             {
                 for entry in entries {
                     if let ListEntry::Element(child) = entry {
-                        self.retain_literal_carrier_types(child, &args[0]);
+                        self.record_settled_branch_values(child, &args[0]);
                     }
                 }
             }
@@ -66,7 +66,7 @@ impl TypeChecker {
                 if collection_type_id(name) == Some(CollectionTypeId::Set) && args.len() == 1 =>
             {
                 for child in items {
-                    self.retain_literal_carrier_types(child, &args[0]);
+                    self.record_settled_branch_values(child, &args[0]);
                 }
             }
             (Expr::Dict(entries), ResolvedType::Generic(name, args))
@@ -74,14 +74,14 @@ impl TypeChecker {
             {
                 for entry in entries {
                     if let DictEntry::Pair(key, child) = entry {
-                        self.retain_literal_carrier_types(key, &args[0]);
-                        self.retain_literal_carrier_types(child, &args[1]);
+                        self.record_settled_branch_values(key, &args[0]);
+                        self.record_settled_branch_values(child, &args[1]);
                     }
                 }
             }
             (Expr::Tuple(items), ResolvedType::Tuple(types)) if items.len() == types.len() => {
                 for (child, ty) in items.iter().zip(types) {
-                    self.retain_literal_carrier_types(child, ty);
+                    self.record_settled_branch_values(child, ty);
                 }
             }
             (Expr::Call(_, _, args) | Expr::Constructor(_, args), _) => {
@@ -92,7 +92,7 @@ impl TypeChecker {
                     _ => None,
                 };
                 if let (Some(payload), [CallArg::Positional(child)]) = (payload, args.as_slice()) {
-                    self.retain_literal_carrier_types(child, payload);
+                    self.record_settled_branch_values(child, payload);
                 }
             }
             _ => {}

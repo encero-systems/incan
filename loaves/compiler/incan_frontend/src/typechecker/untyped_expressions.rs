@@ -31,6 +31,10 @@ impl TypeChecker {
                         && !expressions.unchecked_vocabulary_spans.contains(*span)
                 })
                 .map(|(span, _)| *span)
+                .chain(self.open_match_values.iter().copied().filter(|span| {
+                    self.body_ir_checked_value_type(*span)
+                        .is_some_and(|ty| !matches!(ty, ResolvedType::Unknown) && ty.has_inference_hole())
+                }))
                 .collect(),
         );
         let bindings = untyped_value_bindings(&self.type_info, &unknown);

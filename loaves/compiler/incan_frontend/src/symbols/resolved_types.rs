@@ -230,6 +230,25 @@ pub enum ResolvedType {
 }
 
 impl ResolvedType {
+    /// Whether a checked value still contains an inference placeholder. Authored type parameters remain valid leaves.
+    pub(crate) fn has_inference_hole(&self) -> bool {
+        match self {
+            Self::Unknown | Self::CallSiteInfer => true,
+            Self::TypeVar(name) => name == "_",
+            Self::Generic(_, items) | Self::Tuple(items) => items.iter().any(Self::has_inference_hole),
+            Self::FrozenList(inner)
+            | Self::FrozenSet(inner)
+            | Self::TypeToken(inner)
+            | Self::Ref(inner)
+            | Self::RefMut(inner) => inner.has_inference_hole(),
+            Self::FrozenDict(key, value) => key.has_inference_hole() || value.has_inference_hole(),
+            Self::Function(params, result) => {
+                params.iter().any(|param| param.ty.has_inference_hole()) || result.has_inference_hole()
+            }
+            _ => false,
+        }
+    }
+
     /// Return the signature retained for an explicitly annotated callable storage slot.
     pub fn stored_callable_signature(&self) -> Option<&Self> {
         if let Self::Generic(base, arguments) = self
