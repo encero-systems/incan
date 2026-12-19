@@ -131,13 +131,31 @@ fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::
     ));
     assert_eq!(crumb_projection::write(Kind::Declaration, &seed)?, old);
 
+    let signature = |params| IncanType::Function {
+        params,
+        return_type: Box::new(IncanType::Primitive(IncanPrimitiveType::Int)),
+    };
     let mut replacement = StaticDeclaration {
         canonical: identity("decorate", 1),
-        ty: IncanType::Primitive(IncanPrimitiveType::Int),
+        ty: signature(Vec::new()),
         initial: StaticInitializer::Computed(Box::new(body("decorate", 1))),
     };
     let first = LinkedStaticAccessors::for_declaration(&replacement).ok_or("missing replacement binding")?;
     replacement.canonical = identity("decorate", 2);
+    assert_eq!(
+        LinkedStaticAccessors::for_declaration(&replacement).as_ref(),
+        Some(&first)
+    );
+    replacement.ty = signature(vec![crate::IncanCallableParam {
+        name: Some("value".into()),
+        ty: IncanType::Primitive(IncanPrimitiveType::Int),
+        kind: crate::IncanCallableParamKind::Normal,
+        has_default: false,
+        is_partial_preset: false,
+        is_mut: false,
+        native_owned: false,
+        input_access: crate::IncanInputAccess::Inferred,
+    }]);
     let second = LinkedStaticAccessors::for_declaration(&replacement).ok_or("missing overload binding")?;
     assert_ne!(first.load, second.load);
     assert_eq!(first.initialize_module, second.initialize_module);
