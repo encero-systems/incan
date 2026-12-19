@@ -8,6 +8,7 @@ use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, BodyIrModule, LoafCallable, NamedCallableTarget, Place,
 };
 use incan_semantics_core::{IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use super::emit_instantiated_external;
 use crate::call_arguments::{CallFrame, call_argument_operand};
@@ -180,7 +181,12 @@ fn closed_operands(
             return Err("native named call lost its prepared argument ABI".into());
         };
         operands[slot] = Some(builder.at_helper_site(HelperSite::CallInput(slot), |builder| {
-            call_argument_operand(builder, value, ty, span, native, access)
+            let materialize = |builder: &mut Builder| call_argument_operand(builder, value, ty, span, native, access);
+            if native {
+                materialize(builder)
+            } else {
+                builder.at_scalar_input(OperationInput::BoundParameter(slot), value, materialize)
+            }
         })?);
     }
     if let Some((module, body)) = source {

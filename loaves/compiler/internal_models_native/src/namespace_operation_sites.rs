@@ -70,7 +70,7 @@ pub struct LexicalSite {
 pub enum OperationInput {
     /// The enclosing statement's own operation.
     Primary,
-    /// The checked target of a call that owns evaluated defaults.
+    /// The checked callee target and its native invocation contract.
     Callee,
     /// The checked receiver of a member operation.
     Receiver,

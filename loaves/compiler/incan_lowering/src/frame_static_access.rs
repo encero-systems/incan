@@ -71,9 +71,12 @@ pub(crate) fn visit_scalar_accesses(
                 );
             }
         }
-        StatementKind::Call { args, .. } => {
-            for operand in args.iter().filter_map(ArgumentElement::as_one) {
-                read(operand, None, false);
+        StatementKind::Call { callee, args, .. } => {
+            let binding = source_call_binding(callee, args);
+            for (written, argument) in args.iter().enumerate() {
+                if let Some(operand) = argument.as_one() {
+                    read(operand, call_operand_address(binding, written), false);
+                }
             }
         }
         StatementKind::Return { value: Some(value) } => read(value, Some(OperationInput::Result), false),
@@ -263,12 +266,37 @@ pub(crate) fn visit_checked_accesses(
                 }
                 _ => &[],
             };
-            for input in inputs.iter().filter_map(ArgumentElement::as_one) {
-                read(input, None);
+            let binding = source_call_binding(callee, args);
+            for (written, argument) in inputs.iter().enumerate() {
+                if let Some(input) = argument.as_one() {
+                    read(input, call_operand_address(binding, written));
+                }
             }
         }
         _ => {}
     }
+}
+
+/// Lend the exact parameter binding used to close an ordinary named source invocation.
+fn source_call_binding<'a>(
+    callee: &'a Callee,
+    args: &[ArgumentElement],
+) -> Option<&'a [incan_semantics_core::body_ir::BoundArgument]> {
+    let Callee::Function(CallableTarget::Named(target)) = callee else {
+        return None;
+    };
+    if !crate::nominal_frames::positioned_source_arguments(target, args) {
+        return None;
+    }
+    target.binding.slot_arguments()
+}
+
+/// Read a source operand's checked parameter position without assuming declaration evaluation order.
+fn call_operand_address(
+    binding: Option<&[incan_semantics_core::body_ir::BoundArgument]>,
+    written: usize,
+) -> Option<OperationInput> {
+    Some(OperationInput::BoundParameter(binding?.get(written)?.slot))
 }
 
 /// Keep only actual checked storage, independent of symbol aliases and module initialization.

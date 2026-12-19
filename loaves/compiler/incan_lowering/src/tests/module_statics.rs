@@ -272,5 +272,136 @@ fn checked_binary_storage_operands() -> Result<(), String> {
             if matches!(&callee.kind, CalleeKind::External(path) if path == "incan_native_runtime::read_static_int_in_unit"))
     }).count();
     assert_eq!(observed, 2);
+    checked_call_storage_operands(&producer, body, source)
+}
+
+/// Keep scalar argument selection tied to its bound slot while a permuted call evaluates in written order.
+fn checked_call_storage_operands(
+    producer: &BodyIrModule,
+    mut caller: incan_semantics_core::body_ir::Body,
+    source: impl Fn(&StaticDeclaration) -> Operand,
+) -> Result<(), String> {
+    use incan_semantics_core::body_ir::{
+        ArgumentBinding, ArgumentElement, BoundArgument, CallableParam, CallableParamDefault, CallableTarget, Callee,
+        LocalId, NamedCallableTarget, Place,
+    };
+    use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess};
+    use internal_models_native::namespace_operation_sites::OperationInput;
+
+    use crate::decorator_caches::DecoratorFrame;
+    use crate::function_frames::FrameSelection;
+    use crate::namespace_executable::NamespaceBodyDemand;
+
+    let mut callee = empty_body("take_static_inputs");
+    let canonical = CanonicalSymbolId::module_declaration(
+        vec!["app".into()],
+        callee.name.clone(),
+        SemanticSourceTargetKind::Function,
+        callee.span,
+    );
+    callee.canonical = Some(canonical.clone());
+    callee.return_type = caller.return_type.clone();
+    for (slot, name) in [(LocalId(0), "left"), (LocalId(1), "right")] {
+        callee.params.push(CallableParam {
+            local: slot,
+            name: name.into(),
+            ty: callee.return_type.clone(),
+            kind: IncanCallableParamKind::Normal,
+            span: callee.span,
+            default: CallableParamDefault::Required,
+            mutable: false,
+            native_owned: false,
+            input_access: IncanInputAccess::Inferred,
+        });
+    }
+    let call = NamedCallableTarget {
+        name: callee.name.clone(),
+        direct_call_id: Some(callee.direct_call_id.clone()),
+        builtin: None,
+        type_args: Vec::new(),
+        binding: ArgumentBinding::Resolved {
+            arguments: vec![
+                BoundArgument {
+                    slot: 1,
+                    written_position: 0,
+                },
+                BoundArgument {
+                    slot: 0,
+                    written_position: 1,
+                },
+            ],
+            defaulted_slots: Vec::new(),
+        },
+        canonical: Some(canonical),
+        receiver_type: None,
+        trait_arguments: None,
+    };
+    Arc::make_mut(&mut caller.block).stmts[0].kind = StatementKind::Call {
+        callee: Callee::Function(CallableTarget::Named(call)),
+        args: producer
+            .static_declarations
+            .iter()
+            .map(|cell| ArgumentElement::One(source(cell)))
+            .collect(),
+        destination: Some(Place::from_local(LocalId(0))),
+        may_panic: false,
+    };
+    let mut reader = BodyIrModule::declarations_only("app".into());
+    reader.bodies.push(callee);
+    let mut environment = synthetic_program_context(producer, Arc::default());
+    environment.body_indices = crate::body_index::body_index(&reader);
+    let selection = || FrameSelection {
+        module: &reader,
+        program: &environment,
+        body: &caller,
+        unions: &[],
+        file: "reader.incn",
+        type_arguments: &[],
+        role: DecoratorFrame::Normal,
+    };
+    let demand = NamespaceBodyDemand::OrdinaryFrame {
+        page_miss: "bound scalar call fixture",
+    };
+    let frame = selection();
+    let mut declared = frame.declare(vec![0].into(), &[]).map_err(|why| why.to_string())?;
+    let _ = frame.declare_selected_inputs(&[], frame.role.checked_role(), &mut declared)?;
+    let table = declared
+        .operation_table
+        .as_mut()
+        .ok_or("source call has no operation table")?;
+    let mut reads = table.operations.iter().filter(|op| {
+        matches!(
+            op.route,
+            incan_mir_plan_native::operation_recipe::OperationRoute::ScalarRead(_)
+        )
+    });
+    assert_eq!(
+        reads.next().map(|op| op.address.input),
+        Some(OperationInput::BoundParameter(1))
+    );
+    assert_eq!(
+        reads.next().map(|op| op.address.input),
+        Some(OperationInput::BoundParameter(0))
+    );
+    assert!(reads.next().is_none());
+    table
+        .operations
+        .retain(|op| op.address.input != OperationInput::BoundParameter(0));
+    let refuse = frame
+        .with_declaration(&[], Ok(declared))
+        .open(demand)?
+        .lower()
+        .err()
+        .ok_or("checked source call executed without the second scalar argument's recipe")?;
+    assert!(
+        refuse.to_string().contains("[Statement(0)] input BoundParameter(0)"),
+        "{refuse}"
+    );
+    let (function, ..) = selection()
+        .prepare(" ", &[])
+        .open(demand)?
+        .lower()
+        .map_err(|why| why.to_string())?;
+    assert_eq!(planned_calls(&function), ["take_static_inputs"]);
     Ok(())
 }
