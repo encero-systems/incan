@@ -1053,7 +1053,7 @@ fn retain_selected_returns(
             }
             bir::StatementKind::Assign { place, rvalue } => match rvalue {
                 bir::Rvalue::Use(bir::Operand::Place(read)) => {
-                    retain_local_value_carrier(place, &read.place, false, locals, identities);
+                    retain_local_value_carrier(place, &read.place, LocalValue::Whole, locals, identities);
                 }
                 bir::Rvalue::Closure { body, .. } => retain_selected_returns(&body.stmts, locals, identities, returns),
                 bir::Rvalue::Generator { body, .. } => {
@@ -1083,7 +1083,14 @@ fn retain_selected_returns(
                 iterator: bir::Operand::Place(read),
                 protocol: bir::IterProtocol::Builtin,
             } => {
-                retain_local_value_carrier(destination, &read.place, true, locals, identities);
+                retain_local_value_carrier(destination, &read.place, LocalValue::ListElement, locals, identities);
+            }
+            bir::StatementKind::TryPropagate {
+                destination,
+                operand: bir::Operand::Place(read),
+                ..
+            } => {
+                retain_local_value_carrier(destination, &read.place, LocalValue::ResultSuccess, locals, identities);
             }
             bir::StatementKind::If {
                 then_block, else_block, ..
@@ -1106,39 +1113,53 @@ fn retain_selected_returns(
     }
 }
 
-/// Transfer a whole local's checked carrier through an assignment or builtin list poll. The source has already
-/// received its selected declaration's owner; no display spelling or consumer namespace grants a new identity.
+/// The part of an already qualified local whose owner a checked destination preserves.
+enum LocalValue {
+    /// An assignment reads the whole value.
+    Whole,
+    /// A builtin list poll reads its element.
+    ListElement,
+    /// Propagation continues with the checked Result's success payload.
+    ResultSuccess,
+}
+
+/// Transfer the declared owner through a checked value projection in the existing statement walk.
 fn retain_local_value_carrier(
     destination: &bir::Place,
     source: &bir::Place,
-    element: bool,
+    value: LocalValue,
     locals: &mut [bir::LocalDecl],
     identities: &dyn NominalLookup,
 ) {
     if !destination.projection.is_empty() || !source.projection.is_empty() {
         return;
     }
-    let Some(source) = source.local_id().and_then(|id| locals.get(id.index())) else {
+    let (Some(source), Some(destination)) = (source.local_id(), destination.local_id()) else {
+        return;
+    };
+    let Ok([source, destination]) = locals.get_disjoint_mut([source.index(), destination.index()]) else {
         return;
     };
     let mut retained = &source.ty;
     while let IncanType::Ref(inner) | IncanType::RefMut(inner) = retained {
         retained = inner;
     }
-    if element {
-        let IncanType::Generic { base, args } = retained else {
-            return;
-        };
-        if collection_type(base) != Some(CollectionTypeId::List) {
-            return;
+    let selected = match value {
+        LocalValue::Whole => retained,
+        LocalValue::ListElement => {
+            let Some([item]) = retained.collection_arguments(CollectionTypeId::List) else {
+                return;
+            };
+            item
         }
-        let [item] = args.as_slice() else { return };
-        retained = item;
-    }
-    let retained = retained.clone();
-    if let Some(local) = destination.local_id().and_then(|id| locals.get_mut(id.index())) {
-        qualify_type(&mut local.ty, Some(&retained), identities);
-    }
+        LocalValue::ResultSuccess => {
+            let Some((success, _)) = super::primitives::result_type_parts(retained) else {
+                return;
+            };
+            success
+        }
+    };
+    qualify_type(&mut destination.ty, Some(selected), identities);
 }
 
 /// Preserve the retained scrutinee's nominal identity in checked intrinsic and tuple payload bindings. Each pattern

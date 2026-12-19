@@ -19,7 +19,7 @@ use crate::callable_calls::lower_callable_result;
 use crate::calls::emit_instantiated_external;
 use crate::carrier_operands::{boundary_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
-use crate::collections::is_collection;
+use crate::collections::{borrow_collection, is_collection};
 use crate::element_borrows::{borrow_element_mut, shared_element_place};
 use crate::element_places::is_element_place;
 use crate::frame::{
@@ -30,7 +30,6 @@ use crate::frozen_key_probes::frozen_sequence_contains;
 use crate::generator_adapters::is_generator_adapter;
 use crate::generator_consumers::is_generator_consumer;
 use crate::generators::{generator_collect, generator_shape};
-use crate::hashed_collections::collection_length;
 use crate::helper_sites::HelperSite;
 use crate::layout_types::shared_receiver_type;
 use crate::list_iteration::{list_root_place, shared_sequence_receiver};
@@ -739,15 +738,36 @@ pub fn lower_list_builtin(
         return lower_text_helper(builder, helper, arguments, destination, span);
     }
     let receiver = shared_receiver_place(builder, arguments, 0, span)?;
-    if is_collection(&place_type(&builder.locals, &receiver)) {
-        return collection_length(builder, receiver, destination, span);
+    let storage = place_type(&builder.locals, &receiver);
+    let declaration = collection_length_declaration(&storage, span)?.ok_or("unsupported Body IR len on non-list")?;
+    let reference = if matches!(declaration.parameters.as_slice(), [PlanType::ListRef(..)]) {
+        list_borrow(builder, receiver, false, span)?
+    } else {
+        borrow_collection(builder, &receiver, false, span)?
+    };
+    emit_collection_length(builder, declaration, reference, destination, span)
+}
+
+/// Choose the mutable collection length ABI from the selected value's native storage.
+pub(crate) fn collection_length_declaration(
+    storage: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    if let Some((leaf, depth)) = list_shape(storage) {
+        Ok(Some(list_length_declaration(leaf, depth, span)))
+    } else if matches!(
+        storage,
+        PlanType::Dict(..)
+            | PlanType::DictRef(..)
+            | PlanType::DictMutRef(..)
+            | PlanType::Set(_)
+            | PlanType::SetRef(_)
+            | PlanType::SetMutRef(_)
+    ) {
+        crate::hashed_collections::collection_length_declaration(storage, span).map(Some)
+    } else {
+        Ok(None)
     }
-    require_list_shape(
-        &place_type(&builder.locals, &receiver),
-        "unsupported Body IR len on non-list",
-    )?;
-    let reference = list_borrow(builder, receiver, false, span)?;
-    list_length(builder, reference, destination, span)
 }
 
 /// Measure a frozen byte string through the runtime's frozen-bytes length helper.
@@ -829,10 +849,25 @@ fn list_length(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let (leaf, depth) = require_list_shape(&value_type(builder, &reference)?, "unsupported Body IR len on non-list")?;
+    emit_collection_length(
+        builder,
+        list_length_declaration(leaf, depth, span),
+        reference,
+        destination,
+        span,
+    )
+}
+
+/// Emit the previously selected collection length at the caller's result place.
+fn emit_collection_length(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    reference: Operand,
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
     let output = call_destination(builder, destination, PlanType::Int, span)?;
-    let declared = list_length_declaration(leaf, depth, span);
-    let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
-    builder.externals.push(declared);
+    let callee = crate::collections::register_collection_declaration(builder, declaration);
     terminate_call(builder, callee, vec![reference], output, span);
     Ok(())
 }

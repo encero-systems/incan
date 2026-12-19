@@ -92,7 +92,7 @@ pub(crate) fn declare_comparison(
     declare_closed_comparison(frame, [left, right], operator, intrinsics, span, externals)
 }
 
-/// Retain and compare the concrete values read through a checked indexed path.
+/// Retain and compare the concrete values read through a checked sequence projection.
 pub(crate) fn checked_indexed_comparison(statement: &Statement) -> Option<CollectionCallFacts> {
     let StatementKind::Assign {
         rvalue: Rvalue::BinaryOp(operator, left, right),
@@ -109,7 +109,9 @@ pub(crate) fn checked_indexed_comparison(statement: &Statement) -> Option<Collec
     let indexed = operands.iter().find(|input| {
         matches!(
             input.access,
-            CheckedOperandAccess::Index { .. } | CheckedOperandAccess::IndexedField { .. }
+            CheckedOperandAccess::Index { .. }
+                | CheckedOperandAccess::IndexedField { .. }
+                | CheckedOperandAccess::Slice
         )
     })?;
     let CheckedTextInput::Local { slot, .. } = indexed.value else {
@@ -121,6 +123,7 @@ pub(crate) fn checked_indexed_comparison(statement: &Statement) -> Option<Collec
             CheckedOperandAccess::Direct
                 | CheckedOperandAccess::Index { .. }
                 | CheckedOperandAccess::IndexedField { .. }
+                | CheckedOperandAccess::Slice
         ),
         CheckedTextInput::Literal | CheckedTextInput::Frozen => input.access == CheckedOperandAccess::Direct,
         CheckedTextInput::Other => false,
@@ -192,6 +195,8 @@ pub(crate) fn declare_indexed_comparison(
                     )?;
                 }
                 element
+            } else if operand.access == CheckedOperandAccess::Slice {
+                crate::element_places::slice_result_type(&storage)?
             } else {
                 storage
             }

@@ -1,4 +1,4 @@
-//! Declare the native operations of checked sequence builtins and frozen iteration.
+//! Declare native effects for sequence builtins, indexed observations, and frozen iteration.
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
@@ -9,7 +9,8 @@ use incan_semantics_core::body_ir::{
 };
 use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedSequenceBuiltin, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts,
-    CollectionCallKind, FrameFieldRead, NativeCallFacts, NativeOperandFacts, is_frozen_length_method,
+    CollectionCallKind, FrameFieldRead, NativeCallFacts, NativeOperandFacts, is_carrier_predicate,
+    is_frozen_length_method,
 };
 
 use crate::enumeration::Enumeration;
@@ -22,7 +23,7 @@ use crate::list_iteration::frozen_list_snapshot_declaration;
 use crate::nominal_frames::whole_slot;
 use crate::slice_inputs::{slice_copy_declaration, slice_element, viewed_list_shape};
 
-/// Retain the checked source of a nonlocal sequence or an indexed nested-list length.
+/// Retain the checked source of a sequence operation or an indexed length or tag observation.
 pub(crate) fn checked_sequence_call(
     body: &Body,
     callee: &Callee,
@@ -31,6 +32,24 @@ pub(crate) fn checked_sequence_call(
     start: usize,
 ) -> Option<NativeCallFacts> {
     let [argument] = arguments else { return None };
+    if let Some(target) = match callee {
+        Callee::Function(CallableTarget::Named(target)) if target.builtin == Some(BuiltinFnId::Len) => {
+            target.canonical.as_ref()
+        }
+        Callee::Method(target) if target.builtin_operation().is_some_and(is_carrier_predicate) => {
+            target.canonical.as_ref()
+        }
+        _ => None,
+    }
+        && let Some(place) = indexed_observation_source(argument)
+        // The existing one-index length route owns a plain nested list's element.
+        && (!matches!(callee, Callee::Function(_))
+            || !matches!(place.projection.as_slice(), [PlaceElem::Index(_)]))
+        && let Some(input) = crate::frame_indexed_fields::checked_indexed_method_receiver(argument.as_one()?)
+    {
+        let facts = sequence_fact(target, destination, Vec::new(), vec![input], start);
+        return facts.indexed_observation().is_some().then_some(facts);
+    }
     let (builtin, target) = match callee {
         Callee::Function(CallableTarget::Named(target)) => (target.builtin?, target.canonical.as_ref()?),
         Callee::Method(target) if target.builtin_operation().is_some_and(is_frozen_length_method) => {
@@ -70,7 +89,34 @@ pub(crate) fn checked_sequence_call(
         }
         _ => return None,
     };
-    let facts = NativeCallFacts {
+    let facts = sequence_fact(target, destination, arguments, operands, start);
+    (facts.nonlocal_sequence_input().is_some() || facts.indexed_list_length().is_some()).then_some(facts)
+}
+
+/// Identify the checked receiver whose indexed storage an observation can lend through the ordinary shared route.
+pub(crate) fn indexed_observation_source(argument: &ArgumentElement) -> Option<&Place> {
+    let Operand::Place(read) = argument.as_one()? else {
+        return None;
+    };
+    (read.fact == OwnershipFact::Borrow
+        && read.place.local_id().is_some()
+        && read
+            .place
+            .projection
+            .iter()
+            .any(|step| matches!(step, PlaceElem::Index(_))))
+    .then_some(&read.place)
+}
+
+/// Retain the checked boundary of a builtin observation without admitting a source callable.
+fn sequence_fact(
+    target: &incan_semantics_core::CanonicalSymbolId,
+    destination: Option<&Place>,
+    arguments: Vec<IncanType>,
+    operands: Vec<NativeOperandFacts>,
+    start: usize,
+) -> NativeCallFacts {
+    NativeCallFacts {
         target: target.clone(),
         arguments,
         receiver: None,
@@ -81,8 +127,50 @@ pub(crate) fn checked_sequence_call(
         defaults: Vec::new(),
         native_constructor: false,
         start,
-    };
-    (facts.nonlocal_sequence_input().is_some() || facts.indexed_list_length().is_some()).then_some(facts)
+    }
+}
+
+/// Declare the receiver access and the exact operation selected on the resulting storage.
+pub(crate) fn declare_indexed_observation(
+    frame: &FrameSelection<'_>,
+    (slot, operand, length): (usize, &NativeOperandFacts, bool),
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<(), String> {
+    if let Some(storage) = crate::frame_indexed_fields::declare_indexed_shared_collection_receiver(
+        frame, slot, operand, intrinsics, span, externals, effects,
+    )? && length
+    {
+        declare_length(&storage, span, externals)?;
+    }
+    Ok(())
+}
+
+/// Declare a length observation at the same native ABI that executable lowering uses.
+pub(crate) fn declare_length(
+    storage: &PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    if let Some(declaration) = crate::list_methods::frozen_length_declaration(storage, span)? {
+        externals.push(declaration);
+    } else if let Some(element) = slice_element(storage) {
+        externals.push(crate::slice_inputs::slice_length_declaration(&element, span));
+    } else if let Some(declaration) = crate::list_methods::collection_length_declaration(storage, span)? {
+        externals.push(declaration);
+    } else if matches!(storage, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
+        if *storage == PlanType::FrozenStr
+            && let Some(formatter) = ScalarFormatter::for_type(storage)
+        {
+            externals.push(formatter.declare(span));
+        }
+        let length = crate::strings::CheckedTextHelper::for_operation(incan_semantics_core::body_ir::HelperOp::StrLen)
+            .ok_or("checked text length is absent from the borrowed text registry")?;
+        externals.push(length.declare(span));
+    }
+    Ok(())
 }
 
 /// Declare the selected owned index read and the length of the resulting sequence.
@@ -143,15 +231,7 @@ pub(crate) fn declare_nonlocal_sequence(
         frame.file,
     )?;
     if builtin == BuiltinFnId::Len {
-        let declaration = if let Some(declaration) = crate::list_methods::frozen_length_declaration(&native, span)? {
-            declaration
-        } else if let Some((leaf, depth)) = crate::lists::list_shape(&native) {
-            crate::list_methods::list_length_declaration(leaf, depth, span)
-        } else {
-            crate::hashed_collections::collection_length_declaration(&native, span)?
-        };
-        externals.push(declaration);
-        return Ok(());
+        return declare_length(&native, span, externals);
     }
     declare_sequence_operation(native, builtin, span, externals)
 }

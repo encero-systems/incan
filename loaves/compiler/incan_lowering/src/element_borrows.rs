@@ -132,13 +132,7 @@ fn is_shared_element_path(
         match projection {
             PlaceElem::Index(_) => {
                 let ty = element_prefix_type(builder, source, position)?;
-                let stored = is_list(&ty)
-                    || slice_element(&ty).is_some()
-                    || lend_dictionary_values
-                        && matches!(
-                            ty,
-                            PlanType::Dict(..) | PlanType::DictRef(..) | PlanType::DictMutRef(..)
-                        );
+                let stored = shares_index_storage(&ty, lend_dictionary_values);
                 if !stored && !is_tuple_type(&ty) {
                     return Ok(false);
                 }
@@ -149,6 +143,17 @@ fn is_shared_element_path(
         }
     }
     Ok(indexed)
+}
+
+/// Select the storage that a checked indexed read can lend directly to its caller.
+pub(crate) fn shares_index_storage(ty: &PlanType, lend_dictionary_values: bool) -> bool {
+    is_list(ty)
+        || slice_element(ty).is_some()
+        || lend_dictionary_values
+            && matches!(
+                ty,
+                PlanType::Dict(..) | PlanType::DictRef(..) | PlanType::DictMutRef(..)
+            )
 }
 
 /// Call the checked runtime accessor returning a shared element reference, with no owned element read.

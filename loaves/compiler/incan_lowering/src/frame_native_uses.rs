@@ -785,6 +785,17 @@ impl FrameSelection<'_> {
             )?;
             return Ok(true);
         }
+        if let Some(selected) = call.indexed_observation() {
+            crate::frame_sequence_builtins::declare_indexed_observation(
+                self,
+                selected,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?;
+            return Ok(true);
+        }
         if crate::model_values::is_json_deserialize_identity(&call.target) {
             crate::frame_model_deserialize::declare_call(
                 self,

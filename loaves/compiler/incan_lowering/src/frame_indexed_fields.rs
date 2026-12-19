@@ -446,13 +446,7 @@ fn declare_indexed_access(
                 );
             !independent_frozen_value
                 && steps.iter().all(|step| match step {
-                    IndexedStep::Index(receiver, _) => {
-                        viewed_list_shape(receiver).is_some()
-                            || matches!(
-                                receiver,
-                                PlanType::Dict(..) | PlanType::DictRef(..) | PlanType::DictMutRef(..)
-                            )
-                    }
+                    IndexedStep::Index(receiver, _) => crate::element_borrows::shares_index_storage(receiver, true),
                     IndexedStep::Field(_) => true,
                 })
         }

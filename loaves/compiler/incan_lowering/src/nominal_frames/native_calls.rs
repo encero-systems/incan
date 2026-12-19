@@ -186,11 +186,7 @@ fn checked_bound_operands(
 /// Retain source omissions in declaration parameter order, including a method's separate receiver slot.
 fn selected_ordinary_defaults(callee: &Callee, target: &CanonicalSymbolId) -> Vec<usize> {
     let (binding, offset) = match callee {
-        Callee::Function(CallableTarget::Named(call))
-            if target.kind == SemanticSourceTargetKind::Function && direct_source_operands(call) =>
-        {
-            (&call.binding, 0)
-        }
+        Callee::Function(CallableTarget::Named(call)) if direct_source_operands(call) => (&call.binding, 0),
         Callee::Method(call)
             if target.kind == SemanticSourceTargetKind::Method
                 && matches!(target.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }) =>

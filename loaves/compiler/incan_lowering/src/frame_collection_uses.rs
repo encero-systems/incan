@@ -24,7 +24,7 @@ use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
 use crate::hashed_collections::CollectionPoll;
 use crate::layout_types::native_source_type;
-use crate::list_methods::{list_contains_declaration, list_length_declaration};
+use crate::list_methods::list_contains_declaration;
 use crate::lists::{list_element, list_shape};
 use crate::models::{PlaceTables, field_step_type};
 use crate::nominal_frames::whole_slot;
@@ -1128,7 +1128,7 @@ fn declare_collection_access(
             externals.push(list_contains_declaration(element, span)?);
         }
         CollectionCallKind::Length(_) => {
-            declare_collection_length(&selected, !elements.is_empty(), span, externals)?;
+            crate::frame_sequence_builtins::declare_length(&selected, span, externals)?;
         }
         CollectionCallKind::DictionaryDefault(_) if elements.len() == 2 => {
             let (operation, mut parameters, result) = dictionary_method_signature(&selected, DictMethodId::Get, 3)?;
@@ -1214,36 +1214,6 @@ fn declare_collection_access(
             }
         }
         _ => {}
-    }
-    Ok(())
-}
-
-/// Select the length ABI from the concrete storage admitted for the checked receiver.
-fn declare_collection_length(
-    selected: &PlanType,
-    has_arguments: bool,
-    span: &SourceSpan,
-    externals: &mut Vec<ExternalFunction>,
-) -> Result<(), String> {
-    if let Some(declaration) = crate::list_methods::frozen_length_declaration(selected, span)? {
-        externals.push(declaration);
-    } else if let Some(element) = slice_element(selected) {
-        externals.push(slice_length_declaration(&element, span));
-    } else if let Some((leaf, depth)) = list_shape(selected) {
-        externals.push(list_length_declaration(leaf, depth, span));
-    } else if has_arguments {
-        externals.push(crate::hashed_collections::collection_length_declaration(
-            selected, span,
-        )?);
-    } else if matches!(selected, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
-        if *selected == PlanType::FrozenStr {
-            if let Some(formatter) = crate::frame_runtime::ScalarFormatter::for_type(selected) {
-                externals.push(formatter.declare(span));
-            }
-        }
-        let length = crate::strings::CheckedTextHelper::for_operation(HelperOp::StrLen)
-            .ok_or("checked text length is absent from the borrowed text registry")?;
-        externals.push(length.declare(span));
     }
     Ok(())
 }

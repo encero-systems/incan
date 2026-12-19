@@ -114,10 +114,12 @@ fn collection_version(operation: &CollectionCallKind) -> Option<Version> {
             }
         }
         CollectionCallKind::IndexedCompare { operands, .. } => {
-            if operands
-                .iter()
-                .any(|operand| matches!(operand.access, CheckedOperandAccess::Index { .. }))
-            {
+            if operands.iter().any(|operand| {
+                matches!(
+                    operand.access,
+                    CheckedOperandAccess::Index { .. } | CheckedOperandAccess::Slice
+                )
+            }) {
                 Some(Version::ElementComparisons)
             } else {
                 Some(Version::IndexedOperands)
@@ -143,7 +145,10 @@ fn native_call_version(call: &NativeCallFacts) -> Option<Version> {
         Some(Version::StaticSnapshotsAndConversions)
     } else if call.uses_ordinary_defaults() {
         Some(Version::OrdinaryDefaults)
-    } else if call.stored_reconstruction_arguments().is_some() || call.indexed_list_length().is_some() {
+    } else if call.stored_reconstruction_arguments().is_some()
+        || call.indexed_list_length().is_some()
+        || call.indexed_observation().is_some()
+    {
         Some(Version::CallableDefaults)
     } else if call.native_constructor {
         Some(Version::NativeRecordConstructors)

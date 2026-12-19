@@ -42,6 +42,7 @@ pub(crate) fn checked_typed_literal(body: &Body, statement: &Statement) -> Optio
                                 callable_entry(body, operand)
                                     || crate::frame_indexed_fields::checked_indexed_field(operand).is_some()
                                     || frozen_text_entry(body, operand)
+                                    || matches!(operand, Operand::Constant(Constant::Bytes(_)))
                             } else {
                                 owns_prepared_entry(body, operand)
                             }

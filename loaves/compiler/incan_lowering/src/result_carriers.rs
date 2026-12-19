@@ -348,9 +348,10 @@ pub fn lower_carrier_method(
 ) -> Result<(), String> {
     let option_method = method.builtin_option();
     let result_method = method.builtin_result();
-    if matches!(option_method, Some(OptionMethodId::IsSome | OptionMethodId::IsNone))
-        || matches!(result_method, Some(ResultMethodId::IsOk | ResultMethodId::IsErr))
-    {
+    let predicate = method
+        .builtin_operation()
+        .is_some_and(internal_models_native::namespace_nominal_records::is_carrier_predicate);
+    if predicate {
         if let [ArgumentElement::One(SourceOperand::Place(read))] = arguments
             && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
         {
@@ -372,7 +373,14 @@ pub fn lower_carrier_method(
             return Ok(());
         }
     }
-    let source = carrier_receiver(builder, arguments, span)?;
+    let source = if predicate
+        && let [argument] = arguments
+        && crate::frame_sequence_builtins::indexed_observation_source(argument).is_some()
+    {
+        crate::list_methods::shared_receiver_place(builder, arguments, 0, span)?
+    } else {
+        carrier_receiver(builder, arguments, span)?
+    };
     let (_, declaration) = carrier_layout(builder, &place_type(&builder.locals, &source))?;
     if method.intrinsic_carrier != carrier_name(&declaration.carrier) {
         return Err("invalid Body IR intrinsic carrier method identity".into());

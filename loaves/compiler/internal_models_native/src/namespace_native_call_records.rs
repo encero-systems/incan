@@ -21,6 +21,17 @@ pub fn is_frozen_length_method(method: BuiltinMethodId) -> bool {
     )
 }
 
+/// Whether a registered carrier method only observes the receiver's tag.
+pub fn is_carrier_predicate(method: BuiltinMethodId) -> bool {
+    use incan_lang::lang::surface::{option_methods::OptionMethodId, result_methods::ResultMethodId};
+
+    matches!(
+        method,
+        BuiltinMethodId::Option(OptionMethodId::IsSome | OptionMethodId::IsNone)
+            | BuiltinMethodId::Result(ResultMethodId::IsOk | ResultMethodId::IsErr)
+    )
+}
+
 /// A checked native call's declaration selector, with its source site and plain result slot.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NativeCallFacts {
@@ -140,6 +151,49 @@ impl NativeCallFacts {
         (fields.is_empty() && indexed_field.is_empty() && payload_steps.is_empty()).then_some((*slot, *key))
     }
 
+    /// Lend the complete indexed path of a length or carrier tag observation.
+    pub fn indexed_observation(&self) -> Option<(usize, &NativeOperandFacts, bool)> {
+        use incan_lang::lang::builtins::{BuiltinFnId, method_from_parts};
+        use incan_semantics_core::{HirSourceSpan, SymbolNamespace};
+
+        if self.target.origin != SymbolOrigin::Builtin
+            || self.target.scope_discriminant.is_some()
+            || self.target.declaration_span != HirSourceSpan::new(0, 0)
+            || !self.arguments.is_empty()
+            || self.receiver.is_some()
+            || self.trait_arguments.is_some()
+            || self.future_site.is_some()
+            || !self.defaults.is_empty()
+            || self.native_constructor
+        {
+            return None;
+        }
+        let length = self.sequence_builtin() == Some(BuiltinFnId::Len);
+        if !length {
+            if self.target.namespace != SymbolNamespace::Member || self.target.kind != SemanticSourceTargetKind::Method
+            {
+                return None;
+            }
+            let (owner, member) = self.target.declaration_name.split_once('.')?;
+            let method = method_from_parts(owner, member)?;
+            if owner != method.owner() || member != method.member() || !is_carrier_predicate(method) {
+                return None;
+            }
+        }
+        let [operand] = self.operands.as_slice() else {
+            return None;
+        };
+        let CheckedTextInput::Local { slot, clone: false } = operand.value else {
+            return None;
+        };
+        (operand.parameter == 0
+            && operand.access == (CheckedOperandAccess::IndexedField { borrowed: true })
+            && operand.fields.is_empty()
+            && operand.payload_steps.is_empty()
+            && operand.indexed_field.iter().any(|step| step.index_input().is_some()))
+        .then_some((slot, operand, length))
+    }
+
     /// Recognize a canonical compiler-owned sequence function independently of its retained operand.
     fn sequence_builtin(&self) -> Option<incan_lang::lang::builtins::BuiltinFnId> {
         use incan_lang::lang::builtins::{BuiltinFnId, as_str, from_str};
@@ -196,6 +250,7 @@ impl NativeCallFacts {
     pub fn uses_ordinary_defaults(&self) -> bool {
         !self.defaults.is_empty()
             && (self.target.kind == SemanticSourceTargetKind::Function && self.uses_source_boundary()
+                || self.uses_associated_call()
                 || self.uses_method_arguments() && self.defaults.iter().all(|slot| *slot > 0))
             && !self.native_constructor
     }
@@ -255,7 +310,7 @@ impl NativeCallFacts {
             && !self.operands.is_empty()
     }
 
-    /// Whether a checked named call supplies operands or a result from a source associated declaration.
+    /// Whether a checked named call selects the operands, defaults, or result of a source associated declaration.
     pub fn uses_associated_call(&self) -> bool {
         self.target.kind == SemanticSourceTargetKind::Method
             && matches!(
@@ -263,8 +318,7 @@ impl NativeCallFacts {
                 SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
             )
             && self.receiver.is_none()
-            && (!self.operands.is_empty() || self.result.is_some())
-            && self.defaults.is_empty()
+            && (!self.operands.is_empty() || !self.defaults.is_empty() || self.result.is_some())
     }
 
     /// Whether an associated call's arguments include binders from its applied owner or method.

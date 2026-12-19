@@ -192,22 +192,6 @@ fn assigned_collection_value(
     value_operand(builder, value, span)
 }
 
-/// Lower canonical len without transferring container ownership.
-pub fn collection_length(
-    builder: &mut Builder,
-    receiver: Place,
-    destination: &Option<SourcePlace>,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let ty = place_type(&builder.locals, &receiver);
-    let reference = borrow_collection(builder, &receiver, false, span)?;
-    let output = call_destination(builder, destination, PlanType::Int, span)?;
-    let declaration = collection_length_declaration(&ty, span)?;
-    let callee = crate::collections::register_collection_declaration(builder, declaration);
-    terminate_call(builder, callee, vec![reference], output, span);
-    Ok(())
-}
-
 /// Declare a shared length read using the exact checked set or dictionary carrier.
 pub(crate) fn collection_length_declaration(
     ty: &PlanType,

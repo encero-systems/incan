@@ -482,8 +482,10 @@ impl CollectionPayload {
                 let operands: [NativeOperandFacts; 2] = std::mem::take(&mut self.projected)
                     .try_into()
                     .map_err(|_| "invalid namespace indexed comparison arity")?;
-                let is_element =
-                    |access| matches!(access, CheckedOperandAccess::Index { .. }) && version.has_element_comparisons();
+                let is_element = |access| {
+                    matches!(access, CheckedOperandAccess::Index { .. } | CheckedOperandAccess::Slice)
+                        && version.has_element_comparisons()
+                };
                 let is_indexed =
                     |access| matches!(access, CheckedOperandAccess::IndexedField { .. }) || is_element(access);
                 if !operands.iter().enumerate().all(|(ordinal, operand)| {
