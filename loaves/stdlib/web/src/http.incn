@@ -3,6 +3,7 @@
 from rust::std::io import Read, Write
 from rust::std::net import SocketAddr, TcpStream
 from rust::std::primitive import u16 as RustU16
+from rust::std::primitive import u32 as RustU32
 from rust::std::str import FromStr
 from rust::std::time import Duration, Instant
 from rust::std::vec import Vec
@@ -90,7 +91,7 @@ def _exchange(method: str, address: SocketAddr, target: str) -> Result[HttpRespo
     stream.set_write_timeout(Some(remaining)).map_err((error) => HttpError(detail=str(error)))?
     request = f"{method} {target} HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\n\r\n"
     stream.write_all(request.encode()).map_err((error) => HttpError(detail=str(error)))?
-    return _decode_response(_read_response(stream, started)?)
+    return _read_response(stream, started)
 
 
 def _http_failure(error: HttpError) -> Union[HttpError, CapabilityDenied]:
@@ -107,29 +108,73 @@ def _remaining(started: Instant) -> Result[Duration, HttpError]:
     return Ok(timeout.saturating_sub(elapsed))
 
 
-def _read_response(mut stream: TcpStream, started: Instant) -> Result[bytes, HttpError]:
-    """Read a close-delimited response within the shared deadline and byte limit."""
+def _read_response(mut stream: TcpStream, started: Instant) -> Result[HttpResponse, HttpError]:
+    """
+    Read a bounded response under the exchange deadline.
+
+    1. Read only as far as the current framing allows.
+    2. Parse the header once, carrying its scan position across reads.
+    3. Complete the declared body or wait for EOF on a close-delimited response.
+    """
     mut reply = b""
+    mut boundary = 0
+    mut status = 0
+    mut length: Option[int] = None
+    mut limit = MAX_RESPONSE_BYTES
     mut buffer: Vec[u8] = Vec.new()
-    buffer.resize(4096, 0u8)
-    while len(reply) <= MAX_RESPONSE_BYTES:
+    while true:
+        # 1. Retain one overflow byte to detect an overlong exchange or fixed-length body.
+        mut available = limit - len(reply)
+        if let Some(size) = length:
+            available = size - len(reply)
         remaining = _remaining(started)?
         stream.set_read_timeout(Some(remaining)).map_err((error) => HttpError(detail=str(error)))?
-        count = stream.read(buffer.as_mut_slice()).map_err((error) => HttpError(detail=str(error)))?
+        capacity = min([4096, available + 1])
+        buffer.resize(capacity.saturating_resize[usize](), 0u8)
+        count = int(stream.read(buffer.as_mut_slice()).map_err((error) => HttpError(detail=str(error)))?)
+        if count > available:
+            if length.is_some():
+                return Err(HttpError(detail="invalid HTTP content length"))
+            return Err(HttpError(detail="HTTP response exceeds the byte limit"))
         if count == 0:
-            return Ok(reply)
-        Vec.extend_from_slice(reply, buffer.as_slice()[:int(count)])
-    return Err(HttpError(detail="HTTP response exceeds the byte limit"))
+            if status == 0:
+                return Err(HttpError(detail="HTTP response lacks a complete header"))
+            if length.is_some():
+                return Err(HttpError(detail="invalid HTTP content length"))
+            return Ok(HttpResponse(status=status, body=reply))
+        Vec.extend_from_slice(reply, buffer.as_slice()[:count])
+
+        # 2. Keep the header only until the boundary is known.
+        if status == 0:
+            boundary = _scan_header(reply, boundary)
+            if boundary + 4 > len(reply):
+                continue
+            status, length = _decode_header(reply[:boundary])?
+            limit -= boundary + 4
+            reply = reply[boundary + 4:]
+
+        # 3. A complete fixed-length response has no dependency on peer EOF.
+        if let Some(size) = length:
+            if size > limit:
+                return Err(HttpError(detail="HTTP response exceeds the byte limit"))
+            if len(reply) > size:
+                return Err(HttpError(detail="invalid HTTP content length"))
+            if len(reply) == size:
+                return Ok(HttpResponse(status=status, body=reply))
+    return Err(HttpError(detail="HTTP response lacks a complete header"))
 
 
-def _decode_response(reply: bytes) -> Result[HttpResponse, HttpError]:
-    """Decode the HTTP status and fixed-length or close-delimited body."""
-    mut boundary = 0
-    while boundary + 4 <= len(reply) and not _ends_header(reply, boundary):
+def _scan_header(data: Borrowed[bytes], start: int) -> int:
+    """Return the delimiter or the first offset that needs more bytes to decide."""
+    mut boundary = start + 0
+    while boundary + 4 <= len(data) and not _ends_header(data, boundary):
         boundary += 1
-    if boundary + 4 > len(reply):
-        return Err(HttpError(detail="HTTP response lacks a complete header"))
-    valid, header = decode_utf8(reply[:boundary], false)
+    return boundary
+
+
+def _decode_header(raw: bytes) -> Result[tuple[int, Option[int]], HttpError]:
+    """Decode the status and the declared framing from a complete header."""
+    valid, header = decode_utf8(raw, false)
     if not valid:
         return Err(HttpError(detail="invalid HTTP response header"))
     lines = header.split("\r\n")
@@ -142,9 +187,7 @@ def _decode_response(reply: bytes) -> Result[HttpResponse, HttpError]:
     )?
     if len(status_text) != 3 or status < 200 or status > 599:
         return Err(HttpError(detail="unsupported HTTP status code"))
-    body = reply[boundary + 4:]
-    _ = _check_framing(lines[1:], len(body))?
-    return Ok(HttpResponse(status=int(status), body=body))
+    return Ok((int(status), _content_length(lines[1:])?))
 
 
 def _ends_header(data: Borrowed[bytes], start: int) -> bool:
@@ -154,9 +197,9 @@ def _ends_header(data: Borrowed[bytes], start: int) -> bool:
     )
 
 
-def _check_framing(headers: list[str], body_size: int) -> Result[None, HttpError]:
-    """Check declared body length and refuse unsupported transfer encodings."""
-    mut has_length = false
+def _content_length(headers: list[str]) -> Result[Option[int], HttpError]:
+    """Return one canonical Content-Length, or select EOF framing when the header is absent."""
+    mut declared: Option[int] = None
     for header in headers:
         parts = header.split(":")
         if len(parts) < 2 or parts[0] == "":
@@ -166,7 +209,10 @@ def _check_framing(headers: list[str], body_size: int) -> Result[None, HttpError
             return Err(HttpError(detail="unsupported HTTP transfer encoding"))
         if name == "content-length":
             length = parts[1].strip()
-            if has_length or len(parts) != 2 or length != str(body_size):
+            if declared.is_some() or len(parts) != 2:
                 return Err(HttpError(detail="invalid HTTP content length"))
-            has_length = true
-    return Ok(None)
+            size = RustU32.from_str(length).map_err((_) => HttpError(detail="invalid HTTP content length"))?
+            if length != str(size):
+                return Err(HttpError(detail="invalid HTTP content length"))
+            declared = Some(int(size))
+    return Ok(declared)

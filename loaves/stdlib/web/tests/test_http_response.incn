@@ -1,0 +1,58 @@
+"""Loopback HTTP framing through the public bounded client."""
+
+from rust::std::io import ErrorKind, Read, Write
+from rust::std::marker import Send
+from rust::std::net import TcpListener
+from rust::std::sync import Arc
+from rust::std::thread import sleep, spawn
+from rust::std::time import Duration
+from rust::std::vec import Vec
+from loaf.http import get
+
+
+type Listener = rusttype Arc[TcpListener] with Send
+
+
+def keep_open(listener: Listener) -> Result[None, str]:
+    """Write a complete reply, then require the client to close the connection first."""
+    address = listener.local_addr().map_err((error) => str(error))?
+    request = f"GET /status HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\n\r\n".encode()
+    for _ in range(500):
+        match listener.accept():
+            Ok(connection) =>
+                mut stream, _peer = connection
+                _ = stream.set_nonblocking(false).map_err((error) => str(error))?
+                _ = stream.set_read_timeout(Some(Duration.from_secs(2))).map_err((error) => str(error))?
+                mut buffer: Vec[u8] = Vec.new()
+                buffer.resize(len(request).saturating_resize[usize](), 0u8)
+                _ = stream.read_exact(buffer.as_mut_slice()).map_err((error) => str(error))?
+                assert buffer == request
+                _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r").map_err((error) => str(error))?
+                _ = stream.write_all(b"\nowned").map_err((error) => str(error))?
+                count = stream.read(buffer.as_mut_slice()).map_err((error) => str(error))?
+                if count != 0:
+                    return Err("client sent more bytes after the response")
+                return Ok(None)
+            Err(error) =>
+                if error.kind() != ErrorKind.WouldBlock:
+                    return Err(str(error))
+                sleep(Duration.from_millis(10))
+    return Err("no client connected")
+
+
+def test_fixed_length_response_finishes_before_peer_eof() -> Result[None, str]:
+    """Complete a fixed-length reply while its peer is still waiting for the client to close."""
+    listener: Listener = Arc.new(TcpListener.bind("127.0.0.1:0").map_err((error) => str(error))?)
+    _ = listener.set_nonblocking(true).map_err((error) => str(error))?
+    address = listener.local_addr().map_err((error) => str(error))?
+    worker = spawn(() => keep_open(listener))
+    response = get(f"http://{address}/status")
+    match worker.join():
+        Ok(served) => served?
+        Err(_) => return Err("loopback server did not finish")
+    match response:
+        Ok(value) =>
+            assert value.status == 200
+            assert value.body == b"owned"
+        Err(_) => return Err("client did not return the complete response")
+    return Ok(None)
