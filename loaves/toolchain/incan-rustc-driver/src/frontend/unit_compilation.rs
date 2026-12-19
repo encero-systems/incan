@@ -25,6 +25,7 @@ mod native_unit_trial;
 
 #[cfg(test)]
 mod checked_fixture {
+    use super::native_unit_trial::PreparedCheckedNative;
     use super::{Arc, BTreeMap, UnitDescription, UnitIntake, UnitKind};
     use crate::adapter::CheckedNativeCompilation;
     use sha2::{Digest, Sha256};
@@ -38,6 +39,53 @@ mod checked_fixture {
         bakery: &Path,
         authored: &[&str],
     ) -> Result<(CheckedNativeCompilation, Option<tempfile::TempDir>), Box<dyn std::error::Error>> {
+        let prepared = prepare_fixture_unit(
+            source,
+            description,
+            output,
+            bakery,
+            authored,
+            UnitKind::Library,
+            verify_stored_carrier_wire,
+        )?;
+        Ok((prepared.native, prepared.staging))
+    }
+
+    /// Prepare a cold program that reads a scalar declared by another source module.
+    pub(crate) fn prepare_fixture_sibling_scalar(
+        source: &Path,
+        description: &[u8],
+        output: &Path,
+        bakery: &Path,
+        transfer: bool,
+    ) -> Result<(CheckedNativeCompilation, Option<tempfile::TempDir>), Box<dyn std::error::Error>> {
+        let prepared = prepare_fixture_unit(
+            source,
+            description,
+            output,
+            bakery,
+            &["main.incn", "reader.incn", "provider.incn"],
+            UnitKind::Program,
+            verify_sibling_scalar_wire,
+        )?;
+        if transfer {
+            let (native, stage) = prepared.reopen_fixture_transfer(output)?;
+            Ok((native, Some(stage)))
+        } else {
+            Ok((prepared.native, prepared.staging))
+        }
+    }
+
+    /// Admit the fixture's real authored modules and installed declarations through the unit intake.
+    fn prepare_fixture_unit(
+        source: &Path,
+        description: &[u8],
+        output: &Path,
+        bakery: &Path,
+        authored: &[&str],
+        kind: UnitKind,
+        verify: impl FnOnce(&super::CheckedProgram) -> Result<(), String>,
+    ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
         let mut unit = UnitDescription::parse(description, source).map_err(|why| why.message)?;
         let inputs = authored
             .iter()
@@ -58,23 +106,51 @@ mod checked_fixture {
             .ok_or("the fixture has no installed standard Loaf")?;
         let description_path = output.with_extension("unit.json");
         std::fs::write(&description_path, description)?;
-        let arguments = vec![
+        let mut arguments = vec![
             description_path.to_string_lossy().into_owned(),
             "stored_probe".to_owned(),
             output.to_string_lossy().into_owned(),
             identity.sysroot.to_string_lossy().into_owned(),
-            "--library".to_owned(),
             "--bakery-root".to_owned(),
             bakery.to_string_lossy().into_owned(),
             "--toolchain-root".to_owned(),
             toolchain.to_string_lossy().into_owned(),
         ];
+        if kind == UnitKind::Library {
+            arguments.push("--library".to_owned());
+        }
         let intake = UnitIntake::new(&arguments, unit, crate::native_timing::Timing::requested())?;
         let mut checked = intake.check(false, None, None, None, None)?;
-        assert_eq!(checked.kind, UnitKind::Library);
-        verify_stored_carrier_wire(&checked.program)?;
-        let prepared = checked.prepare_checked_native(&arguments)?;
-        Ok((prepared.native, prepared.staging))
+        assert_eq!(checked.kind, kind);
+        verify(&checked.program)?;
+        checked.prepare_checked_native(&arguments)
+    }
+
+    /// Check the reader's own projected directory before native preparation joins the producer module.
+    fn verify_sibling_scalar_wire(program: &super::CheckedProgram) -> Result<(), String> {
+        use incan_frontend::typechecker::executable_frames::nominal_planning::{
+            decode_nominal_frames, encode_nominal_frames,
+        };
+        use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
+
+        let reader = program.modules[program.own..]
+            .iter()
+            .find(|module| module.bodies.iter().any(|body| body.name == "read"))
+            .ok_or("sibling scalar fixture lost its reader module")?;
+        assert!(reader.static_declarations.is_empty());
+        let frames = incan_lowering::namespace_nominal_frames(reader);
+        let restored = decode_nominal_frames(&encode_nominal_frames(&frames)?)?;
+        assert_eq!(restored, frames);
+        let frame = restored
+            .iter()
+            .find(|frame| frame.canonical.declaration_name == "read")
+            .ok_or("sibling scalar fixture lost its checked read")?;
+        let [read] = frame.demands.static_collections.as_slice() else {
+            return Err("sibling scalar fixture did not retain one whole-cell intent".into());
+        };
+        assert_eq!(read.operation, StaticCollectionOperation::ScalarRead);
+        assert_eq!(read.storage.storage.declaration_name, "VALUE");
+        Ok(())
     }
 
     /// Verify that the published tape retains the stored receiver carrier selected by ordinary checking.
@@ -115,7 +191,7 @@ mod checked_fixture {
 }
 
 #[cfg(test)]
-pub(crate) use checked_fixture::prepare_fixture_native;
+pub(crate) use checked_fixture::{prepare_fixture_native, prepare_fixture_sibling_scalar};
 
 /// Stage and publish the checked Incan analysis graph requested by a mixed compilation.
 fn publish_mixed_graph(path: Option<PathBuf>, graph: Option<Vec<u8>>) -> Result<(), Box<dyn std::error::Error>> {

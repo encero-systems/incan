@@ -64,9 +64,9 @@ use declaration_validation::{validate_module_declarations, validate_retained_sto
 use graph_body_pages::read_graph_body_records;
 use runtime_plan_records::{RuntimeCompletion, RuntimePlanRecords, same_requirements};
 use unit_compilation::compile_unit;
-#[cfg(test)]
-pub(crate) use unit_compilation::prepare_fixture_native;
 pub(crate) use unit_compilation::{CheckedWorker, POSITIONED_NATIVE_HANDOFF, compile_positioned_handoff};
+#[cfg(test)]
+pub(crate) use unit_compilation::{prepare_fixture_native, prepare_fixture_sibling_scalar};
 
 /// Environment variable naming the file where the census receives every refusal of one compilation, one per line.
 ///

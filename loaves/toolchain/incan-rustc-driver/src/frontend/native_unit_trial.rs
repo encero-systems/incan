@@ -47,6 +47,22 @@ pub(super) struct PreparedCheckedNative {
     pub(super) body_evaluations: usize,
 }
 
+#[cfg(test)]
+impl PreparedCheckedNative {
+    /// Exercise the worker's native and checked-body admission against the fixture's sealed extents.
+    pub(super) fn reopen_fixture_transfer(
+        self,
+        output: &std::path::Path,
+    ) -> Result<(CheckedNativeCompilation, tempfile::TempDir), Box<dyn std::error::Error>> {
+        let stage = prepare_handoff_directory(output, self.staging)?;
+        let directory = stage.path();
+        let native = self.native.stage(directory)?;
+        let bodies = self.body_inputs.stage(directory)?;
+        let layouts = bodies.bind(directory, &directory.join("checked-frames"))?;
+        Ok((native.open(directory, layouts, None)?, stage))
+    }
+}
+
 impl CheckedUnit<'_> {
     /// Drive the current checked source and runtime selections through the native declaration route.
     pub(super) fn compile_native_trial(

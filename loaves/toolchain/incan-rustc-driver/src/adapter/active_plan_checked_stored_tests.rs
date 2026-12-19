@@ -3,7 +3,7 @@
 use incan_mir_plan_native::{Callee, CalleeKind, Plan, TerminatorKind};
 
 use super::{CheckedNativeCompilation, NativeBodySource};
-use crate::native_declarations::{CallableDeclarations, DeclarationInputs};
+use crate::native_declarations::{CallableDeclarations, CallableHeader, DeclarationInputs};
 
 #[path = "active_plan_checked_stored_source.rs"]
 mod stored_source;
@@ -143,6 +143,66 @@ const OVEN_OPERATIONS: &str = concat!(
     "\n\npub def native_generator_sum() -> float:\n",
     "    return native_float_source().sum()\n",
 );
+
+/// Claim the same cold sibling-module scalar through the resident and transferred body providers.
+#[test]
+fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() -> Result<(), Box<dyn std::error::Error>>
+{
+    use incan_mir_plan_native::{Constant, OperandKind, PlanType};
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let source = root.join("main.incn");
+    std::fs::write(
+        &source,
+        "from reader import read\n\ndef main() -> None:\n    println(read())\n",
+    )?;
+    std::fs::write(
+        root.join("reader.incn"),
+        "from provider import VALUE\n\npub def read() -> int:\n    return VALUE\n",
+    )?;
+    std::fs::write(root.join("provider.incn"), "pub static VALUE: int = 3\n")?;
+    let descriptor = crate::adapter::tests::describe_native_fixture(&source, "release")?;
+    let bakery = root.join("native-bakery");
+    std::fs::create_dir(&bakery)?;
+    let (resident, _resident_stage) =
+        crate::frontend::prepare_fixture_sibling_scalar(&source, &descriptor, &root.join("resident"), &bakery, false)?;
+    let (transferred, _transfer_stage) = crate::frontend::prepare_fixture_sibling_scalar(
+        &source,
+        &descriptor,
+        &root.join("transferred"),
+        &bakery,
+        true,
+    )?;
+    let reader = |header: &CallableHeader| {
+        std::path::Path::new(header.span.file.as_str())
+            .file_name()
+            .is_some_and(|file| file == "reader.incn")
+    };
+    let path = "incan_native_runtime::read_static_int_in_unit";
+    let resident_body = claim_fixture_body(&resident, reader)?;
+    let transferred_body = claim_fixture_body(&transferred, reader)?;
+    assert!(**resident_body == **transferred_body);
+    for native in [&resident, &transferred] {
+        let declaration = native
+            .declarations()
+            .0
+            .externals
+            .iter()
+            .find(|external| external.path == path)
+            .ok_or("prepared sibling scalar has no runtime declaration")?;
+        assert_eq!(declaration.parameters, [PlanType::U64, PlanType::Int, PlanType::Int]);
+        assert_eq!(declaration.return_type, PlanType::Int);
+    }
+    let read = resident_body.blocks.iter().any(|block| {
+        matches!(&block.terminator.kind, TerminatorKind::Call(callee, inputs, ..)
+            if matches!(&callee.kind, CalleeKind::External(name) if name == path)
+                && matches!(inputs.as_slice(), [_, _, initial]
+                    if matches!(initial.kind, OperandKind::Literal(Constant::Int(3)))))
+    });
+    assert!(read, "sibling scalar lost the selected literal runtime read");
+    Ok(())
+}
 
 /// Compare the exact roster and requested effects of the stored protocol's normal library operations.
 #[test]
@@ -409,14 +469,7 @@ fn verify_body_externals(
     name: &str,
     accessors: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (plan, headers, _) = native.declarations();
-    let declarations =
-        DeclarationInputs::from_parts(plan, CallableDeclarations::Headers(headers), &native.roster().indexes);
-    let position = headers
-        .iter()
-        .position(|header| header.name.ends_with(name))
-        .ok_or_else(|| format!("the native projection fixture has no declared function {name}"))?;
-    let body = native.body_provider().claim(position, &declarations)?;
+    let body = claim_fixture_body(native, |header| header.name.ends_with(name))?;
     let calls = body
         .blocks
         .iter()
@@ -433,6 +486,27 @@ fn verify_body_externals(
         println!("checked-native-body\t{name}\t{accessor}");
     }
     Ok(())
+}
+
+/// Open the exact checked owner through the fixture's admitted native declaration and body provider.
+fn claim_fixture_body(
+    native: &CheckedNativeCompilation,
+    matches_owner: impl Fn(&CallableHeader) -> bool,
+) -> Result<std::sync::Arc<incan_mir_plan_native::PositionedFunction>, Box<dyn std::error::Error>> {
+    let (plan, headers, _) = native.declarations();
+    let declarations =
+        DeclarationInputs::from_parts(plan, CallableDeclarations::Headers(headers), &native.roster().indexes);
+    let Some(position) = headers.iter().position(matches_owner) else {
+        return Err(format!(
+            "fixture has no selected callable in {:?}",
+            headers
+                .iter()
+                .map(|header| (&header.name, header.span.file.as_str()))
+                .collect::<Vec<_>>()
+        )
+        .into());
+    };
+    Ok(native.body_provider().claim(position, &declarations)?)
 }
 
 /// Demand a checked body that needs to materialize an owned nominal from borrowed storage.
