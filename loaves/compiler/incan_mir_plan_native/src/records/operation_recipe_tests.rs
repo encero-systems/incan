@@ -6,8 +6,8 @@ use crate::{CalleeKind, SourceSpan, SpanFile};
 use super::{
     BorrowedOperationFrame, Callee, ExternalFunction, FormatOperation, FrameOperationRecipes, FrameOperationTable,
     LexicalSite, OperandAccess, OperandSource, OperationAddress, OperationEffect, OperationFrameOrigin,
-    OperationFrameSelector, OperationOperand, OperationRecipe, OperationResult, OperationRoute, PlanType,
-    decode_operation_recipe_root, encode_operation_recipe_root,
+    OperationFrameSelector, OperationOperand, OperationRecipe, OperationRecipeReader, OperationResult, OperationRoute,
+    PlanType, decode_operation_recipe_root, encode_operation_recipe_root, write_operation_recipe_roots,
 };
 
 /// Put one format operation and its typed target behind an original statement and operand address.
@@ -118,5 +118,62 @@ fn operation_recipe_codec_binds_nominals_and_checks_effect_references() -> Resul
         decode_operation_recipe_root(malformed, &mut preserving_remap(), &[]),
         Err(why) if why.contains("absent effect")
     ));
+    Ok(())
+}
+
+/// A large checked frame continues the same owner without restating its directory or losing prior effect references.
+#[test]
+fn operation_recipe_codec_continues_large_frames_in_bounded_roots() -> Result<(), String> {
+    let mut large = frame(3, CalleeKind::FormatValue(PlanType::StringRef, true), None);
+    large.table.operations = (0..20_000)
+        .map(|part| OperationRecipe {
+            address: OperationAddress {
+                site: SiteOrdinal(0),
+                input: OperationInput::FormatPart(part),
+            },
+            route: OperationRoute::Format(FormatOperation::Native(0)),
+            operands: Vec::new(),
+            result: OperationResult::None,
+            effects: vec![0],
+        })
+        .collect();
+    let mut roots = Vec::new();
+    let expected = [large];
+    write_operation_recipe_roots(
+        frame_views(&expected).into_iter(),
+        &mut preserving_remap(),
+        &[],
+        |root| {
+            roots.push(root);
+            Ok(())
+        },
+    )?;
+    assert!(roots.len() > 1);
+
+    let mut incomplete = OperationRecipeReader::default();
+    let first = roots.first().ok_or("missing first operation root")?;
+    incomplete.read(first.clone(), &mut preserving_remap(), &[], |_| {
+        Err("partial frame reached its consumer".into())
+    })?;
+    assert!(incomplete.finish().is_err());
+
+    let mut misplaced = OperationRecipeReader::default();
+    let last = roots.last().ok_or("missing final operation root")?;
+    assert!(
+        misplaced
+            .read(last.clone(), &mut preserving_remap(), &[], |_| Ok(()))
+            .is_err()
+    );
+
+    let mut reader = OperationRecipeReader::default();
+    let mut restored = Vec::new();
+    for root in roots {
+        reader.read(root, &mut preserving_remap(), &[], |frame| {
+            restored.push(frame);
+            Ok(())
+        })?;
+    }
+    reader.finish()?;
+    assert!(restored == expected);
     Ok(())
 }

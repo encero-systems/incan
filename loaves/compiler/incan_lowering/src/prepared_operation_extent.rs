@@ -6,12 +6,12 @@ use incan_mir_plan_native::ExternalFunction;
 use incan_mir_plan_native::nominal::preserving_remap;
 use incan_mir_plan_native::operation_recipe::{
     BorrowedOperationFrame, MAX_OPERATION_RECIPE_BYTES, OperationFrameOrigin, OperationFrameSelector,
-    decode_operation_recipe_root, encode_operation_recipe_root,
+    OperationRecipeReader, write_operation_recipe_roots,
 };
 
 use super::{FrameAddress, OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames};
 
-const SECTION: &[u8; 8] = b"INCOPR01";
+const SECTION: &[u8; 8] = b"INCOPR02";
 
 /// Keep each staged root in its own owned backing so Plan admission can take it without a copy.
 pub struct NativeRecipeExtent {
@@ -50,15 +50,11 @@ impl NativeRecipeExtent {
 
     /// Attach each admitted table to the exact pending owner, before the driver can expose any body.
     pub(super) fn attach(self, pending: &mut [PendingFrame], externals: &[ExternalFunction]) -> Result<(), String> {
-        let mut previous = None;
+        let mut reader = OperationRecipeReader::default();
         let mut placement = preserving_remap();
         for root in self.roots {
-            for frame in decode_operation_recipe_root(root, &mut placement, externals)? {
+            reader.read(root, &mut placement, externals, |frame| {
                 let position = frame.selector.pending;
-                if previous.is_some_and(|earlier| earlier >= position) {
-                    return Err("checked operation receipt repeats or reorders a pending owner".into());
-                }
-                previous = Some(position);
                 let slot = pending
                     .get(position)
                     .ok_or("checked operation receipt names an absent owner")?;
@@ -72,9 +68,10 @@ impl NativeRecipeExtent {
                     .and_then(OrdinaryRecipe::recipe_frame_mut)
                     .ok_or("checked operation receipt has no checked declaration for its owner")?;
                 declaration.operation_table = Some(frame.table);
-            }
+                Ok(())
+            })?;
         }
-        Ok(())
+        reader.finish()
     }
 }
 
@@ -116,31 +113,17 @@ impl PreparedOrdinaryFrames {
         mut writer: impl Write,
         externals: &[ExternalFunction],
     ) -> Result<(), String> {
-        const FRAME_BATCH: usize = 64;
-
         writer.write_all(SECTION).map_err(|why| why.to_string())?;
-        let mut batch = Vec::with_capacity(FRAME_BATCH);
-        for (position, slot) in self.pending.iter().enumerate() {
-            let Some(selector) = slot.operation_selector(position) else {
-                continue;
-            };
-            let Some(table) = slot
-                .declaration
-                .as_ref()
-                .and_then(OrdinaryRecipe::recipe_frame)
-                .and_then(|frame| frame.operation_table.as_ref())
-            else {
-                continue;
-            };
-            batch.push(BorrowedOperationFrame { selector, table });
-            if batch.len() == FRAME_BATCH {
-                write_root(&mut writer, &batch, externals)?;
-                batch.clear();
-            }
-        }
-        if !batch.is_empty() {
-            write_root(&mut writer, &batch, externals)?;
-        }
+        let frames = self.pending.iter().enumerate().filter_map(|(position, slot)| {
+            let selector = slot.operation_selector(position)?;
+            let table = slot.declaration.as_ref()?.recipe_frame()?.operation_table.as_ref()?;
+            Some(BorrowedOperationFrame { selector, table })
+        });
+        write_operation_recipe_roots(frames, &mut preserving_remap(), externals, |bytes| {
+            let length = u32::try_from(bytes.len()).map_err(|_| "checked operation root exceeds its extent")?;
+            writer.write_all(&length.to_be_bytes()).map_err(|why| why.to_string())?;
+            writer.write_all(&bytes).map_err(|why| why.to_string())
+        })?;
         writer.write_all(&0_u32.to_be_bytes()).map_err(|why| why.to_string())
     }
 }
@@ -188,16 +171,4 @@ impl PendingFrame {
         }
         Ok(())
     }
-}
-
-/// Encode and release one root before accepting any following frame tables.
-fn write_root(
-    writer: &mut impl Write,
-    frames: &[BorrowedOperationFrame<'_>],
-    externals: &[ExternalFunction],
-) -> Result<(), String> {
-    let bytes = encode_operation_recipe_root(frames, &mut preserving_remap(), externals)?;
-    let length = u32::try_from(bytes.len()).map_err(|_| "checked operation root exceeds its extent")?;
-    writer.write_all(&length.to_be_bytes()).map_err(|why| why.to_string())?;
-    writer.write_all(&bytes).map_err(|why| why.to_string())
 }

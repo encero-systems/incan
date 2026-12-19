@@ -23,6 +23,7 @@ pub(super) static FRAME: Shape = Shape {
     path: "incan.native-plan-operation-frame/1",
     body: ShapeBody::Record(&[
         field(b"owner_", "owner", "tuple<u64,u64,enum@6f70726f6c65>"),
+        field(b"part__", "part", "tuple<u64,boolean>"),
         field(b"sites_", "sites", "list<tuple<option<u64>,enum@6f7073697465>>"),
         field(b"effect", "effects", "list<enum@6f7065666374>"),
         field(b"ops___", "operations", "list<record@6f7065726f77>"),

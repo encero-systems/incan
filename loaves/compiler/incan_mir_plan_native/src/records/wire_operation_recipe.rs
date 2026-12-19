@@ -18,10 +18,9 @@ use super::function::{restore_target, store_binding, store_target};
 use super::layout::{read_source_span, wire_source_span};
 use super::operation_recipe::{
     BorrowedOperationFrame, CallOperation, CollectionOperation, ComparisonInstruction, ComparisonOperation,
-    FormatOperation, FrameOperationRecipes, FrameOperationTable, GuardedArgument, GuardedComparisonBody,
-    GuardedComparisonRecipe, OperandAccess, OperandSource, OperationEffect, OperationFrameOrigin,
-    OperationFrameSelector, OperationOperand, OperationRecipe, OperationRefusal, OperationResult, OperationRoute,
-    RaceOperation,
+    FormatOperation, GuardedArgument, GuardedComparisonBody, GuardedComparisonRecipe, OperandAccess, OperandSource,
+    OperationEffect, OperationFrameOrigin, OperationFrameSelector, OperationOperand, OperationRecipe, OperationRefusal,
+    OperationResult, OperationRoute, RaceOperation, RecipePart,
 };
 use super::wire_body_records::{read_stored_projection, read_stored_type, wire_stored_projection, wire_stored_type};
 use super::wire_function_records::{StoredTarget, read_stored_target, wire_stored_target};
@@ -53,16 +52,9 @@ impl RecipePlacement<'_> {
 
     /// Emit one root entry with its original pending position and all its lexical positions.
     pub(super) fn write_frame(&mut self, frame: &BorrowedOperationFrame<'_>) -> Result<Wire, String> {
-        let OperationFrameSelector {
-            pending,
-            source,
-            origin,
-        } = frame.selector;
         Ok(Wire::Record(vec![
-            required(
-                b"owner_",
-                Wire::Tuple(vec![ordinal(pending), ordinal(source), write_origin(origin)]),
-            ),
+            required(b"owner_", write_owner(frame.selector)),
+            required(b"part__", write_part(0, true)),
             required(b"sites_", list(&frame.table.sites, write_site)?),
             required(
                 b"effect",
@@ -75,32 +67,33 @@ impl RecipePlacement<'_> {
         ]))
     }
 
-    /// Admit a complete frame before any operation or its effects can be placed.
-    pub(super) fn read_frame(&mut self, row: &Wire) -> Result<FrameOperationRecipes, String> {
-        let [effects, operations, selector, sites] = wire_fields(row, 4)? else {
+    /// Admit a positioned root part. Complete frame validation waits for the final shared-table part.
+    pub(super) fn read_part(&mut self, row: &Wire) -> Result<RecipePart, String> {
+        let [effects, operations, selector, part, sites] = wire_fields(row, 5)? else {
             return Err("invalid native recipe frame fields".into());
         };
         let [pending, source, origin] = tuple_items(&selector.value, 3)? else {
             return Err("invalid native recipe owner".into());
         };
-        let frame = FrameOperationRecipes {
+        let [sequence, last] = tuple_items(&part.value, 2)? else {
+            return Err("invalid native recipe continuation".into());
+        };
+        Ok(RecipePart {
             selector: OperationFrameSelector {
                 pending: read_ordinal(pending)?,
                 source: read_ordinal(source)?,
                 origin: read_origin(origin)?,
             },
-            table: FrameOperationTable {
-                sites: read_list(&sites.value, read_site)?.into(),
-                effects: read_list(&effects.value, |effect| self.read_effect(effect))?,
-                operations: read_list(&operations.value, |operation| self.read_operation(operation))?,
-            },
-        };
-        frame.table.validate()?;
-        Ok(frame)
+            sequence: read_ordinal(sequence)?,
+            last: boolean_value(last)?,
+            sites: read_list(&sites.value, read_site)?,
+            effects: read_list(&effects.value, |effect| self.read_effect(effect))?,
+            operations: read_list(&operations.value, |operation| self.read_operation(operation))?,
+        })
     }
 
     /// Reuse Plan target and span bytes and carry the admitted slot for exact runtime bindings.
-    fn write_effect(&mut self, effect: &OperationEffect) -> Result<Wire, String> {
+    pub(super) fn write_effect(&mut self, effect: &OperationEffect) -> Result<Wire, String> {
         Ok(match effect {
             OperationEffect::Target { callee, external } => {
                 if matches!(callee.kind, CalleeKind::Value(_)) {
@@ -184,7 +177,7 @@ impl RecipePlacement<'_> {
     }
 
     /// Store the addressed operation with typed instructions rather than checked or native executable operands.
-    fn write_operation(&mut self, operation: &OperationRecipe) -> Result<Wire, String> {
+    pub(super) fn write_operation(&mut self, operation: &OperationRecipe) -> Result<Wire, String> {
         let (input, index) = operation.address.input.wire_case();
         let result = match &operation.result {
             OperationResult::None => unit(b"none__"),
@@ -472,8 +465,22 @@ impl RecipePlacement<'_> {
     }
 }
 
+/// Keep the same pending frame and source role on every continuation.
+pub(super) fn write_owner(owner: OperationFrameSelector) -> Wire {
+    Wire::Tuple(vec![
+        ordinal(owner.pending),
+        ordinal(owner.source),
+        write_origin(owner.origin),
+    ])
+}
+
+/// Carry the continuation sequence and frame completion independently of lexical table indices.
+pub(super) fn write_part(sequence: usize, last: bool) -> Wire {
+    Wire::Tuple(vec![ordinal(sequence), Wire::Boolean(last)])
+}
+
 /// Preserve the checked lexical edge with the same variant IDs as the checked directory.
-fn write_site(site: &LexicalSite) -> Result<Wire, String> {
+pub(super) fn write_site(site: &LexicalSite) -> Result<Wire, String> {
     let (tag, index) = site.component.wire_case();
     Ok(Wire::Tuple(vec![
         write_optional_ordinal(site.parent.map(|site| site.0))?,

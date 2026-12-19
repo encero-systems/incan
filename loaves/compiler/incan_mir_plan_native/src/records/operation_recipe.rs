@@ -7,12 +7,17 @@ use internal_models_native::namespace_operation_sites::{LexicalSite, OperationAd
 
 use crate::nominal::NominalRemap;
 use crate::positions::WirePositions;
-use crate::wire::{Wire, list, read_list, read_owned_wire, required, wire_fields, write_wire};
+use crate::wire::{Wire, list, required, write_wire};
 use crate::{Callee, ExternalFunction, PlanType, Projection};
 
 use super::schema_operation_recipe::ROOT;
 use super::wire_operation_recipe::RecipePlacement;
 use super::wire_schema::OPERATION_RECIPE_SCHEMA;
+
+#[path = "operation_recipe_stream.rs"]
+mod stream;
+pub(super) use stream::RecipePart;
+pub use stream::{OperationRecipeReader, write_operation_recipe_roots};
 
 /// Largest operation root admitted by the same budget as other typed native Plan roots.
 pub const MAX_OPERATION_RECIPE_BYTES: u32 = crate::wire::MAX_RECORD_BYTES as u32;
@@ -42,22 +47,13 @@ pub fn decode_operation_recipe_root(
     remap: &mut NominalRemap,
     externals: &[ExternalFunction],
 ) -> Result<Vec<FrameOperationRecipes>, String> {
-    let value = read_owned_wire(bytes, ROOT, &OPERATION_RECIPE_SCHEMA)?;
-    let [frames] = wire_fields(&value, 1)? else {
-        return Err("invalid native recipe root".into());
-    };
-    let mut placement = RecipePlacement {
-        remap,
-        externals,
-        positions: WirePositions::preserve(),
-    };
-    let frames = read_list(&frames.value, |frame| placement.read_frame(frame))?;
-    if frames
-        .windows(2)
-        .any(|pair| pair[0].selector.pending >= pair[1].selector.pending)
-    {
-        return Err("unordered or duplicate native recipe owner".into());
-    }
+    let mut frames = Vec::new();
+    let mut reader = OperationRecipeReader::default();
+    reader.read(bytes, remap, externals, |frame| {
+        frames.push(frame);
+        Ok(())
+    })?;
+    reader.finish()?;
     Ok(frames)
 }
 
