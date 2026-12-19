@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use incan_frontend::body_ir::retained_dependency_call_targets;
-use incan_frontend::checker_records::{NamespaceDeclarationUse, NamespacePlanningSource};
+use incan_frontend::checker_records::{NamespaceDeclarationUse, NamespacePlanningError, NamespacePlanningSource};
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
 use incan_frontend::typechecker::executable_frames::{NamespaceDefaultRows, NamespacePlanRoster};
 use incan_lowering::{PlanFrameSource, RecordedLayouts, namespace_plan_frames};
@@ -41,10 +41,10 @@ pub(super) struct SelectedPlanning {
     namespace: String,
     access: FrameAccess,
     scopes: Arc<GraphScopeAccess>,
-    opened: OnceLock<Result<NamespaceLayoutRecord, String>>,
+    opened: OnceLock<Result<NamespaceLayoutRecord, NamespacePlanningError>>,
     layouts: OnceLock<Result<Vec<LayoutWitness>, String>>,
-    preparation: OnceLock<Result<NamespacePreparationRecord, String>>,
-    roster: OnceLock<Result<NamespacePlanRoster, String>>,
+    preparation: OnceLock<Result<NamespacePreparationRecord, NamespacePlanningError>>,
+    roster: OnceLock<Result<NamespacePlanRoster, NamespacePlanningError>>,
     defaults: OnceLock<Result<NamespaceDefaultRows, String>>,
 }
 
@@ -90,20 +90,27 @@ impl SelectedPlanning {
         let source = &self.reference.key.identity;
         self.roster()?
             .scope_digests()?
-            .map(|digest| self.scopes.locate(source, digest))
+            .map(|digest| self.scopes.locate(source, digest).map_err(String::from))
             .collect()
     }
 
     /// Share the admitted roster extent between the declaration, scope and default consumers.
-    fn roster(&self) -> Result<&NamespacePlanRoster, String> {
+    fn roster(&self) -> Result<&NamespacePlanRoster, NamespacePlanningError> {
         self.roster
-            .get_or_init(|| NamespacePlanRoster::open(self.read()?.declarations()?, &self.reference.key.identity))
+            .get_or_init(|| {
+                NamespacePlanRoster::open(
+                    self.read()?
+                        .declarations()
+                        .map_err(NamespacePlanningError::Projection)?,
+                    &self.reference.key.identity,
+                )
+            })
             .as_ref()
             .map_err(Clone::clone)
     }
 
     /// Decode the compact roster, with graph binding reads attributed to each exact consumer.
-    fn plan_roster(&self, demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, String> {
+    fn plan_roster(&self, demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, NamespacePlanningError> {
         let roster = self.roster()?;
         let source = &self.reference.key.identity;
         let reason = match demand {
@@ -125,7 +132,7 @@ impl SelectedPlanning {
     }
 
     /// Borrow the companion's admitted backing for a consumer that needs one of its fields.
-    fn read(&self) -> Result<&NamespaceLayoutRecord, String> {
+    fn read(&self) -> Result<&NamespaceLayoutRecord, NamespacePlanningError> {
         self.opened.get_or_init(|| self.open()).as_ref().map_err(Clone::clone)
     }
 
@@ -148,25 +155,28 @@ impl SelectedPlanning {
         let roster = self.roster()?;
         let rows = self
             .defaults
-            .get_or_init(|| roster.defaults())
+            .get_or_init(|| roster.defaults().map_err(String::from))
             .as_ref()
             .map_err(Clone::clone)?;
         rows.read(roster.bytes(), frame, slot, &self.reference.key.identity, rebindings)
     }
 
     /// Open the exact selected address and validate its binding to the same executable namespace.
-    fn open(&self) -> Result<NamespaceLayoutRecord, String> {
+    fn open(&self) -> Result<NamespaceLayoutRecord, NamespacePlanningError> {
         let _span = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::open_namespace_planning",
             module = self.reference.key.identity.as_str(), bytes = self.reference.length,
         )
         .entered();
-        let view = self.access.read_planning(&self.reference)?;
+        let view = self
+            .access
+            .read_planning(&self.reference)
+            .map_err(NamespacePlanningError::Admission)?;
         tracing::trace!(
             target: "incan::invocation", module = self.reference.key.identity.as_str(),
             value_bytes = view.0.len(), "namespace planning value",
         );
-        NamespaceLayoutRecord::open(&view, &self.namespace)
+        NamespaceLayoutRecord::open(&view, &self.namespace).map_err(NamespacePlanningError::from)
     }
 }
 
@@ -203,22 +213,22 @@ impl PlanFrameSource for SelectedPlanning {
 
 impl NamespacePlanningSource for SelectedPlanning {
     /// Lend the positioned targets from the same authenticated companion the Plan can consume.
-    fn read_targets(&self) -> Result<Arc<[CanonicalSymbolId]>, String> {
+    fn read_targets(&self) -> Result<Arc<[CanonicalSymbolId]>, NamespacePlanningError> {
         let _span = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::decode_namespace_call_targets",
             module = self.reference.key.identity.as_str(),
         )
         .entered();
-        self.read()?.call_targets()
+        self.read()?.call_targets().map_err(NamespacePlanningError::Projection)
     }
 
     /// Inventory positioned native frames and join the full scopes selected by the checked consumer.
-    fn read_declarations(&self, demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, String> {
+    fn read_declarations(&self, demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, NamespacePlanningError> {
         self.plan_roster(demand)
     }
 
     /// Borrow the call and construction facts from the same verified companion.
-    fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String> {
+    fn read_preparation(&self) -> Result<&NamespacePreparationRecord, NamespacePlanningError> {
         self.preparation
             .get_or_init(|| {
                 let _span = tracing::trace_span!(
@@ -226,7 +236,7 @@ impl NamespacePlanningSource for SelectedPlanning {
                     module = self.reference.key.identity.as_str(),
                 )
                 .entered();
-                self.read()?.preparation()
+                self.read()?.preparation().map_err(NamespacePlanningError::Projection)
             })
             .as_ref()
             .map_err(Clone::clone)

@@ -9,7 +9,7 @@ use internal_models_native::namespace_rows::{IndexedCheckedList, encode_prepared
 
 use super::super::super::{Cell, Project, restore_executable_module_value, to_atom, to_cell};
 use super::super::field;
-use super::{ScopeDirectory, has_deferred_declaration, validate_scope_slots};
+use super::{NamespacePlanningError, ScopeDirectory, has_deferred_declaration, validate_scope_slots};
 
 static WIRE: LazyLock<Result<PreparedWireReader, String>> =
     LazyLock::new(internal_models::prepare_namespace_plan_roster_reader);
@@ -94,11 +94,23 @@ impl TypedRoster {
     }
 
     /// Read only the fields needed to locate and authorize nominal scopes.
-    pub(super) fn scope_directory(&self, source: &str) -> Result<ScopeDirectory, String> {
-        let owner = String::restore(to_cell(self.0.field(false, b"source")?)?)?;
+    pub(super) fn scope_directory(&self, source: &str) -> Result<ScopeDirectory, NamespacePlanningError> {
+        let owner = self
+            .0
+            .field(false, b"source")
+            .and_then(|value| to_cell(value).map_err(String::from))
+            .and_then(String::restore)
+            .map_err(NamespacePlanningError::Projection)?;
         if owner.is_empty() || owner != source {
-            return Err("planning roster belongs to another namespace".into());
+            return Err(NamespacePlanningError::Owner(
+                "planning roster belongs to another namespace".into(),
+            ));
         }
+        self.scope_slots().map_err(NamespacePlanningError::Projection)
+    }
+
+    /// Restore the checked scope directory after its owner has matched the selected namespace.
+    fn scope_slots(&self) -> Result<ScopeDirectory, String> {
         let Cell::List(digests) = to_cell(self.0.field(false, b"scopes")?)? else {
             return Err("planning roster has no scope digests".into());
         };

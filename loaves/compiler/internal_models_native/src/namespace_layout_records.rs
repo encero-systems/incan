@@ -19,6 +19,27 @@ use internal_models_bindings::{
 
 const ROW: &[u8] = b"nslay5\x00";
 
+/// Refusals while admitting the exact namespace planning companion.
+#[derive(Debug, Clone)]
+pub enum NamespaceLayoutAdmissionError {
+    /// The companion failed its size, shape, selector, or field checks.
+    Admission(String),
+    /// The companion refers to a different executable namespace.
+    Owner,
+}
+
+impl std::fmt::Display for NamespaceLayoutAdmissionError {
+    /// Render the codec detail or explain the ownership mismatch.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Admission(detail) => formatter.write_str(detail),
+            Self::Owner => formatter.write_str("namespace planning companion disagrees with the selected namespace"),
+        }
+    }
+}
+
+impl std::error::Error for NamespaceLayoutAdmissionError {}
+
 /// The authenticated companion's backing. Each consumer opens only its own fields.
 pub struct NamespaceLayoutRecord {
     rows: RowSet,
@@ -384,24 +405,26 @@ impl NamespaceLayoutRecord {
     pub fn open_owned(mut bytes: Vec<u8>, expected_namespace: &str) -> Result<Self, String> {
         let owner = internal_models_bindings::take_mapped_bytes(&mut bytes)?;
         let view = internal_models_bindings::complete_view(&owner).ok_or("missing mapped namespace companion")?;
-        Self::open(&view, expected_namespace)
+        Self::open(&view, expected_namespace).map_err(|error| error.to_string())
     }
 
     /// Validate one bounded companion against the executable digest selected by the same graph snapshot.
-    pub fn open(view: &MappedView, expected_namespace: &str) -> Result<Self, String> {
+    pub fn open(view: &MappedView, expected_namespace: &str) -> Result<Self, NamespaceLayoutAdmissionError> {
+        use NamespaceLayoutAdmissionError::{Admission, Owner};
         let rows = admit_graph_input(
             GraphRowInput::Mapped(view),
             &description(),
-            &mut graph_read_budget()?,
+            &mut graph_read_budget().map_err(Admission)?,
             MAX_GRAPH_RECORD_BYTES,
-        )?;
+        )
+        .map_err(Admission)?;
         if row_key(&rows, 0) != ROW || row_field_count(&rows, 0) != 7 {
-            return Err("invalid checked namespace layout fields".into());
+            return Err(Admission("invalid checked namespace layout fields".into()));
         }
         let record = Self { rows };
-        let namespace = text_value(record.field(b"ns____")?)?;
+        let namespace = text_value(record.field(b"ns____").map_err(Admission)?).map_err(Admission)?;
         if namespace != expected_namespace || !full_digest(&format!("sha256:{namespace}")) {
-            return Err("namespace planning companion disagrees with the selected namespace".into());
+            return Err(Owner);
         }
         Ok(record)
     }
@@ -533,7 +556,7 @@ mod tests {
         )?;
         let backing = mapped_bytes(&encoded)?;
         let mapped = complete_view(&backing).ok_or("missing namespace test mapping")?;
-        let decoded = NamespaceLayoutRecord::open(&mapped, &namespace)?;
+        let decoded = NamespaceLayoutRecord::open(&mapped, &namespace).map_err(|error| error.to_string())?;
         assert!(NamespaceLayoutRecord::open(&mapped, &"bc".repeat(32)).is_err());
         assert_eq!(decoded.frames()?.as_ref(), std::slice::from_ref(&frame));
         assert!(decoded.layouts()?.is_empty());

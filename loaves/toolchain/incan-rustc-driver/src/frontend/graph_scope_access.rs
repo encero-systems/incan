@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-use incan_frontend::checker_records::ExecutableScopeWitness;
+use incan_frontend::checker_records::{ExecutableScopeWitness, NamespacePlanningError};
 use incan_frontend::typechecker::executable_frames::open_mapped_graph_executable_scope;
 use incan_semantics_core::body_ir::SharedIdentities;
 use internal_models::{ExecutableSnapshot, NamespaceReference, PreparedWireReader};
@@ -36,7 +36,7 @@ struct StagedScopes {
 
 #[derive(Default)]
 struct ScopeState {
-    reader: Option<Result<ScopeReader, String>>,
+    reader: Option<Result<ScopeReader, NamespacePlanningError>>,
     decoded: HashMap<String, HashMap<String, ScopeValue>>,
 }
 
@@ -68,14 +68,17 @@ enum ScopeRequest {
     Read(
         ScopeAddress,
         Option<RetainedScope>,
-        mpsc::Sender<Result<ScopeValue, String>>,
+        mpsc::Sender<Result<ScopeValue, NamespacePlanningError>>,
     ),
-    Locate(ScopeAddress, mpsc::Sender<Result<NamespaceReference, String>>),
+    Locate(
+        ScopeAddress,
+        mpsc::Sender<Result<NamespaceReference, NamespacePlanningError>>,
+    ),
 }
 
 impl ScopeReader {
     /// Start one lazy reader for the request's exact graph. Opening the snapshot here keeps its lease on this thread.
-    fn start(request: PathBuf, bakery: Option<PathBuf>) -> Result<Self, String> {
+    fn start(request: PathBuf, bakery: Option<PathBuf>) -> Result<Self, NamespacePlanningError> {
         let (requests, queries) = mpsc::sync_channel(0);
         let parent = tracing::Span::current();
         let owner = thread::Builder::new()
@@ -84,7 +87,9 @@ impl ScopeReader {
                 let snapshot = parent.in_scope(|| open_snapshot(&request, bakery.as_deref()));
                 drop(parent);
                 for query in queries {
-                    let snapshot = snapshot.as_ref().map_err(Clone::clone);
+                    let snapshot = snapshot
+                        .as_ref()
+                        .map_err(|detail| NamespacePlanningError::Admission(detail.clone()));
                     match query {
                         ScopeRequest::Read(address, retained, reply) => {
                             let _ = reply
@@ -93,12 +98,15 @@ impl ScopeReader {
                         ScopeRequest::Locate(address, reply) => {
                             let _ = reply.send(snapshot.and_then(|selected| {
                                 internal_models::executable_scope_reference(selected, &address.module, &address.digest)
+                                    .map_err(NamespacePlanningError::from)
                             }));
                         }
                     }
                 }
             })
-            .map_err(|error| format!("cannot start executable scope reader: {error}"))?;
+            .map_err(|error| {
+                NamespacePlanningError::Admission(format!("cannot start executable scope reader: {error}"))
+            })?;
         Ok(Self {
             requests: Some(requests),
             owner: Some(owner),
@@ -110,19 +118,27 @@ impl ScopeReader {
         snapshot: &ExecutableSnapshot,
         address: &ScopeAddress,
         retained: Option<RetainedScope>,
-    ) -> Result<ScopeValue, String> {
+    ) -> Result<ScopeValue, NamespacePlanningError> {
         let prior = retained.as_ref().map_or(&None, |scope| &scope.revision);
-        let selected = internal_models::select_executable_scope(snapshot, &address.module, &address.digest, prior)?;
+        let selected = internal_models::select_executable_scope(snapshot, &address.module, &address.digest, prior)
+            .map_err(NamespacePlanningError::from)?;
         let bindings = match (selected.value, retained) {
             (None, Some(retained)) => retained.bindings,
             (Some(view), Some(retained)) => {
-                authenticate_retained_scope(view.0.as_bytes(), &address.digest, retained.bindings)?
+                authenticate_retained_scope(view.0.as_bytes(), &address.digest, retained.bindings)
+                    .map_err(NamespacePlanningError::Admission)?
             }
             (Some(view), None) => {
-                let reader = EXECUTABLE_SCOPES.as_ref().map_err(Clone::clone)?;
+                let reader = EXECUTABLE_SCOPES
+                    .as_ref()
+                    .map_err(|detail| NamespacePlanningError::Admission(detail.clone()))?;
                 open_mapped_graph_executable_scope(reader, &view, &address.module, &address.digest)?
             }
-            (None, None) => return Err("scope selection omitted its opened value".into()),
+            (None, None) => {
+                return Err(NamespacePlanningError::Projection(
+                    "scope selection omitted its opened value".into(),
+                ));
+            }
         };
         Ok(ScopeValue {
             revision: selected.revision,
@@ -131,11 +147,16 @@ impl ScopeReader {
     }
 
     /// Ask the snapshot owner to open one frame.
-    fn read(&self, module: &str, digest: &str, retained: Option<RetainedScope>) -> Result<ScopeValue, String> {
+    fn read(
+        &self,
+        module: &str,
+        digest: &str,
+        retained: Option<RetainedScope>,
+    ) -> Result<ScopeValue, NamespacePlanningError> {
         let (reply, result) = mpsc::channel();
         self.requests
             .as_ref()
-            .ok_or("the executable scope reader is closed")?
+            .ok_or_else(|| NamespacePlanningError::Admission("the executable scope reader is closed".into()))?
             .send(ScopeRequest::Read(
                 ScopeAddress {
                     module: module.to_owned(),
@@ -144,16 +165,18 @@ impl ScopeReader {
                 retained,
                 reply,
             ))
-            .map_err(|_| "the executable scope reader stopped")?;
-        result.recv().map_err(|_| "the executable scope reader stopped")?
+            .map_err(|_| NamespacePlanningError::Admission("the executable scope reader stopped".into()))?;
+        result
+            .recv()
+            .map_err(|_| NamespacePlanningError::Admission("the executable scope reader stopped".into()))?
     }
 
     /// Select a deferred scope extent through the open snapshot without reading or decoding that scope.
-    fn locate(&self, module: &str, digest: &str) -> Result<NamespaceReference, String> {
+    fn locate(&self, module: &str, digest: &str) -> Result<NamespaceReference, NamespacePlanningError> {
         let (reply, result) = mpsc::channel();
         self.requests
             .as_ref()
-            .ok_or("the executable scope reader is closed")?
+            .ok_or_else(|| NamespacePlanningError::Admission("the executable scope reader is closed".into()))?
             .send(ScopeRequest::Locate(
                 ScopeAddress {
                     module: module.to_owned(),
@@ -161,8 +184,10 @@ impl ScopeReader {
                 },
                 reply,
             ))
-            .map_err(|_| "the executable scope reader stopped")?;
-        result.recv().map_err(|_| "the executable scope reader stopped")?
+            .map_err(|_| NamespacePlanningError::Admission("the executable scope reader stopped".into()))?;
+        result
+            .recv()
+            .map_err(|_| NamespacePlanningError::Admission("the executable scope reader stopped".into()))?
     }
 }
 
@@ -234,8 +259,11 @@ impl GraphScopeAccess {
     }
 
     /// Lend the immutable scope address through the same snapshot used for actual executable reads.
-    pub(super) fn locate(&self, module: &str, digest: &str) -> Result<NamespaceReference, String> {
-        let mut state = self.state.lock().map_err(|_| "executable scope cache is poisoned")?;
+    pub(super) fn locate(&self, module: &str, digest: &str) -> Result<NamespaceReference, NamespacePlanningError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| NamespacePlanningError::Admission("executable scope cache is poisoned".into()))?;
         state
             .reader
             .get_or_insert_with(|| ScopeReader::start(self.request.clone(), self.bakery.clone()))
@@ -245,7 +273,12 @@ impl GraphScopeAccess {
     }
 
     /// Share one checked scope per module and complete digest for the lifetime of this request.
-    pub(super) fn resolve(&self, source: &str, digest: &str, reason: &str) -> Result<SharedIdentities, String> {
+    pub(super) fn resolve(
+        &self,
+        source: &str,
+        digest: &str,
+        reason: &str,
+    ) -> Result<SharedIdentities, NamespacePlanningError> {
         self.select(source, digest, None, reason).map(|scope| scope.bindings)
     }
 
@@ -282,8 +315,11 @@ impl GraphScopeAccess {
         digest: &str,
         retained: Option<RetainedScope>,
         reason: &str,
-    ) -> Result<ScopeValue, String> {
-        let mut state = self.state.lock().map_err(|_| "executable scope cache is poisoned")?;
+    ) -> Result<ScopeValue, NamespacePlanningError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| NamespacePlanningError::Admission("executable scope cache is poisoned".into()))?;
         if let Some(value) = state.decoded.get(source).and_then(|scopes| scopes.get(digest)) {
             return Ok(value.clone());
         }
@@ -312,13 +348,18 @@ impl GraphScopeAccess {
 
 impl StagedScopes {
     /// Restore one scope from its admitted exchange range and check its owner and content digest.
-    fn read(&self, source: &str, digest: &str) -> Result<ScopeValue, String> {
+    fn read(&self, source: &str, digest: &str) -> Result<ScopeValue, NamespacePlanningError> {
         let reference = self
             .ranges
             .get(&(source.to_owned(), digest.to_owned()))
-            .ok_or("checked executable scope has no admitted range")?;
-        let view = self.access.read(reference).map_err(|why| format!("{why:?}"))?;
-        let reader = EXECUTABLE_SCOPES.as_ref().map_err(Clone::clone)?;
+            .ok_or(NamespacePlanningError::MissingScope)?;
+        let view = self
+            .access
+            .read(reference)
+            .map_err(|why| NamespacePlanningError::Admission(format!("{why:?}")))?;
+        let reader = EXECUTABLE_SCOPES
+            .as_ref()
+            .map_err(|detail| NamespacePlanningError::Admission(detail.clone()))?;
         let bindings = open_mapped_graph_executable_scope(reader, &view, source, digest)?;
         Ok(ScopeValue {
             revision: reference.frame_digest.clone(),

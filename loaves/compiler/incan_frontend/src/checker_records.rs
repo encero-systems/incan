@@ -79,19 +79,23 @@ pub enum NamespaceDeclarationUse<'a> {
     NativePreparation(&'a HashSet<&'a CanonicalSymbolId>),
 }
 
+mod namespace_planning_error;
+pub use namespace_planning_error::NamespacePlanningError;
+
 /// Independently authenticated namespace facts used before opening executable statements.
 pub trait NamespacePlanningSource: std::fmt::Debug + Send + Sync {
     /// Return the exact positioned targets of this namespace that may need canonical rebinding.
-    fn read_targets(&self) -> Result<std::sync::Arc<[incan_semantics_core::CanonicalSymbolId]>, String>;
+    fn read_targets(&self)
+    -> Result<std::sync::Arc<[incan_semantics_core::CanonicalSymbolId]>, NamespacePlanningError>;
 
     /// Restore the positioned native declarations and join only the full scopes authorized by this use.
     fn read_declarations(
         &self,
         demand: NamespaceDeclarationUse<'_>,
-    ) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
+    ) -> Result<incan_semantics_core::body_ir::BodyIrModule, NamespacePlanningError>;
 
     /// Lend the positioned calls and exact constructions proved by this namespace.
-    fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String>;
+    fn read_preparation(&self) -> Result<&NamespacePreparationRecord, NamespacePlanningError>;
 }
 
 /// Immutable metadata shared by checking and a resident compiler's verified namespace body.

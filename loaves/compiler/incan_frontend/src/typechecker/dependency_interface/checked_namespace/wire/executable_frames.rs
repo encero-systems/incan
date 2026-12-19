@@ -120,13 +120,14 @@ pub fn open_mapped_graph_executable_scope(
     view: &internal_models::MappedView,
     source: &str,
     digest: &str,
-) -> Result<SharedIdentities, CheckedNamespaceError> {
+) -> Result<SharedIdentities, crate::checker_records::NamespacePlanningError> {
+    use crate::checker_records::NamespacePlanningError;
+
     if hex::encode(Sha256::digest(view.0.as_bytes())) != digest {
-        return Err(scope_digest_mismatch());
+        return Err(NamespacePlanningError::Admission(scope_digest_mismatch().to_string()));
     }
-    let entries = internal_models::decode_executable_scope_view(reader, view, &source.to_owned())
-        .map_err(CheckedNamespaceError::Codec)?;
-    restore_executable_scope_entries(entries)
+    let entries = internal_models::decode_executable_scope_view(reader, view, &source.to_owned())?;
+    restore_executable_scope_entries(entries).map_err(|error| NamespacePlanningError::Projection(error.to_string()))
 }
 
 /// The refusal of a scope value whose bytes are not the ones its selected digest names.
@@ -702,19 +703,19 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     )?;
     let planning = encode_namespace_plan_roster(source, &mut module, &packed, &[])?;
     assert!(planning.starts_with(b"CRMB"));
-    use crate::checker_records::NamespaceDeclarationUse;
+    use crate::checker_records::{NamespaceDeclarationUse, NamespacePlanningError};
     let plan_only = NamespaceDeclarationUse::NativePreparation(&Default::default());
-    assert!(
+    assert!(matches!(
         open_namespace_plan_roster(&planning, "other.incn", plan_only, |_, _, _| {
-            Err("opened scope for a different source".into())
-        })
-        .is_err()
-    );
+            Err(NamespacePlanningError::MissingScope)
+        }),
+        Err(NamespacePlanningError::Owner(_))
+    ));
     let default_rows = NamespaceDefaultRows::open(&planning)?;
     let native = open_namespace_plan_roster(&planning, source, plan_only, |_, reason, owner| {
-        Err(format!(
+        Err(NamespacePlanningError::Projection(format!(
             "native preparation opened full nominal bindings of {owner}: {reason}"
-        ))
+        )))
     })?;
     verify_indexed_embedded_scopes(source, bytes, packed.slots.len(), &native, &restored)?;
     use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness};
@@ -739,8 +740,11 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
             packed
                 .values
                 .get(digest)
-                .ok_or_else(|| "missing planning scope".to_owned())
-                .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
+                .ok_or(NamespacePlanningError::MissingScope)
+                .and_then(|bytes| {
+                    open_graph_executable_scope(bytes, source, digest)
+                        .map_err(|error| NamespacePlanningError::Projection(error.to_string()))
+                })
         },
     )?;
     verify_planning_defaults(&mut receiver, &default_rows, &planning, source)?;
@@ -880,6 +884,7 @@ fn verify_selected_planning_scopes(
         .as_ref()
         .ok_or("selected fixture member has no identity")?]
     .into();
+    use crate::checker_records::NamespacePlanningError;
     let mut reads = 0;
     let opened = open_namespace_plan_roster(
         bytes,
@@ -889,8 +894,9 @@ fn verify_selected_planning_scopes(
             assert_eq!(reason, "checked source member");
             assert_eq!(owner, frame.direct_call_id.path());
             reads += 1;
-            let value = packed.values.get(digest).ok_or("missing selected fixture scope")?;
-            open_graph_executable_scope(value, source, digest).map_err(String::from)
+            let value = packed.values.get(digest).ok_or(NamespacePlanningError::MissingScope)?;
+            open_graph_executable_scope(value, source, digest)
+                .map_err(|error| NamespacePlanningError::Projection(error.to_string()))
         },
     )?;
     assert_eq!(reads, 1);

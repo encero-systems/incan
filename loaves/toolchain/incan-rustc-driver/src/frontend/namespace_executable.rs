@@ -211,7 +211,9 @@ impl NamespaceExecutableFrames {
             NamespaceBodyDemand::StaticInitializer => rows.static_initializer(position, frame),
             NamespaceBodyDemand::DecoratorOriginal => rows.decorator_original(position, frame),
             NamespaceBodyDemand::DecoratorInitializer => rows.decorator_initializer(position, frame),
-            _ => rows.body(position, frame, |digest| self.scopes.resolve(source, digest, reason)),
+            _ => rows.body(position, frame, |digest| {
+                self.scopes.resolve(source, digest, reason).map_err(String::from)
+            }),
         }
         .map(BodyExecution::from)
     }

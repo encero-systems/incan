@@ -13,7 +13,7 @@ use internal_models::MappedView;
 use internal_models_native::namespace_nominal_records::{FrameCarrierRead, FrameMemberReceiver, NominalFrameFacts};
 
 use crate::body_ir::{CallRebindings, apply_default_call_rebindings};
-use crate::checker_records::NamespaceDeclarationUse;
+use crate::checker_records::{NamespaceDeclarationUse, NamespacePlanningError};
 
 use super::{ExecutableScopeRecords, validate_scope_slots};
 
@@ -130,9 +130,9 @@ pub(super) fn is_projected(body: &Body) -> bool {
 }
 
 /// Split the versioned roster field into its checked inventory and the independently read default rows.
-fn plan_roster_payload(bytes: &[u8]) -> Result<(u32, &[u8], &[u8]), String> {
+fn plan_roster_payload(bytes: &[u8]) -> Result<(u32, &[u8], &[u8]), NamespacePlanningError> {
     let ((version, roster_bytes), data): ((u32, usize), _) =
-        postcard::take_from_bytes(bytes).map_err(|error| error.to_string())?;
+        postcard::take_from_bytes(bytes).map_err(|error| NamespacePlanningError::Admission(error.to_string()))?;
     if !matches!(
         version,
         SCOPE_DIRECTORY_VERSION
@@ -141,9 +141,15 @@ fn plan_roster_payload(bytes: &[u8]) -> Result<(u32, &[u8], &[u8]), String> {
             | DECORATED_SCOPE_VERSION
             | STATIC_ROLE_VERSION
             | DECORATED_EXECUTION_VERSION
-    ) || roster_bytes > data.len()
-    {
-        return Err("unsupported namespace planning roster or invalid field length".into());
+    ) {
+        return Err(NamespacePlanningError::Version(format!(
+            "unsupported namespace planning roster version {version}"
+        )));
+    }
+    if roster_bytes > data.len() {
+        return Err(NamespacePlanningError::Admission(
+            "invalid namespace planning roster field length".into(),
+        ));
     }
     let (roster, defaults) = data.split_at(roster_bytes);
     Ok((version, roster, defaults))
@@ -444,7 +450,7 @@ pub struct NamespacePlanRoster {
     view: MappedView,
     source: String,
     typed: Option<Arc<TypedRoster>>,
-    directory: OnceLock<Result<RosterDirectory, String>>,
+    directory: OnceLock<Result<RosterDirectory, NamespacePlanningError>>,
 }
 
 type ScopeDirectory = (Vec<Option<String>>, Vec<usize>);
@@ -457,9 +463,13 @@ struct RosterDirectory {
 
 impl NamespacePlanRoster {
     /// Select the typed model or the exact legacy format while leaving declarations and defaults unopened.
-    pub fn open(view: MappedView, source: &str) -> Result<Self, String> {
+    pub fn open(view: MappedView, source: &str) -> Result<Self, NamespacePlanningError> {
         let typed = TypedRoster::is_typed(view.0.as_bytes())
-            .then(|| TypedRoster::open(&view).map(Arc::new))
+            .then(|| {
+                TypedRoster::open(&view)
+                    .map(Arc::new)
+                    .map_err(NamespacePlanningError::Admission)
+            })
             .transpose()?;
         Ok(Self {
             view,
@@ -475,7 +485,7 @@ impl NamespacePlanRoster {
     }
 
     /// Lend the scope directory, remembering the authenticated source it was validated against.
-    fn directory(&self) -> Result<&RosterDirectory, String> {
+    fn directory(&self) -> Result<&RosterDirectory, NamespacePlanningError> {
         self.directory
             .get_or_init(|| match &self.typed {
                 Some(typed) => Ok(RosterDirectory {
@@ -498,15 +508,17 @@ impl NamespacePlanRoster {
     }
 
     /// Lend the scope digests without opening declarations or default bodies.
-    pub fn scope_digests(&self) -> Result<impl Iterator<Item = &String>, String> {
+    pub fn scope_digests(&self) -> Result<impl Iterator<Item = &String>, NamespacePlanningError> {
         Ok(self.directory()?.scopes.0.iter().flatten())
     }
 
     /// Open the default directory without reading any individual computation.
-    pub fn defaults(&self) -> Result<NamespaceDefaultRows, String> {
+    pub fn defaults(&self) -> Result<NamespaceDefaultRows, NamespacePlanningError> {
         match &self.typed {
-            Some(typed) => NamespaceDefaultRows::open_typed(Arc::clone(typed)),
-            None => NamespaceDefaultRows::open_legacy(self.bytes()),
+            Some(typed) => {
+                NamespaceDefaultRows::open_typed(Arc::clone(typed)).map_err(NamespacePlanningError::Projection)
+            }
+            None => NamespaceDefaultRows::open_legacy(self.bytes()).map_err(NamespacePlanningError::Projection),
         }
     }
 
@@ -514,31 +526,42 @@ impl NamespacePlanRoster {
     pub fn declarations(
         &self,
         demand: NamespaceDeclarationUse<'_>,
-        resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, String>,
-    ) -> Result<BodyIrModule, String> {
+        resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, NamespacePlanningError>,
+    ) -> Result<BodyIrModule, NamespacePlanningError> {
         let directory = self.directory()?;
         let (version, module) = if let Some((version, range)) = &directory.legacy_module {
             let module = self
                 .bytes()
                 .get(range.clone())
-                .ok_or("legacy planning module exceeds its roster")?;
-            (*version, decode_module(module).map_err(|error| error.to_string())?)
+                .ok_or_else(|| NamespacePlanningError::Admission("legacy planning module exceeds its roster".into()))?;
+            (*version, decode_module(module)?)
         } else {
-            let typed = self.typed.as_ref().ok_or("missing typed planning roster")?;
-            (TYPED_ROSTER_VERSION, typed.module()?)
+            let typed = self
+                .typed
+                .as_ref()
+                .ok_or_else(|| NamespacePlanningError::Admission("missing typed planning roster".into()))?;
+            (
+                TYPED_ROSTER_VERSION,
+                typed.module().map_err(NamespacePlanningError::Projection)?,
+            )
         };
         restore_roster(module, version, &directory.scopes, demand, resolve)
     }
 }
 
 /// Read the legacy directory and leave the checked declaration extent borrowed from the original backing.
-fn legacy_directory<'a>(bytes: &'a [u8], expected_source: &str) -> Result<(ScopeDirectory, &'a [u8]), String> {
+fn legacy_directory<'a>(
+    bytes: &'a [u8],
+    expected_source: &str,
+) -> Result<(ScopeDirectory, &'a [u8]), NamespacePlanningError> {
     let ((source, scopes, slots), module): ((&str, Vec<Option<String>>, Vec<usize>), _) =
-        postcard::take_from_bytes(bytes).map_err(|error| error.to_string())?;
+        postcard::take_from_bytes(bytes).map_err(|error| NamespacePlanningError::Admission(error.to_string()))?;
     if source != expected_source || source.is_empty() {
-        return Err("planning roster belongs to another namespace".into());
+        return Err(NamespacePlanningError::Owner(
+            "planning roster belongs to another namespace".into(),
+        ));
     }
-    validate_scope_slots(&scopes, &slots)?;
+    validate_scope_slots(&scopes, &slots).map_err(NamespacePlanningError::Projection)?;
     Ok(((scopes, slots), module))
 }
 
@@ -549,16 +572,22 @@ pub fn open_namespace_plan_roster(
     bytes: &[u8],
     expected_source: &str,
     demand: NamespaceDeclarationUse<'_>,
-    resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, String>,
-) -> Result<BodyIrModule, String> {
+    resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, NamespacePlanningError>,
+) -> Result<BodyIrModule, NamespacePlanningError> {
     if TypedRoster::is_typed(bytes) {
-        let typed = TypedRoster::open_bytes(bytes)?;
+        let typed = TypedRoster::open_bytes(bytes).map_err(NamespacePlanningError::Admission)?;
         let directory = typed.scope_directory(expected_source)?;
-        return restore_roster(typed.module()?, TYPED_ROSTER_VERSION, &directory, demand, resolve);
+        return restore_roster(
+            typed.module().map_err(NamespacePlanningError::Projection)?,
+            TYPED_ROSTER_VERSION,
+            &directory,
+            demand,
+            resolve,
+        );
     }
     let (version, bytes, _) = plan_roster_payload(bytes)?;
     let (directory, module) = legacy_directory(bytes, expected_source)?;
-    let module = decode_module(module).map_err(|error| error.to_string())?;
+    let module = decode_module(module)?;
     restore_roster(module, version, &directory, demand, resolve)
 }
 
@@ -568,8 +597,8 @@ fn restore_roster(
     version: u32,
     (scopes, slots): &ScopeDirectory,
     demand: NamespaceDeclarationUse<'_>,
-    mut resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, String>,
-) -> Result<BodyIrModule, String> {
+    mut resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, NamespacePlanningError>,
+) -> Result<BodyIrModule, NamespacePlanningError> {
     let separate_scopes = match version {
         SCOPE_DIRECTORY_VERSION => slots.len(),
         LAYOUT_BINDINGS_VERSION => module.bodies.len(),
@@ -588,7 +617,9 @@ fn restore_roster(
         || (version >= STATIC_ROLE_VERSION && computed_static_bodies(&mut module).any(|body| !is_projected(body)))
         || (version >= DECORATED_EXECUTION_VERSION && decorated_bodies(&mut module).any(|body| !is_projected(body)))
     {
-        return Err("planning roster has conflicting executable scope ownership".into());
+        return Err(NamespacePlanningError::Projection(
+            "planning roster has conflicting executable scope ownership".into(),
+        ));
     }
     let mut opened = vec![None; scopes.len()];
     let mut scope = |slot: usize, reason: &str, owner: &str| {
@@ -600,7 +631,7 @@ fn restore_roster(
             None => SharedIdentities::default(),
         };
         opened[slot] = Some(Arc::clone(&bindings));
-        Ok::<_, String>(bindings)
+        Ok::<_, NamespacePlanningError>(bindings)
     };
     let (body_slots, layout_slots) = slots.split_at(module.bodies.len());
     for (body, &slot) in module.bodies.iter_mut().zip(body_slots) {
@@ -631,8 +662,8 @@ fn restore_layout_scopes(
     slots: &[usize],
     version: u32,
     demand: NamespaceDeclarationUse<'_>,
-    mut scope: impl FnMut(usize, &str, &str) -> Result<SharedIdentities, String>,
-) -> Result<(), String> {
+    mut scope: impl FnMut(usize, &str, &str) -> Result<SharedIdentities, NamespacePlanningError>,
+) -> Result<(), NamespacePlanningError> {
     let selected = match demand {
         NamespaceDeclarationUse::NativePreparation(selected) if version != SCOPE_DIRECTORY_VERSION => Some(selected),
         _ => None,

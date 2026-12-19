@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use incan_frontend::checker_records::{GraphBodyRecords, NamespaceDeclarationUse, NamespacePlanningSource};
+use incan_frontend::checker_records::{
+    GraphBodyRecords, NamespaceDeclarationUse, NamespacePlanningError, NamespacePlanningSource,
+};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::BodyIrModule;
@@ -135,7 +137,7 @@ fn read_declarations(
 }
 
 /// Keep preparation refusals attached to the authenticated source identity.
-fn preparation_refusal(source: &str, why: &str) -> CliDiagnosticFailure {
+fn preparation_refusal(source: &str, why: &NamespacePlanningError) -> CliDiagnosticFailure {
     super::namespace_body_refusal(format!("graph namespace `{source}` planning companion refused: {why}"))
 }
 
@@ -263,8 +265,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use incan_frontend::checker_records::{
-        GraphBodyRecord, GraphBodyRecordSource, GraphNamespaceRecord, NamespaceDeclarationUse, NamespacePlanningSource,
-        NamespacePreparationRecord, RecordAdapterFault,
+        GraphBodyRecord, GraphBodyRecordSource, GraphNamespaceRecord, NamespaceDeclarationUse, NamespacePlanningError,
+        NamespacePlanningSource, NamespacePreparationRecord, RecordAdapterFault,
     };
     use incan_semantics_core::{
         CanonicalSymbolId,
@@ -283,22 +285,25 @@ mod tests {
 
     impl NamespacePlanningSource for DeclarationReader {
         /// These empty declaration modules do not import a callable.
-        fn read_targets(&self) -> Result<Arc<[CanonicalSymbolId]>, String> {
+        fn read_targets(&self) -> Result<Arc<[CanonicalSymbolId]>, NamespacePlanningError> {
             Ok(Arc::default())
         }
 
         /// Count the declaration reads independently of executable address lookups.
-        fn read_declarations(&self, _demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, String> {
+        fn read_declarations(
+            &self,
+            _demand: NamespaceDeclarationUse<'_>,
+        ) -> Result<BodyIrModule, NamespacePlanningError> {
             self.0.fetch_add(1, Ordering::Relaxed);
             let mut module = BodyIrModule::declarations_only("main".into());
             let layout = native_enum_declaration("fixture::Choice", Vec::new(), vec![("A".into(), Vec::new())])
-                .ok_or("missing fixture Rust enum identity")?;
+                .ok_or_else(|| NamespacePlanningError::Projection("missing fixture Rust enum identity".into()))?;
             module.enum_declarations.push(layout);
             Ok(module)
         }
 
         /// The fixture's empty namespace has no checked requirements.
-        fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String> {
+        fn read_preparation(&self) -> Result<&NamespacePreparationRecord, NamespacePlanningError> {
             Ok(&self.1)
         }
     }

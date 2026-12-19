@@ -7,7 +7,6 @@ use incan_frontend::typechecker::executable_frames::ExecutableScopeRecords;
 use incan_lowering::{NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, namespace_nominal_frames};
 use incan_mir_plan_native::fold_native_frame;
 use incan_semantics_core::body_ir::BodyIrModule;
-use incan_semantics_core::executable_representation::CheckedBodyRole;
 
 pub(super) const STATIC_OPERATIONS: &str = concat!(
     "def first() -> set[int]:\n    return {1}\n\n",
@@ -101,7 +100,7 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
         &planning,
         file,
         NamespaceDeclarationUse::NativePreparation(&Default::default()),
-        |_, _, _| Err("static placement opened an ordinary declaration scope".into()),
+        |_, _, _| Err(incan_frontend::checker_records::NamespacePlanningError::MissingScope),
     )?;
     let reader = internal_models::prepare_executable_namespace_reader()?;
     let rows = GraphExecutableBodyRows::open(
@@ -161,7 +160,7 @@ fn checked_graph_and_spool_restore_independent_decorator_roles() -> Result<(), B
         &planning,
         file,
         NamespaceDeclarationUse::NativePreparation(&Default::default()),
-        |_, _, _| Err("decorator placement opened an ordinary declaration scope".into()),
+        |_, _, _| Err(incan_frontend::checker_records::NamespacePlanningError::MissingScope),
     )?;
     let reader = internal_models::prepare_executable_namespace_reader()?;
     let rows = GraphExecutableBodyRows::open(
