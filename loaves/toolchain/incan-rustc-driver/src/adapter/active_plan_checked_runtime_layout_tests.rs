@@ -100,7 +100,11 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         tables,
         layouts,
         placed.span,
-        &[RecipeOmission::FormatText, RecipeOmission::DeferredDefault],
+        &[
+            RecipeOmission::FormatText,
+            RecipeOmission::DeferredDefault,
+            RecipeOmission::HashLength,
+        ],
     )
 }
 
@@ -140,6 +144,7 @@ enum RecipeOmission {
     RaceArmFormat,
     FormatText,
     DeferredDefault,
+    HashLength,
 }
 
 impl RecipeOmission {
@@ -150,6 +155,7 @@ impl RecipeOmission {
             Self::RaceArmFormat => "_r0",
             Self::FormatText => "format_diagnostic_fields",
             Self::DeferredDefault => "format_with_deferred_default",
+            Self::HashLength => "hash_length",
         }
     }
 
@@ -159,6 +165,7 @@ impl RecipeOmission {
         matches!(
             (self, route),
             (Self::Race, OperationRoute::Race(_))
+                | (Self::HashLength, OperationRoute::Collection(_))
                 | (
                     Self::FormatText | Self::DeferredDefault | Self::RaceArmFormat,
                     OperationRoute::Format(FormatOperation::Text)

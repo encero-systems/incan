@@ -176,6 +176,7 @@ pub(super) const COLLECTION_SOURCE: &str = concat!(
     "        if self.offset >= len(self.items):\n            return None\n",
     "        value = self.items[self.offset]\n        self.offset += 1\n        return Some(value)\n",
     "pub def byte_slice_count(data: bytes) -> int:\n    return len(data.as_slice())\n",
+    "pub def hash_length(values: Set[int]) -> int:\n    return len(values)\n",
     "pub const BAKED_PAIR: FrozenList[tuple[str, str]] = [(\"a\", \"b\")]\n",
     "pub def baked_pair_count() -> int:\n    mut count = 0\n",
     "    for left, right in BAKED_PAIR:\n        count += len(left) + len(right)\n    return count\n",

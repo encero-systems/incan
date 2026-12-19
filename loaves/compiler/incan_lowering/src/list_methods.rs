@@ -588,9 +588,19 @@ fn checked_list_call(
     arity: usize,
     span: &SourceSpan,
 ) -> Result<(bool, ExternalFunction), String> {
+    let claim = builder.require_operation(input)?;
+    collection_signature(builder, &claim, arity, span)
+}
+
+/// Recover a checked collection ABI from the exact selected effect and ordered instructions.
+fn collection_signature(
+    builder: &Builder,
+    claim: &crate::operation_cursor::OperationClaim,
+    arity: usize,
+    span: &SourceSpan,
+) -> Result<(bool, ExternalFunction), String> {
     use incan_mir_plan_native::operation_recipe::{OperationEffect, OperationResult, OperationRoute};
 
-    let claim = builder.require_operation(input)?;
     let recipe = claim.recipe();
     let OperationRoute::Collection(selection) = &recipe.route else {
         return Err(format!(
@@ -807,12 +817,24 @@ pub fn lower_list_builtin(
         let output = call_destination(builder, destination, PlanType::Int, span)?;
         return crate::slice_inputs::emit_slice_length(builder, read_place(place, false, span), length, output, span);
     }
+    if let Some(claim) = builder
+        .operation_cursor
+        .as_ref()
+        .and_then(|cursor| cursor.claim(OperationInput::Receiver))
+    {
+        let (_, declaration) = collection_signature(builder, &claim, 1, span)?;
+        return lower_declared_collection_length(builder, arguments, destination, declaration, span);
+    }
     // An indexed nested list, such as `len(rows[1])`, is measured through the copy a shared list argument reads.
     if indexes_nested_list(builder, arguments) {
         let element = borrowed_list_argument(builder, arguments, 0, false, span)?;
         return list_length(builder, element, destination, span);
     }
     let ty = argument_type(builder, arguments, 0, span)?;
+    if builder.operation_cursor.is_some() && is_positioned_collection_length(&arguments[0], &ty) {
+        builder.require_operation(OperationInput::Receiver)?;
+        return Err("checked collection length has no usable declaration".into());
+    }
     match &ty {
         PlanType::NativeArray(_, count) => {
             let output = call_destination(builder, destination, PlanType::Int, span)?;
@@ -851,12 +873,73 @@ pub fn lower_list_builtin(
     let receiver = shared_receiver_place(builder, arguments, 0, span)?;
     let storage = place_type(&builder.locals, &receiver);
     let declaration = collection_length_declaration(&storage, span)?.ok_or("unsupported Body IR len on non-list")?;
-    let reference = if matches!(declaration.parameters.as_slice(), [PlanType::ListRef(..)]) {
-        list_borrow(builder, receiver, false, span)?
-    } else {
-        borrow_collection(builder, &receiver, false, span)?
-    };
+    let reference = length_receiver(builder, receiver, &declaration, span)?;
     emit_collection_length(builder, declaration, reference, destination, span)
+}
+
+/// Match a checked local collection position represented by the native length declaration walk.
+fn is_positioned_collection_length(argument: &ArgumentElement, carrier: &PlanType) -> bool {
+    let Some(SourceOperand::Place(read)) = argument.as_one() else {
+        return false;
+    };
+    let vector = matches!(
+        carrier,
+        PlanType::List(..) | PlanType::ListRef(..) | PlanType::ListMutRef(..)
+    );
+    let hash_table = matches!(
+        carrier,
+        PlanType::Set(_)
+            | PlanType::SetRef(_)
+            | PlanType::SetMutRef(_)
+            | PlanType::Dict(..)
+            | PlanType::DictRef(..)
+            | PlanType::DictMutRef(..)
+    );
+    read.place.local_id().is_some()
+        && (vector || hash_table)
+        && (read.place.projection.iter().all(|step| {
+            matches!(
+                step,
+                PlaceElem::Field {
+                    canonical: Some(_),
+                    structural: false,
+                    ..
+                }
+            )
+        }) || vector && matches!(read.place.projection.as_slice(), [PlaceElem::Deref]))
+}
+
+/// Prepare the checked receiver according to its declared length signature and issue that exact target.
+fn lower_declared_collection_length(
+    builder: &mut Builder,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    declaration: ExternalFunction,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    if declaration.return_type != PlanType::Int {
+        return Err("checked collection length has a mismatched native result".into());
+    }
+    let receiver = shared_receiver_place(builder, arguments, 0, span)?;
+    let reference = length_receiver(builder, receiver, &declaration, span)?;
+    if declaration.parameters.as_slice() != [value_type(builder, &reference)?] {
+        return Err("checked collection length has a mismatched native receiver".into());
+    }
+    emit_collection_length(builder, declaration, reference, destination, span)
+}
+
+/// Lend the receiver according to the already declared vector or hash table parameter.
+fn length_receiver(
+    builder: &mut Builder,
+    receiver: Place,
+    declaration: &ExternalFunction,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    if matches!(declaration.parameters.as_slice(), [PlanType::ListRef(..)]) {
+        list_borrow(builder, receiver, false, span)
+    } else {
+        borrow_collection(builder, &receiver, false, span)
+    }
 }
 
 /// Choose the mutable collection length ABI from the selected value's native storage.

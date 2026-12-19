@@ -32,8 +32,12 @@ impl FrameSelection<'_> {
         match &call.kind {
             CollectionCallKind::Length(fields) => {
                 let storage = crate::frame_collection_uses::selected_field_type(self, call.local, fields, intrinsics)?;
-                if let Some(element) = crate::slice_inputs::slice_element(&storage) {
-                    let external = crate::slice_inputs::slice_length_declaration(&element, span);
+                let signature = if let Some(element) = crate::slice_inputs::slice_element(&storage) {
+                    Some(crate::slice_inputs::slice_length_declaration(&element, span))
+                } else {
+                    crate::list_methods::collection_length_declaration(&storage, span)?
+                };
+                if let Some(external) = signature {
                     dependencies.operations.collection_call(
                         position,
                         OperationInput::Receiver,
