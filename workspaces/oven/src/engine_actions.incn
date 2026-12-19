@@ -14,7 +14,7 @@ from compiler_owner_retirement import retire_stale_readers
 from engine_messages import BindingOutcome, Captured, Complete, CompletionStatus, Message
 from engine_overlay import is_editor_view, preparation_stop_report
 from files import discard_file, write
-from engine_replies import send
+from engine_replies import request_console, send
 from request_directory import serve_from, served
 from engine_programs import (
     CheckProjections, NativeUnit, PreparedProgram, ProgramOutcome, check_program, obtain, prepare_program,
@@ -123,15 +123,14 @@ def settled_request(
     """
     # 1. The compiler owns whole-unit production; the engine holds no semantic closure after this activation.
     run = hexlify(pending.request)
-    directory = store.joinpath("engine/console")
-    directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+    console = request_console(store, pending.request)
+    Path(console).parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     if pending.command == "check":
         announce_capture(pending, channel)?
-        return settled_check(store, admission, pending, directory.joinpath(run).0)
+        return settled_check(store, admission, pending, console)
     mut attempts = GraphAttempts()
     # Each retry starts from at least the revision that changed an input. Unrelated or equal writes settle under the
     # publication lock; when the other requests stop changing actual inputs there is no further retry.
-    console = directory.joinpath(run).0
     while true:
         mut counters = pending.capture.counters.clone()
         mut produced = measured_program(

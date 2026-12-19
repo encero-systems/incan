@@ -23,7 +23,7 @@ from engine_environment import decode_entries, receive_environment
 from engine_epochs import CapturedRequest, observe_submit, required_capture
 from engine_faults import FaultBoundary, fault_at
 from engine_messages import Event, Message, Submit
-from engine_replies import send, send_request_refusal
+from engine_replies import request_console, send, send_request_refusal
 from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind, zero_id
 from jec import begin as begin_work, record as record_work
@@ -237,7 +237,7 @@ pub class Settlement:
 
     def refuse(mut self, request: bytes, reason: str) -> Result[None, Refusal]:
         """Deliver this request's compiler diagnostics before the refusal that summarizes them."""
-        console = self.store.joinpath("engine/console").joinpath(hexlify(request)).0
+        console = request_console(self.store, request)
         if Path(f"{console}.out").is_file() or Path(f"{console}.err").is_file():
             send(self.channel, request, Message.Event(Event(status="Console", trace_handle=console)))?
         return send_request_refusal(self.channel, self.store, request, transport(reason), "unit-record")
