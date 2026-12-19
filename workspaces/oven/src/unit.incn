@@ -595,49 +595,47 @@ def project_loaves(
     List a project's reachable Loaves, preserving direct aliases before transitive package names.
 
     1. Find every project reachable from this one through the active edges.
-    2. The direct dependencies come first, each under the alias this project names it by.
-    3. The transitive ones follow, each under its package name.
+    2. The direct Incan libraries come first, each under the alias this project names it by.
+    3. The transitive Incan libraries follow, each under its package name.
     4. The standard packages come last.
+
+    The native preparation graph binds Rust-only dependencies to their actual artifacts.
     """
     # 1. A unit links every project reachable through the active edges, however far.
     reached = reachable_roots(own.root, active)
     # 2. A direct dependency is named in the unit's source by the alias the project gave it.
     mut loaves: list[UnitLoaf] = []
-    mut direct: list[str] = []
+    mut direct: set[str] = set()
     for edge in active.edges:
         if edge.requester_root != own.root:
             continue
-        dependency = projects[edge.dependency_root]
-        directory = dependency_artifact_dir(artifact_root, dependency.intent.name, profile)
-        loaves.append(
-            UnitLoaf(
-                key=edge.alias,
-                name=dependency.intent.name,
-                dir=directory.0,
-                standard=false,
-                source_root=Some(source_root_of(dependency)?),
-                registry_id=dependency.intent.registry_id,
-            ),
-        )
-        direct.append(edge.dependency_root)
+        if let Some(loaf) = authored_dependency(projects[edge.dependency_root], edge.alias, artifact_root, profile)?:
+            loaves.append(loaf)
+        direct.add(edge.dependency_root)
     # 3. A transitive dependency is named by its package, since no alias of this project reaches it.
     for root in reached[1:]:
         if root in direct:
             continue
-        name = projects[root].intent.name
-        directory = dependency_artifact_dir(artifact_root, name, profile)
-        loaves.append(
-            UnitLoaf(
-                key=name,
-                name=name,
-                dir=directory.0,
-                standard=false,
-                source_root=Some(source_root_of(projects[root])?),
-                registry_id=projects[root].intent.registry_id,
-            ),
-        )
+        project = projects[root]
+        if let Some(loaf) = authored_dependency(project, project.intent.name, artifact_root, profile)?:
+            loaves.append(loaf)
     # 4. Every standard package is available, except the one the unit is.
     return Ok(loaves + standard_loaves(own.intent.name, profile, reader, selected_standard, loaves)?)
+
+
+def authored_dependency(
+    project: Borrowed[LocalProject], alias: str, artifact_root: str, profile: str,
+) -> Result[Option[UnitLoaf], str]:
+    """Describe the Incan facade only when this project has the library entry its producer builds."""
+    root = source_root_of(project)?
+    if not Path(root).joinpath("lib.incn").is_file():
+        return Ok(None)
+    name = project.intent.name
+    directory = dependency_artifact_dir(artifact_root, name, profile)
+    return Ok(Some(UnitLoaf(
+        key=alias, name=name, dir=directory.0, standard=false, source_root=Some(root),
+        registry_id=project.intent.registry_id,
+    )))
 
 
 def reachable_roots(start: str, active: ActiveGraph) -> list[str]:
