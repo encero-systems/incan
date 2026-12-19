@@ -1,0 +1,12 @@
+"""Glob matching with overlapping stars and character classes."""
+
+from loaf.fs.glob import filter_matches, matches
+
+
+def test_stars_do_not_retry_an_earlier_star() -> None:
+    """Resolve the shared suffix even when many star assignments give the same failure."""
+    prefix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    pattern = "*a*a*a*a*a*a*a*a*a*a*a*a*[!a]?"
+    assert not matches(prefix, pattern)
+    assert matches(prefix + "b!", pattern)
+    assert filter_matches([prefix, prefix + "c?", prefix + "b!"], pattern) == [prefix + "c?", prefix + "b!"]
