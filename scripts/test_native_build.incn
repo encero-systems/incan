@@ -112,7 +112,8 @@ def test_reserved_release_steps_report_deadlines_and_exit_statuses() -> Result[N
         remove_environment=[], directory=None, log=timeout_log, timeout_seconds=1,
     )
     exited = Step(
-        name="other-build", executable="/bin/sh", arguments=["-c", "echo diagnostic >&2; exit 7"], environment={},
+        name="other-build", executable="/bin/sh",
+        arguments=["-c", "printf 'early-log-content\n%070000d\ndiagnostic\n' 0 >&2; exit 7"], environment={},
         remove_environment=[], directory=None, log=exit_log, timeout_seconds=30,
     )
     failures = run_reserved_steps(
@@ -124,6 +125,8 @@ def test_reserved_release_steps_report_deadlines_and_exit_statuses() -> Result[N
     assert failures[0] == f"support-tool-build timed out after 1s; log: {timeout_log.0}", details
     assert failures[1].startswith(f"other-build failed with status 7; log: {exit_log.0}"), details
     assert "diagnostic" in failures[1], details
+    assert "early-log-content" not in failures[1] and len(failures[1]) < 66000
+    assert "early-log-content" in read(exit_log)?
 
     started = Step(
         name="already-admitted", executable="/bin/sh", arguments=["-c", "/bin/sleep 1; printf 'settled\n'"],

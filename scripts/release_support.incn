@@ -10,7 +10,7 @@ from rust::std::rc import Rc
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.encoding.hex import hexlify
-from std.fs import Path
+from std.fs import IoError, Path
 from std.hash import file_digest
 from std.json import JsonValue
 from std.regex import Regex
@@ -474,16 +474,24 @@ pub def tree_digest(root: Path) -> Result[str, str]:
 
 
 
+const FAILURE_TAIL_BYTES: int = 65536
+
+
 pub def log_tail(path: Path, limit: int = 30) -> str:
-    """Return the final lines of one UTF-8 phase log, or a diagnostic when the log cannot be read."""
-    match path.read_text("utf-8", "replace"):
+    """Return up to `limit` final lines from at most 64 KiB of a phase log."""
+    match read_log_suffix(path):
         Ok(text) =>
             lines = text.split("\n")
-            mut start = 0
-            if len(lines) > limit:
-                start = len(lines) - limit
-            return "\n".join(lines[start:])
+            return "\n".join(lines[max([len(lines) - limit, 0]):])
         Err(error) => return f"cannot read failing log {path.0}: {error.message()}"
+
+
+def read_log_suffix(path: Path) -> Result[str, IoError]:
+    """Seek and decode one bounded window from the same open log."""
+    log = path.open(errors=Some("replace"))?
+    end = log.seek(0, 2)?
+    _ = log.seek(max([end - FAILURE_TAIL_BYTES, 0]), 0)?
+    return log.read(FAILURE_TAIL_BYTES)
 
 
 pub def run_step(step: Step) -> Result[int, str]:
