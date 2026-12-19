@@ -2,7 +2,7 @@
 
 use super::{
     CanonicalSymbolId, Fields, NodeBindingError, Positions, SemanticSourceTargetKind, Span, next, parameter_fields,
-    read_number, read_parameters, read_type, stable_member_identity, type_fields,
+    read_bool, read_number, read_parameters, read_type, stable_member_identity, type_fields,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -419,15 +419,6 @@ fn read_implementation_bound<'a>(
         associated_types,
         origin,
     })
-}
-
-/// Decode a canonical lowercase boolean.
-fn read_bool(values: &mut std::slice::Iter<'_, String>) -> Result<bool, NodeBindingError> {
-    match next(values)? {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(NodeBindingError::MissingNode),
-    }
 }
 
 /// Project all resolved method calls through their selected trait dispatch.

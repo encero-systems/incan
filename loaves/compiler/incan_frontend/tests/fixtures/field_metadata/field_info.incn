@@ -1,4 +1,5 @@
 """Minimal SDK carrier for the fields intrinsic in a checked library body."""
 
 pub model FieldInfo:
+    """Expose the frozen field name read by the checked metadata fixture."""
     pub name: FrozenStr

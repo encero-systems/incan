@@ -227,7 +227,6 @@ impl TypeChecker {
         self.resolve_pending_trait_supertraits();
         self.finalize_supertrait_graph();
         self.merge_supertrait_requires_into_traits();
-        self.validate_static_dependencies();
         self.collect_testing_fixture_names(program);
         self.legacy_plan_closure_holding_callables(program);
     }

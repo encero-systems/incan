@@ -20,7 +20,8 @@ impl TypeChecker {
         let previous_surface_context = self.surface_context.clone();
         let previous_module_function_symbols = std::mem::take(&mut self.current_module_function_symbols);
         let previous_module_path = self.current_module_path.clone();
-        let previous_type_aliases = self.type_aliases.clone();
+        debug_assert!(self.dependency_import_type_alias_transaction.is_none());
+        self.dependency_import_type_alias_transaction = Some(HashMap::new());
         let dependency_module_path = self
             .dependency_module_path_segments
             .get(module_name)
@@ -35,14 +36,13 @@ impl TypeChecker {
         // Imports are lexical rather than exported, but public declaration signatures may depend on their exact type
         // metadata. Collect them temporarily, then restore only the names they introduced after the public surface has
         // been cached.
-        self.begin_dependency_import_binding_transaction();
+        self.symbols.begin_current_scope_binding_transaction();
         for decl in &module_ast.declarations {
             if matches!(decl.node, Declaration::Import(_)) {
                 self.collect_declaration(decl);
             }
         }
-        let (imported_symbol_bindings, imported_type_alias_bindings) =
-            self.finish_dependency_import_binding_transaction();
+        let imported_symbol_bindings = self.symbols.finish_current_scope_binding_transaction();
         // Collect only public declarations from the imported module.
         for decl in &module_ast.declarations {
             if is_public_decl(decl) && !matches!(decl.node, Declaration::Alias(_) | Declaration::Partial(_)) {
@@ -76,26 +76,12 @@ impl TypeChecker {
             .filter(|decl| is_public_decl(decl))
             .filter_map(declaration_name)
             .collect::<HashSet<_>>();
-        let owned_type_alias_names = module_ast
-            .declarations
-            .iter()
-            .filter(|decl| is_public_decl(decl))
-            .filter_map(|decl| match &decl.node {
-                Declaration::TypeAlias(alias) => Some(alias.name.as_str()),
-                _ => None,
-            })
-            .collect::<HashSet<_>>();
-        self.restore_dependency_import_bindings(
-            imported_symbol_bindings,
-            imported_type_alias_bindings,
-            &owned_names,
-            &owned_type_alias_names,
-        );
+        self.restore_dependency_import_bindings(imported_symbol_bindings, &owned_names);
+        self.restore_dependency_type_aliases();
         self.dependency_semantics_pending = true;
         self.surface_context = previous_surface_context;
         self.current_module_function_symbols = previous_module_function_symbols;
         self.symbols.finish_dependency_interface_bindings();
-        self.type_aliases = previous_type_aliases;
         self.restore_nominal_declaring_module(previous_nominal_declarations);
         self.set_current_module_path(previous_module_path);
     }
@@ -108,7 +94,8 @@ impl TypeChecker {
         let previous_surface_context = self.surface_context.clone();
         let previous_module_function_symbols = std::mem::take(&mut self.current_module_function_symbols);
         let previous_module_path = self.current_module_path.clone();
-        let previous_type_aliases = self.type_aliases.clone();
+        debug_assert!(self.dependency_import_type_alias_transaction.is_none());
+        self.dependency_import_type_alias_transaction = Some(HashMap::new());
         let dependency_module_path = self
             .dependency_module_path_segments
             .get(module_name)
@@ -123,14 +110,13 @@ impl TypeChecker {
         // Dependency imports must be available while its declarations are collected so public signatures retain exact
         // provider-owned type metadata. They still belong only to the dependency's lexical scope, so remember which
         // root bindings they introduce and restore those names before the consumer program is collected.
-        self.begin_dependency_import_binding_transaction();
+        self.symbols.begin_current_scope_binding_transaction();
         for decl in &module_ast.declarations {
             if matches!(decl.node, Declaration::Import(_)) {
                 self.collect_declaration(decl);
             }
         }
-        let (imported_symbol_bindings, imported_type_alias_bindings) =
-            self.finish_dependency_import_binding_transaction();
+        let imported_symbol_bindings = self.symbols.finish_current_scope_binding_transaction();
         for decl in &module_ast.declarations {
             if !matches!(
                 decl.node,
@@ -165,79 +151,52 @@ impl TypeChecker {
             .iter()
             .filter_map(declaration_name)
             .collect::<HashSet<_>>();
-        let owned_type_alias_names = module_ast
-            .declarations
-            .iter()
-            .filter_map(|decl| match &decl.node {
-                Declaration::TypeAlias(alias) => Some(alias.name.as_str()),
-                _ => None,
-            })
-            .collect::<HashSet<_>>();
-        self.restore_dependency_import_bindings(
-            imported_symbol_bindings,
-            imported_type_alias_bindings,
-            &owned_names,
-            &owned_type_alias_names,
-        );
+        self.restore_dependency_import_bindings(imported_symbol_bindings, &owned_names);
+        self.restore_dependency_type_aliases();
         self.dependency_semantics_pending = true;
         self.surface_context = previous_surface_context;
         self.current_module_function_symbols = previous_module_function_symbols;
         self.symbols.finish_dependency_interface_bindings();
-        self.type_aliases = previous_type_aliases;
         self.restore_nominal_declaring_module(previous_nominal_declarations);
         self.set_current_module_path(previous_module_path);
     }
 
-    /// Start a narrow transaction for source-visible bindings mutated while dependency imports are collected.
-    pub(super) fn begin_dependency_import_binding_transaction(&mut self) {
-        self.symbols.begin_current_scope_binding_transaction();
-        debug_assert!(self.dependency_import_type_alias_transaction.is_none());
-        self.dependency_import_type_alias_transaction = Some(HashMap::new());
-    }
-
-    /// Finish the dependency import transaction and return the previous values of only the bindings it changed.
-    pub(super) fn finish_dependency_import_binding_transaction(
-        &mut self,
-    ) -> (
-        HashMap<String, Option<SymbolId>>,
-        HashMap<String, Option<TypeAliasTarget>>,
-    ) {
-        (
-            self.symbols.finish_current_scope_binding_transaction(),
-            self.dependency_import_type_alias_transaction.take().unwrap_or_default(),
-        )
-    }
-
-    /// Record one type-alias binding before a dependency import changes it.
-    pub(super) fn record_dependency_import_type_alias_before_change(&mut self, name: &str) {
-        let previous = self.type_aliases.get(name).cloned();
-        if let Some(transaction) = &mut self.dependency_import_type_alias_transaction {
-            transaction.entry(name.to_string()).or_insert(previous);
+    /// Install a checked alias. During dependency collection, move the first previous target into the rollback
+    /// journal so the same key can be written again without copying the displaced target.
+    pub(super) fn set_type_alias_target(&mut self, name: String, target: TypeAliasTarget) {
+        if let Some(previous) = &mut self.dependency_import_type_alias_transaction
+            && !previous.contains_key(&name)
+        {
+            let replaced = self.type_aliases.insert(name.clone(), target);
+            previous.insert(name, replaced);
+        } else {
+            self.type_aliases.insert(name, target);
         }
     }
 
-    /// Remove dependency-lexical imports from the consumer scope while retaining dependency-owned declarations.
-    pub(super) fn restore_dependency_import_bindings(
-        &mut self,
-        imported_symbol_bindings: HashMap<String, Option<SymbolId>>,
-        imported_type_alias_bindings: HashMap<String, Option<TypeAliasTarget>>,
-        owned_names: &HashSet<&str>,
-        owned_type_alias_names: &HashSet<&str>,
-    ) {
-        for (name, previous_binding) in imported_symbol_bindings {
-            if owned_names.contains(name.as_str()) {
-                continue;
-            }
-            self.symbols.restore_current_scope_binding(&name, previous_binding);
-        }
-        for (name, previous_alias) in imported_type_alias_bindings {
-            if owned_type_alias_names.contains(name.as_str()) {
-                continue;
-            }
-            if let Some(previous_alias) = previous_alias {
-                self.type_aliases.insert(name, previous_alias);
+    /// Restore the enclosing alias inventory after a dependency has captured its own checked layouts.
+    fn restore_dependency_type_aliases(&mut self) {
+        let Some(previous) = self.dependency_import_type_alias_transaction.take() else {
+            return;
+        };
+        for (name, target) in previous {
+            if let Some(target) = target {
+                self.type_aliases.insert(name, target);
             } else {
                 self.type_aliases.remove(&name);
+            }
+        }
+    }
+
+    /// Remove dependency-lexical symbol bindings while retaining dependency-owned declarations.
+    fn restore_dependency_import_bindings(
+        &mut self,
+        imported_symbol_bindings: HashMap<String, Option<SymbolId>>,
+        owned_names: &HashSet<&str>,
+    ) {
+        for (name, previous_binding) in imported_symbol_bindings {
+            if !owned_names.contains(name.as_str()) {
+                self.symbols.restore_current_scope_binding(&name, previous_binding);
             }
         }
     }
@@ -469,6 +428,7 @@ impl TypeChecker {
         self.dependency_registry_consts.clear();
         self.dependency_const_witnesses.clear();
         self.dependency_member_keys.clear();
+        self.dependency_members_by_record_key.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();
         self.dependency_direct_member_type_aliases.clear();
@@ -581,6 +541,7 @@ impl TypeChecker {
         self.dependency_registry_consts.clear();
         self.dependency_const_witnesses.clear();
         self.dependency_member_keys.clear();
+        self.dependency_members_by_record_key.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();
         self.dependency_direct_member_type_aliases.clear();

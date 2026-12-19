@@ -1,6 +1,7 @@
 //! Public library type remapping, type origins, artifact layouts, and nominal identities.
 
 use super::deferred_layouts::DeclaringScopes;
+use super::import_aliases::ImportRemapping;
 use super::{
     Arc, BTreeMap, CanonicalSymbolId, HashMap, HashSet, LibraryManifest, ManifestExportRef, NominalTypeOriginExport,
     ProviderFactKind, PublicLibraryTypeIdentity, Span, SymbolKind, TypeChecker, TypeInfo,
@@ -35,7 +36,7 @@ impl TypeChecker {
         &mut self,
         library: &str,
         manifest: &LibraryManifest,
-    ) -> HashMap<String, String> {
+    ) -> ImportRemapping {
         let mut local_names_by_public_export: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let root = self.loaf_binding_root(library);
         for (local_name, path) in self.symbols.active_import_binding_paths() {
@@ -55,7 +56,8 @@ impl TypeChecker {
             local_names.dedup();
         }
 
-        let mut remapping = self.public_library_canonical_type_remapping(library);
+        let remapping = self.public_library_canonical_type_remapping(library);
+        let mut spellings = HashMap::new();
         for (public_name, local_names) in local_names_by_public_export {
             if let Some(identity) = self.public_library_nominal_type_identity(library, manifest, &public_name) {
                 for local_name in &local_names {
@@ -64,22 +66,19 @@ impl TypeChecker {
                 }
             }
             if let Some(local_name) = local_names.into_iter().next() {
-                remapping.insert(public_name, local_name);
+                spellings.insert(public_name, local_name);
             }
         }
-        remapping
+        remapping.with_spelling(spellings)
     }
 
     /// Build an import-scope-independent provider-qualified remapping for one compiled library.
     ///
     /// Qualified module access has no local `from` import whose alias can carry identity, so every nominal manifest
     /// spelling is mapped to its checker-owned canonical key before the member's signature enters expression checking.
-    pub(in crate::typechecker) fn public_library_canonical_type_remapping(
-        &mut self,
-        library: &str,
-    ) -> HashMap<String, String> {
+    pub(in crate::typechecker) fn public_library_canonical_type_remapping(&mut self, library: &str) -> ImportRemapping {
         let Some(record) = self.prepared_install_record(library) else {
-            return HashMap::new();
+            return ImportRemapping::default();
         };
         self.replay_library_type_remapping(library, &record)
     }
@@ -89,16 +88,14 @@ impl TypeChecker {
         &mut self,
         library: &str,
         record: &Arc<LoafInstallRecord>,
-    ) -> HashMap<String, String> {
+    ) -> ImportRemapping {
         let prepared = self.prepared_canonical_type_remapping(library, record);
-        let mut remapping = HashMap::with_capacity(prepared.len());
-        for entry in prepared.iter() {
+        for entry in &prepared.entries {
             self.public_library_type_identities
                 .insert(entry.canonical_name.clone(), entry.identity.clone());
-            remapping.insert(entry.public_name.clone(), entry.canonical_name.clone());
         }
-        remapping.extend(self.public_library_foreign_type_remapping(library, record));
-        remapping
+        let foreign = self.public_library_foreign_type_remapping(library, record);
+        ImportRemapping::compiled(Arc::clone(&prepared.spellings), foreign)
     }
 
     /// One compiled library's nominal public types, read once from its install record for the fresh checkers of one
@@ -112,38 +109,33 @@ impl TypeChecker {
         &self,
         library: &str,
         record: &LoafInstallRecord,
-    ) -> Arc<[crate::typechecker::dependency_interface::CanonicalTypeEntry]> {
+    ) -> Arc<crate::typechecker::dependency_interface::PreparedCanonicalRemapping> {
         let prepared = &self.dependency_interface_preparation_cache.canonical_remappings;
-        if let Some(entries) = prepared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(library)
-        {
-            return Arc::clone(entries);
-        }
-        let entries: Arc<[_]> = record
-            .canonical_types
-            .iter()
-            .map(|row| crate::typechecker::dependency_interface::CanonicalTypeEntry {
-                public_name: row.public_name.clone(),
-                canonical_name: canonical_public_library_type_name(library, &row.public_name),
-                identity: self.replayed_type_identity(
-                    library,
-                    &row.source_path,
-                    row.canonical
-                        .as_ref()
-                        .and_then(crate::library_manifest::CanonicalIdentityExport::hydrate),
-                ),
+        crate::typechecker::dependency_interface::prepare_loaf_value(prepared, library, || {
+            let entries: Vec<_> = record
+                .canonical_types
+                .iter()
+                .map(|row| crate::typechecker::dependency_interface::CanonicalTypeEntry {
+                    public_name: row.public_name.clone(),
+                    canonical_name: canonical_public_library_type_name(library, &row.public_name),
+                    identity: self.replayed_type_identity(
+                        library,
+                        &row.source_path,
+                        row.canonical
+                            .as_ref()
+                            .and_then(crate::library_manifest::CanonicalIdentityExport::hydrate),
+                    ),
+                })
+                .collect();
+            let spellings = entries
+                .iter()
+                .map(|row| (row.public_name.clone(), row.canonical_name.clone()))
+                .collect();
+            Arc::new(crate::typechecker::dependency_interface::PreparedCanonicalRemapping {
+                entries,
+                spellings: Arc::new(spellings),
             })
-            .collect::<Vec<_>>()
-            .into();
-        Arc::clone(
-            prepared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(library.to_owned())
-                .or_insert(entries),
-        )
+        })
     }
 
     /// Bind a recorded nominal row under its consumer key and the selected provider's admitted identity.
@@ -214,16 +206,15 @@ impl TypeChecker {
         &mut self,
         library: &str,
         record: &Arc<LoafInstallRecord>,
-    ) -> HashMap<String, String> {
+    ) -> Arc<HashMap<String, String>> {
         if let Some(remapping) = self.foreign_pub_type_remappings.get(library) {
-            return remapping.clone();
+            return Arc::clone(remapping);
         }
         let prepared = self.prepared_foreign_remapping(library, record);
         self.install_prepared_foreign_remapping(&prepared);
-        let remapping = prepared.remapping.as_ref().clone();
         self.foreign_pub_type_remappings
-            .insert(library.to_string(), remapping.clone());
-        remapping
+            .insert(library.to_string(), Arc::clone(&prepared.remapping));
+        Arc::clone(&prepared.remapping)
     }
 
     /// Build one compiled Loaf's foreign nominal projection once, then share its immutable effects across the fresh
@@ -233,14 +224,19 @@ impl TypeChecker {
         library: &str,
         record: &Arc<LoafInstallRecord>,
     ) -> Arc<crate::typechecker::dependency_interface::PreparedForeignRemapping> {
-        let cached = match self.dependency_interface_preparation_cache.foreign_remappings.lock() {
-            Ok(cache) => cache.get(library).cloned(),
-            Err(poisoned) => poisoned.into_inner().get(library).cloned(),
-        };
-        if let Some(cached) = cached {
-            return cached;
-        }
+        crate::typechecker::dependency_interface::prepare_loaf_value(
+            &self.dependency_interface_preparation_cache.foreign_remappings,
+            library,
+            || self.prepare_foreign_remapping(library, record),
+        )
+    }
 
+    /// Build the immutable foreign layout once the graph's preparation entry has reserved this selected Loaf.
+    fn prepare_foreign_remapping(
+        &self,
+        library: &str,
+        record: &Arc<LoafInstallRecord>,
+    ) -> Arc<crate::typechecker::dependency_interface::PreparedForeignRemapping> {
         let _trace = tracing::trace_span!(
             target: "incan::invocation",
             "incan_frontend::prepare_compiled_dependency_interface",
@@ -264,36 +260,21 @@ impl TypeChecker {
         }
         let mut appending_types = HashMap::new();
         let mut preserving_types = HashMap::new();
-        for (name, types) in builder.transitive_pub_types {
+        for (name, types) in std::mem::take(&mut *builder.transitive_pub_types) {
             if preserving_type_keys.contains(&name) {
                 preserving_types.insert(name, types);
             } else {
                 appending_types.insert(name, types);
             }
         }
-        let prepared = Arc::new(crate::typechecker::dependency_interface::PreparedForeignRemapping {
+        Arc::new(crate::typechecker::dependency_interface::PreparedForeignRemapping {
             remapping: Arc::new(remapping),
             replacing_identities: Arc::new(replacing_identities),
             preserving_identities: Arc::new(preserving_identities),
             appending_types: Arc::new(appending_types),
             preserving_types: Arc::new(preserving_types),
             errors: Arc::from(builder.errors),
-        });
-        match self.dependency_interface_preparation_cache.foreign_remappings.lock() {
-            Ok(mut cache) => Arc::clone(
-                cache
-                    .entry(library.to_string())
-                    .or_insert_with(|| Arc::clone(&prepared)),
-            ),
-            Err(poisoned) => {
-                let mut cache = poisoned.into_inner();
-                Arc::clone(
-                    cache
-                        .entry(library.to_string())
-                        .or_insert_with(|| Arc::clone(&prepared)),
-                )
-            }
-        }
+        })
     }
 
     /// Replay one prepared compiled dependency under the receiving checker's existing collision rules.
@@ -313,14 +294,12 @@ impl TypeChecker {
                 .or_insert_with(|| identity.clone());
         }
         for (name, values) in prepared.appending_types.iter() {
-            self.transitive_pub_types
-                .entry(name.clone())
+            self.transitive_type_entry(name.clone())
                 .or_default()
                 .extend(values.iter().cloned());
         }
         for (name, values) in prepared.preserving_types.iter() {
-            self.transitive_pub_types
-                .entry(name.clone())
+            self.transitive_type_entry(name.clone())
                 .or_insert_with(|| values.clone());
         }
         self.errors.extend(prepared.errors.iter().cloned());
@@ -411,29 +390,20 @@ impl TypeChecker {
         key: &str,
         manifest: &LibraryManifest,
     ) -> Arc<BTreeMap<String, NominalTypeOriginExport>> {
-        let collected = &self.dependency_interface_preparation_cache.type_origins;
-        if let Some(origins) = collected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key)
-        {
-            return Arc::clone(origins);
-        }
-        #[cfg(test)]
-        self.dependency_interface_preparation_cache.count_origin_collection(key);
-        let _trace = tracing::trace_span!(
-            target: "incan::invocation",
-            "incan_frontend::collect_loaf_type_origins",
-            loaf = key,
-        )
-        .entered();
-        let origins = Arc::new(collect_nominal_type_origins(manifest));
-        Arc::clone(
-            collected
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(key.to_owned())
-                .or_insert(origins),
+        crate::typechecker::dependency_interface::prepare_loaf_value(
+            &self.dependency_interface_preparation_cache.type_origins,
+            key,
+            || {
+                #[cfg(test)]
+                self.dependency_interface_preparation_cache.count_origin_collection(key);
+                let _trace = tracing::trace_span!(
+                    target: "incan::invocation",
+                    "incan_frontend::collect_loaf_type_origins",
+                    loaf = key,
+                )
+                .entered();
+                Arc::new(collect_nominal_type_origins(manifest))
+            },
         )
     }
 
@@ -583,7 +553,7 @@ impl TypeChecker {
             }
             let qualified = canonical_public_library_type_name(owner_route, &export_public_name(export));
             self.cache_retained_nominal_layout(declaration.as_ref(), &layout);
-            self.transitive_pub_types.entry(qualified).or_default().push(layout);
+            self.transitive_type_entry(qualified).or_default().push(layout);
         }
         preserving_type_keys
     }
@@ -634,12 +604,18 @@ impl TypeChecker {
         };
         let scope = self.declaring_module_scope(library, record, declaration, scopes);
         if let Some(position) = deferred {
-            return Some(self.deferred_layout(LayoutRecipe {
-                library: library.to_owned(),
-                declaration: position,
-                remappings: scope.into_iter().chain([Arc::clone(local_remapping)]).collect(),
-                field_provider: Some(library.to_owned()),
-            }));
+            return Some(
+                self.deferred_layout(LayoutRecipe {
+                    library: library.to_owned(),
+                    declaration: position,
+                    remappings: scope
+                        .into_iter()
+                        .map(ImportRemapping::from)
+                        .chain([ImportRemapping::from(Arc::clone(local_remapping))])
+                        .collect(),
+                    field_provider: Some(library.to_owned()),
+                }),
+            );
         }
         let mut kind = SymbolKind::Type(built?);
         if let Some(scope) = scope {

@@ -40,7 +40,7 @@ impl TypeChecker {
             }
         };
         for remapping in &recipe.remappings {
-            self.remap_symbol_kind_with_import_aliases(&mut kind, remapping.as_ref());
+            self.remap_symbol_kind_with_import_aliases(&mut kind, remapping);
         }
         if let Some(library) = &recipe.field_provider {
             Self::mark_compiled_class_field_provider(&mut kind, library);

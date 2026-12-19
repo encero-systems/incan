@@ -1,10 +1,10 @@
 //! Direct calls to declared types, functions, Rust items, legacy constructors, decorated generics and values.
 
+use super::args::CallParameterSlots;
 use super::{
-    CallArg, CallableParam, DeriveId, DirectCallSite, Expr, FieldInfo, FunctionInfo, IdentKind, ResolvedCallSite,
-    ResolvedType, RustItemInfo, RustItemKind, RustTypeInfo, Span, Spanned, SurfaceTypeId, SymbolKind,
-    TypeArgumentOrigin, TypeChecker, TypeInfo, compiler_owned_function_signature, derives, errors, stdlib,
-    substitute_resolved_type,
+    CallArg, CallableParam, DeriveId, DirectCallSite, Expr, FunctionInfo, IdentKind, ResolvedCallSite, ResolvedType,
+    RustItemInfo, RustItemKind, RustTypeInfo, Span, Spanned, SurfaceTypeId, SymbolKind, TypeArgumentOrigin,
+    TypeChecker, TypeInfo, compiler_owned_function_signature, derives, errors, stdlib, substitute_resolved_type,
 };
 use crate::typechecker::undetermined_type_params::{OpenConstruction, written_arguments, written_expression};
 
@@ -112,22 +112,19 @@ impl TypeChecker {
                 .insert(callee.span, IdentKind::TypeName);
             return self.check_newtype_constructor_call(name, name, newtype, call.selected(), constructor_context);
         }
-        let ctor_fields = match type_info {
-            TypeInfo::Model(info) => Some((info.fields.clone(), info.field_order.clone())),
-            TypeInfo::Class(info) => Some((info.fields.clone(), info.field_order.clone())),
-            _ => None,
-        };
-        let Some((mut fields, field_order)) = ctor_fields else {
+        let Some(fields) = self.select_constructor_fields(type_info, args) else {
             return self.check_constructor(name, args, span);
         };
         self.record_direct_callee_identity(name, callee.span);
-        if let Some((_, type_bindings)) = &constructor_context {
-            for field in fields.values_mut() {
-                field.ty = substitute_resolved_type(&field.ty, type_bindings);
-            }
-        }
         let errors_before_constructor = self.errors.len();
-        let constructor_ty = self.check_model_or_class_constructor_call(name, name, &fields, &field_order, args, span);
+        let constructor_ty = self.check_model_or_class_constructor_call(
+            name,
+            name,
+            fields,
+            constructor_context.as_ref().map(|(_, bindings)| bindings),
+            args,
+            span,
+        );
         if self.errors.len() == errors_before_constructor {
             self.retain_body_ir_constructor_type(name, type_info, constructor_context.as_ref(), args, span);
             if constructor_context.is_none() && !self.expected_type_names_declaration(expected_return_ty, name) {
@@ -396,18 +393,9 @@ impl TypeChecker {
             return Some(ResolvedType::Unknown);
         }
 
-        // Model/class constructor calls: validate field arguments at the Incan level.
-        // NOTE: `lookup_type_info` returns a reference into `self`, so we clone the needed field map to avoid
-        // borrow conflicts (we need `&mut self` for validation).
-        let ctor_fields: Option<(std::collections::HashMap<String, FieldInfo>, Vec<String>)> =
-            self.lookup_type_info(name).and_then(|info| match info {
-                TypeInfo::Model(m) => Some((m.fields.clone(), m.field_order.clone())),
-                TypeInfo::Class(c) => Some((c.fields.clone(), c.field_order.clone())),
-                _ => None,
-            });
-        if let Some((fields, field_order)) = ctor_fields {
-            let constructor_ty =
-                self.check_model_or_class_constructor_call(name, name, &fields, &field_order, args, span);
+        // Bind constructor arguments to the selected model or class fields.
+        if let Some(fields) = self.select_local_constructor_fields(name, args) {
+            let constructor_ty = self.check_model_or_class_constructor_call(name, name, fields, None, args, span);
             self.record_expr_type(callee.span, ResolvedType::Named(name.to_owned()));
             self.type_info
                 .expressions
@@ -571,13 +559,14 @@ impl TypeChecker {
         }
         let resolved_params = Self::substitute_callable_params(params, &type_bindings);
         let value_params = self.function_value_parameters(&resolved_params);
-        let arg_types = checked_args.unwrap_or_else(|| self.check_call_arg_types_for_params(call.args, &value_params));
+        let slots = CallParameterSlots::new(&value_params);
+        let arg_types = checked_args.unwrap_or_else(|| self.check_call_arg_types_for_slots(call.args, &slots));
         if let Some(never) = Self::never_after_operands(&arg_types) {
             return never;
         }
-        self.validate_callable_arg_bindings(
-            "<callable>",
-            &value_params,
+        self.validate_declared_callable_arg_slots(
+            ("<callable>", None),
+            &slots,
             call.args,
             &arg_types,
             &mut type_bindings,

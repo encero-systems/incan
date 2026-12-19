@@ -84,6 +84,34 @@ impl TypeChecker {
         for (parameter, argument) in native_parameters.iter().zip(&type_arguments) {
             bindings.entry(parameter.clone()).or_insert_with(|| argument.clone());
         }
+        self.record_closed_rust_method(
+            method,
+            owner,
+            path,
+            &native_parameters,
+            &bindings,
+            type_arguments,
+            receiver,
+            result,
+            span,
+        )
+    }
+
+    /// Retain the callable signature after implementation and method binders have closed. The selected owner
+    /// keeps authority for the receiver and its native storage.
+    #[allow(clippy::too_many_arguments)] // The selected method, owner, binders, and call result carry distinct facts.
+    fn record_closed_rust_method(
+        &mut self,
+        method: &incan_lang::interop::RustMethodSig,
+        owner: &incan_lang::interop::RustTypeInfo,
+        path: &str,
+        native_parameters: &[String],
+        bindings: &std::collections::HashMap<String, ResolvedType>,
+        type_arguments: Vec<ResolvedType>,
+        receiver: Option<&ResolvedType>,
+        result: &ResolvedType,
+        span: Span,
+    ) -> Result<(), CompileError> {
         let mut parameters = self.type_info.call_site_callable_params(span).unwrap_or(&[]).to_vec();
         let ordinary = if Self::rust_signature_has_receiver(&method.signature) {
             &method.signature.params[1..]
@@ -92,11 +120,11 @@ impl TypeChecker {
         };
         for (parameter, declared) in parameters.iter_mut().zip(ordinary) {
             let template = self.native_rust_signature_type(&declared.type_display, path);
-            parameter.ty = self.instantiate_rust_signature_type(&template, &native_parameters, &bindings);
+            parameter.ty = self.instantiate_rust_signature_type(&template, native_parameters, bindings);
         }
         if let Some(receiver) = receiver {
             let Some(parameter) =
-                self.checked_rust_method_receiver(method, owner, path, &native_parameters, &bindings, receiver)
+                self.checked_rust_method_receiver(method, owner, path, native_parameters, bindings, receiver)
             else {
                 let gap = errors::NativeCalleeGap::NoCandidate;
                 let callee = format!("rust::{}.{}", self.diagnostic_rust_syntax(path), method.name);
@@ -104,8 +132,7 @@ impl TypeChecker {
             };
             parameters.insert(0, parameter);
         }
-        let mut native_result =
-            self.native_method_result(method, path, &native_parameters, &bindings, receiver, result);
+        let mut native_result = self.native_method_result(method, path, native_parameters, bindings, receiver, result);
         if method.signature.is_async {
             native_result = ResolvedType::Generic("Awaitable".into(), vec![native_result]);
         }
@@ -122,7 +149,7 @@ impl TypeChecker {
         self.retain_native_callback_parameters(
             &format!("{callee_owner}::{}", method.name),
             &method.signature,
-            &native_parameters,
+            native_parameters,
         );
         let signature_loans = Self::native_signature_loan_identities_with_owner(
             &method.signature,

@@ -502,6 +502,18 @@ impl TypeChecker {
         actual: &ResolvedType,
         expected: &ResolvedType,
     ) -> Option<bool> {
+        self.public_library_type_identities_compatible_with(actual, expected, |actual, expected| {
+            self.types_compatible(actual, expected)
+        })
+    }
+
+    /// Select the exact nominal pair and lend its concrete arguments to the caller's comparison.
+    pub(super) fn public_library_type_identities_compatible_with(
+        &self,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+        mut compare: impl FnMut(&ResolvedType, &ResolvedType) -> bool,
+    ) -> Option<bool> {
         let (actual_identity, actual_args) = self.public_library_type_identity_for_type(actual)?;
         let (expected_identity, expected_args) = self.public_library_type_identity_for_type(expected)?;
         if actual_identity != expected_identity {
@@ -522,7 +534,7 @@ impl TypeChecker {
             actual_args
                 .iter()
                 .zip(expected_args)
-                .all(|(actual_arg, expected_arg)| self.types_compatible(actual_arg, expected_arg)),
+                .all(|(actual_arg, expected_arg)| compare(actual_arg, expected_arg)),
         )
     }
 

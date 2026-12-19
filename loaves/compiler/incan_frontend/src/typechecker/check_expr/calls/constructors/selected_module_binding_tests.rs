@@ -9,6 +9,31 @@ fn parse_module(source: &str) -> Result<Program, Box<dyn std::error::Error>> {
     Ok(crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?)
 }
 
+/// A constructor rejects both spread forms and still checks their operands, including on default-only models.
+#[test]
+fn constructor_unpacks_are_refused_at_the_operand() -> Result<(), Box<dyn std::error::Error>> {
+    for (unpack, value) in [("*", "(7,)"), ("**", "{\"first\": 7}"), ("**", "missing")] {
+        let source =
+            format!("model Holder:\n    first: int = 9\n\ndef main() -> None:\n    value = Holder({unpack}{value})\n");
+        let errors = TypeChecker::new()
+            .check_test_program(&parse_module(&source)?)
+            .err()
+            .ok_or("expected the constructor to refuse a spread")?;
+        assert!(
+            errors.iter().any(|error| {
+                error.message.contains(&format!("Cannot use `{unpack}` unpacking"))
+                    && source.get(error.span.start..error.span.end) == Some(value)
+            }),
+            "{errors:?}"
+        );
+        assert_eq!(errors.len(), if value == "missing" { 2 } else { 1 }, "{errors:?}");
+        if value == "missing" {
+            assert!(errors.iter().any(|error| error.message == "Unknown symbol 'missing'"));
+        }
+    }
+    Ok(())
+}
+
 /// Module resolution supplies the exact declaration; constructor checking must retain its slots without a second
 /// lexical lookup.
 #[test]

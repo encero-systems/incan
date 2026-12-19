@@ -1,8 +1,10 @@
 trait Named:
+    """Require a computed text property through a trait."""
     property label -> str
 
 
 pub model Money with Named:
+    """Implement the trait property alongside a public computed property."""
     pub cents: int
 
     pub property dollars -> int:
@@ -13,10 +15,12 @@ pub model Money with Named:
 
 
 pub def property_total(value: Money) -> int:
+    """Combine an ordinary field read and a computed property read."""
     return value.dollars + value.cents
 
 
 def main() -> None:
+    """Read both the explicit property and the trait-provided label."""
     money = Money(cents=5)
     println(property_total(money))
     println(money.label)

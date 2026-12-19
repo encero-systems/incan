@@ -3,10 +3,9 @@
 use super::{
     BinaryOp, CallArg, CollectionTypeId, ConstructorId, Expr, NumericTy, NumericTypeId, ResolvedOperatorKind,
     ResolvedType, Span, Spanned, TypeChecker, binary_operator_dunder, collection_type_id, comparison_dunders,
-    decimal_shape, errors, integer_literal_fits, is_empty_list_literal, is_exact_integer_type, is_runtime_list,
-    is_str_like, is_unsuffixed_integer_literal, numeric_only_operator_dunder, numeric_op_from_ast,
-    numeric_ty_from_resolved, numeric_type_id_for_compat, numerics, pow_exponent_kind_from_ast, result_numeric_type,
-    runtime_list_elem_type,
+    decimal_shape, errors, integer_literal_fits, is_empty_list_literal, is_exact_integer_type, is_str_like,
+    is_unsuffixed_integer_literal, numeric_only_operator_dunder, numeric_op_from_ast, numeric_ty_from_resolved,
+    numeric_type_id_for_compat, numerics, pow_exponent_kind_from_ast, result_numeric_type,
 };
 use crate::typechecker::helpers::is_none_literal;
 use incan_lang::{NumericOp, PowExponentKind};
@@ -214,7 +213,7 @@ impl TypeChecker {
         if !is_empty_list_literal(&operand.node) {
             return operand_ty;
         }
-        match runtime_list_elem_type(partner_ty) {
+        match Self::list_element_type(partner_ty) {
             Some(elem_ty) if !matches!(elem_ty, ResolvedType::Unknown) => {
                 self.check_expr_with_expected(operand, Some(partner_ty))
             }
@@ -460,17 +459,14 @@ impl TypeChecker {
         right_ty: &ResolvedType,
         span: Span,
     ) -> Option<ResolvedType> {
-        if !matches!(op, BinaryOp::Add)
-            || !is_runtime_list(left_ty)
-            || !is_runtime_list(right_ty)
-            || !self.types_compatible(left_ty, right_ty)
-        {
+        if !matches!(op, BinaryOp::Add) {
             return None;
         }
-        if let Some(element) = runtime_list_elem_type(left_ty)
-            && !self.is_copy_type(element)
-            && !self.is_clone_type(element)
-        {
+        let element = Self::list_element_type(left_ty)?;
+        if Self::list_element_type(right_ty).is_none() || !self.types_compatible(left_ty, right_ty) {
+            return None;
+        }
+        if !self.is_copy_type(element) && !self.is_clone_type(element) {
             self.errors
                 .push(errors::list_concat_requires_clone(&self.diagnostic_type(element), span));
             return Some(ResolvedType::Unknown);

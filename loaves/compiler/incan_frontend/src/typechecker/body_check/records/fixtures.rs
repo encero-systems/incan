@@ -3,9 +3,9 @@
 use super::{
     Arc, BTreeMap, BodyCheckInput, BodyLocal, CheckedBodyView, DiagnosticPositions, Fields, NodeBindingError,
     Positions, Program, SemanticNodeBindings, Span, TypeChecker, call_artifacts_generated, callable_params,
-    compare_native, encode_final, final_type_values, function_calls, inputs, mutation, next, project_calls,
-    project_expressions, project_references, protocol_artifacts_generated, read_parameters, read_type, restore,
-    restore_pending, rust_artifacts_generated, span_of, type_fields, unsupported,
+    compare_native, encode_final, final_type_values, function_calls, inputs, install_pending, mutation, next,
+    project_calls, project_expressions, project_references, protocol_artifacts_generated, read_parameters, read_type,
+    restore, restore_pending, rust_artifacts_generated, span_of, type_fields, unsupported,
 };
 
 /// Test-sink entry: check a fixture, select one owner, return only its canonical primitives and drop the checker.
@@ -89,11 +89,11 @@ fn verify_checked_fixture(
         .and_then(|identity| checker.type_info.declarations.ownership_contracts.get(identity))
         .cloned();
     let loaves = std::sync::Arc::clone(&checker.loaves);
-    drop(checker);
-    // The restore oracle can consult admitted provider metadata, but no checked facts from its baseline.
+    // The fixture uses the baseline only for identity lookup. Reconstructed facts use this separate authority.
     let mut authority = TypeChecker::new();
     authority.set_loaves(loaves);
-    let restored = restore(&authority, &positions, &program, owner, fields)?;
+    let mut current = DiagnosticPositions::new(&program, positions.nodes.owner().origin.clone());
+    let restored = restore(&authority, &positions, &mut current, owner, fields)?;
     compare_checked_body(expected, &restored.view)?;
     if restored.ownership != expected_ownership {
         return Err(NodeBindingError::BaselineDifference("ownership contract".into()));
@@ -106,7 +106,7 @@ fn verify_checked_fixture(
     if declaration && restored.binding != expected_binding {
         return Err(NodeBindingError::BaselineDifference("declaration signature".into()));
     }
-    if declaration && restored.defaults != default_writers(&program, owner)? {
+    if declaration && restored.defaults != default_writers(&authority, &program, owner)? {
         return Err(NodeBindingError::BaselineDifference("selected default writers".into()));
     }
     if expected_types != restored.final_types {
@@ -114,7 +114,6 @@ fn verify_checked_fixture(
             "finalized own type projections".into(),
         ));
     }
-    let mut current = DiagnosticPositions::new(&program, positions.nodes.owner().origin.clone());
     restored
         .view
         .diagnostics
@@ -139,10 +138,11 @@ fn compare_checked_body(mut expected: CheckedBodyView, restored: &CheckedBodyVie
 
 /// Default writer membership comes from exact source default nodes; it never supplies a checked type or value.
 pub(super) fn default_writers(
+    checker: &TypeChecker,
     program: &Program,
     owner: Span,
 ) -> Result<BTreeMap<Span, (Span, String)>, NodeBindingError> {
-    Ok(callable_params(program, owner)?
+    Ok(callable_params(checker, program, owner)?
         .iter()
         .filter_map(|parameter| {
             parameter
@@ -299,7 +299,8 @@ pub(crate) fn produce_closed_declaration(
     let _frame =
         checker.check_declaration_owner(owner, |checker| checker.prepare_function_declaration(function, owner));
     checker.visibility_point = super::super::VisibilityPoint::AfterDeclaration(owner);
-    checker.settle_body_checks(&program)?;
+    let mut current = DiagnosticPositions::new(&program, checker.symbols.declaration_origin());
+    checker.settle_body_checks(&mut current)?;
     if checker.check_work().function_bodies != 0 || !checker.errors.is_empty() {
         return Ok(None);
     }
@@ -339,7 +340,8 @@ fn projected_local_checker(
     let crate::ast::Declaration::Function(function) = &selected.node else {
         return Err(NodeBindingError::MissingOwner);
     };
-    checker.check_reused_function(&program, function, owner);
+    let mut current = DiagnosticPositions::new(&program, checker.symbols.declaration_origin());
+    checker.check_reused_function(&mut current, function, owner);
     Ok((checker, owner))
 }
 
@@ -437,11 +439,12 @@ fn install_environment_declaration(
         .declarations
         .function_bindings_by_span
         .insert(span, binding);
+    let declarations = &mut checker.type_info.declarations;
     checker
-        .type_info
-        .declarations
-        .source_identities
-        .insert(canonical, stable);
+        .record_positions
+        .source
+        .insert(stable.render_compact(), canonical.clone());
+    declarations.source_identities.insert(canonical, stable);
     Ok(())
 }
 
@@ -475,11 +478,18 @@ pub(crate) fn produce_final_record(
     checker.prepare_program_body_facts();
     let nodes = SemanticNodeBindings::new(&checker, &program, owner)?;
     let positions = Positions::for_decoded_local(&checker, &program, owner, nodes, &local, false)?;
-    let restored = restore_pending(&mut checker, &program, &positions, owner, &local)?;
-    checker.body_checks.push(BodyCheckInput::Local(restored));
-    checker.settle_body_checks(&program)?;
+    let mut current = DiagnosticPositions::new(&program, checker.symbols.declaration_origin());
+    let restored = restore_pending(&checker, &mut current, &positions, owner, &local)?;
+    let bindings = positions.bindings;
+    let restored = install_pending(&mut checker, &mut current, restored)?;
+    checker.push_body_check(BodyCheckInput::Local(restored));
+    checker.settle_body_checks(&mut current)?;
     let view = checker.checked_body(owner).ok_or(NodeBindingError::MissingOwner)?;
-    encode_final(&checker, &program, owner, view, &positions)
+    let positions = Positions {
+        checker: &checker,
+        bindings,
+    };
+    encode_final(&checker, &mut current, owner, view, &positions)
 }
 
 /// Resolve one decoded declaration record to the current revision's source handle without reading checked payloads.

@@ -9,6 +9,28 @@ use super::{
     logical_source_import_candidates,
 };
 
+/// Which endpoint a checked dependency member reaches after following its source facades.
+pub(super) enum DependencyMemberDestination<'a> {
+    /// An exact authored declaration in the selected source module.
+    Direct { module: String, member: &'a str },
+    /// A materialized declaration without a direct source row, such as a Rust import.
+    Materialized { module: String, member: &'a str },
+    /// The remaining path belongs to an external provider or has no checked source owner.
+    External {
+        module: &'a ImportPath,
+        member: &'a str,
+        through_facade: bool,
+    },
+}
+
+/// The selected member at a single step, before determining its final declaration.
+enum DependencyMemberStep<'a> {
+    Direct,
+    SourceLink(&'a DependencyMemberReexport),
+    PublishedLink(&'a ImportPath, &'a str),
+    Materialized,
+}
+
 impl TypeChecker {
     /// Cache exact member symbols exported by one dependency module for source `from ... import ...` resolution.
     pub(super) fn cache_dependency_member_symbols(
@@ -144,6 +166,15 @@ impl TypeChecker {
         if let Some(kind) = self.dependency_member_symbol_for_path_from(base_module_path, module, item_name) {
             return Some(kind);
         }
+        self.external_dependency_reexport_symbol(module, item_name)
+    }
+
+    /// Load the external declaration for a written dependency path after its source route supplies no symbol.
+    pub(super) fn external_dependency_reexport_symbol(
+        &mut self,
+        module: &ImportPath,
+        item_name: &str,
+    ) -> Option<SymbolKind> {
         if module.parent_levels != 0 {
             return None;
         }
@@ -249,14 +280,12 @@ impl TypeChecker {
         for (name, kind) in &direct_symbols {
             match kind {
                 SymbolKind::Type(info) if !matches!(info, TypeInfo::TypeAlias | TypeInfo::Builtin) => {
-                    self.transitive_pub_types
-                        .entry(name.clone())
+                    self.transitive_type_entry(name.clone())
                         .or_default()
                         .push(TransitiveLayout::ready(info.clone()));
                 }
                 SymbolKind::Trait(info) => {
-                    self.transitive_pub_traits
-                        .entry(name.clone())
+                    self.transitive_trait_entry(name.clone())
                         .or_default()
                         .push(TransitiveLayout::ready(info.clone()));
                 }
@@ -582,12 +611,24 @@ impl TypeChecker {
         module: &ImportPath,
         entries: &'a HashMap<String, T>,
     ) -> Option<&'a T> {
+        self.dependency_module_key_and_entry(base_module_path, module, entries)
+            .map(|(_, entry)| entry)
+    }
+
+    /// Retain the selected cache key with its module entry, so facade scheduling and ordinary lookup use the same
+    /// exact-module and unique-suffix rules.
+    pub(super) fn dependency_module_key_and_entry<'a, T>(
+        &self,
+        base_module_path: &[String],
+        module: &ImportPath,
+        entries: &'a HashMap<String, T>,
+    ) -> Option<(&'a str, &'a T)> {
         if Self::is_standard_path(module) && !self.owns_standard_module(&module.segments) {
             return None;
         }
         for candidate in self.dependency_source_import_candidates(base_module_path, module) {
-            if let Some(entry) = entries.get(&candidate.join("_")) {
-                return Some(entry);
+            if let Some((key, entry)) = entries.get_key_value(&candidate.join("_")) {
+                return Some((key.as_str(), entry));
             }
         }
         if module.is_absolute || module.parent_levels > 0 || Self::is_standard_path(module) {
@@ -604,7 +645,7 @@ impl TypeChecker {
         let suffix = format!("_{suffix}");
         let mut matches = entries
             .iter()
-            .filter_map(|(key, entry)| key.ends_with(&suffix).then_some(entry));
+            .filter_map(|(key, entry)| key.ends_with(&suffix).then_some((key.as_str(), entry)));
         let entry = matches.next()?;
         matches.next().is_none().then_some(entry)
     }
@@ -650,12 +691,6 @@ impl TypeChecker {
             .get(item_name)
             .cloned()
     }
-
-    /// Maximum re-export hops followed while resolving one imported member to its declaring module.
-    ///
-    /// A malformed or cyclic facade chain must terminate rather than recurse forever; exceeding this yields no
-    /// identity, which is the same fail-closed answer as any other unproven owner.
-    pub(super) const MAX_REEXPORT_DEPTH: usize = 16;
 
     /// Register a dependency's real module path segments alongside the flattened name it is cached under.
     ///
@@ -738,82 +773,137 @@ impl TypeChecker {
         module: &ImportPath,
         item_name: &str,
     ) -> Result<Option<ResolvedDependencyMember>, DependencyMemberResolutionFailure> {
-        let current_module_path = self.current_module_path.as_deref().unwrap_or_default();
-        let mut base = current_module_path.to_vec();
-        let mut target_module = module.clone();
-        let mut target_name = item_name.to_string();
-        let mut visited = HashMap::<(Vec<String>, String), usize>::new();
-        let mut followed = Vec::<DependencyMemberLinkLocation>::new();
+        let base = self.current_module_path.as_deref().unwrap_or_default();
+        let destination = self.walk_dependency_member_links(base, module, item_name, false)?;
+        Ok(match destination {
+            DependencyMemberDestination::Direct { module, member } => self
+                .dependency_direct_member_identities
+                .get(&module)
+                .and_then(|identities| identities.get(member))
+                .cloned()
+                .map(|identity| ResolvedDependencyMember::declared_as(identity, member)),
+            DependencyMemberDestination::Materialized { module, member } => {
+                self.dependency_rust_member(&module, member)
+            }
+            DependencyMemberDestination::External { module, member, .. } => self
+                .loaf_import_identity(module, member)
+                .map(|identity| ResolvedDependencyMember::declared_as(identity, member)),
+        })
+    }
 
+    /// Follow the source-visible member path, preserving relative import resolution at each facade and recording
+    /// only concrete links in the visited set. The optional compiled links belong to the executable bridge.
+    pub(super) fn walk_dependency_member_links<'a>(
+        &'a self,
+        base: &[String],
+        module: &'a ImportPath,
+        member: &'a str,
+        published: bool,
+    ) -> Result<DependencyMemberDestination<'a>, DependencyMemberResolutionFailure> {
+        let mut current_base = base.to_vec();
+        let mut target_module = module;
+        let mut target_name = member;
+        let mut visited = HashMap::new();
+        let mut followed: Vec<(Vec<String>, &str, Option<&DependencyMemberReexport>)> = Vec::new();
         loop {
-            let mut selected_owner = None;
-            for owner in self.dependency_source_import_candidates(&base, &target_module) {
-                let key = owner.join("_");
-                let declares_member = self
-                    .dependency_direct_member_symbols
-                    .get(&key)
-                    .is_some_and(|members| members.contains_key(&target_name));
-                let links_member = self
-                    .dependency_member_reexports
-                    .get(&key)
-                    .is_some_and(|links| links.contains_key(&target_name));
-                if declares_member
-                    || links_member
-                    || self
-                        .dependency_member_symbols
-                        .get(&key)
-                        .is_some_and(|members| members.contains_key(&target_name))
-                {
-                    selected_owner = Some((owner, key));
-                    break;
+            let is_compiled_root = published
+                && !followed.is_empty()
+                && target_module.parent_levels == 0
+                && !target_module.is_absolute
+                && matches!(target_module.segments.as_slice(), [root, _] if root == PUBLIC_LIBRARY_NAMESPACE);
+            let selected = if is_compiled_root {
+                None
+            } else {
+                self.dependency_member_step(&current_base, target_module, target_name, published)
+            };
+            let Some((owner, module, step)) = selected else {
+                return Ok(DependencyMemberDestination::External {
+                    module: target_module,
+                    member: target_name,
+                    through_facade: !followed.is_empty(),
+                });
+            };
+            let (next_module, next_name, source) = match step {
+                DependencyMemberStep::Direct => {
+                    return Ok(DependencyMemberDestination::Direct {
+                        module,
+                        member: target_name,
+                    });
                 }
-            }
-
-            let Some((owner, key)) = selected_owner else {
-                return Ok(self
-                    .loaf_import_identity(&target_module, &target_name)
-                    .map(|identity| ResolvedDependencyMember::declared_as(identity, &target_name)));
+                DependencyMemberStep::Materialized => {
+                    return Ok(DependencyMemberDestination::Materialized {
+                        module,
+                        member: target_name,
+                    });
+                }
+                DependencyMemberStep::SourceLink(link) => (&link.target_module, link.target_name.as_str(), Some(link)),
+                DependencyMemberStep::PublishedLink(module, name) => (module, name, None),
             };
-
-            if self
-                .dependency_direct_member_symbols
-                .get(&key)
-                .and_then(|direct| direct.get(&target_name))
-                .is_some()
-            {
-                return Ok(self
-                    .dependency_direct_member_identities
-                    .get(&key)
-                    .and_then(|identities| identities.get(&target_name))
-                    .cloned()
-                    .map(|identity| ResolvedDependencyMember::declared_as(identity, &target_name)));
-            }
-
-            let Some(link) = self
-                .dependency_member_reexports
-                .get(&key)
-                .and_then(|links| links.get(&target_name))
-            else {
-                // A `rust::` import ends the chain: the member is the Rust item, with the identity every module's
-                // import of it has.
-                return Ok(self.dependency_rust_member(&key, &target_name));
-            };
-            let node = (owner.clone(), target_name.clone());
-            if let Some(start) = visited.get(&node).copied() {
+            let node = (owner.clone(), target_name);
+            if let Some(start) = visited.insert(node, followed.len()) {
                 return Err(DependencyMemberResolutionFailure::LinkLoop {
-                    links: followed[start..].to_vec(),
+                    links: followed[start..]
+                        .iter()
+                        .filter_map(|(owner, name, source)| {
+                            let link = source.as_ref()?;
+                            Some(DependencyMemberLinkLocation {
+                                spelling: format!("{}.{name}", owner.join(".")),
+                                declaration_origin: link.declaration_origin.clone(),
+                                declaration_span: link.declaration_span,
+                            })
+                        })
+                        .collect(),
                 });
             }
-            visited.insert(node, followed.len());
-            followed.push(DependencyMemberLinkLocation {
-                spelling: format!("{}.{}", owner.join("."), target_name),
-                declaration_origin: link.declaration_origin.clone(),
-                declaration_span: link.declaration_span,
-            });
-            base = owner;
-            target_module = link.target_module.clone();
-            target_name.clone_from(&link.target_name);
+            followed.push((owner.clone(), target_name, source));
+            current_base = owner;
+            target_module = next_module;
+            target_name = next_name;
         }
+    }
+
+    /// Find a single source member in canonical import candidate order. A checked declaration shadows a link in its
+    /// own module. A materialized or external endpoint supplies no further source traversal.
+    fn dependency_member_step<'a>(
+        &'a self,
+        base: &[String],
+        module: &ImportPath,
+        name: &str,
+        published: bool,
+    ) -> Option<(Vec<String>, String, DependencyMemberStep<'a>)> {
+        for owner in self.dependency_source_import_candidates(base, module) {
+            let key = owner.join("_");
+            let step = if self
+                .dependency_direct_member_symbols
+                .get(&key)
+                .is_some_and(|members| members.contains_key(name))
+            {
+                DependencyMemberStep::Direct
+            } else if let Some(link) = self
+                .dependency_member_reexports
+                .get(&key)
+                .and_then(|links| links.get(name))
+            {
+                DependencyMemberStep::SourceLink(link)
+            } else if published
+                && let Some((path, member)) = self
+                    .body_ir_dependency_pub_reexports
+                    .get(&key)
+                    .and_then(|links| links.get(name))
+            {
+                DependencyMemberStep::PublishedLink(path, member)
+            } else if self
+                .dependency_member_symbols
+                .get(&key)
+                .is_some_and(|members| members.contains_key(name))
+            {
+                DependencyMemberStep::Materialized
+            } else {
+                continue;
+            };
+            return Some((owner, key, step));
+        }
+        None
     }
 
     /// Refuse a library's public re-export whose links loop among the library's own modules, with INCAN-I0104.

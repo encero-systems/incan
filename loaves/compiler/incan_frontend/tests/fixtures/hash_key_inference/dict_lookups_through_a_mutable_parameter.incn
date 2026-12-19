@@ -1,4 +1,5 @@
 def bump(mut counts: dict[str, int], key: str) -> None:
+    """Update a text-keyed dictionary through the caller's mutable binding."""
     if key in counts:
         counts[key] += 1
     else:
@@ -6,6 +7,7 @@ def bump(mut counts: dict[str, int], key: str) -> None:
 
 
 def tally(mut hits: dict[int, int], code: int) -> None:
+    """Update an integer-keyed dictionary through the caller's mutable binding."""
     if code in hits:
         hits[code] += 1
     else:
@@ -13,10 +15,12 @@ def tally(mut hits: dict[int, int], code: int) -> None:
 
 
 def lengths(names: list[str]) -> dict[str, int]:
+    """Infer an exact dictionary key type through a comprehension."""
     return {name: len(name) for name in names}
 
 
 def main() -> None:
+    """Observe borrowed membership checks and mutations through both key types."""
     mut counts: dict[str, int] = {}
     bump(counts, "a")
     bump(counts, "a")

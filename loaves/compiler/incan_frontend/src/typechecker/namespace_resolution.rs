@@ -118,12 +118,23 @@ impl TypeChecker {
         &mut self,
         segments: &[String],
     ) -> Result<ResolvedNamespaceMember, NamespaceResolutionFailure> {
+        self.resolve_qualified_name_observing(segments, |_: &str| {})
+    }
+
+    /// Resolve a path and expose the lexical names the projection scheduler must wait on. Module members come from
+    /// already collected namespaces. A local head or the nominal type named by a value can still be a projection.
+    pub(super) fn resolve_qualified_name_observing(
+        &mut self,
+        segments: &[String],
+        mut observe: impl FnMut(&str),
+    ) -> Result<ResolvedNamespaceMember, NamespaceResolutionFailure> {
         let Some((head, tail)) = segments.split_first() else {
             return Err(NamespaceResolutionFailure::NotNamespace { head: String::new() });
         };
+        observe(head);
         let mut resolved = self.resolve_namespace_head(head)?;
         for member in tail {
-            resolved = self.resolve_namespace_member(resolved, member)?;
+            resolved = self.resolve_namespace_member(resolved, member, &mut observe)?;
         }
         Ok(resolved)
     }
@@ -198,6 +209,7 @@ impl TypeChecker {
         &mut self,
         owner: ResolvedNamespaceMember,
         member: &str,
+        observe: &mut impl FnMut(&str),
     ) -> Result<ResolvedNamespaceMember, NamespaceResolutionFailure> {
         let namespace = owner
             .namespace_path
@@ -223,7 +235,10 @@ impl TypeChecker {
                     .or_else(|| {
                         carrier
                             .as_deref()
-                            .and_then(|name| self.lookup_semantic_type_info(name))
+                            .and_then(|name| {
+                                observe(name);
+                                self.lookup_semantic_type_info(name)
+                            })
                             .cloned()
                     })
                     .unwrap_or_else(|| info.clone());
@@ -235,19 +250,19 @@ impl TypeChecker {
                 )
             }
             ResolvedNamespaceMemberKind::Symbol(SymbolKind::Variable(info)) => {
-                let (type_name, type_info) = self.type_namespace_for_value(&info.ty).ok_or_else(|| {
-                    NamespaceResolutionFailure::NotNamespace {
-                        head: namespace.join("."),
-                    }
-                })?;
+                let (type_name, type_info) =
+                    self.observed_type_namespace_for_value(&info.ty, observe)
+                        .ok_or_else(|| NamespaceResolutionFailure::NotNamespace {
+                            head: namespace.join("."),
+                        })?;
                 Self::resolved_nominal_member(type_name, type_info, member, namespace)
             }
             ResolvedNamespaceMemberKind::Symbol(SymbolKind::Static(info)) => {
-                let (type_name, type_info) = self.type_namespace_for_value(&info.ty).ok_or_else(|| {
-                    NamespaceResolutionFailure::NotNamespace {
-                        head: namespace.join("."),
-                    }
-                })?;
+                let (type_name, type_info) =
+                    self.observed_type_namespace_for_value(&info.ty, observe)
+                        .ok_or_else(|| NamespaceResolutionFailure::NotNamespace {
+                            head: namespace.join("."),
+                        })?;
                 Self::resolved_nominal_member(type_name, type_info, member, namespace)
             }
             ResolvedNamespaceMemberKind::Symbol(_)
@@ -506,6 +521,15 @@ impl TypeChecker {
 
     /// Select the nominal declaration that owns a value namespace.
     fn type_namespace_for_value<'a>(&'a self, ty: &'a ResolvedType) -> Option<(&'a str, &'a TypeInfo)> {
+        self.observed_type_namespace_for_value(ty, &mut |_: &str| {})
+    }
+
+    /// Read the value's nominal layout and report its spelling even when the layout has yet to be collected.
+    fn observed_type_namespace_for_value<'a>(
+        &'a self,
+        ty: &'a ResolvedType,
+        observe: &mut impl FnMut(&str),
+    ) -> Option<(&'a str, &'a TypeInfo)> {
         let mut ty = ty;
         while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
             ty = inner;
@@ -514,6 +538,7 @@ impl TypeChecker {
             ResolvedType::Named(name) | ResolvedType::Generic(name, _) => name.as_str(),
             _ => return None,
         };
+        observe(name);
         Some((name, self.lookup_semantic_type_info(name)?))
     }
 

@@ -1,338 +1,195 @@
 //! Select recent nominal wire versions only when a checked demand needs them.
 
+use NominalFrameVersion as Version;
 use internal_models_native::namespace_nominal_records::{
-    CheckedSequenceRead, CloneReceiverStep, CollectionCallKind, FrameCarrierRead, NominalFrameFacts,
-    NominalFrameVersion,
+    CallableArgumentFacts, CheckedLiteralEntry, CheckedOperandAccess, CheckedSequenceRead, CloneReceiverStep,
+    CollectionCallKind, FrameCarrierRead, FrameDemandFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion,
+    StaticCollectionOperation,
 };
 
-/// Choose the version required by typed writes, carrier fallbacks, or guarded observations.
+/// Choose the oldest recent wire version that admits all checked demand facts, using the model's chronological order.
 pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
-    use internal_models_native::namespace_nominal_records::{NativeCallFacts, StaticCollectionOperation};
+    let mut required = None;
+    for frame in frames {
+        required = required.max(recent_frame_version(&frame.demands));
+        if required == Some(Version::DecoratedItems) {
+            break;
+        }
+    }
+    required
+}
 
-    use internal_models_native::namespace_nominal_records::CheckedLiteralEntry;
-    use internal_models_native::namespace_nominal_records::{CallableArgumentFacts, CheckedOperandAccess};
-    if frames
-        .iter()
-        .any(|frame| frame.demands.callable_items.iter().any(|item| item.original))
+/// Classify each checked demand family once. The version belongs to the newest feature the frame actually uses.
+fn recent_frame_version(demands: &FrameDemandFacts) -> Option<Version> {
+    let mut required = None;
+    for item in &demands.callable_items {
+        if item.original {
+            return Some(Version::DecoratedItems);
+        }
+        required = required.max(Some(Version::CallableItems));
+    }
+    for call in &demands.collection_calls {
+        required = required.max(collection_version(&call.kind));
+    }
+    for call in &demands.native_calls {
+        required = required.max(native_call_version(call));
+    }
+    for read in &demands.static_collections {
+        required = required.max(static_collection_version(read.operation));
+    }
+    for closure in &demands.closures {
+        if closure.formats.iter().any(|format| !format.indexed.is_empty()) {
+            required = required.max(Some(Version::FrozenObservations));
+        }
+        if closure.capture_sources.iter().any(|source| source.is_projected()) {
+            required = required.max(Some(Version::ProjectedCaptures));
+        }
+    }
+    if demands.formats.iter().any(|format| !format.indexed.is_empty()) {
+        required = required.max(Some(Version::FrozenObservations));
+    }
+    if demands.static_accesses.iter().any(|read| read.is_callable_cell()) {
+        required = required.max(Some(Version::StaticSnapshotsAndConversions));
+    }
+    if !demands.callable_defaults.parameters.is_empty()
+        || !demands.callable_defaults.supplies.is_empty()
+        || demands
+            .carriers
+            .iter()
+            .any(|read| matches!(read, FrameCarrierRead::StoredWalk(_)))
     {
-        return Some(NominalFrameVersion::DecoratedItems);
+        required = required.max(Some(Version::CallableDefaults));
     }
-    if frames.iter().any(|frame| {
-        frame.demands.collection_calls.iter().any(|call| {
-            matches!(
-                &call.kind,
-                CollectionCallKind::GeneratorMember(_)
-                    | CollectionCallKind::GeneratorExpression(_)
-                    | CollectionCallKind::GeneratorZip(_)
-            )
-        })
-    }) {
-        return Some(NominalFrameVersion::GeneratorOperations);
-    }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .collection_calls
-            .iter()
-            .any(|call| matches!(&call.kind, CollectionCallKind::ListGenerator { .. }))
-    }) {
-        return Some(NominalFrameVersion::ListGeneratorCalls);
-    }
-    if frames.iter().any(|frame| {
-        frame.demands.formats.iter().any(|format| !format.indexed.is_empty())
-            || frame
-                .demands
-                .closures
-                .iter()
-                .any(|closure| closure.formats.iter().any(|format| !format.indexed.is_empty()))
-            || frame.demands.collection_calls.iter().any(|call| {
-                matches!(&call.kind, CollectionCallKind::FrozenGenerator(_))
-                    || matches!(&call.kind, CollectionCallKind::SpreadLiteral { entries, .. }
-                    if entries.iter().any(|entry| matches!(entry, CheckedLiteralEntry::FrozenSetSpread(_))))
-            })
-    }) {
-        return Some(NominalFrameVersion::FrozenObservations);
-    }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .static_collections
-            .iter()
-            .any(|read| read.operation.uses_whole_cell_selection())
-            || frame
-                .demands
-                .static_accesses
-                .iter()
-                .any(|access| access.is_callable_cell())
-            || frame
-                .demands
-                .native_calls
-                .iter()
-                .any(|call| call.string_conversion_receiver().is_some())
-            || frame.demands.collection_calls.iter().any(|call| {
-                matches!(
-                    &call.kind,
-                    CollectionCallKind::Read {
-                        operation: CheckedSequenceRead::IndexAfterSlice,
-                        ..
-                    }
-                )
-            })
-    }) {
-        return Some(NominalFrameVersion::StaticSnapshotsAndConversions);
-    }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .static_collections
-            .iter()
-            .any(|read| read.operation == StaticCollectionOperation::PatternMatch)
-            || frame.demands.collection_calls.iter().any(|call| {
-                matches!(&call.kind, CollectionCallKind::Method(method)
-                    if method.method.mutates_indexed_hashed_receiver() && method.receiver_path.is_some())
-            })
-    }) {
-        return Some(NominalFrameVersion::StaticMatches);
-    }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .native_calls
-            .iter()
-            .any(NativeCallFacts::uses_ordinary_defaults)
-    }) {
-        return Some(NominalFrameVersion::OrdinaryDefaults);
-    }
-    if frames.iter().any(|frame| {
-        let demands = &frame.demands;
-        !demands.callable_defaults.parameters.is_empty()
-            || !demands.callable_defaults.supplies.is_empty()
-            || demands
-                .carriers
-                .iter()
-                .any(|read| matches!(read, FrameCarrierRead::StoredWalk(_)))
-            || demands
-                .native_calls
-                .iter()
-                .any(|call| call.stored_reconstruction_arguments().is_some() || call.indexed_list_length().is_some())
-            || demands.collection_calls.iter().any(|call| {
-                matches!(&call.kind, CollectionCallKind::Method(method)
-                    if method.method.reads_indexed_hashed_receiver() && method.receiver_path.is_some())
-            })
-    }) {
-        return Some(NominalFrameVersion::CallableDefaults);
-    }
-    if frames.iter().any(|frame| {
-        frame.demands.collection_calls.iter().any(|call| {
-            matches!(&call.kind, CollectionCallKind::SpreadLiteral { entries, .. }
-            if !entries.iter().any(|entry| matches!(entry, CheckedLiteralEntry::Spread(_))))
-        })
-    }) {
-        return Some(NominalFrameVersion::TypedHashEntries);
-    }
-    let has_literal_index = |path: &[CloneReceiverStep]| {
-        path.iter()
-            .any(|step| matches!(step, CloneReceiverStep::LiteralIndex(_)))
-    };
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .native_operands()
-            .any(|operand| has_literal_index(&operand.indexed_field))
-            || frame
-                .demands
-                .clone_calls
-                .iter()
-                .any(|call| has_literal_index(&call.projection))
-    }) {
-        return Some(NominalFrameVersion::LiteralIndexPaths);
-    }
-    if frames
+    if demands
+        .callable_arguments
         .iter()
-        .any(|frame| frame.demands.native_calls.iter().any(|call| call.native_constructor))
+        .any(CallableArgumentFacts::uses_scoped_argument)
     {
-        return Some(NominalFrameVersion::NativeRecordConstructors);
+        required = required.max(Some(Version::ScopedCallableArguments));
     }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .collection_calls
-            .iter()
-            .any(|call| matches!(&call.kind, CollectionCallKind::ProjectedCursor { .. }))
-    }) {
-        return Some(NominalFrameVersion::ProjectedCursors);
+    for operand in demands.native_operands() {
+        let version = path_version(&operand.indexed_field);
+        let final_index = matches!(operand.indexed_field.last(), Some(CloneReceiverStep::Index(_)));
+        required = required
+            .max(version)
+            .max(final_index.then_some(Version::IndexedOperands));
     }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .collection_calls
-            .iter()
-            .any(|call| matches!(&call.kind, CollectionCallKind::Method(method) if method.receiver_path.is_some()))
-    }) {
-        return Some(NominalFrameVersion::ProjectedVectorMethods);
+    for clone in &demands.clone_calls {
+        required = required.max(path_version(&clone.projection));
     }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .collection_calls
-            .iter()
-            .any(|call| matches!(&call.kind, CollectionCallKind::IndexedAssignment(_)))
-            || frame.demands.native_calls.iter().any(|call| {
-                call.receiver_operand()
-                    .is_some_and(|operand| matches!(operand.access, CheckedOperandAccess::IndexedField { .. }))
-            })
-    }) {
-        return Some(NominalFrameVersion::NestedAssignments);
-    }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .collection_calls
-            .iter()
-            .any(|call| matches!(&call.kind, CollectionCallKind::Contains(fields) if !fields.is_empty()))
-            || frame
-                .demands
-                .native_calls
-                .iter()
-                .any(|call| call.nonlocal_sequence_input().is_some())
-    }) {
-        return Some(NominalFrameVersion::SequenceObservations);
-    }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .static_collections
-            .iter()
-            .any(|read| read.operation == StaticCollectionOperation::DictionaryEntry)
-    }) {
-        return Some(NominalFrameVersion::GuardedEntries);
-    }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .collection_calls
-            .iter()
-            .any(|call| matches!(&call.kind, CollectionCallKind::IndexedMatch(_)))
-    }) {
-        return Some(NominalFrameVersion::IndexedMatches);
-    }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .closures
-            .iter()
-            .flat_map(|closure| &closure.capture_sources)
-            .any(internal_models_native::namespace_nominal_records::ClosureCaptureSource::is_projected)
-    }) {
-        return Some(NominalFrameVersion::ProjectedCaptures);
-    }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .callable_arguments
-            .iter()
-            .any(CallableArgumentFacts::uses_scoped_argument)
-    }) {
-        return Some(NominalFrameVersion::ScopedCallableArguments);
-    }
-    if frames.iter().any(|frame| {
-        frame.demands.collection_calls.iter().any(|call| {
-            matches!(&call.kind, CollectionCallKind::IndexedCompare { operands, .. }
-            if operands.iter().any(|operand| matches!(operand.access, CheckedOperandAccess::Index { .. })))
-        })
-    }) {
-        return Some(NominalFrameVersion::ElementComparisons);
-    }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .native_calls
-            .iter()
-            .any(NativeCallFacts::uses_associated_application)
-    }) {
-        return Some(NominalFrameVersion::AssociatedApplications);
-    }
-    if frames
-        .iter()
-        .any(|frame| frame.demands.native_calls.iter().any(|call| call.future_site.is_some()))
-    {
-        return Some(NominalFrameVersion::FutureSites);
-    }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .native_calls
-            .iter()
-            .any(NativeCallFacts::has_method_selection)
-    }) {
-        return Some(NominalFrameVersion::SelectedMethods);
-    }
+    required
+}
 
-    if frames.iter().any(|frame| {
-        frame.demands.collection_calls.iter().any(|call| {
-            matches!(
-                &call.kind,
-                CollectionCallKind::IndexedOperand(_) | CollectionCallKind::IndexedCompare { .. }
-            )
-        }) || frame
-            .demands
-            .native_operands()
-            .any(|operand| matches!(operand.indexed_field.last(), Some(CloneReceiverStep::Index(_))))
-    }) {
-        return Some(NominalFrameVersion::IndexedOperands);
+/// Match the minimum recent version for the checked collection operation, including its selected operands.
+fn collection_version(operation: &CollectionCallKind) -> Option<Version> {
+    match operation {
+        CollectionCallKind::GeneratorMember(_)
+        | CollectionCallKind::GeneratorExpression(_)
+        | CollectionCallKind::GeneratorZip(_) => Some(Version::GeneratorOperations),
+        CollectionCallKind::ListGenerator { .. } => Some(Version::ListGeneratorCalls),
+        CollectionCallKind::FrozenGenerator(_) => Some(Version::FrozenObservations),
+        CollectionCallKind::SpreadLiteral { entries, .. } => {
+            let mut plain_spread = false;
+            for entry in entries {
+                match entry {
+                    CheckedLiteralEntry::FrozenSetSpread(_) => return Some(Version::FrozenObservations),
+                    CheckedLiteralEntry::Spread(_) => plain_spread = true,
+                    _ => {}
+                }
+            }
+            (!plain_spread).then_some(Version::TypedHashEntries)
+        }
+        CollectionCallKind::Read { operation, .. } => match operation {
+            CheckedSequenceRead::IndexAfterSlice => Some(Version::StaticSnapshotsAndConversions),
+            CheckedSequenceRead::MatchIndex(_) => Some(Version::IndexedMatchAndTuple),
+            _ => None,
+        },
+        CollectionCallKind::Method(method) if method.receiver_path.is_some() => {
+            if method.method.mutates_indexed_hashed_receiver() {
+                Some(Version::StaticMatches)
+            } else if method.method.reads_indexed_hashed_receiver() {
+                Some(Version::CallableDefaults)
+            } else {
+                Some(Version::ProjectedVectorMethods)
+            }
+        }
+        CollectionCallKind::IndexedCompare { operands, .. } => {
+            if operands
+                .iter()
+                .any(|operand| matches!(operand.access, CheckedOperandAccess::Index { .. }))
+            {
+                Some(Version::ElementComparisons)
+            } else {
+                Some(Version::IndexedOperands)
+            }
+        }
+        CollectionCallKind::ProjectedCursor { .. } => Some(Version::ProjectedCursors),
+        CollectionCallKind::IndexedAssignment(_) => Some(Version::NestedAssignments),
+        CollectionCallKind::Contains(fields) if !fields.is_empty() => Some(Version::SequenceObservations),
+        CollectionCallKind::IndexedMatch(_) => Some(Version::IndexedMatches),
+        CollectionCallKind::IndexedOperand(_) => Some(Version::IndexedOperands),
+        CollectionCallKind::CarrierRead(read) if read.fallback_operand.is_some() => {
+            Some(Version::CarrierFallbackOperands)
+        }
+        CollectionCallKind::WriteIndex { operands, .. } if !operands.is_empty() => Some(Version::IndexedWriteOperands),
+        CollectionCallKind::StoreField { operand: Some(_), .. } => Some(Version::IndexedWriteOperands),
+        _ => None,
     }
-    let has_tuple =
-        |path: &[CloneReceiverStep]| path.iter().any(|step| matches!(step, CloneReceiverStep::TupleField(_)));
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .native_operands()
-            .any(|operand| has_tuple(&operand.indexed_field))
-            || frame.demands.clone_calls.iter().any(|call| has_tuple(&call.projection))
-            || frame.demands.collection_calls.iter().any(|call| {
-                matches!(
-                    call.kind,
-                    CollectionCallKind::Read {
-                        operation: CheckedSequenceRead::MatchIndex(_),
-                        ..
-                    }
-                )
-            })
-    }) {
-        return Some(NominalFrameVersion::IndexedMatchAndTuple);
+}
+
+/// Keep native selector, receiver and default requirements in model version order.
+fn native_call_version(call: &NativeCallFacts) -> Option<Version> {
+    if call.string_conversion_receiver().is_some() {
+        Some(Version::StaticSnapshotsAndConversions)
+    } else if call.uses_ordinary_defaults() {
+        Some(Version::OrdinaryDefaults)
+    } else if call.stored_reconstruction_arguments().is_some() || call.indexed_list_length().is_some() {
+        Some(Version::CallableDefaults)
+    } else if call.native_constructor {
+        Some(Version::NativeRecordConstructors)
+    } else if call
+        .receiver_operand()
+        .is_some_and(|operand| matches!(operand.access, CheckedOperandAccess::IndexedField { .. }))
+    {
+        Some(Version::NestedAssignments)
+    } else if call.nonlocal_sequence_input().is_some() {
+        Some(Version::SequenceObservations)
+    } else if call.uses_associated_application() {
+        Some(Version::AssociatedApplications)
+    } else if call.future_site.is_some() {
+        Some(Version::FutureSites)
+    } else if call.has_method_selection() {
+        Some(Version::SelectedMethods)
+    } else {
+        None
     }
-    if frames.iter().any(|frame| !frame.demands.callable_items.is_empty()) {
-        return Some(NominalFrameVersion::CallableItems);
+}
+
+/// Choose the record family that can describe the static collection guard.
+fn static_collection_version(operation: StaticCollectionOperation) -> Option<Version> {
+    if operation.uses_whole_cell_selection() {
+        return Some(Version::StaticSnapshotsAndConversions);
     }
-    if frames.iter().any(|frame| {
-        frame
-            .demands
-            .collection_calls
-            .iter()
-            .any(|call| matches!(&call.kind, CollectionCallKind::CarrierRead(read) if read.fallback_operand.is_some()))
-    }) {
-        return Some(NominalFrameVersion::CarrierFallbackOperands);
+    match operation {
+        StaticCollectionOperation::PatternMatch => Some(Version::StaticMatches),
+        StaticCollectionOperation::DictionaryEntry => Some(Version::GuardedEntries),
+        StaticCollectionOperation::TextComparison(_)
+        | StaticCollectionOperation::FieldCopy
+        | StaticCollectionOperation::Format(_)
+        | StaticCollectionOperation::DictionaryWrite(_) => Some(Version::StaticObservations),
+        _ => None,
     }
-    if frames.iter().any(|frame| {
-        frame.demands.static_collections.iter().any(|read| {
-            matches!(
-                read.operation,
-                StaticCollectionOperation::TextComparison(_)
-                    | StaticCollectionOperation::FieldCopy
-                    | StaticCollectionOperation::Format(_)
-                    | StaticCollectionOperation::DictionaryWrite(_)
-            )
-        })
-    }) {
-        return Some(NominalFrameVersion::StaticObservations);
+}
+
+/// Select the newest extension used by one checked operand or clone projection.
+fn path_version(path: &[CloneReceiverStep]) -> Option<Version> {
+    let mut required = None;
+    for step in path {
+        match step {
+            CloneReceiverStep::LiteralIndex(_) => return Some(Version::LiteralIndexPaths),
+            CloneReceiverStep::TupleField(_) => required = Some(Version::IndexedMatchAndTuple),
+            _ => {}
+        }
     }
-    frames
-        .iter()
-        .any(|frame| {
-            frame.demands.collection_calls.iter().any(|call| {
-                matches!(&call.kind, CollectionCallKind::WriteIndex { operands, .. } if !operands.is_empty())
-                    || matches!(&call.kind, CollectionCallKind::StoreField { operand: Some(_), .. })
-            })
-        })
-        .then_some(NominalFrameVersion::IndexedWriteOperands)
+    required
 }

@@ -30,6 +30,7 @@ mod callable_projection;
 pub(crate) use callable_projection::{callable_slot_projection, projection_changes_layout};
 mod definitions;
 mod lookup;
+mod record_identities;
 mod resolved_types;
 mod symbol_kinds;
 pub(crate) use symbol_kinds::render_callable_parameters;
@@ -354,6 +355,7 @@ pub struct SymbolTable {
     /// placeholder whose defining site did not state its kind) deliberately has no entry — absent means unproven,
     /// never "rebuild it from the name".
     identities: HashMap<SymbolId, CanonicalSymbolId>,
+    record_identities: record_identities::RecordIdentities,
     /// Original storage declaration for each synthetic read refinement.
     refinement_origins: HashMap<SymbolId, SymbolId>,
     /// Module path owning locally-declared symbols, used as the minted [`SymbolOrigin`].

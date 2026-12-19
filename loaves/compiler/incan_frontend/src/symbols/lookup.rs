@@ -202,7 +202,7 @@ impl SymbolTable {
     /// spelling as its declaration name and all spellings compare equal.
     pub(super) fn record_builtin_identity(&mut self, id: SymbolId, canonical_name: &str) {
         self.invalidate_nominal_symbol(id);
-        self.identities.insert(id, canonical_builtin_identity(canonical_name));
+        self.set_identity(id, Some(canonical_builtin_identity(canonical_name)));
     }
 
     /// Look up a symbol by name in the current scope chain

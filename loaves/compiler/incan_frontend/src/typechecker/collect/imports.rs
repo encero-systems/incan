@@ -582,8 +582,7 @@ impl TypeChecker {
         if matches!(kind, SymbolKind::Type(TypeInfo::TypeAlias))
             && let Some(target) = self.dependency_member_type_alias_for_path(resolved_module, &item.name)
         {
-            self.record_dependency_import_type_alias_before_change(&local_name);
-            self.type_aliases.insert(local_name.clone(), target);
+            self.set_type_alias_target(local_name.clone(), target);
         }
         if let Some(target_kind) = Self::source_target_kind(&kind) {
             self.source_import_targets.insert(

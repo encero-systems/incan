@@ -399,7 +399,7 @@ fn node_fields(
 
 /// Primitive cursor; bounds are checked before allocation and handles resolve only in the current owner's map.
 pub(super) struct Reader<'a> {
-    pub positions: &'a Positions,
+    pub positions: &'a Positions<'a>,
     pub values: std::slice::Iter<'a, String>,
     graph_schema: usize,
 }

@@ -79,22 +79,9 @@ impl TypeChecker {
                 continue;
             }
 
-            let key_actual = self.check_expr_with_expected(key, Some(key_type));
-            if !self.types_compatible(&key_actual, key_type) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(key_type),
-                    &self.diagnostic_type(&key_actual),
-                    key.span,
-                ));
-                continue;
-            }
-            let descriptor_actual = self.check_expr_with_expected(descriptor, Some(descriptor_type));
-            if !self.types_compatible(&descriptor_actual, descriptor_type) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(descriptor_type),
-                    &self.diagnostic_type(&descriptor_actual),
-                    descriptor.span,
-                ));
+            if !self.check_registry_description_value_type(key, key_type)
+                || !self.check_registry_description_value_type(descriptor, descriptor_type)
+            {
                 continue;
             }
             let Some(key_value) = self.checked_registry_structural_value(key) else {
@@ -134,6 +121,20 @@ impl TypeChecker {
                 descriptor_span: descriptor.span,
             });
         }
+    }
+
+    /// Check a description argument against its registry's declared type and report errors at the argument.
+    fn check_registry_description_value_type(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> bool {
+        let actual = self.check_expr_with_expected(value, Some(expected));
+        if self.types_compatible(&actual, expected) {
+            return true;
+        }
+        self.errors.push(errors::type_mismatch(
+            &self.diagnostic_type(expected),
+            &self.diagnostic_type(&actual),
+            value.span,
+        ));
+        false
     }
 
     /// Resolve a description's initialized registry while retaining whether its owner is local or imported.

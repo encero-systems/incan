@@ -5,13 +5,16 @@ use incan_lang::lang::surface::{dict_methods, list_methods, set_methods};
 use incan_semantics_core::body_ir::FormatStyle;
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolNamespace, encode_checked_declaration_identity};
 use internal_models_native::namespace_nominal_records::{
-    CarrierReadFacts, CarrierWriteVariant, CheckedCollectionMethod, CheckedComparison, CheckedOperandAccess,
-    CheckedSequenceBuiltin, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
-    CollectionMethodFacts, ExternalUseOrder, FrameFieldRead, FrameFormatFacts, FrozenGeneratorFacts,
-    NativeOperandFacts, NominalFrameVersion, OwnedCloneFacts, OwnedCloneKind,
+    CarrierWriteVariant, CheckedCollectionMethod, CheckedComparison, CheckedOperandAccess, CheckedSequenceBuiltin,
+    CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind, CollectionMethodFacts,
+    ExternalUseOrder, FrameFieldRead, FrameFormatFacts, FrozenGeneratorFacts, NativeOperandFacts, NominalFrameVersion,
+    OwnedCloneFacts, OwnedCloneKind,
 };
 
 use super::{Cell, Project, native_calls, restore_identity, spread_entries};
+
+#[path = "nominal_collection_admission.rs"]
+mod admission;
 
 #[path = "nominal_generator_operations.rs"]
 mod generator_operations;
@@ -46,7 +49,20 @@ pub(super) fn restore_external_order(tag: Cell, version: NominalFrameVersion) ->
 
 /// Place a typed collection effect at the same slot and byte offset as its checked producer.
 pub(super) fn project_collection_call(call: &CollectionCallFacts, version: NominalFrameVersion) -> Cell {
-    let tag = match call.kind {
+    let mut row = vec![
+        collection_tag(&call.kind).project(),
+        call.local.project(),
+        call.start.project(),
+        call.text_literal.project(),
+    ];
+    project_collection_fields(call, version, &mut row);
+    project_collection_operands(call, version, &mut row);
+    Cell::Tuple(row)
+}
+
+/// Select the operation tag carried by the historical frame dictionaries.
+fn collection_tag(kind: &CollectionCallKind) -> usize {
+    match kind {
         CollectionCallKind::Empty => 0usize,
         CollectionCallKind::Elements => 1,
         CollectionCallKind::Contains(_) => 2,
@@ -67,15 +83,15 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::IndexedFieldValue { returned: false, .. } => 40,
         CollectionCallKind::IndexedFieldValue { returned: true, .. } => 41,
         CollectionCallKind::IndexedOperand(_) => 56,
-        CollectionCallKind::IndexedCompare { comparison, .. } => 57 + comparison_tag(comparison),
+        CollectionCallKind::IndexedCompare { comparison, .. } => 57 + comparison_tag(*comparison),
         CollectionCallKind::IndexedMatch(_) => 63,
         CollectionCallKind::IndexedAssignment(_) => 64,
         CollectionCallKind::ProjectedCursor { writable: false, .. } => 65,
         CollectionCallKind::ProjectedCursor { writable: true, .. } => 66,
         CollectionCallKind::StoreField { .. } => 11,
         CollectionCallKind::BorrowedCursor { .. } => 12,
-        CollectionCallKind::Method(ref method) if method.receiver_index.is_some() => 54,
-        CollectionCallKind::Method(ref method) => match method.method {
+        CollectionCallKind::Method(method) if method.receiver_index.is_some() => 54,
+        CollectionCallKind::Method(method) => match method.method {
             CheckedCollectionMethod::List(_) => 13,
             CheckedCollectionMethod::Dictionary(_) => 14,
             CheckedCollectionMethod::Set(_) => 15,
@@ -101,11 +117,11 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             operation: CheckedSequenceRead::MatchIndex(_),
             ..
         } => 55,
-        CollectionCallKind::CarrierRead(ref read) => {
+        CollectionCallKind::CarrierRead(read) => {
             20 + 2 * usize::from(!read.option) + usize::from(read.fallback.is_some())
         }
-        CollectionCallKind::Compare { comparison, .. } => 24 + comparison_tag(comparison),
-        CollectionCallKind::ProjectedCompare { comparison, .. } => 42 + comparison_tag(comparison),
+        CollectionCallKind::Compare { comparison, .. } => 24 + comparison_tag(*comparison),
+        CollectionCallKind::ProjectedCompare { comparison, .. } => 42 + comparison_tag(*comparison),
         CollectionCallKind::SequenceBuiltin { builtin, .. } => match builtin {
             CheckedSequenceBuiltin::Sorted => 30,
             CheckedSequenceBuiltin::Sum => 31,
@@ -114,26 +130,24 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         },
         CollectionCallKind::FrozenSnapshot => 32,
         CollectionCallKind::FrozenGenerator(_) => 68,
-        CollectionCallKind::ListGenerator { may_move, .. } => 69 + usize::from(may_move),
+        CollectionCallKind::ListGenerator { may_move, .. } => 69 + usize::from(*may_move),
         CollectionCallKind::GeneratorMember(_) => 71,
         CollectionCallKind::GeneratorExpression(_) => 72,
         CollectionCallKind::GeneratorZip(_) => 73,
         CollectionCallKind::Read {
             operation: CheckedSequenceRead::BorrowElement { mutable, .. },
             ..
-        } => 33 + usize::from(mutable),
+        } => 33 + usize::from(*mutable),
         CollectionCallKind::CarrierWrite { variant, .. } => match variant {
             CarrierWriteVariant::Some => 35,
             CarrierWriteVariant::Ok => 36,
             CarrierWriteVariant::Err => 37,
         },
-    };
-    let mut row = vec![
-        tag.project(),
-        call.local.project(),
-        call.start.project(),
-        call.text_literal.project(),
-    ];
+    }
+}
+
+/// Encode the source places and selected method associated with a collection operation.
+fn project_collection_fields(call: &CollectionCallFacts, version: NominalFrameVersion, row: &mut Vec<Cell>) {
     if version.has_collection_fields() {
         let fields = match &call.kind {
             CollectionCallKind::Length(fields)
@@ -214,6 +228,10 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         };
         row.push(name.project());
     }
+}
+
+/// Encode the independently typed operands admitted by this frame version in their wire order.
+fn project_collection_operands(call: &CollectionCallFacts, version: NominalFrameVersion, row: &mut Vec<Cell>) {
     if version.has_carrier_write() {
         let payload = match &call.kind {
             CollectionCallKind::Repeat(Some(payload))
@@ -297,7 +315,6 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
     if version.has_generator_operations() {
         row.push(generator_operations::project(&call.kind, version));
     }
-    Cell::Tuple(row)
 }
 
 /// Use one stable ordering for both whole-slot and projected comparison tags.
@@ -345,564 +362,12 @@ fn restore_comparison_fields(field: Cell) -> Result<Option<[Vec<FrameFieldRead>;
     Ok(Some(fields))
 }
 
-/// Restore the checked collection operation before placing its type and runtime signature.
+/// Restore the checked operation from its ordered common and versioned fields.
 pub(super) fn restore_collection_call(
     value: Cell,
     version: NominalFrameVersion,
 ) -> Result<CollectionCallFacts, String> {
-    let Cell::Tuple(mut fields) = value else {
-        return Err("invalid namespace list operation".into());
-    };
-    let mut generator = if version.has_generator_operations() {
-        Some(fields.pop().ok_or("missing namespace generator operation field")?)
-    } else {
-        None
-    };
-    let mut frozen_generator = if version.has_frozen_observations() {
-        match fields.pop().ok_or("missing namespace frozen generator source")? {
-            Cell::None => None,
-            Cell::Some(value) => Some(restore_frozen_generator(*value, version)?),
-            _ => return Err("invalid namespace frozen generator source".into()),
-        }
-    } else {
-        None
-    };
-    let mut projected = if version.has_collection_operands() {
-        let Some(Cell::List(inputs)) = fields.pop() else {
-            return Err("invalid namespace projected collection inputs".into());
-        };
-        inputs
-            .into_iter()
-            .map(|input| native_calls::restore_native_operand(input, version))
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        Vec::new()
-    };
-    let mut comparison_fields = if version.has_projected_comparisons() {
-        restore_comparison_fields(fields.pop().ok_or("missing namespace comparison fields")?)?
-    } else {
-        None
-    };
-    let mut entries = if version.has_aggregate_spread() {
-        spread_entries::restore(fields.pop().ok_or("missing namespace spread entries")?, version)?
-    } else {
-        Vec::new()
-    };
-    let mut payload = if version.has_carrier_write() {
-        match fields.pop().ok_or("missing namespace carrier write field")? {
-            Cell::None => None,
-            Cell::Some(value) => Some(native_calls::restore_native_operand(*value, version)?),
-            _ => return Err("invalid namespace carrier write field".into()),
-        }
-    } else {
-        None
-    };
-    let mut method = if version.has_selected_effects() {
-        Option::<String>::restore(fields.pop().ok_or("missing namespace method selector")?)?
-    } else {
-        None
-    };
-    let (mut item, mut inputs) = if version.has_collection_access() {
-        let Some(Cell::List(inputs)) = fields.pop() else {
-            return Err("invalid indexed collection write inputs".into());
-        };
-        let item = Option::<usize>::restore(fields.pop().ok_or("missing namespace cursor item slot")?)?;
-        (item, inputs)
-    } else {
-        (None, Vec::new())
-    };
-    let mut selectors = if version.has_collection_fields() {
-        restore_fields(fields.pop().ok_or("missing namespace list field selections")?)?
-    } else {
-        Vec::new()
-    };
-    let [tag, local, start, text_literal] = fields
-        .try_into()
-        .map_err(|_| "invalid namespace list operation fields")?;
-    let tag = usize::restore(tag)?;
-    let local = usize::restore(local)?;
-    let kind = match tag {
-        0 => CollectionCallKind::Empty,
-        1 => CollectionCallKind::Elements,
-        2 if selectors.is_empty() || version.has_sequence_observations() => {
-            CollectionCallKind::Contains(std::mem::take(&mut selectors))
-        }
-        3 if version.has_list_iterators() => CollectionCallKind::IteratorStart,
-        4 if version.has_list_iterators() => CollectionCallKind::IteratorNext,
-        5 if version.has_collection_fields() && (!selectors.is_empty() || version.has_collection_access()) => {
-            CollectionCallKind::Length(std::mem::take(&mut selectors))
-        }
-        6 if version.has_dictionary_defaults() => CollectionCallKind::DictionaryDefault(std::mem::take(&mut selectors)),
-        7 if version.has_collection_access() => {
-            let [entry] = std::mem::take(&mut inputs)
-                .try_into()
-                .map_err(|_| "invalid indexed collection write arity")?;
-            let (value, index) = restore_text_inputs(entry)?;
-            let operands = if version.has_indexed_write_operands() {
-                if projected.iter().any(|input| input.parameter > 1)
-                    || projected.windows(2).any(|pair| pair[0].parameter >= pair[1].parameter)
-                {
-                    return Err("invalid namespace indexed write operand position".into());
-                }
-                std::mem::take(&mut projected)
-            } else {
-                Vec::new()
-            };
-            CollectionCallKind::WriteIndex {
-                fields: std::mem::take(&mut selectors),
-                value,
-                index: index.ok_or("missing indexed collection write key")?,
-                operands,
-            }
-        }
-        8 if version.has_collection_access() => CollectionCallKind::SliceCursor {
-            item: item.take().ok_or("missing namespace cursor item slot")?,
-        },
-        9 if version.has_collection_access() && !selectors.is_empty() => {
-            CollectionCallKind::ClonePlace(std::mem::take(&mut selectors))
-        }
-        10 if version.has_collection_access() => CollectionCallKind::HashLiteral {
-            fields: std::mem::take(&mut selectors),
-            entries: std::mem::take(&mut inputs)
-                .into_iter()
-                .map(restore_text_inputs)
-                .collect::<Result<_, _>>()?,
-        },
-        11 if version.has_collection_access() && (!selectors.is_empty() || version.has_aggregate_spread()) => {
-            let [entry] = std::mem::take(&mut inputs)
-                .try_into()
-                .map_err(|_| "invalid collection field store arity")?;
-            let (value, extra) = restore_text_inputs(entry)?;
-            let operand = if version.has_indexed_write_operands() {
-                payload.take()
-            } else {
-                None
-            };
-            if extra.is_some()
-                || operand.as_ref().is_some_and(|operand| operand.parameter != 0)
-                || (operand.is_none() && selectors.is_empty() && !matches!(value, CheckedTextInput::Local { .. }))
-            {
-                return Err("unexpected second collection field input".into());
-            }
-            CollectionCallKind::StoreField {
-                fields: std::mem::take(&mut selectors),
-                value,
-                operand,
-            }
-        }
-        12 if version.has_native_operands() => CollectionCallKind::BorrowedCursor {
-            fields: std::mem::take(&mut selectors),
-            item: item.take().ok_or("missing namespace borrowed cursor item slot")?,
-        },
-        13..=15 if version.has_selected_effects() => {
-            let mut selected = restore_collection_method(
-                tag,
-                method.take().ok_or("missing namespace collection method")?,
-                std::mem::take(&mut selectors),
-                std::mem::take(&mut inputs),
-                std::mem::take(&mut projected),
-                item.take(),
-                false,
-            )?;
-            if (tag == 13 && version.has_projected_vector_methods()
-                || version.has_indexed_hashed_receivers() && selected.method.reads_indexed_hashed_receiver()
-                || version.has_writable_indexed_hashed_receivers() && selected.method.mutates_indexed_hashed_receiver())
-                && let Some(path) = payload.take()
-            {
-                if path.parameter != 0
-                    || !matches!(path.value, CheckedTextInput::Local { slot, clone: false } if slot == local)
-                    || !matches!(path.access, CheckedOperandAccess::IndexedField { borrowed: true })
-                    || !selected.fields.is_empty()
-                {
-                    return Err("invalid namespace projected collection method receiver".into());
-                }
-                selected.receiver_path = Some(path);
-            }
-            CollectionCallKind::Method(selected)
-        }
-        16 | 19 | 55
-            if version.has_sequence_reads()
-                && (tag == 16
-                    || tag == 19 && version.has_source_boundaries()
-                    || tag == 55 && version.has_match_indexes()) =>
-        {
-            let [entry] = std::mem::take(&mut inputs)
-                .try_into()
-                .map_err(|_| "invalid collection index read arity")?;
-            let (index, extra) = restore_text_inputs(entry)?;
-            if extra.is_some() {
-                return Err("unexpected second collection index input".into());
-            }
-            CollectionCallKind::Read {
-                fields: std::mem::take(&mut selectors),
-                operation: match tag {
-                    19 => CheckedSequenceRead::BorrowText(index),
-                    55 => CheckedSequenceRead::MatchIndex(index),
-                    _ => CheckedSequenceRead::Index(index),
-                },
-            }
-        }
-        17 if version.has_sequence_reads() => CollectionCallKind::Read {
-            fields: std::mem::take(&mut selectors),
-            operation: CheckedSequenceRead::Slice,
-        },
-        67 if version.has_sliced_index_reads() => CollectionCallKind::Read {
-            fields: std::mem::take(&mut selectors),
-            operation: CheckedSequenceRead::IndexAfterSlice,
-        },
-        18 if version.has_sequence_reads() => {
-            let [entry] = std::mem::take(&mut inputs)
-                .try_into()
-                .map_err(|_| "invalid collection concatenation arity")?;
-            let (left, right) = restore_text_inputs(entry)?;
-            CollectionCallKind::Concatenate {
-                inputs: [left, right.ok_or("missing namespace right concatenation input")?],
-            }
-        }
-        20..=23 if version.has_operand_reads() => {
-            let fallback = if tag % 2 == 1 {
-                let [entry] = std::mem::take(&mut inputs)
-                    .try_into()
-                    .map_err(|_| "invalid namespace carrier fallback arity")?;
-                let (value, extra) = restore_text_inputs(entry)?;
-                if extra.is_some() {
-                    return Err("unexpected second namespace carrier fallback input".into());
-                }
-                Some(value)
-            } else {
-                None
-            };
-            let fallback_operand = if fallback.is_some() && version.has_carrier_fallback_operands() {
-                let operand = payload.take();
-                if operand.as_ref().is_some_and(|operand| operand.parameter != 0) {
-                    return Err("namespace carrier read must select its sole default".into());
-                }
-                operand
-            } else {
-                None
-            };
-            CollectionCallKind::CarrierRead(CarrierReadFacts {
-                fields: std::mem::take(&mut selectors),
-                option: tag <= 21,
-                fallback,
-                fallback_operand,
-            })
-        }
-        24..=29 if version.has_sequence_operations() => CollectionCallKind::Compare {
-            right: item.take().ok_or("missing namespace right comparison slot")?,
-            comparison: restore_comparison(tag - 24)?,
-        },
-        30..=31 if version.has_sequence_operations() => CollectionCallKind::SequenceBuiltin {
-            fields: std::mem::take(&mut selectors),
-            builtin: if tag == 30 {
-                CheckedSequenceBuiltin::Sorted
-            } else {
-                CheckedSequenceBuiltin::Sum
-            },
-        },
-        32 if version.has_sequence_operations() => CollectionCallKind::FrozenSnapshot,
-        33..=34 if version.has_projected_reads() => {
-            let [entry] = std::mem::take(&mut inputs)
-                .try_into()
-                .map_err(|_| "invalid indexed alias arity")?;
-            let (key, extra) = restore_text_inputs(entry)?;
-            if extra.is_some() {
-                return Err("unexpected second indexed alias input".into());
-            }
-            CollectionCallKind::Read {
-                fields: std::mem::take(&mut selectors),
-                operation: CheckedSequenceRead::BorrowElement {
-                    key,
-                    mutable: tag == 34,
-                },
-            }
-        }
-        35..=37 if version.has_carrier_write() => {
-            let payload = payload.take().ok_or("missing namespace carrier write payload")?;
-            if payload.parameter != 0 {
-                return Err("namespace carrier write must select its sole payload".into());
-            }
-            CollectionCallKind::CarrierWrite {
-                fields: std::mem::take(&mut selectors),
-                variant: match tag {
-                    35 => CarrierWriteVariant::Some,
-                    36 => CarrierWriteVariant::Ok,
-                    _ => CarrierWriteVariant::Err,
-                },
-                payload,
-            }
-        }
-        38 if version.has_aggregate_spread() => {
-            if !version.has_typed_hash_entries()
-                && !entries.iter().any(|entry| {
-                    matches!(
-                        entry,
-                        internal_models_native::namespace_nominal_records::CheckedLiteralEntry::Spread(_)
-                    )
-                })
-            {
-                return Err("namespace aggregate splice is missing its spread".into());
-            }
-            if entries.is_empty() {
-                return Err("namespace typed literal has no entries".into());
-            }
-            CollectionCallKind::SpreadLiteral {
-                fields: std::mem::take(&mut selectors),
-                entries: std::mem::take(&mut entries),
-            }
-        }
-        39 if version.has_enumeration() => {
-            let source = payload.take().ok_or("missing namespace enumeration operand")?;
-            if source.parameter != 0 {
-                return Err("invalid namespace enumeration operand".into());
-            }
-            CollectionCallKind::Enumerate { source }
-        }
-        57..=62 if version.has_indexed_value_operands() => {
-            let operands: [NativeOperandFacts; 2] = std::mem::take(&mut projected)
-                .try_into()
-                .map_err(|_| "invalid namespace indexed comparison arity")?;
-            let is_element =
-                |access| matches!(access, CheckedOperandAccess::Index { .. }) && version.has_element_comparisons();
-            let is_indexed = |access| matches!(access, CheckedOperandAccess::IndexedField { .. }) || is_element(access);
-            if !operands.iter().enumerate().all(|(ordinal, operand)| {
-                operand.parameter == ordinal
-                    && match operand.value {
-                        CheckedTextInput::Local { .. } => {
-                            operand.access == CheckedOperandAccess::Direct || is_indexed(operand.access)
-                        }
-                        CheckedTextInput::Literal | CheckedTextInput::Frozen => {
-                            operand.access == CheckedOperandAccess::Direct && operand.fields.is_empty()
-                        }
-                        CheckedTextInput::Other => false,
-                    }
-            }) || !operands.iter().any(|operand| is_indexed(operand.access))
-            {
-                return Err("invalid namespace indexed comparison".into());
-            }
-            CollectionCallKind::IndexedCompare {
-                comparison: restore_comparison(tag - 57)?,
-                operands,
-            }
-        }
-        56 if version.has_indexed_value_operands() => {
-            let input = payload.take().ok_or("missing namespace indexed value operand")?;
-            if !matches!(input.access, CheckedOperandAccess::IndexedField { .. }) || input.parameter != 0 {
-                return Err("invalid namespace indexed value operand".into());
-            }
-            CollectionCallKind::IndexedOperand(input)
-        }
-        63 if version.has_indexed_matches() => {
-            let input = payload.take().ok_or("missing namespace indexed match operand")?;
-            if input.parameter != 0
-                || !matches!(input.access, CheckedOperandAccess::IndexedField { .. })
-                || !matches!(input.value, CheckedTextInput::Local { slot, .. } if slot == local)
-            {
-                return Err("invalid namespace indexed match operand".into());
-            }
-            CollectionCallKind::IndexedMatch(input)
-        }
-        64 if version.has_nested_assignments() => {
-            let operands = std::mem::take(&mut projected);
-            let target = match operands.as_slice() {
-                [target] => target,
-                [target, value] if value.parameter == 1 => target,
-                _ => return Err("invalid namespace indexed assignment arity".into()),
-            };
-            if target.parameter != 0
-                || !matches!(target.access, CheckedOperandAccess::IndexedField { borrowed: false })
-                || !matches!(target.value, CheckedTextInput::Local { slot, clone: false } if slot == local)
-            {
-                return Err("invalid namespace indexed assignment place".into());
-            }
-            CollectionCallKind::IndexedAssignment(operands)
-        }
-        65 | 66 if version.has_projected_cursors() => {
-            let writable = tag == 66;
-            let source = payload.take().ok_or("namespace projected cursor has no source path")?;
-            if source.parameter != 0
-                || !matches!(source.value, CheckedTextInput::Local { slot, clone: false } if slot == local)
-                || !matches!(
-                    source.access,
-                    CheckedOperandAccess::IndexedField { borrowed: true } | CheckedOperandAccess::Slice
-                )
-                || writable && source.access == CheckedOperandAccess::Slice
-            {
-                return Err("invalid namespace projected cursor source".into());
-            }
-            CollectionCallKind::ProjectedCursor {
-                source,
-                item: item.take().ok_or("namespace projected cursor has no item slot")?,
-                writable,
-            }
-        }
-        40..=41 if version.has_indexed_fields() => {
-            let source = payload.take().ok_or("missing namespace indexed field value")?;
-            if source.parameter != 0 || !matches!(source.access, CheckedOperandAccess::IndexedField { .. }) {
-                return Err("invalid namespace indexed field value".into());
-            }
-            CollectionCallKind::IndexedFieldValue {
-                source,
-                returned: tag == 41,
-            }
-        }
-        42..=47 if version.has_projected_comparisons() => CollectionCallKind::ProjectedCompare {
-            right: item.take().ok_or("missing namespace right comparison slot")?,
-            comparison: restore_comparison(tag - 42)?,
-            fields: comparison_fields
-                .take()
-                .ok_or("missing namespace comparison operand projections")?,
-        },
-        48..=49 if version.has_scalar_selections() => CollectionCallKind::SequenceBuiltin {
-            fields: std::mem::take(&mut selectors),
-            builtin: if tag == 48 {
-                CheckedSequenceBuiltin::Minimum
-            } else {
-                CheckedSequenceBuiltin::Maximum
-            },
-        },
-        50 if version.has_static_collection_reads() => {
-            if payload.as_ref().is_some_and(|payload| payload.parameter != 0) {
-                return Err("invalid namespace list repeat operand".into());
-            }
-            CollectionCallKind::Repeat(payload.take())
-        }
-        51 if version.has_aggregate_operands() => {
-            CollectionCallKind::TupleOperand(payload.take().ok_or("missing namespace tuple operand")?)
-        }
-        52 if version.has_aggregate_operands() => {
-            let input = payload.take().ok_or("missing namespace byte slice source")?;
-            if input.parameter != 0 {
-                return Err("invalid namespace byte slice source".into());
-            }
-            CollectionCallKind::BytesAsSlice(input)
-        }
-        53 if version.has_aggregate_operands() => {
-            let input = payload.take().ok_or("missing namespace projected return source")?;
-            let same_local = matches!(input.value, CheckedTextInput::Local { slot, .. } if slot == local);
-            let literal = local == 0 && matches!(input.access, CheckedOperandAccess::BytesLiteral { .. });
-            if input.parameter != 0 || !(same_local || literal) {
-                return Err("invalid namespace projected return source".into());
-            }
-            CollectionCallKind::ProjectedReturn(input)
-        }
-        54 if version.has_indexed_methods() => CollectionCallKind::Method(restore_collection_method(
-            13,
-            method.take().ok_or("missing namespace indexed collection method")?,
-            std::mem::take(&mut selectors),
-            std::mem::take(&mut inputs),
-            std::mem::take(&mut projected),
-            item.take(),
-            true,
-        )?),
-        68 if version.has_frozen_observations() => CollectionCallKind::FrozenGenerator(
-            frozen_generator
-                .take()
-                .ok_or("missing checked frozen generator facts")?,
-        ),
-        69 | 70 if version.has_list_generator_calls() => CollectionCallKind::ListGenerator {
-            fields: std::mem::take(&mut selectors),
-            may_move: tag == 70,
-        },
-        71..=73 if version.has_generator_operations() => generator_operations::restore(
-            tag,
-            generator.take().ok_or("missing checked generator operation")?,
-            version,
-        )?,
-        _ => return Err("unknown namespace list operation".into()),
-    };
-    if frozen_generator.is_some() {
-        return Err("unexpected namespace frozen generator source".into());
-    }
-    if generator.is_some_and(|field| !matches!(field, Cell::None)) {
-        return Err("unexpected namespace generator operation".into());
-    }
-    if comparison_fields.is_some() {
-        return Err("unexpected namespace comparison operand projections".into());
-    }
-    if !selectors.is_empty() {
-        return Err("unexpected namespace list field selections".into());
-    }
-    if item.is_some() {
-        return Err("unexpected namespace cursor item slot".into());
-    }
-    if !inputs.is_empty() {
-        return Err("unexpected indexed collection write inputs".into());
-    }
-    if !projected.is_empty() {
-        return Err("unexpected namespace projected collection inputs".into());
-    }
-    if !entries.is_empty() {
-        return Err("unexpected namespace aggregate spread entries".into());
-    }
-    if payload.is_some() {
-        return Err("unexpected namespace carrier write payload".into());
-    }
-    if method.is_some() {
-        return Err("unexpected namespace collection method selector".into());
-    }
-    let text_literal = Option::<usize>::restore(text_literal)?;
-    if matches!(kind, CollectionCallKind::Length(_)) && text_literal.is_some() {
-        return Err("list length operation names a text literal".into());
-    }
-    if kind.uses_iterator() && text_literal.is_some() {
-        return Err("consuming list iterator operation names a text literal".into());
-    }
-    if matches!(
-        kind,
-        CollectionCallKind::SliceCursor { .. } | CollectionCallKind::BorrowedCursor { .. }
-    ) && text_literal.is_some()
-    {
-        return Err("collection cursor names a text literal".into());
-    }
-    if matches!(kind, CollectionCallKind::ClonePlace(_)) && text_literal.is_some() {
-        return Err("collection copy names a text literal".into());
-    }
-    if matches!(kind, CollectionCallKind::HashLiteral { .. }) && text_literal.is_some() {
-        return Err("hashed collection literal names a legacy text literal slot".into());
-    }
-    if matches!(kind, CollectionCallKind::StoreField { .. }) && text_literal.is_some() {
-        return Err("collection field store names a legacy text literal slot".into());
-    }
-    if matches!(kind, CollectionCallKind::DictionaryDefault(_))
-        && text_literal.is_some_and(|position| !(1..=2).contains(&position))
-    {
-        return Err("dictionary default operation has an invalid text literal slot".into());
-    }
-    if matches!(kind, CollectionCallKind::WriteIndex { .. }) && text_literal.is_some() {
-        return Err("indexed collection write names a legacy text literal slot".into());
-    }
-    if matches!(
-        kind,
-        CollectionCallKind::Method(_)
-            | CollectionCallKind::Read { .. }
-            | CollectionCallKind::Concatenate { .. }
-            | CollectionCallKind::Repeat(_)
-            | CollectionCallKind::TupleOperand(_)
-            | CollectionCallKind::BytesAsSlice(_)
-            | CollectionCallKind::ProjectedReturn(_)
-            | CollectionCallKind::CarrierRead(_)
-            | CollectionCallKind::CarrierWrite { .. }
-            | CollectionCallKind::SpreadLiteral { .. }
-            | CollectionCallKind::Compare { .. }
-            | CollectionCallKind::ProjectedCompare { .. }
-            | CollectionCallKind::SequenceBuiltin { .. }
-            | CollectionCallKind::FrozenSnapshot
-            | CollectionCallKind::FrozenGenerator(_)
-            | CollectionCallKind::ListGenerator { .. }
-            | CollectionCallKind::GeneratorMember(_)
-            | CollectionCallKind::GeneratorExpression(_)
-            | CollectionCallKind::GeneratorZip(_)
-    ) && text_literal.is_some()
-    {
-        return Err("collection operation names a legacy text literal slot".into());
-    }
-    Ok(CollectionCallFacts {
-        kind,
-        local,
-        start: usize::restore(start)?,
-        text_literal,
-    })
+    admission::restore_collection_call(value, version)
 }
 
 /// Restore the baked source carrier and its expansion's checked lexical address.

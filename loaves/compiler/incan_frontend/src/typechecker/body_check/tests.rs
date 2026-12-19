@@ -456,7 +456,8 @@ impl TypeChecker {
         expected_finalizations: usize,
         expected_reuses: usize,
     ) -> Result<usize, Box<dyn std::error::Error>> {
-        self.settle_body_checks(edited)?;
+        let mut positions = DiagnosticPositions::new(edited, self.symbols.declaration_origin());
+        self.settle_body_checks(&mut positions)?;
         self.record_program_lowering_facts(edited);
         let result = self.finish_program_check(edited);
         let mut legacy = TypeChecker::new();

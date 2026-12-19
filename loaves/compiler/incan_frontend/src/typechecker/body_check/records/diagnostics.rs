@@ -1,18 +1,16 @@
 //! Diagnostic field projection through the existing recipe and current node bindings.
 
-use super::{CheckedBodyView, DiagnosticPositions, Fields, NodeBindingError, Positions, Program, TypeChecker, next};
+use super::{CheckedBodyView, DiagnosticPositions, Fields, NodeBindingError, Positions, next};
 use crate::diagnostics::{CompileError, ErrorKind};
 
 /// Store ordered diagnostic primitives and exact structural ranges. Detached, foreign and relative ranges remain
 /// unsupported until this profile can prove their source binding; no supplement is silently dropped.
 pub(super) fn project_diagnostics(
-    checker: &TypeChecker,
-    program: &Program,
+    current: &mut DiagnosticPositions<'_>,
     positions: &Positions,
     view: &CheckedBodyView,
     fields: &mut Fields,
 ) -> Result<(), NodeBindingError> {
-    let mut current = DiagnosticPositions::new(program, checker.symbols.declaration_origin());
     for (family, values) in [("error", &view.diagnostics), ("warning", &view.warnings)] {
         for (index, value) in values.iter().enumerate() {
             let error = current.render(value).map_err(|_| NodeBindingError::MissingNode)?;
@@ -64,7 +62,7 @@ pub(super) fn diagnostic_row(
 
 /// Reconstruct the recipe from its own primitives, then capture it against this revision's verified node ranges.
 pub(super) fn read_diagnostic(
-    program: &Program,
+    current: &mut DiagnosticPositions<'_>,
     positions: &Positions,
     row: &[String],
 ) -> Result<super::super::super::diagnostic_values::AnchoredDiagnostic, NodeBindingError> {
@@ -112,9 +110,7 @@ pub(super) fn read_diagnostic(
     if values.next().is_some() {
         return Err(NodeBindingError::MissingNode);
     }
-    DiagnosticPositions::new(program, positions.nodes.owner().origin.clone())
-        .capture(error)
-        .map_err(|_| NodeBindingError::MissingNode)
+    current.capture(error).map_err(|_| NodeBindingError::MissingNode)
 }
 
 /// The persistent severity tag is independent of native enum discriminants or Display prose.

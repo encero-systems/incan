@@ -108,94 +108,109 @@ impl TypeChecker {
                 }
                 continue;
             }
-            let Some((name, binders, methods)) = nominal_methods(&declaration.node) else {
-                continue;
-            };
-            let Some(owner) = self
-                .type_info
-                .declarations
-                .declaration_identities
-                .get(&declaration.span)
-            else {
-                continue;
-            };
-            let Some(stable_owner) = StableDeclarationId::from_canonical(owner, None, None) else {
-                continue;
-            };
-            if let Some(fields) = nominal_fields(&declaration.node) {
-                record_field_identities(
-                    &mut identities,
-                    fields,
-                    &self.type_info.declarations.member_declaration_identities,
-                    &stable_owner,
-                );
-            }
-            if let Declaration::Enum(enumeration) = &declaration.node {
-                record_enum_variant_identities(
-                    &mut identities,
-                    enumeration,
-                    &self.type_info.declarations.member_declaration_identities,
-                    &stable_owner,
-                );
-            }
-            let Some(symbol) = self.symbols.lookup(name).and_then(|id| self.symbols.get(id)) else {
-                continue;
-            };
-            let Some((checked, overloads)) = checked_methods(&symbol.kind) else {
-                continue;
-            };
-            for method in methods {
-                let candidate = overloads
-                    .and_then(|groups| groups.get(&method.node.name))
-                    .and_then(|group| {
-                        group.iter().find(|candidate| {
-                            candidate
-                                .identity
-                                .as_ref()
-                                .is_some_and(|identity| identity.declaration_span == method.span)
-                        })
+            self.record_nominal_source_identities(declaration, nominals.as_ref(), &mut identities);
+        }
+        let declarations = &mut self.type_info.declarations;
+        self.record_positions.source = identities
+            .iter()
+            .map(|(canonical, stable)| (stable.render_compact(), canonical.clone()))
+            .collect();
+        declarations.source_identities = identities;
+    }
+
+    /// Project the selected nominal's members against their checked slots and stable enclosing declaration.
+    fn record_nominal_source_identities(
+        &self,
+        declaration: &Spanned<Declaration>,
+        nominals: &BTreeMap<String, CanonicalSymbolId>,
+        identities: &mut BTreeMap<CanonicalSymbolId, StableDeclarationId>,
+    ) {
+        let Some((name, binders, methods)) = nominal_methods(&declaration.node) else {
+            return;
+        };
+        let Some(owner) = self
+            .type_info
+            .declarations
+            .declaration_identities
+            .get(&declaration.span)
+        else {
+            return;
+        };
+        let Some(stable_owner) = StableDeclarationId::from_canonical(owner, None, None) else {
+            return;
+        };
+        if let Some(fields) = nominal_fields(&declaration.node) {
+            record_field_identities(
+                identities,
+                fields,
+                &self.type_info.declarations.member_declaration_identities,
+                &stable_owner,
+            );
+        }
+        if let Declaration::Enum(enumeration) = &declaration.node {
+            record_enum_variant_identities(
+                identities,
+                enumeration,
+                &self.type_info.declarations.member_declaration_identities,
+                &stable_owner,
+            );
+        }
+        let Some(symbol) = self.symbols.lookup(name).and_then(|id| self.symbols.get(id)) else {
+            return;
+        };
+        let Some((checked, overloads)) = checked_methods(&symbol.kind) else {
+            return;
+        };
+        for method in methods {
+            let candidate = overloads
+                .and_then(|groups| groups.get(&method.node.name))
+                .and_then(|group| {
+                    group.iter().find(|candidate| {
+                        candidate
+                            .identity
+                            .as_ref()
+                            .is_some_and(|identity| identity.declaration_span == method.span)
                     })
-                    .or_else(|| checked.get(&method.node.name));
-                let Some(candidate) = candidate else { continue };
-                let Some(canonical) = &candidate.identity else { continue };
-                let mut callable_parameters = candidate.params.clone();
-                if let Some(receiver) = candidate.receiver {
-                    let mut receiver_parameter =
-                        CallableParam::named("self", ResolvedType::SelfType, crate::ast::ParamKind::Normal);
-                    receiver_parameter.is_mut = receiver == Receiver::Mutable;
-                    callable_parameters.insert(0, receiver_parameter);
-                }
-                let mut parameters = binder_names(binders);
-                parameters.extend(candidate.type_params.iter().cloned());
-                if let Some(identity) = source_callable_identity(
-                    canonical,
-                    SourceInputs {
-                        parameters: &callable_parameters,
-                        ownership: self.type_info.declarations.ownership_contracts.get(canonical),
-                        receiver_offset: usize::from(candidate.receiver.is_some()),
-                        implements: self
-                            .type_info
-                            .declarations
-                            .implemented_traits
-                            .get(canonical)
-                            .map_or(&[], Vec::as_slice),
-                    },
-                    &candidate.return_type,
-                    candidate.is_async,
-                    &parameters,
-                    self.declaration_nominal_scopes
+                })
+                .or_else(|| checked.get(&method.node.name));
+            let Some(candidate) = candidate else { continue };
+            let Some(canonical) = &candidate.identity else { continue };
+            let mut callable_parameters = candidate.params.clone();
+            if let Some(receiver) = candidate.receiver {
+                let mut receiver_parameter =
+                    CallableParam::named("self", ResolvedType::SelfType, crate::ast::ParamKind::Normal);
+                receiver_parameter.is_mut = receiver == Receiver::Mutable;
+                callable_parameters.insert(0, receiver_parameter);
+            }
+            let mut parameters = binder_names(binders);
+            parameters.extend(candidate.type_params.iter().cloned());
+            if let Some(identity) = source_callable_identity(
+                canonical,
+                SourceInputs {
+                    parameters: &callable_parameters,
+                    ownership: self.type_info.declarations.ownership_contracts.get(canonical),
+                    receiver_offset: usize::from(candidate.receiver.is_some()),
+                    implements: self
+                        .type_info
+                        .declarations
+                        .implemented_traits
                         .get(canonical)
-                        .map_or(nominals.as_ref(), |scope| scope.as_ref()),
-                    Some(StableDeclarationContext {
-                        owner: stable_owner.clone(),
-                        binding_ordinal: 0,
-                    }),
-                ) {
-                    identities.insert(canonical.clone(), identity);
-                }
+                        .map_or(&[], Vec::as_slice),
+                },
+                &candidate.return_type,
+                candidate.is_async,
+                &parameters,
+                self.declaration_nominal_scopes
+                    .get(canonical)
+                    .map_or(nominals, |scope| scope.as_ref()),
+                Some(StableDeclarationContext {
+                    owner: stable_owner.clone(),
+                    binding_ordinal: 0,
+                }),
+            ) {
+                identities.insert(canonical.clone(), identity);
             }
         }
-        self.type_info.declarations.source_identities = identities;
     }
 }
 

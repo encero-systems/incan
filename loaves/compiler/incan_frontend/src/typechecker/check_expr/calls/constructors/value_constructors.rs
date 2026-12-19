@@ -1,9 +1,9 @@
 //! Value-enum calls, constructor result types and contexts, constructor checking, and type constructor hooks.
 
 use super::{
-    CallArg, CallableParam, ConstructorFieldBinding, Expr, FieldInfo, ParamKind, ResolvedCallSite, ResolvedType, Span,
-    Spanned, SurfaceTypeId, SymbolKind, TYPE_CONSTRUCTOR_HOOK, Type, TypeArgumentOrigin, TypeChecker, TypeInfo,
-    ValueEnumInfo, errors, option_ty, substitute_resolved_type, surface_types, type_param_subst_map_call_site,
+    CallArg, CallableParam, ConstructorFieldBinding, Expr, ParamKind, ResolvedCallSite, ResolvedType, Span, Spanned,
+    SurfaceTypeId, SymbolKind, TYPE_CONSTRUCTOR_HOOK, Type, TypeArgumentOrigin, TypeChecker, TypeInfo, ValueEnumInfo,
+    errors, option_ty, substitute_resolved_type, surface_types, type_param_subst_map_call_site,
 };
 use std::collections::HashMap;
 
@@ -267,14 +267,8 @@ impl TypeChecker {
                         None,
                     );
                 }
-                let ctor_fields: Option<(std::collections::HashMap<String, FieldInfo>, Vec<String>)> =
-                    self.lookup_type_info(name).and_then(|info| match info {
-                        TypeInfo::Model(m) => Some((m.fields.clone(), m.field_order.clone())),
-                        TypeInfo::Class(c) => Some((c.fields.clone(), c.field_order.clone())),
-                        _ => None,
-                    });
-                if let Some((fields, field_order)) = ctor_fields {
-                    self.check_model_or_class_constructor_call(name, name, &fields, &field_order, args, span)
+                if let Some(fields) = self.select_local_constructor_fields(name, args) {
+                    self.check_model_or_class_constructor_call(name, name, fields, None, args, span)
                 } else {
                     self.errors.push(errors::type_constructor_unavailable(name, span));
                     ResolvedType::Unknown

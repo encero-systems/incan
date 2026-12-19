@@ -16,29 +16,25 @@ use super::field;
 
 #[path = "nominal_closure_sites.rs"]
 mod closure_sites;
-use closure_sites::{project_callable_argument, project_closure, restore_callable_argument, restore_closure};
 
 #[path = "nominal_collections.rs"]
 mod collections;
-use collections::{project_collection_call, project_external_order, restore_collection_call, restore_external_order};
 
 #[path = "nominal_native_calls.rs"]
 mod native_calls;
-use native_calls::{project_native_call, restore_native_call};
 
 #[path = "nominal_spread_entries.rs"]
 mod spread_entries;
 
 #[path = "nominal_static_methods.rs"]
 mod static_methods;
-use static_methods::{
-    project_static_access, project_static_collection_read, project_static_method, project_static_write,
-    restore_static_access, restore_static_collection_read, restore_static_method, restore_static_write,
-};
 
 #[path = "nominal_clone_calls.rs"]
 mod clone_calls;
-use clone_calls::{project_clone_call, restore_clone_call};
+
+#[path = "nominal_demands.rs"]
+mod demands;
+use demands::{project_demands, restore_demands};
 
 #[path = "nominal_runtime_facts.rs"]
 mod runtime_facts;
@@ -51,15 +47,44 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if let Some(version) = additional_read_version(frames) {
-        version
-    } else if frames.iter().any(|frame| {
+    let version = frame_version(frames);
+    let rows = frames.iter().map(|frame| {
+        Ok::<_, String>(Cell::Tuple(vec![
+            frame.owner.project(),
+            Cell::Text(encode_checked_declaration_identity(&frame.canonical)),
+            frame.local_count.project(),
+            Cell::List(frame.generic_calls.iter().map(project_generic_call).collect()),
+            project_demands(&frame.demands, version)?,
+        ]))
+    });
+    encode_nominal_frame_atoms(
+        &to_atom(Cell::Record(vec![(
+            FRAMES,
+            Cell::List(rows.collect::<Result<_, _>>()?),
+        )])),
+        version,
+    )
+}
+
+/// Choose the oldest dictionary that can carry the checked demand set, with later wire features taking precedence.
+fn frame_version(frames: &[NominalFrameFacts]) -> NominalFrameVersion {
+    additional_read_version(frames)
+        .or_else(|| late_legacy_frame_version(frames))
+        .or_else(|| projected_legacy_frame_version(frames))
+        .or_else(|| sequence_and_closure_frame_version(frames))
+        .or_else(|| early_legacy_frame_version(frames))
+        .unwrap_or(NominalFrameVersion::Storage)
+}
+
+/// Later legacy frames add specific source and native operand boundaries.
+fn late_legacy_frame_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
+    if frames.iter().any(|frame| {
         frame.demands.owned_clones.iter().any(|copy| copy.tuple_slot.is_some())
             || frame.demands.collection_calls.iter().any(
                 |call| matches!(&call.kind, CollectionCallKind::Method(method) if !method.projected_inputs.is_empty()),
             )
     }) {
-        NominalFrameVersion::CollectionOperands
+        Some(NominalFrameVersion::CollectionOperands)
     } else if frames.iter().any(|frame| {
         frame.demands.native_calls.iter().any(|call| {
             call.receiver_operand().is_some_and(|operand| {
@@ -70,9 +95,9 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             })
         })
     }) {
-        NominalFrameVersion::IndexedReceivers
+        Some(NominalFrameVersion::IndexedReceivers)
     } else if frames.iter().any(|frame| frame.demands.storage.text_loops.is_some()) {
-        NominalFrameVersion::TextCheckpoints
+        Some(NominalFrameVersion::TextCheckpoints)
     } else if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| {
             matches!(&call.kind,
@@ -80,7 +105,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             )
         })
     }) {
-        NominalFrameVersion::IndexedMethods
+        Some(NominalFrameVersion::IndexedMethods)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -93,7 +118,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
                 .iter()
                 .any(|argument| matches!(argument.source, CallableArgumentSource::Local(_)))
     }) {
-        NominalFrameVersion::CallableInputs
+        Some(NominalFrameVersion::CallableInputs)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -109,9 +134,9 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
                 )
             })
     }) {
-        NominalFrameVersion::OwnedBoundaries
+        Some(NominalFrameVersion::OwnedBoundaries)
     } else if frames.iter().any(|frame| has_payload_steps(&frame.demands)) {
-        NominalFrameVersion::CheckedPayloads
+        Some(NominalFrameVersion::CheckedPayloads)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -119,7 +144,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(NativeCallFacts::uses_constructor_defaults)
     }) {
-        NominalFrameVersion::ConstructorDefaults
+        Some(NominalFrameVersion::ConstructorDefaults)
     } else if frames.iter().any(|frame| {
         !frame.demands.static_collections.is_empty()
             || frame
@@ -128,7 +153,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
                 .iter()
                 .any(|call| matches!(call.kind, CollectionCallKind::Repeat(_)))
     }) {
-        NominalFrameVersion::StaticCollectionReads
+        Some(NominalFrameVersion::StaticCollectionReads)
     } else if frames.iter().any(|frame| {
         use internal_models_native::namespace_nominal_records::CheckedSequenceBuiltin;
         frame
@@ -146,7 +171,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
                 )
             })
     }) {
-        NominalFrameVersion::ScalarSelections
+        Some(NominalFrameVersion::ScalarSelections)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -154,11 +179,18 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(|call| matches!(call.kind, CollectionCallKind::ProjectedCompare { .. }))
     }) {
-        NominalFrameVersion::ProjectedComparisons
-    } else if frames.iter().any(|frame| !frame.demands.static_writes.is_empty()) {
-        NominalFrameVersion::StaticFieldWrites
+        Some(NominalFrameVersion::ProjectedComparisons)
+    } else {
+        None
+    }
+}
+
+/// Projected operation frames add typed storage selections for retained effects.
+fn projected_legacy_frame_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
+    if frames.iter().any(|frame| !frame.demands.static_writes.is_empty()) {
+        Some(NominalFrameVersion::StaticFieldWrites)
     } else if frames.iter().any(|frame| has_indexed_fields(&frame.demands)) {
-        NominalFrameVersion::IndexedFields
+        Some(NominalFrameVersion::IndexedFields)
     } else if frames.iter().any(|frame| {
         !frame.demands.static_accesses.is_empty()
             || frame
@@ -167,14 +199,14 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
                 .iter()
                 .any(|call| matches!(call.kind, CollectionCallKind::Enumerate { .. }))
     }) {
-        NominalFrameVersion::EnumerationAndSnapshot
+        Some(NominalFrameVersion::EnumerationAndSnapshot)
     } else if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| {
             matches!(call.kind, CollectionCallKind::SpreadLiteral { .. })
                 || matches!(&call.kind, CollectionCallKind::StoreField { fields, .. } if fields.is_empty())
         })
     }) {
-        NominalFrameVersion::AggregateSpread
+        Some(NominalFrameVersion::AggregateSpread)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -182,12 +214,12 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(|call| call.projection.is_some())
     }) {
-        NominalFrameVersion::StaticProjection
+        Some(NominalFrameVersion::StaticProjection)
     } else if frames
         .iter()
         .any(|frame| frame.demands.clone_calls.iter().any(|call| !call.projection.is_empty()))
     {
-        NominalFrameVersion::ProjectedClone
+        Some(NominalFrameVersion::ProjectedClone)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -195,12 +227,12 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(|call| matches!(call.kind, CollectionCallKind::CarrierWrite { .. }))
     }) {
-        NominalFrameVersion::CarrierWrite
+        Some(NominalFrameVersion::CarrierWrite)
     } else if frames
         .iter()
         .any(|frame| frame.demands.runtime_calls.iter().any(|call| call.local.is_some()))
     {
-        NominalFrameVersion::TypedRuntime
+        Some(NominalFrameVersion::TypedRuntime)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -208,7 +240,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(NativeCallFacts::uses_method_arguments)
     }) {
-        NominalFrameVersion::MethodArguments
+        Some(NominalFrameVersion::MethodArguments)
     } else if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| {
             matches!(
@@ -220,7 +252,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             )
         })
     }) {
-        NominalFrameVersion::ProjectedReads
+        Some(NominalFrameVersion::ProjectedReads)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -228,7 +260,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(ClosureFrameFacts::uses_capture_sources)
     }) {
-        NominalFrameVersion::ClosureCaptures
+        Some(NominalFrameVersion::ClosureCaptures)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -236,8 +268,15 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(NativeCallFacts::uses_operand_projection)
     }) {
-        NominalFrameVersion::OperandProjections
-    } else if frames.iter().any(|frame| {
+        Some(NominalFrameVersion::OperandProjections)
+    } else {
+        None
+    }
+}
+
+/// Sequence and closure extensions add checked reads and captured source slots.
+fn sequence_and_closure_frame_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
+    if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| {
             matches!(
                 call.kind,
@@ -247,7 +286,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             )
         })
     }) {
-        NominalFrameVersion::SequenceOperations
+        Some(NominalFrameVersion::SequenceOperations)
     } else if frames.iter().any(|frame| {
         !frame.demands.rust_items.is_empty()
             || frame
@@ -256,9 +295,9 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
                 .iter()
                 .any(|call| matches!(call.kind, CollectionCallKind::CarrierRead(_)))
     }) {
-        NominalFrameVersion::OperandReads
+        Some(NominalFrameVersion::OperandReads)
     } else if frames.iter().any(|frame| !frame.demands.static_methods.is_empty()) {
-        NominalFrameVersion::StaticMethods
+        Some(NominalFrameVersion::StaticMethods)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -275,7 +314,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
                 )
             })
     }) {
-        NominalFrameVersion::SourceBoundaries
+        Some(NominalFrameVersion::SourceBoundaries)
     } else if frames.iter().any(|frame| {
         !frame.demands.owned_clones.is_empty()
             || frame.demands.collection_calls.iter().any(|call| {
@@ -285,7 +324,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
                 )
             })
     }) {
-        NominalFrameVersion::SequenceReads
+        Some(NominalFrameVersion::SequenceReads)
     } else if frames.iter().any(|frame| {
         !frame.demands.formats.is_empty()
             || frame.demands.closures.iter().any(|closure| !closure.formats.is_empty())
@@ -295,7 +334,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
                 .iter()
                 .any(|call| matches!(call.kind, CollectionCallKind::Method(_)))
     }) {
-        NominalFrameVersion::SelectedEffects
+        Some(NominalFrameVersion::SelectedEffects)
     } else if frames.iter().any(|frame| {
         frame.demands.native_calls.iter().any(|call| !call.operands.is_empty())
             || frame
@@ -304,7 +343,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
                 .iter()
                 .any(|call| matches!(call.kind, CollectionCallKind::BorrowedCursor { .. }))
     }) {
-        NominalFrameVersion::NativeOperands
+        Some(NominalFrameVersion::NativeOperands)
     } else if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| match &call.kind {
             CollectionCallKind::Length(fields) => fields.is_empty(),
@@ -316,7 +355,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             _ => false,
         })
     }) {
-        NominalFrameVersion::CollectionAccess
+        Some(NominalFrameVersion::CollectionAccess)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -324,7 +363,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(|call| matches!(call.kind, CollectionCallKind::DictionaryDefault(_)))
     }) {
-        NominalFrameVersion::DictionaryDefault
+        Some(NominalFrameVersion::DictionaryDefault)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -332,7 +371,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(|closure| !closure.branches.is_empty())
     }) {
-        NominalFrameVersion::ConditionalClosure
+        Some(NominalFrameVersion::ConditionalClosure)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -340,7 +379,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(|closure| !closure.shared_text.is_empty())
     }) {
-        NominalFrameVersion::SharedClosure
+        Some(NominalFrameVersion::SharedClosure)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -348,27 +387,34 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(|call| matches!(call.kind, CollectionCallKind::Length(_)))
     }) {
-        NominalFrameVersion::ListField
-    } else if frames.iter().any(|frame| {
+        Some(NominalFrameVersion::ListField)
+    } else {
+        None
+    }
+}
+
+/// The early schema revisions add the original collection, callable, and foreign demand fields.
+fn early_legacy_frame_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
+    if frames.iter().any(|frame| {
         frame
             .demands
             .collection_calls
             .iter()
             .any(|call| call.kind.uses_iterator())
     }) {
-        NominalFrameVersion::ListIterator
+        Some(NominalFrameVersion::ListIterator)
     } else if frames.iter().any(|frame| !frame.demands.clone_calls.is_empty()) {
-        NominalFrameVersion::Clone
+        Some(NominalFrameVersion::Clone)
     } else if frames
         .iter()
         .any(|frame| !frame.demands.collection_calls.is_empty() || !frame.demands.external_order.is_empty())
     {
-        NominalFrameVersion::List
+        Some(NominalFrameVersion::List)
     } else if frames
         .iter()
         .any(|frame| frame.demands.native_calls.iter().any(|call| call.receiver.is_some()))
     {
-        NominalFrameVersion::CompiledMethod
+        Some(NominalFrameVersion::CompiledMethod)
     } else if frames.iter().any(|frame| {
         frame
             .demands
@@ -376,37 +422,21 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             .iter()
             .any(|call| matches!(call.target.origin, incan_semantics_core::SymbolOrigin::Package { .. }))
     }) {
-        NominalFrameVersion::CompiledCall
+        Some(NominalFrameVersion::CompiledCall)
     } else if frames.iter().any(|frame| !frame.demands.native_calls.is_empty()) {
-        NominalFrameVersion::NativeCall
+        Some(NominalFrameVersion::NativeCall)
     } else if frames
         .iter()
         .any(|frame| !frame.demands.closures.is_empty() || !frame.demands.callable_arguments.is_empty())
     {
-        NominalFrameVersion::Closure
+        Some(NominalFrameVersion::Closure)
     } else if frames.iter().any(|frame| !frame.demands.field_tables.is_empty()) {
-        NominalFrameVersion::Metadata
+        Some(NominalFrameVersion::Metadata)
     } else if frames.iter().any(|frame| !frame.demands.foreign_calls.is_empty()) {
-        NominalFrameVersion::Foreign
+        Some(NominalFrameVersion::Foreign)
     } else {
-        NominalFrameVersion::Storage
-    };
-    let rows = frames.iter().map(|frame| {
-        Ok::<_, String>(Cell::Tuple(vec![
-            frame.owner.project(),
-            Cell::Text(encode_checked_declaration_identity(&frame.canonical)),
-            frame.local_count.project(),
-            Cell::List(frame.generic_calls.iter().map(project_generic_call).collect()),
-            project_demands(&frame.demands, version)?,
-        ]))
-    });
-    encode_nominal_frame_atoms(
-        &to_atom(Cell::Record(vec![(
-            FRAMES,
-            Cell::List(rows.collect::<Result<_, _>>()?),
-        )])),
-        version,
-    )
+        None
+    }
 }
 
 /// Project the checked target locator and open type arguments needed by the generic layout worklist.
@@ -546,18 +576,23 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
         return Err("invalid namespace text checkpoint root".into());
     }
     if demands.runtime_calls.iter().any(|call| call.local.is_some_and(invalid))
-        || demands.static_writes.iter().any(|write| write.operand.as_ref().is_some_and(invalid_operand))
+        || demands
+            .static_writes
+            .iter()
+            .any(|write| write.operand.as_ref().is_some_and(invalid_operand))
         || demands.static_collections.iter().any(|read| {
             read.result.is_some_and(invalid)
                 || read.operands.iter().any(invalid_operand)
                 || read.match_bindings.iter().any(|binding| invalid(binding.local))
         })
         || demands
-        .receiver_aliases
-        .iter()
-        .any(|&(local, source)| invalid(local) || invalid(source))
+            .receiver_aliases
+            .iter()
+            .any(|&(local, source)| invalid(local) || invalid(source))
         || demands.carriers.iter().any(|read| match read {
-            FrameCarrierRead::Iteration(Some(slot)) | FrameCarrierRead::MatchBinding(slot) | FrameCarrierRead::StoredWalk(slot) => invalid(*slot),
+            FrameCarrierRead::Iteration(Some(slot))
+            | FrameCarrierRead::MatchBinding(slot)
+            | FrameCarrierRead::StoredWalk(slot) => invalid(*slot),
             _ => false,
         })
         || demands.members.iter().any(|read| match &read.receiver {
@@ -569,76 +604,32 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || call.receiver.is_some_and(invalid)
                 || call.operands.iter().any(invalid_operand)
         })
-        || demands.collection_calls.iter().any(|call| {
-            invalid(call.local)
-                || matches!(call.kind, CollectionCallKind::SliceCursor { item } | CollectionCallKind::BorrowedCursor { item, .. }
-                    | CollectionCallKind::ProjectedCursor { item, .. } if invalid(item))
-                || matches!(&call.kind, CollectionCallKind::ProjectedCursor { source, .. } if invalid_operand(source))
-                || matches!(&call.kind, CollectionCallKind::FrozenGenerator(facts) if invalid(facts.item))
-                || matches!(&call.kind, CollectionCallKind::GeneratorMember(facts)
-                    if facts.result.is_some_and(invalid) || facts.arguments.iter().any(invalid_operand))
-                || matches!(&call.kind, CollectionCallKind::GeneratorExpression(facts)
-                    if invalid(facts.item) || invalid_operand(&facts.source))
-                || matches!(&call.kind, CollectionCallKind::GeneratorZip(inputs) if inputs.iter().any(invalid_operand))
-                || call.kind.uses_iterator()
-                    && i64::try_from(call.local)
-                        .ok()
-                        .and_then(|slot| slot.checked_add(1))
-                        .is_none_or(|slot| !demands.storage.taking.contains(&slot))
-                || matches!(&call.kind, CollectionCallKind::Method(method) if method.result.is_some_and(invalid)
-                    || method.receiver_index.iter().chain(&method.inputs).any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot)))
-                    || method.projected_inputs.iter().any(invalid_operand)
-                    || method.receiver_path.as_ref().is_some_and(invalid_operand))
-                || matches!(&call.kind, CollectionCallKind::WriteIndex { operands, .. } | CollectionCallKind::IndexedAssignment(operands)
-                    if operands.iter().any(invalid_operand))
-                || matches!(&call.kind, CollectionCallKind::StoreField { operand: Some(operand), .. } if invalid_operand(operand))
-                || matches!(call.kind, CollectionCallKind::Read {
-                    operation: CheckedSequenceRead::Index(CheckedTextInput::Local { slot, .. })
-                        | CheckedSequenceRead::BorrowText(CheckedTextInput::Local { slot, .. })
-                        | CheckedSequenceRead::MatchIndex(CheckedTextInput::Local { slot, .. })
-                        | CheckedSequenceRead::BorrowElement { key: CheckedTextInput::Local { slot, .. }, .. }, ..
-                } if invalid(slot))
-                || matches!(call.kind, CollectionCallKind::Concatenate { inputs } if
-                    inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
-                || matches!(call.kind, CollectionCallKind::Compare { right, .. } | CollectionCallKind::ProjectedCompare { right, .. } if invalid(right))
-                || matches!(&call.kind, CollectionCallKind::SpreadLiteral { entries, .. }
-                    if entries.iter().flat_map(|entry| entry.operands()).any(invalid_operand))
-                || matches!(&call.kind, CollectionCallKind::IndexedCompare { operands, .. } if operands.iter().any(invalid_operand))
-                || matches!(&call.kind, CollectionCallKind::IndexedFieldValue { source, .. } | CollectionCallKind::IndexedOperand(source) | CollectionCallKind::IndexedMatch(source)
-                    if invalid_operand(source))
-                || matches!(&call.kind, CollectionCallKind::Enumerate { source } if invalid_operand(source))
-                || matches!(&call.kind, CollectionCallKind::CarrierWrite { payload, .. }
-                    | CollectionCallKind::Repeat(Some(payload))
-                    | CollectionCallKind::TupleOperand(payload)
-                    | CollectionCallKind::BytesAsSlice(payload)
-                    | CollectionCallKind::ProjectedReturn(payload)
-                    if invalid_operand(payload))
-                || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
-                    matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot))
-                    || read.fallback_operand.iter().any(invalid_operand))
-        })
+        || invalid_collection_slots(demands, invalid, invalid_operand)
         || demands.callable_items.iter().any(|item| invalid(item.destination))
-        || demands.formats.iter().chain(demands.closures.iter().flat_map(|closure| &closure.formats)).any(|format| {
-            invalid(format.local) || format.indexed.iter().any(|step| {
+        || demands
+            .formats
+            .iter()
+            .chain(demands.closures.iter().flat_map(|closure| &closure.formats))
+            .any(|format| {
+                invalid(format.local) || format.indexed.iter().any(|step| {
                 matches!(step.index_input(), Some(CheckedTextInput::Local { slot, .. }) if invalid(slot))
             })
-        })
+            })
         || demands.owned_clones.iter().any(|clone| invalid(clone.local))
         || demands.clone_calls.iter().any(|call| {
             invalid(call.local)
-                || call.projection.iter().any(|step| matches!(
-                    step,
-                    CloneReceiverStep::Index(CheckedTextInput::Local { slot, .. }) if invalid(*slot)
-                ))
+                || call.projection.iter().any(|step| {
+                    matches!(
+                        step,
+                        CloneReceiverStep::Index(CheckedTextInput::Local { slot, .. }) if invalid(*slot)
+                    )
+                })
         })
-        || demands
-            .closures
-            .iter()
-            .any(|closure| {
-                invalid(closure.destination)
-                    || closure.captures.iter().copied().any(invalid)
-                    || closure.capture_sources.iter().any(|source| invalid(source.source))
-            })
+        || demands.closures.iter().any(|closure| {
+            invalid(closure.destination)
+                || closure.captures.iter().copied().any(invalid)
+                || closure.capture_sources.iter().any(|source| invalid(source.source))
+        })
         || demands.closures.windows(2).any(|pair| {
             pair[0].lexical_address().cmp(pair[1].lexical_address()) != std::cmp::Ordering::Less
                 || pair[0].root_statement() == pair[1].root_statement()
@@ -663,153 +654,60 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
     Ok(())
 }
 
-/// Keep frame demands in source traversal order while preserving typed carrier inputs.
-fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> Result<Cell, String> {
-    let mut storage = vec![
-        i64::project_list(&demands.storage.polls),
-        i64::project_list(&demands.storage.taking),
-        i64::project_list(&demands.storage.pairs),
-    ];
-    if version.has_text_checkpoints() {
-        let loops = demands.storage.text_loops.as_deref().map_or(Cell::None, |loops| {
-            let rows = loops
-                .iter()
-                .map(|facts| {
-                    Cell::Tuple(vec![
-                        facts.scope.project(),
-                        facts.start.project(),
-                        usize::project_list(&facts.roots),
-                    ])
-                })
-                .collect();
-            Cell::Some(Box::new(Cell::List(rows)))
-        });
-        storage.push(loops);
-    }
-    let mut fields = vec![
-        demands.generator.project(),
-        <(usize, usize)>::project_list(&demands.receiver_aliases),
-        Cell::List(demands.carriers.iter().map(project_carrier_read).collect()),
-        Cell::List(demands.members.iter().map(project_member_read).collect()),
-        runtime_facts::project(&demands.runtime_calls, version),
-        Cell::Tuple(storage),
-    ];
-    if version.has_foreign() {
-        fields.push(Cell::List(
-            demands.foreign_calls.iter().map(project_foreign_call).collect(),
-        ));
-    }
-    if version.has_field_tables() {
-        fields.push(Cell::List(
-            demands
-                .field_tables
-                .iter()
-                .map(project_field_table)
-                .collect::<Result<_, _>>()?,
-        ));
-    }
-    if version.has_closures() {
-        fields.push(Cell::List(
-            demands
-                .closures
-                .iter()
-                .map(|closure| project_closure(closure, version))
-                .collect(),
-        ));
-        fields.push(Cell::List(
-            demands
-                .callable_arguments
-                .iter()
-                .map(|argument| project_callable_argument(argument, version))
-                .collect(),
-        ));
-    }
-    if version.has_native_calls() {
-        fields.push(Cell::List(
-            demands
-                .native_calls
-                .iter()
-                .map(|call| project_native_call(call, version))
-                .collect(),
-        ));
-    }
-    if version.has_collection_calls() {
-        fields.push(Cell::List(
-            demands
-                .collection_calls
-                .iter()
-                .map(|call| project_collection_call(call, version))
-                .collect(),
-        ));
-        fields.push(Cell::List(
-            demands.external_order.iter().map(project_external_order).collect(),
-        ));
-    }
-    if version.has_clone_calls() {
-        fields.push(Cell::List(
-            demands
-                .clone_calls
-                .iter()
-                .map(|call| project_clone_call(call, version))
-                .collect(),
-        ));
-    }
-    if version.has_selected_effects() {
-        fields.push(collections::project_formats(&demands.formats, version));
-    }
-    if version.has_sequence_reads() {
-        fields.push(collections::project_owned_clones(&demands.owned_clones, version));
-    }
-    if version.has_static_methods() {
-        fields.push(Cell::List(
-            demands
-                .static_methods
-                .iter()
-                .map(|call| project_static_method(call, version))
-                .collect(),
-        ));
-    }
-    if version.has_operand_reads() {
-        fields.push(String::project_list(&demands.rust_items));
-    }
-    if version.has_static_accesses() {
-        fields.push(Cell::List(
-            demands.static_accesses.iter().map(project_static_access).collect(),
-        ));
-    }
-    if version.has_static_field_writes() {
-        fields.push(Cell::List(
-            demands
-                .static_writes
-                .iter()
-                .map(|write| project_static_write(write, version))
-                .collect(),
-        ));
-    }
-    if version.has_static_collection_reads() {
-        fields.push(Cell::List(
-            demands
-                .static_collections
-                .iter()
-                .map(|read| project_static_collection_read(read, version))
-                .collect(),
-        ));
-    }
-    if version.has_callable_items() {
-        fields.push(Cell::List(
-            demands
-                .callable_items
-                .iter()
-                .map(|item| closure_sites::project_item(item, version))
-                .collect(),
-        ));
-    }
-    if version.has_callable_defaults() {
-        fields.push(Cell::Binary(
-            postcard::to_allocvec(&demands.callable_defaults).map_err(|why| why.to_string())?,
-        ));
-    }
-    Ok(Cell::Tuple(fields))
+/// Validate local slots carried by collection effects, including checked cursor storage and typed operand paths.
+fn invalid_collection_slots(
+    demands: &FrameDemandFacts,
+    invalid: impl Fn(usize) -> bool + Copy,
+    invalid_operand: impl Fn(&internal_models_native::namespace_nominal_records::NativeOperandFacts) -> bool + Copy,
+) -> bool {
+    demands.collection_calls.iter().any(|call| {
+        invalid(call.local)
+            || matches!(call.kind, CollectionCallKind::SliceCursor { item } | CollectionCallKind::BorrowedCursor { item, .. }
+                | CollectionCallKind::ProjectedCursor { item, .. } if invalid(item))
+            || matches!(&call.kind, CollectionCallKind::ProjectedCursor { source, .. } if invalid_operand(source))
+            || matches!(&call.kind, CollectionCallKind::FrozenGenerator(facts) if invalid(facts.item))
+            || matches!(&call.kind, CollectionCallKind::GeneratorMember(facts)
+                if facts.result.is_some_and(invalid) || facts.arguments.iter().any(invalid_operand))
+            || matches!(&call.kind, CollectionCallKind::GeneratorExpression(facts)
+                if invalid(facts.item) || invalid_operand(&facts.source))
+            || matches!(&call.kind, CollectionCallKind::GeneratorZip(inputs) if inputs.iter().any(invalid_operand))
+            || call.kind.uses_iterator()
+                && i64::try_from(call.local)
+                    .ok()
+                    .and_then(|slot| slot.checked_add(1))
+                    .is_none_or(|slot| !demands.storage.taking.contains(&slot))
+            || matches!(&call.kind, CollectionCallKind::Method(method) if method.result.is_some_and(invalid)
+                || method.receiver_index.iter().chain(&method.inputs).any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot)))
+                || method.projected_inputs.iter().any(invalid_operand)
+                || method.receiver_path.as_ref().is_some_and(invalid_operand))
+            || matches!(&call.kind, CollectionCallKind::WriteIndex { operands, .. } | CollectionCallKind::IndexedAssignment(operands)
+                if operands.iter().any(invalid_operand))
+            || matches!(&call.kind, CollectionCallKind::StoreField { operand: Some(operand), .. } if invalid_operand(operand))
+            || matches!(call.kind, CollectionCallKind::Read {
+                operation: CheckedSequenceRead::Index(CheckedTextInput::Local { slot, .. })
+                    | CheckedSequenceRead::BorrowText(CheckedTextInput::Local { slot, .. })
+                    | CheckedSequenceRead::MatchIndex(CheckedTextInput::Local { slot, .. })
+                    | CheckedSequenceRead::BorrowElement { key: CheckedTextInput::Local { slot, .. }, .. }, ..
+            } if invalid(slot))
+            || matches!(call.kind, CollectionCallKind::Concatenate { inputs } if
+                inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
+            || matches!(call.kind, CollectionCallKind::Compare { right, .. } | CollectionCallKind::ProjectedCompare { right, .. } if invalid(right))
+            || matches!(&call.kind, CollectionCallKind::SpreadLiteral { entries, .. }
+                if entries.iter().flat_map(|entry| entry.operands()).any(invalid_operand))
+            || matches!(&call.kind, CollectionCallKind::IndexedCompare { operands, .. } if operands.iter().any(invalid_operand))
+            || matches!(&call.kind, CollectionCallKind::IndexedFieldValue { source, .. } | CollectionCallKind::IndexedOperand(source) | CollectionCallKind::IndexedMatch(source)
+                if invalid_operand(source))
+            || matches!(&call.kind, CollectionCallKind::Enumerate { source } if invalid_operand(source))
+            || matches!(&call.kind, CollectionCallKind::CarrierWrite { payload, .. }
+                | CollectionCallKind::Repeat(Some(payload))
+                | CollectionCallKind::TupleOperand(payload)
+                | CollectionCallKind::BytesAsSlice(payload)
+                | CollectionCallKind::ProjectedReturn(payload)
+                if invalid_operand(payload))
+            || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
+                matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot))
+                || read.fallback_operand.iter().any(invalid_operand))
+    })
 }
 
 /// Store the selected field-table target. The wire row implies the operation, so other metadata operations
@@ -925,228 +823,6 @@ fn project_carrier_read(read: &FrameCarrierRead) -> Cell {
         local.project(),
         rebindable.project(),
     ])
-}
-
-/// Restore the checked generator flag, alias pairs and ordered carrier actions.
-fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDemandFacts, String> {
-    let Cell::Tuple(mut fields) = value else {
-        return Err("invalid namespace frame demands".into());
-    };
-    let callable_defaults = if version.has_callable_defaults() {
-        let Some(Cell::Binary(encoded)) = fields.pop() else {
-            return Err("invalid checked callable default inputs".into());
-        };
-        postcard::from_bytes(&encoded).map_err(|why| why.to_string())?
-    } else {
-        Default::default()
-    };
-    let callable_items = if version.has_callable_items() {
-        let Some(Cell::List(items)) = fields.pop() else {
-            return Err("invalid namespace callable item list".into());
-        };
-        items
-            .into_iter()
-            .map(|item| closure_sites::restore_item(item, version))
-            .collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
-    let static_collections = if version.has_static_collection_reads() {
-        let Some(Cell::List(reads)) = fields.pop() else {
-            return Err("invalid namespace guarded collection reads".into());
-        };
-        reads
-            .into_iter()
-            .map(|read| restore_static_collection_read(read, version))
-            .collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
-    let static_writes = if version.has_static_field_writes() {
-        let Some(Cell::List(writes)) = fields.pop() else {
-            return Err("invalid namespace guarded static writes".into());
-        };
-        writes
-            .into_iter()
-            .map(|write| restore_static_write(write, version))
-            .collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
-    let static_accesses = if version.has_static_accesses() {
-        let Some(Cell::List(accesses)) = fields.pop() else {
-            return Err("invalid namespace static access list".into());
-        };
-        accesses
-            .into_iter()
-            .map(|access| restore_static_access(access, version))
-            .collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
-    let rust_items = if version.has_operand_reads() {
-        let paths = String::restore_list(fields.pop().ok_or("missing namespace Rust item list")?)?;
-        if paths
-            .iter()
-            .any(|path| incan_semantics_core::body_ir::rust_item_identity(path).is_none())
-        {
-            return Err("invalid namespace Rust item identity".into());
-        }
-        paths
-    } else {
-        Vec::new()
-    };
-    let static_methods = if version.has_static_methods() {
-        let Some(Cell::List(calls)) = fields.pop() else {
-            return Err("invalid namespace guarded method list".into());
-        };
-        calls
-            .into_iter()
-            .map(|row| restore_static_method(row, version))
-            .collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
-    let owned_clones = if version.has_sequence_reads() {
-        collections::restore_owned_clones(fields.pop().ok_or("missing namespace owned copy list")?, version)?
-    } else {
-        Vec::new()
-    };
-    let formats = if version.has_selected_effects() {
-        collections::restore_formats(fields.pop().ok_or("missing namespace format use list")?, version)?
-    } else {
-        Vec::new()
-    };
-    let clone_calls = if version.has_clone_calls() {
-        let Some(Cell::List(rows)) = fields.pop() else {
-            return Err("invalid namespace clone operation list".into());
-        };
-        rows.into_iter()
-            .map(|row| restore_clone_call(row, version))
-            .collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
-    let (collection_calls, external_order) = if version.has_collection_calls() {
-        let Some(Cell::List(order)) = fields.pop() else {
-            return Err("invalid namespace external effect order".into());
-        };
-        let Some(Cell::List(rows)) = fields.pop() else {
-            return Err("invalid namespace list operation list".into());
-        };
-        (
-            rows.into_iter()
-                .map(|row| restore_collection_call(row, version))
-                .collect::<Result<_, _>>()?,
-            order
-                .into_iter()
-                .map(|row| restore_external_order(row, version))
-                .collect::<Result<_, _>>()?,
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let native_calls = if version.has_native_calls() {
-        let Some(Cell::List(rows)) = fields.pop() else {
-            return Err("invalid namespace native call list".into());
-        };
-        rows.into_iter()
-            .map(|row| restore_native_call(row, version))
-            .collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
-    let (closures, callable_arguments) = if version.has_closures() {
-        let Some(Cell::List(arguments)) = fields.pop() else {
-            return Err("invalid namespace callable argument list".into());
-        };
-        let Some(Cell::List(rows)) = fields.pop() else {
-            return Err("invalid namespace closure site list".into());
-        };
-        (
-            rows.into_iter()
-                .map(|row| restore_closure(row, version))
-                .collect::<Result<_, _>>()?,
-            arguments
-                .into_iter()
-                .map(|argument| restore_callable_argument(argument, version))
-                .collect::<Result<_, _>>()?,
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let field_tables = if version.has_field_tables() {
-        let Some(Cell::List(rows)) = fields.pop() else {
-            return Err("invalid namespace field-table list".into());
-        };
-        rows.into_iter().map(restore_field_table).collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
-    let foreign_calls = if version.has_foreign() {
-        let Some(Cell::List(rows)) = fields.pop() else {
-            return Err("invalid namespace foreign call list".into());
-        };
-        rows.into_iter().map(restore_foreign_call).collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
-    if version == NominalFrameVersion::MemberPaths {
-        fields.push(Cell::List(Vec::new()));
-        fields.push(Cell::Tuple(vec![Cell::List(Vec::new()); 3]));
-    }
-    let [
-        generator,
-        aliases,
-        Cell::List(carriers),
-        Cell::List(members),
-        runtime_calls,
-        Cell::Tuple(mut storage),
-    ]: [_; 6] = fields.try_into().map_err(|_| "invalid namespace frame demand fields")?
-    else {
-        return Err("invalid namespace frame demand fields".into());
-    };
-    let text_loops = if version.has_text_checkpoints() {
-        restore_text_loops(storage.pop().ok_or("missing namespace text checkpoint storage")?)?
-    } else {
-        None
-    };
-    let [polls, taking, pairs] = storage
-        .try_into()
-        .map_err(|_| "invalid namespace frame storage fields")?;
-    Ok(FrameDemandFacts {
-        callable_defaults,
-        generator: bool::restore(generator)?,
-        receiver_aliases: Vec::<(usize, usize)>::restore(aliases)?,
-        carriers: carriers
-            .into_iter()
-            .map(|read| restore_carrier_read(read, version))
-            .collect::<Result<_, _>>()?,
-        members: members.into_iter().map(restore_member_read).collect::<Result<_, _>>()?,
-        runtime_calls: runtime_facts::restore(runtime_calls, version)?,
-        foreign_calls,
-        field_tables,
-        closures,
-        callable_arguments,
-        callable_items,
-        native_calls,
-        collection_calls,
-        clone_calls,
-        external_order,
-        formats,
-        owned_clones,
-        static_methods,
-        static_accesses,
-        static_writes,
-        static_collections,
-        rust_items,
-        storage: FrameStorageFacts {
-            polls: i64::restore_list(polls)?,
-            taking: i64::restore_list(taking)?,
-            pairs: i64::restore_list(pairs)?,
-            text_loops,
-        },
-    })
 }
 
 /// Project the checked target and exactly one supplier of its receiver type, retaining the field identities in order.

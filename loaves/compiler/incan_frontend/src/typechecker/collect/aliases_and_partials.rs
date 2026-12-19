@@ -8,7 +8,124 @@ use super::{
 };
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
+use std::{cmp::Reverse, collections::BinaryHeap};
+
+/// The semantic kind and declaration identity selected by one projection target lookup.
+struct ProjectionTarget {
+    kind: SymbolKind,
+    identity: Option<CanonicalSymbolId>,
+}
+
+/// One root projection waiting for the lexical head of its target path.
+struct Projection<'source> {
+    declaration: &'source Spanned<Declaration>,
+    name: &'source str,
+    target: &'source [String],
+}
+
+impl<'source> Projection<'source> {
+    /// Borrow the declaration and its target directly from the source projection.
+    fn from_declaration(declaration: &'source Spanned<Declaration>) -> Option<Self> {
+        let (name, target) = match &declaration.node {
+            Declaration::Alias(alias) => (&alias.name, &alias.target.segments),
+            Declaration::Partial(partial) => (&partial.name, &partial.target.segments),
+            _ => return None,
+        };
+        Some(Self {
+            declaration,
+            name,
+            target,
+        })
+    }
+}
+
+/// Projection collection visits the first round in source order. Publishing a lexical binding wakes its
+/// waiting readers at the same source-order opportunity as the previous readiness passes.
+#[derive(Default)]
+struct ProjectionSchedule<'source> {
+    waiting: HashMap<usize, Vec<&'source str>>,
+    readers: HashMap<&'source str, HashSet<usize>>,
+    ready: BinaryHeap<Reverse<(usize, usize)>>,
+}
+
+impl<'source> ProjectionSchedule<'source> {
+    /// Hold a blocked declaration until collection changes a consulted binding.
+    fn wait_for(&mut self, index: usize, names: Vec<&'source str>) {
+        for &name in &names {
+            self.readers.entry(name).or_default().insert(index);
+        }
+        self.waiting.insert(index, names);
+    }
+
+    /// Remove the reader's previous subscriptions before scheduling it. A reader earlier than its producer already
+    /// had its turn this round.
+    fn publish(&mut self, name: &'source str, round: usize, producer: usize) {
+        let Some(readers) = self.readers.remove(name) else {
+            return;
+        };
+        for reader in readers {
+            if let Some(names) = self.waiting.remove(&reader) {
+                for key in names {
+                    if let Some(subscriptions) = self.readers.get_mut(key) {
+                        subscriptions.remove(&reader);
+                    }
+                }
+                self.ready
+                    .push(Reverse((round + usize::from(reader <= producer), reader)));
+            }
+        }
+    }
+}
+
 impl TypeChecker {
+    /// Resolve forward aliases and partials with a worklist indexed by consulted bindings. Failed
+    /// projections keep their normal source-order diagnostics after every reachable target has been processed.
+    pub(in crate::typechecker) fn collect_projection_declarations(&mut self, declarations: &[Spanned<Declaration>]) {
+        let projections: Vec<_> = declarations.iter().filter_map(Projection::from_declaration).collect();
+        let names: HashSet<_> = projections.iter().map(|projection| projection.name).collect();
+        let mut first_round = (0..projections.len()).map(|index| (0, index));
+        let mut schedule = ProjectionSchedule::default();
+        while let Some((round, index)) = first_round
+            .next()
+            .or_else(|| schedule.ready.pop().map(|Reverse(item)| item))
+        {
+            let projection = &projections[index];
+            let mut consulted = Vec::new();
+            let target = self.resolve_projection_target(projection.target, |name| {
+                if let Some(&projection) = names.get(name) {
+                    consulted.push(projection);
+                }
+            });
+            let Some(target) = target else {
+                schedule.wait_for(index, consulted);
+                continue;
+            };
+            let before = self.symbols.lookup(projection.name);
+            self.collect_projection(projection, Some(target));
+            if self.symbols.lookup(projection.name) != before {
+                schedule.publish(projection.name, round, index);
+            }
+        }
+        let mut unresolved: Vec<_> = schedule.waiting.into_keys().collect();
+        unresolved.sort_unstable();
+        for index in unresolved {
+            self.collect_projection(&projections[index], None);
+        }
+    }
+
+    /// Publish or diagnose a source projection from its settled target lookup. This is the same declaration
+    /// boundary used by individual projection collection and the worklist.
+    fn collect_projection(&mut self, projection: &Projection<'_>, target: Option<ProjectionTarget>) {
+        let span = projection.declaration.span;
+        self.record_check_work("header_visit", "top_level", span);
+        self.validate_root_namespace(projection.name, span);
+        match &projection.declaration.node {
+            Declaration::Alias(alias) => self.collect_alias(alias, span, target),
+            Declaration::Partial(partial) => self.collect_partial(partial, span, target),
+            _ => unreachable!("only aliases and partials have projection targets"),
+        }
+    }
+
     // ========================================================================
     // First pass: collect declarations
     // ========================================================================
@@ -19,6 +136,11 @@ impl TypeChecker {
     /// and trait definitions. Bodies are **not** validated here; that happens in
     /// [`check_declaration`](Self::check_declaration) in the second pass.
     pub fn collect_declaration(&mut self, decl: &Spanned<Declaration>) {
+        if let Some(projection) = Projection::from_declaration(decl) {
+            let target = self.resolve_projection_target(projection.target, |_: &str| {});
+            self.collect_projection(&projection, target);
+            return;
+        }
         self.record_check_work("header_visit", "top_level", decl.span);
         match &decl.node {
             Declaration::Import(import) => self.collect_import(import, decl.span),
@@ -45,14 +167,7 @@ impl TypeChecker {
                 self.validate_root_namespace(&tr.name, decl.span);
                 self.collect_trait(tr, decl.span);
             }
-            Declaration::Alias(alias) => {
-                self.validate_root_namespace(&alias.name, decl.span);
-                self.collect_alias(alias, decl.span);
-            }
-            Declaration::Partial(partial) => {
-                self.validate_root_namespace(&partial.name, decl.span);
-                self.collect_partial(partial, decl.span);
-            }
+            Declaration::Alias(_) | Declaration::Partial(_) => unreachable!("projections are dispatched above"),
             Declaration::TypeAlias(a) => {
                 self.validate_root_namespace(&a.name, decl.span);
                 // Register the alias name as a known type so other declarations can reference it.
@@ -87,11 +202,13 @@ impl TypeChecker {
     }
 
     /// Register a module-level alias after concrete symbols have been collected.
-    pub(super) fn collect_alias(&mut self, alias: &AliasDecl, span: Span) {
+    fn collect_alias(&mut self, alias: &AliasDecl, span: Span, target: Option<ProjectionTarget>) {
         let target_name = alias.target.segments.join(".");
-        let target_identity = self.alias_target_identity(&alias.target.segments);
-        let target_binding_path = self.alias_target_binding_path(&alias.target.segments);
-        let Some(kind) = self.alias_target_symbol_kind(&alias.target.segments) else {
+        let Some(ProjectionTarget {
+            kind,
+            identity: target_identity,
+        }) = target
+        else {
             self.errors.push(CompileError::type_error(
                 format!("Alias '{}' targets unknown symbol '{}'", alias.name, target_name),
                 span,
@@ -117,6 +234,7 @@ impl TypeChecker {
             }
         };
 
+        let target_binding_path = self.alias_target_binding_path(&alias.target.segments);
         // RFC 083/RFC 120: an alias is a binding to the existing declaration, so it carries the target's
         // identity — never a second identity minted for the alias spelling.
         let symbol = Symbol {
@@ -145,23 +263,6 @@ impl TypeChecker {
                 }
                 _ => {}
             }
-        }
-    }
-
-    /// Resolve the RFC 120 identity an alias binding must carry, when resolution proves one.
-    ///
-    /// Single-segment targets take the identity of the module-scope symbol they name. Qualified targets resolve
-    /// through the same dependency-member path import resolution uses, so the alias lands on the declaring module
-    /// even through re-exports. An overload-set or otherwise unproven target yields `None` — the alias binding then
-    /// records no identity rather than an arbitrary or minted one.
-    pub(super) fn alias_target_identity(&mut self, segments: &[String]) -> Option<CanonicalSymbolId> {
-        match segments {
-            [name] => {
-                let id = self.symbols.lookup(name)?;
-                self.symbols.identity_of(id).cloned()
-            }
-            [_, _, ..] => self.resolve_qualified_name(segments).ok()?.canonical,
-            [] => None,
         }
     }
 
@@ -215,18 +316,35 @@ impl TypeChecker {
         }
     }
 
-    /// Resolve an alias target path to the semantic symbol kind it projects.
-    ///
-    /// Single-segment targets use ordinary module-scope lookup. Qualified targets must begin with an imported module
-    /// binding and are resolved through stdlib or `pub::` library metadata so `lib.name` cannot accidentally fall back
-    /// to an unrelated local `name`.
-    pub(in crate::typechecker) fn alias_target_symbol_kind(&mut self, segments: &[String]) -> Option<SymbolKind> {
+    /// Resolve the semantic kind and existing declaration identity together. Qualified projections use the same
+    /// checked namespace as imports; an overload set carries no identity unless resolution provides one.
+    fn resolve_projection_target(
+        &mut self,
+        segments: &[String],
+        mut observe: impl FnMut(&str),
+    ) -> Option<ProjectionTarget> {
         match segments {
-            [name] => self.lookup_symbol(name).map(|symbol| symbol.kind.clone()),
-            [_, _, ..] => match self.resolve_qualified_name(segments).ok()?.kind {
-                ResolvedNamespaceMemberKind::Symbol(kind) => Some(kind),
-                ResolvedNamespaceMemberKind::SurfaceType(_) | ResolvedNamespaceMemberKind::Method(_) => None,
-            },
+            [name] => {
+                observe(name);
+                Some(ProjectionTarget {
+                    kind: self.lookup_symbol(name)?.kind.clone(),
+                    identity: self
+                        .symbols
+                        .lookup(name)
+                        .and_then(|id| self.symbols.identity_of(id))
+                        .cloned(),
+                })
+            }
+            [_, _, ..] => {
+                let member = self.resolve_qualified_name_observing(segments, observe).ok()?;
+                let ResolvedNamespaceMemberKind::Symbol(kind) = member.kind else {
+                    return None;
+                };
+                Some(ProjectionTarget {
+                    kind,
+                    identity: member.canonical,
+                })
+            }
             [] => None,
         }
     }
@@ -248,9 +366,9 @@ impl TypeChecker {
     }
 
     /// Register a module-level partial as a projected callable symbol.
-    pub(super) fn collect_partial(&mut self, partial: &PartialDecl, span: Span) {
+    fn collect_partial(&mut self, partial: &PartialDecl, span: Span, target: Option<ProjectionTarget>) {
         let target_name = partial.target.segments.join(".");
-        let Some(kind) = self.alias_target_symbol_kind(&partial.target.segments) else {
+        let Some(ProjectionTarget { kind, .. }) = target else {
             self.errors.push(CompileError::type_error(
                 format!("Partial '{}' targets unknown callable '{}'", partial.name, target_name),
                 span,

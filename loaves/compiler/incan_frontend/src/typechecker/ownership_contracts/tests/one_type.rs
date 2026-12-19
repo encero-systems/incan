@@ -474,8 +474,9 @@ fn assert_tampered_stored_identity_is_refused(
     let crate::ast::Declaration::Function(function) = &declaration.node else {
         return Err("stored_path is not a function".into());
     };
-    let unavailable = source::build(checker, CallableSource::Function(function), declaration.span, owner)
-        .expect_err("tampered wrapped-slot identity retained source-flow authority");
+    let Err(unavailable) = source::build(checker, CallableSource::Function(function), declaration.span, owner) else {
+        return Err(format!("{route}: accepted a tampered wrapped-slot identity").into());
+    };
     assert_eq!(unavailable.reason, "field lacks a checked stored identity", "{route}");
     assert_eq!(
         consumer.get(unavailable.span.start..unavailable.span.end),
@@ -902,5 +903,61 @@ fn property_view_result_reads_as_its_value_type() -> Result<(), Box<dyn std::err
         .filter(|error| error.stable_code().is_none())
         .collect();
     assert!(reads.is_empty(), "{reads:?}");
+    Ok(())
+}
+
+/// Replace a checked storage layout without replacing its source spelling. Both positive and negative prior answers
+/// must follow the selected declaration. A sibling layout can change under its checked module identity too.
+#[test]
+fn borrow_layout_cache_matches_the_active_storage_revision() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::symbols::{SymbolKind, TypeInfo};
+    use incan_lang::lang::types::ownership::OwnershipMode;
+
+    let mut checker = checked("type Packet = newtype int\n")?;
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    let name = ResolvedType::Named("Packet".into());
+    let borrowed = ResolvedType::Generic(OwnershipMode::Borrowed.as_str().into(), vec![ResolvedType::Int]);
+    assert!(checker.type_holds_borrow(&borrowed));
+    assert!(!checker.type_holds_borrow(&name));
+    assert!(!checker.type_holds_borrow(&name));
+
+    let id = checker.symbols.lookup("Packet").ok_or("missing checked Packet")?;
+    {
+        let symbol = checker.symbols.get_mut(id).ok_or("missing Packet symbol")?;
+        let SymbolKind::Type(TypeInfo::Newtype(layout)) = &mut symbol.kind else {
+            return Err("Packet has no newtype layout".into());
+        };
+        layout.underlying = borrowed;
+    }
+    assert!(checker.type_holds_borrow(&name));
+    let owned_layout = {
+        let symbol = checker.symbols.get_mut(id).ok_or("missing Packet symbol")?;
+        let SymbolKind::Type(TypeInfo::Newtype(layout)) = &mut symbol.kind else {
+            return Err("Packet has no newtype layout".into());
+        };
+        let owned_layout = TypeInfo::Newtype(layout.clone());
+        layout.underlying = ResolvedType::Int;
+        owned_layout
+    };
+    assert!(!checker.type_holds_borrow(&name));
+    let module = vec!["other".into()];
+    checker.register_dependency_module_path_segments("other", module.clone());
+    let remote = ResolvedType::Named(crate::symbols::module_qualified_nominal_name(&module, "Packet"));
+    let symbols = [("Packet".into(), SymbolKind::Type(owned_layout))]
+        .into_iter()
+        .collect();
+    checker
+        .dependency_direct_member_symbols
+        .insert("other".into(), Arc::new(symbols));
+    assert!(checker.type_holds_borrow(&remote));
+    let local = checker
+        .lookup_type_info("Packet")
+        .ok_or("missing owned Packet")?
+        .clone();
+    let symbols = [("Packet".into(), SymbolKind::Type(local))].into_iter().collect();
+    checker
+        .dependency_direct_member_symbols
+        .insert("other".into(), Arc::new(symbols));
+    assert!(!checker.type_holds_borrow(&remote));
     Ok(())
 }

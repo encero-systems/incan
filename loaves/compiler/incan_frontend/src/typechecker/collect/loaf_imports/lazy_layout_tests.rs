@@ -309,13 +309,14 @@ fn a_loafs_canonical_type_remapping_is_the_one_its_install_record_lists() -> Tes
     record.canonical_types.retain(|row| row.public_name != "Unused");
     let cache = DependencyInterfacePreparationCache::default().with_install_record("shapes", record);
     let mut consumer = checker("consumer", &loaves, &cache);
+    use super::import_aliases::ImportAliases;
     let remapping = consumer.public_library_canonical_type_remapping("shapes");
     assert!(
-        remapping.contains_key("Outer"),
+        remapping.replacement("Outer").is_some(),
         "the record's types are bound: {remapping:?}"
     );
     assert!(
-        !remapping.contains_key("Unused"),
+        remapping.replacement("Unused").is_none(),
         "a type the record does not list is bound: {remapping:?}"
     );
     Ok(())
@@ -455,6 +456,11 @@ fn a_loafs_foreign_preparation_starts_from_the_origins_its_install_record_lists(
         .ok_or("missing injected shapes install record")?;
     let remapping = consumer.public_library_foreign_type_remapping("shapes", &record);
     assert!(remapping.is_empty(), "a record without origins reaches {remapping:?}");
+    let reread = consumer.public_library_foreign_type_remapping("shapes", &record);
+    let mut second_consumer = checker("second_consumer", &loaves, &cache);
+    let shared = second_consumer.public_library_foreign_type_remapping("shapes", &record);
+    assert!(Arc::ptr_eq(&remapping, &reread));
+    assert!(Arc::ptr_eq(&remapping, &shared));
     Ok(())
 }
 

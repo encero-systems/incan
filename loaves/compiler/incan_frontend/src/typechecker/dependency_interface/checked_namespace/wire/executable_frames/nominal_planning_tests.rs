@@ -5,6 +5,25 @@ use internal_models_native::namespace_nominal_records::{ClosureBranch, ClosureRe
 /// Preserve checked frame storage and a named member selection without any executable frame.
 #[test]
 fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
+    let mut frame = base_nominal_frame();
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(matches!(
+        super::decode_nominal_frame_atoms(&encoded)?.1,
+        super::NominalFrameVersion::Storage
+    ));
+    assert_eq!(
+        decode_nominal_frames(&encoded)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+    check_foreign_and_closure_fields(&mut frame)?;
+    check_native_operands(&mut frame)?;
+    check_collection_and_clone_fields(&mut frame)?;
+    check_branch_and_collection_access(&mut frame)?;
+    check_static_collection_fields(frame)
+}
+
+/// Start with checked generic storage and member selection, before any optional demand fields are added.
+fn base_nominal_frame() -> NominalFrameFacts {
     let canonical = CanonicalSymbolId::module_declaration(
         vec!["frame".into()],
         "read",
@@ -12,7 +31,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         HirSourceSpan::new(1, 21),
     );
     let receiver = generic("View".to_owned(), vec![IncanType::TypeVar("T".to_owned())]);
-    let mut frame = NominalFrameFacts {
+    NominalFrameFacts {
         owner: "frame::read@1..21".to_owned(),
         canonical: canonical.clone(),
         local_count: 3,
@@ -62,17 +81,12 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
                 receiver: super::FrameMemberReceiver::Token(receiver),
             }],
         },
-    };
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-    assert!(matches!(
-        super::decode_nominal_frame_atoms(&encoded)?.1,
-        super::NominalFrameVersion::Storage
-    ));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    }
+}
 
+/// Extend the existing frame through the foreign, field table, and lifted closure record versions.
+fn check_foreign_and_closure_fields(frame: &mut NominalFrameFacts) -> Result<(), String> {
+    let canonical = frame.canonical.clone();
     frame.demands.foreign_calls.push((
         super::CheckedForeignCall {
             binding: canonical.clone(),
@@ -88,12 +102,9 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         },
         12,
     ));
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x05"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
 
     frame.demands.field_tables.push((
         super::TypeMetadataTarget {
@@ -104,12 +115,9 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         },
         23,
     ));
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x06"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.closures.push(super::ClosureFrameFacts {
         branches: Vec::new(),
         statement: 2,
@@ -135,12 +143,14 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
             source: super::CallableArgumentSource::Closure(2),
         },
     );
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x07"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
+    Ok(())
+}
+
+/// Round-trip source, compiled, and associated native callable selections, including a refused destination slot.
+fn check_native_operands(frame: &mut NominalFrameFacts) -> Result<(), String> {
     let target = CanonicalSymbolId {
         kind: SemanticSourceTargetKind::Function,
         ..incan_semantics_core::body_ir::rust_item_identity("std::env::current_exe")
@@ -158,14 +168,11 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         native_constructor: false,
         start: 20,
     });
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x08"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.native_calls[0].result = Some(frame.local_count);
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert_eq!(
         decode_nominal_frames(&encoded).err().as_deref(),
         Some("namespace demand names a local outside its authored frame")
@@ -189,12 +196,9 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         native_constructor: false,
         start: 22,
     });
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x09"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     let associated = super::NativeCallFacts {
         target: CanonicalSymbolId {
             kind: SemanticSourceTargetKind::Method,
@@ -213,28 +217,24 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         start: 22,
     };
     let original = std::mem::replace(&mut frame.demands.native_calls, vec![associated]);
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.native_calls = original;
     frame.demands.native_calls[1].receiver = Some(0);
     frame.demands.native_calls[1].target.kind = SemanticSourceTargetKind::Method;
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x0a"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.native_calls[1].trait_arguments = Some(vec![IncanType::TypeVar("T".into())]);
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x37"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.native_calls[1].trait_arguments = None;
+    Ok(())
+}
+
+/// Round-trip collection effects in checked order and reject a collection anchored outside the frame.
+fn check_collection_and_clone_fields(frame: &mut NominalFrameFacts) -> Result<(), String> {
     frame.demands.collection_calls.push(super::CollectionCallFacts {
         kind: super::CollectionCallKind::Elements,
         local: 1,
@@ -247,14 +247,11 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         super::ExternalUseOrder::Native,
         super::ExternalUseOrder::Native,
     ];
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x0b"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.collection_calls[0].local = frame.local_count;
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert_eq!(
         decode_nominal_frames(&encoded).err().as_deref(),
         Some("namespace demand names a local outside its authored frame")
@@ -267,12 +264,9 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         checked_slot: false,
         start: 19,
     });
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x0c"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.collection_calls.push(super::CollectionCallFacts {
         kind: super::CollectionCallKind::IteratorStart,
         local: 0,
@@ -280,12 +274,9 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         text_literal: None,
     });
     frame.demands.external_order.push(super::ExternalUseOrder::Collection);
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x0d"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.collection_calls.push(super::CollectionCallFacts {
         kind: super::CollectionCallKind::Length(vec![super::FrameFieldRead {
             name: "items".into(),
@@ -299,22 +290,21 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         text_literal: None,
     });
     frame.demands.external_order.push(super::ExternalUseOrder::Collection);
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x0e"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
+    Ok(())
+}
+
+/// Check closure capture validation and the successive collection read and write versions.
+fn check_branch_and_collection_access(frame: &mut NominalFrameFacts) -> Result<(), String> {
     frame.demands.closures[0].shared_text.push(0);
     frame.demands.closures[0].send = false;
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x0f"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.closures[0].shared_text.push(0);
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert_eq!(
         decode_nominal_frames(&encoded).err().as_deref(),
         Some("invalid namespace closure capture loans")
@@ -325,12 +315,9 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         statement: 1,
         region: ClosureRegion::Then,
     });
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x10"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.collection_calls.push(super::CollectionCallFacts {
         kind: super::CollectionCallKind::DictionaryDefault(Vec::new()),
         local: 1,
@@ -338,12 +325,9 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         text_literal: Some(1),
     });
     frame.demands.external_order.push(super::ExternalUseOrder::Collection);
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x11"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     for kind in [
         super::CollectionCallKind::Length(Vec::new()),
         super::CollectionCallKind::WriteIndex {
@@ -362,12 +346,9 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         });
         frame.demands.external_order.push(super::ExternalUseOrder::Collection);
     }
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x12"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.native_calls[0].operands.push(
         internal_models_native::namespace_nominal_records::NativeOperandFacts {
             parameter: 0,
@@ -384,34 +365,29 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
             }],
         },
     );
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x13"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     frame.demands.carriers.push(super::FrameCarrierRead::StoredWalk(0));
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(matches!(
         super::decode_nominal_frame_atoms(&encoded)?.1,
         super::NominalFrameVersion::CallableDefaults
     ));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
 
     frame.demands.native_calls[1].defaults.push(1);
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(matches!(
         super::decode_nominal_frame_atoms(&encoded)?.1,
         super::NominalFrameVersion::OrdinaryDefaults
     ));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
+    Ok(())
+}
 
+/// Round-trip guarded static accesses and refuse a field table with an incompatible operation.
+fn check_static_collection_fields(mut frame: NominalFrameFacts) -> Result<(), String> {
     use internal_models_native::namespace_nominal_records::{
         StaticAccessFacts, StaticCollectionOperation, StaticCollectionReadFacts, StaticMatchBinding,
         StaticReceiverProjection,

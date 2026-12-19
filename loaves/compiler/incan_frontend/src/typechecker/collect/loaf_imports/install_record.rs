@@ -1,6 +1,7 @@
 //! The install record of a compiled Loaf: what installing it reads of its manifest
 //! ([`crate::library_manifest::install_record`]).
 
+use super::manifest_exports::visit_manifest_exports;
 use super::{
     ApiDeclaration, Arc, BTreeMap, CanonicalSymbolId, HashMap, HashSet, LibraryManifest, ManifestExportRef,
     SemanticSourceTargetKind, SymbolOrigin, TypeChecker,
@@ -139,29 +140,35 @@ impl TypeChecker {
 /// For each public name the identity graph of `manifest` publishes, in first-occurrence order, the kind of root export
 /// [`TypeChecker::find_manifest_export`] finds for it.
 fn install_export_kinds(manifest: &LibraryManifest) -> Vec<InstallNamedExport> {
+    let exports = &manifest.contract_metadata.identity_graph.exports;
+    if exports.is_empty() {
+        return Vec::new();
+    }
+    let mut kinds = HashMap::new();
+    let _: std::ops::ControlFlow<()> = visit_manifest_exports(manifest, None, true, |name, found| {
+        kinds.entry(name).or_insert(match found {
+            ManifestExportRef::Alias(_) => InstallExportKind::Alias,
+            ManifestExportRef::Model(_) => InstallExportKind::Model,
+            ManifestExportRef::Class(_) => InstallExportKind::Class,
+            ManifestExportRef::Function(_) => InstallExportKind::Function,
+            ManifestExportRef::Partial(_) => InstallExportKind::Partial,
+            ManifestExportRef::Trait(_) => InstallExportKind::Trait,
+            ManifestExportRef::Enum(_) => InstallExportKind::Enum,
+            ManifestExportRef::EnumVariant { .. } => InstallExportKind::EnumVariant,
+            ManifestExportRef::TypeAlias(_) => InstallExportKind::TypeAlias,
+            ManifestExportRef::Newtype(_) => InstallExportKind::Newtype,
+            ManifestExportRef::Const(_) => InstallExportKind::Const,
+            ManifestExportRef::Static(_) => InstallExportKind::Static,
+        });
+        std::ops::ControlFlow::Continue(())
+    });
     let mut seen = HashSet::new();
-    manifest
-        .contract_metadata
-        .identity_graph
-        .exports
+    exports
         .iter()
         .filter(|export| seen.insert(export.public_name.as_str()))
         .map(|export| InstallNamedExport {
             public_name: export.public_name.clone(),
-            kind: TypeChecker::find_manifest_export(manifest, &export.public_name).map(|found| match found {
-                ManifestExportRef::Alias(_) => InstallExportKind::Alias,
-                ManifestExportRef::Model(_) => InstallExportKind::Model,
-                ManifestExportRef::Class(_) => InstallExportKind::Class,
-                ManifestExportRef::Function(_) => InstallExportKind::Function,
-                ManifestExportRef::Partial(_) => InstallExportKind::Partial,
-                ManifestExportRef::Trait(_) => InstallExportKind::Trait,
-                ManifestExportRef::Enum(_) => InstallExportKind::Enum,
-                ManifestExportRef::EnumVariant { .. } => InstallExportKind::EnumVariant,
-                ManifestExportRef::TypeAlias(_) => InstallExportKind::TypeAlias,
-                ManifestExportRef::Newtype(_) => InstallExportKind::Newtype,
-                ManifestExportRef::Const(_) => InstallExportKind::Const,
-                ManifestExportRef::Static(_) => InstallExportKind::Static,
-            }),
+            kind: kinds.get(export.public_name.as_str()).copied(),
         })
         .collect()
 }

@@ -25,6 +25,40 @@ fn every_builtin_function_registry_entry_has_a_canonical_identity() -> Result<()
     Ok(())
 }
 
+/// Rebind an import record at the same arena slot when its canonical proof arrives or is cleared.
+#[test]
+fn record_indexes_follow_identity_changes_without_an_arena_append() -> Result<(), String> {
+    use incan_semantics_core::stable_identity::StableDeclarationId;
+
+    let mut table = SymbolTable::new();
+    let mut provider = SymbolTable::new();
+    provider.set_module_path(vec!["provider".into()]);
+    let symbol = Symbol {
+        name: "check".into(),
+        kind: SymbolKind::Variable(VariableInfo {
+            ty: ResolvedType::Int,
+            is_mutable: false,
+            is_used: false,
+        }),
+        span: Span::new(10, 15),
+        scope: 0,
+    };
+    let provider_id = provider.define_with_target_kind(symbol.clone(), SemanticSourceTargetKind::Function);
+    let canonical = provider.identity_of(provider_id).ok_or("missing provider identity")?;
+    let key = StableDeclarationId::from_canonical(canonical, None, None)
+        .ok_or("missing stable provider key")?
+        .render_compact();
+    let id = table.define_import_binding(symbol, None);
+    let arena_size = table.all_symbols().len();
+    assert_eq!(table.record_declaration(&key), None);
+    table.backfill_import_identity("check", canonical);
+    assert_eq!(table.record_declaration(&key), Some(canonical));
+    table.clear_identity(id);
+    assert_eq!(table.record_declaration(&key), None);
+    assert_eq!(table.all_symbols().len(), arena_size);
+    Ok(())
+}
+
 #[test]
 fn compiled_package_declarations_are_minted_in_the_package_origin() -> Result<(), String> {
     let mut table = SymbolTable::new();

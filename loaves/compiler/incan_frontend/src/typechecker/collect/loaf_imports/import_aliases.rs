@@ -1,6 +1,7 @@
 //! Symbol kind and resolved type remapping through import aliases.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use incan_lang::interop::metadata::split_top_level_rust_args;
 
@@ -27,6 +28,64 @@ impl ImportAliases for HashMap<String, String> {
     /// A map with no entries leaves every symbol kind unchanged.
     fn is_empty(&self) -> bool {
         HashMap::is_empty(self)
+    }
+}
+
+/// The selected Loaf's immutable spellings and any higher-priority consumer scope.
+#[derive(Clone, Debug, Default)]
+pub(in crate::typechecker) struct ImportRemapping {
+    root: Arc<HashMap<String, String>>,
+    foreign: Arc<HashMap<String, String>>,
+    spellings: Vec<Arc<HashMap<String, String>>>,
+}
+
+impl ImportRemapping {
+    /// Share the selected Loaf's root and foreign names, keeping foreign-name priority on collisions.
+    pub(in crate::typechecker) fn compiled(
+        root: Arc<HashMap<String, String>>,
+        foreign: Arc<HashMap<String, String>>,
+    ) -> Self {
+        Self {
+            root,
+            foreign,
+            spellings: Vec::new(),
+        }
+    }
+
+    /// Apply a declaring module's or current import's spellings ahead of shared Loaf spellings.
+    pub(in crate::typechecker) fn with_spelling(mut self, spelling: HashMap<String, String>) -> Self {
+        if !spelling.is_empty() {
+            self.spellings.push(Arc::new(spelling));
+        }
+        self
+    }
+}
+
+impl From<Arc<HashMap<String, String>>> for ImportRemapping {
+    /// Retain the single immutable scope of a standalone remapping pass.
+    fn from(root: Arc<HashMap<String, String>>) -> Self {
+        Self {
+            root,
+            ..Self::default()
+        }
+    }
+}
+
+impl ImportAliases for ImportRemapping {
+    /// Select the highest-priority input spelling without rewriting the replacement through lower-priority maps.
+    fn replacement(&self, name: &str) -> Option<String> {
+        self.spellings
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .or_else(|| self.foreign.get(name))
+            .or_else(|| self.root.get(name))
+            .cloned()
+    }
+
+    /// A completely empty view leaves the input type untouched.
+    fn is_empty(&self) -> bool {
+        self.spellings.is_empty() && self.foreign.is_empty() && self.root.is_empty()
     }
 }
 

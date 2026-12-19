@@ -46,7 +46,7 @@ use incan_semantics_core::{
 };
 
 mod deferred_layouts;
-mod import_aliases;
+pub(in crate::typechecker) mod import_aliases;
 mod install_record;
 mod manifest_callables;
 mod manifest_exports;
@@ -99,7 +99,7 @@ pub(in crate::typechecker::collect) struct PublicModuleMember {
 pub(in crate::typechecker::collect) struct PartialProjectionAliasContext<'a> {
     manifest: &'a LibraryManifest,
     local_name: &'a str,
-    imported_type_aliases: &'a HashMap<String, String>,
+    imported_type_aliases: &'a dyn import_aliases::ImportAliases,
     span: Span,
 }
 

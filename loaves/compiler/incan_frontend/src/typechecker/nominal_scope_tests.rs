@@ -143,6 +143,33 @@ fn nominal_scope_inventory_matches_fresh_inputs() -> Result<(), Box<dyn std::err
     );
     assert_alias_target_revision(&mut checker)?;
 
+    // ---- Temporary provider aliases ----
+    let alias_provider = program("pub type Alias = str\ntype PrivateAlias = bool\npub type ExportedAlias = int\n")?;
+    let original_alias = checker
+        .type_aliases
+        .get("Alias")
+        .ok_or("missing consumer alias")?
+        .target
+        .clone();
+    for public in [true, false] {
+        if public {
+            checker.import_module(&alias_provider, "alias_provider");
+        } else {
+            checker.import_module_all(&alias_provider, "alias_provider");
+        }
+        let current = checker.type_aliases.get("Alias").ok_or("consumer alias was lost")?;
+        assert_eq!(current.target, original_alias);
+        assert!(checker.type_aliases.get("PrivateAlias").is_none());
+        assert!(checker.type_aliases.get("ExportedAlias").is_none());
+        let provider_alias = checker
+            .dependency_member_type_aliases
+            .get("alias_provider")
+            .and_then(|aliases| aliases.get("ExportedAlias"))
+            .ok_or("provider lost its checked alias")?;
+        assert_eq!(provider_alias.target, ResolvedType::Int);
+    }
+    checker.prepare_program_body_facts();
+
     // ---- Lexical alias shadowing and restoration ----
     checker.symbols.enter_scope(ScopeKind::Block);
     checker.symbols.define(Symbol {

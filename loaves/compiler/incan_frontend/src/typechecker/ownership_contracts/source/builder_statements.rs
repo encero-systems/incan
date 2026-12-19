@@ -442,6 +442,16 @@ impl Builder<'_> {
             self.retain_dependent_local(assignment, root, loans, "native borrowed result local")?;
             return Ok((incoming, true));
         }
+        self.bind_unannotated_result_carrier(assignment, root, incoming)
+    }
+
+    /// Connect a checked ordinary result or carrier with the loan that survives its assignment to a new local.
+    fn bind_unannotated_result_carrier(
+        &mut self,
+        assignment: &AssignmentStmt,
+        root: &CanonicalSymbolId,
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, bool), Unavailable> {
         // A top-level owned result keeps its declared source dependency while remaining independent value storage.
         if let Some(relation) = self.owned_relation(&assignment.value)? {
             let (incoming, path) = self.evaluate_view_call(&assignment.value, relation, incoming)?;

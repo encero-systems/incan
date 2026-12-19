@@ -134,6 +134,11 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         native_constructor,
         start: usize::restore(start)?,
     };
+    validate_native_call(call, version)
+}
+
+/// Admit the decoded native selector only at the ownership and operand boundary its wire version supports.
+fn validate_native_call(call: NativeCallFacts, version: NominalFrameVersion) -> Result<NativeCallFacts, String> {
     if is_stored_reconstruction(&call.target) {
         return if version.has_stored_operations() && call.stored_reconstruction_arguments().is_some() {
             Ok(call)
@@ -198,27 +203,7 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         return Ok(call);
     }
     if call.uses_method_arguments() {
-        let invalid_receiver = call.receiver_operand().is_some_and(|operand| {
-            if !matches!(operand.value, CheckedTextInput::Local { slot, .. } if Some(slot) == call.receiver) {
-                return true;
-            }
-            match operand.access {
-                CheckedOperandAccess::Direct => !version.has_checked_payloads() || operand.fields.is_empty(),
-                CheckedOperandAccess::Payload => !version.has_checked_payloads() || operand.payload_steps.is_empty(),
-                CheckedOperandAccess::Index { .. } => !version.has_indexed_receivers(),
-                CheckedOperandAccess::IndexedField { borrowed } => {
-                    !version.has_nested_assignments() || !borrowed || !operand.fields.is_empty()
-                }
-                _ => true,
-            }
-        });
-        if !version.has_method_arguments()
-            || call.has_method_selection() && !version.has_selected_methods()
-            || invalid_receiver
-            || call.ordinary_operands().iter().any(|operand| operand.parameter == 0)
-        {
-            return Err("invalid namespace checked method operand boundary".into());
-        }
+        validate_native_method_operands(&call, version)?;
         return Ok(call);
     }
     if call.uses_callable_parameter() {
@@ -264,6 +249,32 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         return Err("namespace native operand must select a Rust item".into());
     }
     Ok(call)
+}
+
+/// Check the exact receiver operand and any selected method arguments before native call admission.
+fn validate_native_method_operands(call: &NativeCallFacts, version: NominalFrameVersion) -> Result<(), String> {
+    let invalid_receiver = call.receiver_operand().is_some_and(|operand| {
+        if !matches!(operand.value, CheckedTextInput::Local { slot, .. } if Some(slot) == call.receiver) {
+            return true;
+        }
+        match operand.access {
+            CheckedOperandAccess::Direct => !version.has_checked_payloads() || operand.fields.is_empty(),
+            CheckedOperandAccess::Payload => !version.has_checked_payloads() || operand.payload_steps.is_empty(),
+            CheckedOperandAccess::Index { .. } => !version.has_indexed_receivers(),
+            CheckedOperandAccess::IndexedField { borrowed } => {
+                !version.has_nested_assignments() || !borrowed || !operand.fields.is_empty()
+            }
+            _ => true,
+        }
+    });
+    if !version.has_method_arguments()
+        || call.has_method_selection() && !version.has_selected_methods()
+        || invalid_receiver
+        || call.ordinary_operands().iter().any(|operand| operand.parameter == 0)
+    {
+        return Err("invalid namespace checked method operand boundary".into());
+    }
+    Ok(())
 }
 
 /// Write a checked boundary operand without serializing its executable expression.

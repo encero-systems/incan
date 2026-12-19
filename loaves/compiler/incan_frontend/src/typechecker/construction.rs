@@ -27,6 +27,8 @@ impl TypeChecker {
     /// Set the compiled Loaves this program imports from: its dependencies and the standard packages (DD-0007).
     pub fn set_loaves(&mut self, loaves: Arc<LoafIndex>) {
         self.loaves = loaves;
+        *self.view_type_cache.get_mut() = Default::default();
+        *self.rust_public_path_inventory.get_mut() = Default::default();
     }
 
     /// Name dependency bindings whose manifests are unavailable because unattended preparation stopped before
@@ -48,6 +50,7 @@ impl TypeChecker {
     pub fn set_current_module_path(&mut self, path: Option<Vec<String>>) {
         self.symbols.set_module_path(path.clone().unwrap_or_default());
         self.current_module_path = path;
+        self.borrow_layout_source_revision = Default::default();
     }
 
     /// Set the defining package for declarations checked for a compiled-library artifact.

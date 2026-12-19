@@ -1,15 +1,17 @@
 //! Testing fixtures, callable parameter and return rules, function preparation, and callable check frames.
 
+use crate::ast::Program;
+use crate::typechecker::diagnostic_values::DiagnosticPositions;
+
 use super::{
     AsyncFixtureYieldShape, CallableCheckRestore, Declaration, Decorator, DecoratorId, Expr, FieldDecl,
     FunctionBindingInfo, FunctionDecl, HashMap, HashSet, MethodDecl, Param, ParamKind, PreparedCallableCheck,
-    PreparedFunctionCheck, PreparedMethodCheck, Program, Receiver, ResolvedType, ScopeKind,
-    SemanticRegistrySubjectKind, SemanticSourceTargetKind, Span, Spanned, Statement, SurfaceModifier,
-    SurfaceModifierTypeCheck, Symbol, SymbolKind, TestingFixtureMarkerArgs, TestingMarkerSemantics, Type,
-    TypeBoundInfo, TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body,
-    body_has_return_value, declarations_may_contain_testing_fixture, decorators, errors, fixture_function_span,
-    is_possible_testing_fixture_decorator, local_type_for_param, resolve_testing_fixture_marker_args,
-    validate_async_fixture_yield_shape,
+    PreparedFunctionCheck, PreparedMethodCheck, Receiver, ResolvedType, ScopeKind, SemanticRegistrySubjectKind,
+    SemanticSourceTargetKind, Span, Spanned, Statement, SurfaceModifier, SurfaceModifierTypeCheck, Symbol, SymbolKind,
+    TestingFixtureMarkerArgs, TestingMarkerSemantics, Type, TypeBoundInfo, TypeChecker, TypeInfo, TypeParam,
+    VariableInfo, YieldContext, any_expr_in_body, body_has_return_value, declarations_may_contain_testing_fixture,
+    decorators, errors, fixture_function_span, is_possible_testing_fixture_decorator, local_type_for_param,
+    resolve_testing_fixture_marker_args, validate_async_fixture_yield_shape,
 };
 
 impl TypeChecker {
@@ -411,7 +413,7 @@ impl TypeChecker {
         func: &FunctionDecl,
         span: Span,
         prepared: PreparedFunctionCheck,
-        record_program: Option<&Program>,
+        positions: Option<&mut DiagnosticPositions<'_>>,
     ) {
         let body_trace = self.owner_body_trace(span);
         let _trace = body_trace.enter();
@@ -419,7 +421,8 @@ impl TypeChecker {
         let previous_raw_owner =
             std::mem::replace(&mut self.current_c_abi_raw_call_owner, prepared.c_abi_raw_call_owner);
         let (restore, yield_context) = self.enter_prepared_callable(prepared.callable);
-        let reused = record_program.is_some_and(|program| match self.reuse_graph_body_record(program, span) {
+        let record_program = positions.as_deref().map(DiagnosticPositions::program);
+        let reused = positions.is_some_and(|positions| match self.reuse_graph_body_record(positions, span) {
             Ok(reused) => reused,
             Err(error) => {
                 tracing::debug!(target: "incan::invocation", ?span, ?error, "graph body selection refused");
@@ -838,14 +841,14 @@ impl TypeChecker {
         method_span: Span,
         owner: &str,
         owner_params: &[TypeParam],
-        program: Option<&Program>,
+        positions: Option<&mut DiagnosticPositions<'_>>,
     ) {
         let index = self.body_checks.len();
         let prepared = self.check_declaration_owner(method_span, |checker| {
             checker.prepare_owned_method(method, method_span, owner, owner_params)
         });
         if let Some((prepared, previous_owner)) = prepared {
-            self.check_prepared_method(method, method_span, prepared, program);
+            self.check_prepared_method(method, method_span, prepared, positions);
             #[cfg(test)]
             if self.graph_body_records.ranked_owner().is_none() {
                 self.observe_body_local(method_span);

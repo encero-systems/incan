@@ -1,5 +1,6 @@
 //! Generic function call validation, type binding seeds, and checked function call completion.
 
+use super::super::args::CallParameterSlots;
 use super::{
     CallArg, CanonicalSymbolId, CompileError, FunctionCallCompletion, FunctionInfo, HashMap, MethodInfo,
     OpenTypeParamCall, ResolvedType, Span, Spanned, Type, TypeChecker, errors, first_open_type_param,
@@ -175,8 +176,7 @@ impl TypeChecker {
         )
     }
 
-    /// Validate against one exact callable identity, including a tentative overload candidate. Explicit ownership
-    /// changes the call's value-type view without changing the declaration's published mode contract.
+    /// Validate a resolved function call against the selected declaration.
     #[allow(clippy::too_many_arguments)] // Call syntax, expected type and selected declaration are independent inputs.
     pub(in crate::typechecker::check_expr) fn validate_function_call_with_identity(
         &mut self,
@@ -188,11 +188,36 @@ impl TypeChecker {
         expected_return_ty: Option<&ResolvedType>,
         callee_identity: Option<CanonicalSymbolId>,
     ) -> ResolvedType {
+        self.check_function_candidate(
+            func_name,
+            info,
+            explicit_type_args,
+            args,
+            call_span,
+            expected_return_ty,
+            callee_identity,
+        )
+        .0
+    }
+
+    /// Check a candidate's exact declaration and return the call type together with its scalar conversion ranking.
+    /// Explicit ownership changes the call's value-type view while preserving the published mode contract.
+    #[allow(clippy::too_many_arguments)] // Call syntax, expected type and selected declaration are independent inputs.
+    pub(in crate::typechecker::check_expr::calls) fn check_function_candidate(
+        &mut self,
+        func_name: &str,
+        info: &FunctionInfo,
+        explicit_type_args: &[Spanned<Type>],
+        args: &[CallArg],
+        call_span: Span,
+        expected_return_ty: Option<&ResolvedType>,
+        callee_identity: Option<CanonicalSymbolId>,
+    ) -> (ResolvedType, bool) {
         let projected = match self.ownership_value_function_info(info, callee_identity.as_ref(), call_span) {
             Ok(projected) => projected,
             Err(error) => {
                 self.errors.push(error);
-                return ResolvedType::Unknown;
+                return (ResolvedType::Unknown, false);
             }
         };
         let info = projected.as_ref().unwrap_or(info);
@@ -206,16 +231,16 @@ impl TypeChecker {
             &info.type_param_bound_details,
             &seeded_type_bindings,
         );
-        let arg_types =
-            self.check_call_arg_types_binding_closures_last(args, &contextual_params, &seeded_type_bindings);
+        let slots = CallParameterSlots::new(&contextual_params);
+        let arg_types = self.check_call_arg_types_binding_closures_last(args, &slots, &seeded_type_bindings);
         let arg_types = self
             .view_argument_types(callee_identity.as_ref(), &contextual_params, args, &arg_types)
             .unwrap_or(arg_types);
         let mut type_bindings = seeded_type_bindings;
         self.seed_contextual_callable_type_param_bindings(&params_with_explicit, args, &arg_types, &mut type_bindings);
-        self.validate_declared_callable_arg_bindings(
+        let constrained_scalar_conversion = self.validate_declared_callable_arg_slots(
             (func_name, callee_identity.as_ref()),
-            &contextual_params,
+            &slots,
             args,
             &arg_types,
             &mut type_bindings,
@@ -281,7 +306,7 @@ impl TypeChecker {
             &instantiation,
             call_span,
         );
-        self.finish_checked_function_call(FunctionCallCompletion {
+        let result = self.finish_checked_function_call(FunctionCallCompletion {
             func_name,
             info,
             explicit_type_args,
@@ -293,7 +318,8 @@ impl TypeChecker {
             type_bindings,
             instantiation,
             arguments,
-        })
+        });
+        (result, constrained_scalar_conversion)
     }
 
     /// The function's signature with any ownership contract's value types in place of its declared modes, or `None`
@@ -477,14 +503,7 @@ impl TypeChecker {
         }
         if explicit_arity_ok && self.errors.len() == errors_before_call {
             self.retain_body_ir_parameter_requirements(&resolved_params, args, callee_identity.as_ref());
-            let templates =
-                self.contextual_parameter_templates(&resolved_params, callee_identity.as_ref(), &info.params);
-            for ((expression, expected), (_, template)) in Self::arguments_with_parameter_types(&resolved_params, args)
-                .into_iter()
-                .zip(Self::arguments_with_parameter_types(&templates, args))
-            {
-                self.retain_contextual_literal_type(expression, expected, callee_identity.as_ref(), Some(template));
-            }
+            self.retain_checked_parameter_literals(&resolved_params, args, callee_identity.as_ref(), &info.params);
             self.retain_declared_nominal_result(call_span, &info.return_type, &type_bindings, callee_identity.as_ref());
             let source = self.generic_result_source(&info.return_type, &info.params, &[], &type_bindings);
             self.record_explicit_input_call(callee_identity.as_ref(), &resolved_params, None, source, call_span);

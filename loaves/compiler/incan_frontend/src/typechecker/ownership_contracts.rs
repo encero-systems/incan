@@ -14,6 +14,7 @@ mod call_overlap;
 mod callable_inputs;
 pub(crate) use call_overlap::{CallInputOverlap, CallInputOverlaps, OverlapRepair, settled_call_access};
 pub use callable_inputs::CallableInputCheck;
+pub(in crate::typechecker) mod borrow_layouts;
 mod checked;
 mod closure_bodies;
 mod copy;

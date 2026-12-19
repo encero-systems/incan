@@ -66,12 +66,9 @@ impl TypeChecker {
             span,
             scope: 0,
         });
-        if !self.symbols.is_active_lookup_binding(symbol_id) {
-            return;
+        if self.symbols.is_active_lookup_binding(symbol_id) {
+            self.local_static_declarations.insert(span);
         }
-        let decl_index = self.static_decls.len();
-        self.static_decl_positions.insert(static_decl.name.clone(), decl_index);
-        self.static_decls.push((static_decl.clone(), span));
     }
 
     /// Register a model declaration with its fields, methods, and derived traits.

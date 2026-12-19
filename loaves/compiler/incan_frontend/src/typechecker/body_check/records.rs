@@ -4,7 +4,7 @@ mod artifact_admission;
 mod call_artifacts_generated;
 mod diagnostics;
 mod function_calls;
-mod imported_members;
+pub(in crate::typechecker) mod imported_members;
 mod input_flow;
 mod inputs;
 mod local_restore;
@@ -35,7 +35,7 @@ use crate::ast::{Program, Span};
 use incan_semantics_core::stable_identity::StableDeclarationContext;
 use incan_semantics_core::stable_identity::{StableDeclarationId, StableDeclarationLocation};
 use incan_semantics_core::{CanonicalSymbolId, ScopeDiscriminant, SemanticSourceTargetKind, SymbolNamespace};
-use types::{next, parameter_fields, read_parameters, read_type, type_fields};
+use types::{next, parameter_fields, read_bool, read_parameters, read_type, type_fields};
 
 mod fixtures;
 mod projections;
@@ -95,23 +95,23 @@ impl TypeChecker {
     /// it for ordinary settlement. This adapter performs no declaration validation or default checking.
     pub(super) fn reuse_declaration_record(
         &mut self,
-        program: &Program,
+        current: &mut DiagnosticPositions<'_>,
         owner: Span,
     ) -> Result<bool, NodeBindingError> {
+        let program = current.program();
         let Some(fields) = self.callable_declaration_reuse.remove(&owner) else {
             return Ok(false);
         };
         let positions = Positions::new(self, program, owner, true)?;
-        let restored = restore(self, &positions, program, owner, &fields)?;
+        let restored = restore(self, &positions, current, owner, &fields)?;
         let binding = restored.binding.ok_or(NodeBindingError::MissingOwner)?;
         if self.declaration_view().callable(owner) != Some(&binding)
-            || restored.defaults != default_writers(program, owner)?
+            || restored.defaults != default_writers(self, program, owner)?
         {
             return Err(NodeBindingError::BaselineDifference("declaration inputs".into()));
         }
         let identity = binding.identity.as_ref().ok_or(NodeBindingError::MissingOwner)?;
-        let mut diagnostic_positions = DiagnosticPositions::new(program, self.symbols.declaration_origin());
-        self.reuse_checked_declaration(Arc::new(restored.view), &mut diagnostic_positions)
+        self.reuse_checked_declaration(Arc::new(restored.view), current)
             .map_err(|_| NodeBindingError::ChangedBody)?;
         self.type_info.rust.checked_layouts.extend(restored.rust_layouts);
         match restored.ownership {
@@ -138,26 +138,90 @@ impl TypeChecker {
     }
 }
 
+/// Current checker-owned sources of record positions, indexed at their publication boundaries.
+#[derive(Default)]
+pub(in crate::typechecker) struct RecordIndexes {
+    /// Pending lexical outputs, in the same vector that controls settlement order.
+    pub(in crate::typechecker) pending: HashMap<(Span, LocalOwnerKind), usize>,
+    /// Stable keys for the declaration-owned nominal and native maps.
+    pub(in crate::typechecker) types: BTreeMap<String, CanonicalSymbolId>,
+    /// Checked source signatures by their stable keys. These indexes are separate from serialized checker facts.
+    pub(in crate::typechecker) source: BTreeMap<String, CanonicalSymbolId>,
+}
+
+/// Owner-local handles can be queried by persisted key or by checked canonical identity.
+#[derive(Default)]
+struct OwnerIdentities {
+    by_key: BTreeMap<String, CanonicalSymbolId>,
+    by_identity: BTreeMap<CanonicalSymbolId, std::collections::BTreeSet<String>>,
+}
+
+impl OwnerIdentities {
+    /// Iterate owner-local handles for the generated Rust artifact fixture.
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &CanonicalSymbolId> {
+        self.by_key.values()
+    }
+
+    /// Install one owner-local handle, updating the reverse lookup when a later binding takes its key.
+    fn insert(&mut self, key: String, canonical: CanonicalSymbolId) -> Option<CanonicalSymbolId> {
+        let prior = self.by_key.insert(key.clone(), canonical.clone());
+        if let Some(prior) = &prior
+            && let std::collections::btree_map::Entry::Occupied(mut entry) = self.by_identity.entry(prior.clone())
+        {
+            entry.get_mut().remove(&key);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+        self.by_identity.entry(canonical).or_default().insert(key);
+        prior
+    }
+}
+
 /// Current coordinates and canonical activation handles, keyed by persisted semantic identity. No type, call or
 /// diagnostic payload is retained here. The test sink may build these from a separate fresh checker baseline.
-struct Positions {
+struct Positions<'a> {
+    checker: &'a TypeChecker,
+    bindings: PositionBindings,
+}
+
+/// Owned structural positions can be retained across the settlement that mutates the checker.
+struct PositionBindings {
+    origin: incan_semantics_core::SymbolOrigin,
     scopes: Option<CallableScopeLayout>,
     nodes: SemanticNodeBindings,
     owner: Span,
-    identities: BTreeMap<String, CanonicalSymbolId>,
-    rust_reads: BTreeMap<String, Option<CanonicalSymbolId>>,
+    identities: OwnerIdentities,
     caller: Option<super::super::type_info::CBindingRawCallOwner>,
     type_identities: BTreeMap<String, CanonicalSymbolId>,
-    /// The key each method's module gave it, by method: a body record names a method by it.
-    member_keys: HashMap<CanonicalSymbolId, String>,
-    /// The origin of the body's own module: a member of its own nominals that these positions do not bind is
-    /// compiler generated, while a sibling module's may be a declared member they cannot see.
-    origin: incan_semantics_core::SymbolOrigin,
+    package_types: Arc<imported_members::PackageRecordBindings>,
 }
 
-impl Positions {
+impl std::ops::Deref for Positions<'_> {
+    type Target = PositionBindings;
+
+    /// Read the structural positions owned by this activation.
+    fn deref(&self) -> &Self::Target {
+        &self.bindings
+    }
+}
+
+impl std::ops::DerefMut for Positions<'_> {
+    /// Update lexical bindings while the ambient declaration authority is borrowed.
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.bindings
+    }
+}
+
+impl<'a> Positions<'a> {
     /// Select exactly one owner's syntax and current declaration/binding handles; never take semantic body tables.
-    fn new(checker: &TypeChecker, program: &Program, owner: Span, declaration: bool) -> Result<Self, NodeBindingError> {
+    fn new(
+        checker: &'a TypeChecker,
+        program: &Program,
+        owner: Span,
+        declaration: bool,
+    ) -> Result<Self, NodeBindingError> {
         let nodes = if declaration {
             SemanticNodeBindings::declaration(checker, program, owner)?
         } else {
@@ -168,82 +232,56 @@ impl Positions {
 
     /// Bind the compiler's current declaration and type identities only after an owner page is selected.
     fn from_nodes(
-        checker: &TypeChecker,
+        checker: &'a TypeChecker,
         program: &Program,
         owner: Span,
         declaration: bool,
         nodes: SemanticNodeBindings,
     ) -> Result<Self, NodeBindingError> {
-        let parameters = callable_params(program, owner)?;
+        let parameters = callable_params(checker, program, owner)?;
         let origin = checker.symbols.declaration_origin();
-        let mut parameter_handles = parameters
-            .iter()
-            .map(|parameter| (parameter.span, None))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut identities = checker
-            .type_info
-            .declarations
-            .source_identities
-            .iter()
-            .map(|(canonical, stable)| (stable.render_compact(), canonical.clone()))
-            .collect::<BTreeMap<_, _>>();
-        if let Some(binding) = checker.declaration_view().method(owner)
+        let mut identities = OwnerIdentities::default();
+        if let Some(binding) = checker.declaration_view().callable(owner)
             && let Some(canonical) = &binding.identity
         {
             identities.insert(nodes.owner().render_compact(), canonical.clone());
         }
-        let mut rust_reads: BTreeMap<String, Option<CanonicalSymbolId>> = BTreeMap::new();
-        // Imported package and sibling-module bindings are authenticated by their declaration records. Retain those
-        // exact canonical identities alongside builtins so a body record can name the dependency declaration it read.
-        for index in 0..checker.symbols.all_symbols().len() {
-            let Some(canonical) = checker.symbols.identity_of(index) else {
-                continue;
-            };
-            if canonical.kind == SemanticSourceTargetKind::Parameter
-                && canonical.origin == origin
-                && let Some(slot) = parameter_handles.get_mut(&canonical.declaration_span)
-            {
-                // The earliest handle wins when a span was registered more than once.
-                slot.get_or_insert(canonical);
-            }
-            if matches!(canonical.origin, incan_semantics_core::SymbolOrigin::RustCrate(_)) {
-                Self::bind_rust_read(canonical, &mut rust_reads);
-                continue;
-            }
-            if !matches!(
-                canonical.origin,
-                incan_semantics_core::SymbolOrigin::Builtin
-                    | incan_semantics_core::SymbolOrigin::Module(_)
-                    | incan_semantics_core::SymbolOrigin::Package { .. }
-            ) {
-                continue;
-            }
-            if let Some(stable) = StableDeclarationId::from_canonical(canonical, None, None) {
-                identities.insert(stable.render_compact(), canonical.clone());
-            }
-        }
-        // Restore imported member references against the current physical declaration in the checked nominal table.
-        let member_keys = imported_members::bind(checker, &mut identities);
-        let type_identities = admitted_type_identities(checker, &origin);
+        let package_types = checker
+            .transitive_member_bindings
+            .borrow_mut()
+            .package_bindings(checker)
+            .clone();
+        let type_identities = nodes
+            .physical_nodes()
+            .values()
+            .filter_map(|span| checker.type_info.expressions.expression_type_identities.get(span))
+            .flat_map(|identities| identities.values())
+            .filter_map(type_key)
+            .filter(|(key, _)| !package_types.stable_types.contains_key(key))
+            .collect();
         let nested = checker
             .checked_body(owner)
             .into_iter()
             .chain(checker.checked_declaration(owner))
             .filter(|view| !declaration || view.local.kind == LocalOwnerKind::Declaration)
             .flat_map(|view| view.local.nested.values());
-        let raw = checker
-            .body_checks
-            .iter()
-            .map(|input| input.local())
-            .filter(|local| local.owner == owner && (!declaration || local.kind == LocalOwnerKind::Declaration))
-            .flat_map(|local| local.nested.values());
+        let raw = [LocalOwnerKind::Declaration, LocalOwnerKind::Body]
+            .into_iter()
+            .filter(|kind| !declaration || *kind == LocalOwnerKind::Declaration)
+            .filter_map(|kind| {
+                let index = checker.record_positions.pending.get(&(owner, kind))?;
+                checker.body_checks.get(*index)
+            })
+            .flat_map(|input| input.local().nested.values());
         // Declaration records are restored before the function scope is entered. Mint the current activation's
         // parameter handles from the symbol table's next scope index so stored nested identities bind without
         // running annotation/default checking or creating the scope early.
         let declaration_bindings = parameters
             .iter()
             .map(|parameter| {
-                parameter_handles[&parameter.span]
+                checker
+                    .symbols
+                    .record_parameter(parameter.span, &origin)
                     .cloned()
                     .unwrap_or_else(|| CanonicalSymbolId {
                         namespace: SymbolNamespace::OrdinaryLexical,
@@ -259,55 +297,35 @@ impl Positions {
         for (canonical, stable) in nodes.binding_identities(declaration_bindings.iter().chain(nested).chain(raw))? {
             identities.insert(stable.render_compact(), canonical);
         }
-        let caller = program.declarations.iter().find_map(|declaration| {
-            if declaration.span != owner {
-                return None;
-            }
-            let crate::ast::Declaration::Function(function) = &declaration.node else {
-                return None;
-            };
-            Some(super::super::type_info::CBindingRawCallOwner {
+        let caller = checker.callable_source_function(program, owner).map(|function| {
+            super::super::type_info::CBindingRawCallOwner {
                 name: function.name.clone(),
                 visibility: function.visibility,
                 declaration_span: owner,
-            })
+            }
         });
         Ok(Self {
-            scopes: if declaration {
-                None
-            } else {
-                checker.callable_scope_layouts.get(&owner).cloned()
+            checker,
+            bindings: PositionBindings {
+                origin,
+                scopes: if declaration {
+                    None
+                } else {
+                    checker.callable_scope_layouts.get(&owner).cloned()
+                },
+                nodes,
+                owner,
+                identities,
+                caller,
+                type_identities,
+                package_types,
             },
-            nodes,
-            owner,
-            identities,
-            rust_reads,
-            caller,
-            type_identities,
-            member_keys,
-            origin,
         })
-    }
-
-    /// Retain a checked Rust import's full lexical identity and refuse ambiguous stable keys during rebinding.
-    fn bind_rust_read(canonical: &CanonicalSymbolId, rust_reads: &mut BTreeMap<String, Option<CanonicalSymbolId>>) {
-        if canonical.kind == SemanticSourceTargetKind::RustItem
-            && let Some(stable) = StableDeclarationId::from_canonical(canonical, None, None)
-        {
-            rust_reads
-                .entry(stable.render_compact())
-                .and_modify(|value| {
-                    if value.as_ref() != Some(canonical) {
-                        *value = None;
-                    }
-                })
-                .or_insert_with(|| Some(canonical.clone()));
-        }
     }
 
     /// Bind one fresh local output's lexical identities without publishing it into the checker's pending queue.
     fn for_local(
-        checker: &TypeChecker,
+        checker: &'a TypeChecker,
         program: &Program,
         owner: Span,
         local: &BodyLocal,
@@ -328,17 +346,18 @@ impl Positions {
                     .insert(stable.render_compact(), canonical.clone());
             }
         }
-        let member_owners = local
+        let requested = local
             .references
             .stable_declaration_contexts
             .iter()
             .filter_map(|(site, context)| {
                 let member = local.references.resolved_identities.get(site)?;
                 let key = positions.contextual_identity(member, context).ok()?;
-                (positions.identities.get(&key) != Some(member)).then(|| context.owner.clone())
-            })
-            .collect();
-        imported_members::bind_transitive_owners(checker, &mut positions, member_owners)?;
+                (positions.bound_identity(&key) != Some(member))
+                    .then(|| (context.owner.clone(), member.declaration_name.as_str(), key))
+            });
+        let requested = imported_members::MemberRequests::from_requests(requested);
+        imported_members::bind_transitive_owners(checker, &mut positions, requested)?;
         Ok(positions)
     }
 
@@ -346,7 +365,7 @@ impl Positions {
     /// nodes. Module declarations and parameters retain their ordinary collected identities; only body-local
     /// declarations receive activation-private handles, which are mapped back to their persisted stable identities.
     fn for_decoded_local(
-        checker: &TypeChecker,
+        checker: &'a TypeChecker,
         program: &Program,
         owner: Span,
         nodes: SemanticNodeBindings,
@@ -454,8 +473,8 @@ impl Positions {
         let mut type_names = BTreeMap::new();
         for cell in records.iter().flat_map(|fields| fields.iter()).flatten() {
             let name = cell.as_str();
-            let type_identity = self.type_identities.get(name);
-            if let Some(identity) = self.identities.get(name)
+            let type_identity = self.bound_type(name);
+            if let Some(identity) = self.bound_identity(name)
                 && Some(identity) != type_identity
             {
                 handles.insert(name, target(identity));
@@ -484,7 +503,7 @@ impl Positions {
         for (here, context) in &local.references.stable_declaration_contexts {
             if let Some(member) = local.references.resolved_identities.get(here)
                 && let Ok(key) = self.contextual_identity(member, context)
-                && self.identities.get(key.as_str()) == Some(member)
+                && self.bound_identity(&key) == Some(member)
             {
                 handles.remove(key.as_str());
             }
@@ -514,10 +533,32 @@ impl Positions {
         Some(Sha256::digest(bytes).into())
     }
 
+    /// Choose the established first stable key among the exact admitted lexical and published handles.
+    fn identity_key(&self, canonical: &CanonicalSymbolId) -> Option<String> {
+        let lexical = StableDeclarationId::from_canonical(canonical, None, None).map(|key| key.render_compact());
+        let published = self
+            .checker
+            .declaration_view()
+            .source_identity(canonical)
+            .map(StableDeclarationId::render_compact);
+        let member = self.checker.dependency_member_keys.get(canonical).cloned();
+        self.identities
+            .by_identity
+            .get(canonical)
+            .and_then(|keys| keys.first())
+            .cloned()
+            .into_iter()
+            .chain(lexical)
+            .chain(published)
+            .chain(member)
+            .filter(|key| self.bound_identity(key) == Some(canonical))
+            .min()
+    }
+
     /// Only a checked declaration or an explicitly admitted builtin can become a persistent reference.
     fn identity(&self, canonical: &CanonicalSymbolId) -> Result<String, NodeBindingError> {
-        if let Some((stable, _)) = self.identities.iter().find(|(_, current)| *current == canonical) {
-            return Ok(stable.clone());
+        if let Some(key) = self.identity_key(canonical) {
+            return Ok(key);
         }
         if canonical.origin == incan_semantics_core::SymbolOrigin::Builtin {
             return StableDeclarationId::from_canonical(canonical, None, None)
@@ -535,7 +576,7 @@ impl Positions {
         {
             let key = stable.render_compact();
             if (canonical.kind == SemanticSourceTargetKind::Field && checked_field)
-                || self.rust_reads.get(&key).and_then(Option::as_ref) == Some(canonical)
+                || self.checker.symbols.record_rust_read(&key) == Some(canonical)
             {
                 return Ok(key);
             }
@@ -545,13 +586,14 @@ impl Positions {
 
     /// Resolve a checked expression-type leaf through an admitted source/package identity or one imported Rust type.
     fn type_identity(&self, canonical: &CanonicalSymbolId) -> Result<String, NodeBindingError> {
-        if let Some((stable, _)) = self
-            .identities
-            .iter()
-            .chain(&self.type_identities)
-            .find(|(_, current)| *current == canonical)
-        {
-            return Ok(stable.clone());
+        if let Some(key) = self.identity_key(canonical) {
+            return Ok(key);
+        }
+        if let Some(stable) = StableDeclarationId::from_canonical(canonical, None, None) {
+            let key = stable.render_compact();
+            if self.bound_type(&key) == Some(canonical) {
+                return Ok(key);
+            }
         }
         Err(NodeBindingError::Unsupported("unadmitted expression type identity"))
     }
@@ -573,25 +615,40 @@ impl Positions {
         owner: &CanonicalSymbolId,
         binding_ordinal: u32,
     ) -> Result<String, NodeBindingError> {
-        match self.member_keys.get(member) {
-            Some(key) => Ok(key.clone()),
-            None => stable_member_identity(member, owner, binding_ordinal),
-        }
+        imported_members::published_key(self.checker, member)
+            .map_or_else(|| stable_member_identity(member, owner, binding_ordinal), Ok)
+    }
+
+    /// Resolve a checked local, dependency member, lexical declaration, or published source signature by exact key.
+    fn bound_identity(&self, key: &str) -> Option<&CanonicalSymbolId> {
+        self.identities
+            .by_key
+            .get(key)
+            .or_else(|| self.checker.dependency_members_by_record_key.get(key))
+            .or_else(|| self.checker.symbols.record_declaration(key))
+            .or_else(|| self.checker.record_positions.source.get(key))
+    }
+
+    /// Bind the independently admitted type handle used by an expression record or its physical input witness.
+    fn bound_type(&self, key: &str) -> Option<&CanonicalSymbolId> {
+        self.type_identities
+            .get(key)
+            .or_else(|| self.package_types.stable_types.get(key))
+            .or_else(|| self.checker.record_positions.types.get(key))
+            .or_else(|| self.checker.symbols.record_type(key, &self.origin))
     }
 
     /// Current scope indices and spans are supplied by this activation's binding map, never parsed from a key.
     fn canonical(&self, identity: &str) -> Result<CanonicalSymbolId, NodeBindingError> {
-        self.identities
-            .get(identity)
+        self.bound_identity(identity)
             .cloned()
             .ok_or(NodeBindingError::MissingNode)
     }
 
     /// Rebind one record-carried type identity without admitting it as a callable or value reference.
     fn canonical_type(&self, identity: &str) -> Result<CanonicalSymbolId, NodeBindingError> {
-        self.identities
-            .get(identity)
-            .or_else(|| self.type_identities.get(identity))
+        self.bound_identity(identity)
+            .or_else(|| self.bound_type(identity))
             .cloned()
             .ok_or(NodeBindingError::MissingNode)
     }
@@ -664,64 +721,23 @@ fn persisted_nested_binding(
     Ok((template.kind, name.to_owned()))
 }
 
-/// Collect every active nominal owner that the checker already authenticated independently of one lexical spelling.
-fn admitted_type_identities(
-    checker: &TypeChecker,
-    origin: &incan_semantics_core::SymbolOrigin,
-) -> BTreeMap<String, CanonicalSymbolId> {
-    let mut identities = checker
-        .symbols
-        .all_symbols()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, _)| checker.symbols.identity_of(index))
-        .filter(|canonical| {
-            canonical.scope_discriminant.is_none()
-                && ((&canonical.origin == origin
-                    && matches!(
-                        canonical.kind,
-                        SemanticSourceTargetKind::Model
-                            | SemanticSourceTargetKind::Class
-                            | SemanticSourceTargetKind::Newtype
-                            | SemanticSourceTargetKind::Rusttype
-                            | SemanticSourceTargetKind::Enum
-                            | SemanticSourceTargetKind::TypeAlias
-                            | SemanticSourceTargetKind::Trait
-                    ))
-                    || (canonical.kind == SemanticSourceTargetKind::RustItem
-                        && matches!(canonical.origin, incan_semantics_core::SymbolOrigin::RustCrate(_))))
-        })
-        .filter_map(|canonical| {
-            StableDeclarationId::from_canonical(canonical, None, None)
-                .map(|stable| (stable.render_compact(), canonical.clone()))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let active = checker
-        .type_info
-        .declarations
-        .named_type_identities
-        .values()
-        .chain(checker.type_info.declarations.body_ir_native_type_identities.values())
-        .chain(
-            checker
-                .type_info
-                .expressions
-                .expression_type_identities
-                .values()
-                .flat_map(|identities| identities.values()),
-        )
-        .chain(
-            checker
-                .public_library_type_identities
-                .values()
-                .filter_map(|identity| identity.canonical.as_ref()),
-        );
-    for canonical in active {
-        if let Some(stable) = StableDeclarationId::from_canonical(canonical, None, None) {
-            identities.insert(stable.render_compact(), canonical.clone());
-        }
+/// Keep the reverse stable key of a checked nominal without depending on its lexical alias.
+fn type_key(canonical: &CanonicalSymbolId) -> Option<(String, CanonicalSymbolId)> {
+    let stable = StableDeclarationId::from_canonical(canonical, None, None)?;
+    Some((stable.render_compact(), canonical.clone()))
+}
+
+impl TypeChecker {
+    /// Index the named and native nominal tables at their publication, keeping native keys last.
+    pub(in crate::typechecker) fn index_record_type_keys(&mut self) {
+        let declarations = &self.type_info.declarations;
+        self.record_positions.types = declarations
+            .named_type_identities
+            .values()
+            .chain(declarations.body_ir_native_type_identities.values())
+            .filter_map(type_key)
+            .collect();
     }
-    identities
 }
 
 /// Rebuild a selected owner solely from canonical fields and current position/identity bindings. The independently
@@ -729,7 +745,7 @@ fn admitted_type_identities(
 fn restore(
     checker: &TypeChecker,
     positions: &Positions,
-    program: &Program,
+    current: &mut DiagnosticPositions<'_>,
     owner: Span,
     fields: &[Vec<String>],
 ) -> Result<RestoredOwner, NodeBindingError> {
@@ -768,7 +784,7 @@ fn restore(
         }
         previous = Some(row);
         rebound
-            .field(checker, program, positions, header, row)
+            .field(checker, current, positions, header, row)
             .map_err(|error| {
                 if error == NodeBindingError::MissingNode {
                     NodeBindingError::InvalidField(format!("family={} node={} selector={}", row[0], row[1], row[2]))
@@ -786,14 +802,14 @@ fn restore(
     rebound.finish(&header[3])
 }
 
-/// Rebuild one pending owner and rebind its recorded local diagnostic values to this settlement's writers.
+/// Decode a pending owner through the current positions before mutating settlement state.
 fn restore_pending(
-    checker: &mut TypeChecker,
-    program: &Program,
+    checker: &TypeChecker,
+    current: &mut DiagnosticPositions<'_>,
     positions: &Positions,
     owner: Span,
     fields: &Fields,
-) -> Result<BodyLocal, NodeBindingError> {
+) -> Result<Rebinding, NodeBindingError> {
     let header = fields
         .first()
         .filter(|header| header.len() == 5)
@@ -826,7 +842,7 @@ fn restore_pending(
             continue;
         }
         if row[0] == "diagnostic" {
-            restored.diagnostic(program, positions, row)?;
+            restored.diagnostic(current, positions, row)?;
             continue;
         }
         restore_local(
@@ -847,8 +863,21 @@ fn restore_pending(
     if !pending {
         return Err(NodeBindingError::InvalidField("missing pending status".into()));
     }
+    restored
+        .local
+        .mutation
+        .restore_flow_graphs(&mut restored.local.protocols);
+    function_calls::restore(positions, &mut restored.local)?;
+    Ok(restored)
+}
+
+/// Transfer the validated pending witness and its diagnostics into the current settlement writers.
+fn install_pending(
+    checker: &mut TypeChecker,
+    current: &mut DiagnosticPositions<'_>,
+    restored: Rebinding,
+) -> Result<BodyLocal, NodeBindingError> {
     let mut local = restored.local;
-    let mut current = DiagnosticPositions::new(program, checker.symbols.declaration_origin());
     for (kind, values, slots, writer) in [
         (
             "error",
@@ -869,8 +898,6 @@ fn restore_pending(
             writer.push(diagnostic);
         }
     }
-    local.mutation.restore_flow_graphs(&mut local.protocols);
-    function_calls::restore(positions, &mut local)?;
     checker
         .type_info
         .rust
@@ -900,7 +927,7 @@ impl Rebinding {
     fn field(
         &mut self,
         checker: &TypeChecker,
-        program: &Program,
+        current: &mut DiagnosticPositions<'_>,
         positions: &Positions,
         header: &[String],
         row: &[String],
@@ -928,7 +955,7 @@ impl Rebinding {
             }
             "final-type" => self.final_type(positions, row)?,
             "native-call" if row[1].is_empty() && row[2] == "empty" && row.len() == 4 && row[3] == "true" => {}
-            "diagnostic" => self.diagnostic(program, positions, row)?,
+            "diagnostic" => self.diagnostic(current, positions, row)?,
             _ => restore_local(checker, positions, &mut self.local, &mut self.record_identities, row)?,
         }
         Ok(())
@@ -985,8 +1012,13 @@ impl Rebinding {
     }
 
     /// Retain the legacy diagnostic order independently of canonical field sorting by structural path.
-    fn diagnostic(&mut self, program: &Program, positions: &Positions, row: &[String]) -> Result<(), NodeBindingError> {
-        let value = read_diagnostic(program, positions, row)?;
+    fn diagnostic(
+        &mut self,
+        current: &mut DiagnosticPositions<'_>,
+        positions: &Positions,
+        row: &[String],
+    ) -> Result<(), NodeBindingError> {
+        let value = read_diagnostic(current, positions, row)?;
         let map = match row[2].split_once(':').map(|(kind, _)| kind) {
             Some("error") => &mut self.diagnostics,
             Some("warning") => &mut self.warnings,
@@ -1104,21 +1136,15 @@ fn restore_identity_context(
     let name = next(values)?;
     let canonical = match positions.canonical(&identity) {
         Ok(member) => member,
-        Err(error)
-            if matches!(owner.origin, incan_semantics_core::SymbolOrigin::Package { .. })
-                || (matches!(owner.origin, incan_semantics_core::SymbolOrigin::Module(_))
-                    && owner.origin != positions.origin) =>
-        {
-            // A package or sibling-module declaration uses its own anchor. Only a checked generated member belongs at
-            // the owner; any other member this restore cannot bind is checked afresh, never minted at the owner's span.
+        Err(error) => {
+            // Generated members share the nominal's anchor. An authored member missing from this activation
+            // requires fresh checking, so accept nominal anchoring only with checked generation evidence.
             let generated = owner.generated_member(name, kind.clone());
             if local.calls.compiler_generated_member_identities.get(&generated) != Some(&owner) {
                 return Err(error);
             }
             generated
         }
-        // A member of this module with no position is its owner's generated member; the checks below verify it.
-        Err(_) => owner.generated_member(name, kind.clone()),
     };
     if canonical.declaration_name != name
         || canonical.kind != kind
@@ -1162,7 +1188,7 @@ fn restored_identity(
     positions.canonical(identity).or_else(|error| {
         record_identities
             .get(identity)
-            .or_else(|| positions.rust_reads.get(identity).and_then(Option::as_ref))
+            .or_else(|| positions.checker.symbols.record_rust_read(identity))
             .cloned()
             .ok_or(error)
     })

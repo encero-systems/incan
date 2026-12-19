@@ -37,27 +37,6 @@ use crate::typechecker::helpers::{collection_type_id, decimal_shape, is_str_like
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_lang::lang::types::numerics::{self, NumericFamily, NumericTypeId};
 
-/// Check whether a resolved type is a runtime `List[T]` with one element slot.
-fn is_runtime_list(ty: &ResolvedType) -> bool {
-    matches!(
-        ty,
-        ResolvedType::Generic(name, args)
-            if collection_type_id(name.as_str()) == Some(CollectionTypeId::List) && args.len() == 1
-    )
-}
-
-/// Return the element type for a runtime `List[T]`, if known.
-fn runtime_list_elem_type(ty: &ResolvedType) -> Option<&ResolvedType> {
-    match ty {
-        ResolvedType::Generic(name, args)
-            if collection_type_id(name.as_str()) == Some(CollectionTypeId::List) && args.len() == 1 =>
-        {
-            args.first()
-        }
-        _ => None,
-    }
-}
-
 /// Whether an expression is an empty list literal, looking through parentheses.
 fn is_empty_list_literal(expr: &Expr) -> bool {
     match expr {

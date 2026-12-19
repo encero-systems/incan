@@ -6,6 +6,77 @@ use super::{
     PartialProjectionInfo, QualifiedTypeReferenceInfo, ResolvedType, Span, Visibility,
 };
 
+type AdopterLocation = (
+    Option<incan_semantics_core::ScopeDiscriminant>,
+    incan_semantics_core::HirSourceSpan,
+);
+
+/// Exact checked adopter/default lookups built when the nominal scope is published.
+#[derive(Clone, Debug, Default)]
+pub(super) struct AdoptedDefaults {
+    slots: HashMap<CanonicalSymbolId, HashMap<String, Option<CanonicalSymbolId>>>,
+    locations: HashMap<incan_semantics_core::SymbolOrigin, HashMap<AdopterLocation, Option<CanonicalSymbolId>>>,
+}
+
+impl AdoptedDefaults {
+    /// Index only named adopter rows and preserve conflicting defaults as explicit refusals for a member.
+    pub(super) fn from_checked(
+        adoptions: &HashMap<String, Vec<BodyIrCheckedTraitAdoption>>,
+        types: &BTreeMap<String, CanonicalSymbolId>,
+        defaults: &HashSet<CanonicalSymbolId>,
+    ) -> Self {
+        let mut index = Self::default();
+        for (name, adoptions) in adoptions {
+            let Some(owner) = types.get(name) else { continue };
+            let location = (owner.scope_discriminant, owner.declaration_span);
+            Self::retain_unique(
+                index.locations.entry(owner.origin.clone()).or_default().entry(location),
+                owner,
+            );
+            let slots = index.slots.entry(owner.clone()).or_default();
+            for method in adoptions.iter().filter_map(|row| row.methods.as_ref()).flatten() {
+                if defaults.contains(method) {
+                    Self::retain_unique(slots.entry(method.declaration_name.clone()), method);
+                }
+            }
+        }
+        index
+    }
+
+    /// Keep a unique declaration for one key. Once a key conflicts, later repetitions cannot choose a winner.
+    fn retain_unique<K>(
+        slot: std::collections::hash_map::Entry<'_, K, Option<CanonicalSymbolId>>,
+        identity: &CanonicalSymbolId,
+    ) {
+        use std::collections::hash_map::Entry;
+        match slot {
+            Entry::Vacant(slot) => {
+                slot.insert(Some(identity.clone()));
+            }
+            Entry::Occupied(mut slot) if slot.get().as_ref() != Some(identity) => {
+                slot.insert(None);
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+
+    /// A compiler-generated owner wins over the positional fallback. Both select the exact member name within the
+    /// checked adopter, and ambiguity in a positional owner or member cannot supply a lowering target.
+    pub(super) fn resolve(
+        &self,
+        generated_owner: Option<&CanonicalSymbolId>,
+        selected: &CanonicalSymbolId,
+    ) -> Option<&CanonicalSymbolId> {
+        let owner = generated_owner.or_else(|| {
+            self.locations
+                .get(&selected.origin)?
+                .get(&(selected.scope_discriminant, selected.declaration_span))?
+                .as_ref()
+        })?;
+        self.slots.get(owner)?.get(&selected.declaration_name)?.as_ref()
+    }
+}
+
 /// Declaration-level binding rewrites and visibility facts consumed by lowering.
 #[derive(Debug, Default, Clone)]
 pub struct DeclarationArtifacts {
@@ -30,6 +101,8 @@ pub struct DeclarationArtifacts {
     /// Body IR-only canonical trait adoptions, retaining marker protocols and ordered checked arguments.
     /// Legacy conformance, derive selection, and method tables never consume this snapshot.
     pub body_ir_trait_adoptions: HashMap<String, Vec<BodyIrCheckedTraitAdoption>>,
+    /// Canonical adopted-default lookup retained for receiver-free lowering.
+    pub(super) adopted_defaults: AdoptedDefaults,
     /// Rust trait method slots a class fills with its own methods. The native compiler checks each implementation.
     pub native_trait_implementations: Vec<incan_semantics_core::body_ir::TraitImplementation>,
     /// Checked bodies that fill implicit standard slots, including demand-selected stored-value defaults.

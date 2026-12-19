@@ -1,39 +1,49 @@
 model Op:
+    """Store a callable in a model field."""
     step: Callable[(int) -> int]
 
 
 class Acc:
+    """Supply receiver state for both immediate and returned closures."""
     pub base: int
 
     pub def run(self, f: Callable[(int) -> int]) -> int:
+        """Pass receiver state through a callable parameter."""
         return f(self.base)
 
     pub def adder(self) -> Callable[(int) -> int]:
+        """Return a closure that keeps a local copy of the receiver's base."""
         base = self.base
         return (x) => x + base
 
     pub def scaled(self) -> int:
+        """Call a locally stored closure that captures the receiver."""
         g: Callable[(int) -> int] = (x) => x * self.base
         return g(2)
 
 
 def apply(f: Callable[(int) -> int], x: int) -> int:
+    """Invoke a first-class function through its callable signature."""
     return f(x)
 
 
 def twice(f: Callable[(int) -> int], x: int) -> int:
+    """Reuse the same callable for two successive applications."""
     return f(f(x))
 
 
 def make_adder(n: int) -> Callable[(int) -> int]:
+    """Return a callable that keeps the offset beyond the creating frame."""
     return (x) => x + n
 
 
 def double(x: int) -> int:
+    """Supply a plain function with the same signature as the closures."""
     return x * 2
 
 
 def size_of() -> Callable[(list[int]) -> int]:
+    """Infer the closure parameter from the list input in the return signature."""
     return (xs) => len(xs)
 
 
@@ -60,6 +70,7 @@ def extracted_replacement(value: str | Callable[(int) -> int]) -> Callable[(int)
 
 
 def main() -> None:
+    """Exercise callable storage, capture, and narrowing across several contexts."""
     n = 5
     g: Callable[(int) -> int] = (x) => x + n
     println(g(1))

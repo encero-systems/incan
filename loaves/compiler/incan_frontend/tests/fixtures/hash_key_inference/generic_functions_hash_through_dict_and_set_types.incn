@@ -1,4 +1,5 @@
 def count[T](items: list[T]) -> dict[T, int]:
+    """Infer hash requirements from an indexed dictionary write."""
     mut counts: dict[T, int] = {}
     for item in items:
         counts[item] = 1
@@ -6,6 +7,7 @@ def count[T](items: list[T]) -> dict[T, int]:
 
 
 def distinct[T](items: list[T]) -> int:
+    """Infer hash requirements from inserting into a set."""
     mut seen = set()
     for item in items:
         seen.add(item)
@@ -13,6 +15,7 @@ def distinct[T](items: list[T]) -> int:
 
 
 def keyed[T](items: list[T]) -> int:
+    """Infer hash requirements from the dictionary insertion method."""
     mut table = {}
     for item in items:
         table.insert(item, 1)
@@ -20,25 +23,31 @@ def keyed[T](items: list[T]) -> int:
 
 
 def relay[U](items: list[U]) -> int:
+    """Forward the dictionary key requirement through a generic call."""
     return len(count(items))
 
 
 class Index[K, V]:
+    """Carry a hash-constrained key through a generic class field."""
     pub entries: dict[K, V]
 
     pub def put(mut self, key: K, value: V) -> None:
+        """Require hash support for the receiver's dictionary key."""
         self.entries[key] = value
 
     pub def size(self) -> int:
+        """Read the dictionary length through the generic receiver."""
         return len(self.entries)
 
 
 def fill[K, V](mut index: Index[K, V], key: K, value: V) -> int:
+    """Forward the key requirement through a generic mutable receiver."""
     index.put(key, value)
     return index.size()
 
 
 def main() -> None:
+    """Exercise inferred key requirements across functions and methods."""
     counts = count(["a", "b", "a"])
     last = counts["a"]
     println(f"{len(counts)} {last}")

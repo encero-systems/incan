@@ -164,24 +164,9 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
     target.stored_callable_places.extend(stored_callable_places);
     target.stored_callable_producers.extend(stored_callable_producers);
     target
-        .stored_callable_evidence
-        .returns
-        .extend(stored_callable_evidence.returns);
-    target
-        .stored_callable_evidence
-        .return_invocations
-        .extend(stored_callable_evidence.return_invocations);
-    target
         .stored_callable_result_bindings
         .extend(stored_callable_result_bindings);
-    target
-        .stored_callable_evidence
-        .calls
-        .extend(stored_callable_evidence.calls);
-    target
-        .stored_callable_evidence
-        .supplies
-        .extend(stored_callable_evidence.supplies);
+    target.stored_callable_evidence.append(stored_callable_evidence);
     target
         .body_ir_stored_callable_fields
         .extend(body_ir_stored_callable_fields);

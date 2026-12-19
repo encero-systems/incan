@@ -229,9 +229,10 @@ impl TypeChecker {
     /// selected value.
     pub(in crate::typechecker) fn reuse_graph_body_record(
         &mut self,
-        program: &Program,
+        current: &mut DiagnosticPositions<'_>,
         owner: Span,
     ) -> Result<bool, NodeBindingError> {
+        let program = current.program();
         if self.graph_body_records.ranked_owner().is_some() {
             let Ok(header) = SemanticNodeBindings::declaration(self, program, owner) else {
                 return Ok(false);
@@ -260,7 +261,7 @@ impl TypeChecker {
                 "final callable scope allocation is missing".into(),
             ));
         }
-        let restored = restore(self, &positions, program, owner, &final_fields)?;
+        let restored = restore(self, &positions, current, owner, &final_fields)?;
         if restored.binding.is_some() || !restored.defaults.is_empty() {
             return Err(NodeBindingError::InvalidField(
                 "body record carried declaration output".into(),
@@ -287,8 +288,8 @@ impl TypeChecker {
                 frame.coordinates.clone(),
             ))
         });
-        let mut diagnostic_positions = DiagnosticPositions::new(program, self.symbols.declaration_origin());
-        self.reuse_checked_body(Arc::new(restored.view), &mut diagnostic_positions)
+        let layout = positions.bindings.scopes;
+        self.reuse_checked_body(Arc::new(restored.view), current)
             .map_err(|_| NodeBindingError::ChangedBody)?;
         self.type_info.rust.checked_layouts.extend(restored.rust_layouts);
         match restored.ownership {
@@ -312,7 +313,7 @@ impl TypeChecker {
             .extend(restored.final_types.bindings);
         self.selected_local_records.insert(owner, local_fields);
         self.selected_final_records.insert(owner, final_fields);
-        if let Some(layout) = positions.scopes {
+        if let Some(layout) = layout {
             layout.install(&mut self.symbols);
             self.callable_scope_layouts.insert(owner, layout);
         }

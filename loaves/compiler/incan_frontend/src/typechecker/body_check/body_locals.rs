@@ -6,6 +6,51 @@ use super::{
     append_calls, append_local_expressions, append_protocols, append_references, append_rust, append_traits,
 };
 
+use crate::typechecker::type_info::{CAbiInteropArtifacts, CallArtifacts, RustInteropArtifacts, TraitArtifacts};
+
+/// Artifact families with declaration inputs temporarily lent to checked body scopes.
+struct SharedInputTables<'a> {
+    calls: &'a mut CallArtifacts,
+    c_abi: &'a mut CAbiInteropArtifacts,
+    rust: &'a mut RustInteropArtifacts,
+    traits: &'a mut TraitArtifacts,
+}
+
+impl SharedInputTables<'_> {
+    /// Transfer the exact shared leaf groups as a move, so installing and restoring a local agree on ownership.
+    fn move_into(self, destination: Self) {
+        destination.c_abi.enum_values = std::mem::take(&mut self.c_abi.enum_values);
+        destination.c_abi.bindings = std::mem::take(&mut self.c_abi.bindings);
+        destination.c_abi.verified_bindings = std::mem::take(&mut self.c_abi.verified_bindings);
+        destination.calls.compiler_generated_member_identities =
+            std::mem::take(&mut self.calls.compiler_generated_member_identities);
+        destination.calls.closure_holding_params = std::mem::take(&mut self.calls.closure_holding_params);
+        destination.calls.closure_returning_callables = std::mem::take(&mut self.calls.closure_returning_callables);
+        destination.calls.error_message_display_types = std::mem::take(&mut self.calls.error_message_display_types);
+        destination.rust.storage_types = std::mem::take(&mut self.rust.storage_types);
+        destination.rust.owner_parameters = std::mem::take(&mut self.rust.owner_parameters);
+        destination.rust.checked_layouts = std::mem::take(&mut self.rust.checked_layouts);
+        destination.rust.checked_enums = std::mem::take(&mut self.rust.checked_enums);
+        destination.rust.declared_conversions = std::mem::take(&mut self.rust.declared_conversions);
+        destination.rust.validated_rusttype_edges = std::mem::take(&mut self.rust.validated_rusttype_edges);
+        destination.rust.rusttype_canonical_paths = std::mem::take(&mut self.rust.rusttype_canonical_paths);
+        destination.rust.item_public_paths = std::mem::take(&mut self.rust.item_public_paths);
+        destination.rust.trait_imports = std::mem::take(&mut self.rust.trait_imports);
+        destination.rust.rusttype_forwarded_trait_adoptions =
+            std::mem::take(&mut self.rust.rusttype_forwarded_trait_adoptions);
+        destination.rust.native_callable_parameters = std::mem::take(&mut self.rust.native_callable_parameters);
+        destination.rust.function_param_type_displays = std::mem::take(&mut self.rust.function_param_type_displays);
+        destination.rust.type_aliases = std::mem::take(&mut self.rust.type_aliases);
+        destination.traits.direct_supertraits = std::mem::take(&mut self.traits.direct_supertraits);
+        destination.traits.type_params = std::mem::take(&mut self.traits.type_params);
+        destination.traits.method_identities = std::mem::take(&mut self.traits.method_identities);
+        destination.traits.default_method_identities = std::mem::take(&mut self.traits.default_method_identities);
+        destination.traits.standard_method_identities = std::mem::take(&mut self.traits.standard_method_identities);
+        destination.traits.adoption_type_args = std::mem::take(&mut self.traits.adoption_type_args);
+        destination.traits.body_ir_adoption_type_args = std::mem::take(&mut self.traits.body_ir_adoption_type_args);
+    }
+}
+
 impl BodyLocal {
     /// Detach only body-owned artifact families and pending decisions; declaration, imported metadata and signature
     /// inputs are moved back into the active writer by the scope before any semantic operation runs. The exhaustive
@@ -72,73 +117,29 @@ impl BodyLocal {
     /// Keep declaration and interprocedural inputs in the active compatibility writer; local checking never
     /// receives an empty replacement for a known signature or declaration-time native facts.
     pub(super) fn install_shared_inputs(&mut self, checker: &mut TypeChecker) {
-        checker.type_info.c_abi.enum_values = std::mem::take(&mut self.c_abi.enum_values);
-        checker.type_info.c_abi.bindings = std::mem::take(&mut self.c_abi.bindings);
-        checker.type_info.c_abi.verified_bindings = std::mem::take(&mut self.c_abi.verified_bindings);
-        checker.type_info.calls.compiler_generated_member_identities =
-            std::mem::take(&mut self.calls.compiler_generated_member_identities);
-        checker.type_info.calls.closure_holding_params = std::mem::take(&mut self.calls.closure_holding_params);
-        checker.type_info.calls.closure_returning_callables =
-            std::mem::take(&mut self.calls.closure_returning_callables);
-        checker.type_info.calls.error_message_display_types =
-            std::mem::take(&mut self.calls.error_message_display_types);
-        checker.type_info.rust.storage_types = std::mem::take(&mut self.rust.storage_types);
-        checker.type_info.rust.owner_parameters = std::mem::take(&mut self.rust.owner_parameters);
-        checker.type_info.rust.checked_layouts = std::mem::take(&mut self.rust.checked_layouts);
-        checker.type_info.rust.checked_enums = std::mem::take(&mut self.rust.checked_enums);
-        checker.type_info.rust.declared_conversions = std::mem::take(&mut self.rust.declared_conversions);
-        checker.type_info.rust.validated_rusttype_edges = std::mem::take(&mut self.rust.validated_rusttype_edges);
-        checker.type_info.rust.rusttype_canonical_paths = std::mem::take(&mut self.rust.rusttype_canonical_paths);
-        checker.type_info.rust.item_public_paths = std::mem::take(&mut self.rust.item_public_paths);
-        checker.type_info.rust.trait_imports = std::mem::take(&mut self.rust.trait_imports);
-        checker.type_info.rust.rusttype_forwarded_trait_adoptions =
-            std::mem::take(&mut self.rust.rusttype_forwarded_trait_adoptions);
-        checker.type_info.rust.native_callable_parameters = std::mem::take(&mut self.rust.native_callable_parameters);
-        checker.type_info.rust.function_param_type_displays =
-            std::mem::take(&mut self.rust.function_param_type_displays);
-        checker.type_info.rust.type_aliases = std::mem::take(&mut self.rust.type_aliases);
-        checker.type_info.traits.direct_supertraits = std::mem::take(&mut self.traits.direct_supertraits);
-        checker.type_info.traits.type_params = std::mem::take(&mut self.traits.type_params);
-        checker.type_info.traits.method_identities = std::mem::take(&mut self.traits.method_identities);
-        checker.type_info.traits.default_method_identities = std::mem::take(&mut self.traits.default_method_identities);
-        checker.type_info.traits.standard_method_identities =
-            std::mem::take(&mut self.traits.standard_method_identities);
-        checker.type_info.traits.adoption_type_args = std::mem::take(&mut self.traits.adoption_type_args);
-        checker.type_info.traits.body_ir_adoption_type_args =
-            std::mem::take(&mut self.traits.body_ir_adoption_type_args);
+        let source = self.shared_input_tables();
+        let target = &mut checker.type_info;
+        source.move_into(SharedInputTables {
+            calls: &mut target.calls,
+            c_abi: &mut target.c_abi,
+            rust: &mut target.rust,
+            traits: &mut target.traits,
+        });
     }
 
     /// Return shared inputs, including newly observed requirements, to their original authority before joining locals.
     pub(super) fn restore_shared_inputs(&mut self, enclosing: &mut Self) {
-        enclosing.c_abi.enum_values = std::mem::take(&mut self.c_abi.enum_values);
-        enclosing.c_abi.bindings = std::mem::take(&mut self.c_abi.bindings);
-        enclosing.c_abi.verified_bindings = std::mem::take(&mut self.c_abi.verified_bindings);
-        enclosing.calls.compiler_generated_member_identities =
-            std::mem::take(&mut self.calls.compiler_generated_member_identities);
-        enclosing.calls.closure_holding_params = std::mem::take(&mut self.calls.closure_holding_params);
-        enclosing.calls.closure_returning_callables = std::mem::take(&mut self.calls.closure_returning_callables);
-        enclosing.calls.error_message_display_types = std::mem::take(&mut self.calls.error_message_display_types);
-        enclosing.rust.storage_types = std::mem::take(&mut self.rust.storage_types);
-        enclosing.rust.owner_parameters = std::mem::take(&mut self.rust.owner_parameters);
-        enclosing.rust.checked_layouts = std::mem::take(&mut self.rust.checked_layouts);
-        enclosing.rust.checked_enums = std::mem::take(&mut self.rust.checked_enums);
-        enclosing.rust.declared_conversions = std::mem::take(&mut self.rust.declared_conversions);
-        enclosing.rust.validated_rusttype_edges = std::mem::take(&mut self.rust.validated_rusttype_edges);
-        enclosing.rust.rusttype_canonical_paths = std::mem::take(&mut self.rust.rusttype_canonical_paths);
-        enclosing.rust.item_public_paths = std::mem::take(&mut self.rust.item_public_paths);
-        enclosing.rust.trait_imports = std::mem::take(&mut self.rust.trait_imports);
-        enclosing.rust.rusttype_forwarded_trait_adoptions =
-            std::mem::take(&mut self.rust.rusttype_forwarded_trait_adoptions);
-        enclosing.rust.native_callable_parameters = std::mem::take(&mut self.rust.native_callable_parameters);
-        enclosing.rust.function_param_type_displays = std::mem::take(&mut self.rust.function_param_type_displays);
-        enclosing.rust.type_aliases = std::mem::take(&mut self.rust.type_aliases);
-        enclosing.traits.direct_supertraits = std::mem::take(&mut self.traits.direct_supertraits);
-        enclosing.traits.type_params = std::mem::take(&mut self.traits.type_params);
-        enclosing.traits.method_identities = std::mem::take(&mut self.traits.method_identities);
-        enclosing.traits.default_method_identities = std::mem::take(&mut self.traits.default_method_identities);
-        enclosing.traits.standard_method_identities = std::mem::take(&mut self.traits.standard_method_identities);
-        enclosing.traits.adoption_type_args = std::mem::take(&mut self.traits.adoption_type_args);
-        enclosing.traits.body_ir_adoption_type_args = std::mem::take(&mut self.traits.body_ir_adoption_type_args);
+        self.shared_input_tables().move_into(enclosing.shared_input_tables());
+    }
+
+    /// Borrow the active body's artifact owners for the shared input transfer.
+    fn shared_input_tables(&mut self) -> SharedInputTables<'_> {
+        SharedInputTables {
+            calls: &mut self.calls,
+            c_abi: &mut self.c_abi,
+            rust: &mut self.rust,
+            traits: &mut self.traits,
+        }
     }
 
     /// Append one checked body's facts exactly once. Relocate only the local open-value indices; every map value and

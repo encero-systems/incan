@@ -21,18 +21,45 @@ fn checker_with_an_untyped_expression() -> TypeChecker {
     checker
 }
 
-/// The check reports a missing expression type once with its stable diagnostic.
+/// The guard reports disjoint innermost expressions in source order without merging distinct expansions.
 #[test]
 fn an_untyped_expression_of_an_accepted_module_is_refused_once() {
-    let mut checker = checker_with_an_untyped_expression();
-    checker.refuse_untyped_values();
+    use super::{AssignmentCause, retain_longest_causes};
+
+    let only_unknown = Span::new(8, 11);
+    let mut causes = [None; 2];
+    for (end, excluded) in [(20, None), (21, Some(only_unknown)), (22, Some(only_unknown))] {
+        retain_longest_causes(
+            &mut causes,
+            AssignmentCause {
+                span: Span::new(0, end),
+                only_unknown: excluded,
+            },
+        );
+    }
     assert_eq!(
-        checker.errors.len(),
-        1,
-        "one refusal, at the untyped expression: {:?}",
-        checker.errors
+        causes.map(|cause| cause.map(|cause| cause.span.end)),
+        [Some(22), Some(20)]
     );
-    let error = &checker.errors[0];
+
+    let mut checker = checker_with_an_untyped_expression();
+    let expressions = &mut checker.type_info.expressions.expr_types;
+    for span in [
+        Span::new(9, 15),
+        Span::new(10, 15),
+        Span::new(11, 16),
+        Span::new(9, 15).with_expansion(Some([1; 32])),
+    ] {
+        expressions.insert(span, ResolvedType::Unknown);
+    }
+    checker.refuse_untyped_values();
+    let ranges: Vec<_> = checker
+        .errors
+        .iter()
+        .map(|error| (error.span.start, error.span.end))
+        .collect();
+    assert_eq!(ranges, [(9, 15), (10, 14), (11, 16)]);
+    let error = &checker.errors[1];
     assert_eq!((error.span.start, error.span.end), (10, 14));
     assert_eq!(
         error.message,

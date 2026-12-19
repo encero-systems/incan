@@ -176,7 +176,7 @@ impl SymbolTable {
         let id = self.symbols.len();
         self.symbols.push(symbol);
         if let Some(identity) = identity {
-            self.identities.insert(id, identity);
+            self.set_identity(id, Some(identity));
         }
         self.dependency_interface_symbol_ids.insert(id);
     }
@@ -256,7 +256,7 @@ impl SymbolTable {
     /// keep their own span-keyed identities on `FunctionBindingInfo`.
     pub fn clear_identity(&mut self, id: SymbolId) {
         self.invalidate_nominal_symbol(id);
-        self.identities.remove(&id);
+        self.set_identity(id, None);
     }
 
     /// Attach a later-proven import-resolution identity to the import binding it proves.
@@ -272,7 +272,7 @@ impl SymbolTable {
         };
         if self.import_bindings.contains(&id) && !self.identities.contains_key(&id) {
             self.invalidate_nominal_symbol(id);
-            self.identities.insert(id, identity.clone());
+            self.set_identity(id, Some(identity.clone()));
         }
     }
 
@@ -371,7 +371,7 @@ impl SymbolTable {
             BindingIdentity::Target(identity) => identity,
         };
         if let Some(identity) = identity {
-            self.identities.insert(id, identity);
+            self.set_identity(id, Some(identity));
         }
         if is_import {
             self.import_bindings.insert(id);

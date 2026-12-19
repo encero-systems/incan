@@ -344,7 +344,7 @@ pub(super) fn relocate(
         return None;
     }
     let mut layout = Placement::new(positions, coordinates)?;
-    let current = positions.identities.get(&positions.nodes.owner().render_compact())?;
+    let current = positions.bound_identity(&positions.nodes.owner().render_compact())?;
     let previous = body.canonical.as_mut()?;
     if previous.kind != SemanticSourceTargetKind::Function {
         return None;

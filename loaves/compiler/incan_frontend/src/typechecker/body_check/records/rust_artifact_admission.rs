@@ -1,8 +1,8 @@
 //! Structural admission for Rust interop artifacts and scalar callable native dependencies.
 
 use super::{
-    Fields, NodeBindingError, Positions, Program, Span, TypeChecker, native_types, next, parameter_fields, read_number,
-    read_parameters, read_type, type_fields,
+    Fields, NodeBindingError, Positions, Program, Span, TypeChecker, native_types, next, parameter_fields, read_bool,
+    read_number, read_parameters, read_type, type_fields,
 };
 use crate::typechecker::type_info::{RustCheckedCall, RustCheckedSignature, RustIterationHooks};
 use std::collections::{BTreeMap, HashMap};
@@ -280,13 +280,4 @@ fn read_string_list(values: &mut std::slice::Iter<'_, String>) -> Result<Vec<Str
         return Err(NodeBindingError::MissingNode);
     }
     (0..count).map(|_| Ok(next(values)?.to_owned())).collect()
-}
-
-/// Decode a canonical lowercase boolean.
-fn read_bool(values: &mut std::slice::Iter<'_, String>) -> Result<bool, NodeBindingError> {
-    match next(values)? {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(NodeBindingError::MissingNode),
-    }
 }

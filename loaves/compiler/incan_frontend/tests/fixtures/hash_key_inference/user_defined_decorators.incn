@@ -4,20 +4,24 @@ static decorations: int = 0
 
 
 def parse(value: int) -> int:
+    """Supply the integer-returning replacement for the decorated function."""
     return value
 
 
 def as_int(func: Callable[(int) -> str]) -> Callable[(int) -> int]:
+    """Replace a text-returning callable and expose decorator initialization."""
     println("decorating label")
     return parse
 
 
 @as_int
 def label(value: int) -> str:
+    """Retain the original text signature before applying the replacement."""
     return "value"
 
 
 def run(value: int) -> int:
+    """Use the decorator's checked replacement as an integer-returning callable."""
     return label(value)
 
 

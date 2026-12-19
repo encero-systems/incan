@@ -7,6 +7,7 @@
 //! the current revision live only in [`DiagnosticPositions`], which reads the checked syntax when a value is
 //! captured or rendered and never re-enters the checker.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt::Display;
 
@@ -17,6 +18,9 @@ use crate::ast::{Declaration, MethodDecl, Program, Span, Spanned, Statement};
 use crate::diagnostics::{CompileError, DiagnosticRanges, DiagnosticRecipe, ErrorKind};
 use crate::numeric_conversions::recorded_length;
 use incan_semantics_core::SymbolOrigin;
+
+mod ranges;
+use ranges::{CrossOwnerAnchors, DiagnosticOwnerRanges, OwnerCandidates};
 
 /// A stored diagnostic: the catalog recipe it was built from, without coordinates, and one anchor per source range
 /// it carries. The recipe keeps the stable code selection, so the catalog code is a function of the stored value.
@@ -131,6 +135,8 @@ pub(crate) struct DiagnosticPositions<'program> {
     owners: Vec<OwnerKey>,
     owner_index: BTreeMap<OwnerKey, usize>,
     syntax: BTreeMap<usize, OwnerSyntax>,
+    owner_ranges: OnceCell<DiagnosticOwnerRanges>,
+    cross_owner_anchors: Option<CrossOwnerAnchors>,
     origin: SymbolOrigin,
     /// Values stored since this binding was created.
     stored: usize,
@@ -187,11 +193,18 @@ impl<'program> DiagnosticPositions<'program> {
             owners,
             owner_index,
             syntax: BTreeMap::new(),
+            owner_ranges: OnceCell::new(),
+            cross_owner_anchors: None,
             origin,
             stored: 0,
             detached: 0,
             within: 0,
         }
+    }
+
+    /// Borrow the parsed revision shared by structural position and diagnostic queries.
+    pub(in crate::typechecker) fn program(&self) -> &'program Program {
+        self.program
     }
 
     /// Values stored and the anchors that needed node-relative offsets or kept coordinates, since this binding began.
@@ -278,13 +291,17 @@ impl<'program> DiagnosticPositions<'program> {
         if span == Span::default() {
             return Ok(SourceAnchor::Unlocated);
         }
-        let candidates = self.candidates(span);
-        for &index in &candidates {
-            if let Some(path) = self.owner_syntax(index)?.by_span.get(&span).cloned() {
-                return Ok(SourceAnchor::Node(self.node(index, path)?));
-            }
+        let candidates = self
+            .owner_ranges
+            .get_or_init(|| DiagnosticOwnerRanges::new(self.program.declarations.iter().map(|decl| decl.span)))
+            .candidates(span);
+        if let Some((index, path)) = self.exact_anchor(&candidates, span)? {
+            return Ok(SourceAnchor::Node(self.node(index, path)?));
         }
-        for &index in &candidates {
+        let cross_owner = self
+            .cross_owner_anchors
+            .get_or_insert_with(|| CrossOwnerAnchors::new(&self.syntax));
+        if let Some(index) = cross_owner.boundary_owner(candidates.enclosing(), span) {
             let syntax = self.owner_syntax(index)?;
             let start = boundary(syntax, span.start, span.expansion);
             let end = boundary(syntax, span.end, span.expansion);
@@ -296,7 +313,7 @@ impl<'program> DiagnosticPositions<'program> {
                 });
             }
         }
-        for &index in &candidates {
+        for index in candidates.ordered() {
             let enclosing = self
                 .owner_syntax(index)?
                 .by_path
@@ -321,17 +338,29 @@ impl<'program> DiagnosticPositions<'program> {
         Ok(SourceAnchor::Detached(span))
     }
 
-    /// Declarations whose range contains `span`, followed by every other declaration in source order.
-    fn candidates(&self, span: Span) -> Vec<usize> {
-        let declarations = &self.program.declarations;
-        let contains = |declaration: &Spanned<Declaration>| {
-            declaration.span.start <= span.start && span.end <= declaration.span.end
-        };
-        let mut candidates = (0..declarations.len())
-            .filter(|index| contains(&declarations[*index]))
-            .collect::<Vec<_>>();
-        candidates.extend((0..declarations.len()).filter(|index| !contains(&declarations[*index])));
-        candidates
+    /// Select an exact range in an enclosing declaration first. Outside ranges can occur on expanded syntax, so
+    /// retain source order for that demand and materialize an unrelated owner only when its range must be checked.
+    fn exact_anchor(
+        &mut self,
+        candidates: &OwnerCandidates,
+        span: Span,
+    ) -> Result<Option<(usize, String)>, AnchorFault> {
+        if let Some(directory) = &self.cross_owner_anchors {
+            let Some(index) = directory.exact_owner(candidates.enclosing(), span) else {
+                return Ok(None);
+            };
+            return Ok(self
+                .owner_syntax(index)?
+                .by_span
+                .get(&span)
+                .map(|path| (index, path.clone())));
+        }
+        for index in candidates.ordered() {
+            if let Some(path) = self.owner_syntax(index)?.by_span.get(&span) {
+                return Ok(Some((index, path.clone())));
+            }
+        }
+        Ok(None)
     }
 
     /// Name a node of one owner with that owner's current root.

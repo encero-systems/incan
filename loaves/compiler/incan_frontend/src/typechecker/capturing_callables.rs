@@ -588,17 +588,6 @@ impl TypeChecker {
         }
     }
 
-    /// Return whether `base.variant` names a variant of an enum, which `Wrap.Held(...)` constructs.
-    fn names_enum_variant(&self, base: &Spanned<Expr>, variant: &str) -> bool {
-        match &base.node {
-            Expr::Ident(name) => self.lookup_symbol(name).is_some_and(|symbol| match &symbol.kind {
-                SymbolKind::Type(TypeInfo::Enum(info)) => info.variants.iter().any(|known| known == variant),
-                _ => false,
-            }),
-            _ => false,
-        }
-    }
-
     /// Check the arguments of a call of a function or method, `identity`, declared in the project or in a library,
     /// against its declared parameters `params`: an argument for a function-typed parameter that is a capturing
     /// callable is accepted when the parameter holds any callable of its type, and refused otherwise. A local bound

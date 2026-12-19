@@ -181,23 +181,7 @@ impl TypeChecker {
             }
         }
         self.record_standard_trait_metadata_for_lowering();
-        for (qualified_trait_name, info) in &self.dependency_module_traits {
-            if qualified_trait_name.starts_with("pub::") {
-                self.type_info
-                    .traits
-                    .direct_supertraits
-                    .insert(qualified_trait_name.clone(), info.supertraits.clone());
-                self.type_info
-                    .traits
-                    .type_params
-                    .insert(qualified_trait_name.clone(), info.type_params.clone());
-            }
-            for (method_name, method) in &info.methods {
-                self.type_info
-                    .traits
-                    .record_method(qualified_trait_name, method_name, method);
-            }
-        }
+        self.record_dependency_trait_metadata_for_lowering();
         for adoption in adopted_traits {
             let Some(info) = self.lookup_trait_adoption_info(&adoption).cloned() else {
                 continue;
@@ -221,6 +205,28 @@ impl TypeChecker {
         newtype_construction.extend(self.module_path_newtypes());
         newtype_construction.extend(reached_newtypes);
         self.record_newtype_construction_metadata(newtype_construction);
+    }
+
+    /// Retain the dependency methods and the explicitly published supertrait and binder tables under their
+    /// qualified names, so a lexical alias cannot replace the provider's metadata.
+    fn record_dependency_trait_metadata_for_lowering(&mut self) {
+        for (qualified_trait_name, info) in &self.dependency_module_traits {
+            if qualified_trait_name.starts_with("pub::") {
+                self.type_info
+                    .traits
+                    .direct_supertraits
+                    .insert(qualified_trait_name.clone(), info.supertraits.clone());
+                self.type_info
+                    .traits
+                    .type_params
+                    .insert(qualified_trait_name.clone(), info.type_params.clone());
+            }
+            for (method_name, method) in &info.methods {
+                self.type_info
+                    .traits
+                    .record_method(qualified_trait_name, method_name, method);
+            }
+        }
     }
 
     /// The newtypes this module reaches through a module binding (`import labels`, then `labels.Label("a")`), which

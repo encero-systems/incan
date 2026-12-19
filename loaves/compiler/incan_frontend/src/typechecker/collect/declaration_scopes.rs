@@ -9,7 +9,6 @@
 //! from the declaration itself.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 
 use crate::api_metadata::{
     ApiDeclaration, CheckedApiMetadataPackage, is_package_root_module, resolve_api_alias_target,
@@ -281,18 +280,20 @@ impl TypeChecker {
         library: &str,
         manifest: &LibraryManifest,
         canonical: Option<&CanonicalSymbolId>,
-        remapping: &HashMap<String, String>,
-    ) -> HashMap<String, String> {
+        remapping: &super::loaf_imports::import_aliases::ImportRemapping,
+    ) -> super::loaf_imports::import_aliases::ImportRemapping {
+        use super::loaf_imports::import_aliases::ImportAliases;
         let Some(declaring_module) = canonical.and_then(|canonical| Self::declaring_module_path(manifest, canonical))
         else {
             return remapping.clone();
         };
-        let mut composed = remapping.clone();
-        for (spelling, key) in self.pub_library_declaration_scope(library, manifest, &declaring_module) {
-            let key = remapping.get(&key).cloned().unwrap_or(key);
-            composed.insert(spelling, key);
+        let mut declaring_scope = self.pub_library_declaration_scope(library, manifest, &declaring_module);
+        for key in declaring_scope.values_mut() {
+            if let Some(selected) = remapping.replacement(key) {
+                *key = selected;
+            }
         }
-        composed
+        remapping.clone().with_spelling(declaring_scope)
     }
 
     /// Register every nominal declaration a submodule of `library` publishes under its declaration key: its identity,
@@ -307,7 +308,7 @@ impl TypeChecker {
     pub(super) fn register_pub_library_declarations(
         &mut self,
         library: &str,
-        root_remapping: &HashMap<String, String>,
+        root_remapping: &super::loaf_imports::import_aliases::ImportRemapping,
     ) {
         if let Some(record) = self.prepared_install_record(library) {
             self.register_recorded_declarations(library, &record, root_remapping);
@@ -320,7 +321,7 @@ impl TypeChecker {
         &mut self,
         library: &str,
         record: &LoafInstallRecord,
-        root_remapping: &HashMap<String, String>,
+        root_remapping: &super::loaf_imports::import_aliases::ImportRemapping,
     ) {
         for module in &record.modules {
             let mut scope = None;
@@ -358,12 +359,14 @@ impl TypeChecker {
                     continue;
                 }
                 let scope = scope.get_or_insert_with(|| {
-                    let mut module_scope = root_remapping.clone();
-                    module_scope.extend(self.recorded_declaration_scope(library, record, &module.module_path));
-                    Arc::new(module_scope)
+                    root_remapping.clone().with_spelling(self.recorded_declaration_scope(
+                        library,
+                        record,
+                        &module.module_path,
+                    ))
                 });
                 let position = LayoutDeclaration::Api(qualified_name(&module.module_path, &declared.name));
-                let scope = Arc::clone(scope);
+                let scope = scope.clone();
                 self.cache_declared_library_type(library, key, declared, position, scope);
             }
         }
@@ -380,15 +383,15 @@ impl TypeChecker {
         key: String,
         declared: &InstallDeclaration,
         position: LayoutDeclaration,
-        scope: Arc<HashMap<String, String>>,
+        scope: super::loaf_imports::import_aliases::ImportRemapping,
     ) {
         if declared.kind == InstallDeclarationKind::TypeAlias {
             let Some(alias_target) = declared.alias_target.as_ref() else {
                 return;
             };
             let mut target = resolved_type_from_manifest_type_ref(alias_target);
-            Self::remap_resolved_type_with_import_aliases(&mut target, scope.as_ref());
-            self.type_aliases.insert(
+            Self::remap_resolved_type_with_import_aliases(&mut target, &scope);
+            self.set_type_alias_target(
                 key,
                 crate::typechecker::TypeAliasTarget {
                     nominal_identities: Default::default(),
@@ -416,11 +419,11 @@ impl TypeChecker {
                     .cloned();
                 let layout = self.deferred_layout(recipe);
                 self.cache_retained_nominal_layout(declaration.as_ref(), &layout);
-                self.transitive_pub_types.entry(key).or_default().push(layout);
+                self.transitive_type_entry(key).or_default().push(layout);
             }
             InstallDeclarationKind::Trait => {
                 let layout = self.deferred_layout(recipe);
-                self.transitive_pub_traits.entry(key).or_default().push(layout);
+                self.transitive_trait_entry(key).or_default().push(layout);
             }
             InstallDeclarationKind::TypeAlias => {}
         }

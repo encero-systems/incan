@@ -19,6 +19,7 @@ impl SymbolTable {
             current_scope: 0,
             current_scope_binding_transaction: None,
             identities: HashMap::new(),
+            record_identities: Default::default(),
             refinement_origins: HashMap::new(),
             module_path: Vec::new(),
             package_identity: None,

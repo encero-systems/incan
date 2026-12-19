@@ -1,18 +1,19 @@
 //! Projection of checked body facts into record fields and their validation.
 
 use super::{
-    BodyLocal, CanonicalSymbolId, CheckedBodyView, Fields, FinalTypes, NodeBindingError, Positions, Program,
-    SemanticSourceTargetKind, Span, TypeChecker, callable_params, local_fields, ownership, parameter_fields,
-    project_diagnostics, type_fields,
+    BodyLocal, CanonicalSymbolId, CheckedBodyView, DiagnosticPositions, Fields, FinalTypes, NodeBindingError,
+    Positions, Program, SemanticSourceTargetKind, Span, TypeChecker, callable_params, local_fields, ownership,
+    parameter_fields, project_diagnostics, type_fields,
 };
 
 /// Emit one declaration record at the declaration producer's settlement boundary. Unsupported nonempty native
 /// fields refuse this profile; no later whole-check observer can manufacture a declaration record.
 pub(crate) fn produce_declaration(
     checker: &TypeChecker,
-    program: &Program,
+    current: &mut DiagnosticPositions<'_>,
     owner: Span,
 ) -> Result<Fields, NodeBindingError> {
+    let program = current.program();
     let positions = Positions::new(checker, program, owner, true)?;
     let view = checker
         .checked_declaration(owner)
@@ -21,7 +22,7 @@ pub(crate) fn produce_declaration(
     let mut fields = local_fields(&positions, &view.local)?;
     ownership::project(checker, owner, &positions, &mut fields)?;
     project_signature(checker, program, owner, &positions, &mut fields)?;
-    project_diagnostics(checker, program, &positions, view, &mut fields)?;
+    project_diagnostics(current, &positions, view, &mut fields)?;
     project_final_types(checker, view, &positions, &mut fields)?;
     fields.push(vec![
         "status".into(),
@@ -47,20 +48,20 @@ pub(crate) fn produce_declaration(
 /// the family tag; native output contains only owner/root/profile metadata and canonical field primitives.
 pub(crate) fn produce_final(
     checker: &TypeChecker,
-    program: &Program,
+    current: &mut DiagnosticPositions<'_>,
     owner: Span,
     view: &CheckedBodyView,
 ) -> Result<Fields, NodeBindingError> {
-    let positions = Positions::for_local(checker, program, owner, &view.local)
+    let positions = Positions::for_local(checker, current.program(), owner, &view.local)
         .map_err(|error| final_boundary_error("positions", error))?;
-    encode_final(checker, program, owner, view, &positions)
+    encode_final(checker, current, owner, view, &positions)
 }
 
 /// Encode one settled statement owner with activation-owned identity bindings. The caller must have produced the
 /// supplied view by settling exactly this owner's decoded local input.
 pub(super) fn encode_final(
     checker: &TypeChecker,
-    program: &Program,
+    current: &mut DiagnosticPositions<'_>,
     owner: Span,
     view: &CheckedBodyView,
     positions: &Positions,
@@ -73,7 +74,7 @@ pub(super) fn encode_final(
         local_fields(positions, &view.local).map_err(|error| final_boundary_error("local fields", error))?;
     ownership::project(checker, owner, positions, &mut fields)
         .map_err(|error| final_boundary_error("ownership", error))?;
-    project_diagnostics(checker, program, positions, view, &mut fields)
+    project_diagnostics(current, positions, view, &mut fields)
         .map_err(|error| final_boundary_error("diagnostics", error))?;
     project_final_types(checker, view, positions, &mut fields).map_err(|error| final_boundary_error("types", error))?;
     fields.push(vec![
@@ -304,35 +305,7 @@ pub(super) fn project_expressions(
             fields.push(row);
         }
     }
-    for (binding, ty) in &expressions.body_ir_binding_types {
-        let mut row = vec![
-            "binding-type".into(),
-            positions.nodes.anchor(span_of(binding))?.path,
-            "body".into(),
-            positions.identity(binding)?,
-        ];
-        type_fields(ty, &mut row)?;
-        fields.push(row);
-    }
-    for (binding, requirement) in &expressions.body_ir_parameter_requirements {
-        if binding.kind != incan_semantics_core::SemanticSourceTargetKind::Parameter {
-            return Err(NodeBindingError::WrongOwner);
-        }
-        let mut row = vec![
-            "binding-type".into(),
-            positions.nodes.anchor(span_of(binding))?.path,
-            "parameter-requirement".into(),
-            positions.identity(binding)?,
-        ];
-        match requirement {
-            Some(ty) => {
-                row.push("some".into());
-                type_fields(ty, &mut row)?;
-            }
-            None => row.push("none".into()),
-        }
-        fields.push(row);
-    }
+    project_binding_types(positions, local, fields)?;
     for (span, kind) in &expressions.ident_kinds {
         let tag = match kind {
             crate::typechecker::type_info::IdentKind::Value => "value",
@@ -379,6 +352,45 @@ pub(super) fn project_expressions(
                 positions.type_identity(identity)?,
             ]);
         }
+    }
+    Ok(())
+}
+
+/// Encode a body's binding types and parameter requirements under their exact checked declaration identities.
+fn project_binding_types(
+    positions: &Positions,
+    local: &BodyLocal,
+    fields: &mut Fields,
+) -> Result<(), NodeBindingError> {
+    let expressions = &local.expressions;
+    for (binding, ty) in &expressions.body_ir_binding_types {
+        let mut row = vec![
+            "binding-type".into(),
+            positions.nodes.anchor(span_of(binding))?.path,
+            "body".into(),
+            positions.identity(binding)?,
+        ];
+        type_fields(ty, &mut row)?;
+        fields.push(row);
+    }
+    for (binding, requirement) in &expressions.body_ir_parameter_requirements {
+        if binding.kind != incan_semantics_core::SemanticSourceTargetKind::Parameter {
+            return Err(NodeBindingError::WrongOwner);
+        }
+        let mut row = vec![
+            "binding-type".into(),
+            positions.nodes.anchor(span_of(binding))?.path,
+            "parameter-requirement".into(),
+            positions.identity(binding)?,
+        ];
+        match requirement {
+            Some(ty) => {
+                row.push("some".into());
+                type_fields(ty, &mut row)?;
+            }
+            None => row.push("none".into()),
+        }
+        fields.push(row);
     }
     Ok(())
 }
@@ -437,7 +449,7 @@ pub(super) fn project_signature(
     parameter_fields(&binding.params, &mut row)?;
     type_fields(&binding.return_type, &mut row)?;
     fields.push(row);
-    for parameter in callable_params(program, owner)? {
+    for parameter in callable_params(checker, program, owner)? {
         if let Some(default) = &parameter.node.default {
             let selected = checker
                 .checked_declaration(owner)

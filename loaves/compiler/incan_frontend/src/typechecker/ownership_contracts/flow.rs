@@ -5,6 +5,7 @@
 //! with cloning. The executable ownership gate stays separate until these facts reach Body IR.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
 
@@ -635,8 +636,6 @@ fn analyze_validated(
     let mut handed_over = BTreeSet::new();
     for (node, incoming) in states.iter().enumerate() {
         let Some(incoming) = incoming else { continue };
-        let mut state = incoming.clone();
-        state.loans.retain(|loan| live_before[node].contains(loan));
         if handed_over_at(graph, validated, node, &live_after[node], moves.contains(&node)) {
             handed_over.insert(node);
         }
@@ -644,7 +643,8 @@ fn analyze_validated(
             graph,
             validated,
             node,
-            &state,
+            incoming,
+            &live_before[node],
             &live_after[node],
             &dominance,
             first_place_binding,
@@ -1008,30 +1008,78 @@ fn liveness(graph: &Graph, validated: &Validated) -> (Vec<BTreeSet<LoanId>>, Vec
     }
 }
 
-/// May-facts include a transfer or live loan from any incoming path; origins remain available for diagnostics.
+/// May-facts include every possible incoming move and live loan. Common edges share unchanged inventories and
+/// retain exact transfer origins for diagnostics.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct State {
-    loans: BTreeSet<LoanId>,
-    moved: BTreeMap<Place, BTreeSet<usize>>,
+    loans: Rc<BTreeSet<LoanId>>,
+    moved: Rc<BTreeMap<Place, BTreeSet<usize>>>,
 }
 
 impl State {
-    /// Join predecessor facts and report new facts without copying the destination's accumulated state.
+    /// Join newly reachable facts, splitting a shared inventory only when the destination actually changes.
     fn join(&mut self, other: &Self) -> bool {
-        let previous_loans = self.loans.len();
-        self.loans.extend(&other.loans);
-        let mut changed = self.loans.len() != previous_loans;
-        for (place, origins) in &other.moved {
-            if let Some(existing) = self.moved.get_mut(place) {
-                let previous = existing.len();
-                existing.extend(origins);
-                changed |= existing.len() != previous;
-            } else {
-                self.moved.insert(place.clone(), origins.clone());
-                changed = true;
+        let new_loans = !Rc::ptr_eq(&self.loans, &other.loans) && !other.loans.is_subset(&self.loans);
+        if new_loans {
+            Rc::make_mut(&mut self.loans).extend(other.loans.iter());
+        }
+        let mut new_moves = false;
+        if !Rc::ptr_eq(&self.moved, &other.moved) {
+            for (place, origins) in other.moved.iter() {
+                if self
+                    .moved
+                    .get(place)
+                    .is_some_and(|existing| origins.is_subset(existing))
+                {
+                    continue;
+                }
+                Rc::make_mut(&mut self.moved)
+                    .entry(place.clone())
+                    .or_default()
+                    .extend(origins);
+                new_moves = true;
             }
         }
-        changed
+        new_loans || new_moves
+    }
+
+    /// Transfer one event to its outgoing state. Loans crossing an edge must be live on both sides; a loan's
+    /// creation can add it independently of the live-before set.
+    fn outgoing(
+        &self,
+        event: &Event,
+        node: usize,
+        before: &BTreeSet<LoanId>,
+        after: &BTreeSet<LoanId>,
+        moved_at_call: bool,
+    ) -> Self {
+        let mut output = self.clone();
+        let persists = |loan: &LoanId| before.contains(loan) && after.contains(loan);
+        if self.loans.iter().any(|loan| !persists(loan)) {
+            Rc::make_mut(&mut output.loans).retain(persists);
+        }
+        match event {
+            Event::Borrow(loan) if after.contains(loan) && !output.loans.contains(loan) => {
+                Rc::make_mut(&mut output.loans).insert(*loan);
+            }
+            Event::Access { place, access, .. } if *access == Access::Move || moved_at_call => {
+                if !self.moved.get(place).is_some_and(|origins| origins.contains(&node)) {
+                    Rc::make_mut(&mut output.moved)
+                        .entry(place.clone())
+                        .or_default()
+                        .insert(node);
+                }
+            }
+            Event::Access {
+                place,
+                access: Access::Replace,
+                ..
+            } if self.moved.keys().any(|moved| place.contains(moved)) => {
+                Rc::make_mut(&mut output.moved).retain(|moved, _| !place.contains(moved));
+            }
+            _ => {}
+        }
+        output
     }
 }
 
@@ -1050,32 +1098,26 @@ fn incoming_states(
     queued[graph.entry] = true;
     while let Some(node) = pending.pop_front() {
         queued[node] = false;
-        let Some(mut output) = incoming[node].clone() else {
+        let Some(input) = &incoming[node] else {
             continue;
         };
-        output.loans.retain(|loan| before[node].contains(loan));
-        match &graph.nodes[node].event {
-            Event::Borrow(loan) => {
-                output.loans.insert(*loan);
-            }
-            Event::Access { place, access, .. } if *access == Access::Move || moves.contains(&node) => {
-                output.moved.entry(place.clone()).or_default().insert(node);
-            }
-            Event::Access {
-                place,
-                access: Access::Replace,
-                ..
-            } => {
-                output.moved.retain(|moved, _| !place.contains(moved));
-            }
-            _ => {}
-        }
-        output.loans.retain(|loan| after[node].contains(loan));
+        let output = input.outgoing(
+            &graph.nodes[node].event,
+            node,
+            &before[node],
+            &after[node],
+            moves.contains(&node),
+        );
         for successor in &graph.nodes[node].successors {
             let slot = &mut incoming[*successor];
-            let newly_reachable = slot.is_none();
-            let changed = slot.get_or_insert_with(State::default).join(&output);
-            if (newly_reachable || changed) && !queued[*successor] {
+            let changed = match slot {
+                Some(state) => state.join(&output),
+                None => {
+                    *slot = Some(output.clone());
+                    true
+                }
+            };
+            if changed && !queued[*successor] {
                 queued[*successor] = true;
                 pending.push_back(*successor);
             }
@@ -1146,6 +1188,7 @@ fn check_event(
     validated: &Validated,
     node: usize,
     state: &State,
+    live_before: &BTreeSet<LoanId>,
     live_after: &BTreeSet<LoanId>,
     dominance: &Dominance,
     first_place_binding: usize,
@@ -1209,7 +1252,7 @@ fn check_event(
             }
         }
     }
-    for (moved, origins) in &state.moved {
+    for (moved, origins) in state.moved.iter() {
         let replaces_moved_storage = access == Access::Replace && place.contains(moved);
         if moved.overlaps(place) && !replaces_moved_storage {
             for origin in origins {
@@ -1222,14 +1265,15 @@ fn check_event(
     }
 
     // ---- Conflicting outstanding dependencies ----
-    for id in &state.loans {
+    let active = || state.loans.intersection(live_before);
+    for id in active() {
         if path.contains(id) {
             continue;
         }
         let loan = &graph.loans[id.0];
         // A carried dependency creates a new loan whose ancestry already keeps every earlier link live. Report the
         // deepest active link for one source; sibling loans remain distinct because neither is the other's parent.
-        if state.loans.iter().any(|candidate| {
+        if active().any(|candidate| {
             candidate != id
                 && validated.parents[candidate.0].contains(id)
                 && graph.loans[candidate.0].source == loan.source

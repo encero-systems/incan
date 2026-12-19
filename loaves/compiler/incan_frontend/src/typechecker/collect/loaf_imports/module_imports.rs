@@ -75,7 +75,7 @@ impl TypeChecker {
                         for (identity, mut contract) in contracts {
                             let mut type_remapping = root_remapping.clone();
                             if let SymbolOrigin::Package { module_path, .. } = &identity.origin {
-                                type_remapping.extend(self.pub_library_declaration_scope(
+                                type_remapping = type_remapping.with_spelling(self.pub_library_declaration_scope(
                                     library,
                                     &manifest,
                                     module_path,
@@ -280,7 +280,7 @@ impl TypeChecker {
         manifest: &LibraryManifest,
         item: &ImportItem,
         local_name: String,
-        imported_type_aliases: &HashMap<String, String>,
+        imported_type_aliases: &impl super::import_aliases::ImportAliases,
         span: Span,
     ) {
         let library = import.key.as_str();

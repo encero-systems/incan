@@ -395,6 +395,15 @@ impl TypeChecker {
             returns_self: false,
             open_parameters: Vec::new(),
         };
+        self.check_selected_declared_trait_call(&call, selected)
+    }
+
+    /// Validate the arguments for the selected trait method before publishing its checked native call.
+    fn check_selected_declared_trait_call(
+        &mut self,
+        call: &RustPathMethodCall<'_>,
+        selected: TraitCandidate,
+    ) -> Option<ResolvedType> {
         let errors_before = self.errors.len();
         let result = self.validate_rust_method_call(
             &selected.path,
@@ -404,7 +413,7 @@ impl TypeChecker {
             call.span,
         );
         if self.errors.len() == errors_before {
-            self.retain_selected_rust_trait_call(&call, selected)?;
+            self.retain_selected_rust_trait_call(call, selected)?;
         }
         Some(self.native_borrowed_source_result(call.span, result))
     }

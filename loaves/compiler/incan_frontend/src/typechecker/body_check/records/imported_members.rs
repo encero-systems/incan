@@ -1,6 +1,7 @@
 //! Members of imported nominals that a body record may name.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use super::{
     CanonicalSymbolId, Fields, NodeBindingError, Positions, SemanticSourceTargetKind, TypeChecker,
@@ -9,57 +10,104 @@ use super::{
 use crate::symbols::{MethodInfo, SymbolKind, TraitInfo, TypeInfo};
 use incan_semantics_core::SymbolOrigin;
 
-/// Bind each method's key, and each member of a module or package nominal, to the declaration it names now. Return
-/// the keys by method: a body record names a method by the key its module's own check gave it, this module's or one
-/// a dependency's interface published, so overloads of one name stay apart.
-pub(super) fn bind(
-    checker: &TypeChecker,
-    identities: &mut BTreeMap<String, CanonicalSymbolId>,
-) -> HashMap<CanonicalSymbolId, String> {
-    let keys = checker
-        .own_method_keys()
-        .map(|(method, key)| (method.clone(), key))
-        .chain(
-            checker
-                .dependency_member_keys
-                .iter()
-                .map(|(method, key)| (method.clone(), key.clone())),
-        )
-        .collect::<HashMap<_, _>>();
-    identities.extend(keys.iter().map(|(method, key)| (key.clone(), method.clone())));
-    identities.extend(members(checker, &keys));
-    keys
+/// The same checked package inventory supplies exact type keys and qualified member owners.
+#[derive(Default)]
+pub(super) struct PackageRecordBindings {
+    pub(super) stable_types: BTreeMap<String, CanonicalSymbolId>,
+    qualified_names: HashMap<CanonicalSymbolId, Vec<String>>,
 }
 
-/// Resolve recorded member references to the current declaration anchors carried by their imported nominal.
-/// Package methods and variants have their own executable anchors, distinct from the enclosing nominal.
-fn members(checker: &TypeChecker, keys: &HashMap<CanonicalSymbolId, String>) -> Vec<(String, CanonicalSymbolId)> {
-    let mut identities = Vec::new();
-    for (index, symbol) in checker.symbols.all_symbols().iter().enumerate() {
-        let Some(owner) = checker.symbols.identity_of(index) else {
-            continue;
-        };
-        if !matches!(owner.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }) {
-            continue;
+/// Each selected dependency inventory owns its revision. Contextual records borrow the resulting directories and
+/// consult only the exact requested provider keys or same-leaf sibling layouts.
+#[derive(Default)]
+pub(in crate::typechecker) struct TransitiveMemberBindings {
+    package: Option<(crate::nominal_inventory::InventoryRevision, Arc<PackageRecordBindings>)>,
+    sibling: Option<(
+        crate::nominal_inventory::InventoryRevision,
+        HashMap<String, Vec<String>>,
+    )>,
+}
+
+impl TransitiveMemberBindings {
+    /// Share both reverse directories while the checked package type inventory still matches its revision.
+    pub(super) fn package_bindings(&mut self, checker: &TypeChecker) -> &Arc<PackageRecordBindings> {
+        let revision = checker.public_library_type_identities.revision();
+        if self.package.as_ref().is_some_and(|(previous, _)| *previous != revision) {
+            self.package = None;
         }
-        let nominal = match &symbol.kind {
-            SymbolKind::Type(info) => Nominal::Type(info),
-            SymbolKind::Trait(info) => Nominal::Trait(info),
-            _ => continue,
-        };
-        collect(owner, nominal, keys, &mut identities);
+        let (_, bindings) = self.package.get_or_insert_with(|| {
+            let mut bindings = PackageRecordBindings::default();
+            for (name, identity) in &checker.public_library_type_identities {
+                if let Some(owner) = &identity.canonical {
+                    if let Some((key, owner)) = super::type_key(owner) {
+                        bindings.stable_types.insert(key, owner);
+                    }
+                    if crate::typechecker::split_canonical_public_library_type_name(name).is_some() {
+                        bindings
+                            .qualified_names
+                            .entry(owner.clone())
+                            .or_default()
+                            .push(name.clone());
+                    }
+                }
+            }
+            (revision, Arc::new(bindings))
+        });
+        bindings
     }
-    identities
+
+    /// Index the current sibling candidates without materializing any deferred layout.
+    fn sibling_bindings(&mut self, checker: &TypeChecker) -> &HashMap<String, Vec<String>> {
+        let revision = checker.transitive_pub_types.revision();
+        if self.sibling.as_ref().is_some_and(|(previous, _)| *previous != revision) {
+            self.sibling = None;
+        }
+        let (_, bindings) = self.sibling.get_or_insert_with(|| {
+            let mut bindings: HashMap<_, Vec<_>> = HashMap::new();
+            for name in checker.transitive_pub_types.keys() {
+                let leaf = name.rsplit(['.', ':']).next().unwrap_or(name);
+                bindings.entry(leaf.to_owned()).or_default().push(name.clone());
+            }
+            (revision, bindings)
+        });
+        bindings
+    }
 }
 
+/// Keep the key supplied by the method's own checked module, including its overload signature.
+pub(super) fn published_key(checker: &TypeChecker, member: &CanonicalSymbolId) -> Option<String> {
+    checker.dependency_member_keys.get(member).cloned().or_else(|| {
+        (member.kind == SemanticSourceTargetKind::Method)
+            .then(|| checker.declaration_view().source_identity(member))
+            .flatten()
+            .map(|identity| identity.render_compact())
+    })
+}
+
+#[derive(Clone, Copy)]
 enum Nominal<'a> {
     Type(&'a TypeInfo),
     Trait(&'a TraitInfo),
 }
 
-/// Include only transitively imported nominals actually named by this owner's decoded references.
-/// An imported callable's return type may carry a package member, or a sibling module's member, without introducing
-/// a lexical name.
+/// Named members requested for each checked nominal owner. Only a matching stable key can bind a record.
+#[derive(Default)]
+pub(super) struct MemberRequests<'a>(BTreeMap<CanonicalSymbolId, BTreeMap<&'a str, BTreeSet<String>>>);
+
+impl<'a> MemberRequests<'a> {
+    /// Group the selected owner's reference rows by nominal and member spelling, retaining their exact keys.
+    pub(super) fn from_requests(requests: impl IntoIterator<Item = (CanonicalSymbolId, &'a str, String)>) -> Self {
+        let mut result = Self::default();
+        for (owner, name, key) in requests {
+            if matches!(owner.origin, SymbolOrigin::Package { .. } | SymbolOrigin::Module(_)) {
+                result.0.entry(owner).or_default().entry(name).or_default().insert(key);
+            }
+        }
+        result
+    }
+}
+
+/// Include only imported nominal members named in this owner's decoded references.
 pub(super) fn bind_transitive(
     checker: &TypeChecker,
     positions: &mut Positions,
@@ -68,8 +116,11 @@ pub(super) fn bind_transitive(
     let requested = fields
         .iter()
         .filter(|row| row.len() == 8 && row[0] == "identity-context")
-        .filter_map(|row| positions.canonical_type(&row[4]).ok())
-        .collect::<BTreeSet<_>>();
+        .filter_map(|row| {
+            let owner = positions.canonical_type(&row[4]).ok()?;
+            Some((owner, row[7].as_str(), row[3].clone()))
+        });
+    let requested = MemberRequests::from_requests(requested);
     bind_transitive_owners(checker, positions, requested)
 }
 
@@ -78,33 +129,35 @@ pub(super) fn bind_transitive(
 pub(super) fn bind_transitive_owners(
     checker: &TypeChecker,
     positions: &mut Positions,
-    mut requested: BTreeSet<CanonicalSymbolId>,
+    mut requested: MemberRequests<'_>,
 ) -> Result<(), NodeBindingError> {
-    requested.retain(|owner| matches!(owner.origin, SymbolOrigin::Package { .. } | SymbolOrigin::Module(_)));
-    if requested.is_empty() {
+    if requested.0.is_empty() {
         return Ok(());
     }
     let mut members = Vec::new();
-    bind_sibling_members(checker, &requested, &positions.member_keys, &mut members);
-    for (binding, export) in checker.public_library_type_identities.iter() {
-        let Some(owner) = export.canonical.as_ref().filter(|owner| requested.contains(owner)) else {
-            continue;
-        };
-        // The same exported nominal can have several visible aliases. Only its qualified provider binding
-        // selects the semantic carrier; the bare-name cache may contain candidates from several packages.
-        if crate::typechecker::split_canonical_public_library_type_name(binding).is_none() {
-            continue;
+    requested.0.retain(|owner, requests| {
+        let start = members.len();
+        for symbol in checker.symbols.record_member_owners(owner) {
+            let nominal = match &symbol.kind {
+                SymbolKind::Type(info) => Nominal::Type(info),
+                SymbolKind::Trait(info) => Nominal::Trait(info),
+                _ => continue,
+            };
+            collect(checker, owner, nominal, requests, &mut members);
         }
-        if let Some(types) = checker.transitive_pub_types.get(binding) {
-            for info in types.iter().filter_map(|layout| layout.get(checker)) {
-                collect(owner, Nominal::Type(info), &positions.member_keys, &mut members);
+        // A lexical import can carry only a partial nominal. Query retained providers for the remaining keys.
+        for (key, member) in &members[start..] {
+            if let Some(keys) = requests.get_mut(member.declaration_name.as_str()) {
+                keys.remove(key);
             }
         }
-        if let Some(traits) = checker.transitive_pub_traits.get(binding) {
-            for info in traits.iter().filter_map(|layout| layout.get(checker)) {
-                collect(owner, Nominal::Trait(info), &positions.member_keys, &mut members);
-            }
-        }
+        requests.retain(|_, keys| !keys.is_empty());
+        !requests.is_empty()
+    });
+    if !requested.0.is_empty() {
+        let mut bindings = checker.transitive_member_bindings.borrow_mut();
+        bind_sibling_members(checker, &mut bindings, &requested, &mut members);
+        bind_package_members(checker, &mut bindings, &requested, &mut members);
     }
     for (key, member) in members {
         if let Some(prior) = positions.identities.insert(key, member.clone())
@@ -118,28 +171,59 @@ pub(super) fn bind_transitive_owners(
     Ok(())
 }
 
+/// Resolve package-owned nominal members through the exact authenticated provider keys.
+fn bind_package_members(
+    checker: &TypeChecker,
+    bindings: &mut TransitiveMemberBindings,
+    requested: &MemberRequests<'_>,
+    members: &mut Vec<(String, CanonicalSymbolId)>,
+) {
+    let bindings = &bindings.package_bindings(checker).qualified_names;
+    for (owner, requests) in &requested.0 {
+        for binding in bindings.get(owner).into_iter().flatten() {
+            if let Some(types) = checker.transitive_pub_types.get(binding) {
+                for info in types.iter().filter_map(|layout| layout.get(checker)) {
+                    collect(checker, owner, Nominal::Type(info), requests, members);
+                }
+            }
+            if let Some(traits) = checker.transitive_pub_traits.get(binding) {
+                for info in traits.iter().filter_map(|layout| layout.get(checker)) {
+                    collect(checker, owner, Nominal::Trait(info), requests, members);
+                }
+            }
+        }
+    }
+}
+
 /// Bind the members of each requested sibling-module nominal that the checker reaches only transitively, as a
 /// call's return type, to the declarations its current layout carries. A layout counts only when its members carry
 /// the owner's own module origin, so a same-named nominal of another module never stands in for it.
 fn bind_sibling_members(
     checker: &TypeChecker,
-    requested: &BTreeSet<CanonicalSymbolId>,
-    keys: &HashMap<CanonicalSymbolId, String>,
+    bindings: &mut TransitiveMemberBindings,
+    requested: &MemberRequests<'_>,
     members: &mut Vec<(String, CanonicalSymbolId)>,
 ) {
-    let siblings = requested
+    let mut siblings = requested
+        .0
         .iter()
-        .filter(|owner| matches!(owner.origin, SymbolOrigin::Module(_)))
-        .collect::<Vec<_>>();
-    if siblings.is_empty() {
+        .filter(|(owner, _)| matches!(owner.origin, SymbolOrigin::Module(_)))
+        .peekable();
+    if siblings.peek().is_none() {
         return;
     }
-    for (name, layouts) in checker.transitive_pub_types.iter() {
-        let leaf = name.rsplit(['.', ':']).next().unwrap_or(name);
-        for owner in siblings.iter().filter(|owner| owner.declaration_name == leaf) {
-            for info in layouts.iter().filter_map(|layout| layout.get(checker)) {
+    let bindings = bindings.sibling_bindings(checker);
+    for (owner, requests) in siblings {
+        for name in bindings.get(&owner.declaration_name).into_iter().flatten() {
+            for info in checker
+                .transitive_pub_types
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter_map(|layout| layout.get(checker))
+            {
                 if declares_members_of(info, owner) {
-                    collect(owner, Nominal::Type(info), keys, members);
+                    collect(checker, owner, Nominal::Type(info), requests, members);
                 }
             }
         }
@@ -184,95 +268,106 @@ fn declares_members_of(info: &TypeInfo, owner: &CanonicalSymbolId) -> bool {
     }
 }
 
-/// Append the stable identity of each field, property, method and variant `nominal` declares for `owner`, skipping a
-/// member whose identity kind does not match its slot or whose identity cannot be formed. A method is bound under its
-/// key in `keys`; a method without one is bound under its name within `owner` only while no other method shares it.
+/// Select requested member names through the checked layout and admit only matching stable keys.
 fn collect(
+    checker: &TypeChecker,
     owner: &CanonicalSymbolId,
     nominal: Nominal<'_>,
-    keys: &HashMap<CanonicalSymbolId, String>,
+    requests: &BTreeMap<&str, BTreeSet<String>>,
     identities: &mut Vec<(String, CanonicalSymbolId)>,
 ) {
-    let mut record = |member: &CanonicalSymbolId, kind: SemanticSourceTargetKind| {
-        if member.kind == kind
-            && let Ok(identity) = stable_member_identity(member, owner, 0)
-        {
-            identities.push((identity, member.clone()));
-        }
-    };
-    let (fields, properties, methods, overloads) = match nominal {
-        Nominal::Type(TypeInfo::Model(info)) => (
-            Some(&info.fields),
-            Some(&info.properties),
-            &info.methods,
-            Some(&info.method_overloads),
-        ),
-        Nominal::Type(TypeInfo::Class(info)) => (
-            Some(&info.fields),
-            Some(&info.properties),
-            &info.methods,
-            Some(&info.method_overloads),
-        ),
-        Nominal::Type(TypeInfo::Newtype(info)) => (None, None, &info.methods, Some(&info.method_overloads)),
-        Nominal::Trait(info) => (None, Some(&info.properties), &info.methods, None),
-        Nominal::Type(TypeInfo::Enum(info)) => {
-            for variant in info.variant_identities.values() {
-                record(variant, SemanticSourceTargetKind::Variant);
+    for (&name, keys) in requests {
+        let mut record = |member: Option<&CanonicalSymbolId>, kind| {
+            if let Some(member) = member
+                && member.kind == kind
+                && let Ok(key) = stable_member_identity(member, owner, 0)
+                && keys.contains(&key)
+            {
+                identities.push((key, member.clone()));
             }
-            (None, None, &info.methods, Some(&info.method_overloads))
-        }
-        _ => return,
-    };
-    for field in fields
-        .into_iter()
-        .flat_map(|fields| fields.values())
-        .filter_map(|field| field.identity.as_ref())
-    {
-        record(field, SemanticSourceTargetKind::Field);
+        };
+        let (methods, overloads) = match nominal {
+            Nominal::Type(TypeInfo::Model(info)) => {
+                record(
+                    info.fields.get(name).and_then(|field| field.identity.as_ref()),
+                    SemanticSourceTargetKind::Field,
+                );
+                record(
+                    info.properties
+                        .get(name)
+                        .and_then(|property| property.identity.as_ref()),
+                    SemanticSourceTargetKind::Property,
+                );
+                (&info.methods, Some(&info.method_overloads))
+            }
+            Nominal::Type(TypeInfo::Class(info)) => {
+                record(
+                    info.fields.get(name).and_then(|field| field.identity.as_ref()),
+                    SemanticSourceTargetKind::Field,
+                );
+                record(
+                    info.properties
+                        .get(name)
+                        .and_then(|property| property.identity.as_ref()),
+                    SemanticSourceTargetKind::Property,
+                );
+                (&info.methods, Some(&info.method_overloads))
+            }
+            Nominal::Type(TypeInfo::Newtype(info)) => (&info.methods, Some(&info.method_overloads)),
+            Nominal::Trait(info) => {
+                record(
+                    info.properties
+                        .get(name)
+                        .and_then(|property| property.identity.as_ref()),
+                    SemanticSourceTargetKind::Property,
+                );
+                (&info.methods, None)
+            }
+            Nominal::Type(TypeInfo::Enum(info)) => {
+                record(info.variant_identities.get(name), SemanticSourceTargetKind::Variant);
+                (&info.methods, Some(&info.method_overloads))
+            }
+            _ => continue,
+        };
+        let methods = methods
+            .get(name)
+            .into_iter()
+            .chain(overloads.and_then(|groups| groups.get(name)).into_iter().flatten());
+        identities.extend(method_keys(checker, owner, methods, keys));
     }
-    for property in properties
-        .into_iter()
-        .flat_map(|properties| properties.values())
-        .filter_map(|property| property.identity.as_ref())
-    {
-        record(property, SemanticSourceTargetKind::Property);
-    }
-    identities.extend(method_keys(owner, methods, overloads, keys));
 }
 
-/// Each method of a nominal by the key a body record names it by. A name two methods share without a key of their
-/// own binds neither, so a record naming it is checked afresh rather than bound to one of them.
-fn method_keys(
+/// Bind overloads through their published signatures and leave an ambiguous unsigned method key unbound.
+fn method_keys<'a>(
+    checker: &TypeChecker,
     owner: &CanonicalSymbolId,
-    methods: &HashMap<String, MethodInfo>,
-    overloads: Option<&HashMap<String, Vec<MethodInfo>>>,
-    keys: &HashMap<CanonicalSymbolId, String>,
-) -> Vec<(String, CanonicalSymbolId)> {
+    methods: impl Iterator<Item = &'a MethodInfo>,
+    keys: &BTreeSet<String>,
+) -> impl Iterator<Item = (String, CanonicalSymbolId)> {
     let mut named = BTreeMap::<String, Option<&CanonicalSymbolId>>::new();
     for method in methods
-        .values()
-        .chain(overloads.into_iter().flat_map(|groups| groups.values().flatten()))
         .filter_map(|method| method.identity.as_ref())
         .filter(|method| method.kind == SemanticSourceTargetKind::Method)
     {
-        let key = match keys.get(method) {
-            Some(key) => key.clone(),
+        let key = match published_key(checker, method) {
+            Some(key) => key,
             None => match stable_member_identity(method, owner, 0) {
                 Ok(key) => key,
                 Err(_) => continue,
             },
         };
-        named
-            .entry(key)
-            .and_modify(|bound| {
-                if *bound != Some(method) {
-                    *bound = None;
-                }
-            })
-            .or_insert(Some(method));
+        if keys.contains(&key) {
+            named
+                .entry(key)
+                .and_modify(|bound| {
+                    if *bound != Some(method) {
+                        *bound = None;
+                    }
+                })
+                .or_insert(Some(method));
+        }
     }
     named
         .into_iter()
         .filter_map(|(key, method)| Some((key, method?.clone())))
-        .collect()
 }

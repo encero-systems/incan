@@ -161,3 +161,64 @@ fn standard_trait_default_calls_on_self_are_typed_by_the_declaration() -> Result
     }
     Ok(())
 }
+
+/// The lowering index selects the adopter's identity when an earlier lexical alias names that same declaration.
+/// The published default must exist under both the generated owner and the exact positional fallback.
+#[test]
+fn adopted_default_uses_canonical_owner_through_aliases() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::ast::Span;
+    use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
+
+    let module = vec!["defaults".to_owned()];
+    let owner = CanonicalSymbolId::module_declaration(
+        module.clone(),
+        "ZOwner",
+        SemanticSourceTargetKind::Model,
+        HirSourceSpan::new(1, 8),
+    );
+    let trait_identity = CanonicalSymbolId::module_declaration(
+        module.clone(),
+        "Factory",
+        SemanticSourceTargetKind::Trait,
+        HirSourceSpan::new(10, 20),
+    );
+    let method = CanonicalSymbolId::module_declaration(
+        module,
+        "create",
+        SemanticSourceTargetKind::Method,
+        HirSourceSpan::new(20, 25),
+    );
+    let mut selected = owner.clone();
+    selected.kind = SemanticSourceTargetKind::Method;
+    selected.declaration_name = "create".into();
+    let span = Span::new(70, 80);
+    let mut checked = super::TypeCheckInfo::default();
+    checked
+        .declarations
+        .named_type_identities
+        .insert("Alias".into(), owner.clone());
+    checked
+        .declarations
+        .named_type_identities
+        .insert("ZOwner".into(), owner.clone());
+    checked.declarations.body_ir_trait_adoptions.insert(
+        "ZOwner".into(),
+        vec![super::type_info::BodyIrCheckedTraitAdoption {
+            trait_identity,
+            arguments: Vec::new(),
+            methods: Some(vec![method.clone()]),
+            fields: Vec::new(),
+            span: Span::new(3, 5),
+        }],
+    );
+    checked.traits.default_method_identities.insert(method.clone());
+    checked.record_resolved_identity(span, selected.clone());
+    checked.publish_adopted_defaults();
+    assert_eq!(checked.resolved_adopted_default_identity(span), Some(&method));
+    checked
+        .calls
+        .compiler_generated_member_identities
+        .insert(selected, owner);
+    assert_eq!(checked.resolved_adopted_default_identity(span), Some(&method));
+    Ok(())
+}

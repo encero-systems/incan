@@ -202,19 +202,45 @@ impl TypeChecker {
             }
         }
         self.retain_body_ir_runtime_outputs(info, &names, &mut bindings);
+        self.publish_body_ir_call_instantiation(
+            info,
+            &names,
+            &bindings,
+            legacy_bindings,
+            span,
+            identity,
+            logical_result,
+            written_type_arguments,
+        );
+    }
+
+    /// Publish the complete executable instantiation and preserve its source-facing result. Open source calls
+    /// retain their eligible deferred selection instead, using the same normalized bindings.
+    #[allow(clippy::too_many_arguments)] // Source recovery and the selected executable instantiation have separate inputs.
+    fn publish_body_ir_call_instantiation(
+        &mut self,
+        info: &FunctionInfo,
+        names: &[String],
+        bindings: &HashMap<String, ResolvedType>,
+        legacy_bindings: &HashMap<String, ResolvedType>,
+        span: Span,
+        identity: Option<&CanonicalSymbolId>,
+        logical_result: ResolvedType,
+        written_type_arguments: bool,
+    ) {
         let arguments: Option<Vec<_>> = names
             .iter()
             .map(|name| bindings.get(name).filter(|ty| concrete(ty)).cloned())
             .collect();
         if let Some(arguments) = arguments {
             self.type_info.calls.body_ir_call_type_arguments.insert(span, arguments);
-            let result = substitute_resolved_type(&normalized(&info.return_type, &names, self), &bindings);
-            self.retain_body_ir_call_parameters(info, &names, &bindings, span);
+            let result = substitute_resolved_type(&normalized(&info.return_type, names, self), bindings);
+            self.retain_body_ir_call_parameters(info, names, bindings, span);
             tracing::debug!(target: "incan::invocation", identity = ?identity, declared = ?info.return_type, names = ?names, bindings = ?bindings, result = ?result, "direct-route checked call result");
             if concrete(&result) {
                 // The callee's frame returns native frozen storage where the checker reads its source view (#2447).
                 let executable = self
-                    .native_frozen_call_storage(&info.return_type, &names, &bindings)
+                    .native_frozen_call_storage(&info.return_type, names, bindings)
                     .unwrap_or_else(|| result.clone());
                 self.type_info.calls.body_ir_call_result_types.insert(span, executable);
             }
@@ -228,7 +254,7 @@ impl TypeChecker {
                 self.type_info.calls.inferred_call_result_types.insert(span, result);
             }
         } else {
-            self.retain_open_source_call(info, &names, &bindings, legacy_bindings, span, identity);
+            self.retain_open_source_call(info, names, bindings, legacy_bindings, span, identity);
         }
     }
 
