@@ -196,6 +196,9 @@ impl CheckedOperationSites {
             if operation.address.site.0 >= self.sites.len() || !positions.insert(operation.address) {
                 return Err("invalid or duplicate checked operation address");
             }
+            if operation.facts.is_empty() && !matches!(operation.address.input, OperationInput::FormatPart(_)) {
+                return Err("checked operation has no declared facts for its input");
+            }
             if operation
                 .facts
                 .iter()

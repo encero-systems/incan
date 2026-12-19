@@ -389,13 +389,20 @@ pub fn lower_string_field_assignment(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    // The text temporary is reserved before a displayed value selects its own storage, as the reference reserves it.
-    let mut replacement = temporary(builder, PlanType::String, span);
-    match value {
-        Rvalue::Use(operand) => replacement = display_operand(builder, operand, span)?,
-        Rvalue::Format(parts) => lower_format(builder, replacement.clone(), parts, span)?,
+    let replacement = match value {
+        Rvalue::Use(operand) => {
+            // Reserve the reference slot before display selects its own storage.
+            let _slot = temporary(builder, PlanType::String, span);
+            display_operand(builder, operand, span)?
+        }
+        Rvalue::Format(parts) => {
+            let format = crate::formatting::PreparedFormat::at_statement(builder, parts)?;
+            let slot = temporary(builder, PlanType::String, span);
+            lower_format(builder, slot.clone(), format, span)?;
+            slot
+        }
         _ => return Err("unsupported Body IR string field Rvalue outside formatting".into()),
-    }
+    };
     let continuation = builder.new_block(span);
     let cleanup = cleanup_exit(builder, span);
     builder.finish(

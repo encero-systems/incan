@@ -660,7 +660,7 @@ pub(crate) fn lower_frame_body(
         text_loops,
     };
     let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, start)?;
-    if let Some(table) = operation_table.filter(|table| !table.operations.is_empty()) {
+    if let Some(table) = operation_table {
         if !helpers.is_empty() {
             crate::operation_recipes::lend_eager_helpers(&table, helpers, &mut operation_helpers)?;
         }

@@ -21,18 +21,29 @@ use crate::layout_types::shared_receiver_type;
 use crate::numerics::has_sized_numeric;
 
 /// Retain the checked sites where the formatter can require a native trait operation.
-pub(crate) fn visit_format_uses(
-    body: &Body,
-    statement: &Statement,
-    mut retain: impl FnMut(OperationInput, FrameFormatFacts),
-) {
-    let mut observe = |input, operand: &Operand, style| {
+pub(crate) enum FormatInput {
+    /// A literal at its original interpolation index.
+    Text(usize),
+    /// A selected value whose native formatter may require an effect.
+    Value(OperationInput, FrameFormatFacts),
+}
+
+/// Project format parts and selected value observations in source order.
+pub(crate) fn visit_format_uses(body: &Body, statement: &Statement, mut retain: impl FnMut(FormatInput)) {
+    walk_format_inputs(body, statement, |input| {
+        let (input, operand, style) = match input {
+            FormatOperand::Text(part) => {
+                retain(FormatInput::Text(part));
+                return;
+            }
+            FormatOperand::Value(input, operand, style) => (input, operand, style),
+        };
         let Operand::Place(read) = operand else { return };
         let Some(local) = read.place.local_id().map(|local| local.index()) else {
             return;
         };
         if let Some(indexed) = checked_frozen_format_path(body, operand) {
-            retain(
+            retain(FormatInput::Value(
                 input,
                 FrameFormatFacts {
                     local,
@@ -41,7 +52,7 @@ pub(crate) fn visit_format_uses(
                     style,
                     start: statement.span.start,
                 },
-            );
+            ));
             return;
         }
         if style == FormatStyle::Display
@@ -64,7 +75,7 @@ pub(crate) fn visit_format_uses(
             checked_collection_fields(&read.place)
         };
         if let Some(fields) = fields {
-            retain(
+            retain(FormatInput::Value(
                 input,
                 FrameFormatFacts {
                     local,
@@ -73,10 +84,9 @@ pub(crate) fn visit_format_uses(
                     style,
                     start: statement.span.start,
                 },
-            );
+            ));
         }
-    };
-    visit_format_operands(body, statement, &mut observe);
+    });
 }
 
 /// Retain the checked indexes and fields of a format operand whose root has immutable collection storage.
@@ -108,14 +118,36 @@ pub(crate) fn visit_format_operands(
     statement: &Statement,
     mut observe: impl FnMut(OperationInput, &Operand, FormatStyle),
 ) {
+    walk_format_inputs(body, statement, |input| {
+        if let FormatOperand::Value(input, operand, style) = input {
+            observe(input, operand, style);
+        }
+    });
+}
+
+/// Raw parts of the existing checked format-input walk.
+enum FormatOperand<'a> {
+    Text(usize),
+    Value(OperationInput, &'a Operand, FormatStyle),
+}
+
+/// Walk original format parts or builtin operands without allocating a new input list.
+fn walk_format_inputs<'a>(body: &Body, statement: &'a Statement, mut observe: impl FnMut(FormatOperand<'a>)) {
     match &statement.kind {
         StatementKind::Assign {
             rvalue: Rvalue::Format(parts),
             ..
         } => {
             for (position, part) in parts.iter().enumerate() {
-                if let FormatPart::Expr { operand, style } = part {
-                    observe(OperationInput::FormatPart(position), operand, *style);
+                match part {
+                    FormatPart::Literal(_) => observe(FormatOperand::Text(position)),
+                    FormatPart::Expr { operand, style } => {
+                        observe(FormatOperand::Value(
+                            OperationInput::FormatPart(position),
+                            operand,
+                            *style,
+                        ));
+                    }
                 }
             }
         }
@@ -126,21 +158,33 @@ pub(crate) fn visit_format_operands(
         } if matches!(call.builtin, Some(BuiltinFnId::Str | BuiltinFnId::Print)) => {
             for (position, argument) in args.iter().enumerate() {
                 if let Some(operand) = argument.as_one() {
-                    observe(OperationInput::WrittenArgument(position), operand, FormatStyle::Display);
+                    observe(FormatOperand::Value(
+                        OperationInput::WrittenArgument(position),
+                        operand,
+                        FormatStyle::Display,
+                    ));
                 }
             }
         }
         StatementKind::Return { value: Some(operand) }
             if body.return_type == IncanType::Primitive(IncanPrimitiveType::Str) && body.returned_view.is_none() =>
         {
-            observe(OperationInput::Result, operand, FormatStyle::Display);
+            observe(FormatOperand::Value(
+                OperationInput::Result,
+                operand,
+                FormatStyle::Display,
+            ));
         }
         StatementKind::Assert {
             kind: AssertionKind::Condition { cond },
             message: Some(operand),
             ..
         } if !matches!(cond, Operand::Constant(Constant::Bool(true))) => {
-            observe(OperationInput::WrittenArgument(1), operand, FormatStyle::Display);
+            observe(FormatOperand::Value(
+                OperationInput::WrittenArgument(1),
+                operand,
+                FormatStyle::Display,
+            ));
         }
         _ => {}
     }

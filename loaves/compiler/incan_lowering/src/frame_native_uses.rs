@@ -456,9 +456,11 @@ impl FrameSelection<'_> {
                 dependencies,
             )?;
         }
-        for format in &facts.formats {
-            self.retain_native_use(
-                FrameNativeUse::Format(format),
+        for (position, format) in facts.formats.iter().enumerate() {
+            self.declare_interpolation(
+                format,
+                Some(position),
+                None,
                 intrinsics,
                 location(format.start),
                 native_owner,
@@ -1097,7 +1099,7 @@ impl FrameSelection<'_> {
     }
 
     /// Build the native bridge or metadata requirement from checked identities and the declared layout tables.
-    fn native_use(
+    pub(super) fn native_use(
         &self,
         intrinsics: &[EnumDeclaration],
         effect: FrameNativeUse<'_>,

@@ -148,15 +148,32 @@ fn verify_collection_recipe_claims(
         &indexes,
     );
     assert!(!native.callables.is_empty());
-    if let Some((bytes, owner, address)) = without_race_recipe(&recipe_bytes, &native.declarations.externals)? {
-        let extent = incan_lowering::NativeRecipeExtent::read(bytes.as_slice())?;
-        let frames =
-            PreparedOrdinaryFrames::read_native_receipt(extent, layouts, None, &native.declarations.externals)?;
-        let refused = CheckedBodyProvider::new(frames, source_enums);
-        assert!(matches!(
-            refused.claim(owner, &inputs),
-            Err(error) if error.to_string().contains(&address)
-        ));
+    use incan_mir_plan_native::operation_recipe::{FormatOperation, OperationRoute};
+    for (name, select) in [
+        (
+            "race_answer",
+            (|route| matches!(route, OperationRoute::Race(_))) as fn(&OperationRoute) -> bool,
+        ),
+        ("format_diagnostic_fields", |route| {
+            matches!(route, OperationRoute::Format(FormatOperation::Text))
+        }),
+    ] {
+        if let Some(owner) = native.callables.iter().position(|header| header.name.ends_with(name)) {
+            let (bytes, address) = without_recipe(&recipe_bytes, &native.declarations.externals, owner, select)?
+                .ok_or("reached checked frame has no selected fixture recipe")?;
+            let extent = incan_lowering::NativeRecipeExtent::read(bytes.as_slice())?;
+            let frames = PreparedOrdinaryFrames::read_native_receipt(
+                extent,
+                std::sync::Arc::clone(&layouts),
+                None,
+                &native.declarations.externals,
+            )?;
+            let refused = CheckedBodyProvider::new(frames, source_enums);
+            assert!(matches!(
+                refused.claim(owner, &inputs),
+                Err(error) if error.to_string().contains(&address)
+            ));
+        }
     }
     for (position, header) in native.callables.iter().enumerate() {
         let resident = native.bodies.claim(position, &inputs)?;
@@ -166,14 +183,16 @@ fn verify_collection_recipe_claims(
     Ok(())
 }
 
-/// Reissue a valid envelope with one race recipe removed and all of the original effects intact.
-fn without_race_recipe(
+/// Reissue a valid envelope without the selected operation, retaining the original effect inventory.
+fn without_recipe(
     encoded: &[u8],
     externals: &[incan_mir_plan_native::ExternalFunction],
-) -> Result<Option<(Vec<u8>, usize, String)>, String> {
+    owner: usize,
+    select: impl Fn(&incan_mir_plan_native::operation_recipe::OperationRoute) -> bool,
+) -> Result<Option<(Vec<u8>, String)>, String> {
     use incan_mir_plan_native::nominal::preserving_remap;
     use incan_mir_plan_native::operation_recipe::{
-        BorrowedOperationFrame, OperationRoute, decode_operation_recipe_root, encode_operation_recipe_root,
+        BorrowedOperationFrame, decode_operation_recipe_root, encode_operation_recipe_root,
     };
     let (header, mut roots) = encoded.split_at_checked(8).ok_or("short recipe section header")?;
     let mut changed = header.to_vec();
@@ -186,17 +205,11 @@ fn without_race_recipe(
         }
         let (root, rest) = remaining.split_at_checked(length).ok_or("short recipe root")?;
         let mut frames = decode_operation_recipe_root(root.to_vec(), &mut preserving_remap(), externals)?;
-        for frame in &mut frames {
-            let Some(position) = frame
-                .table
-                .operations
-                .iter()
-                .position(|op| matches!(op.route, OperationRoute::Race(_)))
-            else {
+        for frame in frames.iter_mut().filter(|frame| frame.selector.pending == owner) {
+            let Some(position) = frame.table.operations.iter().position(|op| select(&op.route)) else {
                 continue;
             };
             let operation = frame.table.operations.remove(position);
-            assert!(!operation.effects.is_empty() && !frame.table.effects.is_empty());
             let mut parent = Some(operation.address.site);
             let mut path = Vec::new();
             while let Some(site) = parent {
@@ -205,7 +218,6 @@ fn without_race_recipe(
                 parent = site.parent;
             }
             path.reverse();
-            let owner = frame.selector.pending;
             let input = operation.address.input;
             let views: Vec<_> = frames
                 .iter()
@@ -219,7 +231,7 @@ fn without_race_recipe(
             changed.extend(length.to_be_bytes());
             changed.extend(&bytes);
             changed.extend(rest);
-            return Ok(Some((changed, owner, format!("at {path:?} input {input:?}"))));
+            return Ok(Some((changed, format!("at {path:?} input {input:?}"))));
         }
         changed.extend(size);
         changed.extend(root);

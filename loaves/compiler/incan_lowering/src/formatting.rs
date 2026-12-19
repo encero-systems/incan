@@ -2,6 +2,7 @@
 
 use crate::decls::has_derive;
 use incan_lang::lang::derives::DeriveId;
+use incan_mir_plan_native::operation_recipe::{FormatOperation, OperationEffect, OperationRoute};
 use incan_mir_plan_native::{
     CalleeKind, Carrier, Constant, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
     assign as plan_assign, carrier_position, is_carrier_index,
@@ -10,6 +11,7 @@ use incan_semantics_core::body_ir::{
     Constant as SourceConstant, FormatPart, FormatStyle, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
     Rvalue,
 };
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::checked_values::{clone_nominal_operand, scalar_place};
 use crate::collections::{is_collection, is_owned_collection};
@@ -40,17 +42,39 @@ use crate::tuples::{display_tuple, flat_tuple_display, tuple_debug_formatted};
 use crate::validation_errors::{display_validation_error, validation_error_reference};
 use crate::value_enum_methods::{select_value_enum_raw, value_enum_raw_type};
 
-/// Lower an f-string, retaining literal boundaries and the checked display or nominal Debug style.
-pub fn lower_format(
+/// A checked interpolation admitted at the current statement before allocating text storage.
+pub(crate) struct PreparedFormat<'a>(&'a [FormatPart]);
+
+impl<'a> PreparedFormat<'a> {
+    /// Check the inline text rows before any part can materialize a value.
+    pub(crate) fn at_statement(builder: &Builder, retained: &'a [FormatPart]) -> Result<Self, String> {
+        if builder.operation_cursor.is_some() {
+            for (position, part) in retained.iter().enumerate() {
+                if matches!(part, FormatPart::Literal(_)) {
+                    let claim = builder.require_operation(OperationInput::FormatPart(position))?;
+                    if !matches!(claim.recipe().route, OperationRoute::Format(FormatOperation::Text)) {
+                        return Err("interpolation text has an incompatible native recipe".into());
+                    }
+                }
+            }
+        }
+        Ok(Self(retained))
+    }
+}
+
+/// Lower an admitted interpolation, keeping the checked display order and literal boundaries.
+pub(crate) fn lower_format(
     builder: &mut Builder,
     destination: Place,
-    retained: &[FormatPart],
+    PreparedFormat(retained): PreparedFormat<'_>,
     span: &SourceSpan,
 ) -> Result<(), String> {
     let mut parts = vec![String::new()];
     let mut values: Vec<Place> = Vec::new();
-    for part in retained {
-        append_format_part(builder, part, &mut parts, &mut values, span)?;
+    for (position, part) in retained.iter().enumerate() {
+        builder.at_helper_site(crate::helper_sites::HelperSite::FormatPart(position), |builder| {
+            append_format_part(builder, part, &mut parts, &mut values, span)
+        })?;
     }
     format_parts(builder, destination, &parts, &values, span);
     Ok(())
@@ -562,14 +586,21 @@ pub fn native_format_text(
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let ty = value_type(builder, &operand)?;
+    let target = if let Some(claim) = builder.checked_format_part()
+        && let OperationRoute::Format(FormatOperation::Native(effect)) = claim.recipe().route
+    {
+        let Some(OperationEffect::Target { callee, external: None }) = claim.effects().get(effect) else {
+            return Err("interpolation formatter has an incompatible native effect".into());
+        };
+        if !matches!(&callee.kind, CalleeKind::FormatValue(expected, style) if expected == &ty && *style == debug) {
+            return Err("interpolation formatter disagrees with its declared operand".into());
+        }
+        callee.kind.clone()
+    } else {
+        CalleeKind::FormatValue(ty, debug)
+    };
     let result = temporary(builder, PlanType::String, span);
-    terminate_call(
-        builder,
-        CalleeKind::FormatValue(ty, debug),
-        vec![operand],
-        result.clone(),
-        span,
-    );
+    terminate_call(builder, target, vec![operand], result.clone(), span);
     builder.owned.push(result.local);
     Ok(result)
 }
@@ -631,8 +662,9 @@ pub fn lower_string_assignment(
     }
     let text = match value {
         Rvalue::Format(parts) => {
+            let format = PreparedFormat::at_statement(builder, parts)?;
             let text = temporary(builder, PlanType::String, span);
-            lower_format(builder, text.clone(), parts, span)?;
+            lower_format(builder, text.clone(), format, span)?;
             text
         }
         Rvalue::Use(operand) => display_operand(builder, operand, span)?,

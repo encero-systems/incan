@@ -369,6 +369,18 @@ impl DemandProjection {
                 }
                 self.facts.formats.push(format);
             }
+            DeclaredFrameInput::FormatText(position) => {
+                if let Some(site) = site {
+                    let site = self.sites.statement(site.branches, site.position);
+                    self.operations.push(CheckedOperation {
+                        address: OperationAddress {
+                            site,
+                            input: OperationInput::FormatPart(position),
+                        },
+                        facts: Vec::new(),
+                    });
+                }
+            }
             DeclaredFrameInput::OwnedClone(clone) => {
                 self.ordered(ExternalUseOrder::OwnedClone, start);
                 self.facts.owned_clones.push(clone);

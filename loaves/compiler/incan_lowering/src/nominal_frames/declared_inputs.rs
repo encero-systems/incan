@@ -49,8 +49,12 @@ pub(super) fn visit_statement_storage<'a>(
         crate::frame_rust_items::visit_rust_items(&statement.kind, |path| {
             visit(DeclaredFrameInput::RustItem(path), start);
         });
-        crate::frame_format_uses::visit_format_uses(body, statement, |input, format| {
-            visit(DeclaredFrameInput::Format(input, format), start);
+        crate::frame_format_uses::visit_format_uses(body, statement, |format| {
+            use crate::frame_format_uses::FormatInput;
+            match format {
+                FormatInput::Text(position) => visit(DeclaredFrameInput::FormatText(position), start),
+                FormatInput::Value(input, format) => visit(DeclaredFrameInput::Format(input, format), start),
+            }
         });
         crate::frame_clone_uses::visit_owned_clones(body, statement, guarded_match.is_some(), |clone| {
             visit(DeclaredFrameInput::OwnedClone(clone), start);

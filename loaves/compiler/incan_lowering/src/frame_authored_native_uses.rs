@@ -114,13 +114,21 @@ impl FrameSelection<'_> {
                 native_owner,
                 dependencies,
             ),
-            DeclaredFrameInput::Format(_, format) => self.retain_native_use(
-                FrameNativeUse::Format(&format),
+            DeclaredFrameInput::Format(input, format) => self.declare_interpolation(
+                &format,
+                None,
+                lexical.map(|lexical| (lexical, input)),
                 intrinsics,
                 location(format.start),
                 native_owner,
                 dependencies,
             ),
+            DeclaredFrameInput::FormatText(part) => {
+                if let Some(lexical) = lexical {
+                    dependencies.operations.format_text(lexical, part);
+                }
+                Ok(())
+            }
             DeclaredFrameInput::OwnedClone(clone) => self.retain_native_use(
                 FrameNativeUse::OwnedClone(&clone),
                 intrinsics,
@@ -189,6 +197,39 @@ impl FrameSelection<'_> {
                 }
             }
         }
+    }
+
+    /// Close the formatter selected by declaration preparation and retain it at an issued interpolation input.
+    pub(super) fn declare_interpolation(
+        &self,
+        format: &internal_models_native::namespace_nominal_records::FrameFormatFacts,
+        position: Option<usize>,
+        lexical: Option<(
+            (
+                &[internal_models_native::namespace_nominal_records::ClosureBranch],
+                usize,
+            ),
+            internal_models_native::namespace_operation_sites::OperationInput,
+        )>,
+        intrinsics: &[EnumDeclaration],
+        span: SourceSpan,
+        native_owner: &str,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        let callee = self
+            .native_use(
+                intrinsics,
+                FrameNativeUse::Format(format),
+                &span,
+                dependencies,
+                native_owner,
+            )?
+            .map(|kind| Callee { kind, span });
+        dependencies
+            .operations
+            .format_value(position, lexical, format.style, callee.clone());
+        dependencies.calls.extend(callee);
+        Ok(())
     }
 
     /// Retain the checked effect with its native signature and source location.

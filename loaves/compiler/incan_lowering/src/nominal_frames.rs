@@ -260,6 +260,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     Clone(CloneCallFacts),
     /// A formatting site belonging to this executable.
     Format(OperationInput, FrameFormatFacts),
+    /// Literal interpolation part, recorded even though it has no native input or effect.
+    FormatText(usize),
     /// Stored authority for an implicit copy.
     OwnedClone(OwnedCloneFacts),
     /// Checked borrower of a whole static model's native guard.
@@ -450,7 +452,11 @@ pub(crate) fn closure_format_uses(owner: &Body, statements: &[Statement]) -> Vec
         &mut false,
         &mut |statement, site| {
             if site.is_some_and(|site| site.match_result.is_none()) {
-                crate::frame_format_uses::visit_format_uses(owner, statement, |_, format| formats.push(format));
+                crate::frame_format_uses::visit_format_uses(owner, statement, |format| {
+                    if let crate::frame_format_uses::FormatInput::Value(_, format) = format {
+                        formats.push(format);
+                    }
+                });
             }
         },
         None,

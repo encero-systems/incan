@@ -50,6 +50,13 @@ impl OperationClosure {
             })
             .collect();
         self.table.sites = Arc::clone(&sites.sites);
+        self.table.operations.extend(
+            sites
+                .operations
+                .iter()
+                .filter(|operation| operation.facts.is_empty())
+                .map(|operation| format_text(operation.address)),
+        );
         self.retained = Some(RetainedSites { facts, race_arms });
     }
 
@@ -101,6 +108,75 @@ impl OperationClosure {
             effects: vec![callbacks[0], callbacks[1], constructor],
         });
         Ok(())
+    }
+
+    /// Author a no-effect interpolation part with its original index.
+    pub(crate) fn format_text(
+        &mut self,
+        (branches, statement): (
+            &[internal_models_native::namespace_nominal_records::ClosureBranch],
+            usize,
+        ),
+        part: usize,
+    ) {
+        let site = self.authored.statement(branches, statement);
+        self.table.operations.push(format_text(OperationAddress {
+            site,
+            input: OperationInput::FormatPart(part),
+        }));
+    }
+
+    /// Retain the already selected formatter at its original interpolation input.
+    pub(crate) fn format_value(
+        &mut self,
+        position: Option<usize>,
+        authored: Option<(
+            (
+                &[internal_models_native::namespace_nominal_records::ClosureBranch],
+                usize,
+            ),
+            OperationInput,
+        )>,
+        style: incan_semantics_core::body_ir::FormatStyle,
+        callee: Option<incan_mir_plan_native::Callee>,
+    ) {
+        use incan_mir_plan_native::operation_recipe::FormatOperation;
+
+        let address = if let Some(position) = position {
+            self.retained
+                .as_ref()
+                .and_then(|retained| retained.facts.get(&(OperationFactKind::Format, position)))
+                .copied()
+        } else {
+            authored.map(|((branches, statement), input)| {
+                let site = self.authored.statement(branches, statement);
+                OperationAddress { site, input }
+            })
+        };
+        let Some(address) = address.filter(|address| matches!(address.input, OperationInput::FormatPart(_))) else {
+            return;
+        };
+        let (route, effects) = if let Some(callee) = callee {
+            let effect = self.table.effects.len();
+            self.table
+                .effects
+                .push(OperationEffect::Target { callee, external: None });
+            (FormatOperation::Native(effect), vec![effect])
+        } else {
+            (
+                FormatOperation::Scalar {
+                    debug: style == incan_semantics_core::body_ir::FormatStyle::Debug,
+                },
+                Vec::new(),
+            )
+        };
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Format(route),
+            operands: Vec::new(),
+            result: OperationResult::Temporary(incan_mir_plan_native::PlanType::String),
+            effects,
+        });
     }
 
     /// Close a vector method from the exact declared target, callable arguments and native result.
@@ -348,6 +424,17 @@ impl OperationClosure {
         }
         offset_helpers(&mut self.table, preceding_helpers);
         self.table
+    }
+}
+
+/// Inline text changes the containing format without evaluating a native value.
+fn format_text(address: OperationAddress) -> OperationRecipe {
+    OperationRecipe {
+        address,
+        route: OperationRoute::Format(incan_mir_plan_native::operation_recipe::FormatOperation::Text),
+        operands: Vec::new(),
+        result: OperationResult::None,
+        effects: Vec::new(),
     }
 }
 

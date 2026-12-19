@@ -452,7 +452,10 @@ fn assign_stored_value(
         Rvalue::Use(SourceOperand::Constant(SourceConstant::None)) => {
             return lower_none_assignment(builder, target, span);
         }
-        Rvalue::Format(parts) => return lower_format(builder, target, parts, span),
+        Rvalue::Format(parts) => {
+            let format = crate::formatting::PreparedFormat::at_statement(builder, parts)?;
+            return lower_format(builder, target, format, span);
+        }
         Rvalue::BinaryOp(operator, left, right) => match operator {
             BinOp::Pow => return lower_power_operator(builder, target, left, right, span),
             BinOp::And | BinOp::Or | BinOp::FloorDiv | BinOp::Mod => {

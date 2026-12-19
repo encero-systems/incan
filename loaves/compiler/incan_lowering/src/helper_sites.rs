@@ -22,6 +22,7 @@ pub(crate) enum HelperSite {
     ArmResult,
     Input(usize),
     CallInput(usize),
+    FormatPart(usize),
     CollectionElement { local: usize, entry: usize, input: usize },
     CollectionWrite(usize),
     Store(usize),
@@ -59,7 +60,7 @@ impl HelperSite {
             Self::Statement(index) => write!(name, "_s{index}"),
             Self::Then => write!(name, "_then"),
             Self::Else => write!(name, "_else"),
-            Self::Block | Self::ArmResult => Ok(()),
+            Self::Block | Self::ArmResult | Self::FormatPart(_) => Ok(()),
             Self::MatchArm(index) => write!(name, "_m{index}"),
             Self::RaceArm(index) => write!(name, "_r{index}"),
             Self::MatchGuard => write!(name, "_guard"),
@@ -162,6 +163,16 @@ impl Builder {
             Some(HelperSite::CallInput(slot)) => Some(OperationInput::BoundParameter(*slot)),
             _ => None,
         }
+    }
+
+    /// Borrow the formatter selected for the nearest active interpolation part.
+    pub(crate) fn checked_format_part(&self) -> Option<crate::operation_cursor::OperationClaim> {
+        let HelperSite::FormatPart(position) = self.helper_sites.last()? else {
+            return None;
+        };
+        self.operation_cursor
+            .as_ref()?
+            .claim(OperationInput::FormatPart(*position))
     }
 
     /// Borrow the already placed helper ABI named by the selected operation, without constructing its body.
