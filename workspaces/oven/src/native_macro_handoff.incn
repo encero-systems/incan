@@ -23,6 +23,7 @@ from core_process import CompilerContainment, CompilerGrant, CompilerOutput, set
 from files import discard_file, json_text, make_directory, open_stream, read_bytes, read_json
 from frozen_inputs import observation as frozen_observation, registry_selection
 from home_paths import bakery
+from jec import begin, record
 from json_fields import required_flag, required_items, required_text, string_value
 from macro_policy import MacroMode, macro_authority
 from macro_grant_receipt import MacroGrantPaths
@@ -32,6 +33,7 @@ from observation import file_digest, query_status, trace
 from pub::incan_platform.children import ChildTerminal, CompilerPipe
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.ipc import session_id
+from pub::incan_platform.trace import Operation
 from publication import place, publish, publish_binary
 from request_directory import working_directory
 from request_environment import environment_value
@@ -188,7 +190,9 @@ model Worker:
         sdk_capture: Option[SdkCapture] = match plan.sdk != "" and handoff.artifacts.authority.mode == MacroMode.Governed:
             true => Some(SdkCapture.start(Path(plan.sdk))?)
             false => None
+        clock = begin()
         status = self.compile()?
+        record(Operation.DriverRequest, handoff.packet.0, clock)
         if handoff.diagnostics.trace_directory != "":
             if let Err(reason) = self.export_trace(outputs, Path(handoff.diagnostics.trace_directory)):
                 trace(f"native compiler trace incomplete: {reason}")

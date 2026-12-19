@@ -13,6 +13,7 @@ from std.json import JsonValue, parse
 from std.primitives.hash import sha256
 from std.primitives.text import copy_frozen_bytes
 from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, locate_value
+from pub::incan_platform.trace import Operation
 from pub::internal_models.namespace_references import NamespaceReference, namespace_reference_filename
 from pub::internal_models.records import encode_record_key
 from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_namespace_view
@@ -441,10 +442,10 @@ def require_prime_scale_extent(
         return Err("prime-interface worker issue has no generation")
     if (route == "cold" and generation != "-") or route not in ["worker", "cold"]:
         return Err("prime-interface has an unexpected driver route")
-    mut operation = "driver_spawn"
+    mut operation = Operation.DriverSpawn
     if route == "worker":
-        operation = "driver_request"
-    if driver_operations(fresh, operation, f"--unit {descriptor}", clock) != 1:
+        operation = Operation.DriverRequest
+    if driver_operations(fresh, [operation.value()], f"--unit {descriptor}", clock) != 1:
         return Err("prime-interface has no unique completed driver operation for the issued unit")
     return require_prime_native(fresh, main, output, route, clock)
 
@@ -520,12 +521,13 @@ def require_prime_handoff(
     packet = required_text(writer, "packet")?
     digest = required_text(writer, "packet_sha256")?
     size = integer_field(writer, "packet_size")?
+    operations = [Operation.DriverRequest.value(), Operation.DriverSpawn.value()]
     if (
         packet == "" or len(digest) != 64 or size <= 0
         or required_text(reader, "packet")? != packet
         or required_text(reader, "packet_sha256")? != digest
         or integer_field(reader, "packet_size")? != size
-        or driver_operations(fresh, "driver_spawn", packet, clock) != 1
+        or driver_operations(fresh, operations, packet, clock) != 1
     ):
         return Err("prime-interface native handoff differs from the completed frontend packet")
     return Ok(None)
@@ -556,12 +558,12 @@ def integer_field(row: JsonValue, key: str) -> Result[int, str]:
     return required_int(row, key)
 
 
-def driver_operations(rows: list[JsonValue], operation: str, key: str, clock: str) -> int:
+def driver_operations(rows: list[JsonValue], operations: list[str], key: str, clock: str) -> int:
     """Count the exact issuer's completed calls for the selected unit or handoff."""
     mut count = 0
     for row in rows:
         if (
-            text_field(row, "kind") == "span" and text_field(row, "operation") == operation
+            text_field(row, "kind") == "span" and text_field(row, "operation") in operations
             and text_field(row, "key") == key and text_field(row, "clock_id") == clock
             and text_field(row, "outcome") == "done"
         ):
