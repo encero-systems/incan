@@ -113,6 +113,20 @@ fn scalar_cell_intent(storage: &GlobalPlace, store: bool) -> Option<()> {
     Some(())
 }
 
+/// Identify a copied result whose module-local or sibling scalar declaration must supply its storage.
+pub(crate) fn checked_scalar_result(operand: &Operand) -> Option<&GlobalPlace> {
+    let Operand::Place(read) = operand else { return None };
+    if read.fact != OwnershipFact::Copy || !read.place.projection.is_empty() {
+        return None;
+    }
+    let cell = read.place.global()?;
+    if !matches!(cell.identity.origin, SymbolOrigin::Module(_)) {
+        return None;
+    }
+    scalar_cell_intent(cell, false)?;
+    Some(cell)
+}
+
 /// Record a whole-cell scalar operation without a field, ordinary operand, or synthetic helper.
 fn scalar_access(
     storage: StaticAccessFacts,
@@ -273,6 +287,32 @@ pub(crate) fn declare_access(
     if !has_native_static_cell(declaration) {
         return Ok(None);
     }
+    declare_native_cell_access(
+        frame,
+        slot,
+        access,
+        None,
+        native_owner,
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )
+}
+
+/// Declare a snapshot for a cell already admitted as native guarded storage.
+pub(crate) fn declare_native_cell_access(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    access: &StaticAccessFacts,
+    closed_carrier: Option<&PlanType>,
+    native_owner: &str,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<Option<(GuardedReadSignature, CalleeKind)>, String> {
+    let declaration = &frame.program.statics[slot];
     if linked_static(declaration).is_none() {
         let kind = local_cell_snapshot(declaration, slot).ok_or("checked snapshot lost its local storage")?;
         effects.push(NativeCallee {
@@ -281,23 +321,29 @@ pub(crate) fn declare_access(
         });
         return Ok(None);
     }
-    let storage = crate::layout_types::native_source_type(
-        &frame.program.constructors,
-        &frame.program.nominals,
-        &frame.program.enums,
-        frame.unions,
-        &access.storage_type,
-        intrinsics,
-        frame.file,
-    )?;
+    let restored;
+    let storage = if let Some(carrier) = closed_carrier {
+        carrier
+    } else {
+        restored = crate::layout_types::native_source_type(
+            &frame.program.constructors,
+            &frame.program.nominals,
+            &frame.program.enums,
+            frame.unions,
+            &access.storage_type,
+            intrinsics,
+            frame.file,
+        )?;
+        &restored
+    };
     if access.is_callable_cell() {
         externals.push(
-            linked_load_declaration(declaration, &storage, span)?
+            linked_load_declaration(declaration, storage, span)?
                 .ok_or("linked callable cell has no producer getter")?,
         );
         return Ok(None);
     }
-    declare_linked_snapshot(frame, slot, native_owner, &storage, span, externals).map(Some)
+    declare_linked_snapshot(frame, slot, native_owner, storage, span, externals).map(Some)
 }
 
 /// Declare the selected whole linked binding once its checked storage type is known.

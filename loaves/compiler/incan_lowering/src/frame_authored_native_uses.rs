@@ -145,19 +145,36 @@ impl FrameSelection<'_> {
                 None,
                 dependencies,
             ),
-            DeclaredFrameInput::StaticAccess(access) => {
-                self.declare_static_snapshot(&access, native_owner, intrinsics, &location(start), dependencies)
+            DeclaredFrameInput::StaticAccess(access, input) => {
+                let address = dependencies.operations.fact_address(
+                    None,
+                    lexical.zip(input).map(|((branch, site), input)| (branch, site, input)),
+                );
+                self.declare_static_snapshot(
+                    &access,
+                    address,
+                    native_owner,
+                    intrinsics,
+                    &location(start),
+                    dependencies,
+                )
             }
             DeclaredFrameInput::StaticWrite(write) => {
                 self.declare_static_write(&write, native_owner, intrinsics, &location(start), dependencies)
             }
-            DeclaredFrameInput::StaticCollectionRead(read) => self.declare_static_collection_read(
-                (&read, None),
-                native_owner,
-                intrinsics,
-                &location(start),
-                dependencies,
-            ),
+            DeclaredFrameInput::StaticCollectionRead(read, input) => {
+                let address = dependencies.operations.fact_address(
+                    None,
+                    lexical.zip(input).map(|((branch, site), input)| (branch, site, input)),
+                );
+                self.declare_static_collection_read(
+                    (&read, None, address),
+                    native_owner,
+                    intrinsics,
+                    &location(start),
+                    dependencies,
+                )
+            }
             DeclaredFrameInput::StaticMethod(call) => self.retain_native_use(
                 FrameNativeUse::StaticMethod(&call),
                 intrinsics,

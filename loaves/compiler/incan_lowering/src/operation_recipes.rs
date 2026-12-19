@@ -29,6 +29,18 @@ struct RetainedSites {
     race_arms: BTreeMap<(SiteOrdinal, usize), SiteOrdinal>,
 }
 
+/// Static storage and guard selected in the joined unit before it is assigned effect positions.
+pub(crate) struct SelectedScalarRead {
+    /// Canonical declaration's final slot in the joined unit.
+    pub(crate) slot: usize,
+    /// The declaring module initializes this storage before the load.
+    pub(crate) initialize: bool,
+    /// Runtime storage takes its initial literal and identity as arguments.
+    pub(crate) literal: bool,
+    /// A declared helper that copies the scalar under the producer's guard.
+    pub(crate) helper: Option<usize>,
+}
+
 impl OperationClosure {
     /// Bind the retained checked directory once before closing any positioned declaration inputs.
     pub(crate) fn retain(&mut self, sites: &CheckedOperationSites) {
@@ -81,6 +93,68 @@ impl OperationClosure {
         } else {
             authored.map(|(branches, statement)| self.authored.statement(branches, statement))
         }
+    }
+
+    /// Resolve a checked fact or authored input to the same admitted lexical address.
+    pub(crate) fn fact_address(
+        &mut self,
+        fact: Option<(OperationFactKind, usize)>,
+        authored: Option<(
+            &[internal_models_native::namespace_nominal_records::ClosureBranch],
+            usize,
+            OperationInput,
+        )>,
+    ) -> Option<OperationAddress> {
+        if let Some(fact) = fact {
+            self.retained.as_ref()?.facts.get(&fact).copied()
+        } else {
+            authored.map(|(branches, statement, input)| OperationAddress {
+                site: self.authored.statement(branches, statement),
+                input,
+            })
+        }
+    }
+
+    /// Bind one copied cell load to its selected runtime entry or native guard.
+    pub(crate) fn scalar_read(
+        &mut self,
+        address: OperationAddress,
+        selection: SelectedScalarRead,
+        callee: incan_mir_plan_native::Callee,
+        declaration: Option<usize>,
+        carrier: incan_mir_plan_native::PlanType,
+    ) {
+        use incan_mir_plan_native::operation_recipe::ScalarReadOperation;
+
+        let target = self.table.effects.len();
+        self.table.effects.push(OperationEffect::Target {
+            callee,
+            external: None,
+            declaration,
+        });
+        let mut effects = vec![target];
+        let helper = selection.helper.map(|position| {
+            let effect = self.table.effects.len();
+            self.table.effects.push(OperationEffect::Helper {
+                position,
+                evaluator: None,
+            });
+            effects.push(effect);
+            effect
+        });
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::ScalarRead(ScalarReadOperation {
+                slot: selection.slot,
+                target,
+                initialize: selection.initialize,
+                literal: selection.literal,
+                helper,
+            }),
+            operands: Vec::new(),
+            result: OperationResult::Temporary(carrier),
+            effects,
+        });
     }
 
     /// Keep a selected default's executable recipes under its caller's original parameter slot.

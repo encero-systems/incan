@@ -2,6 +2,7 @@
 
 use incan_mir_plan_native::{Callee, CalleeKind, EnumDeclaration, SourceSpan};
 use internal_models_native::namespace_nominal_records::{StaticAccessFacts, StaticFieldWriteFacts};
+use internal_models_native::namespace_operation_sites::OperationAddress;
 
 use super::FrameDependencies;
 use crate::closure_evaluator::LiftedDeclaration;
@@ -12,9 +13,10 @@ impl FrameSelection<'_> {
     /// Admit the helper signature and static guard for a checked shared collection read.
     pub(super) fn declare_static_collection_read(
         &self,
-        (read, fact): (
+        (read, fact, result): (
             &internal_models_native::namespace_nominal_records::StaticCollectionReadFacts,
             Option<usize>,
+            Option<OperationAddress>,
         ),
         native_owner: &str,
         intrinsics: &[EnumDeclaration],
@@ -22,6 +24,9 @@ impl FrameSelection<'_> {
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
+        if let Some(address) = result {
+            return self.declare_scalar_result(&read.storage, address, native_owner, intrinsics, span, dependencies);
+        }
         if let StaticCollectionOperation::TextComparison(operator)
         | StaticCollectionOperation::StructuralComparison(operator) = read.operation
         {
@@ -78,11 +83,15 @@ impl FrameSelection<'_> {
     pub(super) fn declare_static_snapshot(
         &self,
         access: &StaticAccessFacts,
+        result: Option<OperationAddress>,
         native_owner: &str,
         intrinsics: &[EnumDeclaration],
         span: &SourceSpan,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
+        if let Some(address) = result {
+            return self.declare_scalar_result(access, address, native_owner, intrinsics, span, dependencies);
+        }
         if let Some((header, kind)) = crate::frame_static_access::declare_access(
             self,
             access,
@@ -94,6 +103,77 @@ impl FrameSelection<'_> {
         )? {
             dependencies.retain_static_reader(header, kind, span);
         }
+        Ok(())
+    }
+
+    /// Resolve a checked scalar against the joined cell declaration before the reader opens its executable.
+    fn declare_scalar_result(
+        &self,
+        access: &StaticAccessFacts,
+        address: OperationAddress,
+        native_owner: &str,
+        intrinsics: &[EnumDeclaration],
+        span: &SourceSpan,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        use crate::computed_statics::{has_native_static_cell, is_computed_static};
+        use crate::operation_recipes::SelectedScalarRead;
+
+        let slot = crate::decls::static_slot_for(&self.program.statics, &access.storage, &access.storage_type)?;
+        let cell = &self.program.statics[slot];
+        let carrier = crate::layout_types::native_source_type(
+            &self.program.constructors,
+            &self.program.nominals,
+            &self.program.enums,
+            self.unions,
+            &access.storage_type,
+            intrinsics,
+            self.file,
+        )?;
+        let guarded = has_native_static_cell(cell);
+        let initialize = guarded && is_computed_static(cell);
+        let (target, placed, literal, helper) = if guarded {
+            let placed = dependencies.calls.len();
+            let declared = crate::frame_static_access::declare_native_cell_access(
+                self,
+                slot,
+                access,
+                Some(&carrier),
+                native_owner,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?;
+            let helper = declared.map(|(header, target)| dependencies.retain_static_reader(header, target, span));
+            let target = dependencies
+                .calls
+                .get(placed)
+                .ok_or("prepared scalar has no guarded load")?
+                .clone();
+            (target, Some(placed), false, helper)
+        } else {
+            let external = crate::frame_static_access::declare_scalar_access(cell, &carrier, false, span)?;
+            let literal = !external.parameters.is_empty();
+            let target = Callee {
+                kind: CalleeKind::External(external.path.clone()),
+                span: span.clone(),
+            };
+            dependencies.externals.push(external);
+            (target, None, literal, None)
+        };
+        dependencies.operations.scalar_read(
+            address,
+            SelectedScalarRead {
+                slot,
+                initialize,
+                literal,
+                helper,
+            },
+            target,
+            placed,
+            carrier,
+        );
         Ok(())
     }
 

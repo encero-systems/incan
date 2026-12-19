@@ -61,7 +61,7 @@ pub(super) fn visit_statement_storage<'a>(
         });
     }
     if let Some(guarded_match) = guarded_match {
-        visit(DeclaredFrameInput::StaticCollectionRead(guarded_match), start);
+        visit(DeclaredFrameInput::StaticCollectionRead(guarded_match, None), start);
     }
     if let incan_semantics_core::body_ir::StatementKind::Assign {
         rvalue: incan_semantics_core::body_ir::Rvalue::Closure { body, .. },
@@ -74,12 +74,25 @@ pub(super) fn visit_statement_storage<'a>(
         }
     }
     if let Some(statics) = statics {
+        let result_cell = match &statement.kind {
+            StatementKind::Return { value: Some(operand) } if site.is_some() => {
+                crate::frame_static_access::checked_scalar_result(operand)
+            }
+            _ => None,
+        };
+        let result_input = |access: &internal_models_native::namespace_nominal_records::StaticAccessFacts| {
+            result_cell
+                .is_some_and(|cell| cell.identity == access.storage)
+                .then_some(internal_models_native::namespace_operation_sites::OperationInput::Result)
+        };
         crate::frame_static_access::visit_checked_accesses(statement, statics, |access| {
-            visit(DeclaredFrameInput::StaticAccess(access), start);
+            let input = result_input(&access);
+            visit(DeclaredFrameInput::StaticAccess(access, input), start);
         });
         if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site {
             crate::frame_static_access::visit_scalar_accesses(statement, statics, position, branches, |read| {
-                visit(DeclaredFrameInput::StaticCollectionRead(read), start);
+                let input = result_input(&read.storage);
+                visit(DeclaredFrameInput::StaticCollectionRead(read, input), start);
             });
             if let Some(read) =
                 crate::frame_static_collections::checked_static_comparison(statement, position, branches)
@@ -90,10 +103,10 @@ pub(super) fn visit_statement_storage<'a>(
                         crate::frame_static_collections::checked_list_write(statement, statics, position, branches)
                     })
             {
-                visit(DeclaredFrameInput::StaticCollectionRead(read), start);
+                visit(DeclaredFrameInput::StaticCollectionRead(read, None), start);
             }
             crate::frame_static_collections::visit_value_reads(body, statement, statics, position, branches, |read| {
-                visit(DeclaredFrameInput::StaticCollectionRead(read), start);
+                visit(DeclaredFrameInput::StaticCollectionRead(read, None), start);
             });
         }
     }
@@ -241,7 +254,7 @@ pub(super) fn visit_call_inputs<'a>(
         && let Some(read) =
             crate::frame_static_collections::checked_read(callee, args, destination, statics, start, position, branches)
     {
-        visit(DeclaredFrameInput::StaticCollectionRead(read), start);
+        visit(DeclaredFrameInput::StaticCollectionRead(read, None), start);
     }
     if let Some(join) = crate::sequence_builtins::TextJoinInput::for_checked_call(body, callee, args, || {
         *generator.get_or_init(|| body.is_generator())

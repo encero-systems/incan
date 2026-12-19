@@ -254,6 +254,14 @@ fn emit_statement(module: &BodyIrModule, builder: &mut Builder, statement: &Sour
 /// Store the result in the return slot, drop every live owner, and return.
 fn lower_return(builder: &mut Builder, value: Option<&SourceOperand>, span: &SourceSpan) -> Result<(), String> {
     let result = match value {
+        Some(operand)
+            if builder.operation_cursor.is_some()
+                && crate::frame_static_access::checked_scalar_result(operand).is_some() =>
+        {
+            builder.at_helper_site(HelperSite::ScalarResult, |builder| {
+                return_operand(builder, operand, span)
+            })?
+        }
         Some(operand) => return_operand(builder, operand, span)?,
         None => literal(Constant::Unit, span),
     };

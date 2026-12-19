@@ -408,12 +408,22 @@ impl DemandProjection {
                 self.facts.owned_clones.push(clone);
             }
             DeclaredFrameInput::StaticMethod(call) => self.facts.static_methods.push(call),
-            DeclaredFrameInput::StaticAccess(access) => self.facts.static_accesses.push(access),
+            DeclaredFrameInput::StaticAccess(access, input) => {
+                if let Some((site, input)) = site.zip(input) {
+                    self.record_operation(
+                        site,
+                        input,
+                        OperationFactKind::StaticAccess,
+                        self.facts.static_accesses.len(),
+                    );
+                }
+                self.facts.static_accesses.push(access);
+            }
             DeclaredFrameInput::StaticWrite(write) => {
                 self.ordered(ExternalUseOrder::StaticWrite, start);
                 self.facts.static_writes.push(write);
             }
-            DeclaredFrameInput::StaticCollectionRead(read) => {
+            DeclaredFrameInput::StaticCollectionRead(read, input) => {
                 if matches!(
                     read.operation,
                     StaticCollectionOperation::StructuralComparison(_) | StaticCollectionOperation::TextComparison(_)
@@ -422,6 +432,13 @@ impl DemandProjection {
                     self.record_operation(
                         site,
                         OperationInput::Primary,
+                        OperationFactKind::StaticCollection,
+                        self.facts.static_collections.len(),
+                    );
+                } else if let Some((site, input)) = site.zip(input) {
+                    self.record_operation(
+                        site,
+                        input,
                         OperationFactKind::StaticCollection,
                         self.facts.static_collections.len(),
                     );

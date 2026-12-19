@@ -132,6 +132,7 @@ mod checked_fixture {
             decode_nominal_frames, encode_nominal_frames,
         };
         use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
+        use internal_models_native::namespace_operation_sites::{OperationFact, OperationFactKind, OperationInput};
 
         let reader = program.modules[program.own..]
             .iter()
@@ -150,6 +151,22 @@ mod checked_fixture {
         };
         assert_eq!(read.operation, StaticCollectionOperation::ScalarRead);
         assert_eq!(read.storage.storage.declaration_name, "VALUE");
+        let sites = frame
+            .demands
+            .operation_sites
+            .as_ref()
+            .ok_or("sibling scalar lost its checked operation sites")?;
+        assert!(
+            sites.operations.iter().any(|operation| {
+                operation.address.input == OperationInput::Result
+                    && operation.facts
+                        == [OperationFact {
+                            kind: OperationFactKind::StaticCollection,
+                            position: 0,
+                        }]
+            }),
+            "sibling scalar did not retain the exact result position"
+        );
         Ok(())
     }
 

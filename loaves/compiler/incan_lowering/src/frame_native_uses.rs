@@ -474,8 +474,19 @@ impl FrameSelection<'_> {
                 dependencies,
             )?;
         }
-        for access in &facts.static_accesses {
-            self.declare_static_snapshot(access, native_owner, intrinsics, &location(access.start), dependencies)?;
+        for (position, access) in facts.static_accesses.iter().enumerate() {
+            use internal_models_native::namespace_operation_sites::OperationFactKind;
+            let address = dependencies
+                .operations
+                .fact_address(Some((OperationFactKind::StaticAccess, position)), None);
+            self.declare_static_snapshot(
+                access,
+                address,
+                native_owner,
+                intrinsics,
+                &location(access.start),
+                dependencies,
+            )?;
         }
         for call in &facts.static_methods {
             self.retain_native_use(
@@ -575,9 +586,17 @@ impl FrameSelection<'_> {
                     )?;
                 }
                 ExternalUseOrder::StaticCollectionRead => {
+                    use internal_models_native::namespace_operation_sites::OperationFactKind;
                     let (position, read) = reads.next().ok_or(mismatch)?;
+                    let scalar = if read.operation.scalar_store() == Some(false) {
+                        dependencies
+                            .operations
+                            .fact_address(Some((OperationFactKind::StaticCollection, position)), None)
+                    } else {
+                        None
+                    };
                     self.declare_static_collection_read(
-                        (read, Some(position)),
+                        (read, Some(position), scalar),
                         native_owner,
                         intrinsics,
                         &location(read.storage.start),

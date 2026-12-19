@@ -158,6 +158,8 @@ pub enum OperationRoute {
     Compare(ComparisonOperation),
     /// Collection storage is set by the selected external or inline instruction.
     Collection(CollectionOperation),
+    /// Read a checked scalar cell through its selected storage and declaration.
+    ScalarRead(ScalarReadOperation),
     /// Execute a selected declaration or a typed dynamic value.
     Call(CallOperation),
     /// Render this input using the selected inline, scalar, or native formatter.
@@ -290,6 +292,21 @@ pub struct CollectionOperation {
     pub receiver: PlanType,
     /// Native effect when the selection requires a target.
     pub effect: Option<usize>,
+}
+
+/// One copied scalar whose native storage has been resolved in the joined unit.
+#[derive(PartialEq)]
+pub struct ScalarReadOperation {
+    /// Exact declaration slot in the unit's static table.
+    pub slot: usize,
+    /// Target that loads this cell.
+    pub target: usize,
+    /// Whether this cell needs its declaring module's computed initialization.
+    pub initialize: bool,
+    /// Supply the unit ID, cell slot and initial literal to legacy runtime storage.
+    pub literal: bool,
+    /// The native accessor taking a shared producer guard, when needed.
+    pub helper: Option<usize>,
 }
 
 /// A call to an admitted target or an evaluated callable value.
@@ -476,6 +493,19 @@ impl OperationRoute {
                 }
             },
             Self::Collection(collection) => collection.effect.is_none_or(target),
+            Self::ScalarRead(read) => {
+                let Some(OperationEffect::Target { callee, .. }) = effects.get(read.target) else {
+                    return Err("native scalar recipe names an absent target".into());
+                };
+                match &callee.kind {
+                    crate::CalleeKind::External(_) => read.helper.is_none() && !(read.literal && read.initialize),
+                    crate::CalleeKind::StaticLoad(slot) => {
+                        usize::try_from(*slot) == Ok(read.slot) && !read.literal && read.helper.is_none()
+                    }
+                    crate::CalleeKind::LinkedStaticMethod(..) => !read.literal && read.helper.is_some_and(helper),
+                    _ => false,
+                }
+            }
             Self::Call(CallOperation::Declared(effect)) => target(*effect),
             Self::Call(CallOperation::ForwardPointer { evaluator, constructor }) => {
                 helper(*evaluator) && helper(*constructor)

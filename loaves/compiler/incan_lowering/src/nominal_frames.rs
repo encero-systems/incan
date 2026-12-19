@@ -267,11 +267,17 @@ pub(crate) enum DeclaredFrameInput<'a> {
     /// Checked borrower of a whole static model's native guard.
     StaticMethod(StaticMethodFacts),
     /// Whole checked static snapshot read.
-    StaticAccess(internal_models_native::namespace_nominal_records::StaticAccessFacts),
+    StaticAccess(
+        internal_models_native::namespace_nominal_records::StaticAccessFacts,
+        Option<OperationInput>,
+    ),
     /// A structural field written under the owning static cell's exclusive guard.
     StaticWrite(internal_models_native::namespace_nominal_records::StaticFieldWriteFacts),
     /// A shared guarded call on a dictionary or set retained by the static.
-    StaticCollectionRead(internal_models_native::namespace_nominal_records::StaticCollectionReadFacts),
+    StaticCollectionRead(
+        internal_models_native::namespace_nominal_records::StaticCollectionReadFacts,
+        Option<OperationInput>,
+    ),
     /// Path of one directly selected, named Rust constant operand.
     RustItem(&'a str),
 }

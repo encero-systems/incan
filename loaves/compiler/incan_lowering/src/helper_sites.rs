@@ -28,6 +28,7 @@ pub(crate) enum HelperSite {
     Store(usize),
     Mutation { line: i64, column: i64, input: usize },
     ReturnValue(usize),
+    ScalarResult,
     Default(usize),
     Variant(usize),
 }
@@ -60,7 +61,7 @@ impl HelperSite {
             Self::Statement(index) => write!(name, "_s{index}"),
             Self::Then => write!(name, "_then"),
             Self::Else => write!(name, "_else"),
-            Self::Block | Self::ArmResult | Self::FormatPart(_) => Ok(()),
+            Self::Block | Self::ArmResult | Self::FormatPart(_) | Self::ScalarResult => Ok(()),
             Self::MatchArm(index) => write!(name, "_m{index}"),
             Self::RaceArm(index) => write!(name, "_r{index}"),
             Self::MatchGuard => write!(name, "_guard"),
