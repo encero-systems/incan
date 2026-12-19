@@ -68,7 +68,7 @@ pub fn model_default_arguments(
             &builder.intrinsics,
         )?);
     }
-    let mut operands = written_operands(builder, binding, elements, &types, span, true, &[])?;
+    let mut operands = written_operands(builder, binding, elements, &types, span, true, &[], None)?;
     for slot in omitted_slots(binding, types.len())? {
         let body = field_default_frame(program.nominals.as_slice(), declaration, slot)?
             .ok_or_else(|| format!("unsupported Body IR unavailable field default on {}", declaration.name))?;
@@ -135,7 +135,16 @@ pub fn default_arguments(
         return Err("invalid Body IR default parameter frame length".into());
     }
     let accesses = parameter_accesses(&call.body.params, call.parameter_offset)?;
-    let mut operands = written_operands(builder, binding, elements, types, span, call.owned, &accesses)?;
+    let mut operands = written_operands(
+        builder,
+        binding,
+        elements,
+        types,
+        span,
+        call.owned,
+        &accesses,
+        Some(call.parameter_offset),
+    )?;
     for index in omitted_slots(binding, types.len())? {
         let parameter = index + call.parameter_offset;
         operands[index] = evaluate_default(module, builder, call.body, parameter, &types[index], span, call.owned)?;
@@ -160,7 +169,7 @@ pub(crate) fn open_method_arguments(
         .iter()
         .map(|parameter| parameter.input_access)
         .collect::<Vec<_>>();
-    let mut operands = written_operands(builder, binding, elements, types, span, false, &accesses)?;
+    let mut operands = written_operands(builder, binding, elements, types, span, false, &accesses, Some(1))?;
     for index in omitted_slots(binding, types.len())? {
         let parameter = &parameters[index];
         let computation = checked_computation(&parameter.default)?;
@@ -221,7 +230,16 @@ pub fn library_default_arguments(
     if defaults.len() != types.len() + parameter_offset {
         return Err("unsupported Body IR stdlib call omitting an argument its record has no default for".into());
     }
-    let mut operands = written_operands(builder, binding, elements, types, span, true, &[])?;
+    let mut operands = written_operands(
+        builder,
+        binding,
+        elements,
+        types,
+        span,
+        true,
+        &[],
+        Some(parameter_offset),
+    )?;
     for index in omitted_slots(binding, types.len())? {
         operands[index] = builder.at_helper_site(HelperSite::Default(index + parameter_offset), |builder| {
             library_default(builder, &defaults[index + parameter_offset], &types[index], span)
@@ -240,6 +258,7 @@ fn written_operands(
     span: &SourceSpan,
     owned: bool,
     accesses: &[IncanInputAccess],
+    call_offset: Option<usize>,
 ) -> Result<Vec<Operand>, String> {
     let (bindings, defaults) = match binding {
         ArgumentBinding::Resolved {
@@ -274,7 +293,8 @@ fn written_operands(
             return Err("unsupported Body IR spread ArgumentElement".into());
         };
         let access = argument_access(accesses, types.len(), slot)?;
-        operands[slot] = builder.at_helper_site(HelperSite::Input(slot), |builder| {
+        let site = call_offset.map_or(HelperSite::Input(slot), |offset| HelperSite::CallInput(slot + offset));
+        operands[slot] = builder.at_helper_site(site, |builder| {
             call_argument_operand(builder, value, &types[slot], span, owned, access)
         })?;
     }

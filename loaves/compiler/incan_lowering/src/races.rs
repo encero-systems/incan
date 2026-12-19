@@ -164,7 +164,7 @@ mod tests {
         };
         let mut closure = OperationClosure::default();
         closure.race(None, &race, selected.local, 0)?;
-        builder.operation_cursor = Some(OperationCursor::new(closure.finish(0)));
+        builder.operation_cursor = Some(OperationCursor::new(closure.finish(0))?);
 
         for arm in 0..2 {
             let callback = race_evaluator("probe", &format!("_s0_r{arm}"), &PlanType::Int, &PlanType::Int, &span)?;

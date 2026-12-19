@@ -223,6 +223,7 @@ fn project_frame<'body>(
     {
         projection.observe(body, DeclaredFrameInput::OwnedClone(copy), start, None);
     }
+    projection.record_callable_arguments(&callables.arguments);
     let mut demands = projection.finish();
     demands.generator = generator;
     if evaluator_result.is_none() {
@@ -267,6 +268,26 @@ impl DemandProjection {
             address: OperationAddress { site, input },
             facts: vec![OperationFact { kind, position }],
         });
+    }
+
+    /// Bind each written callable argument to its checked parameter, including calls with other omitted slots.
+    fn record_callable_arguments(
+        &mut self,
+        arguments: &[internal_models_native::namespace_nominal_records::CallableArgumentFacts],
+    ) {
+        for (position, argument) in arguments.iter().enumerate() {
+            let site = self.sites.statement(&argument.branches, argument.statement);
+            self.operations.push(CheckedOperation {
+                address: OperationAddress {
+                    site,
+                    input: OperationInput::BoundParameter(argument.slot),
+                },
+                facts: vec![OperationFact {
+                    kind: OperationFactKind::CallableArgument,
+                    position,
+                }],
+            });
+        }
     }
 
     /// Reserve each race arm's own child prefix before closure computes its callback ABI.

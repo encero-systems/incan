@@ -176,6 +176,8 @@ impl FrameSelection<'_> {
             return Err("unsupported recursive checked default arguments".into());
         }
         dependencies.active_defaults.push(key);
+        // The supplier's lexical ordinal zero is independent of the enclosing call's checked directory.
+        let caller_operations = std::mem::take(&mut dependencies.operations);
         let result = default.declare_retained_native_inputs(
             &facts.demands,
             intrinsics,
@@ -183,6 +185,7 @@ impl FrameSelection<'_> {
             native_owner,
             dependencies,
         );
+        dependencies.operations = caller_operations;
         dependencies.active_defaults.pop();
         result?;
         default.declare_default_literal(parameter, &computation.result, intrinsics, span, dependencies)

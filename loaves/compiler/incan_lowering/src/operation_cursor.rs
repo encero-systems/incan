@@ -38,7 +38,7 @@ pub(crate) struct OperationClaim {
 
 impl OperationCursor {
     /// Index the admitted table once, preserving its original declaration order.
-    pub(crate) fn new(table: FrameOperationTable) -> Self {
+    pub(crate) fn new(table: FrameOperationTable) -> Result<Self, String> {
         let mut children = (0..table.sites.len()).collect::<Vec<_>>();
         children.sort_unstable_by_key(|&position| table.sites[position]);
         let mut operations = (0..table.operations.len()).collect::<Vec<_>>();
@@ -49,19 +49,29 @@ impl OperationCursor {
             .collect::<Vec<_>>();
         for (start, group) in groups(&children, |position| table.sites[position].parent) {
             let parent = table.sites[group[0]].parent.map_or(0, |parent| parent.0 + 1);
-            intervals[parent].children = start..start + group.len();
+            let interval = intervals
+                .get_mut(parent)
+                .ok_or("native recipe has a child outside its lexical directory")?;
+            interval.children = start..start + group.len();
         }
         for (start, group) in groups(&operations, |position| table.operations[position].address.site) {
             let parent = table.operations[group[0]].address.site.0 + 1;
-            intervals[parent].operations = start..start + group.len();
+            let interval = intervals.get_mut(parent).ok_or_else(|| {
+                format!(
+                    "native recipe operation {:?} has no scope in its {} lexical sites",
+                    table.operations[group[0]].address,
+                    table.sites.len()
+                )
+            })?;
+            interval.operations = start..start + group.len();
         }
-        Self {
+        Ok(Self {
             table: Arc::new(table),
             children,
             operations,
             intervals,
             current: OperationPosition::Root,
-        }
+        })
     }
 
     /// Enter one original checked component, preserving the enclosing site for the caller to restore.

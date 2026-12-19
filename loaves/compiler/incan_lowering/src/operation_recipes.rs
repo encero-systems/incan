@@ -103,6 +103,55 @@ impl OperationClosure {
         Ok(())
     }
 
+    /// Record the one owning pointer adapter prepared for a written call argument.
+    pub(crate) fn forward_pointer(
+        &mut self,
+        fact: Option<usize>,
+        argument: &internal_models_native::namespace_nominal_records::CallableArgumentFacts,
+        first_helper: usize,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::CallOperation;
+
+        let input = OperationInput::BoundParameter(argument.slot);
+        let address = if let Some(position) = fact {
+            let Some(retained) = &self.retained else { return Ok(()) };
+            *retained
+                .facts
+                .get(&(OperationFactKind::CallableArgument, position))
+                .ok_or("checked pointer argument has no operation site")?
+        } else {
+            OperationAddress {
+                site: self.authored.statement(&argument.branches, argument.statement),
+                input,
+            }
+        };
+        let evaluator = self.table.effects.len();
+        let constructor = evaluator + 1;
+        self.table.effects.extend([
+            OperationEffect::Helper {
+                position: first_helper,
+                evaluator: None,
+            },
+            OperationEffect::Helper {
+                position: first_helper + 1,
+                evaluator: None,
+            },
+        ]);
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Call(CallOperation::ForwardPointer { evaluator, constructor }),
+            operands: Vec::new(),
+            result: OperationResult::None,
+            effects: vec![evaluator, constructor],
+        });
+        Ok(())
+    }
+
+    /// Rebase shared helpers before appending later call-argument helpers in placed declaration order.
+    pub(crate) fn rebase(&mut self, preceding_helpers: usize) {
+        offset_helpers(&mut self.table, preceding_helpers);
+    }
+
     /// Close either the exact selected guard or the explicit ordinary outcome for this checked candidate.
     pub(crate) fn comparison(
         &mut self,

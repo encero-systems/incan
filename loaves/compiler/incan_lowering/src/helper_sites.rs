@@ -21,6 +21,7 @@ pub(crate) enum HelperSite {
     MatchGuard,
     ArmResult,
     Input(usize),
+    CallInput(usize),
     CollectionElement { local: usize, entry: usize, input: usize },
     CollectionWrite(usize),
     Store(usize),
@@ -62,7 +63,7 @@ impl HelperSite {
             Self::MatchArm(index) => write!(name, "_m{index}"),
             Self::RaceArm(index) => write!(name, "_r{index}"),
             Self::MatchGuard => write!(name, "_guard"),
-            Self::Input(index) => write!(name, "_a{index}"),
+            Self::Input(index) | Self::CallInput(index) => write!(name, "_a{index}"),
             Self::CollectionElement { local, entry, input } => write!(name, "_collection{local}_e{entry}_a{input}"),
             Self::CollectionWrite(local) => write!(name, "_collection{local}_write"),
             Self::Store(local) => write!(name, "_store{local}"),
@@ -153,6 +154,14 @@ impl Builder {
                     self.name
                 )
             })
+    }
+
+    /// Identify a direct call argument without using its source byte offset or a generated helper name.
+    pub(crate) fn checked_call_input(&self) -> Option<OperationInput> {
+        match self.helper_sites.last() {
+            Some(HelperSite::CallInput(slot)) => Some(OperationInput::BoundParameter(*slot)),
+            _ => None,
+        }
     }
 
     /// Borrow the already placed helper ABI named by the selected operation, without constructing its body.

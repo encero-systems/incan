@@ -589,6 +589,17 @@ impl PointerForwarder {
         }
     }
 
+    /// Materialize the native evaluator body from the ABI shared with its pending declaration.
+    pub(crate) fn lower_borrowed(&self) -> Function {
+        Self {
+            name: self.name.clone(),
+            parameters: self.parameters.clone(),
+            result: self.result.clone(),
+            callee: self.callee.clone(),
+        }
+        .lower()
+    }
+
     /// Emit the forwarding evaluator when the owning checked body reaches its callable argument.
     pub(crate) fn lower(self) -> Function {
         let Self {

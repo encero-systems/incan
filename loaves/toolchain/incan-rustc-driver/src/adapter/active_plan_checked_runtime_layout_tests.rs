@@ -229,6 +229,16 @@ fn without_race_recipe(
 
 /// Verify the producer and consumer agree on the authored nominal demand records.
 fn verify_collection_nominal_demands(module: &BodyIrModule) -> Result<(), Box<dyn std::error::Error>> {
+    let projected = incan_lowering::namespace_nominal_frames(module);
+    let defaulted = projected
+        .iter()
+        .find(|frame| frame.canonical.declaration_name == "forward_defaulted_pointer")
+        .ok_or("missing checked defaulted callback owner")?;
+    let [argument] = defaulted.demands.callable_arguments.as_slice() else {
+        return Err("defaulted call must retain exactly its written callable input".into());
+    };
+    assert_eq!(argument.slot, 0);
+    assert_eq!(argument.target.declaration_name, "apply_defaulted");
     let demands = incan_lowering::namespace_nominal_frames(module);
     let checkpoint_view = module
         .bodies

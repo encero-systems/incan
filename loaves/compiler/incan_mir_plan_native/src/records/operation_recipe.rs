@@ -295,6 +295,13 @@ pub struct CollectionOperation {
 pub enum CallOperation {
     /// Target or scheduled instance/helper in the frame's effect inventory.
     Declared(usize),
+    /// Forward an evaluated function pointer through this argument's issued owning adapter.
+    ForwardPointer {
+        /// Native forwarding evaluator declared beside the argument's constructor.
+        evaluator: usize,
+        /// Constructor of the invocation's owned callable environment.
+        constructor: usize,
+    },
     /// The dynamic operand is evaluated by the executable. Its ABI is already closed.
     Dynamic {
         /// Position in the recipe's ordered operand instructions.
@@ -442,6 +449,9 @@ impl OperationRoute {
             },
             Self::Collection(collection) => collection.effect.is_none_or(target),
             Self::Call(CallOperation::Declared(effect)) => *effect < effects.len(),
+            Self::Call(CallOperation::ForwardPointer { evaluator, constructor }) => {
+                helper(*evaluator) && helper(*constructor)
+            }
             Self::Call(CallOperation::Dynamic { callee, signature }) => *callee < operands && !signature.is_empty(),
             Self::Format(FormatOperation::Native(effect)) => target(*effect),
             Self::Format(_) | Self::Inline | Self::Refusal(_) => true,

@@ -664,7 +664,9 @@ pub(crate) fn lower_frame_body(
         if !helpers.is_empty() {
             crate::operation_recipes::lend_eager_helpers(&table, helpers, &mut operation_helpers)?;
         }
-        builder.operation_cursor = Some(crate::operation_cursor::OperationCursor::new(table));
+        builder.operation_cursor = Some(
+            crate::operation_cursor::OperationCursor::new(table).map_err(|why| format!("{}: {why}", builder.name))?,
+        );
         builder.operation_helpers = operation_helpers;
     }
     builder.forwarded_callable_defaults = callable_defaults

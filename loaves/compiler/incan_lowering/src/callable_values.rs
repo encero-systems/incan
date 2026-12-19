@@ -643,15 +643,41 @@ fn pointer_callable_owner(
     exclusive: bool,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    let frame = PointerCallableFrame::declare(
-        &builder.name,
-        &builder.pointer_helper_site_suffix(),
-        signature,
-        exclusive,
-        span,
-    )?;
-    synthesize(builder, frame.evaluator.lower());
-    let environment = frame.constructor.lower();
+    let environment = if let Some(input) = builder.checked_call_input() {
+        use crate::closure_evaluator::LiftedDeclaration;
+        use incan_mir_plan_native::operation_recipe::{CallOperation, OperationRoute};
+
+        let choice = builder.require_operation(input)?;
+        let OperationRoute::Call(CallOperation::ForwardPointer { evaluator, constructor }) = choice.recipe().route
+        else {
+            return Err("checked call argument has no pointer forwarding route".into());
+        };
+        let evaluator = builder.recipe_helper(choice.effects(), evaluator)?;
+        let constructor = builder.recipe_helper(choice.effects(), constructor)?;
+        let (LiftedDeclaration::PointerForwarder(evaluator), LiftedDeclaration::Constructor(constructor)) =
+            (evaluator.as_ref(), constructor.as_ref())
+        else {
+            return Err("checked call argument names the wrong forwarding helpers".into());
+        };
+        let frame = constructor.signature();
+        if frame.return_type != &callable_storage(signature, exclusive)
+            || !matches!(frame.parameters, [parameter] if parameter.ty == PlanType::FunctionPointer(signature.to_vec()))
+        {
+            return Err("checked call argument's pointer ABI differs from its closed recipe".into());
+        }
+        synthesize(builder, evaluator.lower_borrowed());
+        constructor.lower_borrowed()
+    } else {
+        let frame = PointerCallableFrame::declare(
+            &builder.name,
+            &builder.pointer_helper_site_suffix(),
+            signature,
+            exclusive,
+            span,
+        )?;
+        synthesize(builder, frame.evaluator.lower());
+        frame.constructor.lower()
+    };
     let constructor = environment.name.clone();
     let boxed = temporary(builder, environment.return_type.clone(), span);
     synthesize(builder, environment);

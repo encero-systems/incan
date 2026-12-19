@@ -12,7 +12,6 @@ use internal_models_native::namespace_nominal_records::{
     ClosureCaptureSource, ClosureFrameFacts,
 };
 
-use crate::call_arguments::has_defaulted_slots;
 use crate::nominal_frames::whole_slot;
 use crate::partial_callables::default_flags;
 use crate::shared_callables::scalar_capture;
@@ -195,9 +194,6 @@ impl Projection {
             _ => return,
         };
         let rust = matches!(identity.origin, SymbolOrigin::RustCrate(_));
-        if has_defaulted_slots(binding) {
-            return;
-        }
         let Some(arguments) = arguments.get(offset..) else {
             return;
         };

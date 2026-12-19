@@ -306,6 +306,9 @@ impl RecipePlacement<'_> {
                 ],
             ),
             OperationRoute::Call(CallOperation::Declared(effect)) => indexed(b"decl__", *effect),
+            OperationRoute::Call(CallOperation::ForwardPointer { evaluator, constructor }) => {
+                alternative(b"argptr", vec![ordinal_pair([*evaluator, *constructor])])
+            }
             OperationRoute::Call(CallOperation::Dynamic { callee, signature }) => alternative(
                 b"dyn___",
                 vec![ordinal(*callee), list(signature, |ty| self.write_type(ty))?],
@@ -338,6 +341,10 @@ impl RecipePlacement<'_> {
                 effect: read_optional_ordinal(&effect.value)?,
             }),
             (b"decl__", [target]) => OperationRoute::Call(CallOperation::Declared(read_ordinal(&target.value)?)),
+            (b"argptr", [helpers]) => {
+                let [evaluator, constructor] = read_ordinal_pair(&helpers.value)?;
+                OperationRoute::Call(CallOperation::ForwardPointer { evaluator, constructor })
+            }
             (b"dyn___", [callee, signature]) => OperationRoute::Call(CallOperation::Dynamic {
                 callee: read_ordinal(&callee.value)?,
                 signature: read_list(&signature.value, |ty| self.read_type(ty))?,

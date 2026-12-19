@@ -134,6 +134,7 @@ pub(super) static ROUTE: Shape = Shape {
             &[field(P0, "0", PLAN_TYPE), field(P1, "1", "option<u64>")],
         ),
         variant(b"decl__", "DeclaredCall", POSITION),
+        variant(b"argptr", "ForwardPointer", &[field(P0, "0", "tuple<u64,u64>")]),
         variant(
             b"dyn___",
             "DynamicCall",

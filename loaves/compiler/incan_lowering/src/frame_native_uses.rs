@@ -110,9 +110,9 @@ impl FrameSelection<'_> {
             .map_err(|why| format!("{why} while declaring native inputs for {}", self.body.name))?;
         let deferred_calls = native.deferred_calls.unwrap_or_default();
         let method_helper_start = declaration.helpers.len();
-        if demands.is_none_or(|facts| facts.operation_sites.is_some()) {
-            declaration.operation_table = Some(native.operations.finish(method_helper_start));
-        }
+        let recipes_issued = demands.is_none_or(|facts| facts.operation_sites.is_some());
+        let mut operations = native.operations;
+        operations.rebase(method_helper_start);
         let sort_externals = native.defer_external_sort.then_some(native.externals.len());
         declaration.native_effects = native.calls;
         declaration.rust_items = native.rust_items;
@@ -136,6 +136,7 @@ impl FrameSelection<'_> {
             && !native.stored_items.has_pointer_uses()
         {
             declaration.authored_storage = authored_storage;
+            declaration.operation_table = recipes_issued.then(|| operations.finish(0));
             return Ok(externals);
         }
         let mut final_carriers = BTreeMap::new();
@@ -161,8 +162,11 @@ impl FrameSelection<'_> {
                 native.stored_items,
                 &mut externals,
                 &mut final_carriers,
+                &mut operations,
+                demands.is_some(),
             )?;
         }
+        declaration.operation_table = recipes_issued.then(|| operations.finish(0));
         self.finish_deferred_calls(
             deferred_calls,
             demands,
@@ -199,6 +203,8 @@ impl FrameSelection<'_> {
         mut stored_items: StoredItemUses,
         externals: &mut Vec<ExternalFunction>,
         final_carriers: &mut BTreeMap<usize, PlanType>,
+        operations: &mut crate::operation_recipes::OperationClosure,
+        recorded: bool,
     ) -> Result<(), String> {
         let helper_owner = declaration.native_owner().to_owned();
         let item_helpers = stored_items.declare(
@@ -211,7 +217,7 @@ impl FrameSelection<'_> {
             final_carriers,
         )?;
         declaration.helpers.extend(item_helpers);
-        let mut arguments = arguments.iter().peekable();
+        let mut arguments = arguments.iter().enumerate().peekable();
         let pointer_storage = if sites.is_empty() {
             Vec::new()
         } else {
@@ -260,30 +266,34 @@ impl FrameSelection<'_> {
             declaration.helpers.extend(helpers);
             stored_items.declare_literal(site.destination, &carrier, &helper_owner, &mut declaration.helpers);
             final_carriers.insert(slot, carrier);
-            while arguments.peek().is_some_and(|argument| {
+            while arguments.peek().is_some_and(|(_, argument)| {
                 sites
                     .get(position + 1)
                     .is_none_or(|next| argument.lexical_address().cmp(next.lexical_address()).is_lt())
             }) {
-                let Some(argument) = arguments.next() else { break };
+                let Some((index, argument)) = arguments.next() else {
+                    break;
+                };
                 self.declare_selected_callable_argument(
                     declaration,
-                    argument,
+                    (argument, recorded.then_some(index)),
                     sites,
                     final_carriers,
                     intrinsics,
                     &mut stored_items,
+                    operations,
                 )?;
             }
         }
-        for argument in arguments {
+        for (index, argument) in arguments {
             self.declare_selected_callable_argument(
                 declaration,
-                argument,
+                (argument, recorded.then_some(index)),
                 sites,
                 final_carriers,
                 intrinsics,
                 &mut stored_items,
+                operations,
             )?;
         }
         stored_items.declare_pointer_uses(&helper_owner, final_carriers, &mut declaration.helpers)?;

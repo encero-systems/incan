@@ -16,17 +16,19 @@ use crate::checked_values::indexed_location;
 use crate::closure_evaluator::{BorrowedArgumentFrame, LiftedDeclaration, PointerCallableFrame};
 use crate::closures::callable_signature;
 use crate::helper_sites::HelperSite;
+use crate::operation_recipes::OperationClosure;
 
 impl FrameSelection<'_> {
     /// Lend the argument's actual evaluator carrier or its checked independent pointer storage.
     pub(super) fn declare_selected_callable_argument(
         &self,
         declaration: &mut FrameDeclaration,
-        argument: &CallableArgumentFacts,
+        (argument, fact): (&CallableArgumentFacts, Option<usize>),
         sites: &[ClosureFrameFacts],
         carriers: &BTreeMap<usize, PlanType>,
         intrinsics: &[EnumDeclaration],
         stored_items: &mut StoredItemUses,
+        operations: &mut OperationClosure,
     ) -> Result<(), String> {
         match argument.source {
             CallableArgumentSource::Local(slot) => {
@@ -44,14 +46,26 @@ impl FrameSelection<'_> {
                 } else {
                     &carrier
                 };
-                self.declare_callable_argument(declaration, argument, selected, intrinsics, stored_items)?;
+                self.declare_callable_argument(
+                    declaration,
+                    (argument, fact),
+                    selected,
+                    intrinsics,
+                    (stored_items, operations),
+                )?;
             }
             CallableArgumentSource::ScopedClosure(_) | CallableArgumentSource::Closure(_) => {
                 if let Some(carrier) = argument
                     .closure_source(sites)
                     .and_then(|site| carriers.get(&(site.destination + 1)))
                 {
-                    self.declare_callable_argument(declaration, argument, carrier, intrinsics, stored_items)?;
+                    self.declare_callable_argument(
+                        declaration,
+                        (argument, fact),
+                        carrier,
+                        intrinsics,
+                        (stored_items, operations),
+                    )?;
                 }
             }
         }
@@ -62,10 +76,10 @@ impl FrameSelection<'_> {
     fn declare_callable_argument(
         &self,
         declaration: &mut FrameDeclaration,
-        argument: &CallableArgumentFacts,
+        (argument, fact): (&CallableArgumentFacts, Option<usize>),
         carrier: &PlanType,
         intrinsics: &[EnumDeclaration],
-        stored_items: &mut StoredItemUses,
+        (stored_items, operations): (&mut StoredItemUses, &mut OperationClosure),
     ) -> Result<(), String> {
         if crate::frame_source_operands::constructor_kind(&argument.target.kind) {
             if let Some(expected) = stored_items.take_bound_argument(argument.start, argument.slot) {
@@ -148,10 +162,7 @@ impl FrameSelection<'_> {
                         && !matches!(argument.source, CallableArgumentSource::Local(slot)
                             if stored_items.has_named_materialization(slot, &span)) =>
                 {
-                    let site = argument_site(argument);
-                    let frame =
-                        PointerCallableFrame::declare(declaration.native_owner(), &site, signature, false, &span)?;
-                    declaration.helpers.extend(frame.into_declarations());
+                    declare_pointer_argument(declaration, (argument, fact), signature, &span, operations)?;
                 }
                 _ => {}
             }
@@ -181,17 +192,18 @@ impl FrameSelection<'_> {
                 )?;
             }
         }
-        declare_lending_argument(declaration, argument, carrier, expected, &span)
+        declare_lending_argument(declaration, (argument, fact), carrier, expected, &span, operations)
     }
 }
 
 /// Declare the pointer adapter and owning view only when the selected loan requires them.
 fn declare_lending_argument(
     declaration: &mut FrameDeclaration,
-    argument: &CallableArgumentFacts,
+    (argument, fact): (&CallableArgumentFacts, Option<usize>),
     carrier: &PlanType,
     expected: PlanType,
     span: &SourceSpan,
+    operations: &mut OperationClosure,
 ) -> Result<(), String> {
     let (mode, signature) = match expected {
         PlanType::ClosureRef(signature) => (CallableArgumentMode::Shared, signature),
@@ -221,8 +233,7 @@ fn declare_lending_argument(
     }
     let site = argument_site(argument);
     if pointer {
-        let frame = PointerCallableFrame::declare(declaration.native_owner(), &site, &signature, false, span)?;
-        declaration.helpers.extend(frame.into_declarations());
+        declare_pointer_argument(declaration, (argument, fact), &signature, span, operations)?;
     }
     // A shared parameter lends the existing environment or the pointer's new forwarding owner directly.
     if mode == CallableArgumentMode::Shared {
@@ -247,6 +258,21 @@ fn declare_lending_argument(
         LiftedDeclaration::Constructor(borrowed.constructor),
     ]);
     Ok(())
+}
+
+/// Issue both native forwarding helpers once and close their exact checked call operand.
+fn declare_pointer_argument(
+    declaration: &mut FrameDeclaration,
+    (argument, fact): (&CallableArgumentFacts, Option<usize>),
+    signature: &[PlanType],
+    span: &SourceSpan,
+    operations: &mut OperationClosure,
+) -> Result<(), String> {
+    let site = argument_site(argument);
+    let frame = PointerCallableFrame::declare(declaration.native_owner(), &site, signature, false, span)?;
+    let first = declaration.helpers.len();
+    declaration.helpers.extend(frame.into_declarations());
+    operations.forward_pointer(fact, argument, first)
 }
 
 /// Identify the checked argument at the same lexical site as native argument preparation.

@@ -121,6 +121,17 @@ impl ClosureConstructor {
         }
     }
 
+    /// Materialize the environment from its already declared callback and captures.
+    pub(crate) fn lower_borrowed(&self) -> Function {
+        Self {
+            name: self.name.clone(),
+            parameters: self.parameters.clone(),
+            object_type: self.object_type.clone(),
+            callback: self.callback.clone(),
+        }
+        .lower()
+    }
+
     /// Produce the canonical Plan record for the generated closure constructor.
     pub fn lower(self) -> Function {
         let Self {

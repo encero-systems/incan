@@ -403,7 +403,7 @@ pub fn ordered_slot_operands(
                     ArgumentElement::One(value) => {
                         let access = argument_access(&policy.accesses, count, index)?;
                         operands.push(
-                            builder.at_helper_site(HelperSite::Input(index + policy.offset), |builder| {
+                            builder.at_helper_site(HelperSite::CallInput(index + policy.offset), |builder| {
                                 call_argument_operand(builder, value, &types[index], span, policy.owned, access)
                             })?,
                         );
@@ -441,7 +441,7 @@ fn resolved_slot_operands(
         match elements[index + policy.offset].as_one() {
             Some(value) => {
                 let access = argument_access(&policy.accesses, count, slot)?;
-                operands[slot] = builder.at_helper_site(HelperSite::Input(slot + policy.offset), |builder| {
+                operands[slot] = builder.at_helper_site(HelperSite::CallInput(slot + policy.offset), |builder| {
                     call_argument_operand(builder, value, &types[slot], span, policy.owned, access)
                 })?;
             }
