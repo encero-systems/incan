@@ -10,7 +10,7 @@ from native_build import NativeContext, PROJECT_RESERVATION_BYTES
 from relink import prepare_candidate_support
 from release_helpers import command_text
 
-const SUPPORT_OBSERVER: str = """#!/usr/bin/ruby
+const SUPPORT_OBSERVER: str = """#!/usr/bin/env ruby
 require "fileutils"
 abort "expected a support build" unless ARGV[0] == "build" && ARGV[1].end_with?("/src/toolchain_native.incn")
 FileUtils.mkdir_p("target/incan/release/bin")
