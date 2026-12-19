@@ -6,11 +6,13 @@ from rust::std::time import Instant
 from std.fs import Path
 from std.primitives.hex import hexlify
 from corpus import load
-from native_twin import twin_decode, twin_encode, with_input
+from native_twin import (
+    TwinDecodeRoute, twin_decode_fixture, twin_decode_round_trip, twin_decode_route, twin_encode, with_input,
+)
 
 
 def main() -> None:
-    """Print `id, operation, encoded hex, decoded hex, encode ns, decode ns` for every case with an Incan twin."""
+    """Print case identity, operation, comparison bytes, timings, and the source of the decode evidence."""
     arguments = [str(argument) for argument in args()][1:]
     match run(arguments):
         Ok(_) => exit(0)
@@ -29,6 +31,7 @@ def run(arguments: list[str]) -> Result[None, str]:
     corpus = load(Path(arguments[0]))?
     for original in corpus.cases:
         item = with_input(original, corpus.texts)?
+        decode_route = twin_decode_route(item.operation)
         mut encode_times: list[float] = []
         mut decode_times: list[float] = []
         mut encoded: bytes = b""
@@ -43,14 +46,26 @@ def run(arguments: list[str]) -> Result[None, str]:
                 None => supported = false
             if not supported:
                 break
-            decode_started = Instant.now()
-            decoded = twin_decode(item, encoded)?
-            decode_times.append(decode_started.elapsed().as_secs_f64())
+            if decode_route != TwinDecodeRoute.SemanticResult:
+                decode_started = Instant.now()
+                match decode_route:
+                    TwinDecodeRoute.Fixture => decoded = twin_decode_fixture(item)?
+                    TwinDecodeRoute.RoundTrip => decoded = twin_decode_round_trip(encoded)?
+                    TwinDecodeRoute.SemanticResult => pass
+                decode_times.append(decode_started.elapsed().as_secs_f64())
         if supported:
             encode_ns = median(encode_times) * 1000000000.0
-            decode_ns = median(decode_times) * 1000000000.0
+            encoded_hex = hexlify(encoded)
+            mut decoded_hex = ""
+            mut decode_ns = 0.0
+            if decode_route == TwinDecodeRoute.SemanticResult:
+                decoded_hex = encoded_hex.clone()
+            else:
+                decoded_hex = hexlify(decoded)
+                decode_ns = median(decode_times) * 1000000000.0
             println(
-                f"{item.id}\t{item.operation.value()}\t{hexlify(encoded)}\t{hexlify(decoded)}\t{encode_ns}\t{decode_ns}",
+                f"{item.id}\t{item.operation.value()}\t{encoded_hex}\t{decoded_hex}\t"
+                + f"{encode_ns}\t{decode_ns}\t{decode_route.value()}",
             )
     return Ok(None)
 

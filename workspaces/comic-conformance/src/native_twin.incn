@@ -78,13 +78,33 @@ pub def twin_encode(item: CorpusCase) -> Result[Option[bytes], str]:
         _ => return Ok(None)
 
 
-pub def twin_decode(item: CorpusCase, encoded: bytes) -> Result[bytes, str]:
-    """Decode one twin result back to its comparison bytes; semantic results without a wire form are copied."""
+pub enum TwinDecodeRoute(str):
+    """Source of the bytes used for each twin's decode evidence."""
+
+    Fixture = "fixture"
+    RoundTrip = "round-trip"
+    SemanticResult = "semantic-result"
+
+
+pub def twin_decode_route(operation: CaseOperation) -> TwinDecodeRoute:
+    """Classify the decode evidence before selecting or timing the operation."""
+    match operation:
+        CaseOperation.ColumnCodec | CaseOperation.BinaryDecode => return TwinDecodeRoute.Fixture
+        CaseOperation.HashPreimage => return TwinDecodeRoute.RoundTrip
+        _ => return TwinDecodeRoute.SemanticResult
+
+
+pub def twin_decode_fixture(item: CorpusCase) -> Result[bytes, str]:
+    """Decode the pinned row or column wire fixture from the corpus case."""
     match item.operation:
-        CaseOperation.HashPreimage => return hash_decode(encoded)
         CaseOperation.ColumnCodec => return column_twin_decode(item.document)
         CaseOperation.BinaryDecode => return row_twin_decode(item.document)
-        _ => return Ok(encoded)
+        _ => return Err(f"{item.id}: operation has no wire fixture")
+
+
+pub def twin_decode_round_trip(encoded: bytes) -> Result[bytes, str]:
+    """Decode the wire frame produced by the hash preimage twin."""
+    return hash_decode(encoded)
 
 
 def twin_budget() -> Result[Budget, str]:
