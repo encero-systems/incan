@@ -31,6 +31,7 @@ from std.fs import Path
 from std.primitives.locking import LockGuard
 from files import make_directory, read_json
 from home_paths import home
+from pub::internal_models.manifest_cache import collect_manifest_cache
 pub from home_paths import bakery
 from pub::incan_platform.trace import Operation
 from jec import begin as begin_work, record as record_work
@@ -962,6 +963,8 @@ pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, 
             return Ok(1)
         return Ok(0)
     collected = collect(store, request, installed)?
+    retained_manifests, retired_files = collect_manifest_cache(home()?.0)?
+    trace(f"bakery: manifest cache kept {retained_manifests} paths, retired {retired_files} files")
     if retire_export_views()?:
         trace("bakery: removed the retired export views under cache/codegraph-exports")
     println(

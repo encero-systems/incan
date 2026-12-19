@@ -6,6 +6,13 @@ use crate::record_lengths::record_length;
 use internal_models_bindings::{Description, RowRecord, Value, binary_message, read_record_at};
 use sha2::{Digest, Sha256};
 
+#[path = "manifest_cache_lifetime.rs"]
+mod lifetime;
+
+pub use lifetime::{
+    collect_manifest_cache, encode_source_witness, lock_manifest_cache, manifest_cache_directory, source_witness,
+};
+
 /// The public manifest digest and its optional, independently checked, family-specific value.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ManifestCacheValue {
