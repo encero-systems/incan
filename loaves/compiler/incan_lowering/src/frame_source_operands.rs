@@ -171,7 +171,9 @@ pub(crate) fn visit_tuple_inputs(body: &Body, statement: &Statement, mut retain:
                     | incan_semantics_core::IncanPrimitiveType::Float
                     | incan_semantics_core::IncanPrimitiveType::Numeric(_)
             )
-        ) && let Some(input) = element.as_one().and_then(|input| checked_operand(slot, input))
+        ) && let Some(input) = element
+            .as_one()
+            .and_then(|input| checked_callable_operand(body, slot, input))
         {
             retain(CollectionCallFacts {
                 local,
@@ -189,9 +191,13 @@ pub(crate) fn declare_tuple_operand(
     destination: usize,
     input: &NativeOperandFacts,
     intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
+    (owner, span): (&str, &SourceSpan),
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
+    (callable_storage, helpers): (
+        &mut StoredItemUses,
+        &mut Vec<crate::closure_evaluator::LiftedDeclaration>,
+    ),
 ) -> Result<(), String> {
     let PlanType::Tuple(fields) = selected_field_type(frame, destination, &[], intrinsics)? else {
         return Ok(());
@@ -200,6 +206,26 @@ pub(crate) fn declare_tuple_operand(
         .get(input.parameter)
         .ok_or("checked tuple lost its selected operand slot")?;
     let expected = tuple_element_type(field);
+    callable_storage.retain(input, &expected, span);
+    if matches!(
+        expected,
+        PlanType::Closure(_) | PlanType::ExclusiveClosure(_) | PlanType::Enum(..)
+    ) {
+        use crate::helper_sites::HelperSite;
+        let site = format!(
+            "{}{}",
+            HelperSite::Store(destination).suffix(),
+            HelperSite::Input(input.parameter).suffix()
+        );
+        crate::frame_native_operands::declare_pointer_operand(
+            frame,
+            input,
+            &expected,
+            intrinsics,
+            (owner, &site, span),
+            (callable_storage, helpers),
+        )?;
+    }
     if crate::tuples::carrier_element(field) || expected == PlanType::String {
         declare_retained_operand(frame, input, &expected, intrinsics, span, externals, effects)?;
     }
@@ -231,10 +257,22 @@ pub(crate) fn checked_projected_return(
             text_literal: None,
         });
     }
-    let input = checked_operand(0, operand)?;
+    let returns_callable = body
+        .callable_representation
+        .as_ref()
+        .is_some_and(|facts| facts.closure_holding_return)
+        || crate::nominal_frames::closure_frames::contains_callable_carrier(&body.return_type);
+    let input = if returns_callable {
+        checked_callable_operand(body, 0, operand)?
+    } else {
+        checked_operand(0, operand)?
+    };
     let local = match input.value {
         CheckedTextInput::Local { slot, .. }
-            if !input.fields.is_empty() || !input.payload_steps.is_empty() || returns_owned_collection(body) =>
+            if returns_callable
+                || !input.fields.is_empty()
+                || !input.payload_steps.is_empty()
+                || returns_owned_collection(body) =>
         {
             slot
         }
@@ -270,10 +308,13 @@ pub(crate) fn declare_projected_return(
     frame: &FrameSelection<'_>,
     input: &NativeOperandFacts,
     intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
+    (owner, local, span): (&str, usize, &SourceSpan),
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
-    callable_storage: &mut StoredItemUses,
+    (callable_storage, helpers): (
+        &mut StoredItemUses,
+        &mut Vec<crate::closure_evaluator::LiftedDeclaration>,
+    ),
 ) -> Result<(), String> {
     let ty = crate::type_parameters::substitute(
         &frame.body.return_type,
@@ -296,9 +337,37 @@ pub(crate) fn declare_projected_return(
     {
         let result = crate::closures::return_representation(frame.body, result)?;
         callable_storage.retain(input, &result, span);
+        if input.fields.is_empty() {
+            crate::frame_native_operands::declare_pointer_operand(
+                frame,
+                input,
+                &result,
+                intrinsics,
+                (
+                    owner,
+                    &crate::helper_sites::HelperSite::ReturnValue(local).suffix(),
+                    span,
+                ),
+                (callable_storage, helpers),
+            )?;
+        }
     } else if matches!(result, PlanType::Model(..) | PlanType::Enum(..) | PlanType::String)
         || crate::call_arguments::owned_collection(&result)
     {
+        if input.fields.is_empty() {
+            crate::frame_native_operands::declare_pointer_operand(
+                frame,
+                input,
+                &result,
+                intrinsics,
+                (
+                    owner,
+                    &crate::helper_sites::HelperSite::ReturnValue(local).suffix(),
+                    span,
+                ),
+                (callable_storage, helpers),
+            )?;
+        }
         declare_retained_operand(frame, input, &result, intrinsics, span, externals, effects)?;
     }
     Ok(())
@@ -553,15 +622,16 @@ pub(crate) fn declare_constructor_operands<'a>(
         } else {
             &expected
         };
-        if matches!(expected, PlanType::Enum(..))
-            && input.access == CheckedOperandAccess::Direct
+        if matches!(
+            expected,
+            PlanType::Enum(..) | PlanType::Closure(_) | PlanType::ExclusiveClosure(_)
+        ) && input.access == CheckedOperandAccess::Direct
             && input.fields.is_empty()
             && let CheckedTextInput::Local { slot, .. } = input.value
-            && frame
-                .body
-                .locals
-                .get(slot)
-                .is_some_and(|local| crate::nominal_frames::closure_frames::contains_callable_carrier(&local.ty))
+            && frame.body.locals.get(slot).is_some_and(|local| {
+                matches!(local.ty.callable_view_signature(), IncanType::Function { .. })
+                    || crate::nominal_frames::closure_frames::contains_callable_carrier(&local.ty)
+            })
         {
             callable_storage.retain_callable_carrier(call.start, input.parameter, expected);
         }

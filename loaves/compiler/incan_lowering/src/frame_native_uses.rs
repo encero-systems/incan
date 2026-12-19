@@ -127,6 +127,7 @@ impl FrameSelection<'_> {
             && callable_arguments.is_empty()
             && items.is_empty()
             && deferred_calls.is_empty()
+            && !native.stored_items.has_pointer_uses()
         {
             declaration.authored_storage = authored_storage;
             return Ok(externals);
@@ -278,6 +279,7 @@ impl FrameSelection<'_> {
                 &mut stored_items,
             )?;
         }
+        stored_items.declare_pointer_uses(&helper_owner, final_carriers, &mut declaration.helpers)?;
         Ok(())
     }
 
@@ -296,6 +298,11 @@ impl FrameSelection<'_> {
             let suffix = HelperSite::closure_suffix(&site.branches, site.statement);
             let name = crate::closure_lifting::lifted_closure_name(declaration.native_owner(), &suffix);
             self.declare_retained_native_inputs(&record.facts.demands, intrinsics, location, &name, &mut dependencies)?;
+            dependencies.stored_items.declare_pointer_uses(
+                &name,
+                &BTreeMap::new(),
+                &mut dependencies.guarded_helpers,
+            )?;
             crate::dictionary_key_text::declare_key_formatters(
                 &name,
                 &self.program.nominals,
@@ -760,7 +767,7 @@ impl FrameSelection<'_> {
         {
             return Ok(true);
         }
-        if let Some(declaration) = crate::frame_float_methods::declare_call(call, span)? {
+        if let Some(declaration) = crate::frame_float_methods::declare_call(self, call, intrinsics, span)? {
             dependencies.externals.push(declaration);
             return Ok(true);
         }

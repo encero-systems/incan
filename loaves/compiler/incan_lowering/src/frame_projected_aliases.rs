@@ -2,7 +2,9 @@
 
 use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::IncanType;
-use incan_semantics_core::body_ir::{Body, Operand, OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind};
+use incan_semantics_core::body_ir::{
+    Body, Operand, OwnershipFact, PlaceElem, PlaceOperand, Rvalue, Statement, StatementKind,
+};
 use internal_models_native::namespace_nominal_records::{
     CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
 };
@@ -30,6 +32,11 @@ pub(crate) fn checked_index_alias(body: &Body, statement: &Statement) -> Option<
         (OwnershipFact::MutBorrow, IncanType::RefMut(_)) => true,
         _ => return None,
     };
+    checked_borrow_element(read, mutable, statement.span.start)
+}
+
+/// Retain the checked final index where a receiving input borrows the element in place.
+pub(crate) fn checked_borrow_element(read: &PlaceOperand, mutable: bool, start: usize) -> Option<CollectionCallFacts> {
     let (PlaceElem::Index(key), prefix) = read.place.projection.split_last()? else {
         return None;
     };
@@ -42,7 +49,7 @@ pub(crate) fn checked_index_alias(body: &Body, statement: &Statement) -> Option<
                 mutable,
             },
         },
-        start: statement.span.start,
+        start,
         text_literal: None,
     })
 }

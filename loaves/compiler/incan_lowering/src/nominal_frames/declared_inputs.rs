@@ -108,7 +108,7 @@ pub(super) fn visit_collection_inputs<'a>(
     if let Some(zip) = crate::frame_generator_members::checked_zip(body, statement) {
         visit(DeclaredFrameInput::Collection(zip), start);
     }
-    if let Some(method) = crate::frame_collection_methods::checked_collection_method(statement) {
+    if let Some(method) = crate::frame_collection_methods::checked_collection_method(body, statement) {
         visit(DeclaredFrameInput::Collection(method), start);
     }
     if let Some(read) = crate::frame_carrier_methods::checked_carrier_read(statement) {

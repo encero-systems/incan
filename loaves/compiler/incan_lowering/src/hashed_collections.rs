@@ -111,9 +111,21 @@ pub fn collection_assignment(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let local = table_position(destination.local - builder.local_offset - 1);
+    collection_assignment_at(builder, destination, local, value, span)
+}
+
+/// Keep the checked literal's local while preparing the replacement for a projected destination.
+fn collection_assignment_at(
+    builder: &mut Builder,
+    destination: Place,
+    local: usize,
+    value: &Rvalue,
+    span: &SourceSpan,
+) -> Result<(), String> {
     if destination.projection != Projection::Whole {
         let replacement = temporary(builder, place_type(&builder.locals, &destination), span);
-        collection_assignment(builder, replacement.clone(), value, span)?;
+        collection_assignment_at(builder, replacement.clone(), local, value, span)?;
         let operation = RvalueKind::Use(read_place(replacement, true, span));
         replace_owned_destination(builder, destination, operation, span);
         return Ok(());
@@ -129,10 +141,13 @@ pub fn collection_assignment(
             }
             let output = begin_collection(builder, &destination, span)?;
             let types = collection_arguments(&builder.locals[table_position(output.local)].ty);
-            for element in elements {
+            for (entry, element) in elements.iter().enumerate() {
                 match element.as_one() {
                     Some(value) => {
-                        let argument = element_operand(builder, value, &types[0], span)?;
+                        let argument = builder.at_helper_site(
+                            crate::helper_sites::HelperSite::CollectionElement { local, entry, input: 0 },
+                            |builder| element_operand(builder, value, &types[0], span),
+                        )?;
                         insert_collection(builder, &output, vec![argument], span)?;
                     }
                     None => {
@@ -150,11 +165,17 @@ pub fn collection_assignment(
         Rvalue::Dict(entries) => {
             let output = begin_collection(builder, &destination, span)?;
             let types = collection_arguments(&builder.locals[table_position(output.local)].ty);
-            for entry in entries {
-                match entry {
+            for (entry, item) in entries.iter().enumerate() {
+                match item {
                     DictEntry::Pair(key, value) => {
-                        let key_operand = element_operand(builder, key, &types[0], span)?;
-                        let item_operand = element_operand(builder, value, &types[1], span)?;
+                        let key_operand = builder.at_helper_site(
+                            crate::helper_sites::HelperSite::CollectionElement { local, entry, input: 0 },
+                            |builder| element_operand(builder, key, &types[0], span),
+                        )?;
+                        let item_operand = builder.at_helper_site(
+                            crate::helper_sites::HelperSite::CollectionElement { local, entry, input: 1 },
+                            |builder| element_operand(builder, value, &types[1], span),
+                        )?;
                         insert_collection(builder, &output, vec![key_operand, item_operand], span)?;
                     }
                     DictEntry::Spread(spread) => {
@@ -578,8 +599,12 @@ fn collection_insert_method(
     require_mutable_receiver(arguments)?;
     let mut operands = Vec::with_capacity(types.len());
     for (slot, ty) in types.iter().enumerate() {
-        let argument = argument_value(builder, arguments, slot + 1, span)?;
-        operands.push(element_plan_operand(builder, argument, ty, span)?);
+        operands.push(
+            builder.at_helper_site(crate::helper_sites::HelperSite::mutation(span, slot), |builder| {
+                let argument = argument_value(builder, arguments, slot + 1, span)?;
+                element_plan_operand(builder, argument, ty, span)
+            })?,
+        );
     }
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
     if let Some(source) = static_projections::mutable_receiver(arguments)? {

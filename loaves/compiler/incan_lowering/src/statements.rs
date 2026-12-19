@@ -272,7 +272,19 @@ pub fn return_operand(builder: &mut Builder, operand: &SourceOperand, span: &Sou
         forget_owned(builder, text.local);
         return Ok(read_place(text, true, span));
     }
-    let result = boundary_operand(builder, operand, &return_type, span)?;
+    let result = if let SourceOperand::Place(read) = operand
+        && read.place.projection.is_empty()
+        && let Some(local) = read.place.local_id()
+        && (matches!(return_type, PlanType::Closure(_) | PlanType::ExclusiveClosure(_))
+            || crate::options::retained_carrier_layout(builder.enums().len(), &builder.intrinsics, &return_type)
+                .is_some())
+    {
+        builder.at_helper_site(HelperSite::ReturnValue(local.index()), |builder| {
+            boundary_operand(builder, operand, &return_type, span)
+        })?
+    } else {
+        boundary_operand(builder, operand, &return_type, span)?
+    };
     track_rvalue_moves(builder, &RvalueKind::Use(result.clone()));
     Ok(result)
 }

@@ -10,6 +10,14 @@ use crate::frame::{Builder, place_type, terminate_call};
 use crate::numerics::numeric_carrier;
 use crate::options::carrier_layout;
 
+/// Select resize policies emitted as inline casts after the receiver is materialized.
+pub(crate) fn uses_numeric_cast(policy: NumericResizeMethodId) -> bool {
+    matches!(
+        policy,
+        NumericResizeMethodId::Lossless | NumericResizeMethodId::Wrapping
+    )
+}
+
 /// Use the checked output carrier, including the retained Some payload for checked resizing.
 pub fn emit_resize(
     builder: &mut Builder,
@@ -26,10 +34,7 @@ pub fn emit_resize(
         None
     };
     let target = resize_destination(policy, &result, carrier.as_ref())?;
-    if matches!(
-        policy,
-        NumericResizeMethodId::Lossless | NumericResizeMethodId::Wrapping
-    ) {
+    if uses_numeric_cast(policy) {
         builder.emit(plan_assign(
             output,
             RvalueKind::NumericCast(operand, source, target),

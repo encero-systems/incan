@@ -22,7 +22,7 @@ impl FrameSelection<'_> {
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         let mut selected = Ok(());
-        let mut callables = closure_frames::Projection::default();
+        let mut callables = closure_frames::Projection::for_body(self.body);
         let mut helper_site = |position, statement: &incan_semantics_core::body_ir::Statement, branches: &[_]| {
             let named_return_source = if !generator {
                 callables.observe(self.body, statement, position, branches, |identity| {

@@ -184,6 +184,49 @@ impl FrameSelection<'_> {
             dependencies,
         );
         dependencies.active_defaults.pop();
-        result
+        result?;
+        default.declare_default_literal(parameter, &computation.result, intrinsics, span, dependencies)
+    }
+
+    /// Close a default's terminal literal at the same typed boundary as a supplied argument.
+    fn declare_default_literal(
+        &self,
+        parameter: &incan_semantics_core::body_ir::CallableParam,
+        result: &incan_semantics_core::body_ir::Operand,
+        intrinsics: &[EnumDeclaration],
+        span: &SourceSpan,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        use incan_semantics_core::body_ir::{Constant, Operand};
+
+        if !matches!(
+            result,
+            Operand::Constant(Constant::Str(_) | Constant::FrozenStr(_) | Constant::Bytes(_))
+        ) {
+            return Ok(());
+        }
+        let Some(input) = crate::frame_native_operands::checked_operand(0, result) else {
+            return Ok(());
+        };
+        let resolved =
+            crate::type_parameters::substitute(&parameter.ty, &self.body.type_parameters, self.type_arguments)?;
+        let expected = super::native_source_type(
+            &self.program.constructors,
+            &self.program.nominals,
+            &self.program.enums,
+            self.unions,
+            &resolved,
+            intrinsics,
+            self.file,
+        )?;
+        crate::frame_native_operands::declare_retained_operand(
+            self,
+            &input,
+            &expected,
+            intrinsics,
+            span,
+            &mut dependencies.externals,
+            &mut dependencies.calls,
+        )
     }
 }

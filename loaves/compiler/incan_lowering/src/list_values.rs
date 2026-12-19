@@ -800,17 +800,29 @@ pub fn list_assignment(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let local = table_position(destination.local - builder.local_offset - 1);
+    list_assignment_at(builder, destination, local, value, span)
+}
+
+/// Keep the checked literal's local when a projected store prepares its list in a separate native temporary.
+fn list_assignment_at(
+    builder: &mut Builder,
+    destination: Place,
+    local: usize,
+    value: &Rvalue,
+    span: &SourceSpan,
+) -> Result<(), String> {
     if destination.projection == Projection::Whole
         && let PlanType::ListMutRef(leaf, depth) = &builder.locals[table_position(destination.local)].ty
     {
         // A whole exclusive list input writes through its borrow: the caller's old list drops, then the new value takes
         // its place.
         let referent = dereferenced_place(&destination, PlanType::List(leaf.clone(), *depth), span)?;
-        return list_assignment(builder, referent, value, span);
+        return list_assignment_at(builder, referent, local, value, span);
     }
     if destination.projection != Projection::Whole {
         let replacement = temporary(builder, place_type(&builder.locals, &destination), span);
-        list_assignment(builder, replacement.clone(), value, span)?;
+        list_assignment_at(builder, replacement.clone(), local, value, span)?;
         replace_owned_destination(
             builder,
             destination,
@@ -842,10 +854,13 @@ pub fn list_assignment(
                 output.clone(),
                 span,
             );
-            for item in elements {
+            for (entry, item) in elements.iter().enumerate() {
                 match item.as_one() {
                     Some(value) => {
-                        let argument = element_operand(builder, value, &element, span)?;
+                        let argument = builder.at_helper_site(
+                            crate::helper_sites::HelperSite::CollectionElement { local, entry, input: 0 },
+                            |builder| element_operand(builder, value, &element, span),
+                        )?;
                         let argument_type = value_type(builder, &argument)?;
                         if argument_type != element {
                             return Err(format!(
@@ -933,7 +948,8 @@ pub fn frozen_list_assignment(
     let ty = place_type(&builder.locals, &target);
     let declaration = freeze_list_declaration(&ty, span)?;
     let values = temporary(builder, declaration.parameters[0].clone(), span);
-    list_assignment(builder, values.clone(), value, span)?;
+    let local = table_position(target.local - builder.local_offset - 1);
+    list_assignment_at(builder, values.clone(), local, value, span)?;
     emit_instantiated_external(
         builder,
         declaration,

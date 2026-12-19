@@ -133,7 +133,7 @@ fn project_frame<'body>(
 ) -> Option<NominalFrameFacts> {
     let mut generic_calls = Vec::new();
     let mut projection = DemandProjection::default();
-    let mut callables = closure_frames::Projection::for_namespace();
+    let mut callables = closure_frames::Projection::for_namespace(body);
     let mut scopes = Vec::new();
     let mut storage = FrameStorageProjection::default();
     let mut defaults = crate::callable_default_projection::CallableDefaultProjection::new(body);

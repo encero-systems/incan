@@ -6,10 +6,12 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
-    CheckedOperandAccess, CheckedTextInput, NativeOperandFacts, OwnedCloneKind,
+    CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind, NativeOperandFacts, OwnedCloneKind,
 };
 
 use crate::call_arguments::owned_collection;
+use crate::callable_item_declarations::StoredItemUses;
+use crate::closure_evaluator::{LiftedDeclaration, PointerCallableFrame};
 use crate::frame_argument_reads::{ArgumentRead, declare_argument_read};
 use crate::frame_boundary_payloads::{boundary_payload_type, declared_union};
 use crate::frame_collection_uses::{
@@ -17,6 +19,7 @@ use crate::frame_collection_uses::{
 };
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
+use crate::helper_sites::HelperSite;
 use crate::lists::list_shape;
 use crate::operand_borrows::list_slice_declaration;
 
@@ -57,6 +60,15 @@ pub(crate) fn checked_body_operand(body: &Body, parameter: usize, input: &Operan
 
 /// Keep a copied callable when its selected field can require an owning view.
 pub(crate) fn checked_callable_operand(body: &Body, parameter: usize, input: &Operand) -> Option<NativeOperandFacts> {
+    checked_copied_callable_operand(body, parameter, input).or_else(|| checked_operand(parameter, input))
+}
+
+/// Retain a whole callable copy even when ordinary operand preparation would discard it.
+pub(crate) fn checked_copied_callable_operand(
+    body: &Body,
+    parameter: usize,
+    input: &Operand,
+) -> Option<NativeOperandFacts> {
     if let Operand::Place(read) = input
         && read.fact == OwnershipFact::Copy
         && let Some(slot) = crate::nominal_frames::whole_slot(&read.place)
@@ -66,7 +78,7 @@ pub(crate) fn checked_callable_operand(body: &Body, parameter: usize, input: &Op
     {
         return Some(copied_local(parameter, slot));
     }
-    checked_operand(parameter, input)
+    None
 }
 
 /// Name one whole local whose native boundary cannot be inferred from its Copy fact.
@@ -79,6 +91,86 @@ fn copied_local(parameter: usize, slot: usize) -> NativeOperandFacts {
         indexed_field: Vec::new(),
         payload_steps: Vec::new(),
     }
+}
+
+/// Close the retained direct source only when its typed boundary can own a pointer environment.
+pub(crate) fn declare_pointer_operand(
+    frame: &FrameSelection<'_>,
+    input: &NativeOperandFacts,
+    expected: &PlanType,
+    intrinsics: &[EnumDeclaration],
+    (owner, site, span): (&str, &str, &SourceSpan),
+    (stored_items, helpers): (&mut StoredItemUses, &mut Vec<LiftedDeclaration>),
+) -> Result<(), String> {
+    if input.access == CheckedOperandAccess::Direct
+        && let CheckedTextInput::Local { slot, .. } = input.value
+        && (matches!(expected, PlanType::Closure(_) | PlanType::ExclusiveClosure(_))
+            || crate::options::retained_carrier_layout(frame.program.enums.len(), intrinsics, expected).is_some())
+    {
+        let source = selected_field_type(frame, slot, &input.fields, intrinsics)?;
+        let owned = PointerCallableFrame::owned_conversion(&source, expected).or_else(|| {
+            crate::callable_calls::carrier_callable_signature(&source, expected, intrinsics)
+                .map(|signature| (signature, false))
+        });
+        if input.fields.is_empty()
+            && let Some(view) = owned
+        {
+            stored_items.retain_pointer_use(slot, site, view, span);
+        } else {
+            stored_items.declare_pointer_conversions((owner, site, span), &source, expected, intrinsics, helpers)?;
+        }
+    }
+    Ok(())
+}
+
+/// Close the retained replacement against the already selected storage or element ABI.
+pub(crate) fn declare_stored_pointer(
+    frame: &FrameSelection<'_>,
+    call: &CollectionCallFacts,
+    output: &PlanType,
+    intrinsics: &[EnumDeclaration],
+    (owner, span): (&str, &SourceSpan),
+    (stored_items, helpers): (&mut StoredItemUses, &mut Vec<LiftedDeclaration>),
+) -> Result<(), String> {
+    let (input, expected, site) = match &call.kind {
+        CollectionCallKind::StoreField {
+            fields,
+            operand: Some(input),
+            ..
+        } => {
+            let site = if fields.is_empty() {
+                HelperSite::Store(call.local)
+            } else {
+                HelperSite::mutation(span, 0)
+            };
+            (input, std::borrow::Cow::Borrowed(output), site)
+        }
+        CollectionCallKind::WriteIndex { fields, operands, .. } => {
+            let Some(input) = operands.first().filter(|input| input.parameter == 0) else {
+                return Ok(());
+            };
+            let element = crate::lists::list_shape(output)
+                .map(|(leaf, depth)| crate::lists::list_element(&leaf, depth))
+                .or_else(|| crate::collections::collection_arguments(output).pop());
+            let Some(element) = element else { return Ok(()) };
+            let site = if fields.is_empty() {
+                HelperSite::CollectionWrite(call.local)
+            } else {
+                HelperSite::mutation(span, 0)
+            };
+            (input, std::borrow::Cow::Owned(element), site)
+        }
+        _ => return Ok(()),
+    };
+    stored_items.retain(input, &expected, span);
+    declare_pointer_operand(
+        frame,
+        input,
+        &expected,
+        intrinsics,
+        (owner, &site.suffix(), span),
+        (stored_items, helpers),
+    )
 }
 
 /// Lend a literal or canonical storage path and its checked copy authority to one typed boundary.

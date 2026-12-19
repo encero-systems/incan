@@ -139,7 +139,7 @@ fn checked_collection_assignment(
             let operands = [input, Some(key)]
                 .into_iter()
                 .enumerate()
-                .filter_map(|(slot, input)| crate::frame_native_operands::checked_operand(slot, input?))
+                .filter_map(|(slot, input)| crate::frame_native_operands::checked_body_operand(body, slot, input?))
                 .collect();
             (
                 place.local_id()?.index(),
@@ -403,7 +403,7 @@ fn converts_whole_carrier(body: &Body, place: &Place, input: &Operand) -> bool {
     ) else {
         return false;
     };
-    source.ty != target.ty
+    (source.ty != target.ty || crate::nominal_frames::closure_frames::contains_callable_carrier(&target.ty))
         && [CollectionTypeId::Option, CollectionTypeId::Result]
             .into_iter()
             .any(|kind| {
@@ -566,31 +566,18 @@ pub(crate) fn declare_collection_call(
     frame: &FrameSelection<'_>,
     call: &CollectionCallFacts,
     intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
+    (owner, span): (&str, &SourceSpan),
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<NativeCallee>,
-    callable_storage: &mut crate::callable_item_declarations::StoredItemUses,
+    callable_helpers: (
+        &mut crate::callable_item_declarations::StoredItemUses,
+        &mut Vec<crate::closure_evaluator::LiftedDeclaration>,
+    ),
 ) -> Result<(), String> {
     match &call.kind {
         CollectionCallKind::ListGenerator { fields, may_move } => {
             let storage = selected_field_type(frame, call.local, fields, intrinsics)?;
             return crate::list_methods::declare_list_generator(storage, *may_move, span, externals);
-        }
-        CollectionCallKind::TupleOperand(input) => {
-            return crate::frame_source_operands::declare_tuple_operand(
-                frame, call.local, input, intrinsics, span, externals, effects,
-            );
-        }
-        CollectionCallKind::ProjectedReturn(input) => {
-            return crate::frame_source_operands::declare_projected_return(
-                frame,
-                input,
-                intrinsics,
-                span,
-                externals,
-                effects,
-                callable_storage,
-            );
         }
         CollectionCallKind::BytesAsSlice(input) => {
             return crate::frame_native_operands::declare_retained_operand(
@@ -683,7 +670,15 @@ pub(crate) fn declare_collection_call(
         }
         _ => {}
     }
-    declare_collection_value(frame, call, intrinsics, span, externals, effects, callable_storage)
+    declare_collection_value(
+        frame,
+        call,
+        intrinsics,
+        (owner, span),
+        externals,
+        effects,
+        callable_helpers,
+    )
 }
 
 /// Close an indexed cursor's storage and select writable elements or its borrowed poll.
@@ -718,24 +713,14 @@ fn declare_collection_value(
     frame: &FrameSelection<'_>,
     call: &CollectionCallFacts,
     intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
+    (owner, span): (&str, &SourceSpan),
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<NativeCallee>,
-    callable_storage: &mut crate::callable_item_declarations::StoredItemUses,
+    callable_helpers: (
+        &mut crate::callable_item_declarations::StoredItemUses,
+        &mut Vec<crate::closure_evaluator::LiftedDeclaration>,
+    ),
 ) -> Result<(), String> {
-    if let CollectionCallKind::SpreadLiteral { fields, entries } = &call.kind {
-        let output = selected_field_type(frame, call.local, fields, intrinsics)?;
-        return crate::frame_literal_spreads::declare_literal(
-            frame,
-            output,
-            entries,
-            intrinsics,
-            span,
-            externals,
-            effects,
-            callable_storage,
-        );
-    }
     if let CollectionCallKind::CarrierRead(read) = &call.kind {
         return crate::frame_carrier_methods::declare_carrier_read(
             frame, call.local, read, intrinsics, span, externals, effects,
@@ -753,7 +738,13 @@ fn declare_collection_value(
     }
     if let CollectionCallKind::Method(method) = &call.kind {
         return crate::frame_collection_methods::declare_collection_method(
-            frame, call.local, method, intrinsics, span, externals, effects,
+            frame,
+            call.local,
+            method,
+            intrinsics,
+            (owner, span),
+            (externals, effects),
+            callable_helpers,
         );
     }
     if let CollectionCallKind::Read { fields, operation } = &call.kind {
@@ -796,7 +787,15 @@ fn declare_collection_value(
         externals.push(crate::sequence_builtins::list_concat_declaration(leaf, depth, span));
         return Ok(());
     }
-    declare_collection_storage(frame, call, intrinsics, span, externals, effects, callable_storage)
+    declare_collection_storage(
+        frame,
+        call,
+        intrinsics,
+        (owner, span),
+        externals,
+        effects,
+        callable_helpers,
+    )
 }
 
 /// Close storage after checking the operation families that determine their own native type.
@@ -804,10 +803,13 @@ fn declare_collection_storage(
     frame: &FrameSelection<'_>,
     call: &CollectionCallFacts,
     intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
+    (owner, span): (&str, &SourceSpan),
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<NativeCallee>,
-    callable_storage: &mut crate::callable_item_declarations::StoredItemUses,
+    callable_helpers: (
+        &mut crate::callable_item_declarations::StoredItemUses,
+        &mut Vec<crate::closure_evaluator::LiftedDeclaration>,
+    ),
 ) -> Result<(), String> {
     let native = selected_local_type(frame, call.local, intrinsics)?;
     if let CollectionCallKind::SliceCursor { item } = call.kind {
@@ -836,12 +838,14 @@ fn declare_collection_storage(
             native
         };
         let selected = close_field_path(frame, native, fields, intrinsics)?;
-        if let CollectionCallKind::StoreField {
-            operand: Some(input), ..
-        } = &call.kind
-        {
-            callable_storage.retain(input, &selected, span);
-        }
+        crate::frame_native_operands::declare_stored_pointer(
+            frame,
+            call,
+            &selected,
+            intrinsics,
+            (owner, span),
+            callable_helpers,
+        )?;
         return declare_collection_access(frame, call, selected, intrinsics, span, externals, effects);
     }
     let PlanType::List(leaf, depth) = &native else {

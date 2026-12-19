@@ -4,12 +4,16 @@ use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_lang::lang::surface::set_methods::SetMethodId;
 use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
-use incan_semantics_core::body_ir::{Callee, HelperOp, Operand, OwnershipFact, PlaceElem, Statement, StatementKind};
+use incan_semantics_core::body_ir::{
+    Body, Callee, HelperOp, Operand, OwnershipFact, PlaceElem, Statement, StatementKind,
+};
 use internal_models_native::namespace_nominal_records::{
     CheckedCollectionMethod, CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
     CollectionMethodFacts, NativeOperandFacts,
 };
 
+use crate::callable_item_declarations::StoredItemUses;
+use crate::closure_evaluator::LiftedDeclaration;
 use crate::collections::{
     collection_arguments, collection_declaration, collection_insert_declaration, collection_reference,
     dictionary_method_signature,
@@ -18,12 +22,13 @@ use crate::frame_collection_uses::{
     checked_collection_fields_in, checked_text_input, declare_collection_copy, declare_text_input, selected_field_type,
 };
 use crate::function_frames::FrameSelection;
+use crate::helper_sites::HelperSite;
 use crate::lists::list_shape;
 use crate::nominal_frames::whole_slot;
 use crate::plan_indices::plan_index;
 
 /// Retain the checked method, receiver and arguments independently of their emitted operand types.
-pub(crate) fn checked_collection_method(statement: &Statement) -> Option<CollectionCallFacts> {
+pub(crate) fn checked_collection_method(body: &Body, statement: &Statement) -> Option<CollectionCallFacts> {
     let StatementKind::Call {
         callee,
         args,
@@ -69,6 +74,11 @@ pub(crate) fn checked_collection_method(statement: &Statement) -> Option<Collect
         .enumerate()
         .filter_map(|(slot, input)| {
             let operand = input.as_one()?;
+            if stores_arguments(method)
+                && let Some(facts) = crate::frame_native_operands::checked_copied_callable_operand(body, slot, operand)
+            {
+                return Some(facts);
+            }
             let facts = crate::frame_native_operands::checked_operand(slot, operand)?;
             (facts.access != CheckedOperandAccess::Direct
                 || !facts.fields.is_empty()
@@ -121,15 +131,25 @@ pub(crate) fn checked_collection_method(statement: &Statement) -> Option<Collect
     })
 }
 
+/// Whether checked written values enter the mutated collection's owned element slots.
+pub(crate) fn stores_arguments(method: CheckedCollectionMethod) -> bool {
+    matches!(
+        method,
+        CheckedCollectionMethod::List(ListMethodId::Append)
+            | CheckedCollectionMethod::Dictionary(DictMethodId::Insert)
+            | CheckedCollectionMethod::Set(SetMethodId::Add)
+    )
+}
+
 /// Declare the selected method and the conversions its checked input carriers perform.
 pub(crate) fn declare_collection_method(
     frame: &FrameSelection<'_>,
     slot: usize,
     call: &CollectionMethodFacts,
     intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
-    externals: &mut Vec<ExternalFunction>,
-    effects: &mut Vec<NativeCallee>,
+    (owner, span): (&str, &SourceSpan),
+    (externals, effects): (&mut Vec<ExternalFunction>, &mut Vec<NativeCallee>),
+    callable_helpers: (&mut StoredItemUses, &mut Vec<LiftedDeclaration>),
 ) -> Result<(), String> {
     let mut receiver_externals = Vec::new();
     let mut receiver_effects = Vec::new();
@@ -198,9 +218,9 @@ pub(crate) fn declare_collection_method(
             parameters,
             lent_receiver,
             intrinsics,
-            span,
-            externals,
-            effects,
+            (owner, span),
+            (externals, effects),
+            callable_helpers,
         )?;
         if let Some((container, key)) = indexed_container {
             crate::frame_projected_aliases::declare_exclusive_index(
@@ -285,14 +305,25 @@ fn declare_method_inputs(
     parameters: &[PlanType],
     lent_receiver: bool,
     intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
-    externals: &mut Vec<ExternalFunction>,
-    effects: &mut Vec<NativeCallee>,
+    (owner, span): (&str, &SourceSpan),
+    (externals, effects): (&mut Vec<ExternalFunction>, &mut Vec<NativeCallee>),
+    (stored_items, helpers): (&mut StoredItemUses, &mut Vec<LiftedDeclaration>),
 ) -> Result<(), String> {
     let mut projected = call.projected_inputs.iter().peekable();
     for (slot, (&input, expected)) in call.inputs.iter().zip(parameters).enumerate() {
         if projected.peek().is_some_and(|input| input.parameter == slot) {
             if let Some(input) = projected.next() {
+                if stores_arguments(call.method) {
+                    stored_items.retain(input, expected, span);
+                    crate::frame_native_operands::declare_pointer_operand(
+                        frame,
+                        input,
+                        expected,
+                        intrinsics,
+                        (owner, &HelperSite::mutation(span, slot).suffix(), span),
+                        (stored_items, helpers),
+                    )?;
+                }
                 if call.method == CheckedCollectionMethod::List(ListMethodId::Extend)
                     && matches!(expected, PlanType::ListRef(..))
                     && matches!(

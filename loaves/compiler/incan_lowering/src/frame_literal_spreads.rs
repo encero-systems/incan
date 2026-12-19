@@ -13,14 +13,18 @@ use internal_models_native::namespace_nominal_records::{
 };
 
 use crate::callable_item_declarations::StoredItemUses;
+use crate::closure_evaluator::LiftedDeclaration;
 use crate::collections::{
     collection_arguments, collection_extension, collection_insert_declaration, collection_owned,
     empty_collection_declaration,
 };
 use crate::frame_collection_uses::{checked_collection_fields, selected_field_type};
-use crate::frame_native_operands::{checked_body_operand, checked_operand, declare_retained_operand};
+use crate::frame_native_operands::{
+    checked_body_operand, checked_operand, declare_pointer_operand, declare_retained_operand,
+};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
+use crate::helper_sites::HelperSite;
 use crate::lists::{list_element, list_shape, list_type_for_element};
 use crate::slice_inputs::{slice_element, viewed_list_shape};
 
@@ -71,16 +75,19 @@ pub(crate) fn checked_typed_literal(body: &Body, statement: &Statement) -> Optio
         Rvalue::Dict(items)
             if items.iter().any(|item| match item {
                 DictEntry::Spread(_) => true,
-                DictEntry::Pair(key, value) => owns_prepared_entry(body, key) || owns_prepared_entry(body, value),
+                DictEntry::Pair(key, value) => [key, value]
+                    .into_iter()
+                    .any(|entry| callable_entry(body, entry) || owns_prepared_entry(body, entry)),
             }) =>
         {
             items
                 .iter()
                 .map(|item| match item {
                     DictEntry::Spread(spread) => CheckedLiteralEntry::Spread(checked_operand(0, &spread.source)),
-                    DictEntry::Pair(key, value) => {
-                        CheckedLiteralEntry::Pair([checked_operand(0, key), checked_operand(1, value)])
-                    }
+                    DictEntry::Pair(key, value) => CheckedLiteralEntry::Pair([
+                        checked_body_operand(body, 0, key),
+                        checked_body_operand(body, 1, value),
+                    ]),
                 })
                 .collect()
         }
@@ -155,10 +162,10 @@ pub(crate) fn declare_literal(
     output: PlanType,
     entries: &[CheckedLiteralEntry],
     intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
+    (owner, local, span): (&str, usize, &SourceSpan),
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
-    callable_storage: &mut StoredItemUses,
+    (callable_storage, helpers): (&mut StoredItemUses, &mut Vec<LiftedDeclaration>),
 ) -> Result<(), String> {
     let freeze = if matches!(&output, PlanType::FrozenCollection(name, _)
         if collection_types::from_str(name) == Some(CollectionTypeId::FrozenList))
@@ -168,8 +175,9 @@ pub(crate) fn declare_literal(
         None
     };
     let output = freeze.as_ref().map_or(output, |freeze| freeze.parameters[0].clone());
-    let (initialize, insert, elements) = if let Some((leaf, depth)) = list_shape(&output) {
-        let element = list_element(&leaf, depth);
+    let list = list_shape(&output);
+    let (initialize, insert, elements) = if let Some((leaf, depth)) = &list {
+        let element = list_element(leaf, *depth);
         let empty = crate::builtins::list_declaration(
             crate::builtins::EMPTY_LIST,
             element.clone(),
@@ -179,7 +187,7 @@ pub(crate) fn declare_literal(
         );
         (
             empty,
-            crate::list_values::append_list_declaration(&leaf, depth, span),
+            crate::list_values::append_list_declaration(leaf, *depth, span),
             vec![element],
         )
     } else {
@@ -191,8 +199,8 @@ pub(crate) fn declare_literal(
     };
     externals.push(initialize);
     let mut insert = Some(insert);
-    for entry in entries {
-        let inputs = match entry {
+    for (entry, literal) in entries.iter().enumerate() {
+        let inputs = match literal {
             CheckedLiteralEntry::Value(value) => std::slice::from_ref(value),
             CheckedLiteralEntry::Pair(pair) => pair.as_slice(),
             CheckedLiteralEntry::Spread(source) => {
@@ -222,9 +230,22 @@ pub(crate) fn declare_literal(
         if inputs.len() != elements.len() {
             return Err("unsupported Body IR checked literal arity".into());
         }
-        for (input, expected) in inputs.iter().zip(&elements) {
+        for (position, (input, expected)) in inputs.iter().zip(&elements).enumerate() {
             if let Some(input) = input {
                 callable_storage.retain(input, expected, span);
+                let site = HelperSite::CollectionElement {
+                    local,
+                    entry,
+                    input: position,
+                };
+                declare_pointer_operand(
+                    frame,
+                    input,
+                    expected,
+                    intrinsics,
+                    (owner, &site.suffix(), span),
+                    (callable_storage, helpers),
+                )?;
                 declare_retained_operand(frame, input, expected, intrinsics, span, externals, effects)?;
             }
         }

@@ -93,6 +93,8 @@ pub(crate) fn checked_named_item(
 pub(crate) struct StoredItemUses {
     fields: BTreeMap<usize, Vec<StoredItemField>>,
     constructors: BTreeSet<String>,
+    pointer_conversions: BTreeSet<String>,
+    pending_pointer_uses: Vec<StoredPointerUse>,
     bound_arguments: BTreeMap<(usize, usize), PlanType>,
     named_materializations: BTreeSet<(usize, i64, i64)>,
     observed_items: BTreeSet<usize>,
@@ -106,7 +108,91 @@ struct StoredItemField {
     span: SourceSpan,
 }
 
+/// A checked value boundary whose source may settle to an item, pointer, or already owned callable.
+struct StoredPointerUse {
+    local: usize,
+    site: String,
+    signature: Vec<PlanType>,
+    exclusive: bool,
+    span: SourceSpan,
+}
+
 impl StoredItemUses {
+    /// Keep a whole callable source until its named-item and literal storage selection has settled.
+    pub(crate) fn retain_pointer_use(
+        &mut self,
+        local: usize,
+        site: &str,
+        (signature, exclusive): (&[PlanType], bool),
+        span: &SourceSpan,
+    ) {
+        self.pending_pointer_uses.push(StoredPointerUse {
+            local,
+            site: site.to_owned(),
+            signature: signature.to_vec(),
+            exclusive,
+            span: span.clone(),
+        });
+    }
+
+    /// Whether a checked value needs the same final storage selection as named item uses.
+    pub(crate) fn has_pointer_uses(&self) -> bool {
+        !self.pending_pointer_uses.is_empty()
+    }
+
+    /// Admit forwarding only for occurrences whose selected storage is still a pointer.
+    pub(crate) fn declare_pointer_uses(
+        &mut self,
+        owner: &str,
+        carriers: &BTreeMap<usize, PlanType>,
+        helpers: &mut Vec<LiftedDeclaration>,
+    ) -> Result<(), String> {
+        use crate::closure_evaluator::PointerCallableFrame;
+
+        for selected in std::mem::take(&mut self.pending_pointer_uses) {
+            if self.has_named_materialization(selected.local, &selected.span) {
+                continue;
+            }
+            match carriers.get(&(selected.local + 1)) {
+                Some(PlanType::FunctionItem(name, actual)) if actual == &selected.signature => {
+                    self.declare_constructor(
+                        owner,
+                        name,
+                        (&selected.signature, selected.exclusive),
+                        &selected.span,
+                        helpers,
+                    );
+                }
+                Some(carrier) if !matches!(carrier, PlanType::FunctionPointer(actual) if actual == &selected.signature) =>
+                    {}
+                _ => PointerCallableFrame::declare_once(
+                    (owner, &selected.site, &selected.span),
+                    (&selected.signature, selected.exclusive),
+                    (&mut self.pointer_conversions, helpers),
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Admit each needed forwarding helper once when several reached writes use the same checked storage.
+    pub(crate) fn declare_pointer_conversions(
+        &mut self,
+        site: (&str, &str, &SourceSpan),
+        source: &PlanType,
+        target: &PlanType,
+        intrinsics: &[EnumDeclaration],
+        helpers: &mut Vec<LiftedDeclaration>,
+    ) -> Result<(), String> {
+        crate::closure_evaluator::PointerCallableFrame::declare_conversions(
+            site,
+            source,
+            target,
+            intrinsics,
+            (&mut self.pointer_conversions, helpers),
+        )
+    }
+
     /// Keep a generator callback's named storage when a typed adapter receives the item.
     pub(crate) fn retain_observed_item(&mut self, input: &NativeOperandFacts) {
         if input.access == CheckedOperandAccess::Direct

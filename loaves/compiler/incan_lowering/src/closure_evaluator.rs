@@ -121,6 +121,66 @@ pub(crate) struct PointerCallableFrame {
 }
 
 impl PointerCallableFrame {
+    /// Admit each pointer conversion selected by the same typed payload layout as demand emission.
+    pub(crate) fn declare_conversions(
+        (owner, site, span): (&str, &str, &SourceSpan),
+        source: &PlanType,
+        target: &PlanType,
+        intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+        (seen, helpers): (&mut std::collections::BTreeSet<String>, &mut Vec<LiftedDeclaration>),
+    ) -> Result<(), String> {
+        if let Some([before, after]) = crate::carrier_operands::carrier_conversion_layouts(source, target, intrinsics) {
+            for (variant, (before, after)) in before.variants.iter().zip(&after.variants).enumerate() {
+                let variant = HelperSite::Variant(variant).suffix();
+                for (field, (source, target)) in before.fields.iter().zip(&after.fields).enumerate() {
+                    let site = format!("{site}{variant}{}", HelperSite::Input(field).suffix());
+                    Self::declare_conversions((owner, &site, span), source, target, intrinsics, (seen, helpers))?;
+                }
+            }
+        } else if matches!(source, PlanType::FunctionPointer(_)) {
+            let selected = Self::owned_conversion(source, target).or_else(|| {
+                crate::callable_calls::carrier_callable_signature(source, target, intrinsics)
+                    .map(|signature| (signature, false))
+            });
+            if let Some(selection) = selected {
+                Self::declare_once((owner, site, span), selection, (seen, helpers))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Admit one forwarding pair for repeated uses of the same checked storage and ABI.
+    pub(crate) fn declare_once(
+        (owner, site, span): (&str, &str, &SourceSpan),
+        (signature, exclusive): (&[PlanType], bool),
+        (seen, helpers): (&mut std::collections::BTreeSet<String>, &mut Vec<LiftedDeclaration>),
+    ) -> Result<(), String> {
+        if seen.insert(Self::name(owner, site)) {
+            helpers.extend(Self::declare(owner, site, signature, exclusive, span)?.into_declarations());
+        }
+        Ok(())
+    }
+
+    /// Select a forwarding pair only for an exact pointer-to-owned conversion.
+    pub(crate) fn owned_conversion<'a>(source: &PlanType, target: &'a PlanType) -> Option<(&'a [PlanType], bool)> {
+        let PlanType::FunctionPointer(actual) = source else {
+            return None;
+        };
+        match target {
+            PlanType::Closure(signature) if signature == actual => Some((signature, false)),
+            PlanType::ExclusiveClosure(signature) if signature == actual => Some((signature, true)),
+            _ => None,
+        }
+    }
+
+    /// Admit the evaluator and constructor together at their selected owning boundary.
+    pub(crate) fn into_declarations(self) -> [LiftedDeclaration; 2] {
+        [
+            LiftedDeclaration::PointerForwarder(self.evaluator),
+            LiftedDeclaration::Constructor(self.constructor),
+        ]
+    }
+
     /// Declare the site-bound forwarding pair with the ordinary owned callable ABI.
     pub(crate) fn declare(
         owner: &str,
@@ -130,7 +190,7 @@ impl PointerCallableFrame {
         span: &SourceSpan,
     ) -> Result<Self, String> {
         closure_arguments(signature)?;
-        let name = format!("__incan_pointer_closure_{owner}{site}");
+        let name = Self::name(owner, site);
         let captures = [PlanType::FunctionPointer(signature.to_vec())];
         let constructor = ClosureConstructor::new(
             &format!("{name}_new"),
@@ -145,6 +205,11 @@ impl PointerCallableFrame {
         );
         let evaluator = PointerForwarder::declare(name, signature, span)?;
         Ok(Self { evaluator, constructor })
+    }
+
+    /// Identify the forwarding pair within the enclosing checked frame.
+    fn name(owner: &str, site: &str) -> String {
+        format!("__incan_pointer_closure_{owner}{site}")
     }
 }
 

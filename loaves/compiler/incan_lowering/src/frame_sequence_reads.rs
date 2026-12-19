@@ -5,8 +5,8 @@ use incan_mir_plan_native::{
     Callee as NativeCallee, EnumDeclaration, ExternalFunction, ListLeaf, PlanType, SourceSpan,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, AssertionKind, Body, Callee, FormatPart, FormatStyle, HelperOp, Operand, OwnershipFact, PlaceElem,
-    Rvalue, Statement, StatementKind,
+    AggregateKind, AssertionKind, Body, CallableTarget, Callee, FormatPart, FormatStyle, HelperOp, Operand,
+    OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
@@ -41,6 +41,18 @@ pub(crate) fn visit_sequence_reads(
         return;
     }
     let start = statement.span.start;
+    if let StatementKind::Call {
+        callee: Callee::Function(CallableTarget::Local(target)),
+        ..
+    } = &statement.kind
+        && let Some(selected) = crate::frame_projected_aliases::checked_borrow_element(
+            &target.operand,
+            target.operand.fact == OwnershipFact::MutBorrow,
+            start,
+        )
+    {
+        retain(DeclaredFrameInput::Collection(selected));
+    }
     let mut visit = |operand, text_input| {
         if let Some(read) = selected_read(body, operand, statement.span.start, text_input) {
             retain(DeclaredFrameInput::Collection(read));
@@ -130,10 +142,17 @@ pub(crate) fn visit_sequence_reads(
             {
                 visit(value, true);
             } else {
-                for value in args.iter().filter_map(|argument| argument.as_one()) {
-                    if let Some(index) = indexed_text_slice(body, value, start) {
-                        retain(DeclaredFrameInput::Collection(index));
-                        retain(DeclaredFrameInput::Runtime(crate::frame_text_reads::STRING_SLICE));
+                let numeric = crate::frame_resize::checked_numeric_operands(callee, args);
+                if numeric.is_empty() {
+                    for value in args.iter().filter_map(|argument| argument.as_one()) {
+                        if let Some(index) = indexed_text_slice(body, value, start) {
+                            retain(DeclaredFrameInput::Collection(index));
+                            retain(DeclaredFrameInput::Runtime(crate::frame_text_reads::STRING_SLICE));
+                        }
+                    }
+                } else {
+                    for value in numeric.iter().filter_map(|argument| argument.as_one()) {
+                        visit(value, false);
                     }
                 }
             }

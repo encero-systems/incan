@@ -1,6 +1,6 @@
 //! Project literal closure declarations whose capture storage follows directly from checked local types.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentBinding, ArgumentElement, Body, CallableTarget, Callee, ConstructorTarget, LocalOrigin,
@@ -23,6 +23,7 @@ use crate::types::primitive_type;
 pub(crate) struct Projection {
     live: BTreeMap<usize, CallableArgumentSource>,
     dominating: BTreeMap<usize, CallableArgumentSource>,
+    pointer_bindings: BTreeSet<usize>,
     scope: Vec<ClosureBranch>,
     separate_evaluator_demands: bool,
     pub(crate) closures: Vec<ClosureFrameFacts>,
@@ -31,11 +32,25 @@ pub(crate) struct Projection {
 }
 
 impl Projection {
+    /// Index the checked slots that reify a callable's supplier before later argument uses.
+    pub(crate) fn for_body(body: &Body) -> Self {
+        let pointer_bindings = body
+            .callable_representation
+            .iter()
+            .flat_map(|facts| &facts.function_pointer_locals)
+            .map(|local| local.index())
+            .collect();
+        Self {
+            pointer_bindings,
+            ..Self::default()
+        }
+    }
+
     /// Keep executable role demands in independent namespace records.
-    pub(crate) fn for_namespace() -> Self {
+    pub(crate) fn for_namespace(body: &Body) -> Self {
         Self {
             separate_evaluator_demands: true,
-            ..Self::default()
+            ..Self::for_body(body)
         }
     }
 
@@ -247,6 +262,9 @@ impl Projection {
 
     /// Lend a live closure or its dominating binding across a branch that cannot replace the stored item.
     fn argument_source(&self, owner: &Body, local: usize, rust: bool) -> Option<CallableArgumentSource> {
+        if self.pointer_bindings.contains(&local) {
+            return Some(CallableArgumentSource::Local(local));
+        }
         if let Some(&source) = self.live.get(&local).or_else(|| self.dominating.get(&local)) {
             return Some(source);
         }
@@ -287,11 +305,10 @@ impl Projection {
             let Some(source) = whole_slot(&read.place) else {
                 continue;
             };
-            if owner
-                .locals
-                .get(source)
-                .is_some_and(|local| contains_callable_carrier(&local.ty))
-            {
+            if owner.locals.get(source).is_some_and(|local| {
+                matches!(local.ty.callable_view_signature(), IncanType::Function { .. })
+                    || contains_callable_carrier(&local.ty)
+            }) {
                 self.arguments.push(CallableArgumentFacts {
                     branches: branches.to_vec(),
                     statement,
@@ -439,7 +456,7 @@ mod tests {
     use crate::frame_source_operands::checked_projected_return;
     use crate::tests::bodies::empty_body;
 
-    /// A returned alias selects its original named item on the reached branch.
+    /// Owned returns retain the exact named supplier or independent pointer on each reached branch.
     #[test]
     fn owned_callable_return_selects_each_returned_local() -> Result<(), String> {
         let mut body = empty_body("select_callback");
@@ -447,7 +464,7 @@ mod tests {
             params: Vec::new(),
             return_type: Box::new(IncanType::Primitive(IncanPrimitiveType::Int)),
         };
-        for id in [LocalId(0), LocalId(1), LocalId(2)] {
+        for id in [LocalId(0), LocalId(1), LocalId(2), LocalId(3)] {
             body.locals.push(LocalDecl {
                 id,
                 name: None,
@@ -460,9 +477,15 @@ mod tests {
         }
         body.callable_representation = Some(CallableRepresentation {
             closure_holding_return: true,
+            function_pointer_locals: vec![LocalId(3)],
             ..CallableRepresentation::default()
         });
-        let mut projection = Projection::default();
+        let mut projection = Projection::for_body(&body);
+        projection.live.insert(3, CallableArgumentSource::Closure(1));
+        assert_eq!(
+            projection.argument_source(&body, 3, false),
+            Some(CallableArgumentSource::Local(3))
+        );
         for (slot, source) in [
             (0, CallableArgumentSource::Local(0)),
             (2, CallableArgumentSource::Local(2)),
@@ -497,6 +520,20 @@ mod tests {
                 if input.access == CheckedOperandAccess::Direct
                     && matches!(input.value, CheckedTextInput::Local { slot, clone: false } if slot == expected)));
         }
+        let pointer_return = Statement {
+            kind: StatementKind::Return {
+                value: Some(Operand::place(Place::from_local(LocalId(3)), OwnershipFact::Copy, true)),
+            },
+            span: body.span,
+        };
+        let source = projection.observe(&body, &pointer_return, 4, &[], |_| None);
+        assert_eq!(source, None);
+        let selected = checked_projected_return(&body, &pointer_return, source)
+            .ok_or("owned callable return did not retain the checked pointer")?;
+        assert_eq!(selected.local, 3);
+        assert!(matches!(selected.kind, CollectionCallKind::ProjectedReturn(input)
+            if input.access == CheckedOperandAccess::Direct
+                && matches!(input.value, CheckedTextInput::Local { slot: 3, clone: false })));
         Ok(())
     }
 }

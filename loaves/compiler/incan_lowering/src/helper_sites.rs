@@ -18,11 +18,37 @@ pub(crate) enum HelperSite {
     RaceArm(usize),
     MatchGuard,
     Input(usize),
+    CollectionElement { local: usize, entry: usize, input: usize },
+    CollectionWrite(usize),
+    Store(usize),
+    Mutation { line: i64, column: i64, input: usize },
+    ReturnValue(usize),
     Default(usize),
     Variant(usize),
 }
 
 impl HelperSite {
+    /// Identify boundaries whose checked storage names their pointer adapters independently of other helpers.
+    fn names_pointer_storage(self) -> bool {
+        matches!(
+            self,
+            Self::CollectionElement { .. }
+                | Self::CollectionWrite(_)
+                | Self::Store(_)
+                | Self::Mutation { .. }
+                | Self::ReturnValue(_)
+        )
+    }
+
+    /// Name a mutation input by the source position retained by its checked declaration.
+    pub(crate) fn mutation(span: &incan_mir_plan_native::SourceSpan, input: usize) -> Self {
+        Self::Mutation {
+            line: span.line,
+            column: span.column,
+            input,
+        }
+    }
+
     /// Encode the typed path component as part of a native identifier.
     fn append(self, name: &mut String) {
         let _ = match self {
@@ -33,6 +59,11 @@ impl HelperSite {
             Self::RaceArm(index) => write!(name, "_r{index}"),
             Self::MatchGuard => write!(name, "_guard"),
             Self::Input(index) => write!(name, "_a{index}"),
+            Self::CollectionElement { local, entry, input } => write!(name, "_collection{local}_e{entry}_a{input}"),
+            Self::CollectionWrite(local) => write!(name, "_collection{local}_write"),
+            Self::Store(local) => write!(name, "_store{local}"),
+            Self::Mutation { line, column, input } => write!(name, "_write{line}_{column}_a{input}"),
+            Self::ReturnValue(local) => write!(name, "_return{local}"),
             Self::Default(index) => write!(name, "_d{index}"),
             Self::Variant(index) => write!(name, "_v{index}"),
         };
@@ -83,8 +114,26 @@ impl Builder {
     /// Name a helper by its owner, role and checked position. Native block or local allocation and the order in which
     /// other helpers are requested cannot change the name. An empty path denotes a synthetic frame's own operation.
     pub(crate) fn helper_site_suffix(&self) -> String {
+        let sites = self
+            .helper_sites
+            .iter()
+            .copied()
+            .filter(|site| !site.names_pointer_storage());
+        Self::format_helper_sites(sites)
+    }
+
+    /// Use the selected storage boundary for its forwarding pair, retaining any nested variant or field path.
+    pub(crate) fn pointer_helper_site_suffix(&self) -> String {
+        if let Some(position) = self.helper_sites.iter().rposition(|site| site.names_pointer_storage()) {
+            return Self::format_helper_sites(self.helper_sites[position..].iter().copied());
+        }
+        self.helper_site_suffix()
+    }
+
+    /// Encode the checked path components without using native local or block positions.
+    fn format_helper_sites(sites: impl Iterator<Item = HelperSite>) -> String {
         let mut suffix = String::new();
-        for site in &self.helper_sites {
+        for site in sites {
             site.append(&mut suffix);
         }
         if suffix.is_empty() {

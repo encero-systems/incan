@@ -80,13 +80,17 @@ impl FrameSelection<'_> {
                     HelperSite::Input(argument.slot).suffix(),
                 );
                 let owner = declaration.native_owner().to_owned();
-                declare_callable_payloads(
-                    (&owner, &site, &span),
-                    carrier,
-                    &expected,
-                    intrinsics,
-                    &mut declaration.helpers,
-                )?;
+                if !matches!(argument.source, CallableArgumentSource::Local(slot)
+                    if stored_items.has_named_materialization(slot, &span))
+                {
+                    stored_items.declare_pointer_conversions(
+                        (&owner, &site, &span),
+                        carrier,
+                        &expected,
+                        intrinsics,
+                        &mut declaration.helpers,
+                    )?;
+                }
             }
             return Ok(());
         }
@@ -147,11 +151,35 @@ impl FrameSelection<'_> {
                     let site = argument_site(argument);
                     let frame =
                         PointerCallableFrame::declare(declaration.native_owner(), &site, signature, false, &span)?;
-                    declaration.helpers.extend(pointer_helpers(frame));
+                    declaration.helpers.extend(frame.into_declarations());
                 }
                 _ => {}
             }
             return Ok(());
+        }
+        let owned_carrier = match (access, &expected) {
+            (IncanInputAccess::Inferred, PlanType::Enum(..)) => Some(std::borrow::Cow::Borrowed(&expected)),
+            (IncanInputAccess::InferredShared, PlanType::EnumRef(..)) => Some(std::borrow::Cow::Owned(
+                crate::explicit_arguments::reference_contract(&expected)?.0,
+            )),
+            _ => None,
+        };
+        if let Some(owned) = owned_carrier {
+            let site = argument_site(argument);
+            let owner = declaration.native_owner().to_owned();
+            if let PlanType::FunctionItem(name, _) = carrier
+                && let Some(signature) = crate::callable_calls::carrier_callable_signature(carrier, &owned, intrinsics)
+            {
+                stored_items.declare_constructor(&owner, name, (signature, false), &span, &mut declaration.helpers);
+            } else {
+                stored_items.declare_pointer_conversions(
+                    (&owner, &site, &span),
+                    carrier,
+                    &owned,
+                    intrinsics,
+                    &mut declaration.helpers,
+                )?;
+            }
         }
         declare_lending_argument(declaration, argument, carrier, expected, &span)
     }
@@ -194,7 +222,7 @@ fn declare_lending_argument(
     let site = argument_site(argument);
     if pointer {
         let frame = PointerCallableFrame::declare(declaration.native_owner(), &site, &signature, false, span)?;
-        declaration.helpers.extend(pointer_helpers(frame));
+        declaration.helpers.extend(frame.into_declarations());
     }
     // A shared parameter lends the existing environment or the pointer's new forwarding owner directly.
     if mode == CallableArgumentMode::Shared {
@@ -228,42 +256,4 @@ fn argument_site(argument: &CallableArgumentFacts) -> String {
         HelperSite::closure_suffix(&argument.branches, argument.statement),
         HelperSite::Input(argument.slot).suffix(),
     )
-}
-
-/// Reserve the forwarding evaluator and its environment constructor as one dependency.
-fn pointer_helpers(frame: PointerCallableFrame) -> [LiftedDeclaration; 2] {
-    [
-        LiftedDeclaration::PointerForwarder(frame.evaluator),
-        LiftedDeclaration::Constructor(frame.constructor),
-    ]
-}
-
-/// Declare forwarding environments at the same variant and field sites as owned carrier conversion.
-fn declare_callable_payloads(
-    (owner, site, span): (&str, &str, &incan_mir_plan_native::SourceSpan),
-    source: &PlanType,
-    target: &PlanType,
-    intrinsics: &[EnumDeclaration],
-    helpers: &mut Vec<LiftedDeclaration>,
-) -> Result<(), String> {
-    if let Some([before, after]) = crate::carrier_operands::carrier_conversion_layouts(source, target, intrinsics) {
-        for (variant, (before, after)) in before.variants.iter().zip(&after.variants).enumerate() {
-            let variant = HelperSite::Variant(variant).suffix();
-            for (field, (source, target)) in before.fields.iter().zip(&after.fields).enumerate() {
-                let site = format!("{site}{variant}{}", HelperSite::Input(field).suffix());
-                declare_callable_payloads((owner, &site, span), source, target, intrinsics, helpers)?;
-            }
-        }
-    } else if let PlanType::FunctionPointer(actual) = source {
-        let (signature, exclusive) = match target {
-            PlanType::Closure(signature) => (signature, false),
-            PlanType::ExclusiveClosure(signature) => (signature, true),
-            _ => return Ok(()),
-        };
-        if actual == signature {
-            let frame = PointerCallableFrame::declare(owner, site, signature, exclusive, span)?;
-            helpers.extend(pointer_helpers(frame));
-        }
-    }
-    Ok(())
 }

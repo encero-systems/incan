@@ -502,9 +502,19 @@ pub fn lower_list_method(
             operands.push(borrowed_list_argument(builder, arguments, index + 1, false, span)?);
         } else {
             match arguments[index + 1].as_one() {
-                Some(value) => operands.push(builder.at_helper_site(HelperSite::Input(index + 1), |builder| {
-                    boundary_operand(builder, value, parameter, span)
-                })?),
+                Some(value) => {
+                    let argument = builder.at_helper_site(HelperSite::Input(index + 1), |builder| {
+                        if crate::frame_collection_methods::stores_arguments(
+                            internal_models_native::namespace_nominal_records::CheckedCollectionMethod::List(method),
+                        ) {
+                            return builder.at_helper_site(HelperSite::mutation(span, index), |builder| {
+                                boundary_operand(builder, value, parameter, span)
+                            });
+                        }
+                        boundary_operand(builder, value, parameter, span)
+                    })?;
+                    operands.push(argument);
+                }
                 None => return Err("unsupported Body IR list method spread argument".into()),
             }
         }

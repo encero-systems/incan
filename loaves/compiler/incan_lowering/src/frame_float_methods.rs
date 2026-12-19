@@ -3,12 +3,14 @@
 use incan_lang::lang::builtins::{BuiltinMethodId, method_from_parts};
 use incan_lang::lang::surface::float_methods::{FloatMethodId, as_str};
 use incan_lang::lang::types::numerics::NumericTypeId;
-use incan_mir_plan_native::{ExternalFunction, PlanType, SourceSpan};
+use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{ArgumentElement, Body, Callee};
 use incan_semantics_core::{
     HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
 };
-use internal_models_native::namespace_nominal_records::NativeCallFacts;
+use internal_models_native::namespace_nominal_records::{CheckedTextInput, NativeCallFacts};
+
+use crate::function_frames::FrameSelection;
 
 /// Retain the checked method identity and exact scalar storage selected by the receiver.
 pub(crate) fn checked_call(
@@ -23,20 +25,29 @@ pub(crate) fn checked_call(
         return None;
     }
     let receiver = arguments.first()?.as_one()?;
-    let source = match crate::runtime_calls::checked_scalar_type(body, receiver)? {
-        PlanType::F32 => IncanPrimitiveType::Numeric(NumericTypeId::F32),
-        PlanType::F64 => IncanPrimitiveType::Numeric(NumericTypeId::F64),
-        PlanType::Float => IncanPrimitiveType::Float,
-        _ => return None,
+    let (arguments, operands) = match crate::runtime_calls::checked_scalar_type(body, receiver) {
+        Some(ty) => {
+            let source = match ty {
+                PlanType::F32 => IncanPrimitiveType::Numeric(NumericTypeId::F32),
+                PlanType::F64 => IncanPrimitiveType::Numeric(NumericTypeId::F64),
+                PlanType::Float => IncanPrimitiveType::Float,
+                _ => return None,
+            };
+            (vec![IncanType::Primitive(source)], Vec::new())
+        }
+        None => (
+            Vec::new(),
+            vec![crate::frame_indexed_fields::checked_indexed_method_receiver(receiver)?],
+        ),
     };
     Some(NativeCallFacts {
         target: target.canonical.as_ref()?.clone(),
-        arguments: vec![IncanType::Primitive(source)],
+        arguments,
         receiver: None,
         trait_arguments: None,
         future_site: None,
         result: None,
-        operands: Vec::new(),
+        operands,
         defaults: Vec::new(),
         native_constructor: false,
         start,
@@ -44,7 +55,12 @@ pub(crate) fn checked_call(
 }
 
 /// Authenticate a retained builtin operation and resolve the same native ABI as the executable reader.
-pub(crate) fn declare_call(call: &NativeCallFacts, span: &SourceSpan) -> Result<Option<ExternalFunction>, String> {
+pub(crate) fn declare_call(
+    frame: &FrameSelection<'_>,
+    call: &NativeCallFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
     let target = &call.target;
     if target.origin != SymbolOrigin::Builtin
         || target.namespace != SymbolNamespace::Member
@@ -63,18 +79,24 @@ pub(crate) fn declare_call(call: &NativeCallFacts, span: &SourceSpan) -> Result<
     if method == FloatMethodId::Sqrt {
         return Ok(None);
     }
-    let [IncanType::Primitive(source)] = call.arguments.as_slice() else {
-        return Err("checked float method omitted its scalar storage".into());
+    let source = match (call.arguments.as_slice(), call.operands.as_slice()) {
+        ([IncanType::Primitive(source)], []) => crate::types::primitive_type(source)?,
+        ([], [receiver]) => {
+            let CheckedTextInput::Local { slot, .. } = receiver.value else {
+                return Err("checked float method lost its projected storage".into());
+            };
+            crate::frame_indexed_fields::indexed_method_owner(frame, slot, receiver, intrinsics)?
+        }
+        _ => return Err("checked float method omitted its scalar storage".into()),
     };
-    let width_matches = match source {
-        IncanPrimitiveType::Float => width == NumericTypeId::F64,
-        IncanPrimitiveType::Numeric(kind) => *kind == width,
-        _ => false,
-    };
+    let width_matches = matches!(
+        (width, &source),
+        (NumericTypeId::F64, PlanType::Float | PlanType::F64) | (NumericTypeId::F32, PlanType::F32)
+    );
     if !width_matches {
         return Err("checked float method storage differs from its registry owner".into());
     }
-    Ok(select(method, &crate::types::primitive_type(source)?, span))
+    Ok(select(method, &source, span))
 }
 
 /// Select the precise native member ABI, using the checked rather than the spelled carrier of a binary64 value.

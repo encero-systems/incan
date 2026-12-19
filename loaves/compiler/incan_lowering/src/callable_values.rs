@@ -643,8 +643,13 @@ fn pointer_callable_owner(
     exclusive: bool,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    let frame =
-        PointerCallableFrame::declare(&builder.name, &builder.helper_site_suffix(), signature, exclusive, span)?;
+    let frame = PointerCallableFrame::declare(
+        &builder.name,
+        &builder.pointer_helper_site_suffix(),
+        signature,
+        exclusive,
+        span,
+    )?;
     synthesize(builder, frame.evaluator.lower());
     let environment = frame.constructor.lower();
     let constructor = environment.name.clone();
@@ -773,7 +778,8 @@ pub fn callable_view_value(
         builder.owned.push(boxed.local);
         return Ok(read_place(boxed, true, span));
     }
-    if !callable_copy_type(&source) || callable_signature(&source)? != signature {
+    let pointer_conversion = PointerCallableFrame::owned_conversion(&source, &target);
+    if pointer_conversion.is_none() && !matches!(&source, PlanType::FunctionItem(_, actual) if actual == signature) {
         return Err(format!(
             "unsupported Body IR callable ownership conversion from {source:?} to {target:?}"
         ));
@@ -784,6 +790,7 @@ pub fn callable_view_value(
         _ => RvalueKind::Use(value),
     };
     builder.emit(plan_assign(pointer.clone(), operation, span));
+    let (signature, exclusive) = pointer_conversion.unwrap_or((signature, exclusive));
     let boxed = pointer_callable_owner(builder, pointer, signature, exclusive, span)?;
     Ok(read_place(boxed, true, span))
 }

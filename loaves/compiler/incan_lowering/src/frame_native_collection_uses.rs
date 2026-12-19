@@ -19,6 +19,42 @@ impl FrameSelection<'_> {
         dependencies: &mut FrameDependencies<'_>,
     ) -> Result<(), String> {
         match &call.kind {
+            CollectionCallKind::TupleOperand(input) => {
+                return crate::frame_source_operands::declare_tuple_operand(
+                    self,
+                    call.local,
+                    input,
+                    intrinsics,
+                    (native_owner, span),
+                    &mut dependencies.externals,
+                    &mut dependencies.calls,
+                    (&mut dependencies.stored_items, &mut dependencies.guarded_helpers),
+                );
+            }
+            CollectionCallKind::ProjectedReturn(input) => {
+                return crate::frame_source_operands::declare_projected_return(
+                    self,
+                    input,
+                    intrinsics,
+                    (native_owner, call.local, span),
+                    &mut dependencies.externals,
+                    &mut dependencies.calls,
+                    (&mut dependencies.stored_items, &mut dependencies.guarded_helpers),
+                );
+            }
+            CollectionCallKind::SpreadLiteral { fields, entries } => {
+                let output = crate::frame_collection_uses::selected_field_type(self, call.local, fields, intrinsics)?;
+                return crate::frame_literal_spreads::declare_literal(
+                    self,
+                    output,
+                    entries,
+                    intrinsics,
+                    (native_owner, call.local, span),
+                    &mut dependencies.externals,
+                    &mut dependencies.calls,
+                    (&mut dependencies.stored_items, &mut dependencies.guarded_helpers),
+                );
+            }
             CollectionCallKind::FrozenGenerator(facts) => {
                 return crate::frame_generator_expressions::declare_frozen(
                     self,
@@ -79,10 +115,10 @@ impl FrameSelection<'_> {
             self,
             call,
             intrinsics,
-            span,
+            (native_owner, span),
             &mut dependencies.externals,
             &mut dependencies.calls,
-            &mut dependencies.stored_items,
+            (&mut dependencies.stored_items, &mut dependencies.guarded_helpers),
         )
     }
 }

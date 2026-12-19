@@ -193,7 +193,9 @@ fn tuple_value(
         };
         let declared = element_types.get(slot);
         if let Some(field @ (TupleElement::Closure(_) | TupleElement::ExclusiveClosure(_))) = declared {
-            operands.push(carrier_payload(builder, value, &tuple_element_type(field), span)?);
+            operands.push(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+                carrier_payload(builder, value, &tuple_element_type(field), span)
+            })?);
             continue;
         }
         // A tuple carrying a view holds the view's loan in its reference element.

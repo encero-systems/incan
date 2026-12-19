@@ -62,6 +62,46 @@ pub fn lower_assignment(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if let Some(local) = destination.local_id()
+        && matches!(value, Rvalue::Use(_))
+    {
+        use crate::helper_sites::HelperSite;
+        let site = match destination.projection.as_slice() {
+            [PlaceElem::Index(_)] => Some(HelperSite::CollectionWrite(local.index())),
+            [fields @ .., PlaceElem::Index(_)] | fields
+                if !fields.is_empty()
+                    && fields.iter().all(|step| {
+                        matches!(
+                            step,
+                            PlaceElem::Field {
+                                canonical: Some(_),
+                                structural: false,
+                                ..
+                            }
+                        )
+                    }) =>
+            {
+                Some(HelperSite::mutation(span, 0))
+            }
+            _ => None,
+        };
+        if let Some(site) = site {
+            return builder.at_helper_site(site, |builder| {
+                lower_selected_assignment(module, builder, destination, value, span)
+            });
+        }
+    }
+    lower_selected_assignment(module, builder, destination, value, span)
+}
+
+/// Dispatch an assignment under the checked site's identity, including through any materialization temporaries.
+fn lower_selected_assignment(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    destination: &SourcePlace,
+    value: &Rvalue,
+    span: &SourceSpan,
+) -> Result<(), String> {
     let binding = match &destination.root {
         PlaceRoot::Local(local) => *local,
         PlaceRoot::Global(global) => return write_static(module, builder, destination, global, value, span),
@@ -148,6 +188,26 @@ pub fn assignment_place(builder: &mut Builder, destination: &SourcePlace, span: 
 /// Handle callable and iteration bindings before assigning an ordinary stored value with checked ownership.
 /// A projected callable keeps the field's erased signature and transfers its replacement as an ordinary owner.
 pub fn lower_local_assignment(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: Place,
+    binding: Option<LocalId>,
+    value: &Rvalue,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    if let Some(local) = binding
+        && target.projection == Projection::Whole
+        && matches!(value, Rvalue::Use(_) | Rvalue::Aggregate(AggregateKind::Tuple, _))
+    {
+        return builder.at_helper_site(crate::helper_sites::HelperSite::Store(local.index()), |builder| {
+            lower_local_assignment_at(module, builder, target, binding, value, span)
+        });
+    }
+    lower_local_assignment_at(module, builder, target, binding, value, span)
+}
+
+/// Keep callable moves and nominal or tuple materialization under the same checked store site.
+fn lower_local_assignment_at(
     module: &BodyIrModule,
     builder: &mut Builder,
     target: Place,

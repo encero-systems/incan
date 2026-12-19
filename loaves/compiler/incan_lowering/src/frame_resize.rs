@@ -13,6 +13,22 @@ use crate::function_frames::FrameSelection;
 use crate::nominal_frames::whole_slot;
 use crate::{options::retained_carrier_layout, resize, types::primitive_type};
 
+/// Select numeric operands evaluated as independent values outside ordinary call preparation.
+pub(crate) fn checked_numeric_operands<'a>(callee: &Callee, arguments: &'a [ArgumentElement]) -> &'a [ArgumentElement] {
+    let Callee::Method(method) = callee else {
+        return &[];
+    };
+    if method.has_valid_builtin_selection()
+        && (method.builtin_numeric_resize().is_some_and(resize::uses_numeric_cast)
+            || method.builtin_float().is_some()
+            || method.builtin_integer_helper_family().is_some())
+    {
+        arguments
+    } else {
+        &[]
+    }
+}
+
 /// Retain the checked registry operation, exact scalar representation and whole result slot.
 pub(crate) fn checked_resize(
     body: &Body,

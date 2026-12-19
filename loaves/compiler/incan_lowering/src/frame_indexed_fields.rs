@@ -279,6 +279,14 @@ pub(crate) fn visit_materialized_operands(statement: &Statement, mut retain: imp
                 visit(value, false);
             }
         }
+        StatementKind::Call { callee, args, .. } => {
+            for value in crate::frame_resize::checked_numeric_operands(callee, args)
+                .iter()
+                .filter_map(|arg| arg.as_one())
+            {
+                visit(value, false);
+            }
+        }
         _ => {}
     }
 }

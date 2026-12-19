@@ -19,7 +19,7 @@ use crate::calls::{lower_loaf_call, ordered_arguments};
 use crate::carrier_operands::boundary_plan_operand;
 use crate::checked_values::scalar_place;
 use crate::classes::function_name;
-use crate::closures::{callable_copy_type, return_representation};
+use crate::closures::return_representation;
 use crate::collections::is_owned_collection;
 use crate::derived_defaults::{is_derived_default, lower_derived_default};
 use crate::enums::enum_type;
@@ -56,27 +56,37 @@ pub fn carrier_callable_operand(
     target: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let PlanType::Enum(owner, _) = target else {
-        return Ok(value);
-    };
-    if *owner < plan_index(builder.enums().len()) {
+    if !matches!(target, PlanType::Enum(..)) {
         return Ok(value);
     }
-    let declaration = &builder.intrinsics[table_position(carrier_position(*owner))];
     let source = value_type(builder, &value)?;
-    if declaration.carrier != Carrier::Declared || !callable_copy_type(&source) {
-        return Ok(value);
+    match carrier_callable_signature(&source, target, &builder.intrinsics) {
+        Some(signature) => owned_callable_value(builder, value, signature, span),
+        None => Ok(value),
     }
-    let signature = match &source {
-        PlanType::FunctionPointer(signature) | PlanType::FunctionItem(_, signature) => signature.clone(),
-        _ => return Ok(value),
+}
+
+/// Select the exact callable payload of a checked union for declaration and value preparation.
+pub(crate) fn carrier_callable_signature<'a>(
+    source: &'a PlanType,
+    target: &PlanType,
+    intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+) -> Option<&'a [PlanType]> {
+    let PlanType::Enum(owner, _) = target else { return None };
+    if !incan_mir_plan_native::is_carrier_index(*owner) {
+        return None;
+    }
+    let declaration = intrinsics.get(table_position(carrier_position(*owner)))?;
+    let signature = match source {
+        PlanType::FunctionPointer(signature) | PlanType::FunctionItem(_, signature) => signature,
+        _ => return None,
     };
-    for variant in &declaration.variants {
-        if variant.fields.len() == 1 && variant.fields[0] == PlanType::Closure(signature.clone()) {
-            return owned_callable_value(builder, value, &signature, span);
-        }
-    }
-    Ok(value)
+    (declaration.carrier == Carrier::Declared
+        && declaration
+            .variants
+            .iter()
+            .any(|variant| matches!(variant.fields.as_slice(), [PlanType::Closure(held)] if held == signature)))
+    .then_some(signature)
 }
 
 /// Close checked call arguments in their trait and method scopes without demanding a runtime value layout.
