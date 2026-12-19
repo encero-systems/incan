@@ -1,6 +1,8 @@
 """Typed families, immutable reads and explicit publication over the shared store."""
 
 from rust::std::cell import RefCell
+from rust::std::collections import HashMap
+from rust::std::mem import take
 from rust::std::rc import Rc
 from pub::incan_platform.ipc import session_id
 from pub::incan_platform.store import (
@@ -917,16 +919,26 @@ pub model Transaction:
         pending.logical_base = Some(current_revision(selected))
         now = retention_age(selected.root)?
         maintenance = maintain(selected, self.pending, self.retention_writes, now)?
-        mut writes = self.pending.clone()
+        mut writes = take(self.pending)
+        mut replaced: list[tuple[str, Option[Rc[Write]]]] = []
         for change in maintenance:
             key = change.as_ref().key.clone()
-            writes[key] = change
-        attached = self.retained_grants.publish(selected, self.identity, writes, self.references)?
+            prior = HashMap.insert(writes, key.clone(), change)
+            replaced.append((key, prior))
+        attached, index_updates = match self.prepare_commit(selected, writes, now):
+            Ok(prepared) => prepared
+            Err(error) =>
+                while len(replaced) > 0:
+                    key, prior = replaced.pop()
+                    match prior:
+                        Some(write) => writes[key] = write
+                        None => _ = HashMap.remove(writes, key)
+                self.pending = writes
+                return Err(error)
         pending.snapshot_pins = [attached.pins[key] for key in attached.pins.keys()]
         for change in attached.writes:
             key = change.as_ref().key.clone()
             writes[key] = change
-        index_updates = maintain_indexes(selected, writes, self.new_index, ExpiryHorizon.at(now))?
         for change in index_updates:
             key = change.as_ref().key.clone()
             writes[key] = change
@@ -945,6 +957,14 @@ pub model Transaction:
                 selection=Some(published), identity=self.identity, horizon=ExpiryHorizon.at(now),
             )),
         )))
+
+    def prepare_commit(
+        self, selected: StoreSnapshot, writes: Borrowed[dict[str, Rc[Write]]], now: int,
+    ) -> Result[tuple[EdgePublication, list[Rc[Write]]], DbError]:
+        """Check retained targets and derive index updates before the commit owner publishes either."""
+        attached = self.retained_grants.publish(selected, self.identity, writes, self.references)?
+        indexes = maintain_indexes(selected, writes, self.new_index, ExpiryHorizon.at(now))?
+        return Ok((attached, indexes))
 
     pub def abort(mut self) -> None:
         """Release the unpublished operations and the base snapshot."""

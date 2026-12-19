@@ -2,6 +2,8 @@ from std import db
 
 
 model Message:
+    """One message whose text survives reacquisition through the same memory or spooled database descriptor."""
+
     pub text: str
 
 

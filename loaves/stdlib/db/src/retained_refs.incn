@@ -176,6 +176,46 @@ pub model EdgePublication:
     pub pins: dict[str, StoreSnapshot] = {}
 
 
+model AuthenticatedTargets:
+    """Authenticated extents and their selections for one commit's fixed inputs."""
+
+    revisions: dict[str, tuple[MappedView, StoreSnapshot]] = {}
+    payloads: dict[str, tuple[str, MappedView]] = {}
+
+    def revision(
+        mut self, selected: StoreSnapshot, identity: str, owner: str, reference: StoredReference,
+        encoded: str, granted: Borrowed[dict[str, StoreSnapshot]], mut budget: Budget,
+    ) -> Result[tuple[MappedView, StoreSnapshot], DbError]:
+        """Resolve this exact reference and checked selector once under the commit's base and grants."""
+        witness = encoded + ":" + hexlify(reference.field.selector)
+        if let Some(target) = self.revisions.get(witness):
+            return Ok(target)
+        coordinate = revision_coordinate(reference.identity, budget).map_err(
+            (error) => codec_error("revision reference", owner, error),
+        )?
+        if coordinate.store != identity:
+            return Err(failure(DbFailure.Scope, "revision reference", owner))
+        target = revision_value(selected, coordinate, reference.field.selector, encoded, granted.get(encoded), budget)?
+        self.revisions[witness] = target
+        return Ok(target)
+
+    def payload(
+        mut self, selected: StoreSnapshot, identity: str, owner: str, reference: StoredReference,
+        encoded: str, writes: Borrowed[dict[str, Rc[Write]]], mut budget: Budget,
+    ) -> Result[tuple[str, MappedView], DbError]:
+        """Fingerprint each payload reference at most once while staged and retained bytes are immutable."""
+        if let Some(target) = self.payloads.get(encoded):
+            return Ok(target)
+        store, digest = payload_coordinate(reference.identity, budget).map_err(
+            (error) => codec_error("payload reference", owner, error),
+        )?
+        if store != identity:
+            return Err(failure(DbFailure.Scope, "payload reference", owner))
+        backing = payload_value(selected, writes, digest)?
+        self.payloads[encoded] = (digest, backing)
+        return Ok((digest, backing))
+
+
 pub def edge_changes(
     selected: StoreSnapshot, identity: str, writes: Borrowed[dict[str, Rc[Write]]],
     occurrences: Borrowed[dict[str, list[StoredReference]]],
@@ -188,6 +228,7 @@ pub def edge_changes(
     2. Authenticate and adopt the complete new reference inventory.
     """
     mut edges = EdgePublication()
+    mut targets = AuthenticatedTargets()
     for key in writes.keys():
         if not key.startswith("record:"):
             continue
@@ -200,39 +241,28 @@ pub def edge_changes(
                 return Err(failure(DbFailure.Resource, "record references", key))
             mut budget = operation_budget().map_err((error) => codec_error("record references", key, error))?
             for reference in references:
-                attach_reference(selected, identity, key, reference, writes, granted, budget, edges)?
+                attach_reference(selected, identity, key, reference, writes, granted, budget, edges, targets)?
     return Ok(edges)
 
 
 def attach_reference(
     selected: StoreSnapshot, identity: str, owner: str, reference: StoredReference,
     writes: Borrowed[dict[str, Rc[Write]]], granted: Borrowed[dict[str, StoreSnapshot]],
-    mut budget: Budget, mut edges: EdgePublication,
+    mut budget: Budget, mut edges: EdgePublication, mut targets: AuthenticatedTargets,
 ) -> Result[None, DbError]:
     """Publish a local, authenticated target extent under the complete owning-row coordinates."""
-    edge = edge_key(owner, reference.identity)
+    encoded = hexlify(reference.identity)
+    edge = owner_edges(owner) + encoded
     match reference.field.kind:
         ReferenceKind.Revision =>
-            coordinate = revision_coordinate(reference.identity, budget).map_err(
-                (error) => codec_error("revision reference", owner, error),
-            )?
-            if coordinate.store != identity:
-                return Err(failure(DbFailure.Scope, "revision reference", owner))
-            encoded = hexlify(reference.identity)
-            proven = granted.get(encoded)
-            backing, pinned = revision_value(selected, coordinate, reference.field.selector, encoded, proven, budget)?
+            backing, pinned = targets.revision(selected, identity, owner, reference, encoded, granted, budget)?
             edges.writes.append(edge_write(edge, backing))
             token = lease_token(pinned)
             edges.writes.append(mark_edge(retention_marker(owner, encoded, pinned)))
             edges.writes.append(mark_edge(revision_edges(encoded) + owner + "!" + token))
             edges.pins[token] = pinned
         ReferenceKind.Payload =>
-            store, digest = payload_coordinate(reference.identity, budget).map_err(
-                (error) => codec_error("payload reference", owner, error),
-            )?
-            if store != identity:
-                return Err(failure(DbFailure.Scope, "payload reference", owner))
-            backing = payload_value(selected, writes, digest)?
+            digest, backing = targets.payload(selected, identity, owner, reference, encoded, writes, budget)?
             edges.writes.append(edge_write(edge, backing.clone()))
             edges.writes.append(edge_write(payload_edges(digest) + owner, backing))
     return Ok(None)

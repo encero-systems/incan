@@ -12,11 +12,12 @@ from std.primitives.crumb.cells import cell as encode_key_cell
 from std.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
 from std.primitives.crumb.order_keys import ordered_bytes
 from std.primitives.crumb.registrations import KindRegistry
-from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.row_reader import RowSet, read_rows
 from std.primitives.crumb.selectors import parse_type
 from std.primitives.crumb.spelling import selector_spelling
 from std.primitives.crumb.typed_cells import as_crumb
 from std.primitives.crumb.typed_schema import describe_field, model_key
+from std.primitives.crumb.typed_value import decode_view, encode_bytes
 from std.primitives.crumb.types import ScalarKind, TypeNode
 pub from std.primitives.crumb.values import IntegerValue as IndexInteger, Value as IndexKey
 from std.primitives.reflection import ShapeInfo
@@ -48,6 +49,19 @@ pub model FieldIndexInfo:
     pub key_type: str
     pub profile: str
     pub unique: bool
+
+
+model StoredIndexDefinition:
+    """Versioned Crumb facts for the named projection and its persisted comparison profile."""
+
+    format_version: int
+    profile: str
+    name: str
+    field_name: str
+    selector: bytes
+    field_identity: bytes
+    unique: bool
+    key_type: Option[str]
 
 
 pub model IndexDefinition:
@@ -85,13 +99,21 @@ pub model IndexDefinition:
 
     pub def encode(self) -> Result[bytes, DbError]:
         """Persist the exact checked model, field, key type and ordering profile."""
-        mut fields = [
-            self.profile(), label(self.name), label(self.selector.name),
-            hexlify(self.selector.selector), hexlify(self.selector.field), str(self.unique),
-        ]
+        mut kind: Option[str] = None
         if let Some(node) = self.key_type:
-            fields.append(label(type_spelling(node, self.name)?))
-        return Ok("\n".join(fields).encode("utf-8"))
+            kind = Some(type_spelling(node, self.name)?)
+        stored = StoredIndexDefinition(
+            format_version=1,
+            profile=self.profile(),
+            name=self.name,
+            field_name=self.selector.name,
+            selector=self.selector.selector,
+            field_identity=self.selector.field,
+            unique=self.unique,
+            key_type=kind,
+        )
+        mut budget = index_budget("index definition", self.name)?
+        return encode_bytes(stored, budget).map_err((error) => codec_error("index definition", self.name, error))
 
     @staticmethod
     pub def checked(
@@ -309,15 +331,23 @@ def populate(
     return Ok(writes)
 
 
+model IndexConfiguration:
+    """Definitions read once for a changed family and whether they need stored field types."""
+
+    definitions: list[IndexDefinition]
+    typed: bool
+
+
 pub def maintain(
     selection: StoreSnapshot, pending: Borrowed[dict[str, Rc[Write]]], new_index: Option[IndexDefinition],
     horizon: ExpiryHorizon,
 ) -> Result[list[Rc[Write]], DbError]:
     """Maintain the typed entries of each changed, deleted or expired row in the same publication."""
-    mut known: dict[str, list[IndexDefinition]] = {}
+    mut known: dict[str, IndexConfiguration] = {}
     mut additions: dict[str, Rc[Write]] = {}
     mut removals: list[Rc[Write]] = []
     mut unique: set[str] = set()
+    mut uniqueness = index_budget("unique index", selection.index)?
     for binding in sorted([key for key in pending.keys() if key.startswith("record:")]):
         family = binding.split(":")[1]
         if family not in known:
@@ -325,23 +355,26 @@ pub def maintain(
             if let Some(definition) = new_index:
                 if definition.family == family:
                     definitions.append(definition)
-            known[family] = definitions
+            typed = needs_field_types(definitions)
+            known[family] = IndexConfiguration(definitions=definitions, typed=typed)
         configured = known[family]
-        if len(configured) == 0:
+        if len(configured.definitions) == 0:
             continue
-        before = indexed_row(selection, binding)?
+        before = admit_optional_projection(indexed_row(selection, binding)?, binding, configured.typed)?
         write = pending[binding]
-        after = candidate_row(write.as_ref())?
-        for definition in configured:
+        after = admit_optional_projection(candidate_row(write.as_ref())?, binding, configured.typed)?
+        for definition in configured.definitions:
             if let Some(row) = before:
-                removals.extend(entries_for(definition, binding, projected_value(definition, row)?, KIND_REMOVE))
+                mut budget = index_budget("index field", definition.name)?
+                removals.extend(entries_for(definition, binding, row.value(definition, budget)?, KIND_REMOVE))
             if let Some(row) = after:
-                value = projected_value(definition, row)?
+                mut budget = index_budget("index field", definition.name)?
+                value = row.value(definition, budget)?
                 if definition.unique:
                     exact = definition.members("order") + hexlify(value)
                     if exact in unique:
                         return Err(failure(DbFailure.Conflict, "unique index", definition.name))
-                    verify_unique(selection, definition, value, pending, horizon)?
+                    verify_unique(selection, definition, value, pending, horizon, uniqueness)?
                     unique.add(exact)
                 for entry in entries_for(definition, binding, value, KIND_VALUE):
                     key = entry.as_ref().key.clone()
@@ -352,19 +385,34 @@ pub def maintain(
     return Ok(writes)
 
 
+def needs_field_types(definitions: Borrowed[list[IndexDefinition]]) -> bool:
+    """Binary-only families can select bytes without building a field-type dictionary."""
+    for definition in definitions:
+        if definition.key_type.is_some():
+            return true
+    return false
+
+
 def verify_unique(
     selection: StoreSnapshot, definition: IndexDefinition, value: bytes, pending: Borrowed[dict[str, Rc[Write]]],
-    horizon: ExpiryHorizon,
+    horizon: ExpiryHorizon, mut budget: Budget,
 ) -> Result[None, DbError]:
     """Refuse an equal existing key unless this publication replaces or deletes its binding."""
     prefix = definition.members("order") + hexlify(value) + "!"
     mut cursor = IndexCursor.open(selection.root, selection.index, prefix)
     while let Some(entry) = next_entry(cursor)?:
+        budget.charge_elements(1).map_err((error) => codec_error("unique index", definition.name, error))?
+        budget.charge_bytes(len(entry.key)).map_err((error) => codec_error("unique index", definition.name, error))?
         binding = entry.key[len(prefix):]
-        if binding not in pending and not horizon.due(selection, binding)?:
-            row = selected_row(selection, binding, 9223372036854775807)?
-            if projected_value(definition, row)? == value:
-                return Err(failure(DbFailure.Conflict, "unique index", definition.name))
+        if not is_deleted(entry) and binding not in pending and not horizon.due(selection, binding)?:
+            bytes_left, _ = budget.codec_allowance()
+            row = selected_row(selection, binding, bytes_left)?
+            budget.charge_bytes(row.len()).map_err((error) => codec_error("unique index", definition.name, error))?
+            typed = definition.key_type.is_some()
+            candidate = IndexProjection.admit(row, definition.name, typed, budget)?
+            if candidate.value(definition, budget)? != value:
+                return Err(failure(DbFailure.Corruption, "unique index", entry.key))
+            return Err(failure(DbFailure.Conflict, "unique index", definition.name))
     return Ok(None)
 
 
@@ -375,18 +423,57 @@ pub def family_definitions(selection: StoreSnapshot, family: str) -> Result[list
     while let Some(entry) = next_entry(cursor)?:
         if len(result) == MAX_INDEXES:
             return Err(failure(DbFailure.Corruption, "index definition", family))
-        result.append(load_definition(selection, family, entry.key)?)
+        if let Some(location) = entry.location:
+            found = read_frame(selection.root, entry.key, location).map_err(
+                (error) => store_error("index definition", error),
+            )?
+            result.append(decode_selected_definition(family, entry.key, found)?)
+        else:
+            return Err(failure(DbFailure.Corruption, "index definition", entry.key))
     return Ok(result)
 
 
 def load_definition(selection: StoreSnapshot, family: str, key: str) -> Result[IndexDefinition, DbError]:
-    """Authenticate and decode a definition in its persisted field profile."""
-    match lookup(selection, key).map_err((error) => store_error("index definition", error))?:
+    """Resolve and authenticate a named definition at the selected snapshot."""
+    found = lookup(selection, key).map_err((error) => store_error("index definition", error))?
+    return decode_selected_definition(family, key, found)
+
+
+def decode_selected_definition(family: str, key: str, found: Lookup) -> Result[IndexDefinition, DbError]:
+    """Decode the versioned Crumb form or admit an exact legacy definition already on disk."""
+    match found:
         Lookup.Found(value) =>
+            if let Some(magic) = value.view.slice(0, 4):
+                if magic.to_bytes() == b"CRMB":
+                    return decode_stored_definition(family, key, value.view)
             if let Some(text) = decode_text(owned(value)):
                 return decode_definition(family, key, text)
             return Err(failure(DbFailure.Corruption, "index definition", key))
         _ => return Err(failure(DbFailure.Unavailable, "index definition", key))
+
+
+def decode_stored_definition(family: str, key: str, view: MappedView) -> Result[IndexDefinition, DbError]:
+    """Require the stored version, key profile and database key to agree with the decoded facts."""
+    mut budget = index_budget("index definition", key)?
+    stored = decode_view[StoredIndexDefinition](view, budget).map_err(
+        (error) => codec_error("index definition", key, error),
+    )?
+    if stored.format_version != 1:
+        return Err(failure(DbFailure.Format, "index definition", key))
+    mut kind: Option[TypeNode] = None
+    if let Some(spelling) = stored.key_type:
+        mut type_budget = key_budget(key)?
+        kind = Some(parse_type(spelling, type_budget).map_err((error) => codec_error("index definition", key, error))?)
+    definition = IndexDefinition(
+        family=family,
+        name=stored.name,
+        selector=BinarySelector(selector=stored.selector, field=stored.field_identity, name=stored.field_name),
+        unique=stored.unique,
+        key_type=kind,
+    )
+    if definition.profile() != stored.profile or definition.key() != key:
+        return Err(failure(DbFailure.Corruption, "index definition", key))
+    return Ok(definition)
 
 
 def decode_definition(family: str, key: str, value: str) -> Result[IndexDefinition, DbError]:
@@ -453,39 +540,77 @@ def candidate_row(write: Borrowed[Write]) -> Result[Option[MappedView], DbError]
 
 
 def projected_value(definition: IndexDefinition, row: MappedView) -> Result[bytes, DbError]:
-    """Project and authenticate only the selected typed field of a member row."""
-    mut budget = operation_budget().map_err((error) => codec_error("index field", definition.name, error))?
-    node = match definition.key_type:
-        Some(typed) => typed
-        None => return projected_binary(definition, row, budget)
-    registry = KindRegistry.create([], budget).map_err((error) => codec_error("index field", definition.name, error))?
-    rows = read_rows(row, [], registry, false, budget).map_err(
-        (error) => codec_error("index field", definition.name, as_crumb(error)),
-    )?
-    if rows.len() != 1 or rows.selector(0).map_err(
-        (error) => codec_error("index field", definition.name, as_crumb(error)),
-    )? != definition.selector.selector:
-        return Err(failure(DbFailure.Schema, "index field", definition.name))
-    descriptions = rows.descriptions(budget).map_err(
-        (error) => codec_error("index field", definition.name, as_crumb(error)),
-    )?
-    dictionary = admit_dictionary(descriptions, registry, budget).map_err(
-        (error) => codec_error("index field", definition.name, error),
-    )?
-    check_projection(definition, node, dictionary, budget)?
-    value = rows.read_field(0, definition.selector.field, budget).map_err(
-        (error) => codec_error("index field", definition.name, as_crumb(error)),
-    )?
-    return canonical_key(value, definition.name, key_budget(definition.name)?)
+    """Admit one row when projecting a standalone lookup or initial population candidate."""
+    mut admission = index_budget("index field", definition.name)?
+    mut projection = index_budget("index field", definition.name)?
+    return IndexProjection.admit(row, definition.name, definition.key_type.is_some(), admission)?.value(
+        definition, projection,
+    )
 
 
-def projected_binary(definition: IndexDefinition, row: MappedView, mut budget: Budget) -> Result[bytes, DbError]:
-    """Keep the original unsigned bytewise profile for required binary fields."""
-    value = definition.selector.read_view(row, budget).map_err(
-        (error) => codec_error("index field", definition.name, error),
-    )?
-    check_key_bytes(value.len(), definition.name)?
-    return Ok(value.to_bytes())
+def admit_optional_projection(
+    row: Option[MappedView], binding: str, typed: bool,
+) -> Result[Option[IndexProjection], DbError]:
+    """Admit one present side of a changed record or preserve absence."""
+    if let Some(view) = row:
+        mut budget = index_budget("index field", binding)?
+        return Ok(Some(IndexProjection.admit(view, binding, typed, budget)?))
+    return Ok(None)
+
+
+class IndexProjection:
+    """One exact admitted row and its stored field types, shared by every configured index."""
+
+    rows: RowSet
+    selector: bytes
+    dictionary: Option[Dictionary]
+
+    @staticmethod
+    pub def admit(row: MappedView, context: str, typed: bool, mut budget: Budget) -> Result[IndexProjection, DbError]:
+        """Authenticate the row and admit its type dictionary once when a typed projection needs it."""
+        registry = KindRegistry.create([], budget).map_err((error) => codec_error("index field", context, error))?
+        rows = read_rows(row, [], registry, false, budget).map_err(
+            (error) => codec_error("index field", context, as_crumb(error)),
+        )?
+        if rows.len() != 1:
+            return Err(failure(DbFailure.Schema, "index field", context))
+        mut dictionary: Option[Dictionary] = None
+        if typed:
+            descriptions = rows.descriptions(budget).map_err(
+                (error) => codec_error("index field", context, as_crumb(error)),
+            )?
+            dictionary = Some(admit_dictionary(descriptions, registry, budget).map_err(
+                (error) => codec_error("index field", context, error),
+            )?)
+        selector = rows.key(0)
+        return Ok(IndexProjection(rows=rows, selector=selector, dictionary=dictionary))
+
+    pub def value(self, definition: IndexDefinition, mut budget: Budget) -> Result[bytes, DbError]:
+        """Authenticate the checked field against this row and emit its complete ordered key."""
+        name = definition.name
+        if self.selector != definition.selector.selector:
+            return Err(failure(DbFailure.Schema, "index field", name))
+        match definition.key_type:
+            None =>
+                view = self.rows.binary_field_view(0, definition.selector.field, budget).map_err(
+                    (error) => codec_error("index field", name, as_crumb(error)),
+                )?
+                check_key_bytes(view.len(), name)?
+                budget.charge_bytes(view.len()).map_err((error) => codec_error("index field", name, error))?
+                return Ok(view.to_bytes())
+            Some(node) =>
+                if let Some(dictionary) = self.dictionary:
+                    check_projection(definition, node, dictionary, budget)?
+                    value = self.rows.read_field(0, definition.selector.field, budget).map_err(
+                        (error) => codec_error("index field", name, as_crumb(error)),
+                    )?
+                    return canonical_key(value, name, budget)
+                return Err(failure(DbFailure.Schema, "index field", name))
+
+
+def index_budget(operation: str, context: str) -> Result[Budget, DbError]:
+    """Use the standard Crumb allowance while attributing refusals to the database operation."""
+    return operation_budget().map_err((error) => codec_error(operation, context, error))
 
 
 def check_projection(

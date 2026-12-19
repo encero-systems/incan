@@ -5,6 +5,8 @@ from std.tempfile import TemporaryDirectory
 
 
 model Note:
+    """A note whose text is stored in the notes family and remains available after reopening the database."""
+
     pub text: str
 
 
