@@ -879,6 +879,7 @@ def resolve_dependencies(
         toolchain_search=toolchain.search,
         toolchain=Some(toolchain),
         manifests=prepared.manifests,
+        source_pass=prepared.source_pass,
         unattended=prepared.unattended,
         covered_by=prepared.covered_by,
         private_rust_test_views=verification_dependency_views(prepared.project_root)?,

@@ -65,7 +65,7 @@ pub from rust_producer import library_artifact
 from compiler_observations import select_compiler_observations
 from compiler_worker import collect_console
 from installed_sources import differing_crates, mismatch
-from source_security import validate_native_sources
+from source_security import NativeSourceScanner, validate_native_sources
 from compile_time_trust import combine as combine_trust, decide, decide_registry
 from bakery import bakery, bind_library_fact, fact_member, rebind_refreshed_file
 from bakery_records import FactFile
@@ -149,7 +149,7 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
         all_features=graph_request.all_features,
     )
     facets = caller_graph(demand, configuration, graph_request)?
-    validate_native_sources(facets)?
+    validate_native_sources([facet.project for facet in facets], graph_request.source_pass)?
     mut build_request = graph_request
     build_request.registry = selected_registry(build_request.registry, facets, build_request.profile)?
     validate_incan_packages(facets, root.0, build_request.manifests)?
@@ -213,6 +213,7 @@ pub def caller_graph(
     """Activate authored and source-selected local edges in the same graph and compilation order."""
     intake = CallerIntake(
         root=Path(demand.project), toolchain=Some(selected_toolchain(request)?), profile=request.profile,
+        native_admission=NativeSourceScanner.for_pass(request.source_pass),
     )
     return ordered(local_facets(
         demand, configuration, request.substitutes, request.manifests, caller_intake=Some(intake),
@@ -390,6 +391,7 @@ pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, reply: 
         Some(plan) => read_caller_plan(plan)?
         None => CallerPlan()
     facet = callers.select(pending)
+    validate_native_sources([facet.project], worker_request.source_pass)?
     built = receipt_units(document, inputs, true)?
     search = ordered_search_before(facets, facet_key, built)
     declared = rust_facet(facet.project, true, worker_request.manifests)?
@@ -541,7 +543,7 @@ def build_prepared_dependencies(
     """
     root = Path(request.project).resolve().map_err((error) => f"cannot {error.message()}")?
     mut dependency_request = request.clone()
-    validate_native_sources(facets)?
+    validate_native_sources([facet.project for facet in facets], dependency_request.source_pass)?
     validate_incan_packages(facets, root.0, dependency_request.manifests)?
     # A source build that would mix native generations is refused before any unit compiles; an Incan provider inside a
     # check keeps the prebuilt crates as the check's other units do.

@@ -1,7 +1,12 @@
 """Native source-security intake contracts."""
 
+from rust::std::env import current_exe
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
 from scratch import scratch_directory, wait_past_tick
-from source_security import validate_native_project
+from observation import PassReads, load_ledger
+from source_security import NativeSourceScanner, validate_native_project
 from trace_adapter import count_work, finish_counting
 from pub::incan_platform.error_text import io_result
 
@@ -61,30 +66,90 @@ pub def test_native_source_security_accepts_visible_escapes_and_skips_outputs() 
 
 
 pub def test_a_settled_clean_source_is_scanned_once_per_process() -> Result[None, str]:
-    """A resident engine scans an unchanged, settled native source once; a source that changed is scanned again."""
+    """
+    Keep a clean native admission through process-cache eviction, a second process and a source edit.
+
+    1. Admit the initial source and repeat the same request.
+    2. Evict the resident entry by publishing another project, then revisit the first project in both processes.
+    3. Edit the source and verify the original refusal with one new read.
+    """
+    child_root = get_or("OVEN_NATIVE_SCAN_PROOF_ROOT", "")
+    if child_root != "":
+        return verify_fresh_process(Path(child_root))
+
+    # 1. A scratch project gives the test a physical observation no other selection has seen.
     scratch = scratch_directory()?
     root = scratch.path()
-    io_result(root.joinpath("src").mkdir(true, true))?
-    source = root.joinpath("src").joinpath("lib.rs")
+    project = root.joinpath("project")
+    io_result(project.joinpath("src").mkdir(true, true))?
+    source = project.joinpath("src/lib.rs")
     io_result(source.write_text("pub fn clean() {}\n", "utf-8", "strict", None))?
     wait_past_tick(source)?
     count_work(source.0)
-    reused = validate_twice(root.0)
+    reused = validate_twice(project, source)
     first = finish_counting()
-    _ = reused?
+    reused?
     assert first.reads == 1, f"a settled clean source was read {first.reads} times"
+    assert first.hashes == 1
+
+    # 2. Advancing the admission view evicts entries cached against the preceding revision.
+    other = root.joinpath("other-project")
+    io_result(other.mkdir(true, true))?
+    unrelated = other.joinpath("another.rs")
+    io_result(unrelated.write_bytes(b"pub fn unrelated() {}\n"))?
+    wait_past_tick(unrelated)?
+    validate_native_project(other.0)?
+    verify_fresh_process(root)?
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    child = Command.new(executable)
+        .args(["--exact", "test_a_settled_clean_source_is_scanned_once_per_process", "--nocapture"])
+        .env("OVEN_NATIVE_SCAN_PROOF_ROOT", root.0)
+        .output().map_err((error) => str(error))?
+    assert child.status.success(), str(child.stdout.decode("utf-8", "replace"))
+
+    # 3. The changed physical observation cannot inherit the prior verdict.
     io_result(source.write_bytes(b"pub \xe2\x80\xae"))?
     count_work(source.0)
-    changed = validate_native_project(root.0)
+    changed = validate_native_project(project.0)
     second = finish_counting()
     match changed:
         Ok(_) => return Err("a changed source was admitted without a scan")
-        Err(error) => assert "lib.rs:1:5" in error, error
+        Err(error) =>
+            assert "INCAN-P0101" in error, error
+            assert "lib.rs:1:5" in error, error
     assert second.reads == 1
+    assert second.hashes == 1
     return Ok(None)
 
 
-def validate_twice(project: str) -> Result[None, str]:
-    """Run two requests without ending their observation scope on a failed assertion."""
-    validate_native_project(project)?
-    return validate_native_project(project)
+def verify_fresh_process(root: Path) -> Result[None, str]:
+    """A caller with no resident entry retrieves the exact unchanged admission without reading source bytes."""
+    project = root.joinpath("project")
+    source = project.joinpath("src/lib.rs")
+    count_work(source.0)
+    reused = verify_retained_digest(project, source)
+    counts = finish_counting()
+    reused?
+    assert counts.reads == 0, f"retained native admission read the source {counts.reads} times"
+    assert counts.hashes == 0
+    return Ok(None)
+
+
+def verify_retained_digest(project: Path, source: Path) -> Result[None, str]:
+    """The ordinary producer ledger consumes the digest retained by the first native reader."""
+    pass_reads = PassReads()
+    validate_native_project(project.0, pass_reads)?
+    mut ledger = load_ledger(project.joinpath("observations.crumb"), raw_only=true)
+    ledger.pass_reads = pass_reads
+    digest = ledger.digest(source)?
+    assert digest == "43ffb8030930ce1c6432030a896e8c69ada06f3f95ea974828c86a750170f2a8"
+    return Ok(None)
+
+
+def validate_twice(project: Path, source: Path) -> Result[None, str]:
+    """Share the caller scan with the first full walk, then reopen the completed Bakery selection."""
+    readings = PassReads()
+    mut caller = NativeSourceScanner.for_pass(readings)
+    assert not caller.caller_probe(project, source)?, "the clean fixture has no caller marker"
+    validate_native_project(project.0, readings)?
+    return validate_native_project(project.0)

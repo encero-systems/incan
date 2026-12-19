@@ -533,6 +533,7 @@ def project_unit(
     preparation: Option[PreparationEvidence],
 ) -> Result[UnitDescription, str]:
     """Describe one project in the root's selected graph; dependency builds share its artifact layout."""
+    source_pass = PassReads()
     return Ok(
         UnitDescription(
             source=entry.0,
@@ -549,7 +550,8 @@ def project_unit(
             rust_crates=rust_crates_of(own, active.facets),
             contract_models=own.intent.contract_models,
             c_headers=own.intent.c_headers,
-            cloves=project_cloves(own, profile, active, projects, preparation)?,
+            cloves=project_cloves(own, profile, active, projects, preparation, source_pass)?,
+            source_pass=source_pass,
             c_archives=linked_archives(own.root, own.intent.c_targets)?,
             vocab_entry=own.intent.vocab_entry,
             toolchain_access=own.intent.toolchain_access,
@@ -566,6 +568,7 @@ def project_cloves(
     active: ActiveGraph,
     projects: Dict[str, LocalProject],
     preparation: Option[PreparationEvidence],
+    source_pass: PassReads,
 ) -> Result[list[CloveUnit], str]:
     """
     The project's own C facet and every reached project's, each compiled or reused as its own unit (RFC 159) under
@@ -579,7 +582,9 @@ def project_cloves(
         if let Some(facet) = project.intent.c_facet:
             match active.clove_at(root):
                 Some(selection) =>
-                    cloves.append(clove_unit(project.intent.name, root, facet, selection, profile, root, preparation)?)
+                    cloves.append(
+                        clove_unit(project.intent.name, root, facet, selection, profile, root, preparation, source_pass)?,
+                    )
                 None => return Err(f"Clove `{project.intent.name}`: the selected graph has no compile selection")
     return Ok(cloves)
 

@@ -17,6 +17,7 @@ from rust_manifest import RustFacet, package_environment, rust_facet
 from rust_publisher_inputs import PublisherArchive, PublisherRustInputs
 from rust_units import compile_rust_library
 from source_security import validate_native_sources
+from observation import PassReads
 from toolchain import rust_compiler
 
 
@@ -39,7 +40,8 @@ pub def compile_native_units(
     if len(units) == 0:
         return Ok([])
     facets = ordered([unit.activation.facet for unit in units])?
-    validate_native_sources(facets)?
+    source_pass = PassReads()
+    validate_native_sources([facet.project for facet in facets], source_pass)?
     reader = units[0].activation.reader
     trust = decide(facets, context.work.0, false, reader)?
     if len(trust.missing) > 0:
@@ -52,7 +54,7 @@ pub def compile_native_units(
     request = prepared_build(
         RustBuild(
             project=context.work.0, profile=context.profile, rustc=rustc, registry=registry,
-            manifests=reader, toolchain=Some(context.toolchain), toolchain_search=context.toolchain.search,
+            manifests=reader, source_pass=source_pass, toolchain=Some(context.toolchain), toolchain_search=context.toolchain.search,
             rust_facet_dependencies=true, covered_by=trust.covered_by,
         ),
     )?

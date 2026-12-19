@@ -241,7 +241,6 @@ def installed_support(
     mut result: Dict[str, BuiltUnit] = {}
     if len(facets) == 0:
         return Ok(result)
-    validate_native_sources(facets)?
     request = prepared_build(
         RustBuild(
             project=facets[0].project,
@@ -253,6 +252,7 @@ def installed_support(
             rust_facet_dependencies=true,
         ),
     )?
+    validate_native_sources([facet.project for facet in facets], request.source_pass)?
     # 2. Validate only requested native facets, preserving their declared order and refusals.
     for facet in ordered(facets)?:
         declared = rust_facet(facet.project)?
@@ -315,7 +315,7 @@ def build_support(
     mut built_names: set[str] = set()
     mut directories: list[str] = []
     mut externs: list[NativeCrate] = []
-    validate_native_sources(facets)?
+    validate_native_sources([facet.project for facet in facets], request.source_pass)?
     for facet in facets:
         declared = rust_facet(facet.project)?
         unit = compile_library(facet, declared, output, request, built, directories)?

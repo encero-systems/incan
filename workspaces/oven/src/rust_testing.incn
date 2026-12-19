@@ -7,6 +7,7 @@ from rust_units import build_dependencies
 from rust_binaries import BuiltBinary, compile_binary
 from rust_build import RustBuild, prepared_build, rust_output, selected_toolchain
 from rust_caller_graph import CallerIntake
+from source_security import NativeSourceScanner
 from rust_caller_plan import plan_callers
 from rust_registry import selected_registry
 from rust_manifest import RustBinary, rust_facet
@@ -52,6 +53,7 @@ pub def build_rust_test_units(request: RustBuild, execute: bool = true) -> Resul
     intake = CallerIntake(
         root=root, toolchain=Some(selected_toolchain(prepared)?), profile=prepared.profile,
         test_sources=[source.0 for source in integrations],
+        native_admission=NativeSourceScanner.for_pass(prepared.source_pass),
     )
     facets = local_facets(
         demand,

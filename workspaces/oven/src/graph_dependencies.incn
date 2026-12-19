@@ -104,6 +104,7 @@ def native_units(
     3. A preparation cached under that key is read back.
     4. Otherwise prepare the native libraries, and cache what that built under the key.
     """
+    validate_native_sources([facet.project for facet in facets], request.source_pass)?
     # 1. The libraries Oven's last build recorded are the only ones an Incan edge may bind without building.
     previous = read_receipt(receipt_path(root, request))?
     # 2. Key the dependency preparation independently of the observed root publication.
@@ -177,7 +178,7 @@ def native_inputs(
         NATIVE_DOMAIN, driver, toolchain.sysroot, registry, request.profile, str(rust_iteration(request.profile)),
     ]
     for facet in facets:
-        inputs = inputs + [str(facet.features), facet.domain.value()] + tree_inputs(Path(facet.project))?
+        inputs = inputs + [str(facet.features), facet.domain.value()] + tree_inputs(Path(facet.project), request.source_pass)?
         for selected in facet.registry:
             artifact = request.registry.artifact_for(registry_selection(selected)?, facet.domain.value())?
             inputs.append(artifact_identity(Path(artifact))?)
@@ -217,6 +218,7 @@ pub def prepare_metadata_unit(unit: UnitDescription, toolchain: Toolchain) -> Re
         toolchain_search=toolchain.search,
         toolchain=Some(toolchain),
         manifests=unit.manifests,
+        source_pass=unit.source_pass,
     )
     admissions = admitted_rust_libraries(request, facets)?
     built = admissions.built
@@ -442,7 +444,6 @@ def build_native_units(
     2. The project's own Rust facet supplies its current published library when it needs no native build.
     3. Every other Rust facet asks the ordinary bakery route after the units it links, which must exist already.
     """
-    validate_native_sources(facets)?
     mut built: Dict[str, BuiltUnit] = {}
     # The libraries built for the graph; `linking` adds the registry's and the toolchain's directories.
     mut search: list[str] = []

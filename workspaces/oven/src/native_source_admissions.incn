@@ -1,0 +1,235 @@
+"""Keep settled native scan results in the checked Bakery and only a bounded decoded working set in memory."""
+
+from rust::std::mem import take
+from std.fs import Path
+from std.primitives.crumb.values import Value
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import (
+    Snapshot, SnapshotAdmission, begin, commit, get, stage_delete, stage_put, view_snapshot,
+)
+from pub::incan_platform.store.record_rows import StoreRow
+from pub::incan_platform.native_source_evidence import fingerprint
+from home_paths import bakery
+from store_path_conversion import store_path
+
+# Bump this identity whenever the scanner's rules or their interpretation change.
+const RULES: str = "incan.native-source-scan/2"
+pub const NATIVE_SOURCE_VIEW: str = "native-source-admissions"
+const ADMISSION_PREFIX: str = "native-source-admission/"
+const SELECTION_PREFIX: str = "native-source-selection/"
+const CACHE_BYTES: int = 1048576
+
+
+pub model NativeSourceAdmission:
+    """The digest of the exact scanned bytes and the verdict tied to their physical generation."""
+
+    pub observation: str
+    pub digest: str
+    pub diagnostic_position: str = ""
+    pub diagnostic_control: str = ""
+    pub diagnostic_escape: str = ""
+    pub caller_candidate: bool = false
+    pub utf8_error: str = ""
+
+    pub def check(self, path: Path) -> Result[None, str]:
+        """Render a retained refusal using the current source path and the original scan coordinates."""
+        if self.diagnostic_control != "":
+            return Err(
+                f"error[INCAN-P0101]: raw bidirectional control {self.diagnostic_control} at "
+                + f"{path.0}:{self.diagnostic_position}; write `{self.diagnostic_escape}` instead",
+            )
+        return Ok(None)
+
+    pub def cells(self) -> list[Value]:
+        """Encode the physical generation, rules, byte digest and verdict as separate typed fields."""
+        return [
+            Value.Text(self.observation), Value.Text(str(RULES)), Value.Text(self.digest),
+            Value.Text(self.diagnostic_position), Value.Text(self.diagnostic_control),
+            Value.Text(self.diagnostic_escape), Value.Boolean(self.caller_candidate), Value.Text(self.utf8_error),
+        ]
+
+    pub def estimated_bytes(self) -> int:
+        """Charge all text plus an allowance for the model, hash table bucket and shared handles."""
+        return (256 + len(self.observation) + len(self.digest) + len(self.diagnostic_position)
+                + len(self.diagnostic_control) + len(self.diagnostic_escape) + len(self.utf8_error))
+
+
+model AdmissionCache:
+    """Rotate two small generations of lookups, retaining at most the byte allowance in each."""
+
+    revision: str = ""
+    store: str = ""
+    recent: Dict[str, NativeSourceAdmission] = {}
+    older: Dict[str, NativeSourceAdmission] = {}
+    recent_bytes: int = 0
+
+    def select(mut self, store: Path, revision: str) -> None:
+        """Drop decoded receipts when the selected index changes, including after collection."""
+        if store.0 != self.store or revision != self.revision:
+            self.store = store.0
+            self.revision = revision
+            self.recent = {}
+            self.older = {}
+            self.recent_bytes = 0
+
+    def recall(self, key: str) -> Option[NativeSourceAdmission]:
+        """Select exactly this physical generation if it resides in either cache generation."""
+        if let Some(entry) = self.recent.get(key):
+            return Some(entry)
+        return self.older.get(key)
+
+    def remember(mut self, key: str, entry: NativeSourceAdmission) -> None:
+        """Evict the older generation at the bound, keeping all entries still point-readable in the Bakery."""
+        cost = len(key) + entry.estimated_bytes()
+        if cost > CACHE_BYTES // 2 or key in self.recent:
+            return
+        if self.recent_bytes + cost > CACHE_BYTES // 2:
+            self.older = take(self.recent)
+            self.recent_bytes = 0
+        self.recent[key] = entry
+        self.recent_bytes += cost
+
+
+static CACHE: AdmissionCache = AdmissionCache()
+
+
+model PendingAdmission:
+    """The row address alongside its newly observed scan verdict."""
+
+    key: str
+    entry: NativeSourceAdmission
+
+
+model ProjectAdmissions:
+    """The selected project and its complete set of settled native inputs."""
+
+    project: str
+    keys: set[str]
+
+
+pub class NativeAdmissionSelection:
+    """One native walk's authenticated lookup and pending receipts and retention selections."""
+
+    store: Option[Path] = None
+    selected: Option[Snapshot] = None
+    pending: Dict[str, PendingAdmission] = {}
+    projects: list[ProjectAdmissions] = []
+
+    pub def key(self, stamp: str) -> Result[str, str]:
+        """Address the scan by its physical observation and scanner rules, independent of path spelling."""
+        return Ok(ADMISSION_PREFIX + fingerprint([str(RULES), stamp])?)
+
+    pub def recall(mut self, key: str, stamp: str) -> Result[Option[NativeSourceAdmission], str]:
+        """Point-select a proved admission, sharing a snapshot across misses in this walk."""
+        if let Some(found) = self.pending.get(key):
+            return Ok(Some(found.entry))
+        selected = self.open()?
+        if let Some(found) = CACHE.recall(key):
+            return Ok(Some(found))
+        if let Some(data) = store_result(get(selected, key))?:
+            entry = decode_admission(key, data, stamp)?
+            CACHE.remember(key, entry)
+            return Ok(Some(entry))
+        return Ok(None)
+
+    pub def record(mut self, key: str, entry: NativeSourceAdmission) -> None:
+        """Stage a settled scan for the same publication as its retaining project selection."""
+        self.pending[key] = PendingAdmission(key=key, entry=entry)
+
+    pub def select_project(mut self, project: str, keys: set[str]) -> None:
+        """Keep exactly the persistent observations reached by a completed project walk."""
+        self.projects.append(ProjectAdmissions(project=project, keys=keys))
+
+    pub def publish(mut self) -> Result[None, str]:
+        """
+        1. Stage each newly scanned settled observation.
+        2. Compare each project's current selection using its typed row.
+        3. Publish both together, then let the process cache serve later requests.
+        """
+        if len(self.projects) == 0 and len(self.pending) == 0:
+            return Ok(None)
+        # 1. New evidence is visible only after a complete store publication.
+        selected = self.open()?
+        if selected.index == "" and len(self.pending) == 0:
+            return Ok(None)
+        mut change = begin(selected)
+        shape = admission_shape()
+        for pending in self.pending.values():
+            stage_put(change, pending.key, store_result(shape.encode(pending.key, pending.entry.cells()))?)
+        # 2. An unchanged request makes no store write.
+        mut changed = len(self.pending) > 0
+        selections = selection_shape()
+        for project in self.projects:
+            key = SELECTION_PREFIX + fingerprint([project.project])?
+            previous = store_result(get(selected, key))?
+            if len(project.keys) == 0:
+                if previous is not None:
+                    stage_delete(change, key)
+                    changed = true
+                continue
+            values = [
+                Value.Text(project.project), Value.Text(str(RULES)),
+                Value.List([Value.Text(item) for item in sorted([admission for admission in project.keys])]),
+            ]
+            encoded = store_result(selections.encode(key, values))?
+            if previous != Some(encoded):
+                stage_put(change, key, encoded)
+                changed = true
+        # 3. Cache only committed rows, so eviction always has a retained lookup.
+        if changed:
+            published = store_result(commit(change))?
+            admitted = store_result(view_snapshot(published, NATIVE_SOURCE_VIEW))?
+            CACHE.select(self.select_store()?, admitted.index)
+            for pending in self.pending.values():
+                CACHE.remember(pending.key, pending.entry)
+        return Ok(None)
+
+    def select_store(mut self) -> Result[Path, str]:
+        """Bind the first selection in the walk to the caller's Bakery."""
+        if let Some(store) = self.store:
+            return Ok(store)
+        store = bakery()?
+        self.store = Some(store)
+        return Ok(store)
+
+    def open(mut self) -> Result[Snapshot, str]:
+        """Keep the one snapshot that authenticated this walk's retained evidence."""
+        if let Some(selected) = self.selected:
+            return Ok(selected)
+        store = self.select_store()?
+        mut reader = SnapshotAdmission.for_store(store_path(store))
+        selected = store_result(reader.open(NATIVE_SOURCE_VIEW))?
+        CACHE.select(store, selected.index)
+        self.selected = Some(selected)
+        return Ok(selected)
+
+
+def admission_shape() -> StoreRow:
+    """Identify the exact native admission schema and field types."""
+    return StoreRow.define(b"natsr2\x00", "incan.native-source-admission/2", [
+        ("observation", "string"), ("rules", "string"), ("digest", "string"), ("coordinate", "string"),
+        ("control", "string"), ("escape", "string"), ("caller_candidate", "boolean"), ("utf8_error", "string"),
+    ])
+
+
+def selection_shape() -> StoreRow:
+    """Identify the project root and the physical admission keys its latest walk reaches."""
+    return StoreRow.define(b"natsls\x00", "incan.native-source-selection/1", [
+        ("owner", "string"), ("rules", "string"), ("admissions", "list<string>"),
+    ])
+
+
+def decode_admission(key: str, data: bytes, stamp: str) -> Result[NativeSourceAdmission, str]:
+    """Accept only the record that describes this exact physical observation under the active rules."""
+    cells = store_result(admission_shape().decode(key, data))?
+    match (cells[0], cells[1], cells[2], cells[3], cells[4], cells[5], cells[6], cells[7]):
+        (Value.Text(observation), Value.Text(rules), Value.Text(digest), Value.Text(position), Value.Text(control),
+         Value.Text(escape), Value.Boolean(candidate), Value.Text(utf8_error)) =>
+            if observation == stamp and rules == RULES and len(digest) == 64:
+                return Ok(NativeSourceAdmission(
+                    observation=observation, digest=digest, diagnostic_position=position,
+                    diagnostic_control=control, diagnostic_escape=escape,
+                    caller_candidate=candidate, utf8_error=utf8_error,
+                ))
+        _ => pass
+    return Err("invalid stored native source admission")

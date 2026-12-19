@@ -8,7 +8,7 @@ pub from macro_policy import RELAXED_MACRO_REFUSAL
 from std.fs import Path
 pub from pub::incan_platform.native_source_evidence import dependency_inputs
 from files import read, write
-from observation import Ledger, file_metadata, load_ledger, note_variable, observe, skipped_directory
+from observation import Ledger, PassReads, file_metadata, load_ledger, note_variable, observe, skipped_directory
 from toolchain import Toolchain
 from unit_freshness import Key, compiler_fingerprint, fingerprint
 from unit_publication import publication, published_identity, source_origins
@@ -49,11 +49,12 @@ pub def library_key(
     content_symbols: bool = false,
     source_root: str = "",
     state: Option[Path] = None,
+    source_pass: PassReads = PassReads(),
 ) -> Result[Key, str]:
     """Identify admitted Rust inputs, or explicitly refuse portable identity while allowing an uncached local bake."""
     match observed_library_key(
         project, directory, dependencies, arguments, environment, linked, toolchain,
-        compiler, content_symbols, source_root, state.unwrap_or(directory),
+        compiler, content_symbols, source_root, state.unwrap_or(directory), source_pass,
     ):
         Ok(key) => return Ok(key)
         Err(reason) =>
@@ -74,6 +75,7 @@ def observed_library_key(
     content_symbols: bool,
     source_root: str,
     state: Path,
+    source_pass: PassReads,
 ) -> Result[Key, str]:
     """
     Key the actual compiler inputs; unavailable dependency evidence prevents reuse.
@@ -91,6 +93,7 @@ def observed_library_key(
     if source_root != "":
         require_source_root(project, Path(source_root), selected)?
     mut ledger = load_ledger(state.joinpath("observations.crumb"), raw_only=true)
+    ledger.pass_reads = source_pass
     mut selected_compiler = compiler.clone()
     if selected_compiler == "":
         selected_compiler = compiler_fingerprint(toolchain)?

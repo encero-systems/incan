@@ -47,6 +47,7 @@ from jec import begin, record
 from trace_adapter import reason, relay as relay_observations
 from error_text import encoding_result
 from files import read_bytes
+from native_source_admissions import NativeSourceAdmission
 
 # How old a file's last change must be before its metadata can vouch for its bytes.
 pub const SETTLE_SECONDS: int = 2
@@ -471,6 +472,14 @@ model PassFile:
     stamp: str
     entry: FileEntry
     pending_source: Option[Rc[bytes]] = None
+    native_admission: Option[NativeSourceAdmission] = None
+    native_retained: bool = false
+
+    pub def check_native_stamp(self, path: Path, stamp: str) -> Result[bool, str]:
+        """Require the generation that passed native admission and report whether it is durable."""
+        if self.stamp != stamp:
+            return Err(f"{path.0}: native source changed after admission")
+        return Ok(self.entry.stamp != "")
 
 
 model PassListing:
@@ -532,6 +541,39 @@ pub model PassReads:
         """Share a read with every ledger of the pass."""
         mut held = self.state.as_ref().borrow_mut()
         held.deref_mut().remember_file(path, read)
+
+    pub def admit_native(self, path: str, entry: NativeSourceAdmission, settled: bool, retained: bool) -> None:
+        """Share the exact verdict produced by native intake and the digest it proved."""
+        stamp = match settled:
+            true => entry.observation
+            false => ""
+        self.remember_file(path, PassFile(
+            stamp=entry.observation, entry=FileEntry(stamp=stamp, digest=entry.digest),
+            native_admission=Some(entry), native_retained=retained,
+        ))
+
+    pub def native_file(self, path: str) -> Option[PassFile]:
+        """Get this pass's admission by source path so later consumers can detect a changed generation."""
+        held = self.state.as_ref().borrow()
+        if let Some(read) = held.deref().files.get(path):
+            if read.native_admission is not None:
+                return Some(read)
+        return None
+
+    pub def admitted_native(self, path: Path, stamp: str) -> Result[Option[tuple[NativeSourceAdmission, bool, bool]], str]:
+        """Get this pass's exact admission and its clock and Bakery retention evidence."""
+        if let Some(read) = self.native_file(path.0):
+            if let Some(entry) = read.native_admission:
+                settled = read.check_native_stamp(path, stamp)?
+                return Ok(Some((entry, settled, read.native_retained)))
+        return Ok(None)
+
+    pub def native_digest(self, path: Path) -> Result[Option[str], str]:
+        """Consume an admitted native digest while its source still selects that same generation."""
+        if let Some(read) = self.native_file(path.0):
+            _ = read.check_native_stamp(path, observed_metadata(path)?.stamp())?
+            return Ok(Some(read.entry.digest))
+        return Ok(None)
 
     pub def remember_listing(self, path: str, listed: PassListing) -> None:
         """Share a listing with every ledger of the pass."""
@@ -625,6 +667,11 @@ pub model Ledger:
            reach collection keeps an Incan source's bytes for the capture that follows it.
         """
         observed = Observation.editable(path, metadata)
+        # The gate's verdict belongs to this exact generation. A different one must start at the gate again.
+        if let Some(read) = self.pass_reads.native_file(path.0):
+            _ = read.check_native_stamp(path, observed.stamp)?
+            self.remember_file(path.0, read.entry)
+            return Ok(None)
         # 1. A proved observation of this generation answers without its bytes.
         if path.0 in self.files and self.files[path.0].stamp == observed.stamp:
             if not positioned or self.files[path.0].code != "":
@@ -948,7 +995,7 @@ pub def file_digest(path: Path) -> Result[str, str]:
     return Ok(hash_file_bytes(path, content))
 
 
-def hash_file_bytes(path: Path, content: Borrowed[bytes]) -> str:
+pub def hash_file_bytes(path: Path, content: Borrowed[bytes]) -> str:
     """Hash bytes already read and attribute the hash to their file."""
     clock = begin()
     result = hexlify(sha256.digest(content))

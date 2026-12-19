@@ -32,7 +32,7 @@ from unit_publication import published_identity
 from graph_dependencies import GraphDependencies, prepare_graph
 from graph_loaves import registry_artifacts, registry_graphs, standard_graphs
 from loaf_local_graph import LocalFacet
-from observation import trace
+from observation import PassReads, trace
 from rust_library_items import graph_publication, publish_rust_graph, selected_library_graph
 from rust_library_item_paths import declaration_set, mixed_rust_graph
 from rust_activation import DependencyDomain
@@ -177,7 +177,7 @@ def library_graph(
     keyed = inputs + [facet.domain.value(), str(sorted(facet.features)), "library"]
     graph = checked_export(
         facet, declared.package, arguments, environment, declared.library_unstable(), keyed, toolchain,
-        declared.source_root, prepared.request.profile,
+        declared.source_root, prepared.request.profile, prepared.request.source_pass,
     )?
     return Ok(GraphUnit(path=graph, root=Path(facet.project), source_root=facet.project))
 
@@ -361,6 +361,7 @@ def binary_graph(
         toolchain,
         declared.source_root,
         prepared.request.profile,
+        prepared.request.source_pass,
     )?
     return Ok(GraphUnit(path=graph, root=root, source_root=root.0))
 
@@ -375,6 +376,7 @@ def checked_export(
     toolchain: Toolchain,
     source_root: str,
     profile: str,
+    source_pass: PassReads,
 ) -> Result[Path, str]:
     """
     Ask the bakery for an export under rustc's complete observed-input identity, never a tree-only approximation.
@@ -387,12 +389,13 @@ def checked_export(
     # 1. Dependency producers have finished before this claim, so waiting cannot hold their work hostage.
     project = Path(facet.project)
     compiler = compiler_fingerprint(toolchain)?
-    sources, _ = content_facts(project)?
+    sources, _ = content_facts(project, source_pass)?
     selected = inputs + sources + [str(unstable)]
     name = producer_name(selected, project, arguments)?
     claimed = fingerprint([name])?
     held = claim(bakery()?, claimed)?
-    if let Some(entry) = prior_export(name, project, arguments, environment, toolchain, compiler, source_root)?:
+    prior = prior_export(name, project, arguments, environment, toolchain, compiler, source_root, source_pass)?
+    if let Some(entry) = prior:
         return Ok(entry)
     # 2. The old list is only a lookup hint: a miss discovers the new list before committing an identity.
     pending = pending_export(fingerprint(["graph-discovery", name])?, project, claimed)?
@@ -401,7 +404,7 @@ def checked_export(
         return Ok(pending)
     dependencies = pending.parent().joinpath("inputs.d")
     observations = compilation_observations(project, dependencies, arguments, [], toolchain)?
-    key = observed_key(project, pending.parent(), arguments, environment, toolchain, compiler, source_root)?
+    key = observed_key(project, pending.parent(), arguments, environment, toolchain, compiler, source_root, source_pass)?
     portable = key.refusal == "" and portable_dependencies(project, dependencies)?
     identity = export_identity(name, key)?
     if portable:
@@ -414,7 +417,7 @@ def checked_export(
     # 4. No mutable producer observation is admitted into the graph's portable record.
     owner = fingerprint([facet.project, facet.domain.value(), unit_name, profile, str(sorted(facet.features))])?
     held_owner = claim_owner(owner)?
-    after = observed_key(project, pending.parent(), arguments, environment, toolchain, compiler, source_root)?
+    after = observed_key(project, pending.parent(), arguments, environment, toolchain, compiler, source_root, source_pass)?
     if after.digest != key.digest or not inputs_unchanged(dependencies, observations, Some(project), arguments)?:
         return Err(f"Rust graph inputs of {unit_name} changed during export")
     finish_evidence(project, pending.parent())?
