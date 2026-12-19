@@ -87,7 +87,7 @@ pub from loaf.store.segment_reads import SegmentValue
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
 pub from loaf.store.segment_verification import segments, verify_segments
 from loaf.store.view_layers import (
-    first_visible_key, inherited_index, revision, validate_layer_writes, visible_entries, visible_location,
+    VisibleRange, first_visible_key, inherited_index, revision, validate_layer_writes, visible_entries, visible_location,
     visible_prefix_entries,
 )
 pub from loaf.store.request_reads import (
@@ -525,7 +525,7 @@ pub def lookup_members(
     continuation: str,
     limit: int,
 ) -> Result[MemberBindings, StoreError]:
-    """Read one bounded canonical page of live keys below `prefix`, with a digest bound to the selected index root."""
+    """Read a bounded page below `prefix`, continuing after the prior page's last key, with `end` marking exhaustion."""
     begin_segment_reads()
     result = select_members(view, prefix, lower, upper, continuation, limit)
     end_segment_reads()
@@ -541,12 +541,14 @@ def select_members(
     mut members: list[MemberBinding] = []
     mut next = "end"
     start = prefix + "\t"
-    for entry in visible_entries(view)?:
-        if not entry.key.startswith(start) or (lower != "" and entry.key < lower):
-            continue
+    mut seek = max([start, lower])
+    if continuation != "" and continuation != "end" and continuation > seek:
+        seek = continuation
+    mut entries = VisibleRange.seek(view, start, seek)
+    while let Some(entry) = entries.next()?:
         if upper != "" and entry.key >= upper:
             break
-        if continuation != "" and continuation != "end" and entry.key <= continuation:
+        if continuation != "" and continuation != "end" and entry.key == continuation:
             continue
         match entry.location:
             None => pass
@@ -554,16 +556,15 @@ def select_members(
                 if location.tombstone:
                     continue
                 if len(members) == limit:
-                    next = entry.key
+                    next = members[len(members) - 1].key
                     break
                 match read_frame(view.root, entry.key, location)?:
                     Lookup.Found(value) =>
-                        bytes = owned(value)
                         members.append(
                             MemberBinding(
                                 key=entry.key,
                                 revision=binding_revision(entry.key, location),
-                                semantic_digest=hexlify(sha256.digest(bytes)),
+                                semantic_digest=hexlify(view_digest(value.view)),
                             ),
                         )
                     Lookup.Deleted => pass

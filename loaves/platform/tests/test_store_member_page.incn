@@ -1,0 +1,37 @@
+"""Verify bounded, gap-free member pages through a layered view."""
+
+from loaf.error_text import store_result
+from loaf.store import HOME_VIEW, begin, commit, lookup_members, read_counts, snapshot, stage_delete, stage_put
+from loaf.store.memory import root
+from loaf.store.view_layers import layered_view, register_layer
+
+
+pub def test_member_pages_seek_the_range_and_resume_after_the_last_emitted_key() -> Result[None, str]:
+    """A layer shadows its base once, and a one-entry page copies only the addressed index paths."""
+    store = root()
+    initial = store_result(snapshot(store))?
+    mut base = begin(initial)
+    for number in range(512):
+        stage_put(base, f"unrelated\t{number}", b"outside the range")
+    for name in ["a", "b", "c", "e"]:
+        stage_put(base, "member\t" + name, b"base")
+    _ = store_result(commit(base))?
+    name = store_result(layered_view("local", HOME_VIEW))?
+    store_result(register_layer(store, name))?
+    mut edits = begin(store_result(snapshot(store, name))?)
+    stage_put(edits, "member\tb", b"local")
+    stage_delete(edits, "member\tc")
+    stage_put(edits, "member\td", b"new")
+    _ = store_result(commit(edits))?
+    selected = store_result(snapshot(store, name))?
+
+    before = read_counts()
+    page = store_result(lookup_members(selected, "member", "member\tb", "member\te", "", 1))?
+    copied = read_counts().copied - before.copied
+    assert [member.key for member in page.members] == ["member\tb"]
+    assert page.continuation == "member\tb", page.continuation
+    assert copied < 4096, f"the small range copied {copied} index bytes"
+    last = store_result(lookup_members(selected, "member", "member\tb", "member\te", page.continuation, 1))?
+    assert [member.key for member in last.members] == ["member\td"]
+    assert last.continuation == "end"
+    return Ok(None)
