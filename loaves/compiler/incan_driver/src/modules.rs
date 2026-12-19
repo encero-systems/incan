@@ -220,20 +220,48 @@ pub fn collect_library_modules_detailed_with_vocabulary_source(
     selected_vocabulary_source: Option<&Path>,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
     let seeds = library_source_seeds(&path, session, selected_vocabulary_source).map_err(CliDiagnosticFailure::from)?;
+    collect_seeded_library(path, session, seeds, &mut SourceGraphReads::default())
+}
+
+/// Report library roots and source reads from the same collection that supplies modules to the checker.
+/// A failed collection retains the reads and probes made before the diagnostic.
+pub fn collect_library_source_graph(
+    path: PathBuf,
+    session: &CompilationSession,
+    selected_vocabulary_source: Option<&Path>,
+) -> (
+    Vec<PathBuf>,
+    SourceGraphReads,
+    Result<Vec<ParsedModule>, CliDiagnosticFailure>,
+) {
+    let seeds = match library_source_seeds(&path, session, selected_vocabulary_source) {
+        Ok(seeds) => seeds,
+        Err(error) => return (Vec::new(), SourceGraphReads::default(), Err(error.into())),
+    };
+    let roots = seeds.iter().map(|(file, _, _)| file.clone()).collect();
+    let mut reads = SourceGraphReads::default();
+    let collected = collect_seeded_library(path, session, seeds, &mut reads);
+    (roots, reads, collected)
+}
+
+/// Follow imports from the selected roots and preserve the library entry at the checker's final position.
+fn collect_seeded_library(
+    path: PathBuf,
+    session: &CompilationSession,
+    seeds: Vec<(PathBuf, String, Vec<String>)>,
+    reads: &mut SourceGraphReads,
+) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
     let entry_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let seeds = seeds
         .into_iter()
-        .map(|(source_file, module_name, path_segments)| {
-            (source_file.to_string_lossy().to_string(), module_name, path_segments)
-        })
+        .map(|(file, module_name, path_segments)| (file.to_string_lossy().into_owned(), module_name, path_segments))
         .collect();
-    let mut modules = collect_modules_detailed_from_seeds(
-        path.clone(),
-        session,
-        seeds,
-        &HashMap::new(),
-        &mut SourceGraphReads::default(),
-    )?;
+    collect_modules_detailed_from_seeds(path, session, seeds, &HashMap::new(), reads)
+        .map(|modules| entry_last(modules, &entry_path))
+}
+
+/// Keep the selected library entry last, as checked library publication expects.
+fn entry_last(mut modules: Vec<ParsedModule>, entry_path: &Path) -> Vec<ParsedModule> {
     if let Some(entry_index) = modules.iter().position(|module| {
         module
             .file_path
@@ -244,7 +272,7 @@ pub fn collect_library_modules_detailed_with_vocabulary_source(
         let entry = modules.remove(entry_index);
         modules.push(entry);
     }
-    Ok(modules)
+    modules
 }
 
 /// Return whether a root `main.incn` or `lib.incn` is the package entrypoint not selected by this build.

@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use incan_driver::modules::{
-    SourceFileSurface, collect_modules_detailed_with_session, collect_source_graph_reads, source_file_surface,
+    SourceFileSurface, collect_library_source_graph, collect_modules_detailed_with_session, collect_source_graph_reads,
+    source_file_surface,
 };
 use incan_driver::session::{CompilationSession, imported_rust_paths};
 use incan_driver::sources::{captured_source_options, retain_import_capture};
-use incan_driver::unit::UnitDescription;
+use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_frontend::ast::{Declaration, ImportKind};
 use incan_frontend::parsed_module::ParsedModule;
 use rustc_hir::def::DefKind;
@@ -386,7 +387,7 @@ fn inferred_callback_dependency(
 /// same Rust crate requests when collection completes, so one request answers both questions. A collection the
 /// compiler would refuse still prints what it read and probed (`complete` is false, no `imports` or `surfaces`): the
 /// refusal depends on exactly those inputs. Each surface names one file read and the digest of what it contributed
-/// to the collection (see [`surface_digest`]).
+/// to the collection (see [`surface_digest`]). A library report also names its actual root files in `roots`.
 ///
 /// `--rust-imports UNIT --source-surfaces FILE...` collects only the named files of that graph, as
 /// `{"surfaces": [...]}`: a recorded graph whose edited files kept their surfaces is still the unit's graph.
@@ -407,12 +408,21 @@ pub fn export(arguments: &[String], resident: bool) -> Result<(), Box<dyn std::e
     let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
     match mode.map(String::as_str) {
         Some("--source-graph") => {
-            let (reads, collected) = collect_source_graph_reads(unit.source.clone(), &session);
+            let (roots, reads, collected) = if unit.kind == UnitKind::Library {
+                let (roots, reads, collected) = collect_library_source_graph(unit.source.clone(), &session, None);
+                (Some(roots), reads, collected)
+            } else {
+                let (reads, collected) = collect_source_graph_reads(unit.source.clone(), &session);
+                (None, reads, collected)
+            };
             let mut report = serde_json::json!({
                 "read": reads.read,
                 "absent": reads.absent,
                 "complete": collected.is_ok(),
             });
+            if let Some(roots) = roots {
+                report["roots"] = serde_json::to_value(roots)?;
+            }
             if let Ok(modules) = collected {
                 report["surfaces"] =
                     serde_json::Value::Array(collected_surfaces(&reads.surfaces, &modules, &unit.project_root));
