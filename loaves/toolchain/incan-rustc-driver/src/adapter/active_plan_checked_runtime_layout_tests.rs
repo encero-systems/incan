@@ -108,6 +108,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             RecipeOmission::FormatText,
             RecipeOmission::PrintScalar,
             RecipeOmission::StringScalar,
+            RecipeOmission::DebugScalar,
+            RecipeOmission::DebugList,
             RecipeOmission::DeferredDefault,
             RecipeOmission::HashLength,
             RecipeOmission::HashInsert,
@@ -157,6 +159,8 @@ enum RecipeOmission {
     FormatText,
     PrintScalar,
     StringScalar,
+    DebugScalar,
+    DebugList,
     DeferredDefault,
     HashLength,
     HashInsert,
@@ -175,6 +179,8 @@ impl RecipeOmission {
             Self::FormatText => "format_diagnostic_fields",
             Self::PrintScalar => "print_selected_scalar",
             Self::StringScalar => "stringify_selected_scalar",
+            Self::DebugScalar => "debug_selected_scalar",
+            Self::DebugList => "debug_selected_list",
             Self::DeferredDefault => "format_with_deferred_default",
             Self::HashLength => "hash_length",
             Self::HashInsert => "hash_update",
@@ -203,7 +209,7 @@ impl RecipeOmission {
             (Self::Race, OperationRoute::Race(_))
                 | (Self::RaceArmScalar, OperationRoute::Format(FormatOperation::Native(_)))
                 | (
-                    Self::PrintScalar | Self::StringScalar,
+                    Self::PrintScalar | Self::StringScalar | Self::DebugScalar | Self::DebugList,
                     OperationRoute::Format(FormatOperation::Native(_))
                 )
                 | (Self::HashLength, OperationRoute::Collection(_))

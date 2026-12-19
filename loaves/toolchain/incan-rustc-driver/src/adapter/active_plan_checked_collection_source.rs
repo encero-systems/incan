@@ -96,6 +96,8 @@ pub(super) const COLLECTION_SOURCE: &str = concat!(
     "pub def print_selected_scalar(value: int, enabled: bool) -> None:\n",
     "    if enabled:\n        print(value, value)\n",
     "pub def stringify_selected_scalar(value: int) -> str:\n    return str(value)\n",
+    "pub def debug_selected_scalar(value: int) -> str:\n    return f\"{value:?} {value:?}\"\n",
+    "pub def debug_selected_list(values: List[int]) -> str:\n    return f\"{values:?}\"\n",
     "pub def clamp_numeric(value: u16) -> u8:\n    return value.saturating_resize[u8]()\n",
     "pub def try_numeric(value: int) -> Option[u32]:\n    return value.try_resize[u32]()\n",
     "pub def actual_extrema(items: List[int]) -> int:\n    return min(items) + max(items)\n",

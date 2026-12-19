@@ -59,7 +59,7 @@ impl FrameSelection<'_> {
         } else {
             for format in &site.formats {
                 let span = location(format.start);
-                if let Some(kind) = crate::frame_format_uses::declare_format_use(
+                if let Some(formatter) = crate::frame_format_uses::declare_format_use(
                     self,
                     format,
                     intrinsics,
@@ -67,7 +67,10 @@ impl FrameSelection<'_> {
                     &mut dependencies.externals,
                     &mut dependencies.calls,
                 )? {
-                    dependencies.calls.push(Callee { kind, span });
+                    dependencies.calls.push(Callee {
+                        kind: formatter.kind,
+                        span,
+                    });
                 }
             }
         }

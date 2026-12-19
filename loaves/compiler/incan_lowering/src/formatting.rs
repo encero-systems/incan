@@ -2,7 +2,9 @@
 
 use crate::decls::has_derive;
 use incan_lang::lang::derives::DeriveId;
-use incan_mir_plan_native::operation_recipe::{FormatOperation, OperationEffect, OperationResult, OperationRoute};
+use incan_mir_plan_native::operation_recipe::{
+    FormatOperation, OperandAccess, OperandSource, OperationEffect, OperationResult, OperationRoute,
+};
 use incan_mir_plan_native::{
     CalleeKind, Carrier, Constant, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
     assign as plan_assign, carrier_position, is_carrier_index,
@@ -100,8 +102,11 @@ fn append_format_part(
         FormatPart::Expr { operand, style } => {
             let value = match style {
                 FormatStyle::Display => display_at_input(builder, operand, OperationInput::FormatPart(position), span)?,
-                FormatStyle::Debug => debug_operand(builder, operand, span)?,
-                FormatStyle::TypeParameterDisplay => display_value_operand(builder, operand, span, true)?,
+                style => match direct_trait_format(builder, operand, *style, position, span)? {
+                    Some(text) => text,
+                    None if *style == FormatStyle::Debug => debug_operand(builder, operand, span)?,
+                    None => display_value_operand(builder, operand, span, true)?,
+                },
             };
             values.push(value);
             parts.push(String::new());
@@ -303,6 +308,89 @@ pub(crate) fn structural_debug_type(ty: &PlanType) -> bool {
             | PlanType::SliceRef(_)
             | PlanType::SliceMutRef(_)
     )
+}
+
+/// Close the direct whole-local routes that need no nested observation or owned replacement.
+pub(crate) fn direct_trait_format_access(ty: &PlanType, style: FormatStyle) -> Option<OperandAccess> {
+    match style {
+        FormatStyle::Debug if structural_debug_type(ty) => match reference_contract(ty) {
+            Ok((_, false)) => Some(OperandAccess::Copy),
+            Ok((_, true)) => None,
+            Err(_) => Some(OperandAccess::Shared),
+        },
+        FormatStyle::Debug if matches!(ty, PlanType::StringRef | PlanType::StrRef) => Some(OperandAccess::Copy),
+        FormatStyle::Debug
+            if has_sized_numeric(ty)
+                || matches!(ty, PlanType::Int | PlanType::Float | PlanType::Bool | PlanType::Unit) =>
+        {
+            Some(OperandAccess::Materialize)
+        }
+        FormatStyle::TypeParameterDisplay if *ty == PlanType::Float || has_sized_numeric(ty) => {
+            Some(OperandAccess::Materialize)
+        }
+        _ => None,
+    }
+}
+
+/// Claim the exact trait and direct operand instruction before creating any native formatter inputs.
+fn direct_trait_format(
+    builder: &mut Builder,
+    value: &SourceOperand,
+    style: FormatStyle,
+    position: usize,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    let Some(cursor) = &builder.operation_cursor else {
+        return Ok(None);
+    };
+    let SourceOperand::Place(read) = value else {
+        return Ok(None);
+    };
+    let Some(local) = crate::nominal_frames::whole_slot(&read.place) else {
+        return Ok(None);
+    };
+    let input = OperationInput::FormatPart(position);
+    let Some(claim) = cursor.claim(input) else {
+        if builder
+            .locals
+            .get(table_position(builder.plan_local(
+                read.place.local_id().ok_or("checked formatting lost its local")?,
+            )))
+            .is_some_and(|local| direct_trait_format_access(&local.ty, style).is_some())
+        {
+            builder.require_operation(input)?;
+        }
+        return Ok(None);
+    };
+    let recipe = claim.recipe();
+    let [instruction] = recipe.operands.as_slice() else {
+        return Ok(None);
+    };
+    let OperationRoute::Format(FormatOperation::Native(effect)) = recipe.route else {
+        return Err("direct native format has an incompatible recipe".into());
+    };
+    let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(effect) else {
+        return Err("direct native format has no selected target".into());
+    };
+    let CalleeKind::FormatValue(expected, _) = &callee.kind else {
+        return Err("direct native format has an incompatible target".into());
+    };
+    if instruction.source != OperandSource::Local(local) {
+        return Err("direct native format has another checked local".into());
+    }
+    let argument = match instruction.access {
+        OperandAccess::Materialize => value_operand(builder, value, span)?,
+        OperandAccess::Copy => read_place(scalar_place(builder, &read.place, span)?, false, span),
+        OperandAccess::Shared => {
+            let place = scalar_place(builder, &read.place, span)?;
+            borrow_observed_place(builder, place, span)?
+        }
+        _ => return Err("direct native format has an incompatible operand instruction".into()),
+    };
+    if value_type(builder, &argument)? != *expected {
+        return Err("direct native format disagrees with its declared operand".into());
+    }
+    Ok(Some(emit_native_format(builder, callee.kind.clone(), argument, span)))
 }
 
 /// Declare the same shared carrier used when a structural formatter borrows its input.
@@ -699,10 +787,15 @@ pub fn native_format_text(
     } else {
         CalleeKind::FormatValue(ty, debug)
     };
-    let result = temporary(builder, PlanType::String, span);
-    terminate_call(builder, target, vec![operand], result.clone(), span);
-    builder.owned.push(result.local);
-    Ok(result)
+    Ok(emit_native_format(builder, target, operand, span))
+}
+
+/// Invoke the chosen trait formatter and retain ownership of its text result.
+fn emit_native_format(builder: &mut Builder, target: CalleeKind, operand: Operand, span: &SourceSpan) -> Place {
+    let text = temporary(builder, PlanType::String, span);
+    terminate_call(builder, target, vec![operand], text.clone(), span);
+    builder.owned.push(text.local);
+    text
 }
 
 /// Materialize checked text literals, retain moved strings and clone copied strings for display.

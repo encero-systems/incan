@@ -2,6 +2,7 @@
 
 use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::types::collections::CollectionTypeId;
+use incan_mir_plan_native::operation_recipe::OperandAccess;
 use incan_mir_plan_native::{
     CalleeKind, Carrier, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, carrier_position, is_carrier_index,
 };
@@ -190,6 +191,14 @@ fn walk_format_inputs<'a>(body: &Body, statement: &'a Statement, mut observe: im
     }
 }
 
+/// The selected formatter and any direct operand instruction issued by the same storage query.
+pub(crate) struct SelectedFormatter {
+    /// Exact trait target for the placed native effect.
+    pub(crate) kind: CalleeKind,
+    /// Direct whole-local access, when its representation is settled here.
+    pub(crate) access: Option<OperandAccess>,
+}
+
 /// Close the exact native formatting carrier from the same nominal or scalar storage the formatter reads.
 pub(crate) fn declare_format_use(
     frame: &FrameSelection<'_>,
@@ -198,20 +207,19 @@ pub(crate) fn declare_format_use(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<incan_mir_plan_native::Callee>,
-) -> Result<Option<CalleeKind>, String> {
+) -> Result<Option<SelectedFormatter>, String> {
     let ty = if usage.indexed.is_empty() {
         selected_field_type(frame, usage.local, &usage.fields, intrinsics)?
     } else {
         crate::frame_indexed_fields::declare_indexed_format(frame, usage, intrinsics, span, externals, effects)?
     };
-    declare_format_carrier(
-        frame,
-        ty,
-        !usage.fields.is_empty() || !usage.indexed.is_empty(),
-        usage.style,
-        intrinsics,
-        span,
-        externals,
+    let projected = !usage.fields.is_empty() || !usage.indexed.is_empty();
+    let access = (!projected)
+        .then(|| crate::formatting::direct_trait_format_access(&ty, usage.style))
+        .flatten();
+    Ok(
+        declare_format_carrier(frame, ty, projected, usage.style, intrinsics, span, externals)?
+            .map(|kind| SelectedFormatter { kind, access }),
     )
 }
 

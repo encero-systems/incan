@@ -437,7 +437,6 @@ impl FrameSelection<'_> {
                 None,
                 intrinsics,
                 location(format.start),
-                native_owner,
                 dependencies,
             )?;
         }
@@ -1172,14 +1171,6 @@ impl FrameSelection<'_> {
             FrameNativeUse::Clone(call) => crate::frame_clone_uses::declare_clone(
                 self,
                 call,
-                intrinsics,
-                span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-            ),
-            FrameNativeUse::Format(format) => crate::frame_format_uses::declare_format_use(
-                self,
-                format,
                 intrinsics,
                 span,
                 &mut dependencies.externals,

@@ -226,8 +226,6 @@ pub(crate) enum FrameNativeUse<'a> {
     FieldTable(&'a incan_semantics_core::body_ir::TypeMetadataTarget),
     /// A clone selected for a checked whole receiver.
     Clone(&'a CloneCallFacts),
-    /// A native trait formatter selected by checked operand storage.
-    Format(&'a FrameFormatFacts),
     /// An implicit nominal copy selected by a value boundary or pattern binding.
     OwnedClone(&'a OwnedCloneFacts),
     /// An actual native guard needed by a checked static method.

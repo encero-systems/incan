@@ -543,10 +543,7 @@ impl DemandProjection {
                     }
                     Some(FrameNativeUse::FieldTable(target)) => self.facts.field_tables.push((target.clone(), start)),
                     Some(
-                        FrameNativeUse::Clone(_)
-                        | FrameNativeUse::Format(_)
-                        | FrameNativeUse::OwnedClone(_)
-                        | FrameNativeUse::StaticMethod(_),
+                        FrameNativeUse::Clone(_) | FrameNativeUse::OwnedClone(_) | FrameNativeUse::StaticMethod(_),
                     )
                     | None => {}
                 }

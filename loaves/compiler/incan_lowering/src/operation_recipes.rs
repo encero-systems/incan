@@ -415,6 +415,7 @@ impl OperationClosure {
         )>,
         style: incan_semantics_core::body_ir::FormatStyle,
         callee: Option<(usize, incan_mir_plan_native::Callee)>,
+        direct: Option<(usize, OperandAccess)>,
     ) {
         use incan_mir_plan_native::operation_recipe::FormatOperation;
 
@@ -450,7 +451,14 @@ impl OperationClosure {
         self.table.operations.push(OperationRecipe {
             address,
             route: OperationRoute::Format(route),
-            operands: Vec::new(),
+            operands: direct
+                .map(|(slot, access)| OperationOperand {
+                    source: OperandSource::Local(slot),
+                    access,
+                    ty: None,
+                })
+                .into_iter()
+                .collect(),
             result: OperationResult::Temporary(incan_mir_plan_native::PlanType::String),
             effects,
         });

@@ -164,7 +164,6 @@ impl FrameSelection<'_> {
                 lexical.map(|lexical| (lexical, input)),
                 intrinsics,
                 location(format.start),
-                native_owner,
                 dependencies,
             ),
             DeclaredFrameInput::FormatText(part) => {
@@ -319,23 +318,31 @@ impl FrameSelection<'_> {
         )>,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
-        native_owner: &str,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
-        let callee = self
-            .native_use(
-                intrinsics,
-                FrameNativeUse::Format(format),
-                &span,
-                dependencies,
-                native_owner,
-            )?
-            .map(|kind| Callee { kind, span });
+        let selected = crate::frame_format_uses::declare_format_use(
+            self,
+            format,
+            intrinsics,
+            &span,
+            &mut dependencies.externals,
+            &mut dependencies.calls,
+        )?;
+        let (callee, direct) = selected.map_or((None, None), |formatter| {
+            (
+                Some(Callee {
+                    kind: formatter.kind,
+                    span,
+                }),
+                formatter.access.map(|access| (format.local, access)),
+            )
+        });
         dependencies.operations.format_value(
             position,
             lexical,
             format.style,
             callee.clone().map(|callee| (dependencies.calls.len(), callee)),
+            direct,
         );
         dependencies.calls.extend(callee);
         Ok(())
