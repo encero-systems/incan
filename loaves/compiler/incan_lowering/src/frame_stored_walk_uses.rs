@@ -727,7 +727,7 @@ impl StoredDeclaration<'_, '_, '_, '_> {
                 self.field_restoration(&read)?;
                 if let Some(default) = read.fallback {
                     self.selection.declare_default_computation(
-                        default.frame,
+                        (default.frame, &[]),
                         default.position,
                         self.intrinsics,
                         self.span,

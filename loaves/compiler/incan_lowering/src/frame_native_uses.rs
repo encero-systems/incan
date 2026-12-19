@@ -63,20 +63,6 @@ struct FrameDependencies<'a> {
 }
 
 impl FrameSelection<'_> {
-    /// Settle checked storage and native call obligations for the selected executable role.
-    /// A storage refusal stays with the body so it can quote the exact checked input.
-    pub(crate) fn declare_inputs(
-        &self,
-        intrinsics: &[EnumDeclaration],
-        role: CheckedBodyRole,
-        declaration: &mut FrameDeclaration,
-    ) -> Result<Vec<ExternalFunction>, String> {
-        if !self.body.nominal_instantiation.is_empty() || self.body.trait_default_instantiation.is_some() {
-            return Ok(Vec::new());
-        }
-        self.declare_selected_inputs(intrinsics, role, declaration)
-    }
-
     /// Resolve declaration dependencies for a selected ordinary or closed guarded frame.
     pub(crate) fn declare_selected_inputs(
         &self,
@@ -658,9 +644,7 @@ impl FrameSelection<'_> {
             dependencies.defer_call(input, DeferredNativeTarget::Method { receiver, span });
             return Ok(());
         }
-        if call.receiver.is_none() && call.uses_ordinary_defaults() {
-            self.declare_ordinary_defaults(call, intrinsics, &span, native_owner, dependencies)?;
-        }
+        let default_bindings = self.declare_ordinary_defaults(call, intrinsics, &span, native_owner, dependencies)?;
         if call.uses_callable_parameter() {
             return crate::frame_source_operands::declare_callable_input(
                 self,
@@ -730,7 +714,7 @@ impl FrameSelection<'_> {
                 &mut dependencies.calls,
                 &mut dependencies.stored_items,
                 &mut dependencies.required_callables,
-                (facts, dependencies.forwarded_defaults),
+                (facts, dependencies.forwarded_defaults, default_bindings),
             )?
         {
             return Ok(());

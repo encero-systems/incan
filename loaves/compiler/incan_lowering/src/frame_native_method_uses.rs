@@ -297,7 +297,7 @@ impl FrameSelection<'_> {
                     .find(|declaration| declaration.canonical == selected.identity)
                     .and_then(|declaration| declaration.declaration_frame())
             {
-                self.declare_default_slots(body, call, intrinsics, &span, native_owner, dependencies)?;
+                self.declare_default_slots((body, &[]), call, intrinsics, &span, native_owner, dependencies)?;
             }
             return self.declare_external_operands(call, intrinsics, declaration, native_owner, dependencies);
         }
@@ -314,7 +314,14 @@ impl FrameSelection<'_> {
                 &mut dependencies.calls,
             )?;
             let frame = &self.module.bodies[method.position];
-            self.declare_default_slots(frame, call, intrinsics, &span, native_owner, dependencies)?;
+            self.declare_default_slots(
+                (frame, &method.arguments),
+                call,
+                intrinsics,
+                &span,
+                native_owner,
+                dependencies,
+            )?;
             if frame.is_async && call.future_site.is_some() {
                 let constructor = self.declare_source_future(
                     call,

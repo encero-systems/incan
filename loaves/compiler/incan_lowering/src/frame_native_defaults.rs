@@ -1,7 +1,7 @@
 //! Declare native effects of the exact source computation that supplies an omitted input.
 
 use incan_mir_plan_native::{EnumDeclaration, SourceSpan};
-use incan_semantics_core::SemanticSourceTargetKind;
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::NativeCallFacts;
 
 use super::{FrameDependencies, FrameSelection};
@@ -20,7 +20,7 @@ impl FrameSelection<'_> {
         for &slot in slots {
             let body = crate::defaults::field_default_frame(&self.program.nominals, model, slot)?
                 .ok_or("checked construction lost its selected field default")?;
-            self.declare_default_computation(body, slot, intrinsics, span, native_owner, dependencies)?;
+            self.declare_default_computation((body, &[]), slot, intrinsics, span, native_owner, dependencies)?;
         }
         Ok(())
     }
@@ -70,7 +70,7 @@ impl FrameSelection<'_> {
         Ok(true)
     }
 
-    /// Resolve the same declaration frame that supplies the evaluated defaults of a closed named call.
+    /// Resolve the declaration and share the bindings between its selected defaults and written operands.
     pub(super) fn declare_ordinary_defaults(
         &self,
         call: &NativeCallFacts,
@@ -78,7 +78,10 @@ impl FrameSelection<'_> {
         span: &SourceSpan,
         native_owner: &str,
         dependencies: &mut FrameDependencies,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Vec<IncanType>>, String> {
+        if call.receiver.is_some() || !call.uses_ordinary_defaults() {
+            return Ok(None);
+        }
         let body = self
             .program
             .body_indices
@@ -91,14 +94,16 @@ impl FrameSelection<'_> {
                     .find(|declaration| declaration.canonical == call.target)
                     .and_then(|declaration| declaration.declaration_frame())
             });
-        let Some(body) = body else { return Ok(()) };
-        self.declare_default_slots(body, call, intrinsics, span, native_owner, dependencies)
+        let Some(body) = body else { return Ok(None) };
+        let arguments = crate::frame_call_types::close_arguments(self, &call.arguments)?;
+        self.declare_default_slots((body, &arguments), call, intrinsics, span, native_owner, dependencies)?;
+        Ok(Some(arguments))
     }
 
     /// Prepare exactly the omitted defaults of the declaration selected for the call.
     pub(super) fn declare_default_slots(
         &self,
-        body: &incan_semantics_core::body_ir::Body,
+        selected: (&incan_semantics_core::body_ir::Body, &[IncanType]),
         call: &NativeCallFacts,
         intrinsics: &[EnumDeclaration],
         span: &SourceSpan,
@@ -106,15 +111,15 @@ impl FrameSelection<'_> {
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         for &slot in &call.defaults {
-            self.declare_default_computation(body, slot, intrinsics, span, native_owner, dependencies)?;
+            self.declare_default_computation(selected, slot, intrinsics, span, native_owner, dependencies)?;
         }
         Ok(())
     }
 
-    /// Declare only the selected source default, in its declaration scope at the evaluating call site.
+    /// Declare only the selected source default, with the callee's bindings at the evaluating call site.
     pub(super) fn declare_default_computation(
         &self,
-        body: &incan_semantics_core::body_ir::Body,
+        selected: (&incan_semantics_core::body_ir::Body, &[IncanType]),
         slot: usize,
         intrinsics: &[EnumDeclaration],
         span: &SourceSpan,
@@ -123,6 +128,7 @@ impl FrameSelection<'_> {
     ) -> Result<(), String> {
         use incan_semantics_core::body_ir::CallableParamDefault;
 
+        let (body, type_arguments) = selected;
         let parameter = body
             .params
             .get(slot)
@@ -152,7 +158,7 @@ impl FrameSelection<'_> {
             body,
             unions: self.unions,
             file: self.file,
-            type_arguments: &[],
+            type_arguments,
             role: self.role,
         };
         let fallback = if recorded.is_none() {

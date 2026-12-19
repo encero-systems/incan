@@ -187,9 +187,7 @@ fn checked_bound_operands(
 fn selected_ordinary_defaults(callee: &Callee, target: &CanonicalSymbolId) -> Vec<usize> {
     let (binding, offset) = match callee {
         Callee::Function(CallableTarget::Named(call))
-            if target.kind == SemanticSourceTargetKind::Function
-                && call.type_args.is_empty()
-                && direct_source_operands(call) =>
+            if target.kind == SemanticSourceTargetKind::Function && direct_source_operands(call) =>
         {
             (&call.binding, 0)
         }

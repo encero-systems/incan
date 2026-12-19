@@ -17,6 +17,8 @@ pub(super) struct ReachedStatement<'a> {
     pub(super) branches: &'a [ClosureBranch],
     pub(super) text_loops: &'a [(usize, usize)],
     pub(super) inside_unsafe: bool,
+    /// The value a reached match arm stores after its body falls through.
+    pub(super) match_result: Option<&'a Operand>,
     pub(super) generator_expression: Option<crate::frame_generator_expressions::GeneratorExpressionSite<'a>>,
 }
 
@@ -139,6 +141,7 @@ pub(super) fn visit_block<'a>(
                 );
                 if !visit_match_arms(
                     frame,
+                    statement,
                     arms,
                     position,
                     scope,
@@ -308,6 +311,7 @@ fn reached_statement<'site>(
         branches: reached.map_or(&[], |sites| sites.branches.as_slice()),
         text_loops: reached.map_or(&[], |sites| sites.text_loops.as_slice()),
         inside_unsafe,
+        match_result: None,
         generator_expression: None,
     }
 }
@@ -382,6 +386,7 @@ fn visit_evaluator_inputs<'a>(frame: &Body, statements: &'a [Statement], visit: 
 /// Visit each emitted arm's guard before its body and continue only if an arm reaches the join.
 fn visit_match_arms<'a>(
     frame: &Body,
+    statement: &'a Statement,
     arms: &'a [incan_semantics_core::body_ir::MatchArm],
     position: usize,
     scope: Option<ScopeId>,
@@ -414,7 +419,7 @@ fn visit_match_arms<'a>(
         {
             return false;
         }
-        reaches_join |= visit_nested_region(
+        if visit_nested_region(
             frame,
             &arm.body_stmts,
             scope,
@@ -423,7 +428,12 @@ fn visit_match_arms<'a>(
             visit,
             reached.as_deref_mut(),
             branch(true),
-        );
+        ) {
+            let mut site = reached_statement(position, inside_unsafe, reached.as_deref());
+            site.match_result = Some(&arm.result);
+            visit(statement, Some(site));
+            reaches_join = true;
+        }
         if arm.guard.is_none() && matches!(arm.pattern, Pattern::Wildcard | Pattern::Var(_)) {
             break;
         }

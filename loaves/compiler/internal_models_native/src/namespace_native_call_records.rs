@@ -195,9 +195,7 @@ impl NativeCallFacts {
     /// Whether the checked source function or selected method has declaration-owned omitted arguments.
     pub fn uses_ordinary_defaults(&self) -> bool {
         !self.defaults.is_empty()
-            && (self.target.kind == SemanticSourceTargetKind::Function
-                && self.uses_source_boundary()
-                && self.arguments.is_empty()
+            && (self.target.kind == SemanticSourceTargetKind::Function && self.uses_source_boundary()
                 || self.uses_method_arguments() && self.defaults.iter().all(|slot| *slot > 0))
             && !self.native_constructor
     }

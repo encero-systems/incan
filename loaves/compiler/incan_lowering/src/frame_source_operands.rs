@@ -402,9 +402,10 @@ pub(crate) fn declare_source_operands(
     effects: &mut Vec<Callee>,
     callable_storage: &mut crate::callable_item_declarations::StoredItemUses,
     instances: &mut Vec<CheckedCallableRequest>,
-    (facts, forwarded): (
+    (facts, forwarded, default_bindings): (
         Option<&FrameDemandFacts>,
         &[crate::generic_callable_defaults::GenericCallableDefault],
+        Option<Vec<IncanType>>,
     ),
 ) -> Result<bool, String> {
     let Some(position) = frame.program.body_indices.unique(&call.target) else {
@@ -418,7 +419,8 @@ pub(crate) fn declare_source_operands(
         return Ok(false);
     }
     if !callee.type_parameters.is_empty() {
-        let bound = crate::frame_call_types::close_arguments(frame, &call.arguments)?;
+        let bound =
+            default_bindings.map_or_else(|| crate::frame_call_types::close_arguments(frame, &call.arguments), Ok)?;
         crate::frame_generic_arguments::declare_bound_operands(
             frame,
             callee,

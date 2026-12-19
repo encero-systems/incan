@@ -843,7 +843,7 @@ impl PreparedOrdinaryFrames {
     ) -> Result<(Result<FrameDeclaration, FrameRefusal>, Vec<ExternalFunction>), String> {
         let mut declaration = selected.declare(locations.shared(), &self.intrinsics);
         let prologue = if let Ok(frame) = &mut declaration {
-            let runtime = selected.declare_inputs(&self.intrinsics, role, frame)?;
+            let runtime = selected.declare_selected_inputs(&self.intrinsics, role, frame)?;
             let mut externals = frame.prologue_externals(&self.context, selected.file);
             externals.extend(runtime);
             externals
@@ -1061,7 +1061,7 @@ impl PreparedOrdinaryFrames {
                 false,
             )
             .map_err(String::from)?;
-            let runtime = selected.declare_inputs(&self.intrinsics, address.role(), &mut declaration)?;
+            let runtime = selected.declare_selected_inputs(&self.intrinsics, address.role(), &mut declaration)?;
             let runtime_inputs = self.runtime_inputs(&runtime);
             externals.merge(runtime)?;
             let forced = self.program.initializers.computed_cells(&owner);
@@ -1122,7 +1122,7 @@ impl PreparedOrdinaryFrames {
         let (base, runtime_inputs) = match &mut declaration {
             Ok(frame) => {
                 let mut calls = frame.prologue_externals(&self.context, selected.file);
-                calls.extend(selected.declare_inputs(&self.intrinsics, address.role(), frame)?);
+                calls.extend(selected.declare_selected_inputs(&self.intrinsics, address.role(), frame)?);
                 let runtime_inputs = self.runtime_inputs(&calls);
                 externals.merge(calls)?;
                 (frame.native_owner().to_owned(), runtime_inputs)

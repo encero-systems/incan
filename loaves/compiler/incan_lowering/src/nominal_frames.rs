@@ -297,6 +297,15 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
         &mut false,
         &mut |statement, site| {
             let start = statement.span.start;
+            if let Some(result) = site.and_then(|site| site.match_result) {
+                if let incan_semantics_core::body_ir::StatementKind::Assign { place, .. } = &statement.kind
+                    && let Some(boundary) =
+                        crate::frame_collection_uses::checked_value_store(body, place, result, start)
+                {
+                    visit(DeclaredFrameInput::Collection(boundary), start);
+                }
+                return;
+            }
             if let Some(site) = site
                 && let Some(generator) = site.generator_expression
             {
@@ -436,7 +445,7 @@ pub(crate) fn closure_format_uses(owner: &Body, statements: &[Statement]) -> Vec
         false,
         &mut false,
         &mut |statement, site| {
-            if site.is_some() {
+            if site.is_some_and(|site| site.match_result.is_none()) {
                 crate::frame_format_uses::visit_format_uses(owner, statement, |format| formats.push(format));
             }
         },

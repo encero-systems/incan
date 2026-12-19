@@ -96,23 +96,6 @@ pub(crate) fn visit_owned_clones(
             visit(operand, kind, moves_lent_parameter(body, operand));
         }
         StatementKind::Assign {
-            place,
-            rvalue: Rvalue::Match { arms, .. },
-        } => {
-            if crate::nominal_frames::whole_slot(place).is_some_and(|slot| can_own_nominal(body, slot)) {
-                for arm in arms {
-                    visit(
-                        &arm.result,
-                        OwnedCloneKind::Value,
-                        moves_lent_parameter(body, &arm.result),
-                    );
-                    if arm.guard.is_none() && matches!(arm.pattern, Pattern::Wildcard | Pattern::Var(_)) {
-                        break;
-                    }
-                }
-            }
-        }
-        StatementKind::Assign {
             rvalue: Rvalue::Format(parts),
             ..
         } => {

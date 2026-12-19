@@ -159,20 +159,7 @@ fn checked_collection_assignment(
                 || converts_whole_carrier(body, place, input)
                 || assigns_whole_callable(body, place, input) =>
         {
-            let value = checked_text_input(input);
-            let operand = crate::frame_native_operands::checked_callable_operand(body, 0, input);
-            if value == CheckedTextInput::Other && operand.is_none() {
-                return None;
-            }
-            (
-                place.local_id()?.index(),
-                CollectionCallKind::StoreField {
-                    fields: checked_collection_fields(place)?,
-                    value,
-                    operand,
-                },
-                None,
-            )
+            return checked_store_operation(body, place, input);
         }
         Rvalue::Use(Operand::Place(read))
             if !taking.is_empty() && read.fact == OwnershipFact::Move && whole_slot(&read.place).is_some() =>
@@ -499,6 +486,40 @@ pub(crate) fn checked_hash_literal(statement: &Statement) -> Option<CollectionCa
         text_literal: None,
         start: statement.span.start,
     })
+}
+
+/// Keep the checked operand and destination of an assignment or a match arm's result.
+pub(crate) fn checked_value_store(
+    body: &Body,
+    place: &Place,
+    input: &Operand,
+    start: usize,
+) -> Option<CollectionCallFacts> {
+    let (local, kind, text_literal) = checked_store_operation(body, place, input)?;
+    Some(CollectionCallFacts {
+        local,
+        kind,
+        start,
+        text_literal,
+    })
+}
+
+/// Select the storage operation once for ordinary assignments and match results.
+fn checked_store_operation(body: &Body, place: &Place, input: &Operand) -> Option<CheckedCollectionOperation> {
+    let value = checked_text_input(input);
+    let operand = crate::frame_native_operands::checked_callable_operand(body, 0, input);
+    if value == CheckedTextInput::Other && operand.is_none() {
+        return None;
+    }
+    Some((
+        place.local_id()?.index(),
+        CollectionCallKind::StoreField {
+            fields: checked_collection_fields(place)?,
+            value,
+            operand,
+        },
+        None,
+    ))
 }
 
 /// Retain a selected copy through a nominal field before evaluating the argument that contains it.
