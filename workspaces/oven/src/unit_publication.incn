@@ -9,7 +9,7 @@ from std.json import JsonValue
 from observation import Observation, file_digest, matches_recorded_digest, observe, verify_watched_payload
 from publication import publish, publish_binary
 from pub::internal_models_bindings.unit_admission import encode_unit_admission, decode_unit_admission
-from home_paths import home
+from home_paths import home, located
 from payload_types import PayloadAdmission
 from frozen_inputs import payload as frozen_payload
 from frozen_inputs import admit_registry_stores, cached_registry_store, read as frozen_document, registry_selection
@@ -40,20 +40,6 @@ def registry_store_admitted(entries: str) -> Result[bool, str]:
             stores.append(store)
     admit_registry_stores(key, stores)
     return Ok(entries in stores)
-
-
-def located(directory: Path, path: str) -> str:
-    """Locate one closure artifact lexically, so deriving registry authority performs no filesystem observation."""
-    if path.startswith("/"):
-        return path
-    mut parts = directory.0.split("/")
-    for part in path.split("/"):
-        if part == "..":
-            if len(parts) > 1:
-                parts = parts[:len(parts) - 1]
-        elif part != "." and part != "":
-            parts.append(part)
-    return "/".join(parts)
 
 
 pub def verified_payload(path: Path) -> Result[PayloadAdmission, str]:
