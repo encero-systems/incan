@@ -60,7 +60,8 @@ from compiler_body_values import (
 from compiler_captured_sources import publish_captured_source_inputs
 from compiler_body_projection import projection_refusals
 from compiler_body_publication import (
-    CapturedPosition, prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies,
+    CapturedPosition, CompiledBodyInputs, prepare_captured_source_inputs, prepare_compiled_bodies,
+    publish_compiled_bodies,
 )
 from engine_capture import (
     CaptureOutcome, CaptureRequest, CapturedInput, InputRole, InputSelection, admitted_home, capture,
@@ -432,7 +433,9 @@ def check_fallback_lowering(
             .joinpath("other.event")
             .write_bytes(encode_lowering_event(LoweringEvent(identity=fallback_identity, key="plan", function="other", product=b"native", reused=false))?),
     )?
-    match prepare_compiled_bodies(begin(graph), unit, fallback_output, Some(report)):
+    match prepare_compiled_bodies(
+        begin(graph), unit, fallback_output, CompiledBodyInputs(plan_output=Some(report)),
+    ):
         Ok(_) =>
             assert false, "a checker-record fallback authenticated a lowering record"
         Err(message) =>
@@ -472,7 +475,9 @@ def check_fallback_lowering(
             .joinpath("other.refusal")
             .write_bytes(encode_lowering_refusal(LoweringRefusal(identity=fallback_symbol, function="other", refusal="full-source fallback"))?),
     )?
-    skipped = prepare_compiled_bodies(begin(graph), unit, canonical_fallback_output, Some(canonical_report))?
+    skipped = prepare_compiled_bodies(
+        begin(graph), unit, canonical_fallback_output, CompiledBodyInputs(plan_output=Some(canonical_report)),
+    )?
     assert skipped.bodies == 0 and skipped.fallbacks == 1
     # A fallback owner's plan is witnessed by its module's namespace record, as a member's is: the record carries the
     # owner's Body IR. This request staged no namespace record, so the event above published no plan.

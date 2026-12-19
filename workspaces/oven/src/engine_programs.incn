@@ -493,14 +493,14 @@ def obtain_record_program(
     recompile = projected.changes_plan_inputs(source_origin(ready))?
     drop(take(projected.moved))
     drop(take(projected.dependency_modules))
-    produced = obtain_executable(
+    mut produced = obtain_executable(
         ready, toolchain, binary, native_key, true, Some(request.store), true, Some(selected_bodies), checking, Some(records),
         report_directory=Some(plan_report),
         retry=program_retry(view_retry, indexed_retry, key.digest),
         checker_page_count=selected.checker_page_count,
         recheck_provider_callers=recheck_provider_callers,
         recompile=recompile,
-        plan_reads=selected.plan_reads,
+        plan_reads=selected.body_selection.plan_reads,
         for_execution=request.for_execution, documentation=documents,
     )?
     plan_counts, completed_plan_events = read_completed_plan_report(produced, plan_report, request.report_lowering)?
@@ -510,7 +510,7 @@ def obtain_record_program(
                 code=produced.code,
                 evaluations=produced.evaluations,
                 body_evaluations=invalid_count,
-                body_page_writes=len(selected.bodies),
+                body_page_writes=len(selected.body_selection.retained),
                 console=request.console,
                 epoch_reads=request.epoch_reads,
                 plan_function_evaluations=plan_counts.plan_evaluations,
@@ -533,10 +533,11 @@ def obtain_record_program(
 
 def settle_record_program(
     request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch],
-    graph: Snapshot, projected: PreparedSourceInputs,
+    graph: Snapshot, mut projected: PreparedSourceInputs,
     mut captured_sources: Dict[str, SourceProjection], reached: EditReaders, unmarked: bool,
     mut selected: SelectedProgramRecords,
-    produced: Made, key: Key, binary: Path, body_output: Path, records: Path, plan_report: Path, plan_counts: PlanRecordCounts,
+    mut produced: Made, key: Key, binary: Path, body_output: Path, records: Path, plan_report: Path,
+    plan_counts: PlanRecordCounts,
     completed_plan_events: Option[CompletedPlanEvents], provider_shapes: ProviderCallShapeSelection,
     documents: SignatureDocSelection,
 ) -> Result[ProgramOutcome, str]:
@@ -586,8 +587,8 @@ def settle_record_program(
     retire_compiler_versions(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
-    supersede_outputs(graph, request_transaction, selected.plan_reads)?
-    kept_bodies = [body.identity for body in selected.bodies]
+    supersede_outputs(graph, request_transaction, selected.body_selection.plan_reads)?
+    kept_bodies = [body.identity for body in selected.body_selection.retained]
     reconciliation = reconcile_staged_graph(graph, request_transaction, reached.direct, set(kept_bodies))?
     mut validations = 0
     if unmarked:
@@ -608,7 +609,7 @@ def settle_record_program(
             evaluations=produced.evaluations,
             body_evaluations=body_evaluations,
             body_reuses=body_reuses,
-            body_page_writes=len(selected.bodies),
+            body_page_writes=len(selected.body_selection.retained),
             body_ir_evaluations=body_ir_evaluations,
             native_bakes=produced.native_bakes,
             plan_function_evaluations=plan_counts.plan_evaluations,
@@ -634,7 +635,7 @@ def settle_record_program(
             stale_readers_retired=reconciliation.retired,
             unit_validations=validations,
             graph_base=reconciliation.base,
-            changed_records=projected.keys.clone(),
+            changed_records=take(projected.keys),
             kept_bodies=kept_bodies,
             graph_readers=reconciliation.readers,
             sealed=sealed,
