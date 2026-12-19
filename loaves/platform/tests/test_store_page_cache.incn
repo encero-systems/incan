@@ -1,0 +1,47 @@
+"""Checked index layouts stay within a byte budget while recent paths remain reusable."""
+
+from loaf.error_text import store_result
+from loaf.store.files import index_failure
+from loaf.store.index import (
+    CHECKED_PAGE_BYTES, Entry, Location, page_cache_usage, pages_checked, read_page, write_index,
+)
+from loaf.store.memory import root
+from loaf.store.path import StorePath
+
+
+pub def test_large_pages_evict_older_layouts_without_clearing_recent_ones() -> Result[None, str]:
+    """Cross the byte limit with a handful of pages, repeatedly using a small page between insertions."""
+    store = root()
+    hot = store_page(store, "recent")?
+    cold = store_page(store, wide_key("old"))?
+    for index in range(5):
+        _ = store_page(store, wide_key(f"large-{index}"))?
+        _ = store_result(read_page(store, hot).map_err(index_failure))?
+
+    warm_checks = pages_checked()
+    _ = store_result(read_page(store, hot).map_err(index_failure))?
+    assert pages_checked() == warm_checks, "the recent layout was discarded"
+    _ = store_result(read_page(store, cold).map_err(index_failure))?
+    assert pages_checked() == warm_checks + 1, "cold layouts were not evicted under byte pressure"
+    usage = page_cache_usage()
+    println(f"mapping={usage.mapping_bytes} spans={usage.span_bytes} charged={usage.bytes()}")
+    assert usage.mapping_bytes >= 6291456 and usage.span_bytes > 0
+    assert usage.bytes() <= CHECKED_PAGE_BYTES
+    return Ok(None)
+
+
+def wide_key(prefix: str) -> str:
+    """Create a two-MiB encoded key so bytes reach the cache ceiling well before the old count threshold."""
+    block = "".join(list.repeat("x", 1024))
+    return prefix + "".join(list.repeat(block, 2048))
+
+
+def store_page(store: StorePath, key: str) -> Result[str, str]:
+    """Install and admit one valid index page while measuring only index storage."""
+    segment = "".join(list.repeat("0", 64))
+    digest: bytes = list.repeat(0u8, 32)
+    location = Location(segment=segment, offset=0, length=1, digest=digest, tombstone=false)
+    leaf = Entry(key=key, location=Some(location), child="")
+    page = store_result(write_index(store, store.joinpath("stage"), [leaf]).map_err(index_failure))?
+    _ = store_result(read_page(store, page).map_err(index_failure))?
+    return Ok(page)

@@ -21,6 +21,7 @@ Cached layouts own a copy of the checked page, so a warm page need not map or ha
 """
 
 from rust::std::cell import RefCell
+from rust::std::collections import BTreeMap, HashMap
 from rust::std::str import from_utf8
 from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
@@ -37,8 +38,7 @@ from loaf.store.page_request import PageRequest, page_request
 const FANOUT: int = 32
 const NAME_BYTES: int = 64
 const DIGEST_BYTES: int = 32
-# The checked pages one process keeps; a process that meets more starts again from none.
-const CHECKED_PAGE_LIMIT: int = 2048
+pub const CHECKED_PAGE_BYTES: int = 8388608
 # Where each part sits in a packed page reference `PACK:OFFSET:LENGTH:DIGEST`.
 pub const REFERENCE_PACK_PART: int = 0
 pub const REFERENCE_OFFSET_PART: int = 1
@@ -167,22 +167,64 @@ model PackState:
     placed: Dict[str, str] = {}
 
 
-model CheckedPages:
-    """Cache checked layouts by their exact physical admission."""
+pub model PageCacheUsage:
+    """The retained mapping extents, decoded spans and metadata charged to checked pages."""
 
-    pages: Dict[str, Layout] = {}
+    pub mapping_bytes: int = 0
+    pub span_bytes: int = 0
+    pub metadata_bytes: int = 0
 
-    def checked(self, binding: str) -> Option[Layout]:
-        """Return evidence already checked for this physical extent."""
-        if binding not in self.pages:
-            return None
-        return Some(self.pages[binding])
+    pub def bytes(self) -> int:
+        """Return the cache's simultaneous working set in charged bytes."""
+        return self.mapping_bytes + self.span_bytes + self.metadata_bytes
 
-    def keep(mut self, binding: str, page: Layout) -> None:
-        """Keep one checked page; past `CHECKED_PAGE_LIMIT` pages the process starts again from none."""
-        if len(self.pages) >= CHECKED_PAGE_LIMIT:
-            self.pages = {}
-        self.pages[binding] = page
+
+model CachedPage:
+    """One retained page and its sole position in the recency index."""
+
+    pub layout: Layout
+    pub usage: PageCacheUsage
+    pub touched: int
+
+
+class CheckedPages:
+    """Bound checked layouts by working bytes and evict the least recently used extent first."""
+
+    pages: Dict[str, CachedPage] = {}
+    recency: BTreeMap[int, str] = BTreeMap.new()
+    clock: int = 0
+    pub usage: PageCacheUsage = PageCacheUsage()
+
+    pub def checked(mut self, binding: str) -> Option[Layout]:
+        """Retain a hit and move only its own recency position."""
+        if let Some(entry) = self.pages.get(binding):
+            if entry.touched != self.clock:
+                _ = self.recency.remove(entry.touched)
+                self.keep_recent(binding, entry.layout, entry.usage)
+            return Some(entry.layout)
+        return None
+
+    pub def keep(mut self, binding: str, page: Layout, usage: PageCacheUsage) -> Result[None, IndexError]:
+        """Retire the minimum oldest prefix that makes this admitted page fit."""
+        while usage.bytes() > CHECKED_PAGE_BYTES - self.usage.bytes():
+            if let Some((_, oldest)) = self.recency.pop_first():
+                if let Some(retired) = HashMap.remove(self.pages, oldest):
+                    self.usage.mapping_bytes -= retired.usage.mapping_bytes
+                    self.usage.span_bytes -= retired.usage.span_bytes
+                    self.usage.metadata_bytes -= retired.usage.metadata_bytes
+                    continue
+            return Err(damaged(binding, "checked page cache accounting is inconsistent"))
+        self.usage.mapping_bytes += usage.mapping_bytes
+        self.usage.span_bytes += usage.span_bytes
+        self.usage.metadata_bytes += usage.metadata_bytes
+        self.keep_recent(binding, page, usage)
+        return Ok(None)
+
+    def keep_recent(mut self, binding: str, page: Layout, usage: PageCacheUsage) -> None:
+        """Record one ordered position per retained binding."""
+        self.clock += 1
+        self.pages[binding] = CachedPage(layout=page, usage=usage, touched=self.clock)
+        _ = self.recency.insert(self.clock, binding)
 
 
 # Index pages this process has read, and the bytes it copied out of them, for measuring what a lookup touches.
@@ -190,6 +232,11 @@ static pages_read: dict[str, int] = {}
 # The pages this process has checked. A lookup reads them in place through the model's own methods: reading a key of a
 # static dictionary would copy the whole dictionary.
 static CHECKED: CheckedPages = CheckedPages()
+
+
+pub def page_cache_usage() -> PageCacheUsage:
+    """Report the charged working set currently retained by the checked-page cache."""
+    return CHECKED.usage
 
 
 pub def page_checked_bytes() -> int:
@@ -722,15 +769,14 @@ def mapped_page_at(
             if count > (view.len() - 24) // 16:
                 return Err(malformed(path, "index entry count exceeds its extent"))
             admit_cursor_page(path, view.len(), count, cursor_capacity)?
-            if not keep:
+            usage = PageCacheUsage(mapping_bytes=length, span_bytes=count * 48, metadata_bytes=256 + len(binding) * 2)
+            if not keep or usage.bytes() > CHECKED_PAGE_BYTES:
                 return layout(view, location.pack, count).map_err((detail) => malformed(path, detail))
-            CHECKED.keep(
-                binding,
-                layout(checked_copy(path, view)?, location.pack, count).map_err((detail) => malformed(path, detail))?,
-            )
-            match CHECKED.checked(binding):
-                Some(checked) => return Ok(checked)
-                None => return Err(malformed(path, "a checked page was not kept"))
+            decoded = layout(checked_copy(path, view)?, location.pack, count).map_err(
+                (detail) => malformed(path, detail),
+            )?
+            CHECKED.keep(binding, decoded, usage)?
+            return Ok(decoded)
 
 
 def cursor_page_bytes(length: int, count: int) -> int:
