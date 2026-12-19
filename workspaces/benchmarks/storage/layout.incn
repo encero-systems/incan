@@ -1,5 +1,6 @@
 """Retain each row in the selected representation and account for work at its boundaries."""
 
+from rust::std::collections import HashMap
 from std.db import Snapshot
 from std.primitives.views import MappedView
 from benchmark_support import WorkCounts, retain
@@ -148,21 +149,20 @@ pub class WorkingSet:
     def release_body(mut self, mut batch: Batch, body_id: int) -> Result[None, str]:
         """Drop a body's memory and checkpoint frame when its last live row is replaced."""
         users = self.body_users[body_id] - 1
-        self.body_users[body_id] = users
         if users > 0:
+            self.body_users[body_id] = users
             return Ok(None)
-        if self.layout == Layout.Shared:
-            if let Some(body) = self.typed_bodies[body_id]:
-                self.counts.release(body.logical_bytes())
-            self.typed_bodies[body_id] = None
-        else:
-            if let Some(view) = self.encoded_bodies[body_id]:
-                self.counts.release(view.len())
-            self.encoded_bodies[body_id] = None
         key = body_key(body_id)
         batch.delete(key)?
-        self.counts.stored_bytes -= self.frame_sizes[key]
-        self.frame_sizes[key] = 0
+        _ = HashMap.remove(self.body_users, body_id)
+        if self.layout == Layout.Shared:
+            if let Some(Some(body)) = HashMap.remove(self.typed_bodies, body_id):
+                self.counts.release(body.logical_bytes())
+        else:
+            if let Some(Some(view)) = HashMap.remove(self.encoded_bodies, body_id):
+                self.counts.release(view.len())
+        if let Some(size) = HashMap.remove(self.frame_sizes, key):
+            self.counts.stored_bytes -= size
         return Ok(None)
 
     def load_body(mut self, disk: Checkpoint, selected: Snapshot, body_id: int) -> Result[None, str]:
