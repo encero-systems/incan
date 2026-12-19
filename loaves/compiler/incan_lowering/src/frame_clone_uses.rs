@@ -370,15 +370,15 @@ pub(crate) fn checked_clone(callee: &Callee, args: &[ArgumentElement], start: us
     {
         return None;
     }
-    let (trait_slot, checked_slot) = if target.builtin_clone().is_some()
-        || target.builtin_option() == Some(incan_lang::lang::surface::option_methods::OptionMethodId::Clone)
-    {
-        (None, false)
-    } else if is_derived_clone(target) {
+    let (trait_slot, checked_slot) = if is_derived_clone(target) {
         (
             Some(target.canonical.as_ref()?.clone()),
             target.trait_arguments.is_some(),
         )
+    } else if target.builtin_clone().is_some()
+        || target.builtin_option() == Some(incan_lang::lang::surface::option_methods::OptionMethodId::Clone)
+    {
+        (None, false)
     } else {
         return None;
     };

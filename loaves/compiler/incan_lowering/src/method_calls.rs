@@ -26,7 +26,7 @@ use crate::classes::{frame_type, function_name, receiver_mode};
 use crate::comparison_methods::standard_comparison_slot;
 use crate::decls::{library_enum_item, library_item};
 use crate::defaults::{DefaultCall, default_arguments};
-use crate::derived_methods::{comparison_dunder, is_derived_display};
+use crate::derived_methods::{comparison_dunder, is_derived_clone, is_derived_display};
 use crate::element_borrows::{element_method_owner, element_method_receiver};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::explicit_arguments::parameter_accesses;
@@ -322,7 +322,7 @@ fn lower_element_value_getter(
 /// Whether the checker selected a standard derive or comparison slot, which a derive or JSON protocol implements.
 fn standard_slot(target: &MethodTarget) -> bool {
     let json = is_json_serialize_method(target);
-    json || is_std_primitives_method(target, "derives", "copying", "clone")
+    json || is_derived_clone(target)
         || is_std_primitives_method(target, "derives", "string", "__str__")
         || comparison_dunder(target).is_some()
 }

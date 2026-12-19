@@ -1,0 +1,13 @@
+"""Consume a token through the standard library's source-owned cursor."""
+
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.text_tokens import TextTokenKind, tokenize
+
+def test_cursor_copies_one_token() -> Result[None, str]:
+    """Take a word while preserving its source position."""
+    mut budget = Budget.create(bytes=64, elements=64, depth=4).map_err((error) => error.message())?
+    mut tokens = tokenize("word", budget).map_err((error) => error.message())?
+    token = tokens.take().map_err((error) => error.message())?
+    assert token.kind == TextTokenKind.Word
+    assert token.start == 0
+    return Ok(None)
