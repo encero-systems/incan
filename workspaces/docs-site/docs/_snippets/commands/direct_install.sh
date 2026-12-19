@@ -1,1 +1,1 @@
-curl -fsSL https://github.com/encero-systems/incan/releases/latest/download/install.sh | bash
+curl -fsSL https://incan.io/install.sh | bash
