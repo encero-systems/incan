@@ -1,6 +1,7 @@
 """Exact change delivery from a saved journal cursor."""
 
 from rust::std::rc import Rc
+from std.primitives.crumb.values import Value
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from loaf.error_text import store_io_result, store_result
@@ -13,6 +14,8 @@ from loaf.store.history_state import HistoryPolicy
 from loaf.store.memory import root
 from loaf.store.public_views import ensure_view
 from loaf.store.record_journal import RecordChangeKind, RecordJournal, RecordReplayFailure
+from loaf.store.record_rows import StoreRow
+from loaf.store.replay_control import JOURNAL_PREFIX
 from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write
 
 
@@ -67,7 +70,31 @@ pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_obser
     assert read_counts().records == records
     println("unchanged observation: 0 frames read, 0 commits, 0 bytes written")
     verify_shared_revision()?
+    verify_pre_index_batch_is_refused()?
     return verify_recreated_store()
+
+
+def verify_pre_index_batch_is_refused() -> Result[None, str]:
+    """Refuse the unreleased batch format that never wrote an expiry index entry."""
+    empty = store_result(snapshot(root()))?
+    collection = "pre-index"
+    cursor = store_result(RecordJournal.open(empty, collection).cursor())?
+    prefix = JOURNAL_PREFIX + hexlify(collection.encode("utf-8")) + "\t"
+    head = prefix + "head"
+    old = StoreRow.define(b"\x4d\x21\x60\xb9\x59\x3e\x00", "incan.store.record-change-batch/1", [
+        ("previous", "string"), ("changes", "list<tuple<string,option<string>,option<string>>>"),
+    ])
+    encoded = store_result(old.encode(head, [Value.Text(""), Value.List([])]))?
+    digest = hexlify(sha256.digest(encoded))
+    mut publication = begin_compared(empty)
+    stage_put(publication, head, digest.encode("utf-8"))
+    stage_put(publication, prefix + "batch\t" + digest, encoded)
+    journal = RecordJournal.open(store_result(commit(publication))?, collection)
+    match journal.changes_since(cursor):
+        Ok(_) => return Err("replay admitted an old batch without an expiry entry")
+        Err(RecordReplayFailure.Store(error)) => assert error.kind == StoreFailure.Integrity, error.message()
+        Err(error) => return Err(error.message())
+    return Ok(None)
 
 
 def verify_shared_revision() -> Result[None, str]:

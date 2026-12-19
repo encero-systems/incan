@@ -16,8 +16,8 @@ from loaf.store.record_rows import StoreRow, optional_text, optional_text_cell
 
 from loaf.store.replay_control import JOURNAL_PREFIX, journal_expiry, replay_floor
 
-const JOURNAL_SHAPE: str = "incan.store.record-change-batch/1"
-const JOURNAL_SELECTOR: bytes = b"\x4d\x21\x60\xb9\x59\x3e\x00"
+const JOURNAL_SHAPE: str = "incan.store.record-change-batch/2"
+const JOURNAL_SELECTOR: bytes = b"\xf0\x53\x77\xd6\xb2\x30\x00"
 
 
 
@@ -257,7 +257,7 @@ def journal_prefix(collection: str) -> str:
 
 
 def journal_shape() -> StoreRow:
-    """Describe the predecessor and the ordered triples of key, before revision, and after revision."""
+    """Describe a batch published with an expiry entry in the same selection."""
     return StoreRow.define(JOURNAL_SELECTOR, JOURNAL_SHAPE, [
         ("previous", "string"), ("changes", "list<tuple<string,option<string>,option<string>>>"),
     ])
