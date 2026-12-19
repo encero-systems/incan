@@ -509,44 +509,13 @@ impl PlanReader {
         report: &Path,
         compact: HashMap<String, DefinitionInput>,
     ) -> Result<HashMap<String, DefinitionInput>, String> {
-        let mut paths = std::fs::read_dir(report)
-            .map_err(|error| format!("cannot read native plan report: {error}"))?
-            .map(|entry| {
-                entry
-                    .map(|value| value.path())
-                    .map_err(|error| format!("cannot list {}: {error}", report.display()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        paths.sort();
         let mut inputs = HashMap::new();
-        for path in paths {
-            if path.extension().and_then(|value| value.to_str()) != Some("event") {
-                continue;
-            }
-            let Some(event) = incan_lowering::read_native_definition_event(&path)? else {
-                continue;
-            };
-            let fingerprint = incan_semantics_core::semantic_digest::semantic_digest(&vec![event.key, event.digest])
-                .map_err(|error| format!("cannot fingerprint native function record: {error}"))?;
-            if !self.contains_active_function(&event.function) {
-                return Err(format!(
-                    "native function product is outside the active plan for {}",
-                    event.function
-                ));
-            }
-            if inputs
-                .insert(
-                    event.function.clone(),
-                    DefinitionInput {
-                        name: event.function.clone(),
-                        identity: event.identity,
-                        fingerprint: fingerprint.trim_start_matches("sha256:").to_owned(),
-                        checked_body: true,
-                    },
-                )
-                .is_some()
-            {
-                return Err(format!("native plan report repeats function {}", event.function));
+        for event in incan_lowering::read_native_definition_events(report)? {
+            let definition = event?;
+            let function = definition.function.clone();
+            let input = self.admitted_definition_input(definition, true)?;
+            if inputs.insert(function.clone(), input).is_some() {
+                return Err(format!("native plan report repeats function {function}"));
             }
         }
         self.read_admitted_definitions(

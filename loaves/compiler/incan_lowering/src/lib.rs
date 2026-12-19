@@ -299,7 +299,7 @@ pub use nominal_frames::namespace_nominal_frames;
 pub use nominal_records::{AuthoredProductInputs, PlanDependencySource, PlanFrameSource, RecordedLayouts};
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
 pub use plan_product_inputs::namespace_plan_frames;
-pub use record_plan_outputs::{PublicationBodies, PublishedPlanAdmissions, read_native_definition_event};
+pub use record_plan_outputs::{PublicationBodies, PublishedPlanAdmissions, read_native_definition_events};
 pub use runtime_calls::runtime_package;
 pub use runtime_requirements::{RefusalPlanning, RuntimeRequirement};
 pub use trace_channel::emit as emit_engine_trace;

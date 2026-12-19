@@ -17,6 +17,9 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::semantic_digest::semantic_digest;
 use internal_models_bindings::{MappedView, complete_view, map_immutable_file};
+use internal_models_native::scalar_definition_roster::{
+    SCALAR_DEFINITION_ROSTER, ScalarDefinition, decode_scalar_definition_roster, encode_scalar_definition_roster,
+};
 
 use crate::file_access;
 use crate::native_interface::{INTERFACE_IDENTITY, publish_interface_record_from};
@@ -220,6 +223,15 @@ pub(crate) fn publish_records_from_bodies(
             Err(refusal) => report_scalar_refusal(Some(report), INTERFACE_IDENTITY, "main", &refusal)?,
         }
     }
+    let scalar_definitions = publication
+        .scalar
+        .iter()
+        .filter(|member| member.carries_frames)
+        .map(|member| (member.function.as_str(), member.key.as_str()));
+    write_report(
+        &report_path.join(SCALAR_DEFINITION_ROSTER),
+        &encode_scalar_definition_roster(scalar_definitions)?,
+    )?;
     Ok(publication.compact)
 }
 
@@ -231,17 +243,34 @@ pub struct PublishedPlanAdmissions {
     pub definitions: Vec<AdmittedDefinition>,
 }
 
-/// Authenticate one emitted definition before exposing its input key to native queries. The event and function
-/// product lend from the same backing, and neither the driver nor the query retains executable bytes here.
-/// Entry records bind a dispatcher selection and do not provide a definition input.
-pub fn read_native_definition_event(path: &Path) -> Result<Option<AdmittedDefinition>, String> {
-    let bytes = file_access::read_file(path)?;
+/// Open one selected unit's scalar definition addresses before authenticating the individual event products.
+pub fn read_native_definition_events(
+    report: &Path,
+) -> Result<impl Iterator<Item = Result<AdmittedDefinition, String>> + '_, String> {
+    let path = report.join(SCALAR_DEFINITION_ROSTER);
+    let roster = match std::fs::read(&path) {
+        Ok(bytes) => decode_scalar_definition_roster(&bytes)
+            .map_err(|error| format!("cannot decode {}: {error}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    Ok(roster
+        .into_iter()
+        .map(move |member| read_native_definition_event(report, member)))
+}
+
+/// Authenticate the roster address and its original keyed product before exposing a native query input.
+fn read_native_definition_event(report: &Path, member: ScalarDefinition) -> Result<AdmittedDefinition, String> {
+    let path = report.join(format!("{}.event", member.key));
+    let bytes = file_access::read_file(&path)?;
     let (event, product) =
         take_lowering_event(bytes).map_err(|error| format!("cannot decode {}: {error}", path.display()))?;
-    if event.role == "entry" {
-        return Ok(None);
+    if !event.role.is_empty() || event.function != member.function || event.key != member.key {
+        return Err(format!(
+            "scalar definition roster does not match the event at {}",
+            path.display()
+        ));
     }
-
     let (record, function) = open_plan_function_record(&product)
         .map_err(|error| format!("cannot decode native function product for {}: {error}", event.function))?;
     let key = semantic_digest(&record.inputs)
@@ -254,12 +283,12 @@ pub fn read_native_definition_event(path: &Path) -> Result<Option<AdmittedDefini
     if digest != record.digest {
         return Err(format!("native function product digest differs for {}", event.function));
     }
-    Ok(Some(AdmittedDefinition {
+    Ok(AdmittedDefinition {
         function: event.function,
         identity: event.identity,
         key: event.key,
         digest: record.digest,
-    }))
+    })
 }
 
 /// Write the unit's ordinary entry record and its lowering event, reusing a record already placed under the same

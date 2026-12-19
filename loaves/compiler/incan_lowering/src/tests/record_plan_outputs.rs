@@ -178,6 +178,13 @@ fn fresh_keyed_plan_retains_the_whole_program_function() -> Result<(), String> {
         file_access::read_file(&whole_report.report(INTERFACE_REPORT))?,
     );
     assert!(request.entry_event()?.is_some());
+    let mut definition_keys = crate::read_native_definition_events(Path::new(&request.report))?
+        .map(|definition| definition.map(|definition| definition.key))
+        .collect::<Result<Vec<_>, _>>()?;
+    definition_keys.sort();
+    let mut expected = [key.clone(), other_key];
+    expected.sort();
+    assert_eq!(definition_keys, expected);
     let reported = decode_lowering_event(&file_access::read_file(&request.report(&format!("{key}.event")))?)?;
     let retained = file_access::read_file(&Path::new(&request.products).join(format!("{key}.incnfunction")))?;
     assert_eq!(reported.product, retained);

@@ -88,6 +88,8 @@ pub mod record_lengths;
 pub mod record_scope;
 pub mod record_service;
 pub mod runtime_requirement_rows;
+/// The finalizer's directory of native scalar definition events.
+pub mod scalar_definition_roster;
 pub mod selection_bindings;
 pub mod settled_call_reads;
 pub mod shared_signature_extents;
