@@ -8,6 +8,13 @@ from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
 from std.primitives.views import MappedFile
 
 
+pub model CapturedPayload:
+    """Content and source generation observed on the same captured backing."""
+
+    pub digest: str
+    pub generation: Option[str]
+
+
 @derive(Clone)
 enum BackingSource:
     """Hold a disk inode until mapping it, or carry the placement's existing immutable mapping."""
@@ -63,10 +70,19 @@ pub def disk_generation(observed: Metadata) -> Option[str]:
     """Describe inode replacement, writes and metadata changes using one status observation."""
     if not observed.is_file() or observed.ctime_nsec() == 0:
         return None
-    device = observed.dev()
-    inode = observed.ino()
-    size = observed.size()
-    mode = observed.mode()
-    modified = f"{observed.mtime()}:{observed.mtime_nsec()}"
-    changed = f"{observed.ctime()}:{observed.ctime_nsec()}"
-    return Some(f"{device}:{inode}:{size}:{mode}:{modified}:{changed}")
+    return Some(disk_observation(observed))
+
+
+pub def disk_observation(observed: Metadata) -> str:
+    """Compare opened file observations even when the clock is too coarse to reuse a receipt."""
+    return disk_generation_stamp(
+        int(observed.dev()), int(observed.ino()), int(observed.size()), int(observed.mode()),
+        observed.mtime(), observed.mtime_nsec(), observed.ctime(), observed.ctime_nsec(),
+    )
+
+
+pub def disk_generation_stamp(
+    device: int, inode: int, size: int, mode: int, modified: int, modified_ns: int, changed: int, changed_ns: int,
+) -> str:
+    """Encode the same disk generation for the descriptor and a producer's authenticated observation."""
+    return f"{device}:{inode}:{size}:{mode}:{modified}:{modified_ns}:{changed}:{changed_ns}"

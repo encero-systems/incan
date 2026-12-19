@@ -1,17 +1,53 @@
 """Content-named payload files: install each once, protect it from preparation through commit, and check it in place."""
 
+from rust::std::mem import drop
 from rust::std::process import id
 from rust::std::rc import Rc
+from rust::std::thread import current
+from rust::std::time import Instant
+from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from loaf.store import PreparedPayload, sync_durable
-from loaf.store.files import StoreError, ensure_directory, failure, file_digest, io_failure, sync_directory, sync_file
+from loaf.store.files import StoreError, ensure_directory, failure, io_failure, sync_directory, sync_file
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import view_digest
 from loaf.store.path import StorePath as Path
 from loaf.store.reader_leases import acquire_reader
 
 const REGISTRATION_BATCH: int = 64
+
+
+pub model PayloadGeneration:
+    """A producer's verified digest for one exact source generation."""
+
+    pub generation: str
+    pub digest: str
+
+
+pub model PayloadInput:
+    """Select a source, its optional reusable proof, and any required content extent."""
+
+    pub path: Path
+    pub prior: Option[PayloadGeneration] = None
+    pub expected: Option[str] = None
+    pub length: Option[int] = None
+
+
+model Capture:
+    """One temporary object and the lease that preserves it until installation or removal."""
+
+    path: Path
+    lease: Option[PreparedPayload]
+
+
+@derive(Clone)
+model PayloadCandidate:
+    """One content name and the captured object that owns it when a source needed reading."""
+
+    digest: str
+    temporary: Option[Path] = None
+    generation: Option[str] = None
 
 
 pub def payload_path(root: Path, digest: str) -> Path:
@@ -23,9 +59,8 @@ pub def pin_payload(root: Path, digest: str) -> Result[PreparedPayload, StoreErr
     """Protect one canonical content name before validating or installing it; dropping the descriptor abandons it."""
     if len(digest) != 64:
         return Err(failure(StoreFailure.Format, digest, "payload digest requires 64 hexadecimal digits"))
-    for character in digest:
-        if character not in "0123456789abcdef":
-            return Err(failure(StoreFailure.Format, digest, "payload digest is not canonical hexadecimal"))
+    if not canonical_digest(digest):
+        return Err(failure(StoreFailure.Format, digest, "payload digest is not canonical hexadecimal"))
     prepared = register_payloads(root, [digest])?
     return Ok(prepared[0])
 
@@ -77,24 +112,24 @@ pub def put_payloads(root: Path, sources: list[Path]) -> Result[list[PreparedPay
     once after all of them, before the caller's commit names them. Returned descriptors retain independent live
     preparation leases; attach them to the transaction until its committed records own every referenced digest.
     """
-    _, prepared = store_payloads(root, sources, true, true)?
+    _, prepared = store_payloads(root, [PayloadInput(path=source) for source in sources], true, true)?
     return Ok(prepared)
 
 
-pub def prepare_payloads(root: Path, sources: list[Path]) -> Result[list[PreparedPayload], StoreError]:
+pub def prepare_payloads(root: Path, sources: list[PayloadInput]) -> Result[list[PreparedPayload], StoreError]:
     """Stage ordered immutable payloads for a transaction that flushes their complete graph before publication."""
     _, prepared = store_payloads(root, sources, false, true)?
     return Ok(prepared)
 
 
-pub def store_ordered_payloads(root: Path, sources: list[Path]) -> Result[list[str], StoreError]:
+pub def store_ordered_payloads(root: Path, sources: list[PayloadInput]) -> Result[list[str], StoreError]:
     """Install under the caller's publication lock, which protects the whole batch against collection."""
     digests, _ = store_payloads(root, sources, true, false)?
     return Ok(digests)
 
 
 def store_payloads(
-    root: Path, sources: list[Path], durable: bool, pin: bool,
+    root: Path, sources: list[PayloadInput], durable: bool, pin: bool,
 ) -> Result[tuple[list[str], list[PreparedPayload]], StoreError]:
     """Install each immutable payload once; optionally finish an independent durable insertion."""
     mut digests: list[str] = []
@@ -102,21 +137,18 @@ def store_payloads(
     mut touched: set[str] = set()
     for start in range(0, len(sources), REGISTRATION_BATCH):
         chunk = sources[start:min([start + REGISTRATION_BATCH, len(sources)])]
-        names = [hexlify(file_digest(source, "sha256").map_err((error) => io_failure(source, error))?) for source in chunk]
+        mut captures: list[Capture] = []
+        installed = install_chunk(root, chunk, captures, touched, pin)
+        while len(captures) > 0:
+            capture = captures.pop()
+            if capture.path.exists():
+                _ = capture.path.store_unlink()
+            drop(capture.lease)
+        names, pins = installed?
         if pin:
-            prepared.extend(register_payloads(root, names)?)
+            prepared.extend(pins)
         else:
             digests.extend(names)
-        for position in range(len(chunk)):
-            digest = names[position]
-            target = payload_path(root, digest)
-            if target.is_file():
-                if not checked_payload(root, digest)?:
-                    return Err(failure(StoreFailure.Integrity, target.value, "a stored payload does not match its name"))
-            else:
-                install_payload(chunk[position], target)?
-            # An intact existing name may belong to a writer that died before ordering its directory entry.
-            touched.add(target.parent().value)
     for directory in sorted([name for name in touched]):
         sync_directory(root.at(directory))?
     if len(touched) > 0:
@@ -128,11 +160,102 @@ def store_payloads(
     return Ok((digests, prepared))
 
 
-def install_payload(source: Path, target: Path) -> Result[None, StoreError]:
-    """Copy one payload beside its place, sync it, make it read-only and rename it into place."""
+def install_chunk(
+    root: Path, sources: list[PayloadInput], mut captures: list[Capture], mut touched: set[str], pin: bool,
+) -> Result[tuple[list[str], list[PreparedPayload]], StoreError]:
+    """Resolve candidate content names, pin them as one batch, then validate or install each in order."""
+    mut candidates: list[PayloadCandidate] = []
+    mut seen: dict[str, int] = {}
+    for source in sources:
+        coordinate = source.path.placement + "\t" + source.path.value
+        if let Some(position) = seen.get(coordinate):
+            if source.length is None and candidates[position].generation is not None:
+                generation = source.path.store_file_generation().map_err((error) => io_failure(source.path, error))?
+                if generation == candidates[position].generation:
+                    prior = candidates[position].clone()
+                    verify_payload_name(source, prior.digest)?
+                    candidates.append(prior)
+                    continue
+        seen[coordinate] = len(candidates)
+        if let Some(prior) = source.prior:
+            generation = source.path.store_file_generation().map_err((error) => io_failure(source.path, error))?
+            if source.length is None and generation == Some(prior.generation):
+                if not canonical_digest(prior.digest):
+                    return Err(failure(StoreFailure.Format, source.path.value, "invalid payload digest"))
+                verify_payload_name(source, prior.digest)?
+                candidates.append(PayloadCandidate(digest=prior.digest, generation=Some(prior.generation)))
+                continue
+        candidates.append(capture_source(root, source, captures, pin)?)
+    names = [candidate.digest for candidate in candidates]
+    pins = match pin:
+        true => register_payloads(root, names)?
+        false => []
+    mut admitted: set[str] = set()
+    for position in range(len(candidates)):
+        candidate = candidates[position]
+        if candidate.digest in admitted:
+            continue
+        target = payload_path(root, candidate.digest)
+        if target.is_file():
+            if not checked_payload(root, candidate.digest)?:
+                return Err(failure(StoreFailure.Integrity, target.value, "a stored payload does not match its name"))
+        elif let Some(temporary) = candidate.temporary:
+            install_capture(temporary, target)?
+        else:
+            source = sources[position]
+            captured = capture_source(root, source, captures, pin)?
+            if captured.digest != candidate.digest:
+                return Err(failure(StoreFailure.Integrity, source.path.value, "payload source changed during reuse"))
+            if let Some(temporary) = captured.temporary:
+                install_capture(temporary, target)?
+        # An intact name can belong to a writer that ended before ordering its directory entry.
+        touched.add(target.parent().value)
+        admitted.add(candidate.digest)
+    return Ok((names, pins))
+
+
+def verify_payload_name(source: PayloadInput, digest: str) -> Result[None, StoreError]:
+    """Refuse content that disagrees with a declared identity."""
+    if let Some(expected) = source.expected:
+        if digest != expected:
+            return Err(failure(StoreFailure.Integrity, source.path.value, "payload differs from its declared digest"))
+    return Ok(None)
+
+
+def canonical_digest(digest: str) -> bool:
+    """Check that the content name selects precisely one store path."""
+    if len(digest) != 64:
+        return false
+    for character in digest:
+        if character not in "0123456789abcdef":
+            return false
+    return true
+
+
+def capture_source(
+    root: Path, source: PayloadInput, mut captures: list[Capture], pin: bool,
+) -> Result[PayloadCandidate, StoreError]:
+    """Claim a temporary name in the existing payload sweep, then capture its bytes once."""
+    owner = current().id()
+    now = Instant.now()
+    token = hexlify(sha256.digest(f"payload-capture\t{id()}:{owner:?}:{now:?}:{len(captures)}".encode("utf-8")))
+    base = payload_path(root, token)
+    temporary = base.at(f"{base.value}.{id()}.tmp")
+    lease = match pin:
+        true => Some(pin_payload(root, token)?)
+        false => None
+    ensure_directory(temporary.parent())?
+    captures.append(Capture(path=temporary, lease=lease))
+    captured = source.path.store_capture_payload(temporary, source.length).map_err(
+        (error) => io_failure(source.path, error),
+    )?
+    verify_payload_name(source, captured.digest)?
+    return Ok(PayloadCandidate(digest=captured.digest, temporary=Some(temporary), generation=captured.generation))
+
+
+def install_capture(temporary: Path, target: Path) -> Result[None, StoreError]:
+    """Sync and atomically install exactly the bytes that produced the candidate digest."""
     ensure_directory(target.parent())?
-    temporary = target.at(f"{target.value}.{id()}.tmp")
-    source.store_copy(temporary, true, true).map_err((error) => io_failure(temporary, error))?
     temporary.store_chmod(true).map_err((error) => io_failure(temporary, error))?
     sync_file(temporary)?
     temporary.store_replace(target).map_err((error) => io_failure(target, error))?

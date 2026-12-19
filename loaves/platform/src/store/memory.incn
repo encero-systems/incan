@@ -3,6 +3,7 @@
 from rust::std::collections import HashMap, HashSet
 from rust::std::ops import RangeFrom
 from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
 from loaf.store.path import (
@@ -12,7 +13,7 @@ from loaf.store.path import (
     take_context as _take,
 )
 from loaf.store.segment_data import SegmentData
-from loaf.store.backing import StoreBacking
+from loaf.store.backing import CapturedPayload, StoreBacking
 
 
 static roots: int = 0
@@ -42,6 +43,7 @@ def _operations() -> StorePathOps:
         children=_children,
         length=_length,
         copy=_copy,
+        capture_payload=_capture_payload,
         set_readonly=_set_readonly,
         remove=_remove,
         remove_tree=_remove_tree,
@@ -271,6 +273,26 @@ def _length(context: StoreContextRef, path: str) -> Result[int, str]:
 def _copy(context: StoreContextRef, source: str, target: str) -> Result[None, str]:
     """Share an immutable object anchor under another logical name."""
     file = _file(context.clone(), source)?
+    return _share(context, file, target)
+
+
+def _capture_payload(
+    context: StoreContextRef, source: str, target: str, length: Option[int],
+) -> Result[CapturedPayload, str]:
+    """Hash and retain the same immutable object without materializing another buffer."""
+    file = _file(context.clone(), source)?
+    size = file.mapping.len()
+    if let Some(expected) = length:
+        if size != expected:
+            return Err("payload source length does not match the admitted extent")
+    digest = hexlify(_mapping_digest(file.mapping)?)
+    generation = str(file.generation)
+    _share(context, file, target)?
+    return Ok(CapturedPayload(digest=digest, generation=Some(generation)))
+
+
+def _share(context: StoreContextRef, file: MemoryFile, target: str) -> Result[None, str]:
+    """Install an immutable backing after the caller has selected its exact generation."""
     mut current = _take(context.clone())
     if _parent(context.clone(), target) not in current.directories:
         _restore(context, current)
@@ -387,7 +409,11 @@ def _digest(context: StoreContextRef, path: str, algorithm: str) -> Result[bytes
     """Hash one immutable memory object without copying it out of its owner anchor."""
     if algorithm != "sha256":
         return Err(f"unsupported store digest algorithm {algorithm}")
-    mapping = _mapping(context, path)?
+    return _mapping_digest(_mapping(context, path)?)
+
+
+def _mapping_digest(mapping: MappedFile) -> Result[bytes, str]:
+    """Hash a whole immutable memory backing while borrowing its byte range."""
     match mapping.view(0, mapping.len()):
         None => return Err("object view is unavailable")
         Some(view) =>

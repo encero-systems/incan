@@ -28,7 +28,7 @@ from pub::incan_platform.store import (
 )
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure
-from pub::incan_platform.store.payloads import payload_intact
+from pub::incan_platform.store.payloads import PayloadInput, payload_intact
 from pub::incan_platform.store.codec import KIND_VALUE, Write, encode_segment
 from pub::incan_platform.store.repair import quarantine_record
 from pub::incan_platform.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes
@@ -159,7 +159,7 @@ pub def admit_with_spec(
     root: Path, directory: Path, set_root: str, supported: Profile, limits: AdmissionLimits = AdmissionLimits(),
 ) -> Result[tuple[Snapshot, SetSpec], StoreError]:
     """Admit a verified transport and return the exact authenticated specification used for the publication."""
-    verified = verify_transport(directory, set_root, supported, limits)?
+    verified = verify_transport(directory, set_root, supported, limits, verify_objects=false)?
     return publish_verified(root, directory, set_root, verified, limits)
 
 
@@ -236,7 +236,7 @@ def publish_verified(
             )?
     reserve_envelope(work, receipt_key, receipt)?
     transaction = put(transaction, receipt_key, receipt, EXPECT_ABSENT)
-    # 2. Content names are checked by both the transport verifier and the store's immutable installer.
+    # 2. Authenticate each required object as it is verified in place or captured for installation.
     install_objects(root, directory, verified.objects, already, publication, limits.staging_bytes)?
     if already:
         publication.release()
@@ -292,8 +292,9 @@ pub def selected_value(view: Snapshot, spec: SetSpec, record: Record, digest: st
 
 def verify_transport(
     directory: Path, root: str, supported: Profile, limits: AdmissionLimits = AdmissionLimits(),
+    verify_objects: bool = true,
 ) -> Result[VerifiedSet, StoreError]:
-    """Validate metadata, identities and all physical objects for both inspection and admission."""
+    """Validate metadata and identities, and verify physical objects when the caller will not capture them."""
     # 1. The caller's pinned root is authority, never a root read from an untrusted manifest.
     check_digest(root)?
     if limits.members <= 0 or limits.staging_bytes < 0:
@@ -321,10 +322,11 @@ def verify_transport(
     )?
     if content_digest(expected_index) != verified.index or actual_index != expected_index:
         return Err(failure(StoreFailure.Integrity, index_path.0, "index does not match its records"))
-    for object in verified.objects:
-        path = transport_file(directory, f"payloads/{object.digest}")?
-        if checked_length(path, object.digest, Some(object.length))? != object.length:
-            return Err(failure(StoreFailure.Integrity, path.0, "object length differs from its manifest"))
+    if verify_objects:
+        for object in verified.objects:
+            path = transport_file(directory, f"payloads/{object.digest}")?
+            if checked_length(path, object.digest, Some(object.length))? != object.length:
+                return Err(failure(StoreFailure.Integrity, path.0, "object length differs from its manifest"))
     return Ok(verified)
 
 
@@ -440,49 +442,32 @@ def install_objects(
     maximum: int,
 ) -> Result[None, StoreError]:
     """
-    Stage only missing content in private files, validating every copy before asking the store to install it.
+    Verify every transport object, capturing missing content directly into private store backing.
 
-    Transport files are caller-owned and may change after verification. A private copy closes that boundary; the
-    store only receives files whose full digest and length were checked after copying. Existing damage is an error.
+    The manifest supplies the required length and digest. An object already installed still requires one read of
+    the caller's transport. A missing object is read once as it is captured.
     """
-    mut missing: list[Object] = []
+    mut missing: list[PayloadInput] = []
     mut remaining = maximum.clone()
-    mut largest = 0
     for object in objects:
+        source = transport_file(directory, f"payloads/{object.digest}")?
         target = payload_path(root, object.digest)
         if target.exists():
             if target.is_symlink() or checked_length(target, object.digest, Some(object.length))? != object.length:
                 return Err(failure(StoreFailure.Integrity, target.0, "installed object differs from its identity"))
+            if checked_length(source, object.digest, Some(object.length))? != object.length:
+                return Err(failure(StoreFailure.Integrity, source.0, "object length differs from its manifest"))
         else:
             if admitted:
                 return Err(failure(StoreFailure.Integrity, target.0, "admitted set is missing a required object"))
             if object.length > remaining:
                 return Err(failure(StoreFailure.Busy, "sealed staging", f"staging byte limit {maximum} exceeded"))
             remaining -= object.length
-            largest = max([largest, object.length])
-            missing.append(object)
-    if largest > remaining:
-        return Err(failure(StoreFailure.Busy, "sealed staging", f"staging byte limit {maximum} exceeded"))
-    if len(missing) == 0:
-        return Ok(None)
-    staging = root.joinpath("staging")
-    staging.mkdir(true, true).map_err((error) => failure(StoreFailure.Io, staging.0, error.message()))?
-    private = TemporaryDirectory
-        .try_new_with("sealed-", "", Some(staging))
-        .map_err((error) => failure(StoreFailure.Io, staging.0, error.message()))?
-    for object in missing:
-        source = transport_file(directory, f"payloads/{object.digest}")?
-        target = private.path().joinpath(object.digest)
-        copy_exact(source, target, object.length)?
-        if checked_length(target, object.digest)? != object.length:
-            return Err(failure(StoreFailure.Integrity, target.0, "transport object changed during staging"))
-    # Every object is synced and renamed into place, and its directories ordered, before one drive flush covers them
-    # all; the commit that names them follows.
-    sources = [private.path().joinpath(object.digest) for object in missing]
-    installed = publication.install_payloads([store_path(source) for source in sources])?
-    for index in range(len(missing)):
-        if installed[index] != missing[index].digest:
-            return Err(failure(StoreFailure.Integrity, sources[index].0, "private staged object changed"))
+            missing.append(PayloadInput(
+                path=store_path(source), expected=Some(object.digest), length=Some(object.length),
+            ))
+    if len(missing) > 0:
+        _ = publication.install_payloads(missing)?
     return Ok(None)
 
 

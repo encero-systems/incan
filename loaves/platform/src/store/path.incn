@@ -10,7 +10,7 @@ from rust::std::rc import Rc
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
 from loaf.store.segment_data import SegmentData
-from loaf.store.backing import StoreBacking
+from loaf.store.backing import CapturedPayload, StoreBacking
 
 
 @derive(Clone)
@@ -123,6 +123,7 @@ pub model StorePathOps:
     pub children: Callable[(StoreContextRef, str, int) -> Result[Option[list[str]], str]]
     pub length: Callable[(StoreContextRef, str) -> Result[int, str]]
     pub copy: Callable[(StoreContextRef, str, str) -> Result[None, str]]
+    pub capture_payload: Callable[(StoreContextRef, str, str, Option[int]) -> Result[CapturedPayload, str]]
     pub set_readonly: Callable[(StoreContextRef, str, bool) -> Result[None, str]]
     pub remove: Callable[(StoreContextRef, str) -> Result[None, str]]
     pub remove_tree: Callable[(StoreContextRef, str) -> Result[None, str]]
@@ -295,6 +296,14 @@ pub model StorePath:
         """Set the placement's read-only state when it has one."""
         set_readonly = self.operations.set_readonly
         return set_readonly(self.context.clone(), self.value, readonly).map_err((detail) => self.io_error(detail))
+
+    pub def store_capture_payload(
+        self, target: StorePath, length: Option[int],
+    ) -> Result[CapturedPayload, StoreIoError]:
+        """Capture a bounded source once into a private name and return its digest and source generation."""
+        self.same_placement(target)?
+        capture = self.operations.capture_payload
+        return capture(self.context.clone(), self.value, target.value, length).map_err((detail) => self.io_error(detail))
 
     pub def store_unlink(self) -> Result[None, StoreIoError]:
         """Remove one placement object or symbolic link."""

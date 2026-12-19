@@ -4,7 +4,7 @@ from rust::std::mem import take
 from rust::std::process import exit, id
 from std.primitives.fs import MappedFile
 from std.primitives.locking import LockGuard
-from pub::incan_platform.store.backing import StoreBacking
+from pub::incan_platform.store.backing import CapturedPayload, StoreBacking
 from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store.path import StoreContextRef, StorePath, StorePathOps, store_context
 from pub::incan_platform.store.segment_data import SegmentData
@@ -123,6 +123,7 @@ pub def traced_root(base: str, stop: str = "", occurrence: int = 0, selection: s
         children=children,
         length=length,
         copy=copy,
+        capture_payload=capture_payload,
         set_readonly=set_readonly,
         remove=remove,
         remove_tree=remove_tree,
@@ -241,6 +242,15 @@ def copy(_context: StoreContextRef, source: str, target: str) -> Result[None, st
     """Copy through disk placement and trace the successful write at the destination."""
     _ = disk_root(source).store_copy(disk_root(target), false, false).map_err((error) => error.detail)?
     return written(target)
+
+
+def capture_payload(
+    _context: StoreContextRef, source: str, target: str, length: Option[int],
+) -> Result[CapturedPayload, str]:
+    """Capture through the disk placement and trace its completed staged write."""
+    captured = disk_root(source).store_capture_payload(disk_root(target), length).map_err((error) => error.detail)?
+    written(target)?
+    return Ok(captured)
 
 
 def set_readonly(_context: StoreContextRef, path: str, readonly: bool) -> Result[None, str]:

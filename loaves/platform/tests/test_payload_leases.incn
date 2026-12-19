@@ -9,8 +9,9 @@ from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store.collection import collect_records
 from loaf.store.disk import root as disk_root
+from loaf.store.memory import root as memory_root
 from loaf.store.path import StorePath
-from loaf.store.payloads import payload_path, pin_payload, prepare_payloads
+from loaf.store.payloads import PayloadGeneration, PayloadInput, payload_path, pin_payload, prepare_payloads
 from loaf.store.reader_leases import lock_entry
 
 const CHILD_ROOT: str = "INCAN_TEST_PAYLOAD_PREPARATION_ROOT"
@@ -32,6 +33,8 @@ pub def test_payload_preparation_retires_after_concurrent_adoption() -> Result[N
     assert store_result(collect_records(root, (_key, _value) => Ok([])))?.payloads == 1
     assert not payload_path(root, digest).exists()
     assert not entry.exists(), "collection recreated a retired registration"
+    verify_source_generation(root)?
+    verify_source_generation(memory_root())?
     return Ok(None)
 
 
@@ -40,7 +43,7 @@ def stage_with_peer(root: StorePath) -> Result[str, str]:
     source = root.joinpath("input")
     store_io_result(root.store_mkdir(true, true))?
     store_io_result(source.store_write_bytes(b"shared staged artifact"))?
-    prepared = store_result(prepare_payloads(root, [source, source]))?
+    prepared = store_result(prepare_payloads(root, [PayloadInput(path=source), PayloadInput(path=source)]))?
     digest = prepared[0].digest
     entry = lock_entry(root.joinpath("payload-leases").joinpath(digest))
     assert prepared[1].digest == digest and entry.is_file()
@@ -68,12 +71,35 @@ def interrupted_writer(root: StorePath) -> Result[None, str]:
     """Hold the parent's payload and an otherwise unowned payload until forced process exit."""
     orphan = root.joinpath("orphan")
     store_io_result(orphan.store_write_bytes(b"interrupted preparation"))?
-    prepared = store_result(prepare_payloads(root, [root.joinpath("input"), orphan]))?
+    prepared = store_result(prepare_payloads(root, [
+        PayloadInput(path=root.joinpath("input")), PayloadInput(path=orphan),
+    ]))?
     pending = store_result(pin_payload(root, UNINSTALLED))?
     store_io_result(root.joinpath("ready").store_write_bytes(b""))?
     await_file(root.joinpath("continue"))?
     assert len(prepared) == 2 and pending.digest == UNINSTALLED
     exit(86)
+
+
+def verify_source_generation(root: StorePath) -> Result[None, str]:
+    """Reuse the digest of an admitted generation, then capture the edited file with its own digest."""
+    source = root.joinpath("receipt-source")
+    store_io_result(source.store_write_bytes(b"first bytes"))?
+    first = store_result(prepare_payloads(root, [PayloadInput(path=source)]))?
+    generation = store_io_result(source.store_file_generation())?
+    if let Some(stamp) = generation:
+        prior = PayloadGeneration(generation=stamp, digest=first[0].digest)
+        input = PayloadInput(path=source, prior=Some(prior))
+        reused = store_result(prepare_payloads(root, [input]))?
+        assert reused[0].digest == first[0].digest
+        store_io_result(source.store_write_bytes(b"other bytes"))?
+        changed = store_result(prepare_payloads(root, [input]))?
+        assert changed[0].digest != first[0].digest
+        target = payload_path(root, changed[0].digest)
+        assert store_io_result(target.store_read_bytes())? == b"other bytes"
+    else:
+        return Err("test filesystem did not supply a source generation")
+    return Ok(None)
 
 
 def await_file(path: StorePath) -> Result[None, str]:

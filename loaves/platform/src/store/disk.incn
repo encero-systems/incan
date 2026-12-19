@@ -1,15 +1,18 @@
 """Disk placement for the shared segment-store engine."""
 
-from rust::std::fs import File, metadata, read_dir
+from rust::std::fs import File, OpenOptions, metadata, read_dir
+from rust::std::io import Read, Write
 from rust::std::path import Path as RustPath
+from rust::std::vec import Vec
 from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from std.primitives.fs import MappedFile, Path, exclusive, map_read, try_exclusive, shared
 from std.primitives.fs import open_read, read_chunk
 from loaf.durability import barrier, sync_ordered
 from loaf.store.path import StoreContextRef, StorePath, StorePathOps, directory_entry_bytes, store_context
 from loaf.store.segment_data import SegmentData
-from loaf.store.backing import StoreBacking, disk_generation
+from loaf.store.backing import CapturedPayload, StoreBacking, disk_generation, disk_observation
 
 
 pub def root(value: str) -> StorePath:
@@ -34,6 +37,7 @@ def _operations() -> StorePathOps:
         children=_children,
         length=_length,
         copy=_copy,
+        capture_payload=_capture_payload,
         set_readonly=_set_readonly,
         remove=_remove,
         remove_tree=_remove_tree,
@@ -137,6 +141,42 @@ def _copy(_context: StoreContextRef, source: str, target: str) -> Result[None, s
     """Copy one disk file to another disk path."""
     _ = _path(source).copy_to(_path(target))?
     return Ok(None)
+
+
+def _capture_payload(
+    _context: StoreContextRef, source: str, target: str, length: Option[int],
+) -> Result[CapturedPayload, str]:
+    """Write and hash the same stream from one opened file, within its admitted extent."""
+    mut input = File.open(source).map_err((error) => str(error))?
+    before = input.metadata().map_err((error) => str(error))?
+    if not before.is_file():
+        return Err("payload source is not a regular file")
+    mut remaining = int(before.len())
+    if let Some(expected) = length:
+        if remaining != expected:
+            return Err("payload source length does not match the admitted extent")
+    mut options = OpenOptions.new()
+    options.write(true).create_new(true)
+    mut output = options.open(target).map_err((error) => str(error))?
+    mut hasher = sha256.new()
+    loop:
+        mut chunk: Vec[u8] = Vec.new()
+        capacity = (min([65536, remaining]) + 1).saturating_resize[usize]()
+        chunk.resize(capacity, 0u8)
+        used = input.read(chunk.as_mut_slice()).map_err((error) => str(error))?
+        if int(used) > remaining:
+            return Err("payload source grew during capture")
+        if used == 0:
+            break
+        chunk.truncate(used)
+        output.write_all(chunk.as_slice()).map_err((error) => str(error))?
+        hasher.update(chunk)
+        remaining -= int(used)
+    after = input.metadata().map_err((error) => str(error))?
+    if remaining != 0 or disk_observation(before) != disk_observation(after):
+        return Err("payload source changed during capture")
+    output.set_permissions(after.permissions()).map_err((error) => str(error))?
+    return Ok(CapturedPayload(digest=hexlify(hasher.finalize_bytes()), generation=disk_generation(after)))
 
 
 def _set_readonly(_context: StoreContextRef, path: str, readonly: bool) -> Result[None, str]:

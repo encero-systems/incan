@@ -84,7 +84,7 @@ from loaf.store.manifest import (
 )
 pub from loaf.store.manifest import manifest_path
 from loaf.store.path import StorePath as Path
-from loaf.store.payloads import store_ordered_payloads
+from loaf.store.payloads import PayloadInput, store_ordered_payloads
 from loaf.store.pending import PendingWrites, ViewComparison, pending_writes
 from loaf.store.record_journal import RecordObservation, RecordObservations
 from loaf.store.repair import readmit_ordered_payload
@@ -910,7 +910,7 @@ pub class PublicationOrder:
         self.shared = Some(selected)
         return Ok(selected)
 
-    pub def install_payloads(self, sources: list[Path]) -> Result[list[str], StoreError]:
+    pub def install_payloads(self, sources: list[PayloadInput]) -> Result[list[str], StoreError]:
         """Store a batch protected by the same publication lock the collector takes before marking and sweeping."""
         if self.held is None:
             return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
