@@ -4,9 +4,10 @@ use crate::nominal::{NominalKind, NominalReference, binding_remap, capture_remap
 use crate::{CalleeKind, SourceSpan, SpanFile};
 
 use super::{
-    Callee, ExternalFunction, FormatOperation, FrameOperationRecipes, LexicalSite, OperandAccess, OperandSource,
-    OperationAddress, OperationEffect, OperationFrameOrigin, OperationFrameSelector, OperationOperand, OperationRecipe,
-    OperationResult, OperationRoute, PlanType, decode_operation_recipe_root, encode_operation_recipe_root,
+    BorrowedOperationFrame, Callee, ExternalFunction, FormatOperation, FrameOperationRecipes, FrameOperationTable,
+    LexicalSite, OperandAccess, OperandSource, OperationAddress, OperationEffect, OperationFrameOrigin,
+    OperationFrameSelector, OperationOperand, OperationRecipe, OperationResult, OperationRoute, PlanType,
+    decode_operation_recipe_root, encode_operation_recipe_root,
 };
 
 /// Put one format operation and its typed target behind an original statement and operand address.
@@ -17,36 +18,50 @@ fn frame(pending: usize, target: CalleeKind, external: Option<usize>) -> FrameOp
             source: 1,
             origin: OperationFrameOrigin::Callable(3),
         },
-        sites: vec![LexicalSite {
-            parent: None,
-            component: LexicalComponent::Statement(2),
-        }],
-        effects: vec![OperationEffect::Target {
-            callee: Callee {
-                kind: target,
-                span: SourceSpan {
-                    file: SpanFile::new("recipe.incn".into()),
-                    line: 3,
-                    column: 7,
+        table: FrameOperationTable {
+            sites: vec![LexicalSite {
+                parent: None,
+                component: LexicalComponent::Statement(2),
+            }]
+            .into(),
+            effects: vec![OperationEffect::Target {
+                callee: Callee {
+                    kind: target,
+                    span: SourceSpan {
+                        file: SpanFile::new("recipe.incn".into()),
+                        line: 3,
+                        column: 7,
+                    },
                 },
-            },
-            external,
-        }],
-        operations: vec![OperationRecipe {
-            address: OperationAddress {
-                site: SiteOrdinal(0),
-                input: OperationInput::FormatPart(1),
-            },
-            route: OperationRoute::Format(FormatOperation::Native(0)),
-            operands: vec![OperationOperand {
-                source: OperandSource::Local(0),
-                access: OperandAccess::Shared,
-                ty: None,
+                external,
             }],
-            result: OperationResult::Temporary(PlanType::String),
-            effects: vec![0],
-        }],
+            operations: vec![OperationRecipe {
+                address: OperationAddress {
+                    site: SiteOrdinal(0),
+                    input: OperationInput::FormatPart(1),
+                },
+                route: OperationRoute::Format(FormatOperation::Native(0)),
+                operands: vec![OperationOperand {
+                    source: OperandSource::Local(0),
+                    access: OperandAccess::Shared,
+                    ty: None,
+                }],
+                result: OperationResult::Temporary(PlanType::String),
+                effects: vec![0],
+            }],
+        },
     }
+}
+
+/// Borrow the original prepared tables as the transport writer does.
+fn frame_views(frames: &[FrameOperationRecipes]) -> Vec<BorrowedOperationFrame<'_>> {
+    frames
+        .iter()
+        .map(|frame| BorrowedOperationFrame {
+            selector: frame.selector,
+            table: &frame.table,
+        })
+        .collect()
 }
 
 /// Keep the exact bound alias and the selected frame order across independent typed roots.
@@ -70,7 +85,7 @@ fn operation_recipe_codec_keeps_bound_alias_and_empty_roots() -> Result<(), Stri
     let externals = [external];
     let empty = encode_operation_recipe_root(&[], &mut preserving_remap(), &externals)?;
     assert!(decode_operation_recipe_root(empty, &mut preserving_remap(), &externals)?.is_empty());
-    let encoded = encode_operation_recipe_root(&frames, &mut preserving_remap(), &externals)?;
+    let encoded = encode_operation_recipe_root(&frame_views(&frames), &mut preserving_remap(), &externals)?;
     assert!(decode_operation_recipe_root(encoded, &mut preserving_remap(), &externals)? == frames);
     Ok(())
 }
@@ -81,7 +96,7 @@ fn operation_recipe_codec_binds_nominals_and_checks_effect_references() -> Resul
     let original = PlanType::Model(7, "Original".into());
     let mut frames = [frame(2, CalleeKind::FormatValue(original, true), None)];
     let mut capture = capture_remap();
-    let encoded = encode_operation_recipe_root(&frames, &mut capture, &[])?;
+    let encoded = encode_operation_recipe_root(&frame_views(&frames), &mut capture, &[])?;
     assert_eq!(capture.references.len(), 1);
     let mut binding = binding_remap(vec![NominalReference {
         kind: NominalKind::Model,
@@ -92,13 +107,13 @@ fn operation_recipe_codec_binds_nominals_and_checks_effect_references() -> Resul
         .try_into()
         .map_err(|_| "native operation codec changed the frame count")?;
     assert!(matches!(
-        &restored.effects[..],
+        &restored.table.effects[..],
         [OperationEffect::Target { callee: Callee { kind: CalleeKind::FormatValue(PlanType::Model(9, name), true), .. }, external: None }]
             if name == "Rebound"
     ));
 
-    frames[0].operations[0].effects[0] = 4;
-    let malformed = encode_operation_recipe_root(&frames, &mut preserving_remap(), &[])?;
+    frames[0].table.operations[0].effects[0] = 4;
+    let malformed = encode_operation_recipe_root(&frame_views(&frames), &mut preserving_remap(), &[])?;
     assert!(matches!(
         decode_operation_recipe_root(malformed, &mut preserving_remap(), &[]),
         Err(why) if why.contains("absent effect")

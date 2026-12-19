@@ -186,6 +186,7 @@ mod nominal_instances;
 mod nominal_records;
 mod numerics;
 mod operand_borrows;
+mod operation_recipes;
 mod operators;
 mod option_tests;
 mod optional_text_equality;

@@ -1,6 +1,7 @@
 //! Closed native operation instructions owned by a prepared frame.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use internal_models_native::namespace_operation_sites::{LexicalSite, OperationAddress, validate_lexical_sites};
 
@@ -15,7 +16,7 @@ use super::wire_schema::OPERATION_RECIPE_SCHEMA;
 
 /// Encode one bounded root of frame tables in pending order, using the declarations' pre-fold placement.
 pub fn encode_operation_recipe_root(
-    frames: &[FrameOperationRecipes],
+    frames: &[BorrowedOperationFrame<'_>],
     remap: &mut NominalRemap,
     externals: &[ExternalFunction],
 ) -> Result<Vec<u8>, String> {
@@ -83,13 +84,28 @@ pub enum OperationFrameOrigin {
     ClosedInstance(usize),
 }
 
-/// One prepared frame's operation table and the effects shared by its declaration and execution.
+/// An admitted frame's exact roster position and closed operation table.
 #[derive(PartialEq)]
 pub struct FrameOperationRecipes {
     /// Exact pre-fold owner and selected checked frame.
     pub selector: OperationFrameSelector,
+    /// Closed operations associated with that owner.
+    pub table: FrameOperationTable,
+}
+
+/// A root writer borrows the prepared table beside the selector given by its pending roster.
+pub struct BorrowedOperationFrame<'a> {
+    /// Exact pre-fold owner and selected checked frame.
+    pub selector: OperationFrameSelector,
+    /// Table retained by the declaration that supplies the owner.
+    pub table: &'a FrameOperationTable,
+}
+
+/// Effects and operations shared by a frame's declaration and execution before placement.
+#[derive(Default, PartialEq)]
+pub struct FrameOperationTable {
     /// Parent-before-child lexical prefixes, local to this frame.
-    pub sites: Vec<LexicalSite>,
+    pub sites: Arc<[LexicalSite]>,
     /// Ordered effects emitted from the frame's own declarations and closed instances.
     pub effects: Vec<OperationEffect>,
     /// Operations in checked declaration order.
@@ -287,7 +303,7 @@ pub enum OperationResult {
     Temporary(PlanType),
 }
 
-impl FrameOperationRecipes {
+impl FrameOperationTable {
     /// Check addresses, reference kinds and prior-result order before the executable provider sees this frame.
     pub(super) fn validate(&self) -> Result<(), String> {
         validate_lexical_sites(&self.sites)?;
@@ -322,7 +338,7 @@ impl OperationRoute {
         let target = |position| matches!(effects.get(position), Some(OperationEffect::Target { .. }));
         let helper = |position| matches!(effects.get(position), Some(OperationEffect::Helper { .. }));
         let valid = match self {
-            Self::Race(race) => target(race.constructor) && race.callbacks.into_iter().all(helper),
+            Self::Race(race) => helper(race.constructor) && race.callbacks.into_iter().all(helper),
             Self::Compare(comparison) => match comparison.instruction {
                 ComparisonInstruction::Inline => true,
                 ComparisonInstruction::Native(effect) | ComparisonInstruction::Guarded { effect, .. } => target(effect),

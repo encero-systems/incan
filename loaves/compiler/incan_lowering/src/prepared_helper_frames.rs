@@ -52,6 +52,17 @@ impl LiftedProducts {
         if helpers.is_empty() {
             return Ok(());
         }
+        let helper_start = pending.len();
+        if let Some(table) = pending
+            .get_mut(owner)
+            .ok_or("native helpers have no declared owner")?
+            .declaration
+            .as_mut()
+            .and_then(OrdinaryRecipe::recipe_frame_mut)
+            .and_then(|frame| frame.operation_table.as_mut())
+        {
+            crate::operation_recipes::offset_helpers(table, helper_start);
+        }
         let group = self.groups.entry(owner).or_default();
         for declaration in helpers {
             let name: Arc<str> = Arc::from(declaration.signature().name);

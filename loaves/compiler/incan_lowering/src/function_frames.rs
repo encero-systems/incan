@@ -83,6 +83,9 @@ pub(crate) struct FrameDeclaration {
     rust_items: Vec<String>,
     required_callables: Vec<crate::frame_method_arguments::CheckedCallableRequest>,
     helpers: Vec<LiftedDeclaration>,
+    /// Native selections closed before this declaration's executable lease is opened.
+    #[serde(skip)]
+    pub(crate) operation_table: Option<incan_mir_plan_native::operation_recipe::FrameOperationTable>,
 }
 
 /// The generator's checked native symbol and hidden yield input, shared by frame storage and the native signature.
@@ -572,6 +575,7 @@ pub(crate) fn prepare_frame_declaration(
         rust_items: Vec::new(),
         required_callables: Vec::new(),
         helpers: Vec::new(),
+        operation_table: None,
     })
 }
 
@@ -630,6 +634,7 @@ pub(crate) fn lower_frame_body(
         rust_items: _,
         required_callables: _,
         helpers: _,
+        operation_table,
     } = declaration;
     // ---- Executable locals and blocks ----
     record_lowering(program.observe_work, body, &selected_name, type_arguments, file);
@@ -648,6 +653,7 @@ pub(crate) fn lower_frame_body(
         text_loops,
     };
     let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, start)?;
+    builder.operation_table = operation_table.map(Arc::new);
     builder.forwarded_callable_defaults = callable_defaults
         .iter()
         .map(|authority| (body.params[authority.slot].local, authority.source.clone()))
@@ -944,6 +950,7 @@ fn body_builder(
         name: start.selected_name,
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
+        operation_table: None,
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,

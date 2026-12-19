@@ -17,9 +17,10 @@ use super::body::{restore_type, restore_types, store_type};
 use super::function::{restore_target, store_binding, store_target};
 use super::layout::{read_source_span, wire_source_span};
 use super::operation_recipe::{
-    CallOperation, CollectionOperation, ComparisonInstruction, ComparisonOperation, FormatOperation,
-    FrameOperationRecipes, OperandAccess, OperandSource, OperationEffect, OperationFrameOrigin, OperationFrameSelector,
-    OperationOperand, OperationRecipe, OperationRefusal, OperationResult, OperationRoute, RaceOperation,
+    BorrowedOperationFrame, CallOperation, CollectionOperation, ComparisonInstruction, ComparisonOperation,
+    FormatOperation, FrameOperationRecipes, FrameOperationTable, OperandAccess, OperandSource, OperationEffect,
+    OperationFrameOrigin, OperationFrameSelector, OperationOperand, OperationRecipe, OperationRefusal, OperationResult,
+    OperationRoute, RaceOperation,
 };
 use super::wire_body_records::{read_stored_type, wire_stored_type};
 use super::wire_function_records::{StoredTarget, read_stored_target, wire_stored_target};
@@ -50,7 +51,7 @@ impl RecipePlacement<'_> {
     }
 
     /// Emit one root entry with its original pending position and all its lexical positions.
-    pub(super) fn write_frame(&mut self, frame: &FrameOperationRecipes) -> Result<Wire, String> {
+    pub(super) fn write_frame(&mut self, frame: &BorrowedOperationFrame<'_>) -> Result<Wire, String> {
         let OperationFrameSelector {
             pending,
             source,
@@ -61,11 +62,14 @@ impl RecipePlacement<'_> {
                 b"owner_",
                 Wire::Tuple(vec![ordinal(pending), ordinal(source), write_origin(origin)]),
             ),
-            required(b"sites_", list(&frame.sites, write_site)?),
-            required(b"effect", list(&frame.effects, |effect| self.write_effect(effect))?),
+            required(b"sites_", list(&frame.table.sites, write_site)?),
+            required(
+                b"effect",
+                list(&frame.table.effects, |effect| self.write_effect(effect))?,
+            ),
             required(
                 b"ops___",
-                list(&frame.operations, |operation| self.write_operation(operation))?,
+                list(&frame.table.operations, |operation| self.write_operation(operation))?,
             ),
         ]))
     }
@@ -84,11 +88,13 @@ impl RecipePlacement<'_> {
                 source: read_ordinal(source)?,
                 origin: read_origin(origin)?,
             },
-            sites: read_list(&sites.value, read_site)?,
-            effects: read_list(&effects.value, |effect| self.read_effect(effect))?,
-            operations: read_list(&operations.value, |operation| self.read_operation(operation))?,
+            table: FrameOperationTable {
+                sites: read_list(&sites.value, read_site)?.into(),
+                effects: read_list(&effects.value, |effect| self.read_effect(effect))?,
+                operations: read_list(&operations.value, |operation| self.read_operation(operation))?,
+            },
         };
-        frame.validate()?;
+        frame.table.validate()?;
         Ok(frame)
     }
 

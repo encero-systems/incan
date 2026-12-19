@@ -1,0 +1,252 @@
+//! Close frame-local operation instructions while their declaration inputs are selected.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use incan_mir_plan_native::operation_recipe::{
+    FrameOperationTable, OperandAccess, OperandSource, OperationEffect, OperationOperand, OperationRecipe,
+    OperationResult, OperationRoute, RaceOperation,
+};
+use internal_models_native::namespace_nominal_records::CheckedRace;
+use internal_models_native::namespace_operation_sites::{
+    CheckedOperationSites, LexicalComponent, OperationAddress, OperationFactKind, OperationInput, OperationSiteBuilder,
+    SiteOrdinal,
+};
+
+/// One frame's closure work. Retained projection lends its immutable lexical directory to the result.
+#[derive(Default)]
+pub(crate) struct OperationClosure {
+    authored: OperationSiteBuilder,
+    retained: Option<RetainedSites>,
+    table: FrameOperationTable,
+}
+
+/// Index the already admitted fact positions without reopening the checked executable.
+struct RetainedSites {
+    collections: BTreeMap<usize, OperationAddress>,
+    race_arms: BTreeMap<(SiteOrdinal, usize), SiteOrdinal>,
+}
+
+impl OperationClosure {
+    /// Bind the retained checked directory once before closing any positioned declaration inputs.
+    pub(crate) fn retain(&mut self, sites: &CheckedOperationSites) {
+        let collections = sites
+            .operations
+            .iter()
+            .flat_map(|operation| {
+                operation
+                    .facts
+                    .iter()
+                    .filter(|fact| fact.kind == OperationFactKind::Collection)
+                    .map(|fact| (fact.position, operation.address))
+            })
+            .collect();
+        let race_arms = sites
+            .sites
+            .iter()
+            .enumerate()
+            .filter_map(|(position, site)| match (site.parent, site.component) {
+                (Some(parent), LexicalComponent::RaceArm(arm)) => Some(((parent, arm), SiteOrdinal(position))),
+                _ => None,
+            })
+            .collect();
+        self.table.sites = Arc::clone(&sites.sites);
+        self.retained = Some(RetainedSites { collections, race_arms });
+    }
+
+    /// Close one race from its checked moves and its just-declared pair of callbacks and constructor.
+    pub(crate) fn race(
+        &mut self,
+        fact: Option<usize>,
+        race: &CheckedRace,
+        result: usize,
+        first_helper: usize,
+    ) -> Result<(), String> {
+        let Some((address, arms)) = self.race_sites(fact, race)? else {
+            return Ok(());
+        };
+        let first = self.table.effects.len();
+        let callbacks = [first, first + 1];
+        let constructor = first + 2;
+        self.table.effects.extend([
+            OperationEffect::Helper {
+                position: first_helper,
+                evaluator: Some(arms[0]),
+            },
+            OperationEffect::Helper {
+                position: first_helper + 1,
+                evaluator: Some(arms[1]),
+            },
+            OperationEffect::Helper {
+                position: first_helper + 2,
+                evaluator: None,
+            },
+        ]);
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Race(RaceOperation {
+                bindings: race.arms.each_ref().map(|arm| arm.binding),
+                callbacks,
+                constructor,
+            }),
+            operands: race
+                .arms
+                .iter()
+                .map(|arm| OperationOperand {
+                    source: OperandSource::Local(arm.future),
+                    access: OperandAccess::Move,
+                    ty: None,
+                })
+                .collect(),
+            result: OperationResult::Local(result),
+            effects: vec![callbacks[0], callbacks[1], constructor],
+        });
+        Ok(())
+    }
+
+    /// Borrow retained positions or intern the same checked branch vocabulary for direct source.
+    fn race_sites(
+        &mut self,
+        fact: Option<usize>,
+        race: &CheckedRace,
+    ) -> Result<Option<(OperationAddress, [SiteOrdinal; 2])>, String> {
+        if let Some(fact) = fact {
+            let Some(retained) = &self.retained else {
+                return Ok(None);
+            };
+            let address = *retained
+                .collections
+                .get(&fact)
+                .ok_or("checked race has no operation site")?;
+            let arm = |position| {
+                retained
+                    .race_arms
+                    .get(&(address.site, position))
+                    .copied()
+                    .ok_or("checked race has no evaluator site")
+            };
+            return Ok(Some((address, [arm(0)?, arm(1)?])));
+        }
+        let site = self.authored.statement(&race.branches, race.statement);
+        let arms = [0, 1].map(|arm| self.authored.intern(Some(site), LexicalComponent::RaceArm(arm)));
+        Ok(Some((
+            OperationAddress {
+                site,
+                input: OperationInput::Primary,
+            },
+            arms,
+        )))
+    }
+
+    /// Move the closed table to the declaration and account for any generated helpers it already owned.
+    pub(crate) fn finish(mut self, preceding_helpers: usize) -> FrameOperationTable {
+        if self.table.operations.is_empty() {
+            self.table.sites = Arc::default();
+        } else if self.retained.is_none() {
+            self.table.sites = self.authored.finish().into();
+        }
+        offset_helpers(&mut self.table, preceding_helpers);
+        self.table
+    }
+}
+
+/// Rebase helper references on the placed roster without copying any helper declaration or ABI.
+pub(crate) fn offset_helpers(table: &mut FrameOperationTable, offset: usize) {
+    for effect in &mut table.effects {
+        if let OperationEffect::Helper { position, .. } = effect {
+            *position += offset;
+        }
+    }
+}
+
+/// Apply ordered declaration insertions before the frame's helpers are placed in the unit roster.
+pub(crate) fn insert_helpers(table: &mut FrameOperationTable, inserts: impl Iterator<Item = (usize, usize)>) {
+    let mut inserts = inserts.peekable();
+    let mut offset = 0;
+    for effect in &mut table.effects {
+        if let OperationEffect::Helper { position, .. } = effect {
+            while let Some((_, count)) = inserts.next_if(|(at, _)| *at <= *position) {
+                offset += count;
+            }
+            *position += offset;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OperationClosure, insert_helpers, offset_helpers};
+    use incan_mir_plan_native::operation_recipe::OperationEffect;
+    use internal_models_native::namespace_nominal_records::{
+        CheckedRace, CheckedRaceArm, ClosureBranch, ClosureRegion,
+    };
+    use internal_models_native::namespace_operation_sites::{
+        CheckedOperation, CheckedOperationSites, LexicalComponent, OperationAddress, OperationFact, OperationFactKind,
+        OperationInput, OperationSiteBuilder,
+    };
+    use std::sync::Arc;
+
+    /// Direct and positioned declaration closure agree on the same local moves, evaluator sites, and placed helpers.
+    #[test]
+    fn race_recipe_reuses_the_checked_directory_and_placed_helpers() -> Result<(), String> {
+        let race = CheckedRace {
+            arms: [
+                CheckedRaceArm { future: 0, binding: 2 },
+                CheckedRaceArm { future: 1, binding: 3 },
+            ],
+            statement: 6,
+            branches: vec![ClosureBranch {
+                statement: 4,
+                region: ClosureRegion::Match { arm: 2, body: true },
+            }],
+        };
+        let mut sites = OperationSiteBuilder::default();
+        let site = sites.statement(&race.branches, race.statement);
+        for arm in 0..2 {
+            sites.intern(Some(site), LexicalComponent::RaceArm(arm));
+        }
+        let sites = CheckedOperationSites {
+            sites: sites.finish().into(),
+            operations: vec![CheckedOperation {
+                address: OperationAddress {
+                    site,
+                    input: OperationInput::Primary,
+                },
+                facts: vec![OperationFact {
+                    kind: OperationFactKind::Collection,
+                    position: 4,
+                }],
+            }],
+        };
+
+        let mut authored = OperationClosure::default();
+        authored.race(None, &race, 5, 2)?;
+        let mut retained = OperationClosure::default();
+        retained.retain(&sites);
+        retained.race(Some(4), &race, 5, 2)?;
+        let mut retained = retained.finish(1);
+        assert!(Arc::ptr_eq(&retained.sites, &sites.sites));
+        assert!(retained == authored.finish(1));
+
+        insert_helpers(&mut retained, [(2, 1), (4, 2), (7, 9)].into_iter());
+        offset_helpers(&mut retained, 10);
+        assert!(matches!(
+            retained.effects.as_slice(),
+            [
+                OperationEffect::Helper {
+                    position: 14,
+                    evaluator: Some(_)
+                },
+                OperationEffect::Helper {
+                    position: 17,
+                    evaluator: Some(_)
+                },
+                OperationEffect::Helper {
+                    position: 18,
+                    evaluator: None
+                },
+            ]
+        ));
+        Ok(())
+    }
+}

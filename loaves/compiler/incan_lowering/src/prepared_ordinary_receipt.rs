@@ -91,7 +91,7 @@ impl OrdinaryRecipe {
     }
 
     /// Rejoin only the position table that belongs to this prepared frame.
-    fn recipe_frame_mut(&mut self) -> Option<&mut FrameDeclaration> {
+    pub(super) fn recipe_frame_mut(&mut self) -> Option<&mut FrameDeclaration> {
         match self {
             Self::Checked(_, Ok(frame)) => Some(frame),
             Self::Instance(instance) => Some(&mut instance.declaration),

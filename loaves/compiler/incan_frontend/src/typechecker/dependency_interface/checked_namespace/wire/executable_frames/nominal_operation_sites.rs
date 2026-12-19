@@ -15,7 +15,7 @@ impl Project for CheckedOperationSites {
     /// Keep a prefix once per frame and reference existing demand payloads from each operation.
     fn project(&self) -> Cell {
         Cell::Record(vec![
-            (SITES, self.sites.project()),
+            (SITES, LexicalSite::project_list(&self.sites)),
             (OPERATIONS, self.operations.project()),
         ])
     }
@@ -27,7 +27,7 @@ impl Project for CheckedOperationSites {
         };
         let [sites, operations] = read_fields(fields, [SITES, OPERATIONS])?;
         Ok(Self {
-            sites: LexicalSite::restore_list(sites)?,
+            sites: LexicalSite::restore_list(sites)?.into(),
             operations: CheckedOperation::restore_list(operations)?,
         })
     }

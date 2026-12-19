@@ -56,6 +56,7 @@ struct FrameDependencies<'a> {
     rust_items: Vec<String>,
     required_callables: Vec<crate::frame_method_arguments::CheckedCallableRequest>,
     guarded_helpers: Vec<LiftedDeclaration>,
+    operations: crate::operation_recipes::OperationClosure,
     stored_items: StoredItemUses,
     authored_callables: closure_frames::Projection,
     active_defaults: Vec<(incan_semantics_core::CompilerNodeId, usize)>,
@@ -107,6 +108,9 @@ impl FrameSelection<'_> {
             .map_err(|why| format!("{why} while declaring native inputs for {}", self.body.name))?;
         let deferred_calls = native.deferred_calls.unwrap_or_default();
         let method_helper_start = declaration.helpers.len();
+        if demands.is_none_or(|facts| facts.operation_sites.is_some()) {
+            declaration.operation_table = Some(native.operations.finish(method_helper_start));
+        }
         let sort_externals = native.defer_external_sort.then_some(native.externals.len());
         declaration.native_effects = native.calls;
         declaration.rust_items = native.rust_items;
@@ -402,6 +406,9 @@ impl FrameSelection<'_> {
         native_owner: &str,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
+        if let Some(sites) = &facts.operation_sites {
+            dependencies.operations.retain(sites);
+        }
         for item in &facts.rust_items {
             if !dependencies.rust_items.contains(item) {
                 dependencies.rust_items.push(item.clone());
@@ -473,7 +480,7 @@ impl FrameSelection<'_> {
     ) -> Result<(), String> {
         let mut runtime = facts.runtime_calls.iter();
         let mut native = facts.native_calls.iter().enumerate();
-        let mut list = facts.collection_calls.iter();
+        let mut list = facts.collection_calls.iter().enumerate();
         let mut clones = facts.owned_clones.iter();
         let mut writes = facts.static_writes.iter();
         let mut reads = facts.static_collections.iter();
@@ -515,9 +522,9 @@ impl FrameSelection<'_> {
                     )?;
                 }
                 ExternalUseOrder::Collection => {
-                    let call = list.next().ok_or(mismatch)?;
+                    let (position, call) = list.next().ok_or(mismatch)?;
                     self.declare_collection_input(
-                        call,
+                        (call, Some(position)),
                         &facts.storage.pairs,
                         intrinsics,
                         native_owner,

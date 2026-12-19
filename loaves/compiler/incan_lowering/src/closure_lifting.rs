@@ -741,6 +741,7 @@ pub fn lifted_frame<'a>(
         name: name.to_owned(),
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
+        operation_table: None,
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,

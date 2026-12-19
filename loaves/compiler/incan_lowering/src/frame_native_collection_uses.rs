@@ -12,7 +12,7 @@ impl FrameSelection<'_> {
     /// Declare each selected collection operation and any lifted helper the checked source requires.
     pub(super) fn declare_collection_input(
         &self,
-        call: &CollectionCallFacts,
+        (call, position): (&CollectionCallFacts, Option<usize>),
         pairs: &[i64],
         intrinsics: &[EnumDeclaration],
         native_owner: &str,
@@ -59,7 +59,7 @@ impl FrameSelection<'_> {
             }
             CollectionCallKind::Race(race) => {
                 return self.declare_race_input(
-                    race,
+                    (race, position),
                     call.local,
                     intrinsics,
                     native_owner,
@@ -137,7 +137,10 @@ impl FrameSelection<'_> {
     /// Close both declared race callbacks and their independent checked effects in source order.
     fn declare_race_input(
         &self,
-        race: &internal_models_native::namespace_nominal_records::CheckedRace,
+        (race, position): (
+            &internal_models_native::namespace_nominal_records::CheckedRace,
+            Option<usize>,
+        ),
         result: usize,
         intrinsics: &[EnumDeclaration],
         native_owner: &str,
@@ -176,6 +179,9 @@ impl FrameSelection<'_> {
                 evaluator.retain_effects(scope.calls, scope.rust_items);
             }
         }
+        dependencies
+            .operations
+            .race(position, race, result, dependencies.guarded_helpers.len())?;
         dependencies.guarded_helpers.extend(helpers);
         Ok(())
     }

@@ -12,8 +12,8 @@ use internal_models_native::namespace_nominal_records::{
     RuntimeCallFacts, StaticCollectionOperation,
 };
 use internal_models_native::namespace_operation_sites::{
-    CheckedOperation, CheckedOperationSites, OperationAddress, OperationFact, OperationFactKind, OperationInput,
-    OperationSiteBuilder,
+    CheckedOperation, CheckedOperationSites, LexicalComponent, OperationAddress, OperationFact, OperationFactKind,
+    OperationInput, OperationSiteBuilder,
 };
 
 use super::frame_walk::{ReachedStatement, StatementSelection};
@@ -269,6 +269,24 @@ impl DemandProjection {
         });
     }
 
+    /// Reserve each race arm's own child prefix before closure computes its callback ABI.
+    fn record_race(&mut self, reached: ReachedStatement<'_>, position: usize) {
+        let site = self.sites.statement(reached.branches, reached.position);
+        for arm in 0..2 {
+            self.sites.intern(Some(site), LexicalComponent::RaceArm(arm));
+        }
+        self.operations.push(CheckedOperation {
+            address: OperationAddress {
+                site,
+                input: OperationInput::Primary,
+            },
+            facts: vec![OperationFact {
+                kind: OperationFactKind::Collection,
+                position,
+            }],
+        });
+    }
+
     /// Record the merge order of linkage and native effects across source operands.
     fn ordered(&mut self, order: ExternalUseOrder, start: usize) {
         self.nonlexical |= self.last_external.is_some_and(|last| last > start);
@@ -301,12 +319,7 @@ impl DemandProjection {
                 if matches!(&call.kind, CollectionCallKind::Race(_))
                     && let Some(site) = site
                 {
-                    self.record_operation(
-                        site,
-                        OperationInput::Primary,
-                        OperationFactKind::Collection,
-                        self.facts.collection_calls.len(),
-                    );
+                    self.record_race(site, self.facts.collection_calls.len());
                 }
                 self.facts.collection_calls.push(call);
                 self.ordered(ExternalUseOrder::Collection, start);
@@ -381,12 +394,10 @@ impl DemandProjection {
     /// Keep a merge row only when source offsets and declaration families cannot recover the order.
     fn finish(mut self) -> FrameDemandFacts {
         let facts = &mut self.facts;
-        if !self.operations.is_empty() {
-            facts.operation_sites = Some(CheckedOperationSites {
-                sites: self.sites.finish(),
-                operations: self.operations,
-            });
-        }
+        facts.operation_sites = Some(CheckedOperationSites {
+            sites: self.sites.finish().into(),
+            operations: self.operations,
+        });
         if facts.collection_calls.is_empty()
             && facts.owned_clones.is_empty()
             && facts.static_writes.is_empty()

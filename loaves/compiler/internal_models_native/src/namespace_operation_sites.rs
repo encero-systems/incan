@@ -1,6 +1,7 @@
 //! Structural addresses shared by checked operation facts and closed native recipes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use internal_models_bindings::Description;
 
@@ -181,7 +182,7 @@ pub struct CheckedOperation {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CheckedOperationSites {
     /// Lexical prefixes in parent-before-child order, with children shared by all their references.
-    pub sites: Vec<LexicalSite>,
+    pub sites: Arc<[LexicalSite]>,
     /// Each governed operation occurs once in checked declaration order.
     pub operations: Vec<CheckedOperation>,
 }

@@ -49,7 +49,7 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
         }],
     };
     frame.demands.operation_sites = Some(CheckedOperationSites {
-        sites: prefixes.finish(),
+        sites: prefixes.finish().into(),
         operations: vec![operation(1), operation(4)],
     });
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
@@ -87,7 +87,8 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
         .as_mut()
         .ok_or("missing operation sites")?;
     sites.operations[1].facts[0].position = 0;
-    sites.sites[0].parent = Some(SiteOrdinal(0));
+    std::sync::Arc::get_mut(&mut sites.sites).ok_or("test still shares the lexical directory")?[0].parent =
+        Some(SiteOrdinal(0));
     let malformed = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(
         matches!(decode_nominal_frames(&malformed), Err(why) if why.contains("invalid or duplicate checked lexical prefix"))
