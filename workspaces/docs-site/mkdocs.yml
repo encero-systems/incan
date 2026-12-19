@@ -228,6 +228,10 @@ nav:
               - std.traits.*: language/reference/stdlib/traits.md
               - std.testing: language/reference/stdlib/testing.md
               - std.math: language/reference/stdlib/math.md
+              - std.web: language/reference/stdlib/web.md
+              - std.serde: language/reference/stdlib/serde.md
+              - std.mcp: language/reference/stdlib/mcp.md
+              - std.data: language/reference/stdlib/data.md
           - Stdlib traits:
               - Overview: language/reference/stdlib_traits/index.md
               - Collection protocols: language/reference/stdlib_traits/collection_protocols.md
