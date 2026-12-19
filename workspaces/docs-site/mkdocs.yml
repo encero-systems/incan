@@ -185,6 +185,7 @@ nav:
           - Glossary: language/reference/glossary.md
           - File I/O reference (Path/File APIs): language/reference/file_io.md
           - Imports and modules: language/reference/imports_and_modules.md
+          - Constants: language/reference/const_declarations.md
           - Static storage: language/reference/static_storage.md
           - Frozen collections: language/reference/frozen_collections.md
           - Numeric semantics: language/reference/numeric_semantics.md
