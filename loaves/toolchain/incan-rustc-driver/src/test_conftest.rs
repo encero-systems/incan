@@ -120,22 +120,23 @@ impl Conftest {
     }
 }
 
-/// A chain's text to append to a test file, and the shared fixtures it keeps, nearest conftest first.
+/// A chain's text to append to a test file, and indexes of the shared fixtures it keeps, nearest conftest first.
+/// The indexes let the draft retain the original conftests without copying their fixture metadata.
 ///
 /// 1. A fixture the test file or a nearer conftest declares shadows a farther one's: the farther one is blanked.
 /// 2. An import whose every name is already imported, by the test file or a nearer conftest, and a conftest's module
 ///    docstring are blanked.
 /// 3. Every other line is kept, so a shared fixture still sees its own conftest's imports and helpers.
-pub(crate) fn appended<'a>(
-    chain: &'a [Arc<Conftest>],
+pub(crate) fn appended(
+    chain: &[Arc<Conftest>],
     own_fixtures: &[FixtureInfo],
     own_imports: HashSet<String>,
-) -> (String, Vec<&'a FixtureInfo>) {
+) -> (String, Vec<(usize, usize)>) {
     let mut declared: HashSet<String> = own_fixtures.iter().map(|fixture| fixture.name.clone()).collect();
     let mut imported = own_imports;
     let mut text = String::new();
     let mut kept = Vec::new();
-    for conftest in chain {
+    for (layer, conftest) in chain.iter().enumerate() {
         let source = &conftest.authored.text;
         let program = &conftest.authored.program;
         let mut regions = Vec::new();
@@ -165,9 +166,9 @@ pub(crate) fn appended<'a>(
                 _ => {}
             }
         }
-        for fixture in &conftest.discovery.fixtures {
+        for (index, fixture) in conftest.discovery.fixtures.iter().enumerate() {
             if declared.insert(fixture.name.clone()) {
-                kept.push(fixture);
+                kept.push((layer, index));
             }
         }
         // 3. The rest of the conftest, after the file and any nearer conftest.
@@ -180,10 +181,11 @@ pub(crate) fn appended<'a>(
 #[cfg(test)]
 mod tests {
     use super::{Arc, CollectionEvalContext, CompilationSession, ConftestCensus};
+    use crate::test_unit::TestDraft;
     use incan_driver::unit::{UNIT_DESCRIPTION_SCHEMA, UnitDescription};
     use std::fs;
 
-    /// Two test files in the same unit share the original conftest despite a later edit to that file.
+    /// One draft keeps its test and conftest observations while later reads see their edits.
     #[test]
     fn test_conftest_census_pins_one_observation_per_unit() -> Result<(), Box<dyn std::error::Error>> {
         let project = tempfile::tempdir()?;
@@ -193,6 +195,7 @@ mod tests {
         fs::write(&file, "def helper() -> int:\n    return 7\n")?;
         let first = tests.join("test_first.incn");
         let second = tests.join("test_second.incn");
+        fs::write(&first, "def test_first() -> None:\n    pass\n")?;
         let unit: UnitDescription = serde_json::from_value(serde_json::json!({
             "schema": UNIT_DESCRIPTION_SCHEMA,
             "source": first,
@@ -215,13 +218,20 @@ mod tests {
         let context = CollectionEvalContext::default();
         let mut census = ConftestCensus::default();
         let original = census.chain(&first, &context, &session)?;
+        let draft = TestDraft::parse([&first], &session)?;
         fs::write(&file, "def helper(")?;
+        fs::write(&first, "def test_first(")?;
         let retained = census.chain(&second, &context, &session)?;
         let ([original], [retained]) = (original.as_slice(), retained.as_slice()) else {
             return Err("the test files must share one conftest".into());
         };
         assert!(Arc::ptr_eq(original, retained));
         assert!(ConftestCensus::default().chain(&second, &context, &session).is_err());
+        let staged = draft.stage(project.path())?;
+        let [test] = staged.tests.as_slice() else {
+            return Err("the staged draft must retain the original test".into());
+        };
+        assert_eq!(test.name, "test_first");
         Ok(())
     }
 }

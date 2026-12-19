@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::test_batch::{BatchPlace, SessionFixture};
 use crate::test_conftest::{Conftest, ConftestCensus};
 use incan_driver::session::CompilationSession;
-use incan_driver::testing::discovery::{CollectionEvalContext, discover_tests_and_fixtures_with_context};
-use incan_driver::testing::types::TestMarker;
+use incan_driver::testing::discovery::{CollectionEvalContext, discover_tests_in_program};
+use incan_driver::testing::types::{DiscoveryResult, TestMarker};
 use incan_driver::unit::{UnitDescription, UnitKind};
 use rustc_ast as ast;
 use rustc_span::Span;
@@ -50,103 +50,151 @@ pub(crate) struct CollectedUnit {
     pub(crate) sources: Vec<(PathBuf, String)>,
 }
 
-/// Collect a test unit using the session's vocabulary and active features; unsupported harness contracts refuse by
-/// name. An async test is collected like any other: the lowering registers a synchronous function that runs its
-/// coroutine to completion on the canonical executor. A test that takes fixtures or `@parametrize` arguments runs as
-/// one generated entry per case (`crate::test_cases`); the `conftest.incn` files from a test file's directory up to
-/// `tests/` share their fixtures with it (`crate::test_conftest`). A unit with a test batch collects each of its
-/// modules in run order (`crate::test_batch`).
+/// Collect and stage a test unit that already names its partition. Non-test units have no harness products.
 pub(crate) fn collect(unit: &UnitDescription, session: &CompilationSession) -> Result<CollectedUnit, String> {
-    let mut unit_collected = CollectedUnit {
-        tests: Vec::new(),
-        sources: Vec::new(),
-    };
     if unit.kind != UnitKind::Test {
-        return Ok(unit_collected);
-    }
-    let context = CollectionEvalContext::new(unit.active_features.clone());
-    let files = std::iter::once(&unit.source)
-        .chain(unit.test_batch.iter())
-        .map(|file| {
-            file.canonicalize()
-                .map_err(|error| format!("cannot resolve test module {}: {error}", file.display()))
-        })
-        .collect::<Result<Vec<PathBuf>, String>>()?;
-    let batched = files.len() > 1;
-    let mut census = ConftestCensus::default();
-    let chains = files
-        .iter()
-        .map(|file| census.chain(file, &context, session))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut indexed = HashMap::new();
-    if batched {
-        for conftest in chains.iter().flatten() {
-            indexed
-                .entry(conftest.path.as_path())
-                .or_insert_with(|| conftest.as_ref());
-        }
-    }
-    let frame = batched.then(|| crate::test_batch::frame(&files, indexed.keys().copied()));
-    let mut hosted = HashMap::<SessionFixture, usize>::new();
-    for (position, (file, conftests)) in files.iter().zip(&chains).enumerate() {
-        let place = frame.as_deref().map(|frame| BatchPlace {
-            position,
-            files: &files,
-            frame,
+        return Ok(CollectedUnit {
+            tests: Vec::new(),
+            sources: Vec::new(),
         });
-        let module = collect_module(file, conftests, place, &context, session)?;
-        if batched && module.source.is_none() {
-            return Err(format!("test batch module {} has no file group", file.display()));
-        }
-        unit_collected.tests.extend(module.tests);
-        unit_collected
-            .sources
-            .extend(module.source.map(|text| (file.clone(), text)));
-        for fixture in module.sessions {
-            let position = hosted.len();
-            hosted.entry(fixture).or_insert(position);
-        }
     }
-    if batched {
-        let mut ordered: Vec<_> = hosted.into_iter().collect();
-        ordered.sort_unstable_by_key(|(_, position)| *position);
-        let hosted: Vec<_> = ordered.into_iter().map(|(fixture, _)| fixture).collect();
-        unit_collected
-            .sources
-            .extend(crate::test_batch::conftest_sources(&hosted, &indexed)?);
-    }
-    Ok(unit_collected)
+    let files = std::iter::once(&unit.source).chain(&unit.test_batch);
+    TestDraft::parse(files, session)?.stage(&session.unit().project_root)
 }
 
-/// One test module's collected cases, its checked text and the shareable session fixtures it reaches.
-struct CollectedModule {
-    tests: Vec<CollectedTest>,
-    source: Option<String>,
-    sessions: Vec<SessionFixture>,
+/// The source observations owned by one collection round, in selection order.
+pub(crate) struct TestDraft {
+    modules: Vec<ModuleDraft>,
 }
 
-/// Collect one test module of a unit with its conftest chain; in a batch its cases name the module.
-fn collect_module(
-    file: &Path,
-    conftests: &[Arc<Conftest>],
+impl TestDraft {
+    /// Parse each selected file and each shared conftest once before the runner chooses a layout.
+    pub(crate) fn parse<'a>(
+        files: impl IntoIterator<Item = &'a PathBuf>,
+        session: &CompilationSession,
+    ) -> Result<Self, String> {
+        let context = CollectionEvalContext::new(session.unit().active_features.clone());
+        let mut census = ConftestCensus::default();
+        let mut modules = Vec::new();
+        for file in files {
+            let path = file
+                .canonicalize()
+                .map_err(|error| format!("cannot resolve test module {}: {error}", file.display()))?;
+            let conftests = census.chain(&path, &context, session)?;
+            modules.push(ModuleDraft::parse(path, conftests, &context, session)?);
+        }
+        Ok(Self { modules })
+    }
+
+    /// Stage a chosen partition, borrowing the conftest observations while emitting the hosting modules.
+    pub(crate) fn stage(self, project_root: &Path) -> Result<CollectedUnit, String> {
+        let files: Vec<_> = self.modules.iter().map(|module| module.file.clone()).collect();
+        let batched = files.len() > 1;
+        let mut indexed = HashMap::new();
+        if batched {
+            for conftest in self.modules.iter().flat_map(|module| &module.conftests) {
+                indexed
+                    .entry(conftest.path.as_path())
+                    .or_insert_with(|| conftest.as_ref());
+            }
+        }
+        let frame = batched.then(|| crate::test_batch::frame(&files, indexed.keys().copied()));
+        let mut unit = CollectedUnit {
+            tests: Vec::new(),
+            sources: Vec::new(),
+        };
+        let mut hosted = HashMap::<&SessionFixture, usize>::new();
+        for (position, module) in self.modules.iter().enumerate() {
+            let place = frame.as_deref().map(|frame| BatchPlace {
+                position,
+                files: &files,
+                frame,
+            });
+            let (tests, source) = stage_module(module, place, project_root)?;
+            if batched && source.is_none() {
+                return Err(format!("test batch module {} has no file group", module.file.display()));
+            }
+            unit.tests.extend(tests);
+            unit.sources.extend(source.map(|text| (module.file.clone(), text)));
+            for fixture in module.sessions() {
+                let position = hosted.len();
+                hosted.entry(fixture).or_insert(position);
+            }
+        }
+        if batched {
+            let mut ordered: Vec<_> = hosted.into_iter().collect();
+            ordered.sort_unstable_by_key(|(_, position)| *position);
+            let hosted: Vec<_> = ordered.into_iter().map(|(fixture, _)| fixture.clone()).collect();
+            unit.sources
+                .extend(crate::test_batch::conftest_sources(&hosted, &indexed)?);
+        }
+        Ok(unit)
+    }
+}
+
+/// One module's authored discovery and layout-independent entry plan.
+struct ModuleDraft {
+    file: PathBuf,
+    conftests: Vec<Arc<Conftest>>,
+    discovery: DiscoveryResult,
+    entries: Option<crate::test_cases::EntryDraft>,
+}
+
+impl ModuleDraft {
+    /// Discover against the same authored syntax used to prepare native entry generation.
+    fn parse(
+        file: PathBuf,
+        conftests: Vec<Arc<Conftest>>,
+        context: &CollectionEvalContext,
+        session: &CompilationSession,
+    ) -> Result<Self, String> {
+        let shared = Conftest::names(&conftests);
+        let source = std::fs::read_to_string(&file)
+            .map_err(|error| format!("cannot read test source {}: {error}", file.display()))?;
+        let program = session
+            .parse_source(&file, &source, false)
+            .map_err(|errors| format!("cannot parse test source {}: {errors:?}", file.display()))?;
+        let discovery = discover_tests_in_program(&file, &program, &shared, &[], &[], context, session)?;
+        let entries = crate::test_cases::draft(&file, session, &discovery, &conftests, source, program)?;
+        Ok(Self {
+            file,
+            conftests,
+            discovery,
+            entries,
+        })
+    }
+
+    /// The conftest session fixtures that can join this module to another module.
+    fn sessions(&self) -> &[SessionFixture] {
+        self.entries.as_ref().map_or(&[], |entries| &entries.sessions)
+    }
+}
+
+/// Stage one module for the chosen partition and attach its selection and reporting metadata.
+fn stage_module(
+    module: &ModuleDraft,
     place: Option<BatchPlace<'_>>,
-    context: &CollectionEvalContext,
-    session: &CompilationSession,
-) -> Result<CollectedModule, String> {
-    let shared = Conftest::names(conftests);
-    let discovery = discover_tests_and_fixtures_with_context(file, &shared, &[], &[], context, session)?;
+    project_root: &Path,
+) -> Result<(Vec<CollectedTest>, Option<String>), String> {
     let batched = place.is_some();
-    let planned = crate::test_cases::plan(file, session, &discovery, conftests, place)?;
-    // Reports name paths below the project root: a stored unit's report is reused wherever the project lies.
-    let project_root = &session.unit().project_root;
-    let sessions: Vec<String> = planned
-        .sessions
+    let planned = crate::test_cases::stage(
+        &module.file,
+        &module.discovery,
+        &module.conftests,
+        module.entries.as_ref(),
+        place,
+    )?;
+    // A cached native report may be reopened wherever its project is placed.
+    let sessions: Vec<_> = module
+        .sessions()
         .iter()
         .map(|fixture| fixture.key(project_root))
         .collect();
+    let file = batched.then(|| crate::test_batch::project_path(&module.file, project_root));
     let mut collected = Vec::new();
     for case in planned.cases {
-        let test = discovery
+        let test = module
+            .discovery
             .tests
             .get(case.test)
             .ok_or("test case planning lost its test")?;
@@ -165,19 +213,15 @@ fn collect_module(
                 .map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)),
             resources: Vec::new(),
             serial: false,
-            file: batched.then(|| crate::test_batch::project_path(file, project_root).to_path_buf()),
+            file: file.map(Path::to_path_buf),
             sessions: sessions.clone(),
         };
         for marker in test.markers.iter().chain(case.markers.iter()) {
-            apply_marker(&mut entry, marker.clone(), &discovery.known_markers);
+            apply_marker(&mut entry, marker.clone(), &module.discovery.known_markers);
         }
         collected.push(entry);
     }
-    Ok(CollectedModule {
-        tests: collected,
-        source: planned.source,
-        sessions: planned.sessions,
-    })
+    Ok((collected, planned.source))
 }
 
 /// Record one marker on a collected case; a `param_case` marker applies to its case alone.
