@@ -527,6 +527,28 @@ pub(crate) fn declare_read(
         frame.file,
     )?;
     if let Some(store) = scalar_store {
+        if has_native_static_cell(storage) {
+            if !store {
+                return crate::frame_static_access::declare_access(
+                    frame,
+                    access,
+                    native_owner,
+                    intrinsics,
+                    span,
+                    externals,
+                    effects,
+                );
+            }
+            if let Some(setter) = crate::static_storage::linked_store_declaration(storage, &root, span)? {
+                externals.push(setter);
+            } else {
+                effects.push(NativeCallee {
+                    kind: CalleeKind::StaticStore(crate::plan_indices::plan_index(slot)),
+                    span: span.clone(),
+                });
+            }
+            return Ok(None);
+        }
         externals.push(crate::frame_static_access::declare_scalar_access(
             storage, &root, store, span,
         )?);

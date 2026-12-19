@@ -75,7 +75,8 @@ pub(crate) fn visit_scalar_accesses(
     }
 }
 
-/// Select the scalar cell whose checked type determines its runtime operation.
+/// Retain a whole-cell intent for a supported checked carrier. The reader's own module may
+/// lack the producer declaration, so the joined native roster chooses runtime or guarded storage.
 fn checked_scalar_cell(
     place: &Place,
     statics: &[StaticDeclaration],
@@ -86,9 +87,22 @@ fn checked_scalar_cell(
         return None;
     }
     let storage = place.global()?;
-    let slot = crate::decls::static_slot(statics, storage).ok()?;
-    let declaration = &statics[slot];
-    if storage.identity.kind != SemanticSourceTargetKind::Static || has_native_static_cell(declaration) {
+    scalar_cell_intent(storage, store)?;
+    match crate::decls::static_slot(statics, storage) {
+        Ok(slot) if has_native_static_cell(&statics[slot]) => return None,
+        Err(_) if !matches!(storage.identity.origin, SymbolOrigin::Module(_)) => return None,
+        _ => {}
+    }
+    Some(StaticAccessFacts {
+        storage: storage.identity.clone(),
+        storage_type: storage.ty.clone(),
+        start,
+    })
+}
+
+/// Check the source carrier without assuming that any particular producer is a literal static.
+fn scalar_cell_intent(storage: &GlobalPlace, store: bool) -> Option<()> {
+    if storage.identity.kind != SemanticSourceTargetKind::Static {
         return None;
     }
     let incan_semantics_core::IncanType::Primitive(carrier) = &storage.ty else {
@@ -96,11 +110,7 @@ fn checked_scalar_cell(
     };
     let carrier = crate::types::primitive_type(carrier).ok()?;
     ScalarCellOperation::select(&carrier, store).ok()?;
-    Some(StaticAccessFacts {
-        storage: storage.identity.clone(),
-        storage_type: storage.ty.clone(),
-        start,
-    })
+    Some(())
 }
 
 /// Record a whole-cell scalar operation without a field, ordinary operand, or synthetic helper.
@@ -233,7 +243,11 @@ fn checked_access(storage: &GlobalPlace, statics: &[StaticDeclaration], start: u
         if !has_native_static_cell(declaration) {
             return None;
         }
-    } else if !authored_cell || !matches!(identity.origin, SymbolOrigin::Module(_)) {
+    } else if !authored_cell
+        || !matches!(identity.origin, SymbolOrigin::Module(_))
+        || scalar_cell_intent(storage, false).is_some()
+    {
+        // The positioned whole-cell intent supplies this read after the producer is joined.
         return None;
     }
     let access = StaticAccessFacts {
