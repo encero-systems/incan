@@ -1,0 +1,30 @@
+"""Memory graph node pages follow live handles across allocation gaps."""
+
+from rust::std::rc import Rc
+from loaf.graph import GraphPageBudget, GraphReadError, MemoryGraphFailure, RelationGraph
+
+
+def test_node_pages_skip_deleted_slots() -> Result[None, GraphReadError[MemoryGraphFailure]]:
+    """Keep live node order across page boundaries and charge just the slots returned."""
+    mut graph = RelationGraph[Rc[str], str]()
+    retired_payload = Rc.new("retired")
+    for _ in range(40):
+        retired = graph.add_node(retired_payload.clone())
+        assert graph.remove_node(retired).is_ok()
+    assert Rc.strong_count(retired_payload) == 1usize
+    first = graph.add_node(Rc.new("first"))
+    middle = graph.add_node(Rc.new("middle"))
+    last = graph.add_node(Rc.new("last"))
+    assert graph.remove_node(middle).is_ok()
+
+    budget = GraphPageBudget.records(1)
+    page = graph.nodes(budget, None)?
+    assert page.values == [first]
+    assert page.counters.node_slots_examined == 1
+    assert page.counters.tombstones_examined == 0
+    assert page.next.is_some()
+    rest = graph.nodes(budget, page.next)?
+    assert rest.values == [last]
+    assert rest.counters.node_slots_examined == 1
+    assert rest.next.is_none()
+    return Ok(None)

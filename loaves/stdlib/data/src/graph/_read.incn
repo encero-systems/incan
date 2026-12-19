@@ -1,11 +1,11 @@
 """Capability-sealed storage-independent graph reads and indexed memory graphs."""
 
+from rust::std::collections import HashMap
 from loaf.graph._ids import (
     EdgeId,
     GraphError,
     NodeId,
     duplicate_edge,
-    insert_sorted_node,
     missing_edge,
     unknown_edge,
     unknown_node,
@@ -426,10 +426,12 @@ pub trait GraphRead[K, I, F]:
 
 
 model _NodeSlot[T]:
-    """One never-reused node slot and its adjacency accounting."""
+    """One live node, its allocation-order neighbors, and its adjacency accounting."""
 
+    pub id: NodeId
     pub payload: T
-    pub active: bool
+    pub previous_live: int
+    pub next_live: int = -1
     pub outgoing: list[EdgeId]
     pub incoming: list[EdgeId]
     pub outgoing_by_target: list[EdgeId]
@@ -448,10 +450,13 @@ model _EdgeSlot:
 
 
 pub model _GraphStore[T]:
-    """Indexed storage with dense id slots and local adjacency lists."""
+    """Indexed live node slots and local adjacency lists keyed by monotonic handles."""
 
     next_node_id: int = 0
     next_edge_id: int = 0
+    first_live: int = -1
+    last_live: int = -1
+    node_slots: dict[int, int] = {}
     nodes: list[_NodeSlot[T]] = []
     edges: list[_EdgeSlot] = []
 
@@ -464,10 +469,17 @@ pub model _GraphStore[T]:
         """Append one dense node slot and return its never-reused id."""
         id = NodeId(self.next_node_id)
         self.next_node_id += 1
+        if self.last_live < 0:
+            self.first_live = id.to_int()
+        else:
+            tail = self.node_index(NodeId(self.last_live))
+            self.nodes[tail].next_live = id.to_int()
+        _ = HashMap.insert(self.node_slots, id.to_int(), len(self.nodes))
         self.nodes.append(
             _NodeSlot(
+                id=id,
                 payload=payload,
-                active=true,
+                previous_live=self.last_live,
                 outgoing=[],
                 incoming=[],
                 outgoing_by_target=[],
@@ -477,6 +489,7 @@ pub model _GraphStore[T]:
                 incoming_tombstones=0,
             ),
         )
+        self.last_live = id.to_int()
         return id
 
     pub def remove_node(mut self, node: NodeId) -> Result[None, GraphError]:
@@ -489,8 +502,30 @@ pub model _GraphStore[T]:
             incident.append(edge)
         for edge in incident:
             self.remove_edge_if_live(edge)
-        self.nodes[index].active = false
+        self.unlink_node(node, index)
         return Ok(None)
+
+    def unlink_node(mut self, node: NodeId, index: int) -> None:
+        """Unlink this node and keep the live slots packed with at most one move."""
+        previous = self.nodes[index].previous_live.clone()
+        following = self.nodes[index].next_live.clone()
+        if previous < 0:
+            self.first_live = following
+        else:
+            slot = self.node_index(NodeId(previous))
+            self.nodes[slot].next_live = following
+        if following < 0:
+            self.last_live = previous
+        else:
+            slot = self.node_index(NodeId(following))
+            self.nodes[slot].previous_live = previous
+        _ = HashMap.remove(self.node_slots, node.to_int())
+        last = len(self.nodes) - 1
+        if index != last:
+            moved = self.nodes[last].id.to_int()
+            self.nodes.swap(index, last)
+            _ = HashMap.insert(self.node_slots, moved, index)
+        _ = self.nodes.pop()
 
     pub def contains_node(self, node: NodeId) -> bool:
         """Return whether `node` names a live dense slot."""
@@ -575,23 +610,17 @@ pub model _GraphStore[T]:
         """Return one insertion-order page of live scoped node keys without materializing payloads."""
         if budget.is_empty_request():
             return Err(GraphReadError.Resource("page budget must admit at least one record"))
-        position = page_position(scope, revision, cursor, NODE_STREAM, -1)?
+        mut next_position = page_position(scope, revision, cursor, NODE_STREAM, -1)?
+        if cursor.is_none():
+            next_position = self.first_live
         mut values: list[ScopedNodeId] = []
-        mut examined = 0
-        mut tombstones = 0
-        mut next_position = position.clone()
-        while next_position < self.node_slot_count() and not budget.is_full(len(values)):
-            match self.node_at(next_position):
-                Some(node) => values.append(issue_node(scope, node))
-                None => tombstones += 1
-            examined += 1
-            next_position += 1
+        while next_position >= 0 and not budget.is_full(len(values)):
+            values.append(issue_node(scope, NodeId(next_position)))
+            next_position = self.nodes[self.node_index(NodeId(next_position))].next_live
+        count = len(values)
+        continuation = next_token(scope, revision, NODE_STREAM, -1, next_position, self.next_node_id)
         return Ok(
-            NodePage(
-                values=values,
-                next=next_token(scope, revision, NODE_STREAM, -1, next_position, self.node_slot_count()),
-                counters=page_counters(examined, 0, len(values), tombstones, len(values) * 16),
-            ),
+            NodePage(values=values, next=continuation, counters=page_counters(count, 0, count, 0, count * 16)),
         )
 
     pub def read_out_edges(
@@ -711,16 +740,6 @@ pub model _GraphStore[T]:
                 )
             Err(_) => return Err(GraphReadError.UnknownEdge(edge.to_int()))
 
-    pub def node_slot_count(self) -> int:
-        """Return the number of allocated node slots, including tombstones."""
-        return len(self.nodes)
-
-    pub def node_at(self, position: int) -> Option[NodeId]:
-        """Return the live node at one physical position, if present."""
-        if position < 0 or position >= len(self.nodes) or not self.nodes[position].active:
-            return None
-        return Some(NodeId(position))
-
     pub def outgoing_entry_count(self, node: NodeId) -> Result[int, GraphError]:
         """Return the physical outgoing adjacency length for `node`."""
         index = self.node_index(node)
@@ -777,31 +796,32 @@ pub model _GraphStore[T]:
         index = self.node_index(node)
         if index < 0:
             return Err(unknown_node(node))
-        mut found: list[NodeId] = []
+        mut found: set[int] = set()
         for edge in self.nodes[index].outgoing:
             edge_index = self.edge_index(edge)
             if edge_index >= 0:
-                insert_sorted_node(found, self.edges[edge_index].to)
-        return Ok(found)
+                found.add(self.edges[edge_index].to.to_int())
+        return Ok([NodeId(id) for id in sorted([id for id in found])])
 
     pub def predecessors(self, node: NodeId) -> Result[list[NodeId], GraphError]:
         """Return distinct live sources in ascending `NodeId` order."""
         index = self.node_index(node)
         if index < 0:
             return Err(unknown_node(node))
-        mut found: list[NodeId] = []
+        mut found: set[int] = set()
         for edge in self.nodes[index].incoming:
             edge_index = self.edge_index(edge)
             if edge_index >= 0:
-                insert_sorted_node(found, self.edges[edge_index].from_)
-        return Ok(found)
+                found.add(self.edges[edge_index].from_.to_int())
+        return Ok([NodeId(id) for id in sorted([id for id in found])])
 
     pub def active_node_ids(self) -> list[NodeId]:
         """Return live node ids in ascending allocation order."""
         mut ids: list[NodeId] = []
-        for index in range(len(self.nodes)):
-            if self.nodes[index].active:
-                ids.append(NodeId(index))
+        mut index = self.first_live.clone()
+        while index >= 0:
+            ids.append(NodeId(index))
+            index = self.nodes[self.node_index(NodeId(index))].next_live
         return ids
 
     pub def active_edge_ids(self) -> list[EdgeId]:
@@ -835,10 +855,9 @@ pub model _GraphStore[T]:
 
     pub def node_index(self, node: NodeId) -> int:
         """Return the dense live node slot, or `-1`."""
-        index = node.to_int()
-        if index < 0 or index >= len(self.nodes) or not self.nodes[index].active:
-            return -1
-        return index
+        if let Some(index) = self.node_slots.get(node.to_int()):
+            return index
+        return -1
 
     pub def edge_index(self, edge: EdgeId) -> int:
         """Return the dense live edge slot, or `-1`."""
@@ -876,7 +895,7 @@ pub model _GraphStore[T]:
 
     def index_simple_edge(mut self, from_: NodeId, edge: EdgeId) -> None:
         """Insert or replace one edge in the source node's target-sorted local index."""
-        index = from_.to_int()
+        index = self.node_index(from_)
         target = self.edges[edge.to_int()].to
         mut left = 0
         mut right = len(self.nodes[index].outgoing_by_target)
@@ -899,13 +918,13 @@ pub model _GraphStore[T]:
 
     def attach_outgoing(mut self, node: NodeId, edge: EdgeId) -> None:
         """Append one outgoing adjacency entry."""
-        index = node.to_int()
+        index = self.node_index(node)
         self.nodes[index].outgoing.append(edge)
         self.nodes[index].outgoing_live += 1
 
     def attach_incoming(mut self, node: NodeId, edge: EdgeId) -> None:
         """Append one incoming adjacency entry."""
-        index = node.to_int()
+        index = self.node_index(node)
         self.nodes[index].incoming.append(edge)
         self.nodes[index].incoming_live += 1
 
@@ -922,7 +941,7 @@ pub model _GraphStore[T]:
 
     def record_outgoing_tombstone(mut self, node: NodeId) -> None:
         """Update outgoing degree and compact when tombstones outnumber live entries."""
-        index = node.to_int()
+        index = self.node_index(node)
         self.nodes[index].outgoing_live -= 1
         self.nodes[index].outgoing_tombstones += 1
         if self.nodes[index].outgoing_tombstones > self.nodes[index].outgoing_live:
@@ -930,7 +949,7 @@ pub model _GraphStore[T]:
 
     def record_incoming_tombstone(mut self, node: NodeId) -> None:
         """Update incoming degree and compact when tombstones outnumber live entries."""
-        index = node.to_int()
+        index = self.node_index(node)
         self.nodes[index].incoming_live -= 1
         self.nodes[index].incoming_tombstones += 1
         if self.nodes[index].incoming_tombstones > self.nodes[index].incoming_live:
@@ -986,7 +1005,7 @@ def next_token(
     end: int,
 ) -> Option[GraphPageToken]:
     """Return a continuation only when the physical structural stream has more entries."""
-    if position >= end:
+    if position < 0 or position >= end:
         return None
     return Some(issue_page_token(scope, revision, WHOLE_SELECTION, INSERTION_ORDERING, stream, subject, position))
 
