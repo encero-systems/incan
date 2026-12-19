@@ -7,7 +7,7 @@ from std.fs import Path
 from std.json import JsonValue
 from bootstrap_io import io_result, json_result, make_directory, read, required_text, write_stderr
 from options import relink_location
-from projection import prepare_bootstrap
+from projection import BOOTSTRAP_PACKAGE, prepare_bootstrap
 from relink_seed_search import SEED_SOURCE_OPTION, manifest_field
 from relink_seed_selection import native_sources_changed, select_seed_source
 from seed_scripts import installed, seed_script
@@ -64,7 +64,7 @@ def start(arguments: list[str]) -> Result[i32, str]:
         return Err(f"the relink bootstrap build failed: {compiled}")
 
     # 3. The same executable dispatches the native helper's existing command line.
-    executable = project.joinpath("target/incan/release/bin/oven")
+    executable = project.joinpath("target/incan/release/bin").joinpath(BOOTSTRAP_PACKAGE)
     mut relink = Command.new(executable.0)
     relink.env("TMPDIR", location.lane.0)
     relink.args(["--relink-home", location.repo.0, location.lane.0, location.home.0, location.builder.0, seed])

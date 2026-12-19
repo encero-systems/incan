@@ -11,13 +11,14 @@ from seed_projection_witness import ProjectionWitness
 # The seed tool predates this entry point. Its main is exposed only inside the projected bootstrap program.
 const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
 const RUST_PIN_MODULE: str = "rust_release_pin.incn"
+pub const BOOTSTRAP_PACKAGE: str = "incan_relink_bootstrap"
 
 
 pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -> Result[Path, str]:
     """
     1. Materialize the native helper's source view without a Git checkout.
     2. Bind its platform dependency to the shipped source Loaf and add the calling checkout's scripts.
-    3. Expose both entry points in a single program under the ordinary native helper workspace manifest.
+    3. Expose both entry points under a private package identity in the staged manifest.
     """
     # 1. Use the same native helper source that the support build would have used.
     root = location.lane.joinpath("relink-bootstrap")
@@ -29,7 +30,8 @@ pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -
     bind_seed_platform(root, platform, seed, shipped_platform)?
     sources = project.joinpath("src")
     stage_scripts(location.repo.joinpath("scripts"), sources)?
-    # 3. The native helper's argument handling and release build plan stay intact.
+    # 3. Give this helper its own compiler graph origin in the same Bakery as the shipped Oven.
+    name_bootstrap_package(project.joinpath("loaf.toml"))?
     native = sources.joinpath("toolchain_native.incn")
     original = read(native)?
     if len(original.split(NATIVE_MAIN)) != 2:
@@ -38,6 +40,15 @@ pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -
     entry = location.repo.joinpath("scripts/relink_bootstrap/main.incn.in")
     write(sources.joinpath("main.incn"), read(entry)?)?
     return Ok(project)
+
+
+def name_bootstrap_package(manifest: Path) -> Result[None, str]:
+    """Keep the helper's checked records under its own package while reusing the seed workspace's dependencies."""
+    document = read(manifest)?
+    original = "[project]\nname = \"oven\"\n"
+    if len(document.split(original)) != 2:
+        return Err(f"{manifest.0}: expected one Oven project name")
+    return write(manifest, document.replace(original, f"[project]\nname = \"{BOOTSTRAP_PACKAGE}\"\n"))
 
 
 pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path, seed: str) -> Result[None, str]:
