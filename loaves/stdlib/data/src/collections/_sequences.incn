@@ -206,11 +206,14 @@ pub model PriorityQueue[T with (Clone, Ord)]:
     Priority queue with a construction-time ordering policy.
 
     `PriorityQueue()` uses `PriorityOrder.MinFirst`. Use `max_first()` or `with_order(PriorityOrder.MaxFirst)` when the
-    largest value should be popped first.
+    largest value should be popped first. Values of equal priority pop in insertion order.
     """
 
-    pub items: list[T] = []
-    pub order: PriorityOrder = PriorityOrder.MinFirst
+    # Payload and sequence at the same index form one heap entry.
+    values: list[T] = []
+    sequences: list[u128] = []
+    order: PriorityOrder = PriorityOrder.MinFirst
+    next_sequence: u128 = 0u128
 
     @staticmethod
     def __incan_new() -> Self:
@@ -220,7 +223,7 @@ pub model PriorityQueue[T with (Clone, Ord)]:
         Returns:
             A priority queue that pops the smallest value first.
         """
-        return PriorityQueue(items=[], order=PriorityOrder.MinFirst)
+        return PriorityQueue[T].with_order(PriorityOrder.MinFirst)
 
     @staticmethod
     pub def with_order(order: PriorityOrder) -> Self:
@@ -233,7 +236,7 @@ pub model PriorityQueue[T with (Clone, Ord)]:
         Returns:
             An empty priority queue.
         """
-        return PriorityQueue(items=[], order=order)
+        return PriorityQueue(order=order)
 
     @staticmethod
     pub def max_first() -> Self:
@@ -243,23 +246,33 @@ pub model PriorityQueue[T with (Clone, Ord)]:
         Returns:
             A priority queue that pops the largest value first.
         """
-        return PriorityQueue(items=[], order=PriorityOrder.MaxFirst)
+        return PriorityQueue[T].with_order(PriorityOrder.MaxFirst)
 
     @staticmethod
     pub def from_iter(items: list[T], order: PriorityOrder = PriorityOrder.MinFirst) -> Self:
         """
-        Create a priority queue from a list.
+        Build a priority queue from a list in linear time.
+
+        1. Record each value in input order.
+        2. Establish heap order from the last parent back to the root.
 
         Args:
             items: Values to enqueue.
             order: Ordering policy used to arrange values.
 
         Returns:
-            A priority queue containing `items` in pop order.
+            A priority queue that uses input order to break ties.
         """
-        mut out = PriorityQueue(items=[], order=order)
+        # 1. Tag each value before rearranging the list.
+        mut out = PriorityQueue[T].with_order(order)
         for item in items:
-            out.push(item)
+            out.append_entry(item)
+
+        # 2. Each parent's child subtrees are already heaps when it is visited.
+        mut parent = len(out.values) // 2
+        while parent > 0:
+            parent -= 1
+            out.sift_down(parent)
         return out
 
     def __len__(self) -> int:
@@ -269,16 +282,22 @@ pub model PriorityQueue[T with (Clone, Ord)]:
         Returns:
             The current queue length.
         """
-        return len(self.items)
+        return len(self.values)
 
-    def __iter__(self) -> list[T]:
+    def __iter__(self) -> Self:
         """
         Iterate over queued values without consuming the queue.
 
         Returns:
-            Values in pop order.
+            An iterator over a snapshot in pop order.
         """
-        return self.items
+        return self.clone()
+
+    def __next__(mut self) -> Option[T]:
+        """Move the next value out of the iteration snapshot, or return None at exhaustion."""
+        if self.is_empty():
+            return None
+        return Some(self.pop())
 
     pub def push(mut self, value: T) -> None:
         """
@@ -287,8 +306,8 @@ pub model PriorityQueue[T with (Clone, Ord)]:
         Args:
             value: Value to enqueue.
         """
-        self.items.append(value)
-        self.bubble_value_left(len(self.items) - 1)
+        self.append_entry(value)
+        self.sift_up(len(self.values) - 1)
 
     pub def pop(mut self) -> T:
         """
@@ -297,8 +316,13 @@ pub model PriorityQueue[T with (Clone, Ord)]:
         Returns:
             The smallest or largest queued value, depending on the queue order.
         """
-        value = self.items[0].clone()
-        self.items.remove(0)
+        size = len(self.values)
+        # Swapping checks index zero first, preserving the empty queue's indexing failure.
+        if size != 1:
+            self.swap_entries(0, size - 1)
+        value = self.values.pop()
+        self.sequences.pop()
+        self.sift_down(0)
         return value
 
     pub def peek(self) -> Option[T]:
@@ -308,9 +332,9 @@ pub model PriorityQueue[T with (Clone, Ord)]:
         Returns:
             `Some(value)` for the next value, or `None` when the queue is empty.
         """
-        if len(self.items) == 0:
+        if len(self.values) == 0:
             return None
-        return Some(self.items[0])
+        return Some(self.values[0])
 
     pub def is_empty(self) -> bool:
         """
@@ -319,7 +343,7 @@ pub model PriorityQueue[T with (Clone, Ord)]:
         Returns:
             `true` when no values are queued.
         """
-        return len(self.items) == 0
+        return len(self.values) == 0
 
     pub def to_list(self) -> list[T]:
         """
@@ -328,17 +352,57 @@ pub model PriorityQueue[T with (Clone, Ord)]:
         Returns:
             Values in pop order.
         """
-        return self.items
+        return [value for value in self]
 
-    pub def bubble_value_left(mut self, start: int) -> None:
-        """Move the value at `start` ahead of every value it outranks; equal values keep their insertion order."""
+    def append_entry(mut self, value: T) -> None:
+        """Assign a unique sequence before appending, including when the queue has been emptied."""
+        assert self.next_sequence < 340282366920938463463374607431768211455u128, "priority queue sequence exhausted"
+        self.values.append(value)
+        self.sequences.append(self.next_sequence)
+        self.next_sequence += 1u128
+
+    def swap_entries(mut self, left: int, right: int) -> None:
+        """Move two heap entries while keeping each value paired with its sequence."""
+        self.values.swap(left, right)
+        self.sequences.swap(left, right)
+
+    def sift_up(mut self, start: int) -> None:
+        """Restore heap order on the new entry's path toward the root."""
         mut index = start.clone()
-        while index > 0 and self.higher_priority(self.items[index], self.items[index - 1]):
-            self.items.swap(index, index - 1)
-            index -= 1
+        while index > 0:
+            parent = (index - 1) // 2
+            if not self.pops_before(index, parent):
+                return
+            self.swap_entries(index, parent)
+            index = parent
 
-    pub def higher_priority(self, left: T, right: T) -> bool:
-        """Decide whether `left` pops before `right` under the queue's order; equal values never do."""
+    def sift_down(mut self, start: int) -> None:
+        """Restore heap order below one entry whose child subtrees already have heap order."""
+        size = len(self.values)
+        mut index = start.clone()
+        while index < size // 2:
+            mut child = 2 * index + 1
+            right = child + 1
+            if right < size and self.pops_before(right, child):
+                child = right
+            if not self.pops_before(child, index):
+                return
+            self.swap_entries(index, child)
+            index = child
+
+    def pops_before(self, left_index: int, right_index: int) -> bool:
+        """Compare two entries by queue order, then by ascending insertion sequence."""
+        left = self.values[left_index]
+        right = self.values[right_index]
         match self.order:
-            PriorityOrder.MinFirst => return left < right
-            PriorityOrder.MaxFirst => return right < left
+            case PriorityOrder.MinFirst:
+                if left < right:
+                    return true
+                if right < left:
+                    return false
+            case PriorityOrder.MaxFirst:
+                if right < left:
+                    return true
+                if left < right:
+                    return false
+        return self.sequences[left_index] < self.sequences[right_index]

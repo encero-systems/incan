@@ -249,19 +249,19 @@ Model and class field overlays use compiler-generated `__field_value__(name: str
 
 ## PriorityQueue
 
-`PriorityQueue[T]` stores values according to priority order.
+`PriorityQueue[T]` pops the smallest value first by default. With `PriorityOrder.MaxFirst`, it pops the largest value first. Values of equal priority pop in insertion order under either policy. `n` is the number of values in the queue, or the input size for `from_iter`.
 
 | API | Returns | Description |
 | --- | --- | --- |
 | `PriorityQueue[T]()` | `PriorityQueue[T]` | Construct an empty priority queue. |
-| `PriorityQueue.with_order(order)` | `PriorityQueue[T]` | Construct an empty queue with an explicit ordering policy. |
+| `PriorityQueue.with_order(order: PriorityOrder)` | `PriorityQueue[T]` | Construct an empty queue with an explicit ordering policy. |
 | `PriorityQueue.max_first()` | `PriorityQueue[T]` | Construct an empty max-first queue. |
-| `PriorityQueue.from_iter(items: list[T], order: PriorityOrder = PriorityOrder.MinFirst)` | `PriorityQueue[T]` | Construct a queue from values and an ordering policy. |
-| `queue.push(value)` | `None` | Add a value. |
-| `queue.peek()` | `Option[T]` | Read the next value without removing it. |
-| `queue.pop()` | `T` | Remove and return the next value. Empty queues fail through builtin list indexing behavior. |
+| `PriorityQueue.from_iter(items: list[T], order: PriorityOrder = PriorityOrder.MinFirst)` | `PriorityQueue[T]` | Construct a queue from values and an ordering policy in O(n) time. |
+| `queue.push(value: T)` | `None` | Add a value in amortized O(log n) time. |
+| `queue.peek()` | `Option[T]` | Read the next value in O(1) time without removing it. Returns `None` if empty. |
+| `queue.pop()` | `T` | Remove and return the next value in O(log n) time. Raises `IndexError` on an empty queue. |
 | `len(queue)` | `int` | Number of queued values. |
 | `queue.is_empty()` | `bool` | Whether the queue is empty. |
-| `queue.to_list()` | `list[T]` | Queued values in pop order. |
+| `queue.to_list()` | `list[T]` | Copy the values in pop order in O(n log n) time. |
 
-Values must support the ordering protocol used by the queue.
+Iteration yields values from an independent snapshot in pop order. A full traversal takes O(n log n) time. Iteration and `to_list()` leave the queue unchanged. Values must support `Clone` and `Ord`.
