@@ -293,37 +293,46 @@ def require_release_mode(options: Borrowed[ReleaseOptions], source_sha: str) -> 
 
 pub def check_baseline(baseline: str, log: str) -> Result[BaselineReport, str]:
     """Require a complete eight-family census and every committed baseline key to remain `PASS`."""
-    valid = compile_pattern(
-        "^(behavior|check|library|interop|testing|project|format|graph)/[a-z_][a-z0-9_]*/[a-z_][a-z0-9_]*$",
-    )?
+    valid = census_key_pattern()?
     baseline_keys = parse_baseline_keys(baseline, valid)?
+    mut report = checked_census(log, valid)?
+    mut lost: list[str] = []
+    for key in baseline_keys:
+        status = report.result_statuses.get(key, "MISSING")
+        if status != "PASS":
+            lost.append(f"{key} -> {status}")
+    if len(lost) > 0:
+        return Err("lost PASS " + "; lost PASS ".join(lost))
+    report.baseline_keys = len(baseline_keys)
+    return Ok(report)
+
+
+pub def complete_census(log: str) -> Result[BaselineReport, str]:
+    """Admit one complete census without comparing its results to an independent baseline."""
+    return checked_census(log, census_key_pattern()?)
+
+
+def census_key_pattern() -> Result[Regex, str]:
+    """Use one grammar for both committed baseline keys and runner verdicts."""
+    return compile_pattern(
+        "^(behavior|check|library|interop|testing|project|format|graph)/[a-z_][a-z0-9_]*/[a-z_][a-z0-9_]*$",
+    )
+
+
+def checked_census(log: str, valid: Regex) -> Result[BaselineReport, str]:
+    """Parse verdicts once, admitting only exact totals and coverage of every family."""
     results, families, counts, totals = parse_results(log, valid)?
     if totals is None:
         return Err("expected one final total; runner log is incomplete")
-    expected = totals.unwrap_or(Counts(passed=-1, failed=-1, pending=-1))
-    if expected != counts:
+    if totals != Some(counts):
         return Err("final total disagrees with case results")
     for family in FAMILIES:
         if family not in families:
             return Err(f"family absent: {family}")
-    mut lost: list[str] = []
-    for key in baseline_keys:
-        if key not in results or results[key] != "PASS":
-            mut status = "MISSING"
-            if key in results:
-                status = results[key]
-            lost.append(f"{key} -> {status}")
-    if len(lost) > 0:
-        return Err("lost PASS " + "; lost PASS ".join(lost))
-    return Ok(
-        BaselineReport(
-            counts=counts,
-            baseline_keys=len(baseline_keys),
-            lost_passes=lost,
-            result_keys=sorted([key for key in results.keys()]),
-            result_statuses=results,
-        ),
-    )
+    return Ok(BaselineReport(
+        counts=counts, baseline_keys=counts.passed, lost_passes=[],
+        result_keys=sorted([key for key in results.keys()]), result_statuses=results,
+    ))
 
 
 pub def baseline_summary(report: BaselineReport) -> str:

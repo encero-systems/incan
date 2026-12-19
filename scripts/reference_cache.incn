@@ -16,7 +16,7 @@ from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from release_helpers import command_text, read_json
-from release_support import FAMILIES, check_baseline, digest
+from release_support import BaselineReport, FAMILIES, check_baseline, complete_census, digest
 from check_support import io_result, json_result, make_directory, read, required_text, write
 
 const LOG: str = "contracts.log"
@@ -73,6 +73,22 @@ pub model CensusOrigin:
         return f"reference-cache-hit/{self.release}/{self.source_sha}"
 
 
+pub model CensusSnapshot:
+    """One completed log and the verdicts admitted from its exact bytes after the producer settled."""
+
+    pub log: Path
+    pub report: BaselineReport
+
+    @staticmethod
+    pub def read(log: Path, baseline: Option[str] = None) -> Result[CensusSnapshot, str]:
+        """Check structure once and require a committed PASS baseline when the caller supplied one."""
+        content = read(log)?
+        report = match baseline:
+            Some(required) => check_baseline(required, content)?
+            None => complete_census(content).map_err((reason) => f"unfinished census {log.0}: {reason}")?
+        return Ok(CensusSnapshot(log=log, report=report))
+
+
 pub def reference_cache_root(seed_home: Path) -> Path:
     """The default cache, inside the caller-owned seed home; integration releases share one through `--reference-cache`."""
     return seed_home.joinpath("cache/release-reference")
@@ -100,14 +116,17 @@ def committed(source: Path, relative: str) -> Result[str, str]:
     return Ok(command_text("git", ["-C", source.0, "rev-parse", f"HEAD:{relative}"])?.strip())
 
 
-pub def stored_census(root: Path, inputs: CensusInputs) -> Result[Option[tuple[Path, CensusOrigin]], str]:
-    """The finished census stored under these inputs and the release that measured it, or none."""
-    entry = root.joinpath(inputs.identity())
+pub def census_entry(root: Path, inputs: CensusInputs) -> Path:
+    """The cache location for the complete admitted census inputs."""
+    return root.joinpath(inputs.identity())
+
+
+pub def stored_census(entry: Path) -> Result[Option[tuple[Path, CensusOrigin]], str]:
+    """Locate retained bytes and their measuring release so the join can admit the selected log."""
     log = entry.joinpath(LOG)
     origin = entry.joinpath(ORIGIN)
     if not log.is_file() or not origin.is_file():
         return Ok(None)
-    finished(log)?
     document = read_json(origin)?
     found = CensusOrigin(
         release=text(document, "release")?,
@@ -117,43 +136,22 @@ pub def stored_census(root: Path, inputs: CensusInputs) -> Result[Option[tuple[P
     return Ok(Some((log, found)))
 
 
-pub def store_census(root: Path, inputs: CensusInputs, log: Path, origin: CensusOrigin) -> Result[bool, str]:
-    """
-    Store one finished census under its inputs, with its origin, in a single rename; `false` when one is stored already.
-
-    1. Refuse a census without one final total, unique results and every family.
-    2. Stage the log and its origin in a private directory beside the entry.
-    3. Rename the staged directory into place; an entry another release stored first stays.
-    """
-    finished(log)?
-    entry = root.joinpath(inputs.identity())
+pub def store_census(entry: Path, census: CensusSnapshot, origin: CensusOrigin) -> Result[bool, str]:
+    """Publish one admitted census by rename, letting the first completed entry keep its origin."""
     if entry.exists():
         return Ok(false)
+    root = entry.parent()
     make_directory(root)?
     temporary = io_result(TemporaryDirectory.try_new_with(".census.", "", Some(root)))?
     staged = temporary.path()
-    _ = io_result(log.copy(staged.joinpath(LOG), true, true))?
+    _ = io_result(census.log.copy(staged.joinpath(LOG), true, true))?
     write(staged.joinpath(ORIGIN), json_result(origin.json().to_pretty_json())? + "\n")?
-    persisted = io_result(temporary.persist())?
-    match persisted.move(entry):
+    match staged.move(entry):
         Ok(_) => return Ok(true)
         Err(error) =>
             if entry.is_dir():
-                io_result(persisted.remove_tree())?
                 return Ok(false)
             return Err(f"cannot store the census at {entry.0}: {error.message()}")
-
-
-def finished(log: Path) -> Result[None, str]:
-    """Require a complete census: one final total that its results match, unique keys and every family."""
-    content = read(log)?
-    mut passed: list[str] = []
-    for line in content.split("\n"):
-        fields = line.split(" ")
-        if len(fields) >= 2 and fields[0] == "PASS":
-            passed.append(fields[1])
-    _ = check_baseline("\n".join(passed) + "\n", content).map_err((reason) => f"unfinished census {log.0}: {reason}")?
-    return Ok(None)
 
 
 def text(document: JsonValue, key: str) -> Result[str, str]:

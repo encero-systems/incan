@@ -43,7 +43,6 @@ from release_support import (
     REFERENCE_SOURCE_ARGUMENT,
     REFERENCE_TIMEOUT_ARGUMENT,
     TOOLCHAIN_DIRECTORY,
-    BackgroundStep,
     BaselineReport,
     Counts,
     ReleaseOptions,
@@ -53,11 +52,9 @@ from release_support import (
     append_timing_file,
     builder_bakery,
     native_generations,
-    check_baseline,
     counts_json,
     parse_release_options,
     record_tree_sample,
-    seed_toolchain_directory,
     require_candidate_census,
     release_rust_cache_root,
     tree_bytes,
@@ -65,14 +62,16 @@ from release_support import (
     verification_program,
     write_json,
 )
-from reference_cache import CensusInputs, CensusOrigin, census_inputs, store_census, stored_census
+from reference_cache import (
+    CensusInputs, CensusOrigin, CensusSnapshot, census_entry, census_inputs, store_census, stored_census,
+)
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
 from registry_checksums import PreparedRegistrySupply
 from registry_pin_transition import RegistryPinTransition
 from release_registry_index import RegistryIndex
 from release_reference import (
     finish_seed, reference_cache, seed_conductor_bakery,
-    seed_projection_scratch, start_reference_census,
+    ReferenceWorker, seed_projection_scratch, start_reference_census,
 )
 from release_residents import ReleaseResidents
 from release_registry_supply import complete_registry_supply
@@ -243,11 +242,12 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
     if let Some(prepared) = installation:
         baseline = read(prepared.verification.joinpath("workspaces/contracts/pass-baseline.txt"))?
         installed = installed_verification(run, prepared)?
-        candidate_report = candidate_census(run, installed, baseline)?
-        store_installed_census(run, prepared.inputs, installed)?
+        census = candidate_census(run, installed, baseline)?
+        store_installed_census(run, prepared.inputs, census)?
+        let candidate_report: Borrowed[BaselineReport] = census.report
         parity = run.trace.begin("seed-installed-parity")?
         compared: Result[None, str] = match reference:
-            Some(reference_log) => compare_reference(run, reference_log, candidate_report)
+            Some(reference_report) => compare_reference(run, reference_report, candidate_report)
             None => Err("installed qualification requires a seed reference census")
         run.trace.finish_result[None](parity, compared)?
         counts = Some(candidate_report.counts)
@@ -315,19 +315,19 @@ def resume_fixed_point(options: ReleaseOptions) -> Result[Path, str]:
     return Ok(output.joinpath(FIXED_POINT_RESUME).joinpath(RELEASE_RECEIPT))
 
 
-def prepare_and_build(run: ReleaseRun) -> Result[tuple[Candidate, Option[Path]], str]:
+def prepare_and_build(run: ReleaseRun) -> Result[tuple[Candidate, Option[BaselineReport]], str]:
     """Prepare release inputs, then retire the stage at the handoff from its last client to candidate production."""
     seed = ReleaseResidents.build(run.seed_oven, run.seed_home)
     prepared = prepare_build_inputs(run)
     match prepared:
-        Err(message) => return seed.finish(finish_build_home[tuple[Candidate, Option[Path]]](run, run.seed_oven, Err(message)))
+        Err(message) => return seed.finish(finish_build_home[tuple[Candidate, Option[BaselineReport]]](run, run.seed_oven, Err(message)))
         Ok(supply) =>
             if run.options.build_stage:
                 return produce_candidate(run, supply, None)
             reference = match start_reference_census(run, seed_build_environment(run)?):
                 Ok(started) => started
                 Err(message) =>
-                    return seed.finish(finish_build_home[tuple[Candidate, Option[Path]]](run, run.seed_oven, Err(message)))
+                    return seed.finish(finish_build_home[tuple[Candidate, Option[BaselineReport]]](run, run.seed_oven, Err(message)))
             return produce_candidate(run, supply, Some(reference))
 
 
@@ -349,8 +349,8 @@ def prepare_build_inputs(run: ReleaseRun) -> Result[Option[tuple[PreparedRegistr
 def produce_candidate(
     run: ReleaseRun,
     registry: Option[tuple[PreparedRegistrySupply, RegistryPinTransition]],
-    reference: Option[BackgroundStep],
-) -> Result[tuple[Candidate, Option[Path]], str]:
+    reference: Option[ReferenceWorker],
+) -> Result[tuple[Candidate, Option[BaselineReport]], str]:
     """Adopt a bundle or produce it through an explicit seed-to-candidate home handoff."""
     match registry:
         None => return finish_seed(run, reference, adopt_candidate(run))
@@ -361,7 +361,7 @@ def produce_candidate(
                 Err(_) => run.seed_oven
             tools, reference_log = match finish_seed(run, reference, opened):
                 Ok(ready) => ready
-                Err(message) => return finish_build_home[tuple[Candidate, Option[Path]]](run, launcher, Err(message))
+                Err(message) => return finish_build_home[tuple[Candidate, Option[BaselineReport]]](run, launcher, Err(message))
             built = finish_build_home(run, launcher, build_candidate(run, tools, supply, transition))?
             reclaim(run, "seed-conductor-bakery", [seed_conductor_bakery(run)])?
             return Ok((built, reference_log))
@@ -705,15 +705,14 @@ def reference_census(run: ReleaseRun, timings: Path) -> Result[Path, str]:
 
     1. A finished census of this seed with the same outcome inputs, from this release's reference run or the installed
        census of the release that built the seed, is read back, and its origin is named in the timings and the receipt.
-    2. Otherwise the seed census runs, and once it has finished it is stored for the releases after this one.
+    2. Otherwise run the seed census and leave its closed log for the parent to admit and store.
     """
     project = run.paths.source.joinpath("workspaces/contracts")
     log = run.paths.output.joinpath("reference-contracts.log")
-    seed_manifest = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?).joinpath("toolchain.json")
-    inputs = census_inputs(run.seed_oven, run.seed_lsp, seed_manifest, run.paths.source, run.options.timeout_seconds)?
+    entry = Path(run.options.reference_cache)
     # 1. A stored census of the same inputs is the same measurement.
     cache_started = Instant.now()
-    if let Some((cached, origin)) = stored_census(reference_cache(run), inputs)?:
+    if let Some((cached, origin)) = stored_census(entry)?:
         _ = io_result(cached.copy(log, true, true))?
         retain_reference_origin(run, origin)?
         append_timing(timings, origin.hit_row(), cache_started.elapsed().as_secs_f64())?
@@ -741,12 +740,6 @@ def reference_census(run: ReleaseRun, timings: Path) -> Result[Path, str]:
     )?
     if code > 1:
         return Err(f"reference runner exited {code}")
-    _ = census_results(log)?
-    store_started = Instant.now()
-    source_sha = command_text("git", ["-C", run.paths.source.0, "rev-parse", "HEAD"])?.strip()
-    origin = CensusOrigin(release=run.paths.output.name(), source_sha=source_sha, census="reference")
-    _ = store_census(reference_cache(run), inputs, log, origin)?
-    append_timing(timings, "reference-cache-store", store_started.elapsed().as_secs_f64())?
     return Ok(log)
 
 
@@ -755,25 +748,22 @@ def retain_reference_origin(run: ReleaseRun, origin: CensusOrigin) -> Result[Non
     return write(run.paths.output.joinpath(REFERENCE_ORIGIN), json_result(origin.json().to_pretty_json())? + "\n")
 
 
-def store_installed_census(run: ReleaseRun, inputs: CensusInputs, log: Path) -> Result[None, str]:
+def store_installed_census(run: ReleaseRun, inputs: CensusInputs, census: CensusSnapshot) -> Result[None, str]:
     """
     Store the installed candidate's finished census under the candidate toolchain's inputs. The next integration
     release takes this bundle as its seed, and reads this census back as its reference instead of running it again.
     """
     started = Instant.now()
     origin = CensusOrigin(release=run.paths.output.name(), source_sha=run.options.source_sha, census="installed")
-    _ = store_census(reference_cache(run), inputs, log, origin)?
+    _ = store_census(census_entry(reference_cache(run), inputs), census, origin)?
     return append_timing(run.paths.output.joinpath("timings.tsv"), "installed-census-store", started.elapsed().as_secs_f64())
 
 
-def candidate_census(run: ReleaseRun, log: Path, baseline: str) -> Result[BaselineReport, str]:
-    """Read the installed candidate's complete census, enforce the committed baseline, and retain receipt counts."""
-    report = check_baseline(
-        baseline,
-        read(log)?,
-    )?
-    write_json(run.paths.output.joinpath("counts.json"), counts_json(report.counts))?
-    return Ok(report)
+def candidate_census(run: ReleaseRun, log: Path, baseline: str) -> Result[CensusSnapshot, str]:
+    """Admit the candidate census and its committed baseline, retaining the counts for the receipt."""
+    census = CensusSnapshot.read(log, Some(baseline))?
+    write_json(run.paths.output.joinpath("counts.json"), counts_json(census.report.counts))?
+    return Ok(census)
 
 
 pub model PreparedInstallation:
@@ -961,25 +951,15 @@ pub def installed_verification(run: ReleaseRun, installation: PreparedInstallati
     return Ok(log)
 
 
-def compare_reference(run: ReleaseRun, reference: Path, candidate: Borrowed[BaselineReport]) -> Result[None, str]:
-    """Require candidate case keys to equal the seed census and every seed PASS key to remain passing."""
-    reference_report = census_results(reference)?
-    match require_candidate_census(reference_report, candidate):
+def compare_reference(
+    run: ReleaseRun, reference: Borrowed[BaselineReport], candidate: Borrowed[BaselineReport],
+) -> Result[None, str]:
+    """Compare the two already admitted censuses, recording any inventory or PASS difference."""
+    match require_candidate_census(reference, candidate):
         Ok(_) => return Ok(None)
         Err(message) =>
-            write_difference(run.paths.output.joinpath("integration-parity.diff"), reference_report, candidate)?
+            write_difference(run.paths.output.joinpath("integration-parity.diff"), reference, candidate)?
             return Err(message)
-
-
-def census_results(log: Path) -> Result[BaselineReport, str]:
-    """Parse a complete census with its own PASS keys as a temporary baseline."""
-    text = read(log)?
-    mut baseline: list[str] = []
-    for line in text.split("\n"):
-        fields = line.split(" ")
-        if len(fields) >= 2 and fields[0] == "PASS":
-            baseline.append(fields[1])
-    return check_baseline("\n".join(baseline) + "\n", text)
 
 
 def census_step(
