@@ -16,7 +16,7 @@ pub def test_identity_index_reads_one_mapping_and_one_record_at_the_selected_rev
     mut index = RecordIndex.open(empty, "declarations")
     store_result(index.replace("root::main at span 1", None, Some("main")))?
     store_result(index.replace("root::helper at span 3", None, Some("helper")))?
-    store_result(index.replace("other::helper at span 1", None, Some("other")))?
+    store_result(index.replace("other::café\t雪", None, Some("other")))?
     stage_put(writes, "main", b"first body")
     stage_put(writes, "helper", b"helper body")
     stage_put(writes, "other", b"other body")
@@ -38,15 +38,22 @@ pub def test_identity_index_reads_one_mapping_and_one_record_at_the_selected_rev
         BindingLookup.Present(binding) => assert binding.revision == found.binding.revision
         _ => return Err("direct declaration lookup returned no record")
 
+    before_walk = read_counts()
+    assert store_result(reader.identities("root::"))? == ["root::helper at span 3", "root::main at span 1"]
+    assert store_result(reader.identities("other::"))? == ["other::café\t雪"]
+    assert read_counts().records == before_walk.records, "walking identities opened a mapping or target frame"
+
     mut replacement = begin_compared(initial)
     mut changed = RecordIndex.open(initial, "declarations")
-    store_result(changed.replace("root::main at span 1", Some("main"), None))?
-    store_result(changed.replace("root::main at span 8", None, Some("main")))?
+    before_replacement = read_counts()
+    store_result(changed.replace_all({"root::main at span 8": "main", "root::helper at span 3": "helper"}))?
+    assert read_counts().records - before_replacement.records == 3, "replacement must read only prior mappings"
     stage_put(replacement, "main", b"second body")
     store_result(changed.stage(replacement))?
     latest = store_result(commit(replacement))?
     current = RecordIndex.open(latest, "declarations")
     assert store_result(current.lookup("root::main at span 1"))? is None
+    assert store_result(current.lookup("other::café\t雪"))? is None
     assert store_result(reader.lookup("root::main at span 1"))?.is_some()
     found_now = match store_result(current.lookup("root::main at span 8"))?:
         Some(record) => record

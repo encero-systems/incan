@@ -51,13 +51,42 @@ pub class RecordIndex:
                 None => return Err(failure(StoreFailure.Integrity, entry, "identity index lost a listed mapping"))
         return Ok(records)
 
+    pub def identities(self, prefix: str = "") -> Result[list[str], StoreError]:
+        """List the exact live identities in one prefix without opening mapping or target frames."""
+        mut identities: list[str] = []
+        for entry in keys_with_prefix(self.selected, self.entry(prefix))?:
+            identities.append(self.identity(entry)?)
+        return Ok(identities)
+
+    pub def replace_all(mut self, assignments: Borrowed[dict[str, str]]) -> Result[None, StoreError]:
+        """
+        Replace the collection's complete selector set in its compared view.
+        1. Compare each existing mapping once without opening its target.
+        2. Add selectors that the complete live-key walk proved absent.
+        """
+        if len(self.targets) != 0:
+            return Err(failure(StoreFailure.Conflict, self.prefix, "identity replacement already staged"))
+        # 1. Keep the existing mapping witnesses for staging the net edits.
+        mut changes: dict[str, IndexEdit] = {}
+        for entry in keys_with_prefix(self.selected, self.prefix)?:
+            identity = self.identity(entry)?
+            prior = self.target(entry)?
+            if prior is None:
+                return Err(failure(StoreFailure.Integrity, entry, "identity index lost a listed mapping"))
+            changes[entry] = IndexEdit(before=prior, after=assignments.get(identity))
+        # 2. The complete census witnesses the predecessor of each new selector.
+        for identity in assignments.keys():
+            key = assignments[identity]
+            check_assignment(identity, Some(key))?
+            entry = self.entry(identity)
+            if entry not in changes:
+                changes[entry] = IndexEdit(before=None, after=Some(key))
+        self.targets = changes
+        return Ok(None)
+
     pub def replace(mut self, identity: str, previous: Option[str], next: Option[str]) -> Result[None, StoreError]:
         """Prepare an exact insertion, reassignment, or retirement with an expected predecessor."""
-        if identity == "":
-            return Err(failure(StoreFailure.Format, identity, "empty record identity"))
-        if let Some(key) = next:
-            if key == "" or key.startswith(INDEX_PREFIX):
-                return Err(failure(StoreFailure.Format, key, "invalid identity index target"))
+        check_assignment(identity, next)?
         entry = self.entry(identity)
         if entry not in self.targets:
             found = self.target(entry)?
@@ -104,6 +133,46 @@ pub class RecordIndex:
     def entry(self, identity: str) -> str:
         """Preserve the complete identity without delimiter ambiguity or hash collisions."""
         return self.prefix + hexlify(identity.encode("utf-8"))
+
+    def identity(self, entry: str) -> Result[str, StoreError]:
+        """Restore the exact selector from a live key in this collection's prefix."""
+        error = failure(StoreFailure.Integrity, entry, "invalid encoded record identity")
+        encoded = entry.encode("utf-8")
+        start = len(self.prefix)
+        if len(encoded) <= start or (len(encoded) - start) % 2 != 0:
+            return Err(error)
+        mut raw: list[u8] = []
+        for offset in range(start, len(encoded), 2):
+            high = identity_digit(int(encoded[offset]))
+            low = identity_digit(int(encoded[offset + 1]))
+            if high < 0 or low < 0:
+                return Err(error)
+            raw.append((16 * high + low).saturating_resize[u8]())
+        decoded: bytes = raw
+        match decode_text(decoded):
+            Some(identity) =>
+                return Ok(identity)
+            None => pass
+        return Err(error)
+
+
+def identity_digit(code: int) -> int:
+    """Read one lowercase digit of the index's canonical key spelling."""
+    if 48 <= code and code <= 57:
+        return code - 48
+    if 97 <= code and code <= 102:
+        return code - 87
+    return -1
+
+
+def check_assignment(identity: str, target: Option[str]) -> Result[None, StoreError]:
+    """Keep scalar and complete replacements under the same exact mapping rules."""
+    if identity == "":
+        return Err(failure(StoreFailure.Format, identity, "empty record identity"))
+    if let Some(key) = target:
+        if key == "" or key.startswith(INDEX_PREFIX):
+            return Err(failure(StoreFailure.Format, key, "invalid identity index target"))
+    return Ok(None)
 
 
 pub def require_record_base(selected: Snapshot, transaction: Borrowed[Transaction]) -> Result[None, StoreError]:
