@@ -5,6 +5,7 @@ from std.fs import Path
 from files import make_directory, read, write
 from rust_build import RustBuild
 from rust_lint import finding_counts, lint_rust, missing_clippy
+from rust_release_pin import RUST_LINT_COMPONENT, RUST_RELEASE
 from rust_registry import read_registry_units
 from scratch import scratch_directory
 from toolchain import load_toolchain, rust_compiler
@@ -102,7 +103,7 @@ pub def test_a_missing_clippy_names_the_steps_that_add_it() -> None:
     again.
     """
     refusal = missing_clippy(Path("/toolchains/0.6.0-dev.16/sysroot/bin/clippy-driver"))
-    steps = ["rustup component add --toolchain 1.98.0 clippy", "incan toolchain install"]
+    steps = [f"rustup component add --toolchain {RUST_RELEASE} {RUST_LINT_COMPONENT}", "incan toolchain install"]
     named = ["clippy-driver does not exist"] + steps
     for part in named + ["the copy of the pinned Rust toolchain it took when it was installed"]:
         assert part in refusal, refusal
