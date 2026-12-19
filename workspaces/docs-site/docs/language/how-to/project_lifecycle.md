@@ -2,14 +2,14 @@
 
 ## Create a project
 
-Create the directories yourself:
+Create a starter project and enter its directory:
 
 ```bash
-mkdir -p greeter/src greeter/tests
+oven new greeter
 cd greeter
 ```
 
-Write `loaf.toml` with the package identity:
+Use `oven init` to scaffold an existing directory. The generated `loaf.toml` records the package identity:
 
 ```toml
 [project]
@@ -17,7 +17,7 @@ name = "greeter"
 version = "0.1.0"
 ```
 
-Add the entry source and tests as shown in [Getting started](../../tooling/tutorials/getting_started.md). Dev.8 does not provide `new` or `init`.
+Follow [Getting started](../../tooling/tutorials/getting_started.md) to work through the generated source and tests.
 
 ## Choose a source layout
 
@@ -27,14 +27,21 @@ Put application modules under `src/`. For another layout, set `[build] source-ro
 
 ```bash
 incan run src/main.incn
-incan test tests/test_main.incn
+incan test tests
 incan build src/main.incn
 ```
 
-Pass each test file explicitly. A manifest script declaration does not supply an omitted CLI path.
+The test runner discovers the directory's test files recursively.
 
 ## Change metadata
 
-Edit `[project] version` directly when releasing your package. Run checks after a manifest change. Dev.8 has no version-bump or named-environment command.
+Bump the patch version and list the project's environments:
+
+```bash
+oven version patch
+oven env list
+```
+
+Use `oven env show NAME` to inspect an environment and `oven env run NAME SCRIPT` to run a declared script. See the [CLI reference](../../tooling/reference/cli_reference.md#oven-env) for argument and project selection rules.
 
 For several projects in one repository, see [Work with several projects](workspaces.md).
