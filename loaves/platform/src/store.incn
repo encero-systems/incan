@@ -100,6 +100,7 @@ pub from loaf.store.request_reads import (
 )
 from loaf.store.segment_data import SegmentData
 from loaf.store.stage import stage_view
+from loaf.store.replay_control import retire_replay
 from loaf.store.releases import check_selection
 from loaf.store.publication_receipt import pinned_publication
 pub from loaf.store.publication_receipt import Publication
@@ -214,10 +215,11 @@ pub model Snapshot:
 
     pub def publish_views(
         self, views: list[ViewRoot], transaction: str, execution_view: str,
-        histories: Rc[dict[str, ViewHistory]],
+        histories: Rc[dict[str, ViewHistory]], explicit_replay_view: str = "",
     ) -> Result[Publication, StoreError]:
         """Write and sync the next manifest, then replace `CURRENT`; the caller holds the publication lock."""
         root = self.root
+        selected_views = retire_replay(self, views, histories.as_ref(), transaction, explicit_replay_view)?
         writing = begin_work()
         following = self.generation + 1
         schema = match len(histories.as_ref()) == 0:
@@ -225,7 +227,7 @@ pub model Snapshot:
             false => MANAGED_MANIFEST_SCHEMA
         mut lines = [schema, f"generation {following}", f"parent {self.generation} {self.digest}"]
         lines.append(f"transaction {transaction}")
-        for entry in views:
+        for entry in selected_views:
             if entry.root == "":
                 lines.append(f"view {entry.view}")
             else:
@@ -244,7 +246,7 @@ pub model Snapshot:
         if execution_view != "":
             returned_view = execution_view
         mut selected_index = ""
-        for entry in views:
+        for entry in selected_views:
             if entry.view == returned_view:
                 selected_index = entry.root
         mut selected = Snapshot(
@@ -253,7 +255,7 @@ pub model Snapshot:
             digest=digest,
             view=returned_view,
             index=selected_index,
-            views=Rc.new(views),
+            views=Rc.new(selected_views),
             histories=histories,
         )
         selected = selected.proven()
@@ -1145,9 +1147,10 @@ pub def switch(
 
 pub def switch_history(
     latest: Snapshot, views: list[ViewRoot], transaction: str, histories: Rc[dict[str, ViewHistory]],
+    explicit_replay_view: str = "",
 ) -> Result[Snapshot, StoreError]:
     """Publish policy and selected roots through the store's one durability boundary."""
-    return latest.publish_views(views, transaction, "", histories).map((value) => value.snapshot)
+    return latest.publish_views(views, transaction, "", histories, explicit_replay_view).map((value) => value.snapshot)
 
 
 pub def claim(root: Path, key: str) -> Result[LockGuard, StoreError]:

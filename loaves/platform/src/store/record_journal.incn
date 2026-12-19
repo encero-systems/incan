@@ -9,12 +9,15 @@ from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write, binding_revision
 from loaf.store.index import Entry
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, decode_text, failure
+from loaf.store.history import current_revision
 from loaf.store.record_index import require_record_base
 from loaf.store.record_rows import StoreRow, optional_text, optional_text_cell
 
+from loaf.store.replay_control import JOURNAL_PREFIX, journal_expiry, replay_floor
+
 const JOURNAL_SHAPE: str = "incan.store.record-change-batch/1"
 const JOURNAL_SELECTOR: bytes = b"\x4d\x21\x60\xb9\x59\x3e\x00"
-const JOURNAL_PREFIX: str = "incan.store.record-journal/1\t"
+
 
 
 pub enum RecordChangeKind:
@@ -55,6 +58,28 @@ pub model RecordCursor:
 
     pub scope: str
     pub head: str
+    pub revision: int = 0
+
+
+pub model RecordHistoryGap:
+    """A requested observation and the earliest revision still admitted for replay."""
+
+    pub requested: RecordCursor
+    pub oldest_revision: int
+
+
+pub enum RecordReplayFailure:
+    """A replay refused by retention or by the underlying store."""
+
+    HistoryGap(RecordHistoryGap)
+    Store(StoreError)
+
+    pub def message(self) -> str:
+        """Describe a replay refusal without changing its typed outcome."""
+        match self:
+            RecordReplayFailure.HistoryGap(gap) =>
+                return f"saved revision {gap.requested.revision} precedes replay floor {gap.oldest_revision}"
+            RecordReplayFailure.Store(error) => return error.message()
 
 
 model RecordChangeBatch:
@@ -80,25 +105,32 @@ pub class RecordJournal:
         """Identify the physical store and read the selected head without opening changed records."""
         identity = store_identity(self.selected.root)?
         scope = identity + "\t" + self.selected.view + "\t" + self.prefix
-        return Ok(RecordCursor(scope=scope, head=self.head()?))
+        return Ok(RecordCursor(scope=scope, head=self.head()?, revision=current_revision(self.selected)))
 
-    pub def changes_since(self, cursor: Borrowed[RecordCursor]) -> Result[list[RecordChange], StoreError]:
+    pub def changes_since(self, cursor: Borrowed[RecordCursor]) -> Result[list[RecordChange], RecordReplayFailure]:
         """
         Return every transition after the cursor, in commit order and then by key.
-        1. Match the cursor to this journal.
+        1. Match the cursor to this journal and its replay floor.
         2. Open only the appended batches up to the saved head.
         3. Return oldest changes first.
         """
-        # 1. An observation names one journal.
-        mut current = self.cursor()?
+        # 1. An observation names one journal and holds no retention beyond its floor.
+        mut current = self.cursor().map_err((error) => RecordReplayFailure.Store(error))?
         if current.scope != cursor.scope:
-            return Err(failure(StoreFailure.Conflict, self.prefix, "cursor belongs to another journal"))
+            return Err(RecordReplayFailure.Store(failure(
+                StoreFailure.Conflict, self.prefix, "cursor belongs to another journal",
+            )))
+        if let Some(floor) = replay_floor(self.selected).map_err((error) => RecordReplayFailure.Store(error))?:
+            if cursor.revision < floor:
+                return Err(RecordReplayFailure.HistoryGap(RecordHistoryGap(requested=cursor, oldest_revision=floor)))
         # 2. Follow the journal's verified chain back to the observation.
         mut batches: list[list[RecordChange]] = []
         while current.head != cursor.head:
             if current.head == "":
-                return Err(failure(StoreFailure.Conflict, self.prefix, "cursor is outside this journal's ancestry"))
-            batch = self.batch(current.head)?
+                return Err(RecordReplayFailure.Store(failure(
+                    StoreFailure.Conflict, self.prefix, "cursor is outside this journal's ancestry",
+                )))
+            batch = self.batch(current.head).map_err((error) => RecordReplayFailure.Store(error))?
             current.head = batch.previous
             batches.append(batch.rows)
         # 3. The append order is the publication order.
@@ -122,7 +154,10 @@ pub class RecordJournal:
             Value.Text(previous), Value.List([change_value(change) for change in rows]),
         ])?
         name = hexlify(sha256.digest(encoded))
-        writes.append(Rc.new(Write(key=self.batch_key(name), kind=KIND_VALUE, value=encoded, expect=EXPECT_ANY)))
+        batch = self.batch_key(name)
+        writes.append(Rc.new(Write(key=batch, kind=KIND_VALUE, value=encoded, expect=EXPECT_ANY)))
+        expiry: Write = journal_expiry(batch, self.selected.generation + 1)?
+        writes.append(Rc.new[Write](expiry))
         writes.append(Rc.new(Write(key=head_key, kind=KIND_VALUE, value=name.encode("utf-8"), expect=EXPECT_ANY)))
         return Ok(None)
 

@@ -53,7 +53,9 @@ pub def set_history(root: Path, name: str, policy: HistoryPolicy) -> Result[None
     state.policy = policy
     state.previous = available(state, now)
     histories[name] = state
-    _ = switch_history(latest, latest.views.as_ref(), begin(latest).id, Rc.new(histories))?
+    _ = switch_history(
+        latest, latest.views.as_ref(), begin(latest).id, Rc.new(histories), explicit_replay_view=name,
+    )?
     return Ok(None)
 
 

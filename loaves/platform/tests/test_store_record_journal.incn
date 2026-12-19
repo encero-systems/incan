@@ -10,7 +10,7 @@ from loaf.store import (
 )
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.memory import root
-from loaf.store.record_journal import RecordChangeKind, RecordJournal
+from loaf.store.record_journal import RecordChangeKind, RecordJournal, RecordReplayFailure
 from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write
 
 
@@ -40,7 +40,7 @@ pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_obser
     journal = RecordJournal.open(third, "declarations")
 
     before = read_counts()
-    changes = store_result(journal.changes_since(cursor))?
+    changes = journal.changes_since(cursor).map_err((error) => error.message())?
     after = read_counts()
     assert after.records - before.records == 3, "expected one head and the two appended batches"
     assert after.listed == before.listed, "a journal observation enumerated store keys"
@@ -52,7 +52,7 @@ pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_obser
     assert changes[1].before == revision(first, "modify")? and changes[1].after == revision(third, "modify")?
     assert store_result(changes[2].kind())? == RecordChangeKind.Retired
     assert changes[2].before == revision(second, "retire")? and changes[2].after is None
-    assert len(store_result(RecordJournal.open(first, "declarations").changes_since(cursor))?) == 0
+    assert len(RecordJournal.open(first, "declarations").changes_since(cursor).map_err((error) => error.message())?) == 0
 
     mut unchanged = begin_compared(third)
     stage_put(unchanged, "add", b"new")
@@ -88,7 +88,7 @@ def verify_shared_revision() -> Result[None, str]:
     match store_result(lookup_binding_metadata(latest, "shared"))?:
         BindingLookup.Present(binding) => assert binding.semantic_digest == hexlify(sha256.digest(b"two"))
         _ => return Err("the shared binding did not expose its authenticated value digest")
-    changes = store_result(RecordJournal.open(latest, "shared").changes_since(cursor))?
+    changes = RecordJournal.open(latest, "shared").changes_since(cursor).map_err((error) => error.message())?
     assert len(changes) == 2
     assert changes[0].before is None and changes[0].after == revision(first, "shared")?
     assert changes[1].before == changes[0].after and changes[1].after == revision(latest, "shared")?
@@ -110,7 +110,8 @@ def verify_recreated_store() -> Result[None, str]:
     reopened = store_result(commit(publication))?
     match RecordJournal.open(reopened, "records").changes_since(cursor):
         Ok(_) => return Err("a prior store's cursor replayed the new store's journal")
-        Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
+        Err(RecordReplayFailure.Store(error)) => assert error.kind == StoreFailure.Conflict, error.message()
+        Err(error) => return Err(error.message())
     return Ok(None)
 
 

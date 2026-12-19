@@ -1,0 +1,39 @@
+"""A policy-managed journal retires expired replay keys through its next selection."""
+
+from std.datetime.runtime import Duration
+from loaf.error_text import store_result
+from loaf.store import Snapshot, begin_compared, commit, keys, snapshot, stage_put
+from loaf.store.files import StoreError
+from loaf.store.history import set_history
+from loaf.store.history_state import HistoryPolicy
+from loaf.store.memory import root
+from loaf.store.record_journal import RecordJournal, RecordReplayFailure
+
+
+pub def test_explicit_replay_floor_retires_old_batches_and_refuses_the_saved_position() -> Result[None, str]:
+    """Old replay observations lose access through the new view while an older selected reader stays valid."""
+    store = root().managed()
+    first = store_result(append_change(store_result(snapshot(store))?, b"before"))?
+    saved = store_result(RecordJournal.open(first, "items").cursor())?
+    policy = HistoryPolicy(expire_after=Some(Duration.seconds(0)), keep_last=0)
+    store_result(set_history(store, first.view, policy))?
+    second = store_result(append_change(store_result(snapshot(store))?, b"after"))?
+    match RecordJournal.open(second, "items").changes_since(saved):
+        Err(RecordReplayFailure.HistoryGap(gap)) =>
+            assert gap.requested.revision == saved.revision and gap.oldest_revision == second.generation
+        Err(error) => return Err(error.message())
+        Ok(_) => return Err("the expired cursor replayed history")
+    assert RecordJournal.open(first, "items").changes_since(saved).is_ok(), "an older live reader lost its selection"
+    prior = store_result(keys(first))?
+    current = store_result(keys(second))?
+    assert len([key for key in prior if key.endswith(saved.head)]) > 0
+    assert len([key for key in current if key.endswith(saved.head)]) == 0, "expired replay keys remain selected"
+    return Ok(None)
+
+
+def append_change(view: Snapshot, value: bytes) -> Result[Snapshot, StoreError]:
+    """Append one journaled write through the ordinary publication path."""
+    mut writes = begin_compared(view)
+    stage_put(writes, "item", value)
+    RecordJournal.open(view, "items").observe(writes, {"item"})?
+    return commit(writes)
