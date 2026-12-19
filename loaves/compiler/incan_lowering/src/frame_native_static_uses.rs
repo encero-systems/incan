@@ -43,9 +43,11 @@ impl FrameSelection<'_> {
                     argument,
                     body,
                 } = closed;
+                let declaration = dependencies.calls.len();
                 let helper = dependencies.retain_static_reader(signature, kind.clone(), span);
                 (
                     helper,
+                    declaration,
                     incan_mir_plan_native::Callee {
                         kind,
                         span: span.clone(),

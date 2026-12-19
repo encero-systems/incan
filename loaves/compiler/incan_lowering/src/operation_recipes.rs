@@ -447,6 +447,7 @@ impl OperationClosure {
         operator: internal_models_native::namespace_nominal_records::CheckedComparison,
         guarded: Option<(
             usize,
+            usize,
             incan_mir_plan_native::Callee,
             usize,
             incan_mir_plan_native::Projection,
@@ -472,46 +473,47 @@ impl OperationClosure {
                 input: OperationInput::Primary,
             }
         };
-        let (instruction, effects) = if let Some((position, callee, slot, projection, argument, body)) = guarded {
-            let effect = self.table.effects.len();
-            let helper = effect + 1;
-            self.table.effects.extend([
-                OperationEffect::Target {
-                    callee,
-                    external: None,
-                    declaration: None,
-                },
-                OperationEffect::Helper {
-                    position,
-                    evaluator: None,
-                },
-            ]);
-            let mut effects = vec![effect, helper];
-            let body = body.map_target(|callee| {
-                let position = self.table.effects.len();
-                self.table.effects.push(OperationEffect::Target {
-                    callee,
-                    external: None,
-                    declaration: None,
+        let (instruction, effects) =
+            if let Some((position, declaration, callee, slot, projection, argument, body)) = guarded {
+                let effect = self.table.effects.len();
+                let helper = effect + 1;
+                self.table.effects.extend([
+                    OperationEffect::Target {
+                        callee,
+                        external: None,
+                        declaration: Some(declaration),
+                    },
+                    OperationEffect::Helper {
+                        position,
+                        evaluator: None,
+                    },
+                ]);
+                let mut effects = vec![effect, helper];
+                let body = body.map_target(|callee| {
+                    let position = self.table.effects.len();
+                    self.table.effects.push(OperationEffect::Target {
+                        callee,
+                        external: None,
+                        declaration: None,
+                    });
+                    effects.push(position);
+                    position
                 });
-                effects.push(position);
-                position
-            });
-            (
-                ComparisonInstruction::Guarded(GuardedComparisonRecipe {
-                    effect,
-                    helper,
-                    slot,
-                    reversed: read.reversed,
-                    projection,
-                    argument,
-                    body,
-                }),
-                effects,
-            )
-        } else {
-            (ComparisonInstruction::Inline, Vec::new())
-        };
+                (
+                    ComparisonInstruction::Guarded(GuardedComparisonRecipe {
+                        effect,
+                        helper,
+                        slot,
+                        reversed: read.reversed,
+                        projection,
+                        argument,
+                        body,
+                    }),
+                    effects,
+                )
+            } else {
+                (ComparisonInstruction::Inline, Vec::new())
+            };
         self.table.operations.push(OperationRecipe {
             address,
             route: OperationRoute::Compare(ComparisonOperation { operator, instruction }),
