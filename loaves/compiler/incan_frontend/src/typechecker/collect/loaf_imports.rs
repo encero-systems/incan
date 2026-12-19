@@ -109,6 +109,8 @@ pub(in crate::typechecker) struct ResolvedPublicModuleSymbol {
     pub canonical: Option<CanonicalSymbolId>,
     pub source_module_path: Vec<String>,
     pub source_name: String,
+    /// Partial callable checked by the selected namespace member, if it projects an existing declaration.
+    pub partial_projection: Option<PartialProjectionInfo>,
 }
 
 /// Convert a manifest parameter kind into a checked parameter kind.

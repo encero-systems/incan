@@ -68,11 +68,8 @@ impl TypeChecker {
                 return Some(ResolvedType::Unknown);
             }
         };
-        if let Some(library) = resolved.public_library.as_deref()
-            && let Some((_, rest)) = self.loaf_module(&module_path)
-            && let Some(projection) =
-                self.lookup_pub_library_module_partial_projection(library, &rest, member, &callable)
-        {
+        if let Some(mut projection) = resolved.partial_projection {
+            projection.name.clone_from(&callable);
             self.type_info.record_partial_projection(projection);
         }
         if let Some(source) = resolved.source_module_path.as_ref()

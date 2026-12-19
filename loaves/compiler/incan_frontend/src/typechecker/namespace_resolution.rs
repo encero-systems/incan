@@ -2,9 +2,9 @@
 
 use super::{
     CanonicalSymbolId, DependencyMemberLinkLocation, DependencyMemberResolutionFailure, ExportedSymbol, FieldInfo,
-    HashMap, HirSourceSpan, IdentKind, ImportPath, MethodInfo, ModuleInfo, PropertyInfo, ResolvedType, RustItemInfo,
-    SemanticSourceTargetKind, Span, SurfaceTypeId, SymbolKind, SymbolNamespace, SymbolOrigin, SymbolTable, TypeChecker,
-    TypeInfo, VariantInfo, errors, surface_types,
+    HashMap, HirSourceSpan, IdentKind, ImportPath, MethodInfo, ModuleInfo, PartialProjectionInfo, PropertyInfo,
+    ResolvedType, RustItemInfo, SemanticSourceTargetKind, Span, SurfaceTypeId, SymbolKind, SymbolNamespace,
+    SymbolOrigin, SymbolTable, TypeChecker, TypeInfo, VariantInfo, errors, surface_types,
 };
 
 /// The declaration selected from a namespace before the requesting position applies its operation.
@@ -35,6 +35,8 @@ pub(super) struct ResolvedNamespaceMember {
     pub source_name: String,
     /// Public Loaf that owns the namespace, when applicable.
     pub public_library: Option<String>,
+    /// Partial-call projection carried by the selected namespace member.
+    pub partial_projection: Option<PartialProjectionInfo>,
     /// Checked Rust export metadata retained when a compiler surface normalizes a Rust-backed manifest member.
     pub surface_rust_item: Option<RustItemInfo>,
 }
@@ -157,6 +159,7 @@ impl TypeChecker {
             source_module_path: None,
             source_name: head.to_string(),
             public_library: None,
+            partial_projection: None,
             surface_rust_item: None,
         };
         if !matches!(symbol.kind, SymbolKind::Module(_)) || existing.canonical.is_some() {
@@ -200,6 +203,7 @@ impl TypeChecker {
             source_module_path: None,
             source_name,
             public_library,
+            partial_projection: None,
             surface_rust_item: None,
         })
     }
@@ -313,6 +317,7 @@ impl TypeChecker {
             source_module_path: None,
             source_name: member.to_string(),
             public_library: None,
+            partial_projection: None,
             surface_rust_item: None,
         })
     }
@@ -338,6 +343,7 @@ impl TypeChecker {
                 source_module_path: Some(module_path.to_vec()),
                 source_name: member.to_string(),
                 public_library: None,
+                partial_projection: None,
                 surface_rust_item: None,
             });
         }
@@ -355,6 +361,7 @@ impl TypeChecker {
                 source_module_path: Some(child_path),
                 source_name: member.to_string(),
                 public_library: None,
+                partial_projection: None,
                 surface_rust_item: None,
             });
         }
@@ -394,6 +401,7 @@ impl TypeChecker {
             source_module_path,
             source_name: member.to_string(),
             public_library: None,
+            partial_projection: None,
             surface_rust_item: None,
         })
     }
@@ -432,6 +440,7 @@ impl TypeChecker {
                 source_module_path: Some(resolved.source_module_path),
                 source_name: resolved.source_name,
                 public_library: Some(library),
+                partial_projection: resolved.partial_projection,
                 surface_rust_item,
             });
         }
@@ -446,6 +455,7 @@ impl TypeChecker {
                 source_module_path: Some(module_path.to_vec()),
                 source_name: member.to_string(),
                 public_library: None,
+                partial_projection: None,
                 surface_rust_item: None,
             });
         }
@@ -469,6 +479,7 @@ impl TypeChecker {
                 source_module_path: Some(child_path),
                 source_name: member.to_string(),
                 public_library: Some(library),
+                partial_projection: None,
                 surface_rust_item: None,
             });
         }

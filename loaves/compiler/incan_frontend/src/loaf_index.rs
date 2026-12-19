@@ -26,6 +26,8 @@ pub use compiler_record_set::InstalledRecordReads;
 pub use compiler_record_set::install_directory_reader;
 mod lazy_entry;
 mod manifest_input;
+mod namespace_members;
+pub(crate) use namespace_members::NamespaceMemberSelection;
 mod native_reference;
 mod published_artifact;
 pub(crate) use published_artifact::read_fact_manifest;
@@ -559,6 +561,38 @@ impl LoafIndex {
             family = "public-namespace", name = %path.join("::"),
         );
         indexed.public_namespace(path)
+    }
+
+    /// Select a member and its identities from the same authenticated namespace row.
+    pub(crate) fn public_namespace_member(
+        &self,
+        key: &str,
+        path: &[String],
+        member: &str,
+    ) -> Result<NamespaceMemberSelection, LoafIndexError> {
+        let Some(indexed) = self.entries.get(key) else {
+            return Ok(NamespaceMemberSelection::Unresolved);
+        };
+        tracing::trace!(target: "incan::invocation", phase = "dependency_fact", loaf = %indexed.name,
+            family = "public-namespace", name = %path.join("::"));
+        indexed.public_namespace_member(path, member)
+    }
+
+    /// Check the child row's parent-membership proof without opening its enclosing namespace.
+    pub(crate) fn public_namespace_parent_membership(
+        &self,
+        key: &str,
+        path: &[String],
+    ) -> Result<Option<Option<bool>>, LoafIndexError> {
+        let Some(indexed) = self.entries.get(key) else {
+            return Ok(None);
+        };
+        indexed.with_public_namespace(path, |namespace| {
+            namespace
+                .get("parent_members")
+                .and_then(serde_json::Value::as_array)
+                .map(|members| !members.is_empty())
+        })
     }
 
     /// The type scope of the module `module` of the Loaf indexed as `key`, from its own record; `None` when only its

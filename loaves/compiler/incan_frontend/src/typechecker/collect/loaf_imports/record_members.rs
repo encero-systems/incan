@@ -1,7 +1,6 @@
 //! Imports from an installed Loaf settled from its own records (RFC 179): a public namespace by its path and a
 //! member through the stable identities its namespace publishes.
 
-use serde_json::Value;
 use std::sync::Arc;
 
 use super::record_types::RecordSpellings;
@@ -14,6 +13,11 @@ use crate::library_manifest::{
     CanonicalIdentityExport, ExportIdentity, ExportIdentityKind, LibraryIdentityGraph, PackageInternalExports,
     declaration_key,
 };
+
+use crate::loaf_index::NamespaceMemberSelection;
+
+/// The checked records leave resolution to the manifest.
+pub(super) struct UnresolvedRecordModuleMember;
 
 impl TypeChecker {
     /// Bind `from <loaf>[.<path>] import <namespace>, …` from the Loaf's namespace records when every item names one of
@@ -80,7 +84,7 @@ impl TypeChecker {
         }
         let mut members = Vec::with_capacity(items.len());
         for item in items {
-            let Some(resolved) = self.record_module_member(library, &import.module, &item.name) else {
+            let Ok(Some(resolved)) = self.record_module_member(library, &import.module, &item.name) else {
                 return false;
             };
             let Some(source_module_path) = resolved
@@ -203,66 +207,55 @@ impl TypeChecker {
     fn record_namespace_item(&self, library: &str, module: &[String], item: &str) -> bool {
         let mut path = module.to_vec();
         path.push(item.to_owned());
-        if !matches!(self.loaves.public_namespace(library, &path), Ok(Some(_))) {
+        let Ok(Some(parent_membership)) = self.loaves.public_namespace_parent_membership(library, &path) else {
             return false;
-        }
+        };
         if module.is_empty() {
             return matches!(self.loaves.may_export_at_root(library, item), Ok(Some(false)));
         }
-        self.record_proves_no_member(library, module, item)
-    }
-
-    /// Whether the records prove that the public namespace `module_path` of `library` publishes no member named
-    /// `member`, so resolving that member finds nothing, exactly as the manifest's checked API would.
-    pub(in crate::typechecker) fn record_proves_no_member(
-        &self,
-        library: &str,
-        module_path: &[String],
-        member: &str,
-    ) -> bool {
-        self.record_namespace_members(library, module_path, member)
-            .is_some_and(|members| members.is_empty())
-    }
-
-    /// The members the public namespace `module_path` of `library` publishes under `member`, from its records. When
-    /// `member` is also a child namespace, that child's record names them, so the parent's record, which carries every
-    /// member of its child modules, is not read. `None` when the records cannot tell.
-    fn record_namespace_members(&self, library: &str, module_path: &[String], member: &str) -> Option<Vec<Value>> {
-        if module_path.is_empty() {
-            return None;
+        match parent_membership {
+            Some(has_member) => !has_member,
+            None => matches!(
+                self.loaves.public_namespace_member(library, module, item),
+                Ok(NamespaceMemberSelection::Absent)
+            ),
         }
-        let mut child = module_path.to_vec();
-        child.push(member.to_owned());
-        if let Ok(Some(namespace)) = self.loaves.public_namespace(library, &child)
-            && let Some(members) = namespace.get("parent_members").and_then(Value::as_array)
-        {
-            return Some(members.clone());
-        }
-        let namespace = self.loaves.public_namespace(library, module_path).ok()??;
-        Some(namespace_members(&namespace, member).into_iter().cloned().collect())
     }
 
-    /// Resolve a function, constant, static or Rust re-export from its named declaration records and the namespace's
-    /// checked identity. Each overload uses its own records. A Rust re-export binds the canonical Rust item through
-    /// the selected ABI metadata. Returns `None` when the records leave an unresolved identity, type or overload.
-    pub(in crate::typechecker) fn record_module_member(
+    /// Resolve one member from its authenticated namespace selection. Absence and a member whose checked
+    /// identities require the manifest are distinct so the caller never reopens the namespace.
+    pub(super) fn record_module_member(
         &mut self,
         library: &str,
         module_path: &[String],
         member: &str,
+    ) -> Result<Option<ResolvedPublicModuleSymbol>, UnresolvedRecordModuleMember> {
+        let selection = self.loaves.public_namespace_member(library, module_path, member);
+        match selection {
+            Ok(NamespaceMemberSelection::Absent) => Ok(None),
+            Ok(NamespaceMemberSelection::Selected {
+                source_path,
+                identities,
+            }) => self
+                .resolve_selected_record_member(library, module_path, member, source_path, identities)
+                .map(Some)
+                .ok_or(UnresolvedRecordModuleMember),
+            Ok(NamespaceMemberSelection::Unresolved) | Err(_) => Err(UnresolvedRecordModuleMember),
+        }
+    }
+
+    /// Restore the selected source declarations in publication order and resolve their canonical binding.
+    /// A Rust re-export uses the admitted ABI; internal defaults and member partials still require the manifest.
+    fn resolve_selected_record_member(
+        &mut self,
+        library: &str,
+        module_path: &[String],
+        member: &str,
+        source_path: Vec<String>,
+        exports: Vec<ExportIdentity>,
     ) -> Option<ResolvedPublicModuleSymbol> {
         let admitted = self.loaves.admitted(library)?;
         if PackageInternalExports::opened_by(self.project_library.as_deref(), &admitted.name) {
-            // Public records omit the source defaults and member partials private to this project library.
-            return None;
-        }
-        let members = self.record_namespace_members(library, module_path, member)?;
-        let (found, overloads) = members.split_first()?;
-        let source_path: Vec<String> = serde_json::from_value(found.get("source_path")?.clone()).ok()?;
-        if overloads
-            .iter()
-            .any(|overload| overload.get("source_path") != found.get("source_path"))
-        {
             return None;
         }
         let (source_name, source_module) = source_path.split_last()?;
@@ -270,9 +263,7 @@ impl TypeChecker {
             .chain(module_path.iter().cloned())
             .chain(std::iter::once(member.to_owned()))
             .collect::<Vec<_>>();
-        let namespace = self.loaves.public_namespace(library, module_path).ok()??;
-        let exports: Vec<ExportIdentity> = serde_json::from_value(namespace.get("identities")?.clone()).ok()?;
-        let declarations = self.record_member_declarations(library, &public_path, &source_path, &exports)?;
+        let declarations = self.record_member_declarations(library, &source_path, &exports)?;
         let mut remapping = HashMap::new();
         let alias = if let [declaration] = declarations.as_slice()
             && let ApiDeclaration::Alias(alias) = declaration.as_ref()
@@ -301,10 +292,9 @@ impl TypeChecker {
                 let matching = exports
                     .iter()
                     .filter(|identity| {
-                        identity.public_path == public_path
-                            && alias.map_or(identity.source_path == source_path, |(target, _)| {
-                                identity.target_path() == Some(target.as_slice())
-                            })
+                        alias.map_or(identity.source_path == source_path, |(target, _)| {
+                            identity.target_path() == Some(target.as_slice())
+                        })
                     })
                     .collect::<Vec<_>>();
                 let [identity] = matching.as_slice() else {
@@ -339,6 +329,7 @@ impl TypeChecker {
             canonical,
             source_module_path,
             source_name,
+            partial_projection: None,
         })
     }
 
@@ -346,16 +337,11 @@ impl TypeChecker {
     fn record_member_declarations(
         &self,
         library: &str,
-        public_path: &[String],
         source_path: &[String],
         exports: &[ExportIdentity],
     ) -> Option<Vec<Arc<ApiDeclaration>>> {
-        let mut selected = exports
-            .iter()
-            .filter(|export| export.public_path == public_path)
-            .peekable();
-        if selected
-            .peek()
+        if exports
+            .first()
             .is_some_and(|export| export.kind == ExportIdentityKind::Alias)
         {
             let qualified = source_path.join("::");
@@ -365,7 +351,8 @@ impl TypeChecker {
             };
             return Some(vec![self.loaves.scoped_declaration(library, key).ok()??]);
         }
-        selected
+        exports
+            .iter()
             .filter(|export| export.source_path == source_path)
             .map(|export| {
                 let canonical = export.canonical.as_ref()?.hydrate()?;
@@ -413,15 +400,4 @@ impl TypeChecker {
             .or_else(|| graph.canonical_for_public_path(public_path));
         Some((SymbolKind::FunctionOverloads(candidates), canonical))
     }
-}
-
-/// The members a namespace record publishes under `name`.
-fn namespace_members<'a>(namespace: &'a Value, name: &str) -> Vec<&'a Value> {
-    namespace
-        .get("members")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|member| member.get("name").and_then(Value::as_str) == Some(name))
-        .collect()
 }

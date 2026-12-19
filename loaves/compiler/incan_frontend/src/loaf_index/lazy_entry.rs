@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::manifest_input::compiler_generation;
 use super::manifest_input::{self, Generation, generation};
+use super::namespace_members::{NamespaceDirectory, NamespaceMemberSelection};
 use super::{LIBRARY_MANIFEST_EXTENSION, LoafArtifact, LoafEntry, LoafIdentity, LoafIndexError, LoafNamespace};
 use crate::api_metadata::ApiDeclaration;
 use crate::library_manifest::capabilities::Contributions;
@@ -115,6 +116,7 @@ pub(super) struct IndexedLoaf {
     /// The records read by family and name, kept for the rest of the compilation so each is read once; `None` where
     /// the installed set holds no such record.
     named: Arc<Mutex<NamedRecords>>,
+    namespace_directories: Arc<Mutex<HashMap<Vec<String>, Arc<NamespaceDirectory>>>>,
     scoped: Arc<Mutex<ScopedRecords>>,
     scoped_failure: Arc<OnceLock<LoafIndexError>>,
     /// The one admitted install record, including any authentication failure, for this indexed owner.
@@ -167,6 +169,7 @@ impl IndexedLoaf {
             vocabulary: Arc::default(),
             rust_abi: Arc::default(),
             named: Arc::default(),
+            namespace_directories: Arc::default(),
             scoped: Arc::default(),
             scoped_failure: Arc::default(),
             install: Arc::default(),
@@ -532,13 +535,63 @@ impl IndexedLoaf {
 
     /// One public namespace by its path in the selected Loaf's authenticated directory.
     pub fn public_namespace(&self, path: &[String]) -> Result<Option<serde_json::Value>, LoafIndexError> {
-        let Some(values) = self.named_records(RecordFamily::PublicNamespace.as_str(), &path.join("::"))? else {
+        self.with_public_namespace(path, Clone::clone)
+    }
+
+    /// Borrow the admitted row for a namespace-only reader while its shared payload remains live.
+    pub(super) fn with_public_namespace<T>(
+        &self,
+        path: &[String],
+        select: impl FnOnce(&serde_json::Value) -> T,
+    ) -> Result<Option<T>, LoafIndexError> {
+        let Some(values) = self.public_namespace_rows(path)? else {
             return Ok(None);
         };
-        match values.as_slice() {
-            [namespace] => Ok(Some(namespace.clone())),
-            _ => Err(self.inventory_mismatch("a public namespace record differs from its admitted inventory")),
+        Ok(values.first().map(select))
+    }
+
+    /// Choose membership and identities through one directory over the admitted row.
+    pub(super) fn public_namespace_member(
+        &self,
+        path: &[String],
+        member: &str,
+    ) -> Result<NamespaceMemberSelection, LoafIndexError> {
+        let mut directories = self
+            .namespace_directories
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let directory = if let Some(directory) = directories.get(path) {
+            Arc::clone(directory)
+        } else {
+            // A child row can prove absence without opening the wider parent namespace.
+            let mut child = path.to_vec();
+            child.push(member.to_owned());
+            if let Ok(Some(true)) = self.with_public_namespace(&child, |namespace| {
+                namespace
+                    .get("parent_members")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            }) {
+                return Ok(NamespaceMemberSelection::Absent);
+            }
+            let Some(values) = self.public_namespace_rows(path)? else {
+                return Ok(NamespaceMemberSelection::Unresolved);
+            };
+            let directory = Arc::new(NamespaceDirectory::new(values));
+            directories.insert(path.to_vec(), Arc::clone(&directory));
+            directory
+        };
+        drop(directories);
+        Ok(directory.select(&self.name, path, member))
+    }
+
+    /// Require exactly one admitted record at a public namespace address.
+    fn public_namespace_rows(&self, path: &[String]) -> Result<Option<Arc<Vec<serde_json::Value>>>, LoafIndexError> {
+        let values = self.named_records(RecordFamily::PublicNamespace.as_str(), &path.join("::"))?;
+        if values.as_ref().is_some_and(|values| values.len() != 1) {
+            return Err(self.inventory_mismatch("a public namespace record differs from its admitted inventory"));
         }
+        Ok(values)
     }
 
     /// The authenticated type scope of a module. Only an absent row yields `None`; invalid contents refuse admission.

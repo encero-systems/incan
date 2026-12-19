@@ -2,9 +2,9 @@
 
 use super::deferred_layouts::DeclaringScopes;
 use super::{
-    CanonicalSymbolId, FunctionOverloadInfo, HashSet, LibraryManifest, ManifestExportRef, PartialProjectionInfo,
-    ResolvedPublicModuleSymbol, Span, StaticInfo, SymbolKind, TypeChecker, TypeInfo, VariableInfo, VariantInfo,
-    canonical_public_library_type_name, resolved_type_from_manifest_type_ref,
+    CanonicalSymbolId, FunctionOverloadInfo, HashSet, LibraryManifest, ManifestExportRef, ResolvedPublicModuleSymbol,
+    Span, StaticInfo, SymbolKind, TypeChecker, TypeInfo, VariableInfo, VariantInfo, canonical_public_library_type_name,
+    resolved_type_from_manifest_type_ref,
 };
 use crate::library_manifest::CanonicalIdentityExport;
 use crate::library_manifest::compiler_records::RecordFamily;
@@ -155,14 +155,11 @@ impl TypeChecker {
                 canonical,
                 source_module_path: self.loaf_binding_root(library),
                 source_name: member.to_string(),
+                partial_projection: None,
             }));
         }
-        if let Some(resolved) = self.record_module_member(library, module_path, member) {
-            return Ok(Some(resolved));
-        }
-        // A name the namespace's records prove it does not publish, such as one of its child modules, is no member.
-        if self.record_proves_no_member(library, module_path, member) {
-            return Ok(None);
+        if let Ok(resolved) = self.record_module_member(library, module_path, member) {
+            return Ok(resolved);
         }
         let Some(manifest) = self
             .loaves
@@ -181,6 +178,7 @@ impl TypeChecker {
             canonical: resolved.canonical,
             source_module_path,
             source_name: resolved.source_name,
+            partial_projection: resolved.partial_projection,
         }))
     }
 
@@ -206,30 +204,6 @@ impl TypeChecker {
             .identity_graph
             .canonical_for_public_name(member);
         Some((kind, canonical))
-    }
-
-    /// Resolve partial-call projection metadata for a member reached through a checked public module namespace.
-    pub(in crate::typechecker) fn lookup_pub_library_module_partial_projection(
-        &mut self,
-        library: &str,
-        module_path: &[String],
-        member: &str,
-        binding_name: &str,
-    ) -> Option<PartialProjectionInfo> {
-        // A plain function its records settle projects no partial call, and neither does a name they prove absent.
-        if self.record_module_member(library, module_path, member).is_some()
-            || self.record_proves_no_member(library, module_path, member)
-        {
-            return None;
-        }
-        let manifest = std::sync::Arc::clone(&self.loaves.entry(library)?.artifact.manifest);
-        let mut projection = self
-            .public_module_member(library, &manifest, module_path, member)
-            .ok()
-            .flatten()?
-            .partial_projection?;
-        projection.name = binding_name.to_string();
-        Some(projection)
     }
 
     /// Seed internal semantic caches for one `pub::` library's exported types and traits.
