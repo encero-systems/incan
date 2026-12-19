@@ -16,11 +16,11 @@ pub use declaration::{
 };
 
 pub(crate) use declaration::address_implementation;
-pub(crate) use implementation_rows::{CheckedImplementations, ImplementationRows, RustSignatureView};
+pub(crate) use implementation_rows::{CheckedImplementations, ImplementationRows, NameProjection, RustSignatureView};
 pub(crate) use public_names::type_paths;
 pub use public_names::{RustPublicRoot, RustTypeIdentity, RustTypeNames, select_rust_type};
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{File, Metadata};
@@ -814,38 +814,24 @@ impl RustAbiCache {
         };
         let (signature_digest, signature) = declaration::split_signature(&definition.signature)?;
         let definition_exported = definition.exported;
-        let changed = Cell::new(false);
-        let observe = |display: &str| {
-            let selected = project.and_then(|project| project(display));
-            changed.set(changed.get() || selected.is_some());
-            selected
-        };
+        let names = NameProjection::new(project);
         let storage = incan_lang::interop::metadata::rust_thread_safety_owner(path).is_some();
         let (kind, fields) = if storage {
             declaration::restore_storage(
                 definition.storage.as_deref().ok_or_else(malformed_cache)?,
                 &self.strings,
                 project,
-                |key| view.implementation(key, || self.implementation(key, project)),
+                |key| {
+                    view.implementation(key, &names, |names| {
+                        names.read(|project| self.implementation(key, project))
+                    })
+                },
             )?
         } else {
-            (
-                self.definition_signature(
-                    signature,
-                    project.map(|project| {
-                        if view.keeps_definition() {
-                            &observe as &strings::PathProjection
-                        } else {
-                            project
-                        }
-                    }),
-                    view,
-                )?,
-                Vec::new(),
-            )
+            (self.definition_signature(signature, &names, view)?, Vec::new())
         };
-        let defining_kind = if view.keeps_definition() && changed.get() {
-            Some(self.definition_signature(signature, None, RustSignatureView::Publication)?)
+        let defining_kind = if view.keeps_definition() && names.changed() {
+            Some(self.definition_signature(signature, &NameProjection::new(None), RustSignatureView::Publication)?)
         } else {
             None
         };
@@ -888,11 +874,15 @@ impl RustAbiCache {
     fn definition_signature(
         &self,
         signature: &[u8],
-        project: Option<&strings::PathProjection>,
+        names: &NameProjection<'_>,
         view: RustSignatureView<'_>,
     ) -> Result<RustItemKind, RustAbiCacheError> {
-        declaration::restore_signature(signature, &self.strings, project, |key| {
-            view.implementation(key, || self.implementation(key, project))
+        names.read(|project| {
+            declaration::restore_signature(signature, &self.strings, project, |key| {
+                view.implementation(key, names, |names| {
+                    names.read(|project| self.implementation(key, project))
+                })
+            })
         })
     }
 

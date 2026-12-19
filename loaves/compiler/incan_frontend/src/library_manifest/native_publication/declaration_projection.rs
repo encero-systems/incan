@@ -1,7 +1,5 @@
 //! Project checked Rust declarations into record rows and restore those rows for lookup.
 
-use std::cell::Cell;
-
 use incan_lang::interop::metadata::rust_thread_safety_owner;
 use incan_lang::interop::{RustAutoTraitImpl, RustImplementedTrait, RustItemKind, RustItemMetadata, RustVisibility};
 use internal_models_native::library_declaration_rows::{
@@ -19,7 +17,9 @@ use super::{
     CompilerRecord, ImplementationKeys, LibraryManifestError, NativeAliasBinding, REACHABLE_DECLARATION_ORDINAL,
     declaration_family, defining_library, fact_value, implementation_spellings, invalid,
 };
-use crate::rust_abi_cache::{NativeDeclaration, NativeLookup, attach_implementations};
+use crate::rust_abi_cache::{
+    NameProjection, NativeDeclaration, NativeLookup, RustSignatureView, attach_implementations,
+};
 
 const IMPLEMENTATION_SLOTS: &str = "implementation_slots";
 const STRUCTURAL_IMPLEMENTATIONS: &str = "structural_implementations";
@@ -563,18 +563,15 @@ pub(super) fn restore_native(
     exported: bool,
     alias: Option<NativeAliasBinding>,
     project: Option<&dyn Fn(&str) -> Option<String>>,
-    keep_signature: bool,
-    templates: impl Fn(
-        &[LibraryDeclarationKey],
-        &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Vec<RustImplementedTrait>, LibraryManifestError>,
+    view: RustSignatureView<'_>,
+    read_template: impl Fn(
+        &LibraryDeclarationKey,
+        Option<&dyn Fn(&str) -> Option<String>>,
+    ) -> Result<RustImplementedTrait, LibraryManifestError>,
 ) -> Result<NativeLookup, LibraryManifestError> {
-    let changed = Cell::new(false);
-    let display = |text: &str| {
-        let changed_text = project.and_then(|project| project(text));
-        changed.set(changed.get() || changed_text.is_some());
-        changed_text
-    };
+    let names = NameProjection::new(project);
+    let display = |text: &str| names.name(text);
+    let keep_signature = view.keeps_definition();
     let thread_lookup = rust_thread_safety_owner(path).is_some();
     let SelectedNativeSignature {
         mut metadata,
@@ -600,16 +597,20 @@ pub(super) fn restore_native(
     let defining = (keep_signature && project.is_some()).then(|| metadata.clone());
     let mut signature: NativeSignature<Option<String>, RustItemKind> =
         restore_projected(metadata, &display).map_err(invalid)?;
-    signature.kind = restore_implementations(signature.kind, templates(&keys, &display)?, &flags)?;
-    let defining_kind = if keep_signature && changed.get() {
+    let templates = keys
+        .iter()
+        .map(|key| view.implementation(key, &names, |names| names.read(|project| read_template(key, project))))
+        .collect::<Result<Vec<_>, _>>()?;
+    signature.kind = restore_implementations(signature.kind, templates, &flags)?;
+    let defining_kind = if keep_signature && names.changed() {
         let defining: NativeSignature<Option<String>, RustItemKind> =
             restore(defining.ok_or_else(|| invalid("native signature projection lost its defining facts"))?)
                 .map_err(invalid)?;
-        Some(restore_implementations(
-            defining.kind,
-            templates(&keys, &|_| None)?,
-            &flags,
-        )?)
+        let templates = keys
+            .iter()
+            .map(|key| read_template(key, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        Some(restore_implementations(defining.kind, templates, &flags)?)
     } else {
         None
     };
