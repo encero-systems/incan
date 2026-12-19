@@ -70,9 +70,27 @@ impl DeclarationIndexes {
     }
 }
 
-/// One owned native callable declaration. It can cross placements without transporting executable blocks.
+/// A placed callable declaration with the effects visible to rustc.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CallableHeader {
+    /// Independently placed signature and Rust item declarations.
+    pub(crate) abi: CallableHeaderAbi,
+    /// Native effects selected before the frame grants any executable access.
+    pub(crate) native_effects: Vec<Callee>,
+}
+
+impl std::ops::Deref for CallableHeader {
+    type Target = CallableHeaderAbi;
+
+    /// Lend the callable ABI independently of where its effects are carried during transfer.
+    fn deref(&self) -> &Self::Target {
+        &self.abi
+    }
+}
+
+/// The placed callable ABI and its independent injected and Rust item declarations.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CallableHeaderAbi {
     /// Exact native symbol selected by the checked declaration.
     pub(crate) name: String,
     /// The declaration's native ordered parameter carriers and positions.
@@ -87,8 +105,6 @@ pub(crate) struct CallableHeader {
     pub(crate) future_callee: Option<Callee>,
     /// Declared callback and capture operation of the generated native environment.
     pub(crate) injected_call: Option<Callee>,
-    /// Native effects selected before the frame grants any executable access.
-    pub(crate) native_effects: Vec<Callee>,
     /// Checked named Rust constant operands demanded by this callable.
     pub(crate) rust_items: Vec<String>,
     /// Checked native attributes in source application order.
@@ -141,32 +157,38 @@ impl TryFrom<(incan_lowering::OrdinaryFrameSignature<'_>, i64)> for CallableHead
             Ok(Some(callee))
         };
         Ok(Self {
-            name: signature.name.to_owned(),
-            parameters,
-            return_type,
-            is_async: signature.is_async,
-            span: signature.span.clone(),
-            future_callee: place_callee(signature.future_callee)?,
-            injected_call: place_callee(signature.injected_call)?,
-            native_effects: signature
-                .native_effects
-                .iter()
-                .map(|callee| {
-                    let mut callee = callee.clone();
-                    fold_native_callee(&mut callee, source_enums)?;
-                    Ok(callee)
-                })
-                .collect::<Result<_, String>>()?,
-            rust_items: signature.rust_items.to_vec(),
-            attributes: signature.attributes.to_vec(),
-            signature_lifetimes: signature.signature_lifetimes.to_vec(),
-            generic_loans,
-            retained_result_source: signature.retained_result_source,
-            open_parameters: Vec::new(),
-            open_owner: None,
-            leading_slots,
+            native_effects: place_checked_effects(signature.native_effects, source_enums)?,
+            abi: CallableHeaderAbi {
+                name: signature.name.to_owned(),
+                parameters,
+                return_type,
+                is_async: signature.is_async,
+                span: signature.span.clone(),
+                future_callee: place_callee(signature.future_callee)?,
+                injected_call: place_callee(signature.injected_call)?,
+                rust_items: signature.rust_items.to_vec(),
+                attributes: signature.attributes.to_vec(),
+                signature_lifetimes: signature.signature_lifetimes.to_vec(),
+                generic_loans,
+                retained_result_source: signature.retained_result_source,
+                open_parameters: Vec::new(),
+                open_owner: None,
+                leading_slots,
+            },
         })
     }
+}
+
+/// Apply the same native carrier placement to checked effects under either process placement.
+pub(crate) fn place_checked_effects(effects: &[Callee], source_enums: i64) -> Result<Vec<Callee>, String> {
+    effects
+        .iter()
+        .map(|callee| {
+            let mut callee = callee.clone();
+            fold_native_callee(&mut callee, source_enums)?;
+            Ok(callee)
+        })
+        .collect()
 }
 
 impl CallableHeader {
@@ -182,22 +204,24 @@ impl CallableHeader {
             }
         }
         Self {
-            name: function.name.into(),
-            parameters: function.parameters.to_vec(),
-            return_type: function.return_type.clone(),
-            is_async: function.is_async,
-            span: function.span.clone(),
-            future_callee: function.future_callee.cloned(),
-            injected_call: None,
             native_effects,
-            rust_items,
-            attributes: function.attributes.to_vec(),
-            signature_lifetimes: function.signature_lifetimes.to_vec(),
-            generic_loans: function.generic_loans.to_vec(),
-            retained_result_source: function.retained_result_source,
-            open_parameters: function.open_parameters.to_vec(),
-            open_owner: function.open_owner.cloned(),
-            leading_slots: function.leading_slots.map(|slot| slot.cloned()),
+            abi: CallableHeaderAbi {
+                name: function.name.into(),
+                parameters: function.parameters.to_vec(),
+                return_type: function.return_type.clone(),
+                is_async: function.is_async,
+                span: function.span.clone(),
+                future_callee: function.future_callee.cloned(),
+                injected_call: None,
+                rust_items,
+                attributes: function.attributes.to_vec(),
+                signature_lifetimes: function.signature_lifetimes.to_vec(),
+                generic_loans: function.generic_loans.to_vec(),
+                retained_result_source: function.retained_result_source,
+                open_parameters: function.open_parameters.to_vec(),
+                open_owner: function.open_owner.cloned(),
+                leading_slots: function.leading_slots.map(|slot| slot.cloned()),
+            },
         }
     }
 

@@ -7,11 +7,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use incan_lowering::{NativeRecipeExtent, PreparedOrdinaryFrames, RecordedLayouts};
-use incan_mir_plan_native::Plan;
-use serde::{Deserialize, Serialize};
+use incan_mir_plan_native::{Callee, Plan};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::{CheckedBodyProvider, CheckedNativeCompilation, CheckedNativeRoster};
-use crate::native_declarations::{CallableHeader, DeclarationIndexes};
+use crate::native_declarations::{CallableHeader, CallableHeaderAbi, DeclarationIndexes, place_checked_effects};
 use crate::native_plan_report::PlanDigest;
 use crate::native_requirements::{InjectedBody, NativeRequirements};
 
@@ -36,11 +37,52 @@ struct Extent {
 #[derive(Deserialize)]
 struct RosterReceipt {
     declarations: Plan,
-    callables: Vec<CallableHeader>,
+    callables: Vec<WireCallable>,
     requirements: NativeRequirements,
     indexes: DeclarationIndexes,
     injected: BTreeMap<String, InjectedBody>,
     source_enums: i64,
+}
+
+/// A placed ABI with effects only for owners whose effects cannot be restored from a checked frame.
+#[derive(Deserialize)]
+struct WireCallable(CallableHeaderAbi, Option<Vec<Callee>>);
+
+/// Stream the native roster's authorized callable sequence without copying its signatures or effects.
+struct WireCallables<'a> {
+    headers: &'a [CallableHeader],
+    frames: &'a PreparedOrdinaryFrames,
+}
+
+impl Serialize for WireCallables<'_> {
+    /// Omit the placed copy only when the paired checked owner can supply its effects.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(self.headers.len()))?;
+        for (position, header) in self.headers.iter().enumerate() {
+            let carried = self.frames.checked_header_effects(position).is_some();
+            let effects = (!carried).then_some(header.native_effects.as_slice());
+            sequence.serialize_element(&(&header.abi, effects))?;
+        }
+        sequence.end()
+    }
+}
+
+impl WireCallable {
+    /// Restore the placed checked effects or retain the effects of an independently issued header.
+    fn place(self, checked: Option<&[Callee]>, source_enums: i64) -> Result<CallableHeader, String> {
+        let Self(abi, effects) = self;
+        let native_effects = match (effects, checked) {
+            (None, Some(effects)) => place_checked_effects(effects, source_enums)?,
+            (Some(effects), None) => effects,
+            _ => {
+                return Err(format!(
+                    "native effect authority differs from its checked owner {}",
+                    abi.name
+                ));
+            }
+        };
+        Ok(CallableHeader { abi, native_effects })
+    }
 }
 
 impl CheckedNativeCompilation {
@@ -48,11 +90,15 @@ impl CheckedNativeCompilation {
     pub(crate) fn stage(&self, directory: &Path) -> Result<CheckedNativeReceipt, Box<dyn std::error::Error>> {
         let roster = self.roster();
         let bodies = self.body_provider();
+        let pending = bodies.pending.lock().map_err(|why| why.to_string())?;
         let roster = Extent::write(&directory.join(ROSTER), |writer| {
             postcard::to_io(
                 &(
                     roster.declarations.as_ref(),
-                    roster.callables.as_ref(),
+                    WireCallables {
+                        headers: &roster.callables,
+                        frames: &pending,
+                    },
                     roster.requirements.as_ref(),
                     roster.indexes.as_ref(),
                     roster.injected.as_ref(),
@@ -62,7 +108,6 @@ impl CheckedNativeCompilation {
             )?;
             Ok(())
         })?;
-        let pending = bodies.pending.lock().map_err(|why| why.to_string())?;
         let recipes = Extent::write(&directory.join(RECIPES), |writer| {
             pending
                 .write_native_receipt(writer, &self.roster().declarations.externals)
@@ -93,14 +138,20 @@ impl CheckedNativeReceipt {
         if !roster.declarations.functions.is_empty()
             || !frames
                 .owners()
-                .eq(roster.callables.iter().map(|header| header.name.as_str()))
+                .eq(roster.callables.iter().map(|header| header.0.name.as_str()))
         {
             return Err("native declaration roster and checked recipes disagree".into());
         }
+        let callables = roster
+            .callables
+            .into_iter()
+            .enumerate()
+            .map(|(position, header)| header.place(frames.checked_header_effects(position), roster.source_enums))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(CheckedNativeCompilation::from_receipt(
             CheckedNativeRoster {
                 declarations: Arc::new(roster.declarations),
-                callables: roster.callables.into(),
+                callables: callables.into(),
                 requirements: Arc::new(roster.requirements),
                 indexes: Arc::new(roster.indexes),
                 injected: Arc::new(roster.injected),

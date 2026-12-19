@@ -348,6 +348,11 @@ impl OpenFrame<'_> {
 }
 
 impl FrameDeclaration {
+    /// Lend the checked effects that can be restored under this sealed operation owner.
+    pub(crate) fn checked_header_effects(&self) -> Option<&[Callee]> {
+        self.operation_table.as_ref().map(|_| self.native_effects.as_slice())
+    }
+
     /// Lend the line index once per source when encoding the body's prepared recipe.
     pub(crate) fn source_lines(&self) -> &Arc<[i64]> {
         &self.line_starts

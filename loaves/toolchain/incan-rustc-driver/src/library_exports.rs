@@ -435,22 +435,24 @@ mod tests {
             ["NativeDebug", "Record"]
         );
         let collision = [CallableHeader {
-            name: "NativeDebug".into(),
-            parameters: Vec::new(),
-            return_type: PlanType::Unit,
-            is_async: false,
-            span: source_span("facade.incn", 1, 1),
-            future_callee: None,
-            injected_call: None,
             native_effects: Vec::new(),
-            rust_items: Vec::new(),
-            attributes: Vec::new(),
-            signature_lifetimes: Vec::new(),
-            generic_loans: Vec::new(),
-            retained_result_source: -1,
-            open_parameters: Vec::new(),
-            open_owner: None,
-            leading_slots: [Some(PlanType::Unit), None],
+            abi: crate::native_declarations::CallableHeaderAbi {
+                name: "NativeDebug".into(),
+                parameters: Vec::new(),
+                return_type: PlanType::Unit,
+                is_async: false,
+                span: source_span("facade.incn", 1, 1),
+                future_callee: None,
+                injected_call: None,
+                rust_items: Vec::new(),
+                attributes: Vec::new(),
+                signature_lifetimes: Vec::new(),
+                generic_loans: Vec::new(),
+                retained_result_source: -1,
+                open_parameters: Vec::new(),
+                open_owner: None,
+                leading_slots: [Some(PlanType::Unit), None],
+            },
         }];
         let declarations = FacadeDeclarations::new(unit(), CallableDeclarations::Headers(&collision), &[]);
         assert!(matches!(

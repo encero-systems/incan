@@ -15,6 +15,16 @@ use crate::function_frames::FrameDeclaration;
 struct SourceLines(#[serde(with = "crate::receipt_fields")] Arc<[i64]>);
 
 impl PreparedOrdinaryFrames {
+    /// Borrow the authority behind the checked header at the same pending position.
+    pub fn checked_header_effects(&self, position: usize) -> Option<&[incan_mir_plan_native::Callee]> {
+        self.pending
+            .get(position)?
+            .declaration
+            .as_ref()?
+            .recipe_frame()?
+            .checked_header_effects()
+    }
+
     /// Write the exact selected page filenames and digests for transfer before native code generation.
     pub fn stage_native_page_selection(&self, directory: &Path) -> Result<(), std::io::Error> {
         let Some(products) = &self.products else {
