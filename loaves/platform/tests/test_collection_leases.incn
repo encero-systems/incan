@@ -1,0 +1,46 @@
+"""A collection shares an old manifest across independent live view registrations."""
+
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_result
+from loaf.store import begin, commit_group, get, put, snapshot, Snapshot
+from loaf.store.collection import collect_layouts
+from loaf.store.disk import root as disk_root
+from loaf.store.files import observe_work
+from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
+
+static reads: dict[str, int] = {}
+
+
+pub def test_collection_reads_one_manifest_for_its_live_views() -> Result[None, str]:
+    """Collect a newer generation while several leased views still name the same older one."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(scratch.path().0)
+    names = [f"view-{number}" for number in range(12)]
+    initial = [put(begin(store_result(snapshot(root, name))?), "key", b"before") for name in names]
+    _ = store_result(commit_group(initial))?
+    mut leased: list[Snapshot] = []
+    for name in names:
+        leased.append(store_result(snapshot(root, name))?)
+    replacements = [put(begin(view), "key", b"after") for view in leased]
+    _ = store_result(commit_group(replacements))?
+
+    observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_manifest)))
+    collected = collect_layouts(root)
+    observe_work(WorkObserver())
+    _ = store_result(collected)?
+    generations = sorted([count for count in reads.values()])
+    assert generations == [1, 1], f"expected one current and one leased manifest read, got {generations}"
+    for view in leased:
+        assert store_result(get(view, "key"))? == Some(b"before")
+    return Ok(None)
+
+
+def start_observation() -> Option[Clock]:
+    """Time one store operation with the Platform clock."""
+    return begin_span(true)
+
+
+def count_manifest(operation: Operation, key: str, clock: Option[Clock], _bytes: int) -> None:
+    """Count every authenticated manifest read by physical filename."""
+    if operation == Operation.StoreManifestRead and clock is not None:
+        reads[key] = reads.get(key, 0) + 1

@@ -8,15 +8,11 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, natural, place_segment, sync_directory, unreadable_failure
 from loaf.store.index import Location, view_digest
 from loaf.store.path import StorePath as Path
-from loaf.store.segment_data import SegmentData, SegmentFrame, Write
+from loaf.store.segment_data import (
+    COORDINATE_BYTES, DIGEST_BYTES, DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, FRAME_DIGEST, FRAME_LENGTH,
+    FRAME_OFFSET, SegmentData, SegmentFrame, Write, segment_magic,
+)
 from loaf.store.segment_reads import open_segment
-
-const DIRECTORY_HEADER_BYTES: int = 16
-const DIRECTORY_ROW_BYTES: int = 88
-const FRAME_OFFSET: int = 32
-const FRAME_LENGTH: int = 40
-const FRAME_DIGEST: int = 48
-
 
 pub def segment_path(root: Path, segment: str) -> Path:
     """Address the original immutable segment named by index locations."""
@@ -89,10 +85,10 @@ pub model EvacuationCursor:
         mapped = open_segment(path, 0, DIRECTORY_HEADER_BYTES).map_err((error) => unreadable_failure(path, error))?
         let area: Borrowed[MappedFile] = mapped.as_ref()
         header = require_view(path, area.view(0, DIRECTORY_HEADER_BYTES))?
-        magic = require_view(path, header.slice(0, 8))?
-        if magic.to_bytes() != b"INCSEG\x00\x03":
+        magic = require_view(path, header.slice(0, COORDINATE_BYTES))?
+        if magic.to_bytes() != segment_magic():
             return Err(bad_directory(path))
-        count = number(path, header, 8)?
+        count = number(path, header, COORDINATE_BYTES)?
         if count > (area.len() - DIRECTORY_HEADER_BYTES) // DIRECTORY_ROW_BYTES:
             return Err(bad_directory(path))
         return Ok(EvacuationCursor(path=path, segment=segment, mapped=mapped, count=count))
@@ -106,7 +102,7 @@ pub model EvacuationCursor:
         row = require_view(self.path, area.view(row_offset, DIRECTORY_ROW_BYTES))?
         offset = number(self.path, row, FRAME_OFFSET)?
         length = number(self.path, row, FRAME_LENGTH)?
-        digest = hexlify(require_view(self.path, row.slice(FRAME_DIGEST, 32))?.to_bytes())
+        digest = hexlify(require_view(self.path, row.slice(FRAME_DIGEST, DIGEST_BYTES))?.to_bytes())
         if offset < DIRECTORY_HEADER_BYTES + self.count * DIRECTORY_ROW_BYTES:
             return Err(bad_directory(self.path))
         frame = require_view(self.path, area.view(offset, length))?

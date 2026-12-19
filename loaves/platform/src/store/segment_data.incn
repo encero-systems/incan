@@ -9,7 +9,22 @@ from std.primitives.hash import Sha256Hasher, sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedView
 
+# Canonical fixed-width segment directory, shared by encoding and independent frame evacuation.
+pub const LOCATOR_BYTES: int = 32
+pub const COORDINATE_BYTES: int = 8
+pub const DIGEST_BYTES: int = 32
+pub const DIRECTORY_HEADER_BYTES: int = 2 * COORDINATE_BYTES
+pub const FRAME_OFFSET: int = LOCATOR_BYTES
+pub const FRAME_LENGTH: int = FRAME_OFFSET + COORDINATE_BYTES
+pub const FRAME_DIGEST: int = FRAME_LENGTH + COORDINATE_BYTES
+pub const DIRECTORY_ROW_BYTES: int = FRAME_DIGEST + DIGEST_BYTES + COORDINATE_BYTES
+
 const SEGMENT_BUFFER_BYTES: usize = 1048576
+
+
+pub def segment_magic() -> bytes:
+    """Return the common canonical segment directory signature."""
+    return b"INCSEG\x00\x03"
 
 
 pub model Write:

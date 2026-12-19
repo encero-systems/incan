@@ -5,6 +5,7 @@ pages of mostly-dead index packs are rewritten in bounded packs.
 
 from rust::std::mem import drop
 from rust::std::process import id
+from rust::std::rc import Rc
 from loaf.store import (
     HOME_VIEW,
     Lookup,
@@ -12,11 +13,13 @@ from loaf.store import (
     ViewRoot,
     admit_manifest,
     current,
+    lease_coordinates,
     lease_token,
     manifest_path,
     owned,
     read_frame,
     read_manifest,
+    select_manifest_root,
     snapshot,
     switch,
     sync_durable,
@@ -99,7 +102,7 @@ pub def inspect_history(
     latest, history = settle_history(snapshot(root, name)?, default)?
     mut current_roots = Marked(work=work)
     for view in latest.views.as_ref():
-        selected = admit_manifest(root, latest.generation, latest.digest, view.view, Some(latest))?
+        selected = select_manifest_root(latest, view.view, view.root)
         mark_snapshot(current_roots, selected, no_payload_references, false)?
     mut historical = Marked(work=work)
     mut readable = {history.current}
@@ -109,13 +112,15 @@ pub def inspect_history(
         mark_snapshot(historical, selected, no_payload_references, false)?
         work.release(bytes)?
     mut holders: list[HistoryHolder] = []
-    for selected in live_snapshots(latest.root, Marked(work=work))?:
+    mut readers = Marked(work=work)
+    for selected in live_snapshots(latest.root, readers)?:
         if selected.view == latest.view:
             revision = current_revision(selected)
             if revision not in readable:
                 holders.append(HistoryHolder(view=selected.view, revision=revision, lease=lease_token(selected)))
                 work.reserve(inventory_bytes(selected.view), "history holders")?
                 mark_snapshot(historical, selected, no_payload_references, false)?
+    readers.leased.release(work)?
     mut bytes = 0
     for name in historical.files:
         if name not in current_roots.files:
@@ -144,6 +149,53 @@ model Marked:
     payloads: set[str] = set()
     logical: set[str] = set()
     holders: list[HistoryHolder] = []
+    leased: LeaseManifests = LeaseManifests()
+
+
+model LeaseManifest:
+    """One authenticated generation and the exact lease token for each of its roots."""
+
+    snapshot: Snapshot
+    roots: dict[str, int]
+
+
+class LeaseManifests:
+    """Own admitted lease inventories until the final registration scan and mark complete."""
+
+    entries: dict[str, Rc[LeaseManifest]] = {}
+    charge: int = 0
+
+    pub def select(
+        mut self, root: Path, generation: int, digest: str, token: str, work: WorkBudget,
+    ) -> Result[Option[Snapshot], StoreError]:
+        """Decode and index each leased manifest once, then look up its registered view."""
+        key = f"{generation}-{digest}"
+        if key not in self.entries:
+            manifest, bytes = read_marked_manifest(root, generation, digest, HOME_VIEW, work)?
+            entry_bytes = inventory_bytes(key)
+            work.reserve(entry_bytes, "leased manifest inventory")?
+            self.charge += bytes + entry_bytes
+            mut roots: dict[str, int] = {}
+            views = manifest.views.as_ref()
+            for position in range(len(views)):
+                name = lease_coordinates(generation, digest, views[position].view)
+                cost = inventory_bytes(name)
+                work.reserve(cost, "leased manifest view index")?
+                self.charge += cost
+                roots[name] = position
+            self.entries[key] = Rc.new(LeaseManifest(snapshot=manifest, roots=roots))
+        admitted = self.entries[key].as_ref()
+        if token not in admitted.roots:
+            return Ok(None)
+        entry = admitted.snapshot.views.as_ref()[admitted.roots[token]]
+        return Ok(Some(select_manifest_root(admitted.snapshot, entry.view, entry.root)))
+
+    pub def release(mut self, work: WorkBudget) -> Result[None, StoreError]:
+        """Discard the inventories and return their capacity before starting a new phase."""
+        self.entries = {}
+        work.release(self.charge)?
+        self.charge = 0
+        return Ok(None)
 
 
 pub def collect_layouts(root: Path) -> Result[Reclaimed, StoreError]:
@@ -199,7 +251,7 @@ def collect_scoped(
         latest = compacted
     mut marked = Marked(work=work)
     for entry in latest.views.as_ref():
-        selected = admit_manifest(root, latest.generation, latest.digest, entry.view, Some(latest))?
+        selected = select_manifest_root(latest, entry.view, entry.root)
         mark_snapshot(marked, selected, references, payloads)?
     for name in latest.histories.as_ref().keys():
         for revision in latest.histories.as_ref()[name].previous:
@@ -210,6 +262,7 @@ def collect_scoped(
     for _attempt in range(8):
         pending = collect_handshake(root, latest, marked)?
         if len(pending) == 0:
+            marked.leased.release(work)?
             # 3. A producer that registered during traversal retains its digest under the same OS lock.
             mut result = sweep_layouts(root, marked, len(latest.histories.as_ref()) > 0)?
             result.holders = marked.holders
@@ -329,21 +382,13 @@ def live_snapshots(root: Path, mut marked: Marked, retire_ended: bool = false) -
                     continue
                 if len(fields[LEASE_MANIFEST_PART]) != 64:
                     return Err(failure(StoreFailure.Integrity, path.value, "malformed lease manifest digest"))
-                manifest, manifest_bytes = read_marked_manifest(
-                    root, generation, fields[LEASE_MANIFEST_PART], HOME_VIEW, marked.work,
-                )?
-                mut found = false
-                for entry in manifest.views.as_ref():
-                    selected = admit_manifest(root, generation, fields[LEASE_MANIFEST_PART], entry.view, Some(manifest))?
-                    if lease_token(selected) == token:
-                        pending.append(selected)
-                        found = true
-                        break
-                if not found:
-                    # An empty view is valid, but has no lazy pages or frames to protect.
-                    retain_name(marked.work, marked.roots, token)?
-                    retain_name(marked.work, marked.files, manifest_path(root, generation, fields[LEASE_MANIFEST_PART]).value)?
-                    marked.work.release(manifest_bytes)?
+                digest = fields[LEASE_MANIFEST_PART]
+                match marked.leased.select(root, generation, digest, token, marked.work)?:
+                    Some(selected) => pending.append(selected)
+                    None =>
+                        # An empty view has no pages or frames to protect.
+                        retain_name(marked.work, marked.roots, token)?
+                        retain_name(marked.work, marked.files, manifest_path(root, generation, digest).value)?
     return Ok(pending)
 
 
@@ -469,9 +514,9 @@ def read_retained_root(root: Path, target: RetainedRoot, work: WorkBudget) -> Re
     """Authenticate the selected manifest and reuse its inventory when finding the scoped root."""
     manifest, bytes = read_marked_manifest(root, target.generation, target.digest, HOME_VIEW, work)?
     for view in manifest.views.as_ref():
-        candidate = admit_manifest(root, target.generation, target.digest, view.view, Some(manifest))?
-        if lease_token(candidate) == target.token:
-            return Ok(MarkSelection(view=candidate, bytes=bytes))
+        if lease_coordinates(target.generation, target.digest, view.view) == target.token:
+            selected = select_manifest_root(manifest, view.view, view.root)
+            return Ok(MarkSelection(view=selected, bytes=bytes))
     return Err(failure(StoreFailure.Integrity, target.token, "retaining edge names no view in its manifest"))
 
 
@@ -656,7 +701,7 @@ pub def inspect_payloads(
     mut seen = Marked(work=work)
     mut retained: dict[str, str] = {}
     for entry in latest.views.as_ref():
-        selected = admit_manifest(root, latest.generation, latest.digest, entry.view, Some(latest))?
+        selected = select_manifest_root(latest, entry.view, entry.root)
         retain_name(work, seen.roots, lease_token(selected))?
         read_payload_references(retained, selected, prefixes, expiring_home_keys, references, false, work)?
     for name in latest.histories.as_ref().keys():
@@ -669,6 +714,7 @@ pub def inspect_payloads(
     for selected in live_snapshots(root, seen)?:
         read_payload_references(retained, selected, prefixes, expiring_home_keys, references, true, work)?
         read_historical_parent(retained, selected, prefixes, expiring_home_keys, references, work)?
+    seen.leased.release(work)?
     return physical_payloads(root, retained, work)
 
 

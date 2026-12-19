@@ -7,13 +7,11 @@ from loaf.store.bytes import append_bytes, append_u64
 from loaf.store.index import Entry, Location
 from loaf.store.files import StoreError, failure
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.segment_data import SegmentData, SegmentFrame
+from loaf.store.segment_data import (
+    DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, LOCATOR_BYTES, SegmentData, SegmentFrame, segment_magic,
+)
 pub from loaf.store.segment_data import Write
 
-const LOCATOR_BYTES: int = 32
-const DIGEST_BYTES: int = 32
-const ENTRY_BYTES: int = 88
-const HEADER_BYTES: int = 16
 pub const KIND_VALUE: int = 0
 pub const KIND_TOMBSTONE: int = 1
 # Internal index maintenance removes a binding without serializing a frame.
@@ -81,7 +79,7 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
     mut buffer: list[u8] = []
     append(buffer, segment_magic())
     write_u64(buffer, len(ordered))?
-    mut offset = HEADER_BYTES + len(ordered) * ENTRY_BYTES
+    mut offset = DIRECTORY_HEADER_BYTES + len(ordered) * DIRECTORY_ROW_BYTES
     mut result = FrameIndex(keys=[], offsets=[], lengths=[], digests=[], tombstones=[])
     mut frames: list[SegmentFrame] = []
     for order in ordered:
@@ -186,11 +184,3 @@ pub def leaf_entries(encoded: Borrowed[FrameIndex], segment: str) -> list[Entry]
         )
         result.append(Entry(key=encoded.keys[position], location=Some(location), child=""))
     return result
-
-
-# ---- Transactions ----
-
-
-def segment_magic() -> bytes:
-    """The header every segment starts with."""
-    return b"INCSEG\x00\x03"

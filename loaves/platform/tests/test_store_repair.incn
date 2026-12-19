@@ -1,9 +1,10 @@
 """Repair a directly selected pointer only when no managed graph must change."""
 
 from loaf.error_text import store_result
-from loaf.store import begin, commit, get, put, snapshot
+from loaf.store import begin, commit, get, locate_value, put, snapshot
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.memory import root
+from loaf.store.relocated_frames import EvacuationCursor, frame_key
 from loaf.store.repair import repair_current
 
 
@@ -21,4 +22,12 @@ pub def test_current_repair_requires_an_unmanaged_store() -> Result[None, str]:
     assert reopened.digest == current.digest
     assert store_result(get(reopened, "key"))? == Some(b"after")
     assert store_result(get(previous, "key"))? == Some(b"before")
+    match store_result(locate_value(previous, "key"))?:
+        None => return Err("the segment did not publish its frame")
+        Some(location) =>
+            cursor = store_result(EvacuationCursor.open(store, location.segment))?
+            match store_result(cursor.at(0))?:
+                None => return Err("the directory did not expose its written frame")
+                Some(frame) => assert frame.key == frame_key(location)
+            assert store_result(cursor.at(1))?.is_none()
     return Ok(None)

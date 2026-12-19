@@ -375,6 +375,11 @@ def manifest_view(selected: Snapshot, name: str, skip_empty: bool = false) -> Sn
     for entry in selected.views.as_ref():
         if entry.view == name and (not skip_empty or entry.root != ""):
             index = entry.root
+    return select_manifest_root(selected, name, index)
+
+
+pub def select_manifest_root(selected: Snapshot, name: str, index: str) -> Snapshot:
+    """Scope an authenticated manifest to a root from its own inventory without inheriting a reader lease."""
     return Snapshot(
         root=selected.root,
         generation=selected.generation,
