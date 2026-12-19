@@ -17,7 +17,7 @@ from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, Re
 from pub::internal_models.source_value_records import SOURCE_PROFILE
 from compiler_graph_records import (
     DirectReader, InputReaders, decode_record_key, evaluation_keys, evaluation_record_key, namespace_order_key,
-    output_index_key, select_edit_readers, supersede_outputs, witness_request, witnesses_validate,
+    is_retired_profile_key, output_index_key, select_edit_readers, supersede_outputs, witness_request, witnesses_validate,
 )
 from compiler_graph_rows import read_pointer
 from compiler_owner_retirement import OWNER_FAMILIES, retire_stale_readers
@@ -48,6 +48,7 @@ pub model MovedView:
     pub stale: list[str] = []
     # The readers the current view held of the records this request changes, retired there.
     pub retired: int = 0
+    pub profile_moved: bool = false
 
 
 model SourceComparison:
@@ -55,6 +56,7 @@ model SourceComparison:
 
     already_current: set[str]
     conflicts: list[str] = []
+    profile_moved: bool = false
 
 
 pub def settle_on_moved_view(
@@ -68,6 +70,8 @@ pub def settle_on_moved_view(
     """
     written = set([write.as_ref().key for write in transaction.writes])
     sources = compare_sources(base, current, transaction)?
+    if sources.profile_moved:
+        return Ok(MovedView(stale=sources.conflicts, profile_moved=true))
     mut stale = sources.conflicts.clone()
     mut validated = 0
     # Full publication already has the index writes. Inspect each receipt once and release it before the next.
@@ -312,9 +316,11 @@ def compare_sources(
     mut compared = SourceComparison(already_current=already_current)
     for staged in transaction.writes:
         let write: Borrowed[Write] = staged.as_ref()
-        fields = write.key.split("\t")
-        if len(fields) != 6 or fields[1] != SOURCE_PROFILE:
-            continue
+        profile = is_retired_profile_key(write.key)
+        if not profile:
+            fields = write.key.split("\t")
+            if len(fields) != 6 or fields[1] != SOURCE_PROFILE:
+                continue
         now = store_result(get(current, write.key))?
         mut mine: Option[bytes] = None
         if write.kind == KIND_VALUE:
@@ -323,6 +329,8 @@ def compare_sources(
             compared.already_current.add(write.key)
         elif not same(now, store_result(get(base, write.key))?):
             compared.conflicts.append(write.key)
+            if profile:
+                compared.profile_moved = true
     return Ok(compared)
 
 

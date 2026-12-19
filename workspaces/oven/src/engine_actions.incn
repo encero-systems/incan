@@ -309,9 +309,10 @@ def reconcile_publication(
             attempts.moves += 1
             attempts.validations += moved.validated
             if len(moved.stale) > 0:
-                if let Some(holding) = holding_evaluations(current, transaction)?:
-                    held = store_result(order.commit([holding]))?
-                    observe_release_maintenance(held)
+                if not moved.profile_moved:
+                    if let Some(holding) = holding_evaluations(current, transaction)?:
+                        held = store_result(order.commit([holding]))?
+                        observe_release_maintenance(held)
                 return Ok(None)
             produced.graph_view_moves = attempts.moves
             produced.graph_view_validations = attempts.validations

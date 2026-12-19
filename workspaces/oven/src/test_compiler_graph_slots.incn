@@ -1,7 +1,7 @@
 """Retired compiler graph slots: removed and replaced functions, scope names after their last reader, checked declaration
 slots, and toolchain transitions keep only what their history needs."""
 
-from pub::incan_platform.store import Snapshot, begin, commit, get, keys, put
+from pub::incan_platform.store import Snapshot, begin, commit, get, keys, put, read_counts
 from pub::incan_platform.store import snapshot as store_snapshot
 from pub::incan_platform.store.memory import root as memory_root
 from pub::internal_models.records import (
@@ -38,6 +38,7 @@ from compiler_graph_records import (
     supersede_outputs,
 )
 from compiler_owner_retirement import retire_missing_functions
+from graph_view_moves import settle_on_moved_view
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_body_keys import body_identity_profile, body_key, project_declaration_slot
 from compiler_plan_values import LOWERING_PROFILE
@@ -210,6 +211,21 @@ pub def test_toolchain_transition_retires_only_previous_profiles_of_the_same_sou
     assert store_result(get(older, app))? == Some(b"old")
     assert len(readers_of(current, [dependency.key], "checker/18")?) == 1
     assert len(readers_of(older, [dependency.key], "checker/18")?) == 2
+    mut unchanged = begin(current)
+    listed = read_counts().listed
+    retire_compiler_versions(current, unchanged, "app", "checker/19")?
+    assert read_counts().listed == listed, "unchanged compiler profile listed historical output index keys"
+    assert store_result(commit(unchanged))?.index == current.index
+
+    # An earlier publisher must retry when a peer switches the producer profile under it.
+    mut earlier = begin(current)
+    retire_compiler_versions(current, earlier, "app", "checker/19")?
+    mut next = begin(current)
+    retire_compiler_versions(current, next, "app", "checker/20")?
+    moved = store_result(commit(next))?
+    kept: set[str] = set()
+    observed = settle_on_moved_view(current, moved, earlier, [], kept)?
+    assert observed.profile_moved and len(observed.stale) == 1, "a displaced compiler profile could publish again"
     return Ok(None)
 
 

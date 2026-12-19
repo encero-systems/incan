@@ -61,6 +61,8 @@ from compiler_graph_rows import (
 )
 from pub::incan_platform.error_text import store_result
 from compiler_graph_readers import index_components, record_slot, required_value
+from pub::incan_platform.store.record_rows import StoreRow
+from std.primitives.crumb.values import Value
 pub from compiler_graph_readers import (
     KEY_FAMILY_FIELD,
     KEY_IDENTITY_PROFILE_FIELD,
@@ -805,28 +807,66 @@ def family_range(family: str, profile: str) -> Result[str, str]:
     return Ok("incan.engine.output/2\t" + profile + "\t" + family + "\t")
 
 
-pub def retire_compiler_versions(selected: Snapshot, mut transaction: Transaction, origin: str, current: str) -> Result[None, str]:
+const RETIRED_PROFILE_PREFIX: str = "incan.engine.retired-profile/1\t"
+
+
+pub def is_retired_profile_key(key: str) -> bool:
+    """Whether `key` selects the compiler retirement authority for an origin and producer."""
+    return key.startswith(RETIRED_PROFILE_PREFIX)
+
+
+def retired_profile_shape() -> StoreRow:
+    """Describe the profile through which this origin's producer outputs have been retired."""
+    return StoreRow.define(b"retpro\x00", "incan.engine.retired-profile/1", [("profile", "string")])
+
+
+pub def retire_compiler_versions(
+    selected: Snapshot, mut transaction: Transaction, origin: str, current: str,
+) -> Result[None, str]:
     """
-    Remove obsolete output pointers for this producer and source origin before publishing new values.
-    Compiler versions can produce different physical bytes for the same logical output key. The source
-    transaction retires their old indexes and edges atomically. Earlier snapshots still own their values.
+    1. Select the last completed retirement of this origin's producer profiles.
+    2. Retire the obsolete output and edge entries when the selected profile changes.
+    3. Carry the profile evidence with the compared transaction, even when it is already current.
     """
-    if selected.index == "":
-        return Ok(None)
+    # 1. The first activation of a pre-marker view still needs to see every old version.
     parts = current.split("/")
     if len(parts) != 2 or parts[0] == "" or parts[1] == "" or "\t" in current or "\t" in origin:
         return Err(f"invalid compiler version {current} or source origin {origin}")
-    versions = "incan.engine.output/2\t" + parts[0] + "/"
+    producer = parts[0] + "/"
+    key = RETIRED_PROFILE_PREFIX + parts[0] + "\t" + origin
+    shape = retired_profile_shape()
+    recorded = store_result(get(selected, key))?
+    versions = "incan.engine.output/2\t" + producer
+    # 2. Later transitions read only the departing version's index ranges.
+    if let Some(data) = recorded:
+        fields = store_result(shape.decode(key, data))?
+        match fields[0]:
+            Value.Text(previous) =>
+                if not previous.startswith(producer) or len(previous) == len(producer) or "\t" in previous:
+                    return Err(f"invalid retired compiler profile {previous} for {origin}")
+                if previous != current:
+                    retire_profile(selected, transaction, origin, versions + previous[len(producer):] + "\t")?
+                    stage_put(transaction, key, store_result(shape.encode(key, [Value.Text(current)]))?)
+                else:
+                    stage_put(transaction, key, data)
+            _ => return Err(f"invalid retired compiler profile for {origin}")
+        return Ok(None)
     for version in index_components(selected, versions)?:
-        if version == parts[1]:
-            continue
-        family_root = versions + version + "\t"
-        for family in index_components(selected, family_root)?:
-            identities = family_root + family + "\t"
-            for identity in index_components(selected, identities)?:
-                scoped = identities + identity + "\t" + origin + "\t"
-                for key in store_result(keys_with_prefix(selected, scoped))?:
-                    stage_delete(transaction, key)
+        if version != parts[1]:
+            retire_profile(selected, transaction, origin, versions + version + "\t")?
+    # 3. The marker and the output withdrawals become visible together.
+    stage_put(transaction, key, store_result(shape.encode(key, [Value.Text(current)]))?)
+    return Ok(None)
+
+
+def retire_profile(selected: Snapshot, mut transaction: Transaction, origin: str, output_root: str) -> Result[None, str]:
+    """Withdraw only the selected origin's indexes from one displaced producer profile."""
+    for family in index_components(selected, output_root)?:
+        identities = output_root + family + "\t"
+        for identity in index_components(selected, identities)?:
+            scoped = identities + identity + "\t" + origin + "\t"
+            for key in store_result(keys_with_prefix(selected, scoped))?:
+                stage_delete(transaction, key)
     return Ok(None)
 
 
