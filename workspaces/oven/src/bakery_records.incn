@@ -63,6 +63,11 @@ pub def record_key(identity: str) -> str:
     return f"incan.bakery.unit\t{identity}"
 
 
+pub def name_key(name: str) -> str:
+    """The full store key of the record naming the latest identity of a unit name."""
+    return f"incan.bakery.name\t{name}"
+
+
 pub def store_failure(error: StoreError) -> str:
     """A store error as an Oven message."""
     return error.message()

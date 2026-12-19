@@ -83,6 +83,7 @@ from bakery_records import (
     encode_unit_variants,
     executable_member,
     macro_invocation_receipt,
+    name_key,
     record_key,
     staging_root,
     store_failure,
@@ -113,11 +114,6 @@ pub def unit_name(unit: UnitDescription) -> str:
     """The name a unit is indexed under: package, version, kind, profile and active features."""
     features = ",".join(unit.active_features)
     return f"{unit.package}\t{unit.version}\t{unit.kind}\t{unit.profile}\t{features}"
-
-
-def name_key(name: str) -> str:
-    """The full store key of the record naming the latest identity of `name`."""
-    return f"incan.bakery.name\t{name}"
 
 
 # ---- Asking ----

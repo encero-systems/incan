@@ -3,7 +3,9 @@
 from rust::std::fs import remove_dir_all
 from store_selection_records import read_binding
 from std.fs import Path
-from bakery_records import Fact, UnitVariant, claim_file, decode_unit_variants, record_key, staging_root, store_failure
+from bakery_records import (
+    Fact, UnitVariant, claim_file, decode_unit_variants, name_key, record_key, staging_root, store_failure,
+)
 from bakery_selection_roots import native_selection_roots
 from bakery_views import layout_identity
 from editor_view_owners import retire_unowned_editors
@@ -12,7 +14,7 @@ from graph_bindings import retire_graph_bindings, write_graph_bindings
 from observation import trace
 from sealed_set import payload_record_prefixes, payload_references as sealed_payload_references
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.store import PublicationOrder, Snapshot, SnapshotAdmission, begin, delete, get, keys
+from pub::incan_platform.store import PublicationOrder, Snapshot, SnapshotAdmission, begin, delete, get, keys_with_prefix
 from pub::incan_platform.store.collection import StoredPayload, inspect_payloads
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure
@@ -44,7 +46,7 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
 
     1. Trace live registrations, leases, installed libraries and saved selections, then expire unreachable units.
     2. Retire editor views whose owners ended, then reclaim storage without a current record or live lease.
-    3. Clear abandoned staging, and count the unit records that remain.
+    3. Clear abandoned staging and report the count retained by expiry.
 
     Current views and live snapshots retain their unit and sealed-set payloads. Preparation descriptors protect
     unpublished content. Unit staging is removed only under its free claim. Nothing expires by age: `keep_days`
@@ -59,12 +61,10 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     retire_unowned_editors(store)?
     collected = collect_records(store, payload_references).map_err(store_failure)?
     # 3. Staging is cleared only under its producer's free claim.
-    current = snapshot(store).map_err(store_failure)?
-    kept = len([key for key in keys(current).map_err(store_failure)? if key.startswith("incan.bakery.unit\t")])
     staging_cleared, staging_bytes = collect_staging(store)?
     return Ok(
         Collected(
-            kept=kept,
+            kept=expired.kept,
             removed=expired.records,
             roots_dropped=expired.roots,
             staging_cleared=staging_cleared,
@@ -78,8 +78,9 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
 
 
 pub model Expired:
-    """What one expiry removed: unit records, and the projects whose orphaned registrations retired."""
+    """The units retained and removed by expiry, and the projects whose orphaned registrations retired."""
 
+    pub kept: int = 0
     pub records: int = 0
     pub roots: int = 0
 
@@ -114,7 +115,7 @@ def expire_unregistered(store: Path, installed: list[Path] = []) -> Result[Expir
     log = store.joinpath("roots").joinpath("superseded")
     if log.is_file():
         log.unlink().map_err((error) => f"cannot {error.message()}")?
-    return Ok(Expired(records=len(expired), roots=len(registrations.orphaned)))
+    return Ok(Expired(kept=len(facts) - len(expired), records=len(expired), roots=len(registrations.orphaned)))
 
 def remove_expired_records(
     mut order: PublicationOrder, current: Snapshot, expired: dict[str, bool],
@@ -126,9 +127,7 @@ def remove_expired_records(
     mut transaction = begin(current)
     for identity in expired.keys():
         transaction = delete(transaction, record_key(identity))
-    for key in keys(current).map_err(store_failure)?:
-        if not key.startswith("incan.bakery.name\t"):
-            continue
+    for key in keys_with_prefix(current, name_key("")).map_err(store_failure)?:
         if let Some(value) = get(current, key).map_err(store_failure)?:
             # A damaged name binding cannot authorize expiry of any unit.
             if let Ok(identity) = read_binding(key, value):
@@ -146,10 +145,10 @@ def installed_units(store: Path, installed: list[Path], facts: dict[str, list[Fa
     the checkout a relink built them from is gone.
     """
     libraries = store.joinpath("libraries").0
-    mut layouts: list[str] = []
+    mut layouts: set[str] = set()
     for library in installed:
         if library.parent().parent().0 == libraries:
-            layouts.append(library.parent().name())
+            layouts.add(library.parent().name())
     if len(layouts) == 0:
         return Ok([])
     mut units: list[str] = []
@@ -323,9 +322,7 @@ pub def unit_facts(store: Path) -> Result[dict[str, list[Fact]], str]:
 def snapshot_facts(current: Snapshot) -> Result[dict[str, list[Fact]], str]:
     """Decode unit and installed-library reachability from the same manifest as the selectors."""
     mut facts: dict[str, list[Fact]] = {}
-    for key in keys(current).map_err(store_failure)?:
-        if not key.startswith("incan.bakery.unit\t"):
-            continue
+    for key in keys_with_prefix(current, record_key("")).map_err(store_failure)?:
         match get(current, key).map_err(store_failure)?:
             None => pass
             Some(value) =>
