@@ -9,7 +9,9 @@ use incan_semantics_core::body_ir::{
     NamedCallableTarget, Operand as SourceOperand, Place as SourcePlace, ProviderActivationState,
     ProviderOperationPlan,
 };
-use incan_semantics_core::{IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{
+    CompilerNodeId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin, canonical_module_identity,
+};
 
 use crate::assignments::assignment_place;
 use crate::builtins::ScalarBuiltin;
@@ -27,11 +29,20 @@ use crate::sequence_builtins::source_operand_type;
 use crate::text_plan::owned_literal;
 use crate::unions::carrier_injection;
 
-/// Retain the operation identity already selected by the provider plan and its evaluated argument slots.
+/// Bind the checked provider operation and its evaluated argument slots to the ordinary call path.
+///
+/// An authored provider carries the declaration locator checked for local calls. A published provider has a
+/// package identity and links through that identity.
 pub(super) fn operation_target(plan: &ProviderOperationPlan, argument_count: usize) -> NamedCallableTarget {
+    let direct_call_id = if matches!(plan.operation.origin, SymbolOrigin::Module(_)) {
+        canonical_module_identity(&plan.operation)
+            .map(|module| CompilerNodeId::declaration_at(&module, plan.operation.declaration_span))
+    } else {
+        None
+    };
     NamedCallableTarget {
         name: plan.operation.declaration_name.clone(),
-        direct_call_id: None,
+        direct_call_id,
         builtin: None,
         type_args: Vec::new(),
         binding: ArgumentBinding::resolved_positional(argument_count),

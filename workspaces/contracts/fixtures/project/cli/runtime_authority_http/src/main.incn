@@ -1,4 +1,4 @@
-# behavior: The HTTP client checks the selected address and method before sending a request to an owned listener.
+# behavior: Provider calls retain their local function identity and check the selected address and method before reaching an owned listener.
 # cli-commands:
 #   run src/main.incn --mode observe
 #   run src/main.incn --mode permissive
@@ -20,6 +20,12 @@ from std.runtime import CapabilityDenied, Restriction, host
 const REQUEST: str = "GET /status HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\n\r\n"
 
 type SharedListener = rusttype Arc[TcpListener] with Send
+
+
+@provider_operation(host.http.request)
+def describe_request(host: str, method: str) -> Result[str, CapabilityDenied]:
+    """Describe the admitted request without contacting a peer."""
+    return Ok(f"{method} {host}")
 
 
 async def is_denied(url: str) -> bool:
@@ -67,6 +73,9 @@ def serve(listener: SharedListener) -> Result[None, str]:
 
 async def main() -> Result[None, str]:
     """Refuse a different host and a different method, then send one admitted request."""
+    match describe_request("127.0.0.1", "GET"):
+        Ok(description) => assert description == "GET 127.0.0.1"
+        Err(_) => return Err("the local provider call was denied")
     listener: SharedListener = Arc.new(TcpListener.bind("127.0.0.1:0").map_err((error) => str(error))?)
     _ = listener.set_nonblocking(true).map_err((error) => str(error))?
     address = str(listener.local_addr().map_err((error) => str(error))?)
