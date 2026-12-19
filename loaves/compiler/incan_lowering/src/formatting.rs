@@ -23,7 +23,7 @@ use crate::enum_display::{borrowed_enum_debug, display_enum_place, native_enum_o
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{
     Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call,
-    value_type,
+    text_literal, value_type,
 };
 use crate::frame_runtime::ScalarFormatter;
 use crate::list_methods::materialized_receiver;
@@ -115,60 +115,96 @@ fn append_format_part(
     Ok(())
 }
 
-/// Display one positioned checked input, borrowing the issued route before evaluating a governed scalar.
+/// Display one checked input through its issued runtime route when it has a positioned formatter.
 pub(crate) fn display_at_input(
     builder: &mut Builder,
     value: &SourceOperand,
     input: OperationInput,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    match display_admitted_scalar(builder, value, input, span)? {
-        Some(text) => Ok(text),
-        None => display_operand(builder, value, span),
-    }
+    display_at_input_with(builder, value, input, span, |_| {})
 }
 
-/// Materialize a scalar only after its declared display formatter and ABI are available.
-fn display_admitted_scalar(
+/// Admit the formatter before an assertion reserves storage or materializes its failure message.
+pub(crate) fn display_at_input_with(
     builder: &mut Builder,
     value: &SourceOperand,
     input: OperationInput,
     span: &SourceSpan,
-) -> Result<Option<Place>, String> {
-    let Some(cursor) = &builder.operation_cursor else {
-        return Ok(None);
-    };
-    let Some(claim) = cursor.claim(input) else {
-        if direct_runtime_scalar(builder, value) {
+    before: impl FnOnce(&mut Builder),
+) -> Result<Place, String> {
+    if let Some(cursor) = &builder.operation_cursor {
+        if let Some(claim) = cursor.claim(input) {
+            if let OperationRoute::Format(FormatOperation::Native(effect)) = claim.recipe().route {
+                let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(effect) else {
+                    return Err("checked display has no selected formatter effect".into());
+                };
+                if matches!(callee.kind, CalleeKind::External(_)) {
+                    return emit_runtime_display(builder, value, claim.recipe(), callee, span, before);
+                }
+            }
+            if direct_runtime_display(builder, value) {
+                return Err("checked display has an incompatible native route".into());
+            }
+        } else if direct_runtime_display(builder, value) {
             builder.require_operation(input)?;
         }
-        return Ok(None);
+    }
+    before(builder);
+    display_operand(builder, value, span)
+}
+
+/// Materialize the admitted literal, loan or scalar, then invoke its existing runtime signature.
+fn emit_runtime_display(
+    builder: &mut Builder,
+    value: &SourceOperand,
+    recipe: &incan_mir_plan_native::operation_recipe::OperationRecipe,
+    callee: &incan_mir_plan_native::Callee,
+    span: &SourceSpan,
+    before: impl FnOnce(&mut Builder),
+) -> Result<Place, String> {
+    let (CalleeKind::External(path), [instruction], OperationResult::Temporary(PlanType::String)) =
+        (&callee.kind, recipe.operands.as_slice(), &recipe.result)
+    else {
+        return Err("checked display has an incompatible native signature".into());
     };
-    let recipe = claim.recipe();
-    let OperationRoute::Format(FormatOperation::Native(effect)) = recipe.route else {
-        return Ok(None);
-    };
-    let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(effect) else {
-        return Err("scalar display has no selected formatter effect".into());
-    };
-    let CalleeKind::External(path) = &callee.kind else {
-        return Ok(None);
-    };
-    let ([operand], OperationResult::Temporary(PlanType::String)) = (recipe.operands.as_slice(), &recipe.result) else {
-        return Err("scalar display has an incompatible native signature".into());
-    };
-    let carrier = operand
+    let carrier = instruction
         .ty
         .as_ref()
-        .ok_or("scalar display has no checked input carrier")?;
-    let value = match value {
-        SourceOperand::Place(read) if matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow) => {
-            read_place(scalar_place(builder, &read.place, span)?, false, span)
-        }
-        _ => value_operand(builder, value, span)?,
+        .filter(|_| instruction.source == OperandSource::Written(0))
+        .ok_or("checked display has no written input carrier")?;
+    let extra = match (&instruction.access, carrier) {
+        (OperandAccess::Copy, PlanType::StrRef) => Some(PlanType::StrRef),
+        (OperandAccess::Shared, PlanType::StringRef) | (OperandAccess::Materialize, _) => None,
+        _ => return Err("checked display changed its native operand access".into()),
     };
-    if value_type(builder, &value)? != *carrier {
-        return Err("scalar display disagrees with its declared input carrier".into());
+    before(builder);
+    let operand = match instruction.access {
+        OperandAccess::Copy => {
+            let SourceOperand::Constant(constant) = value else {
+                return Err("checked display lost its text literal".into());
+            };
+            text_literal(
+                literal_text(constant).ok_or("checked display has a non-text literal")?,
+                span,
+            )
+        }
+        OperandAccess::Shared => crate::operand_borrows::borrow_text_operand(builder, value, span)?,
+        _ => match value {
+            SourceOperand::Place(read) if matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow) => {
+                read_place(scalar_place(builder, &read.place, span)?, false, span)
+            }
+            _ => value_operand(builder, value, span)?,
+        },
+    };
+    if value_type(builder, &operand)? != *carrier {
+        return Err("checked display disagrees with its admitted input carrier".into());
+    }
+    let mut operands = vec![operand];
+    let mut parameters = vec![carrier.clone()];
+    if let Some(suffix) = extra {
+        operands.push(text_literal("", span));
+        parameters.push(suffix);
     }
     let output = temporary(builder, PlanType::String, span);
     crate::frame::emit_declared_external(
@@ -176,24 +212,26 @@ fn display_admitted_scalar(
         incan_mir_plan_native::ExternalFunction {
             path: path.clone(),
             type_arguments: Vec::new(),
-            parameters: vec![carrier.clone()],
+            parameters,
             return_type: PlanType::String,
             span: callee.span.clone(),
         },
-        vec![value],
+        operands,
         output.clone(),
         span,
     );
-    Ok(Some(output))
+    Ok(output)
 }
 
-/// Identify a direct scalar input solely to diagnose a missing issued row.
-fn direct_runtime_scalar(builder: &Builder, source: &SourceOperand) -> bool {
+/// Identify a direct display input solely to diagnose a missing or incompatible issued row.
+fn direct_runtime_display(builder: &Builder, source: &SourceOperand) -> bool {
     match source {
         SourceOperand::Constant(
             SourceConstant::Int(..)
             | SourceConstant::Float(..)
             | SourceConstant::Bool(..)
+            | SourceConstant::Str(..)
+            | SourceConstant::FrozenStr(..)
             | SourceConstant::TypedNumeric(..),
         ) => true,
         SourceOperand::Constant(SourceConstant::RustItem(_, incan_semantics_core::IncanType::Primitive(ty))) => {
@@ -205,7 +243,15 @@ fn direct_runtime_scalar(builder: &Builder, source: &SourceOperand) -> bool {
             .and_then(|local| builder.locals.get(table_position(builder.plan_local(local))))
             .is_some_and(|local| {
                 numeric_carrier(&local.ty)
-                    || matches!(local.ty, PlanType::Decimal | PlanType::Bool | PlanType::FrozenStr)
+                    || matches!(
+                        local.ty,
+                        PlanType::Decimal | PlanType::Bool | PlanType::FrozenStr | PlanType::StringRef
+                    )
+                    || local.ty == PlanType::String
+                        && matches!(
+                            read.fact,
+                            OwnershipFact::Copy | OwnershipFact::Clone | OwnershipFact::Borrow
+                        )
             }),
         _ => false,
     }

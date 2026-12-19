@@ -35,6 +35,8 @@ pub(super) const COLLECTION_SOURCE: &str = concat!(
     "    assert value is Some(found)\n    assert result is Ok(n), \"result\"\n    return found + n\n",
     "pub def require_absent(value: Option[int], result: Result[str, int]) -> int:\n",
     "    assert value is None\n    assert result is Err(n), \"error\"\n    return n\n",
+    "pub def require_condition(condition: bool) -> None:\n    assert condition, \"selected message\"\n",
+    "pub def print_selected_text(value: Borrowed[str]) -> None:\n    print(value)\n",
     "def fail_assertion() -> None:\n    assert False\n",
     "pub def require_raise() -> None:\n    assert fail_assertion() raises AssertionError, \"test\"\n",
     "pub def gather_indexed_rows(values: List[Snapshot], index: int) -> List[Snapshot]:\n",

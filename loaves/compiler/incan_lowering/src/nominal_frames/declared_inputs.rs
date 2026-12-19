@@ -295,7 +295,7 @@ pub(super) fn visit_call_inputs<'a>(
     } else {
         crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path, position| {
             let input = match (site, position) {
-                (Some(_), Some(position)) => DeclaredFrameInput::ScalarFormat(path, position),
+                (Some(_), Some(position)) => DeclaredFrameInput::DisplayFormat(path, position),
                 _ => DeclaredFrameInput::Runtime(path),
             };
             visit(input, start);

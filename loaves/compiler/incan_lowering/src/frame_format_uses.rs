@@ -58,11 +58,13 @@ pub(crate) fn visit_format_uses(body: &Body, statement: &Statement, mut retain: 
         }
         if style == FormatStyle::Display
             && read.place.projection.is_empty()
-            && matches!(
-                body.locals.get(local).map(|local| &local.ty),
-                Some(IncanType::Primitive(_))
-            )
+            && body.locals.get(local).is_some_and(|local| {
+                matches!(&local.ty, IncanType::Primitive(_))
+                    || matches!(&local.ty, IncanType::Ref(inner)
+                        if **inner == IncanType::Primitive(IncanPrimitiveType::Str))
+            })
         {
+            // The direct runtime producer owns primitive display and shared string copying.
             return;
         }
         let fields = if style == FormatStyle::Display

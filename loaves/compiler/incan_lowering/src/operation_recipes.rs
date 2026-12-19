@@ -453,31 +453,25 @@ impl OperationClosure {
         });
     }
 
-    /// Close scalar formatting with just its checked position and its existing monomorphic ABI.
-    pub(crate) fn scalar_formatter(
+    /// Close the displayed input, its access and the existing runtime formatter ABI.
+    pub(crate) fn runtime_formatter(
         &mut self,
         address: OperationAddress,
         external: &incan_mir_plan_native::ExternalFunction,
+        access: OperandAccess,
     ) -> Result<(), String> {
         use incan_mir_plan_native::operation_recipe::FormatOperation;
-        let [carrier] = external.parameters.as_slice() else {
-            return Err("checked formatter does not accept exactly one scalar".into());
-        };
-        let effect = self.table.effects.len();
-        self.table.effects.push(OperationEffect::Target {
-            callee: incan_mir_plan_native::Callee {
-                kind: incan_mir_plan_native::CalleeKind::External(external.path.clone()),
-                span: external.span.clone(),
-            },
-            external: None,
-            declaration: None,
-        });
+        let carrier = external
+            .parameters
+            .first()
+            .ok_or("checked formatter has no written operand carrier")?;
+        let effect = self.external_effect(external);
         self.table.operations.push(OperationRecipe {
             address,
             route: OperationRoute::Format(FormatOperation::Native(effect)),
             operands: vec![OperationOperand {
                 source: OperandSource::Written(0),
-                access: OperandAccess::Materialize,
+                access,
                 ty: Some(carrier.clone()),
             }],
             result: OperationResult::Temporary(external.return_type.clone()),

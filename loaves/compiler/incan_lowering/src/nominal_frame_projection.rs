@@ -413,8 +413,8 @@ impl DemandProjection {
         match input {
             DeclaredFrameInput::Runtime(path)
             | DeclaredFrameInput::TypedRuntime(path, _)
-            | DeclaredFrameInput::ScalarFormat(path, _) => {
-                if let (DeclaredFrameInput::ScalarFormat(_, position), Some(site)) = (&input, site) {
+            | DeclaredFrameInput::DisplayFormat(path, _) => {
+                if let (DeclaredFrameInput::DisplayFormat(_, position), Some(site)) = (&input, site) {
                     self.record_operation(
                         site,
                         *position,

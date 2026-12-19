@@ -201,6 +201,22 @@ pub(crate) fn visit_checked_statement_facades(
         emit(FrameRuntimeCall::FormatText.path(), None);
         return;
     }
+    if let StatementKind::Assert {
+        kind: AssertionKind::Condition { cond },
+        message,
+        ..
+    } = statement
+    {
+        if !matches!(cond, Operand::Constant(Constant::Bool(true))) {
+            if let Some(message) = message {
+                visit_display_at(body, message, OperationInput::WrittenArgument(1), &mut emit);
+            } else {
+                emit(FrameRuntimeCall::ConcatText.path(), None);
+            }
+            emit(FrameRuntimeCall::AssertFailure.path(), None);
+        }
+        return;
+    }
     let mut retain = |path| emit(path, None);
     match statement {
         StatementKind::Assign {
@@ -240,18 +256,6 @@ pub(crate) fn visit_checked_statement_facades(
             if let Some(formatter) = ScalarFormatter::for_type(&PlanType::FrozenStr) {
                 retain(formatter.path());
             }
-        }
-        StatementKind::Assert {
-            kind: AssertionKind::Condition { cond },
-            message,
-            ..
-        } if !matches!(cond, Operand::Constant(Constant::Bool(true))) => {
-            if let Some(message) = message {
-                visit_display_facades(body, message, &mut retain);
-            } else {
-                retain(FrameRuntimeCall::ConcatText.path());
-            }
-            retain(FrameRuntimeCall::AssertFailure.path());
         }
         StatementKind::Assert { kind, message, .. } => {
             if let Some((path, needs_text)) = crate::assertions::checked_failure_runtime(kind, message.as_ref()) {
@@ -306,7 +310,7 @@ fn visit_display_facades(body: &Body, value: &Operand, retain: &mut impl FnMut(&
     }
 }
 
-/// Position a scalar display in the same visit that declares its checked runtime effect.
+/// Position a direct display in the same visit that declares its checked runtime effect.
 fn visit_display_at(
     body: &Body,
     value: &Operand,
@@ -314,7 +318,7 @@ fn visit_display_at(
     emit: &mut impl FnMut(&'static str, Option<OperationInput>),
 ) {
     match display_facade(body, value) {
-        Some(DisplayFacade::Fixed(path)) => emit(path, None),
+        Some(DisplayFacade::Fixed(path)) => emit(path, Some(input)),
         Some(DisplayFacade::Scalar(formatter)) => emit(formatter.path(), Some(input)),
         None => {}
     }

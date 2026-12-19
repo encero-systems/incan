@@ -8,7 +8,7 @@ use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::closures::function_assignment;
-use crate::formatting::display_operand;
+use crate::formatting::display_at_input_with;
 use crate::frame::{Builder, emit_declared_external, place_type, read_place, temporary, value_type};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::matches::bind_enum_payload;
@@ -146,11 +146,15 @@ pub fn lower_assertion(
 
 /// Transfer the failure payload to the unwinding runtime and close the unreachable normal continuation.
 fn lower_failure(builder: &mut Builder, message: Option<&SourceOperand>, span: &SourceSpan) -> Result<(), String> {
-    // The text temporary is reserved before the message selects its own storage, as the reference lowering reserves it.
-    temporary(builder, PlanType::String, span);
+    let reserve = |builder: &mut Builder| {
+        temporary(builder, PlanType::String, span);
+    };
     let text = match message {
-        Some(value) => display_operand(builder, value, span)?,
-        None => owned_literal(builder, "", span),
+        Some(value) => display_at_input_with(builder, value, OperationInput::WrittenArgument(1), span, reserve)?,
+        None => {
+            reserve(builder);
+            owned_literal(builder, "", span)
+        }
     };
     let destination = temporary(builder, PlanType::Unit, span);
     FrameRuntimeCall::AssertFailure.emit(builder, vec![read_place(text, true, span)], destination, span);

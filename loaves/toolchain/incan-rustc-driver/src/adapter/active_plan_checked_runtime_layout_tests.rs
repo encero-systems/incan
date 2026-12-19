@@ -107,6 +107,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         &[
             RecipeOmission::FormatText,
             RecipeOmission::PrintScalar,
+            RecipeOmission::PrintText,
+            RecipeOmission::AssertMessage,
             RecipeOmission::StringScalar,
             RecipeOmission::DebugScalar,
             RecipeOmission::DebugList,
@@ -229,6 +231,8 @@ enum RecipeOmission {
     RaceArmScalar,
     FormatText,
     PrintScalar,
+    PrintText,
+    AssertMessage,
     StringScalar,
     DebugScalar,
     DebugList,
@@ -257,6 +261,8 @@ impl RecipeOmission {
             Self::RaceArmFormat | Self::RaceArmScalar => "_r0",
             Self::FormatText => "format_diagnostic_fields",
             Self::PrintScalar => "print_selected_scalar",
+            Self::PrintText => "print_selected_text",
+            Self::AssertMessage => "require_condition",
             Self::StringScalar => "stringify_selected_scalar",
             Self::DebugScalar => "debug_selected_scalar",
             Self::DebugList => "debug_selected_list",
@@ -296,7 +302,12 @@ impl RecipeOmission {
             (Self::Race, OperationRoute::Race(_))
                 | (Self::RaceArmScalar, OperationRoute::Format(FormatOperation::Native(_)))
                 | (
-                    Self::PrintScalar | Self::StringScalar | Self::DebugScalar | Self::DebugList,
+                    Self::PrintScalar
+                        | Self::PrintText
+                        | Self::AssertMessage
+                        | Self::StringScalar
+                        | Self::DebugScalar
+                        | Self::DebugList,
                     OperationRoute::Format(FormatOperation::Native(_))
                 )
                 | (Self::HashLength, OperationRoute::Collection(_))

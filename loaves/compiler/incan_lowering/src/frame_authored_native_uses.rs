@@ -116,12 +116,12 @@ impl FrameSelection<'_> {
                 declare_fixed_runtime(path, &location(start), &mut dependencies.externals);
                 Ok(())
             }
-            DeclaredFrameInput::ScalarFormat(path, position) => {
+            DeclaredFrameInput::DisplayFormat(path, position) => {
                 let address = dependencies.operations.fact_address(
                     None,
                     lexical.map(|(branches, statement)| (branches, statement, position)),
                 );
-                super::scalar_format::declare_scalar_format(path, address, &location(start), dependencies)
+                super::scalar_format::declare_runtime_format(path, address, &location(start), dependencies)
             }
             DeclaredFrameInput::TypedRuntime(path, local) => self.declare_runtime_use(
                 path,

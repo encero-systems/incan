@@ -248,8 +248,8 @@ pub(crate) fn checked_native_use<'a>(callee: &'a Callee, args: &[ArgumentElement
 pub(crate) enum DeclaredFrameInput<'a> {
     /// A fixed runtime signature shared by the declared and emitted operation.
     Runtime(&'static str),
-    /// A monomorphic runtime formatter at the checked display input.
-    ScalarFormat(
+    /// A selected runtime formatter at the checked display input.
+    DisplayFormat(
         &'static str,
         internal_models_native::namespace_operation_sites::OperationInput,
     ),
@@ -400,7 +400,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                     &storage.polls,
                     |path, position| {
                         let input = match (site, position) {
-                            (Some(_), Some(position)) => DeclaredFrameInput::ScalarFormat(path, position),
+                            (Some(_), Some(position)) => DeclaredFrameInput::DisplayFormat(path, position),
                             _ => DeclaredFrameInput::Runtime(path),
                         };
                         visit(input, start);
