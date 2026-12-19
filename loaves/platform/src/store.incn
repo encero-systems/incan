@@ -75,7 +75,9 @@ from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision
 pub from loaf.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
 from loaf.store.history import current_revision
 from loaf.store.history_state import HistoryPolicy, ViewHistory, history_lines, with_commits
-from loaf.store.manifest import MANAGED_MANIFEST_SCHEMA, MANIFEST_SCHEMA, check_view_key, checked_manifest
+from loaf.store.manifest import (
+    MANAGED_MANIFEST_SCHEMA, MANIFEST_SCHEMA, ManifestProof, check_view_key, checked_manifest,
+)
 pub from loaf.store.manifest import manifest_path
 from loaf.store.path import StorePath as Path
 from loaf.store.payloads import store_ordered_payloads
@@ -178,6 +180,96 @@ pub model Snapshot:
     pub views: Rc[list[ViewRoot]]
     pub histories: Rc[dict[str, ViewHistory]] = Rc.new({})
     pub pin: Option[ReaderLease] = None
+    proof: Option[ManifestProof] = None
+
+
+    @staticmethod
+    pub def read_checked(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
+        """Authenticate a manifest and retain its immutable root inventory."""
+        clock = begin_work()
+        selected = checked_manifest(root, generation, digest, view)
+        record_work(Operation.StoreManifestRead, manifest_path(root, generation, digest).value, clock)
+        return Ok(selected?.proven())
+
+    pub def scope_to(self, name: str, index: str) -> Snapshot:
+        """Share this manifest's evidence without borrowing the selected view's lease."""
+        return Snapshot(
+            root=self.root, generation=self.generation, digest=self.digest, view=name, index=index,
+            views=self.views, histories=self.histories, proof=self.proof,
+        )
+
+    pub def proves_root(self) -> bool:
+        """Whether the attached evidence authenticates this snapshot's complete root coordinate."""
+        match self.proof:
+            Some(proof) => return proof.names(self)
+            None => return false
+
+    def proven(mut self) -> Snapshot:
+        """Seal the root inventory checked by a manifest read or just installed by the writer."""
+        self.proof = Some(ManifestProof.for_selected(self))
+        return self
+
+    pub def publish_views(
+        self, views: list[ViewRoot], transaction: str, execution_view: str,
+        histories: Rc[dict[str, ViewHistory]],
+    ) -> Result[Publication, StoreError]:
+        """Write and sync the next manifest, then replace `CURRENT`; the caller holds the publication lock."""
+        root = self.root
+        writing = begin_work()
+        following = self.generation + 1
+        schema = match len(histories.as_ref()) == 0:
+            true => MANIFEST_SCHEMA
+            false => MANAGED_MANIFEST_SCHEMA
+        mut lines = [schema, f"generation {following}", f"parent {self.generation} {self.digest}"]
+        lines.append(f"transaction {transaction}")
+        for entry in views:
+            if entry.root == "":
+                lines.append(f"view {entry.view}")
+            else:
+                lines.append(f"view {entry.view} {entry.root}")
+        if len(histories.as_ref()) > 0:
+            lines.extend(history_lines(histories.as_ref()))
+        document = ("\n".join(lines) + "\n").encode("utf-8")
+        digest = hexlify(sha256.digest(document))
+        manifest = manifest_path(root, following, digest)
+        ensure_directory(manifest.parent())?
+        place_synced(manifest, document)?
+        record_work(Operation.StoreManifestWrite, manifest.value, writing)
+        sync_directory(manifest.parent())?
+        publication_boundary("manifest-directory-synced")
+        mut returned_view = self.view.clone()
+        if execution_view != "":
+            returned_view = execution_view
+        mut selected_index = ""
+        for entry in views:
+            if entry.view == returned_view:
+                selected_index = entry.root
+        mut selected = Snapshot(
+            root=root,
+            generation=following,
+            digest=digest,
+            view=returned_view,
+            index=selected_index,
+            views=Rc.new(views),
+            histories=histories,
+        )
+        selected = selected.proven()
+        prepare_publication(self, selected)?
+        # Submit the graph's directory entries before staging CURRENT. The selection stages its own bytes before the
+        # graph barrier, so even an early-persisted rename can name only a complete pointer and graph.
+        sync_directory(root)?
+        sync_directory(root.parent())?
+        # The manifest is the pin's durable descriptor; its live OS lock precedes visibility.
+        pinned = pinned_publication(selected, execution_view, publishing=true)?
+        # FORMAT names packs before CURRENT names a graph holding one; a first commit places both under the readers' gate.
+        marker = (marked_current(root)?, f"{store_format(root)}\n".encode("utf-8"))
+        place_selection(root, self.generation == 0, marker, f"{following} {digest}\n".encode("utf-8"))?
+        sync_durable(root.joinpath("CURRENT"))?
+        publication_boundary("current-durable")
+        publication_boundary("root-synced")
+        finish_publication(selected)?
+        counted["durable_commits"] = counted.get("durable_commits", 0) + 1
+        return Ok(pinned)
 
 
 pub model Transaction:
@@ -382,15 +474,7 @@ def manifest_view(selected: Snapshot, name: str, skip_empty: bool = false) -> Sn
 
 pub def select_manifest_root(selected: Snapshot, name: str, index: str) -> Snapshot:
     """Scope an authenticated manifest to a root from its own inventory without inheriting a reader lease."""
-    return Snapshot(
-        root=selected.root,
-        generation=selected.generation,
-        digest=selected.digest,
-        view=name,
-        index=index,
-        views=selected.views,
-        histories=selected.histories,
-    )
+    return selected.scope_to(name, index)
 
 
 pub def current(view: Snapshot) -> Result[Snapshot, StoreError]:
@@ -440,10 +524,7 @@ pub def store_format(root: Path) -> str:
 
 pub def read_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
     """One committed generation, after checking its manifest's digest, seen through `view`; traced as one read."""
-    clock = begin_work()
-    selected = checked_manifest(root, generation, digest, view)
-    record_work(Operation.StoreManifestRead, manifest_path(root, generation, digest).value, clock)
-    return selected
+    return Snapshot.read_checked(root, generation, digest, view)
 
 
 # ---- Reads ----
@@ -961,7 +1042,7 @@ def stage_and_switch(
         changed_views = [name for name in staged_roots.keys()]
         updated = with_commits(histories.as_ref(), changed_views, defaults, latest.generation, latest.digest, root)?
         histories = Rc.new(updated)
-    return publish_switch(root, latest, views, transaction_id, execution_view, histories)
+    return latest.publish_views(views, transaction_id, execution_view, histories)
 
 
 pub def commit_group(transactions: list[Transaction]) -> Result[Snapshot, StoreError]:
@@ -1055,72 +1136,7 @@ pub def switch_history(
     latest: Snapshot, views: list[ViewRoot], transaction: str, histories: Rc[dict[str, ViewHistory]],
 ) -> Result[Snapshot, StoreError]:
     """Publish policy and selected roots through the store's one durability boundary."""
-    return publish_switch(latest.root, latest, views, transaction, "", histories).map((value) => value.snapshot)
-
-
-def publish_switch(
-    root: Path,
-    latest: Snapshot,
-    views: list[ViewRoot],
-    transaction: str,
-    execution_view: str,
-    histories: Rc[dict[str, ViewHistory]],
-) -> Result[Publication, StoreError]:
-    """Write and sync the next manifest, then replace `CURRENT`; the caller holds the publication lock."""
-    writing = begin_work()
-    following = latest.generation + 1
-    schema = match len(histories.as_ref()) == 0:
-        true => MANIFEST_SCHEMA
-        false => MANAGED_MANIFEST_SCHEMA
-    mut lines = [schema, f"generation {following}", f"parent {latest.generation} {latest.digest}"]
-    lines.append(f"transaction {transaction}")
-    for entry in views:
-        if entry.root == "":
-            lines.append(f"view {entry.view}")
-        else:
-            lines.append(f"view {entry.view} {entry.root}")
-    if len(histories.as_ref()) > 0:
-        lines.extend(history_lines(histories.as_ref()))
-    document = ("\n".join(lines) + "\n").encode("utf-8")
-    digest = hexlify(sha256.digest(document))
-    manifest = manifest_path(root, following, digest)
-    ensure_directory(manifest.parent())?
-    place_synced(manifest, document)?
-    record_work(Operation.StoreManifestWrite, manifest.value, writing)
-    sync_directory(manifest.parent())?
-    publication_boundary("manifest-directory-synced")
-    mut returned_view = latest.view.clone()
-    if execution_view != "":
-        returned_view = execution_view
-    mut selected_index = ""
-    for entry in views:
-        if entry.view == returned_view:
-            selected_index = entry.root
-    selected = Snapshot(
-        root=root,
-        generation=following,
-        digest=digest,
-        view=returned_view,
-        index=selected_index,
-        views=Rc.new(views),
-        histories=histories,
-    )
-    prepare_publication(latest, selected)?
-    # Submit the graph's directory entries before staging CURRENT. The selection stages its own bytes before the
-    # graph barrier, so even an early-persisted rename can name only a complete pointer and graph.
-    sync_directory(root)?
-    sync_directory(root.parent())?
-    # The manifest is the pin's durable descriptor; its live OS lock precedes visibility.
-    pinned = pinned_publication(selected, execution_view, publishing=true)?
-    # FORMAT names packs before CURRENT names a graph holding one; a first commit places both under the readers' gate.
-    marker = (marked_current(root)?, f"{store_format(root)}\n".encode("utf-8"))
-    place_selection(root, latest.generation == 0, marker, f"{following} {digest}\n".encode("utf-8"))?
-    sync_durable(root.joinpath("CURRENT"))?
-    publication_boundary("current-durable")
-    publication_boundary("root-synced")
-    finish_publication(selected)?
-    counted["durable_commits"] = counted.get("durable_commits", 0) + 1
-    return Ok(pinned)
+    return latest.publish_views(views, transaction, "", histories).map((value) => value.snapshot)
 
 
 pub def claim(root: Path, key: str) -> Result[LockGuard, StoreError]:
@@ -1172,6 +1188,8 @@ pub def lease(view: Snapshot, publishing: bool = false) -> Result[ReaderLease, S
 def lease_registered(view: Snapshot) -> Result[ReaderLease, StoreError]:
     """Check retention before opening a manifest that collection may already have removed."""
     check_retained(view)?
+    if view.proves_root():
+        return register_lease(view)
     if view.generation > 0:
         checked = read_manifest(view.root, view.generation, view.digest, view.view)?
         if checked.index != view.index:

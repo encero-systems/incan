@@ -77,6 +77,37 @@ def manifest_lines(root: Path, generation: int, digest: str) -> Result[list[str]
             return Ok(lines)
 
 
+pub model ManifestProof:
+    """The immutable inventory selected at one authenticated store coordinate."""
+
+    root: Path
+    generation: int
+    digest: str
+    views: Rc[list[ViewRoot]]
+
+    @staticmethod
+    pub def for_selected(snapshot: Snapshot) -> ManifestProof:
+        """Share the checked inventory without inheriting any individual root lease."""
+        return ManifestProof(
+            root=snapshot.root, generation=snapshot.generation, digest=snapshot.digest, views=snapshot.views,
+        )
+
+    pub def names(self, snapshot: Snapshot) -> bool:
+        """Check that the requested root belongs to this exact authenticated generation and placement."""
+        if (
+            self.root.placement != snapshot.root.placement
+            or self.root.value != snapshot.root.value
+            or self.root.managed_layouts != snapshot.root.managed_layouts
+            or self.generation != snapshot.generation
+            or self.digest != snapshot.digest
+        ):
+            return false
+        for entry in self.views.as_ref():
+            if entry.view == snapshot.view:
+                return entry.root == snapshot.index
+        return snapshot.index == ""
+
+
 pub def checked_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
     """Read, check and decode one committed generation's manifest."""
     path = manifest_path(root, generation, digest)

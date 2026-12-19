@@ -2,7 +2,7 @@
 
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
-from loaf.store import Snapshot, begin, check_retained, commit_group, get, put, snapshot
+from loaf.store import Snapshot, begin, check_retained, commit_group, get, lease, put, snapshot, view_snapshot
 from loaf.store.collection import collect_layouts
 from loaf.store.disk import root as disk_root
 from loaf.store.failure_kind import StoreFailure
@@ -24,6 +24,17 @@ pub def test_collection_reads_one_manifest_for_its_live_views() -> Result[None, 
         leased.append(store_result(snapshot(root, name))?)
     replacements = [put(begin(view), "key", b"after") for view in leased]
     current = store_result(commit_group(replacements))?
+
+    observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_manifest)))
+    opened = view_snapshot(current, names[1])
+    observe_work(WorkObserver())
+    sibling = store_result(opened)?
+    assert len(reads) == 0, "an admitted sibling reopened its authenticated manifest"
+    mut unverified = sibling.clone()
+    unverified.index = "unverified"
+    match lease(unverified):
+        Ok(_) => return Err("a modified descriptor borrowed another view's manifest proof")
+        Err(error) => assert error.kind == StoreFailure.Integrity, error.message()
 
     observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_manifest)))
     collected = collect_layouts(root)
