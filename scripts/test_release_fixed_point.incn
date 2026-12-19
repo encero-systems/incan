@@ -4,7 +4,7 @@ from rust::std::time import Instant
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, make_directory, read, required_text, write
+from check_support import io_result, make_directory, read, required_flag, required_text, write
 from release_fixed_point import FixedPointCandidate, record_fixed_point_candidate, retained_fixed_point_candidate
 from release_helpers import command_text, host_target, read_json
 from release_receipts import (
@@ -15,9 +15,10 @@ from release_receipts import (
     phase,
     release_receipt,
     write_fixed_point_receipt,
+    write_receipt,
 )
 from release_run import ReleasePaths, ReleaseRun, release_paths
-from release_support import ReleaseOptions, digest, parse_release_options, write_json
+from release_support import Counts, ReleaseOptions, digest, parse_release_options, write_json
 from release_trace import ReleaseTrace
 
 
@@ -133,6 +134,26 @@ def test_resumed_fixed_point_receipt_preserves_the_original_refusal() -> Result[
     assert required_text(verdict, "proof_invocation")? == run.trace.invocation()
     assert original.invocation() != run.trace.invocation()
     assert read(refusal)? == initial
+    return Ok(None)
+
+
+def test_release_receipt_requires_a_compared_census_for_parity() -> Result[None, str]:
+    """A passing archive-only build has no result for the installed census comparison."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path())
+    options = parse_release_options([SHA, paths.output.0, "--stamp-signer"])?
+    run = fixture_run(paths, options)?
+    receipt = paths.output.joinpath(RELEASE_RECEIPT)
+    write_receipt(run, "packed", "passed", Some(0), None, JsonValue.null(), JsonValue.null())?
+    packed = read_json(receipt)?
+    match packed.get("baseline_parity"):
+        Some(parity) => assert parity.is_null()
+        None => return Err("packed receipt has no baseline parity field")
+
+    qualified = fixture_run(paths, parse_release_options([SHA, paths.output.0])?)?
+    counts = Counts(passed=1, failed=0, pending=0)
+    write_receipt(qualified, "complete", "passed", Some(0), Some(counts), JsonValue.null(), JsonValue.null())?
+    assert required_flag(read_json(receipt)?, "baseline_parity")?
     return Ok(None)
 
 

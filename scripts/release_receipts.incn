@@ -118,21 +118,21 @@ pub def write_receipt(
     verification: JsonValue = JsonValue.null(),
     driver_evidence: Option[DriverReceipts] = None,
 ) -> Result[None, str]:
-    """Write the stable release rehearsal receipt, retaining partial artifact evidence on refusal."""
+    """Write the release receipt. Counts are available only after the installed census comparison passes."""
     mut artifacts: Dict[str, JsonValue] = {}
     for name in ["toolchain.tar.zst", "incan", "incan-lsp"]:
         path = run.paths.bundle.joinpath(name)
         if path.is_file():
             artifacts[name] = JsonValue.string(digest(path)?)
     mut contracts = JsonValue.null()
+    mut parity = JsonValue.null()
     if let Some(observed) = counts:
         contracts = counts_json(observed)
+        if outcome == "passed":
+            parity = JsonValue.bool(true)
     mut compiler_build = "native"
     if run.options.prove_fixed_point:
         compiler_build = "native-fixed-point"
-    mut parity = JsonValue.null()
-    if outcome == "passed" and not run.options.build_stage:
-        parity = JsonValue.bool(true)
     mut reference = JsonValue.null()
     origin = run.paths.output.joinpath(REFERENCE_ORIGIN)
     if origin.is_file():
