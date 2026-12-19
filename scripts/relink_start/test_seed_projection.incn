@@ -3,7 +3,8 @@
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from bootstrap_io import io_result, make_directory, read, write
-from projection import prepare_seed_scripts
+from options import RelinkLocation
+from projection import prepare_bootstrap, prepare_seed_scripts
 from release_git import command_text
 
 
@@ -51,6 +52,46 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
     assert io_result(project.joinpath("loaves/platform").resolve())? == io_result(newer.resolve())?
     assert read(witness)? != edited
     assert read(target)? == "reusable unit"
+    return Ok(None)
+
+
+def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[None, str]:
+    """Include transitive bindings from the seed and link shipped Platform without staging its Git tree."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    repo = root.joinpath("repo")
+    lane = root.joinpath("lane")
+    installed = root.joinpath("installed/platform")
+    fixture_file(repo.joinpath("loaf.toml"), "[workspace]\nmembers = []\n")?
+    fixture_file(repo.joinpath("workspaces/oven/loaf.toml"),
+        '[project]\nname = "oven"\n[dependencies]\nhelper = { path = "../../loaves/helper" }\n'
+        + 'platform = { path = "../../loaves/platform" }\n')?
+    fixture_file(repo.joinpath("workspaces/oven/src/toolchain_native.incn"), "def main() -> Result[None, str]:\n")?
+    fixture_file(repo.joinpath("scripts/relink_bootstrap/main.incn.in"), "bootstrap entry\n")?
+    fixture_file(repo.joinpath("loaves/helper/loaf.toml"), '[dependencies]\nbinding = { path = "../binding" }\n')?
+    for folder in ["binding", "platform", "unrelated"]:
+        fixture_file(repo.joinpath(f"loaves/{folder}/loaf.toml"), f"# {folder}\n")?
+    fixture_file(repo.joinpath("loaves/binding/src/lib.rs"), "binding source\n")?
+    git(repo, ["init", "-q"])?
+    git(repo, ["add", "."])?
+    git(repo, ["commit", "--quiet", "-m", "committed fixture"])?
+    location = RelinkLocation(repo=repo, home=root, lane=lane, builder=root, helper_home=root)
+    _ = prepare_bootstrap(location, installed, "HEAD")?
+    projected = lane.joinpath("relink-bootstrap/loaves")
+    assert read(projected.joinpath("binding/src/lib.rs"))? == "binding source\n"
+    assert read(projected.joinpath("platform/loaf.toml"))? == "# platform\n"
+    assert not projected.joinpath("unrelated").exists()
+
+    fixture_file(installed.joinpath("loaf.toml"), "# installed\n")?
+    fixture_file(repo.joinpath("loaves/binding/src/lib.rs"), "live binding\n")?
+    fixture_file(repo.joinpath("loaves/helper/loaf.toml"),
+        '[dependencies]\nbinding = { path = "../binding" }\nadded = { path = "../new-binding" }\n')?
+    fixture_file(repo.joinpath("loaves/new-binding/loaf.toml"), "# new binding\n")?
+    _ = prepare_bootstrap(location, installed, "")?
+    assert projected.joinpath("platform").is_symlink()
+    assert read(projected.joinpath("platform/loaf.toml"))? == "# installed\n"
+    assert read(projected.joinpath("binding/src/lib.rs"))? == "live binding\n"
+    assert read(projected.joinpath("new-binding/loaf.toml"))? == "# new binding\n"
     return Ok(None)
 
 
