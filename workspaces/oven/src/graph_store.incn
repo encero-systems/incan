@@ -8,7 +8,7 @@ from std.primitives.locking import LockGuard
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import (
-    Snapshot, Transaction, begin_compared, check_retained, commit_pinned, get, read_manifest, stage_delete,
+    Snapshot, Transaction, begin_compared, check_retained, get, read_manifest, stage_delete,
     stage_put, view_snapshot,
 )
 from pub::incan_platform.store.failure_kind import StoreFailure
@@ -17,7 +17,6 @@ from pub::incan_platform.store.record_journal import RecordJournal
 from pub::incan_platform.store.record_rows import StoreRow
 from bakery import bakery, claim
 from error_text import json_result
-from observation import trace
 from files import json_text, parse_json, read, write
 from json_fields import array_value, required_items, required_text, string_value
 from store_path_conversion import store_path, snapshot
@@ -30,10 +29,11 @@ const COLLECTION: str = "incan.codegraph/1"
 const DIRECTORY: str = "incan.codegraph/1\tdirectory"
 const ORIGINS: str = "incan.codegraph/1\torigins"
 const ARTIFACT: str = "incan.codegraph/1\tartifact"
+const EXPORT: str = "incan.codegraph/1\texport"
 const HEADER_ROW: str = "row/header/"
 
 
-def owner_view(owner: str) -> Result[str, str]:
+pub def owner_view(owner: str) -> Result[str, str]:
     """Select the same journal and row inventory across an owner's builds and edits."""
     return Ok("codegraph-" + fingerprint([COLLECTION, owner])?)
 
@@ -77,6 +77,11 @@ def row_shape() -> StoreRow:
     ])
 
 
+def export_shape() -> StoreRow:
+    """Bind the owner selection to the identity of its recoverable sealed export."""
+    return StoreRow.define(b"cgexpo\x00", "incan.codegraph.selected-export/1", [("identity", "string")])
+
+
 def native_answer(toolchain: Toolchain, arguments: list[str]) -> Result[str, str]:
     """Run only the graph codec, forwarding a refusal before any result is published."""
     mut command = driver_command(toolchain)?
@@ -87,29 +92,41 @@ def native_answer(toolchain: Toolchain, arguments: list[str]) -> Result[str, str
     return result.stdout.decode("utf-8", "strict").map_err((error) => str(error))
 
 
-pub def publish_rows(graph: Path, owner: str, original: str, toolchain: Toolchain) -> Result[str, str]:
-    """
-    Transfer one successful checked export into the same Bakery as the build's records.
-    1. Stage the changed rows and change log against the owner's current view.
-    2. Bind the graph handle to that exact committed generation.
-    """
-    store = bakery()?
-    view = owner_view(owner)?
-    selected = store_result(snapshot(store, view))?
+pub def prepare_rows(
+    selected: Snapshot, graph: Path, identity: str, original: str, toolchain: Toolchain,
+) -> Result[Transaction, str]:
+    """Stage rows and their journal against the owner's view for the same publication that seals their export."""
     transport = native_answer(toolchain, ["--codegraph-store-rows", graph.0])?
     lines = transport.split("\n")
     if len(lines) < 3:
         return Err("the checked graph publisher produced no rows")
-    # 1. One compared commit advances the rows, mappings, and stable-key journal together.
     mut transaction = begin_compared(selected)
     stage_graph(selected, transaction, lines)?
     stage_put(transaction, ARTIFACT, original.encode("utf-8"))
-    publication = store_result(commit_pinned([transaction], view))?
-    published = publication.snapshot
-    if let Some(notice) = publication.maintenance_notice():
-        trace(notice)
-    # 2. A later owner edit can advance the view while this request keeps reading its own generation.
-    return Ok(f"{view}\t{published.generation}\t{published.digest}\t{published.index}\t{original}\n")
+    stage_put(transaction, EXPORT, store_result(export_shape().encode(EXPORT, [Value.Text(identity)]))?)
+    return Ok(transaction)
+
+
+pub def selected_export(selected: Snapshot) -> Result[Option[str], str]:
+    """Name the sealed export whose missing location can still be recovered from this selection."""
+    if let Some(raw) = store_result(get(selected, EXPORT))?:
+        fields = store_result(export_shape().decode(EXPORT, raw))?
+        match fields[0]:
+            Value.Text(identity) => return Ok(Some(identity))
+            _ => return Err("invalid selected checked graph export")
+    return Ok(None)
+
+
+pub def row_location(selected: Snapshot, original: str) -> str:
+    """Encode the exact selected generation, index and portable graph digest for its binding."""
+    return f"{selected.view}\t{selected.generation}\t{selected.digest}\t{selected.index}\t{original}\n"
+
+
+pub def recover_location(selected: Snapshot, original: str) -> Result[Option[str], str]:
+    """Recover the location of a selected export after its sealed artifact also matches."""
+    if store_result(get(selected, ARTIFACT))? == Some(original.encode("utf-8")):
+        return Ok(Some(row_location(selected, original)))
+    return Ok(None)
 
 
 def stage_graph(selected: Snapshot, mut transaction: Transaction, lines: list[str]) -> Result[None, str]:
@@ -175,9 +192,9 @@ pub def retained_rows(entry: Path) -> Result[Option[Snapshot], str]:
     store = bakery()?
     current = store_result(snapshot(store, fields[0]))?
     digest = fields[4].encode("utf-8")
-    if store_result(get(current, ARTIFACT))? == Some(digest):
-        return Ok(Some(current))
     if current.index == fields[3]:
+        if store_result(get(current, ARTIFACT))? == Some(digest):
+            return Ok(Some(current))
         return Err(f"codegraph publication selects a different artifact: {entry.0}")
     generation = json_result(parse_json(fields[1])?.expect_int())?
     mut requested = current.clone()

@@ -8,16 +8,21 @@ query.
 from std.fs import Path
 from std.primitives.locking import LockGuard
 from pub::incan_platform.error_text import io_result, store_result
-from pub::incan_platform.store import commit
+from pub::incan_platform.store import Snapshot, commit_pinned
 from bakery import bakery, claim, fact_member, find, payload_current, prepare_seal, seal, staging
 from bakery_records import Fact
-from files import make_directory, write
+from files import make_directory, read_bytes, write
 from graph_bindings import BOUND, graph_directory
-from graph_store import ROWS_ENTRY, artifact_digest, publish_rows, retained_rows
-from observation import observe
+from graph_store import (
+    ROWS_ENTRY, artifact_digest, owner_view, prepare_rows, recover_location, retained_rows,
+    row_location, selected_export,
+)
+from pub::incan_platform.store.record_rows import StoreRow
+from std.primitives.crumb.values import Value
+from observation import observe, trace
 from publication import publish
 from unit_publication import record_verified_payload
-from store_path_conversion import payload_path
+from store_path_conversion import payload_path, snapshot
 from toolchain import Toolchain
 from unit_freshness import fingerprint
 
@@ -32,20 +37,44 @@ pub def exported(identity: str) -> Result[Option[Path], str]:
     store = bakery()?
     directory = graph_directory(store).joinpath(identity)
     if directory.joinpath(BOUND).is_file():
-        return export_entry(directory)
+        return export_entry(store, identity, directory)
     match find(store, identity)?:
         None => return Ok(None)
-        Some(fact) => return export_entry(bound(store, fact)?)
+        Some(fact) => return export_entry(store, identity, bound(store, fact)?, Some(fact))
 
 
-def export_entry(directory: Path) -> Result[Option[Path], str]:
+def export_entry(
+    store: Path, identity: str, directory: Path, admitted: Option[Fact] = None,
+) -> Result[Option[Path], str]:
     """An export binding contains the committed row location or a portable artifact supplied by its producer."""
     if directory.joinpath(ROWS_REQUIRED).is_file() or directory.joinpath(ROWS_STAMP).is_file():
         rows = directory.joinpath(ROWS_ENTRY)
-        if rows.is_file() and retained_rows(rows)? is not None:
-            return Ok(Some(rows))
+        if rows.is_file():
+            if retained_rows(rows)? is not None:
+                return Ok(Some(rows))
+        elif directory.joinpath(ROWS_REQUIRED).is_file():
+            if let Some(owner) = export_owner(identity, directory)?:
+                selected = store_result(snapshot(store, owner))?
+                if selected_export(selected)? == Some(identity):
+                    return recover_rows(store, identity, selected, admitted)
         return Ok(None)
     return Ok(Some(directory.joinpath(ENTRY)))
+
+
+def export_owner_shape() -> StoreRow:
+    """Describe the view allowed to recover the location of one exact sealed graph."""
+    return StoreRow.define(b"cgownr\x00", "incan.codegraph.export-owner/1", [("view", "string")])
+
+
+def export_owner(identity: str, directory: Path) -> Result[Option[str], str]:
+    """Read the recovery owner, if the seal was created after recoverable publication was introduced."""
+    raw = read_bytes(directory.joinpath(ROWS_REQUIRED))?
+    if len(raw) == 0:
+        return Ok(None)
+    fields = store_result(export_owner_shape().decode(identity, raw))?
+    match fields[0]:
+        Value.Text(view) => return Ok(Some(view))
+        _ => return Err("invalid checked graph export owner")
 
 
 pub def claim_export(identity: str) -> Result[LockGuard, str]:
@@ -90,21 +119,57 @@ def export_name(identity: str, name: str) -> str:
 pub def publish_checked_rows(
     identity: str, pending: Path, owner: str, toolchain: Toolchain, name: str = "",
 ) -> Result[Path, str]:
-    """Prepare the compiler's exact export once, then bind the committed rows to that immutable payload."""
+    """
+    1. Finish any interrupted binding of the current selection before advancing the owner.
+    2. Commit the new export and owner rows together.
+    3. Materialize the exact committed location while its returned snapshot is pinned.
+    """
     store = bakery()?
+    view = owner_view(owner)?
+    selected = store_result(snapshot(store, view))?
+    # 1. The caller holds the owner claim through this operation.
+    if let Some(prior) = selected_export(selected)?:
+        if prior != identity and not graph_directory(store).joinpath(prior).joinpath(ROWS_ENTRY).is_file():
+            _ = recover_rows(store, prior, selected)?
+    # 2. A refusal before the switch advances neither the journal nor the sealed fact.
     directory = pending.parent()
-    write(directory.joinpath(ROWS_REQUIRED), "")?
+    owner_marker = store_result(export_owner_shape().encode(identity, [Value.Text(view)]))?
+    io_result(directory.joinpath(ROWS_REQUIRED).write_bytes(owner_marker))?
     prepared = prepare_seal(
         store, identity, directory, "graph", export_name(identity, name), [], "checked graph export",
     )?
     artifact = match fact_member(prepared.fact, ENTRY):
         Some(member) => member
         None => return Err("a prepared checked graph has no portable artifact")
-    location = publish_rows(payload_path(store, artifact.digest), owner, artifact.digest, toolchain)?
-    _ = store_result(commit(prepared.transaction))?
+    rows = prepare_rows(selected, payload_path(store, artifact.digest), identity, artifact.digest, toolchain)?
+    committed = store_result(commit_pinned([prepared.transaction, rows], view))?
+    if let Some(notice) = committed.maintenance_notice():
+        trace(notice)
+    # 3. The sealed marker allows recovery if materialization is interrupted.
     entry = bound(store, prepared.fact)?.joinpath(ROWS_ENTRY)
-    publish(entry, location)?
+    publish(entry, row_location(committed.snapshot, artifact.digest))?
     return Ok(entry)
+
+
+def recover_rows(
+    store: Path, identity: str, selected: Snapshot, admitted: Option[Fact] = None,
+) -> Result[Option[Path], str]:
+    """Complete an interrupted graph binding from its sealed fact and exact current row selection."""
+    fact_selection = match admitted:
+        Some(fact) => Some(fact)
+        None => find(store, identity)?
+    match fact_selection:
+        None => return Ok(None)
+        Some(fact) =>
+            artifact = match fact_member(fact, ENTRY):
+                Some(member) => member
+                None => return Err("a sealed checked graph has no portable artifact")
+            match recover_location(selected, artifact.digest)?:
+                None => return Ok(None)
+                Some(location) =>
+                    entry = bound(store, fact)?.joinpath(ROWS_ENTRY)
+                    publish(entry, location)?
+                    return Ok(Some(entry))
 
 
 pub def portable_artifact(entry: Path) -> Result[Path, str]:
