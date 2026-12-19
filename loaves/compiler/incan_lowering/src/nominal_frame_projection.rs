@@ -8,8 +8,8 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use internal_models_native::namespace_nominal_records::{
-    ClosureBranch, ClosureFrameFacts, CollectionCallKind, ExternalUseOrder, FrameDemandFacts, NominalFrameFacts,
-    RuntimeCallFacts, StaticCollectionOperation,
+    ClosureBranch, ClosureFrameFacts, CollectionCallKind, ExternalUseOrder, FrameDemandFacts, NativeCallFacts,
+    NominalFrameFacts, RuntimeCallFacts, StaticCollectionOperation,
 };
 use internal_models_native::namespace_operation_sites::{
     CheckedOperation, CheckedOperationSites, LexicalComponent, OperationAddress, OperationFact, OperationFactKind,
@@ -315,6 +315,22 @@ impl DemandProjection {
         self.facts.external_order.push(order);
     }
 
+    /// Keep a default-bearing call's owner in the same lexical directory as the caller's other operations.
+    fn observe_native_call(&mut self, call: NativeCallFacts, start: usize, site: Option<ReachedStatement<'_>>) {
+        if !call.defaults.is_empty()
+            && let Some(site) = site
+        {
+            self.record_operation(
+                site,
+                OperationInput::Callee,
+                OperationFactKind::NativeCall,
+                self.facts.native_calls.len(),
+            );
+        }
+        self.facts.native_calls.push(call);
+        self.ordered(ExternalUseOrder::Native, start);
+    }
+
     /// Retain the checked declaration associated with one reached executable operation.
     fn observe(
         &mut self,
@@ -418,10 +434,7 @@ impl DemandProjection {
                     self.facts.rust_items.push(path.to_owned());
                 }
             }
-            DeclaredFrameInput::SelectedCall(call) => {
-                self.ordered(ExternalUseOrder::Native, start);
-                self.facts.native_calls.push(call);
-            }
+            DeclaredFrameInput::SelectedCall(call) => self.observe_native_call(call, start, site),
             DeclaredFrameInput::Call(callee, args, destination) => {
                 match checked_native_use(callee, args) {
                     Some(FrameNativeUse::Foreign(target)) => {
@@ -445,8 +458,7 @@ impl DemandProjection {
                     | None => {}
                 }
                 if let Some(call) = native_call(body, callee, args, destination, start) {
-                    self.facts.native_calls.push(call);
-                    self.ordered(ExternalUseOrder::Native, start);
+                    self.observe_native_call(call, start, site);
                 }
             }
         }

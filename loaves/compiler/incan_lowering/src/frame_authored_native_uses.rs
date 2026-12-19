@@ -138,6 +138,7 @@ impl FrameSelection<'_> {
             ),
             DeclaredFrameInput::SelectedCall(call) => self.declare_native_call(
                 NativeCallInput::Authored(call),
+                lexical,
                 intrinsics,
                 location(start),
                 native_owner,
@@ -196,6 +197,7 @@ impl FrameSelection<'_> {
                         } else if let Some(call) = native_call(self.body, callee, arguments, destination, start) {
                             self.declare_native_call(
                                 NativeCallInput::Authored(call),
+                                lexical,
                                 intrinsics,
                                 span,
                                 native_owner,

@@ -19,6 +19,7 @@ pub(crate) struct OperationClosure {
     authored: OperationSiteBuilder,
     retained: Option<RetainedSites>,
     table: FrameOperationTable,
+    nested_sites: Vec<internal_models_native::namespace_operation_sites::LexicalSite>,
 }
 
 /// Index the already admitted fact positions without reopening the checked executable.
@@ -58,6 +59,67 @@ impl OperationClosure {
                 .map(|operation| format_text(operation.address)),
         );
         self.retained = Some(RetainedSites { facts, race_arms });
+    }
+
+    /// Resolve the original source call before closing any of its omitted slots.
+    pub(crate) fn default_parent(
+        &mut self,
+        fact: Option<usize>,
+        authored: Option<(
+            &[internal_models_native::namespace_nominal_records::ClosureBranch],
+            usize,
+        )>,
+    ) -> Option<SiteOrdinal> {
+        if let Some(fact) = fact {
+            let address = self
+                .retained
+                .as_ref()?
+                .facts
+                .get(&(OperationFactKind::NativeCall, fact))?;
+            Some(address.site)
+        } else {
+            authored.map(|(branches, statement)| self.authored.statement(branches, statement))
+        }
+    }
+
+    /// Keep a selected default's executable recipes under its caller's original parameter slot.
+    pub(crate) fn attach_default(&mut self, parent: SiteOrdinal, slot: usize, mut child: FrameOperationTable) {
+        if child.operations.is_empty() {
+            return;
+        }
+        let root = self.nested_site(Some(parent), LexicalComponent::Default(slot));
+        let offset = root.0 + 1;
+        for site in child.sites.iter() {
+            let parent = site.parent.map_or(root, |before| SiteOrdinal(before.0 + offset));
+            self.nested_site(Some(parent), site.component);
+        }
+        for effect in &mut child.effects {
+            if let OperationEffect::Helper {
+                evaluator: Some(site), ..
+            } = effect
+            {
+                site.0 += offset;
+            }
+        }
+        let effects = self.table.effects.len();
+        let results = self.table.operations.len();
+        for operation in &mut child.operations {
+            operation.address.site.0 += offset;
+            crate::default_operation_scopes::offset_operation(operation, effects, results);
+        }
+        self.table.effects.extend(child.effects);
+        self.table.operations.extend(child.operations);
+    }
+
+    /// Add one child prefix without copying the retained directory for each omitted slot.
+    fn nested_site(&mut self, parent: Option<SiteOrdinal>, component: LexicalComponent) -> SiteOrdinal {
+        if self.retained.is_none() {
+            return self.authored.intern(parent, component);
+        }
+        let next = SiteOrdinal(self.table.sites.len() + self.nested_sites.len());
+        self.nested_sites
+            .push(internal_models_native::namespace_operation_sites::LexicalSite { parent, component });
+        next
     }
 
     /// Close one race from its checked moves and its just-declared pair of callbacks and constructor.
@@ -500,6 +562,10 @@ impl OperationClosure {
             self.table.sites = Arc::default();
         } else if self.retained.is_none() {
             self.table.sites = self.authored.finish().into();
+        } else if !self.nested_sites.is_empty() {
+            let mut sites = self.table.sites.to_vec();
+            sites.extend(self.nested_sites);
+            self.table.sites = sites.into();
         }
         offset_helpers(&mut self.table, preceding_helpers);
         self.table

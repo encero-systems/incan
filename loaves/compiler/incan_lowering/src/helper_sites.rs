@@ -86,6 +86,7 @@ impl HelperSite {
             Self::MatchGuard => LexicalComponent::Guard,
             Self::ArmResult => LexicalComponent::ArmResult,
             Self::RaceArm(arm) => LexicalComponent::RaceArm(arm),
+            Self::Default(slot) => LexicalComponent::Default(slot),
             _ => return None,
         })
     }

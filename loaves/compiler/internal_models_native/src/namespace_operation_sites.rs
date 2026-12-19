@@ -70,6 +70,8 @@ pub struct LexicalSite {
 pub enum OperationInput {
     /// The enclosing statement's own operation.
     Primary,
+    /// The checked target of a call that owns evaluated defaults.
+    Callee,
     /// The checked receiver of a member operation.
     Receiver,
     /// An operand in written evaluation order.
@@ -282,7 +284,7 @@ positioned_variants! {
 
 positioned_variants! {
     OperationInput, b"opinpt\0", "incan.compiler.operation-input/1";
-    Primary => b"primry", Receiver => b"recv__", Result => b"result";
+    Primary => b"primry", Callee => b"callee", Receiver => b"recv__", Result => b"result";
     WrittenArgument => b"wrtarg", BoundParameter => b"bndpar", MemberDefault => b"memdef",
     FormatPart => b"format", EntryKey => b"entkey", EntryValue => b"entval", Element => b"elem__"
 }

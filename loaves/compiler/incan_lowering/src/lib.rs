@@ -59,6 +59,7 @@ mod continuation_context;
 mod decimal_plan;
 mod decls;
 mod decorator_caches;
+mod default_operation_scopes;
 mod defaults;
 mod derived_defaults;
 mod derived_methods;

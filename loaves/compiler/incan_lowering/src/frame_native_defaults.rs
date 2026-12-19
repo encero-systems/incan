@@ -185,9 +185,12 @@ impl FrameSelection<'_> {
             native_owner,
             dependencies,
         );
-        dependencies.operations = caller_operations;
+        let selected = std::mem::replace(&mut dependencies.operations, caller_operations);
         dependencies.active_defaults.pop();
         result?;
+        if let Some(parent) = dependencies.default_parent {
+            dependencies.operations.attach_default(parent, slot, selected.finish(0));
+        }
         default.declare_default_literal(parameter, &computation.result, intrinsics, span, dependencies)
     }
 

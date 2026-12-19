@@ -356,4 +356,6 @@ pub(super) const COLLECTION_SOURCE: &str = concat!(
     "pub def join_tail(text: str) -> str:\n    return \"-\".join(text.split(\"-\")[1:])\n",
     "\npub model CounterConfig:\n    pub name: CounterName\n",
     "\npub def configure_counter(name: str) -> CounterConfig:\n    return CounterConfig(name=name)\n",
+    "def formatted_default(text: str = f\"value {17}\") -> str:\n    return text\n\n",
+    "pub def format_with_omitted_input() -> str:\n    return formatted_default()\n",
 );

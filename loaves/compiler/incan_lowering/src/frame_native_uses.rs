@@ -62,6 +62,7 @@ struct FrameDependencies<'a> {
     stored_items: StoredItemUses,
     authored_callables: closure_frames::Projection,
     active_defaults: Vec<(incan_semantics_core::CompilerNodeId, usize)>,
+    default_parent: Option<internal_models_native::namespace_operation_sites::SiteOrdinal>,
     forwarded_defaults: &'a [crate::generic_callable_defaults::GenericCallableDefault],
 }
 
@@ -532,6 +533,7 @@ impl FrameSelection<'_> {
                     let (position, call) = native.next().ok_or(mismatch)?;
                     self.declare_native_call(
                         NativeCallInput::Retained(position, call),
+                        None,
                         intrinsics,
                         location(call.start),
                         native_owner,
@@ -620,6 +622,7 @@ impl FrameSelection<'_> {
         for (position, call) in facts.native_calls.iter().enumerate() {
             self.declare_native_call(
                 NativeCallInput::Retained(position, call),
+                None,
                 intrinsics,
                 location(call.start),
                 native_owner,
@@ -671,8 +674,37 @@ impl FrameSelection<'_> {
         Ok(())
     }
 
-    /// Close the call's checked ABI before declaring the effects of preparing each operand.
+    /// Bind the callee's selected default computations to their original call position.
     fn declare_native_call(
+        &self,
+        input: NativeCallInput<'_>,
+        lexical: Option<(
+            &[internal_models_native::namespace_nominal_records::ClosureBranch],
+            usize,
+        )>,
+        intrinsics: &[EnumDeclaration],
+        span: SourceSpan,
+        native_owner: &str,
+        facts: Option<&FrameDemandFacts>,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        let parent = if input.facts().defaults.is_empty() {
+            None
+        } else {
+            let position = match &input {
+                NativeCallInput::Retained(position, _) => Some(*position),
+                NativeCallInput::Authored(_) => None,
+            };
+            dependencies.operations.default_parent(position, lexical)
+        };
+        let outer = std::mem::replace(&mut dependencies.default_parent, parent);
+        let result = self.close_native_call(input, intrinsics, span, native_owner, facts, dependencies);
+        dependencies.default_parent = outer;
+        result
+    }
+
+    /// Close the call's checked ABI before declaring the effects of preparing each operand.
+    fn close_native_call(
         &self,
         input: NativeCallInput<'_>,
         intrinsics: &[EnumDeclaration],
