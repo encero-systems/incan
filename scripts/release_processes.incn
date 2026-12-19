@@ -54,14 +54,21 @@ pub def release_process_tree(rows: list[ProcessResource], root: int) -> list[int
 
 pub def release_descendant_pids(parents: list[tuple[int, int]], roots: list[int]) -> list[int]:
     """Follow the parent relations in one process sample from the supplied owned roots."""
+    mut children: Dict[int, list[int]] = {}
+    for pid, parent in parents:
+        if parent not in children:
+            children[parent] = []
+        children[parent].append(pid)
     mut members = set(roots)
-    mut changed = true
-    while changed:
-        changed = false
-        for pid, parent in parents:
-            if parent in members and pid not in members:
+    mut pending = [pid for pid in members]
+    while len(pending) > 0:
+        parent = pending.pop()
+        if parent not in children:
+            continue
+        for pid in children[parent]:
+            if pid not in members:
                 members.add(pid)
-                changed = true
+                pending.append(pid)
     return sorted([pid for pid in members])
 
 

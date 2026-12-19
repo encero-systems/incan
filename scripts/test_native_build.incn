@@ -124,6 +124,22 @@ def test_reserved_release_steps_report_deadlines_and_exit_statuses() -> Result[N
     assert failures[0] == f"support-tool-build timed out after 1s; log: {timeout_log.0}", details
     assert failures[1].startswith(f"other-build failed with status 7; log: {exit_log.0}"), details
     assert "diagnostic" in failures[1], details
+
+    started = Step(
+        name="already-admitted", executable="/bin/sh", arguments=["-c", "/bin/sleep 1; printf 'settled\n'"],
+        environment={}, remove_environment=[], directory=None, log=root.joinpath("sibling.log"), timeout_seconds=30,
+    )
+    missing = Step(
+        name="unstartable", executable=root.joinpath("missing-compiler").0, arguments=[], environment={},
+        remove_environment=[], directory=None, log=root.joinpath("startup.log"), timeout_seconds=30,
+    )
+    startup = run_reserved_steps(
+        [ReservedStep(child=started, reservation=1), ReservedStep(child=missing, reservation=1)],
+        2, 0, root.joinpath("timings.tsv"),
+    )?
+    assert len(startup) == 1, "\n".join(startup)
+    assert startup[0].startswith("cannot start unstartable:"), startup[0]
+    assert read(started.log)? == "settled\n"
     return Ok(None)
 
 
