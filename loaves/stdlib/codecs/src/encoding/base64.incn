@@ -13,6 +13,8 @@ from std.encoding._shared import (
     _ascii_bytes,
     _ascii_text,
     _encoding_error,
+    _decode_input,
+    _pad_input,
     _read_source_bytes,
     _read_source_text,
     _read_stream_bytes,
@@ -22,7 +24,7 @@ from std.encoding._shared import (
 pub from std.fs import Path
 pub from std.io import BytesIO
 from std.io import _BytesIO
-from std.primitives import decode_utf8 as _decode_utf8, encode_utf8 as _encode_utf8
+from std.primitives import encode_utf8 as _encode_utf8
 
 const _STD_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 const _URLSAFE_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -294,20 +296,16 @@ def _decode_base64(text: str, alphabet: str, lenient: bool) -> Result[bytes, Enc
     three bytes are emitted depending on padding. Padding checks happen before alphabet lookup so malformed `=` usage
     gets a stable `invalid_padding` error.
     """
-    clean = _clean_input(text, lenient)
+    clean = _decode_input(text, lenient)
     if len(clean) == 0:
         return Ok(b"")
     if len(clean) % 4 == 1:
         return Err(_error("invalid_length", "base64 input length cannot have remainder 1", len(clean)))
 
-    mut padded = clean.clone()
-    if lenient:
-        while len(padded) % 4 != 0:
-            padded += "="
-    elif len(padded) % 4 != 0:
-        return Err(_error("invalid_length", "base64 input length must be a multiple of 4", len(padded)))
+    if not lenient and len(clean) % 4 != 0:
+        return Err(_error("invalid_length", "base64 input length must be a multiple of 4", len(clean)))
 
-    encoded = _encode_utf8(padded)
+    encoded = _encode_utf8(_pad_input(clean, 4))
     alphabet_bytes = _encode_utf8(alphabet)
     out = BytesIO(b"")
     for quartet_index in range(len(encoded) // 4):
@@ -344,17 +342,6 @@ def _decode_base64(text: str, alphabet: str, lenient: bool) -> Result[bytes, Enc
         if not pad3:
             _write_byte(out, n % 256)?
     return Ok(out.getvalue())
-
-
-def _clean_input(text: Borrowed[str], lenient: bool) -> str:
-    """Return text unchanged for strict mode or without ASCII whitespace in lenient mode."""
-    mut out: list[u8] = []
-    for code in _encode_utf8(text):
-        if not lenient or (code != 9 and code != 10 and code != 13 and code != 32):
-            byte: u8 = code.wrapping_resize()
-            out.append(byte)
-    _, cleaned = _decode_utf8(out, false)
-    return cleaned
 
 
 def _decode_byte(code: int, alphabet: bytes, position: int) -> Result[int, EncodingError]:

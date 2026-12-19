@@ -4,7 +4,9 @@ from rust::std::time import Instant
 from std.primitives import hexlify
 from encoding._shared import EncodingError
 from encoding.base32 import b32decode, b32decode_lenient
+from encoding.base58 import b58decode, decode_lenient as b58decode_lenient
 from encoding.base64 import b64decode, b64decode_lenient
+from encoding.base85 import b85decode, b85encode, decode_lenient as b85decode_lenient
 from encoding.bech32 import bech32_decode
 from encoding.hex import unhexlify
 
@@ -36,11 +38,25 @@ pub def test_hex_decode_is_linear_and_preserves_errors() -> None:
 
 
 pub def test_byte_oriented_codec_decoders_preserve_results() -> Result[None, EncodingError]:
-    """Keep Base32, Base64, and Bech32 results while decoding their text through bytes."""
+    """Keep decoded bytes, whitespace rules, and error offsets through each base codec's public surface."""
     assert b32decode("NBSWY3DP")? == b"hello"
     assert b32decode_lenient("nbsw y3dp")? == b"hello"
     assert b64decode("aGVsbG8/")? == b"hello?"
     assert b64decode_lenient("aGVs bG8/\n")? == b"hello?"
+    assert b32decode_lenient(" M\rY\t\n")? == b"f"
+    assert b64decode_lenient(" Z\rg\t\n")? == b"f"
+    assert b58decode_lenient(" 2\rm\t\n")? == b"f"
+    encoded = b85encode(b"f")
+    assert b85decode_lenient(f" \r{encoded}\t\n")? == b"f"
+    assert b32decode(" MY=====").is_err()
+    assert b64decode(" Zg=").is_err()
+    assert b58decode(" 2m").is_err()
+    assert b85decode(f" {encoded}").is_err()
+    match b64decode_lenient(" Z\t@=="):
+        Err(error) =>
+            assert error.kind == "invalid_character"
+            assert error.position == 1
+        Ok(_) => assert false, "invalid alphabet character was accepted"
     hrp, data = bech32_decode("a12uel5l")?
     assert hrp == "a"
     assert len(data) == 0
