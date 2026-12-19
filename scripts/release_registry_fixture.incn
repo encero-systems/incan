@@ -105,6 +105,27 @@ pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
         assert not installed.joinpath(f"sha256-{entry[7:]}").exists(), entry
     assert read(stage_closure)? == stage_bytes
     assert read(stage_selection)? == stage_selection_bytes
+    return assert_registry_refresh(root, candidate, candidate_pins, reused_entry)
+
+
+def assert_registry_refresh(
+    root: Path, candidate: Path, pins: JsonValue, reused_entry: str,
+) -> Result[None, str]:
+    """Replace matching compiled bindings without a pin transition and keep the unrelated selection."""
+    output = root.joinpath("refresh")
+    rows = registry_rows("release", NEW_ARCHIVE, "refresh", reused_entry)?
+    write_registry(output, rows, "release")?
+    producer = RegistryProducerSelection(
+        closure=output.joinpath("closure.json"), lock_sha256=[UPSTREAM[7:]],
+        compiler="fixture", rustc="fixture", target=TARGET, profile="release",
+    )
+    generation = "refreshed-registry"
+    prepared = prepare_registry_generation(candidate, generation, [producer], pins)?
+    select_registry_generation(candidate, generation, prepared)?
+    selected = read_json(candidate.joinpath(generation).joinpath("selected.json"))?
+    entries = [required_text(row, "entry")? for row in required_items(selected, "units")?]
+    expected = [reused_entry] + [required_text(row, "entry")? for row in rows]
+    assert sorted(entries) == sorted(expected)
     return Ok(None)
 
 
@@ -158,7 +179,7 @@ def fixture_entry(label: str, profile: str, source: str) -> str:
     """Assign one complete entry identity to each package, profile and fixture generation."""
     digits = {"typenum": "1", "sha2": "2", "hex": "3"}
     profiles = {"debug": "a", "release": "b"}
-    generations = {"stage": "c", "candidate": "d"}
+    generations = {"stage": "c", "candidate": "d", "refresh": "e"}
     return "sha256:" + "".join(["0" for _ in range(61)]) + digits[label] + profiles[profile] + generations[source]
 
 
