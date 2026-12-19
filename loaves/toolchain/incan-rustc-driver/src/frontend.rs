@@ -66,10 +66,7 @@ use runtime_plan_records::{RuntimeCompletion, RuntimePlanRecords, same_requireme
 use unit_compilation::compile_unit;
 #[cfg(test)]
 pub(crate) use unit_compilation::prepare_fixture_native;
-pub(crate) use unit_compilation::{
-    CheckedWorker, POSITIONED_NATIVE_HANDOFF, compile_native_handoff, compile_positioned_handoff,
-    is_checked_native_handoff,
-};
+pub(crate) use unit_compilation::{CheckedWorker, POSITIONED_NATIVE_HANDOFF, compile_positioned_handoff};
 
 /// Environment variable naming the file where the census receives every refusal of one compilation, one per line.
 ///

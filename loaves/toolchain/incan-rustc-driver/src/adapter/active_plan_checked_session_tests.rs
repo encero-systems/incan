@@ -105,20 +105,8 @@ fn checked_session(
     assert!(completed.is_none());
     let mut requested = checked.requested.lock().map_err(|why| why.to_string())?.clone();
     requested.sort_unstable();
-    // Rustc emits the injected constructors from their declarations. The checked provider supplies the other bodies.
-    let constructors = [
-        "__incan_closure_answer_s0_new",
-        "__incan_borrowed_callable_answer_s1_a0_new",
-    ];
-    assert!(constructors.iter().all(|name| roster.injected.contains_key(*name)));
-    let expected = roster
-        .callables
-        .iter()
-        .enumerate()
-        .filter(|(_, header)| !constructors.contains(&header.name.as_str()))
-        .map(|(position, _)| position)
-        .collect::<Vec<_>>();
-    assert_eq!(expected.len(), 5);
+    // Whole-interface publication requests every plan body, including constructors whose MIR rustc emits itself.
+    let expected = (0..roster.callables.len()).collect::<Vec<_>>();
     assert_eq!(requested, expected);
     assert!(
         checked

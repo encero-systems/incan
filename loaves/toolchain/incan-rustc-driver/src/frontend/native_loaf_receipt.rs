@@ -30,6 +30,21 @@ struct PublishedMember {
 
 type ResidentBodies = BTreeMap<CanonicalSymbolId, BTreeMap<CheckedBodyRole, BodyExecution>>;
 
+/// Attach checked Loaf implementations already resident in the process that owns rustc.
+pub(super) fn install_resident_loaf_receipts(
+    program: &mut super::CheckedProgram,
+    recorded: &mut RecordedLayouts,
+) -> Result<BTreeMap<String, Arc<NativeLoafReceipt>>, String> {
+    let published = &mut program.dependencies.checked_callables;
+    let mut receipts = BTreeMap::new();
+    for module in &mut program.modules[..program.own] {
+        if let Some(selected) = NativeLoafReceipt::install_resident(module, published, recorded)? {
+            receipts.insert(module.module_id.path().to_owned(), selected);
+        }
+    }
+    Ok(receipts)
+}
+
 impl NativeLoafReceipt {
     /// Name the package authorities whose checked implementations may request an instance product.
     pub(super) fn packages(&self) -> impl Iterator<Item = &str> {
@@ -37,20 +52,6 @@ impl NativeLoafReceipt {
             incan_semantics_core::SymbolOrigin::Package { library, .. } => Some(library.as_str()),
             _ => None,
         })
-    }
-
-    /// Keep a dependency's original checked implementation addresses when the worker releases its bodies.
-    pub(super) fn take(
-        module: &mut BodyIrModule,
-        published: &mut PublishedCallableRanges,
-    ) -> Result<Option<Self>, String> {
-        let receipt = Self::select_members(module, published)?;
-        for (frame, _) in module.executable_roles_mut() {
-            drop(frame.take_statement_block());
-            frame.scopes = Vec::new();
-            frame.panic_facts = Vec::new();
-        }
-        Ok(receipt)
     }
 
     /// Select every body from its existing Loaf implementation authority before touching executable storage.

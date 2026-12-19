@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::native_body_inputs::NativeBodyInputReceipt;
-use super::native_trial_receipt::CheckedWorker;
 use crate::adapter::{CheckedNativeReceipt, CompilationSession, NativePlacement};
 use crate::library_exports::LibraryFacade;
 use crate::native_plan_report::PlanDigest;
@@ -21,6 +20,13 @@ use crate::rustc_process::{PlanRecordProducts, place_governed_link};
 
 /// Version 5 carries checked Loaf implementation roles with their staged publication ranges.
 pub(crate) const MAGIC: &[u8] = b"incan.positioned-native-handoff/5\n";
+
+/// The worker's already verified sysroot and fixed exchange for one authenticated request.
+pub(crate) struct CheckedWorker<'a> {
+    pub(crate) identity: &'a crate::identity::DriverIdentity,
+    pub(crate) exchange: &'a Path,
+    pub(crate) link_options: &'a [String],
+}
 
 /// Selected rustc inputs and publication handles under the preparing process's descriptor pin.
 #[derive(Serialize, Deserialize)]

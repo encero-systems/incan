@@ -1,4 +1,4 @@
-//! Route native handoffs to their checked receipt readers and bind governed linker inputs.
+//! Resume positioned native handoffs and bind governed linker inputs.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ impl PlanRecordProducts {
     }
 }
 
-/// Exact links and write destinations included in either input format's governed macro receipt.
+/// Exact links and write destinations included in the positioned handoff's governed macro receipt.
 pub(crate) struct MacroHandoff<'a> {
     pub(crate) packet: &'a Path,
     pub(crate) checked_stage: Option<&'a Path>,
@@ -169,9 +169,7 @@ fn compile_packet(
     )
     .entered();
     let encoded = std::fs::read(path)?;
-    if !crate::frontend::is_checked_native_handoff(&encoded)
-        && !encoded.starts_with(crate::frontend::POSITIONED_NATIVE_HANDOFF)
-    {
+    if !encoded.starts_with(crate::frontend::POSITIONED_NATIVE_HANDOFF) {
         return Err("unsupported checked native handoff format".into());
     }
     if expected.is_none() && path.with_extension("rustc-macro-reach").exists() {
@@ -182,10 +180,7 @@ fn compile_packet(
         exchange,
         link_options,
     });
-    if encoded.starts_with(crate::frontend::POSITIONED_NATIVE_HANDOFF) {
-        return crate::frontend::compile_positioned_handoff(path, encoded, worker);
-    }
-    crate::frontend::compile_native_handoff(path, &encoded, worker)
+    crate::frontend::compile_positioned_handoff(path, encoded, worker)
 }
 
 /// Use the worker's dependency report destination when the foreground already selected one.

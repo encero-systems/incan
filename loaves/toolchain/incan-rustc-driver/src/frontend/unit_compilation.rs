@@ -17,14 +17,11 @@ use super::checked_unit_spool::{AuthoredSpoolInput, CheckedSpoolProducts, Checke
 mod native_body_inputs;
 #[path = "native_positioned_handoff.rs"]
 mod native_positioned_handoff;
-#[path = "native_publication_receipt.rs"]
-mod native_publication_receipt;
-pub(crate) use native_positioned_handoff::{MAGIC as POSITIONED_NATIVE_HANDOFF, compile_positioned_handoff};
-#[path = "native_trial_receipt.rs"]
-mod native_trial_receipt;
+pub(crate) use native_positioned_handoff::{
+    CheckedWorker, MAGIC as POSITIONED_NATIVE_HANDOFF, compile_positioned_handoff,
+};
 #[path = "native_unit_trial.rs"]
 mod native_unit_trial;
-pub(crate) use native_trial_receipt::{CheckedWorker, compile_native_handoff, is_checked_native_handoff};
 
 #[cfg(test)]
 mod checked_fixture {
@@ -151,8 +148,7 @@ pub(super) fn compile_unit(
     }
     let mut timing = crate::native_timing::Timing::requested();
     let unit_path = Path::new(&arguments[0]);
-    let description = std::fs::read(unit_path)?;
-    let unit = UnitDescription::parse(&description, unit_path).map_err(|error| error.message)?;
+    let (unit, description) = UnitDescription::read_with_bytes(unit_path).map_err(|error| error.message)?;
     timing.mark("unit_descriptor");
     let source_path = unit.source.clone();
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::compile_unit", input = %source_path.display()).entered();
