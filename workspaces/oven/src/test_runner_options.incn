@@ -168,7 +168,7 @@ def seeded(seed: Option[int]) -> int:
 
 
 pub def test_live_runner_honors_group_policy_and_out_of_order_failure() -> Result[None, str]:
-    """Hold a group's later serial case apart from peers and observe a fast failure behind a slower result."""
+    """Check serial admission, failures before ordered output, and a shared fixture's case boundaries."""
     scratch = scratch_directory()?
     ordered = scratch.path().joinpath("ordered")
     grouped = scratch.path().joinpath("grouped")
@@ -193,6 +193,48 @@ def test_c_after_failure() -> None:
     passed, grouped_report = run_cases(grouped, [])?
     assert passed, grouped_report
     assert "test_b_serial_member PASSED" in grouped_report and "test_c_peer PASSED" in grouped_report, grouped_report
+    return check_group_case_boundaries(scratch.path().joinpath("boundaries"))
+
+
+def check_group_case_boundaries(root: Path) -> Result[None, str]:
+    """The first pass survives either stop, and an exit-first stop unwinds its shared yield fixture."""
+    make_directory(root)?
+    write(root.joinpath("test_boundaries.incn"), """from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.testing import fixture, timeout
+
+@fixture(scope="module")
+def shared() -> int:
+    yield 11
+    println("SHARED_FIXTURE_CLOSED")
+
+@fixture(scope="module")
+def slow_setup() -> int:
+    sleep(Duration.from_millis(800))
+    yield 13
+
+def test_a_first(shared: int) -> None:
+    assert shared == 11
+
+def test_b_fails(shared: int) -> None:
+    assert shared == 12
+
+def test_c_later(shared: int) -> None:
+    println("LATER_BODY_ENTERED")
+    assert shared == 11
+
+@timeout("60ms")
+def test_d_deadline(shared: int, slow_setup: int) -> None:
+    assert shared + slow_setup == 24
+""")?
+    passed, stopped = run_cases(root, ["--exitfirst", "--nocapture", "-k", "not test_d_deadline"])?
+    assert not passed and "test_b_fails FAILED" in stopped, stopped
+    assert "test_a_first PASSED" in stopped and "SHARED_FIXTURE_CLOSED" in stopped, stopped
+    assert "LATER_BODY_ENTERED" not in stopped and "test_c_later PASSED" not in stopped, stopped
+
+    passed_deadline, deadline = run_cases(root, ["-k", "test_a_first or test_d_deadline"])?
+    assert not passed_deadline and "test_d_deadline FAILED (timed out after 60ms)" in deadline, deadline
+    assert "test_a_first PASSED" in deadline and "test_a_first FAILED" not in deadline, deadline
     return Ok(None)
 
 
