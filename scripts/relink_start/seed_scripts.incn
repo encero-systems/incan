@@ -9,7 +9,8 @@ from std.json import JsonValue
 from bootstrap_io import io_result, json_result, make_directory, read, required_text, write_stderr
 from options import RelinkLocation, relink_location
 from projection import prepare_seed_scripts
-from relink_seed_selection import SEED_SOURCE_OPTION, manifest_field, select_seed_source
+from relink_seed_search import SEED_SOURCE_OPTION, manifest_field
+from relink_seed_selection import select_seed_source
 from toolchain_location import selected_generation
 
 
@@ -37,7 +38,7 @@ pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments
         _ => return Err(f"--seed-scripts has no entry {entry}")
     make_directory(location.lane)?
     held = io_result(location.lane.joinpath("seed-scripts").lock_exclusive())?
-    home = location.helper_home
+    home = location.helper_home.clone()
     toolchain = installed(home)?
     platform = toolchain.joinpath("platform")
     mut seed = ""

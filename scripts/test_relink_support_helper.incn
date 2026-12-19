@@ -31,6 +31,7 @@ mkdir -p target/incan/release/bin
 
 def test_candidate_support_reads_candidate_sources_and_native_home() -> Result[None, str]:
     """Bind the candidate source and admitted home to the helper's real build entry point."""
+    require_shared_seed_source(repository_from_working_directory()?)?
     scratch = io_result(TemporaryDirectory.try_new())?
     root = scratch.path()
     repo = root.joinpath("candidate-source")
@@ -58,6 +59,14 @@ def test_candidate_support_reads_candidate_sources_and_native_home() -> Result[N
 
 
 
+def require_shared_seed_source(repository: Path) -> Result[None, str]:
+    """The embedded release and standalone launcher resolve one authored selection module."""
+    release = repository.joinpath("scripts/relink_seed_search.incn")
+    launcher = repository.joinpath("scripts/relink_start/relink_seed_search.incn")
+    assert io_result(release.resolve())? == io_result(launcher.resolve())?
+    return Ok(None)
+
+
 def test_stock_relink_starts_with_an_edited_platform_provider() -> Result[None, str]:
     """
     1. Edit the platform source in a projection of the checkout, keeping the installed provider unchanged.
@@ -73,12 +82,7 @@ def test_stock_relink_starts_with_an_edited_platform_provider() -> Result[None, 
         launcher = repository.joinpath("scripts/relink_start").joinpath(module)
         platform = repository.joinpath("loaves/platform/src").joinpath(module)
         assert read(launcher)? == read(platform)?, f"the dependency-free bootstrap must mirror {module} exactly"
-    selection = read(repository.joinpath("scripts/relink_seed_selection.incn"))?
-    mirrored = read(repository.joinpath("scripts/relink_start/relink_seed_selection.incn"))?
-    expected = selection.replace("from pub::incan_platform.", "from ").replace(
-        "from check_support import", "from bootstrap_io import",
-    ).replace("from release_helpers import", "from release_git import")
-    assert mirrored == expected, "the bootstrap and embedded release must select the same seed sources"
+    require_shared_seed_source(repository)?
     marker = "pub const SEED_GENERATION_SOURCES: FrozenList[str] = ["
     release_roots = read(repository.joinpath("scripts/release_helpers.incn"))?.split(marker)
     launcher_roots = read(repository.joinpath("scripts/relink_start/release_git.incn"))?.split(marker)

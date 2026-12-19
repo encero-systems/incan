@@ -8,7 +8,8 @@ from std.json import JsonValue
 from bootstrap_io import io_result, json_result, make_directory, read, required_text, write_stderr
 from options import relink_location
 from projection import prepare_bootstrap
-from relink_seed_selection import SEED_SOURCE_OPTION, manifest_field, native_sources_changed, select_seed_source
+from relink_seed_search import SEED_SOURCE_OPTION, manifest_field
+from relink_seed_selection import native_sources_changed, select_seed_source
 from seed_scripts import installed, seed_script
 
 
