@@ -26,9 +26,25 @@ impl ClosureConstructor {
         exclusive: bool,
         span: &SourceSpan,
     ) -> Self {
-        let access = if exclusive { "exclusive" } else { "shared" };
-        let name = format!("__incan_item_closure_{}_{owner}_{item}_{access}", owner.len());
+        let name = named_item_constructor_name(owner, item, exclusive);
         Self::new(&name, item, &[], signature, false, span, false, false, exclusive)
+    }
+
+    /// Check the exact zero-capture adapter owned by a lifted evaluator before forwarding its product.
+    pub(crate) fn is_named_item(owner: &str, function: &Function) -> bool {
+        let [first, _] = function.blocks.as_slice() else {
+            return false;
+        };
+        let TerminatorKind::Call(callback, arguments, ..) = &first.terminator.kind else {
+            return false;
+        };
+        let CalleeKind::ClosureBody(item, 0) = &callback.kind else {
+            return false;
+        };
+        let exclusive = matches!(function.return_type, PlanType::ExclusiveClosure(_));
+        function.parameters.is_empty()
+            && arguments.is_empty()
+            && function.name == named_item_constructor_name(owner, item, exclusive)
     }
 
     /// Select the call-only lending object before the constructor's native declaration is issued.
@@ -146,4 +162,10 @@ impl ClosureConstructor {
         ];
         Function::new(name, parameters, object_type, locals, blocks, span)
     }
+}
+
+/// Name the constructor from the evaluator, the declared item, and the callable's access.
+fn named_item_constructor_name(owner: &str, item: &str, exclusive: bool) -> String {
+    let access = if exclusive { "exclusive" } else { "shared" };
+    format!("__incan_item_closure_{}_{owner}_{item}_{access}", owner.len())
 }

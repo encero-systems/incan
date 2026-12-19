@@ -216,6 +216,7 @@ impl FrameSelection<'_> {
             let evaluator = self.declare_evaluator_inputs(
                 &role.record_owner(&self.body.direct_call_id),
                 site,
+                types,
                 intrinsics,
                 declaration,
             )?;
@@ -288,6 +289,7 @@ impl FrameSelection<'_> {
         &self,
         parent: &str,
         site: &internal_models_native::namespace_nominal_records::ClosureFrameFacts,
+        types: &[PlanType],
         intrinsics: &[EnumDeclaration],
         declaration: &FrameDeclaration,
     ) -> Result<FrameDependencies, String> {
@@ -304,11 +306,19 @@ impl FrameSelection<'_> {
                 &name,
                 &mut dependencies,
             )?;
-            dependencies.stored_items.declare_pointer_uses(
-                &name,
-                &BTreeMap::new(),
-                &mut dependencies.guarded_helpers,
-            )?;
+            let mut item_carriers = BTreeMap::new();
+            dependencies.guarded_helpers.extend(dependencies.stored_items.declare(
+                self,
+                &record.facts.demands.callable_items,
+                types,
+                intrinsics,
+                (&name, &declaration.line_starts),
+                &mut dependencies.externals,
+                &mut item_carriers,
+            )?);
+            dependencies
+                .stored_items
+                .declare_pointer_uses(&name, &item_carriers, &mut dependencies.guarded_helpers)?;
             crate::dictionary_key_text::declare_key_formatters(
                 &name,
                 &self.program.nominals,

@@ -74,6 +74,19 @@ def test_owned_callable_mutation() -> None:
     from_dict = by_index[1]
     assert from_dict(4) == 8
 
+    evaluate: Callable[() -> int] = () => first_result([double])
+    assert evaluate() == 6
+
+
+def first_result(callbacks: list[Callable[(int) -> int]]) -> int:
+    """Call the first checked callable stored by an evaluator."""
+    return callbacks[0](3)
+
+
+def double(value: int) -> int:
+    """Supply a named item whose evaluator owns the list's callable value."""
+    return value * 2
+
 
 def multiplier() -> Callable[(int) -> int]:
     """Return a noncapturing callable with a result observable after insertion."""

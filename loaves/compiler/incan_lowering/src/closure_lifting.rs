@@ -577,9 +577,10 @@ fn lift_closure(
         let value = return_operand(&mut lifted, closure.result, span)?;
         finish_return(&mut lifted, value, span)?;
     }
-    // Guarded operations and key formatters synthesize ordinary functions without closure environments.
+    // Ordinary adapters can belong to this evaluator even when nested authored closures are unsupported.
     for function in std::mem::take(&mut lifted.synthesized) {
-        if !function.name.starts_with("__incan_generator_step_")
+        if !ClosureConstructor::is_named_item(&lifted.name, &function)
+            && !function.name.starts_with("__incan_generator_step_")
             && !lifted.guarded_methods.contains(&function.name)
             && !is_dictionary_key_formatter(&lifted.name, &function)
             && !crate::frozen_key_probes::is_frozen_key_predicate(&lifted.name, &function)

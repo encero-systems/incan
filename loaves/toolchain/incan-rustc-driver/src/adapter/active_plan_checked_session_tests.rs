@@ -19,7 +19,12 @@ const SOURCE: &str = concat!(
     "def identity[T](value: T) -> T:\n    return value\n\n",
     "def apply(callback: Callable[(int) -> int], value: int) -> int:\n    return callback(value)\n\n",
     "pub def answer(value: int) -> int:\n",
-    "    return identity(apply((item) => item + value, 7))\n",
+    "    return identity(apply((item) => item + value, 7))\n\n",
+    "def double(value: int) -> int:\n    return value * 2\n\n",
+    "def first(callbacks: list[Callable[(int) -> int]]) -> int:\n    return callbacks[0](3)\n\n",
+    "pub def item_in_evaluator() -> int:\n",
+    "    evaluate: Callable[() -> int] = () => first([double])\n",
+    "    return evaluate()\n",
 );
 const KEY: &str = "INCAN_CHECKED_NATIVE_SESSION_FIXTURE";
 const PLACEMENT: &str = "INCAN_CHECKED_NATIVE_SESSION_PLACEMENT";
