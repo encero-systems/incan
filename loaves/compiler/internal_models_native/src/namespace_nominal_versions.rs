@@ -247,6 +247,8 @@ nominal_profiles! {
     OperationSites = 83, "namespace nominal frames with checked operation sites";
     /// Every checked frame in the shard already issued its empty operation directory.
     EmptyOperationSites = 84, "namespace nominal frames with issued empty operation sites";
+    /// Retains positioned operations using registered selectors without repeating variant dictionaries.
+    CompactOperationSites = 85, "namespace nominal frames with compact operation sites";
 }
 
 impl NominalFrameVersion {
@@ -625,7 +627,7 @@ impl NominalFrameVersion {
 
     /// Whether the row carries an explicit directory and the comparison order that refers to it.
     pub fn has_operation_sites(self) -> bool {
-        self == Self::OperationSites
+        matches!(self, Self::OperationSites | Self::CompactOperationSites)
     }
 
     /// Whether the existing omission field grants default computation selections for named calls.

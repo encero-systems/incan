@@ -53,7 +53,11 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = frame_version(frames);
+    encode_frame_version(frames, frame_version(frames))
+}
+
+/// Project the selected checked frame profile with its fixed field schema.
+fn encode_frame_version(frames: &[NominalFrameFacts], version: NominalFrameVersion) -> Result<Vec<u8>, String> {
     let rows = frames.iter().map(|frame| {
         Ok::<_, String>(Cell::Tuple(vec![
             frame.owner.project(),

@@ -14,11 +14,11 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
     let mut absent = false;
     for frame in frames {
         if frame.demands.static_collections.iter().any(|read| read.reversed) {
-            return Some(Version::OperationSites);
+            return Some(Version::CompactOperationSites);
         }
         match &frame.demands.operation_sites {
             Some(directory) if directory.sites.is_empty() && directory.operations.is_empty() => issued = true,
-            Some(_) => return Some(Version::OperationSites),
+            Some(_) => return Some(Version::CompactOperationSites),
             None => absent = true,
         }
         if !issued && required < Some(Version::TypedCallableDefaults) {
@@ -27,7 +27,7 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
     }
     match (issued, absent) {
         (true, false) => Some(Version::EmptyOperationSites),
-        (true, true) => Some(Version::OperationSites),
+        (true, true) => Some(Version::CompactOperationSites),
         (false, _) => required,
     }
 }

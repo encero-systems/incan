@@ -27,8 +27,10 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     if selected.has_typed_callable_defaults() {
         descriptions.extend(callable_default_shapes());
     }
-    if selected.has_operation_sites() {
+    if selected == NominalFrameVersion::OperationSites {
         descriptions.extend(crate::namespace_operation_sites::checked_operation_descriptions());
+    } else if selected == NominalFrameVersion::CompactOperationSites {
+        descriptions.push(crate::namespace_operation_sites::compact_operation_description());
     }
     let common = common_fields(selected);
     let mut tail = if selected >= NominalFrameVersion::SelectedEffects {

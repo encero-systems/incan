@@ -47,7 +47,7 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
     let mixed = encode_nominal_frames(&frames)?;
     assert!(matches!(
         super::decode_nominal_frame_atoms(&mixed)?.1,
-        super::NominalFrameVersion::OperationSites
+        super::NominalFrameVersion::CompactOperationSites
     ));
     assert_eq!(decode_nominal_frames(&mixed)?.as_slice(), &frames);
     frames[1].demands.operation_sites = Some(CheckedOperationSites::default());
@@ -78,11 +78,23 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(matches!(
         super::decode_nominal_frame_atoms(&encoded)?.1,
-        super::NominalFrameVersion::OperationSites
+        super::NominalFrameVersion::CompactOperationSites
     ));
     assert_eq!(
         decode_nominal_frames(&encoded)?.as_slice(),
         std::slice::from_ref(&frame)
+    );
+    let predecessor =
+        super::encode_frame_version(std::slice::from_ref(&frame), super::NominalFrameVersion::OperationSites)?;
+    assert_eq!(
+        decode_nominal_frames(&predecessor)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+    assert!(
+        encoded.len() < predecessor.len(),
+        "compact checked format shard did not shrink: predecessor={} compact={}",
+        predecessor.len(),
+        encoded.len()
     );
 
     let sites = frame

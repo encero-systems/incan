@@ -11,6 +11,113 @@ const SITES: u64 = field(b"sites_");
 const OPERATIONS: u64 = field(b"ops___");
 const INDEX: u64 = field(b"index_");
 
+/// Carry the issued directory under the compact profile, including the distinction between absent and empty.
+pub(super) fn project_compact(directory: Option<&CheckedOperationSites>) -> Cell {
+    directory.map_or(Cell::None, |directory| {
+        let sites = directory.sites.iter().map(|site| {
+            let (selector, index) = site.component.wire_case();
+            Cell::Tuple(vec![
+                site.parent.map(|parent| parent.0).project(),
+                compact_case(selector, index),
+            ])
+        });
+        let operations = directory.operations.iter().map(|operation| {
+            let (selector, index) = operation.address.input.wire_case();
+            let facts = operation.facts.iter().map(|fact| {
+                let (kind, _) = fact.kind.wire_case();
+                (field(kind), fact.position).project()
+            });
+            Cell::Tuple(vec![
+                operation.address.site.0.project(),
+                compact_case(selector, index),
+                Cell::List(facts.collect()),
+            ])
+        });
+        Cell::Some(Box::new(Cell::Record(vec![
+            (SITES, Cell::List(sites.collect())),
+            (OPERATIONS, Cell::List(operations.collect())),
+        ])))
+    })
+}
+
+/// Restore the same checked alternatives as the predecessor, with registry validation before binding any fact.
+pub(super) fn restore_compact(directory: Cell) -> Result<Option<CheckedOperationSites>, String> {
+    let value = match directory {
+        Cell::None => return Ok(None),
+        Cell::Some(value) => *value,
+        _ => return Err("invalid compact checked operation directory option".into()),
+    };
+    let [sites, operations] = directory_fields(value)?;
+    let Cell::List(sites) = sites else {
+        return Err("invalid compact checked lexical sites".into());
+    };
+    let Cell::List(operations) = operations else {
+        return Err("invalid compact checked operation rows".into());
+    };
+    let sites = sites
+        .into_iter()
+        .map(|site| {
+            let (parent, (selector, index)) = <(Option<usize>, (u64, Option<usize>))>::restore(site)?;
+            Ok(LexicalSite {
+                parent: parent.map(SiteOrdinal),
+                component: LexicalComponent::from_wire_case(&selector_bytes(selector)?, index).map_err(String::from)?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let operations = operations
+        .into_iter()
+        .map(restore_compact_operation)
+        .collect::<Result<_, _>>()?;
+    Ok(Some(CheckedOperationSites {
+        sites: sites.into(),
+        operations,
+    }))
+}
+
+/// Read the compact position and each existing checked fact by its registered selector.
+fn restore_compact_operation(value: Cell) -> Result<CheckedOperation, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid compact checked operation row".into());
+    };
+    let [site, input, facts] = fields
+        .try_into()
+        .map_err(|_| "invalid compact checked operation row fields")?;
+    let (selector, index) = <(u64, Option<usize>)>::restore(input)?;
+    let Cell::List(facts) = facts else {
+        return Err("invalid compact checked operation facts".into());
+    };
+    let facts = facts
+        .into_iter()
+        .map(|fact| {
+            let (selector, position) = <(u64, usize)>::restore(fact)?;
+            Ok(OperationFact {
+                kind: OperationFactKind::from_wire_case(&selector_bytes(selector)?, None).map_err(String::from)?,
+                position,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(CheckedOperation {
+        address: OperationAddress {
+            site: SiteOrdinal(usize::restore(site)?),
+            input: OperationInput::from_wire_case(&selector_bytes(selector)?, index).map_err(String::from)?,
+        },
+        facts,
+    })
+}
+
+/// Encode a position using the canonical field identity and its original optional index.
+fn compact_case(selector: &[u8; 6], index: Option<usize>) -> Cell {
+    (field(selector), index).project()
+}
+
+/// Extract the two fields shared by both checked directory profiles.
+fn directory_fields(value: Cell) -> Result<[Cell; 2], String> {
+    let Cell::Record(fields) = value else {
+        return Err("invalid checked operation directory".into());
+    };
+    read_fields(fields, [SITES, OPERATIONS])
+}
+
 impl Project for CheckedOperationSites {
     /// Keep a prefix once per frame and reference existing demand payloads from each operation.
     fn project(&self) -> Cell {
@@ -22,10 +129,7 @@ impl Project for CheckedOperationSites {
 
     /// Restore the directory under its typed profile. The frame reader validates the referenced facts afterward.
     fn restore(value: Cell) -> Result<Self, String> {
-        let Cell::Record(fields) = value else {
-            return Err("invalid checked operation directory".into());
-        };
-        let [sites, operations] = read_fields(fields, [SITES, OPERATIONS])?;
+        let [sites, operations] = directory_fields(value)?;
         Ok(Self {
             sites: LexicalSite::restore_list(sites)?.into(),
             operations: CheckedOperation::restore_list(operations)?,
@@ -108,11 +212,15 @@ fn restore_case(value: Cell) -> Result<([u8; 6], Option<usize>), String> {
         let [index] = read_fields(fields, [INDEX])?;
         Some(usize::restore(index)?)
     };
-    let selector = selector.to_be_bytes();
-    let [0, 0, a, b, c, d, e, f] = selector else {
+    Ok((selector_bytes(selector)?, index))
+}
+
+/// Preserve the registry's six-byte selector identity and refuse extra bits.
+fn selector_bytes(selector: u64) -> Result<[u8; 6], String> {
+    let [0, 0, a, b, c, d, e, f] = selector.to_be_bytes() else {
         return Err("invalid checked operation selector".into());
     };
-    Ok(([a, b, c, d, e, f], index))
+    Ok([a, b, c, d, e, f])
 }
 
 macro_rules! project_positions {

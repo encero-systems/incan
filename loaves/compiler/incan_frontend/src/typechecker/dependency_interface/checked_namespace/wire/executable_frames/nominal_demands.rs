@@ -14,8 +14,9 @@ use super::static_methods::{
 };
 use super::{
     Cell, FrameDemandFacts, FrameStorageFacts, NominalFrameVersion, Project, closure_sites, collections,
-    project_carrier_read, project_field_table, project_foreign_call, project_member_read, restore_carrier_read,
-    restore_field_table, restore_foreign_call, restore_member_read, restore_text_loops, runtime_facts,
+    operation_sites, project_carrier_read, project_field_table, project_foreign_call, project_member_read,
+    restore_carrier_read, restore_field_table, restore_foreign_call, restore_member_read, restore_text_loops,
+    runtime_facts,
 };
 
 /// Keep frame demands in source traversal order while preserving typed carrier inputs.
@@ -182,7 +183,9 @@ fn project_extended_demands(
                 .map_err(|why| format!("namespace nominal frame {owner}: legacy callable_defaults: {why}"))?,
         ));
     }
-    if version.has_operation_sites() {
+    if version == NominalFrameVersion::CompactOperationSites {
+        fields.push(operation_sites::project_compact(demands.operation_sites.as_ref()));
+    } else if version.has_operation_sites() {
         fields.push(demands.operation_sites.project());
     }
     Ok(())
@@ -252,8 +255,12 @@ fn restore_extended_demands(
     owner: &str,
 ) -> Result<(), String> {
     if version.has_operation_sites() {
-        demands.operation_sites =
-            Option::<CheckedOperationSites>::restore(fields.pop().ok_or("missing checked operation site directory")?)?;
+        let directory = fields.pop().ok_or("missing checked operation site directory")?;
+        demands.operation_sites = if version == NominalFrameVersion::CompactOperationSites {
+            operation_sites::restore_compact(directory)?
+        } else {
+            Option::<CheckedOperationSites>::restore(directory)?
+        };
     } else if version == NominalFrameVersion::EmptyOperationSites {
         demands.operation_sites = Some(CheckedOperationSites::default());
     }

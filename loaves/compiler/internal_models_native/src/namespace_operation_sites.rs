@@ -319,6 +319,22 @@ pub(crate) fn checked_operation_descriptions() -> [Description; 4] {
     ]
 }
 
+/// Reuse registry selectors directly where a shard needs only a few of the lexical and fact alternatives.
+pub(crate) fn compact_operation_description() -> Description {
+    model_description(
+        b"nopsit\0",
+        "incan.compiler.namespace-operation-sites/2",
+        &[
+            ModelField::new(b"sites_", "sites", "list<tuple<option<u64>,tuple<u64,option<u64>>>>"),
+            ModelField::new(
+                b"ops___",
+                "operations",
+                "list<tuple<u64,tuple<u64,option<u64>>,list<tuple<u64,u64>>>>",
+            ),
+        ],
+    )
+}
+
 /// Check the topology without reading operation, target, or type payloads.
 pub fn validate_lexical_sites(sites: &[LexicalSite]) -> Result<(), &'static str> {
     let mut prefixes = BTreeSet::new();
