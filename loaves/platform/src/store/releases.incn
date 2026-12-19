@@ -233,14 +233,39 @@ pub def advance_releases(current: Snapshot, previous: Option[Snapshot] = None) -
         if key.startswith("e:"):
             last_steps += evacuate(current.root, graph, key, RELEASE_STEPS - last_steps)?
         else:
-            reclaim_one(current.root, graph, key, previous)?
+            if let Some(item) = retire_node(current.root, graph, key, previous)?:
+                for edge in item.edges:
+                    release(graph, edge)?
             last_steps += 1
     graph.prepare(coordinate(current))?
     publication_boundary("release-queue-prepared")
     return settle(current.root, coordinate(current))
 
 
-def reclaim_one(root: Path, mut graph: ReleaseState, key: str, previous: Option[Snapshot]) -> Result[None, StoreError]:
+pub def release_withdrawn_backing(current: Snapshot, backing: BackingRoots) -> Result[None, StoreError]:
+    """Release an affected backing branch under publication, leaving excess work on the existing durable queue."""
+    if backing.empty():
+        return Ok(None)
+    root = current.root
+    lock = root.joinpath("locks/lifecycle")
+    gate = lock.store_lock_exclusive().map_err((error) => io_failure(lock, error))?
+    mut graph = ReleaseState.open(root)?
+    mut pending = ["r:" + backing.identity()]
+    for _step in range(RELEASE_STEPS):
+        if len(pending) == 0:
+            break
+        key = pending.pop()
+        if let Some(item) = retire_node(root, graph, key, None)?:
+            for edge in item.edges:
+                if release_edge(graph, edge)?:
+                    pending.append(edge)
+    graph.prepare(coordinate(current))?
+    return settle(root, coordinate(current))
+
+
+def retire_node(
+    root: Path, mut graph: ReleaseState, key: str, previous: Option[Snapshot],
+) -> Result[Option[Reference], StoreError]:
     """Remove a dead node only after the group or exact lease it protects has ended."""
     item = match graph.reference(key)?:
         None => return Ok(None)
@@ -273,9 +298,7 @@ def reclaim_one(root: Path, mut graph: ReleaseState, key: str, previous: Option[
     graph.set_reference(key, None)
     if physical_file:
         graph.retire_file(key)
-    for edge in item.edges:
-        release(graph, edge)?
-    return Ok(None)
+    return Ok(Some(item))
 
 
 def release_reader_path(root: Path, token: str, item: Borrowed[Reference]) -> Path:
@@ -543,6 +566,12 @@ def restore_extent(root: Path, mut graph: ReleaseState, key: str, extent: Refere
 
 def release(mut graph: ReleaseState, key: str) -> Result[None, StoreError]:
     """Queue an object when its last counted use disappears; defer traversing its edges."""
+    _ = release_edge(graph, key)?
+    return Ok(None)
+
+
+def release_edge(mut graph: ReleaseState, key: str) -> Result[bool, StoreError]:
+    """Decrement one reference and report whether it became eligible for release."""
     if let Some(item) = graph.reference(key)?:
         if item.count > 0:
             remaining = item.count - 1
@@ -551,7 +580,7 @@ def release(mut graph: ReleaseState, key: str) -> Result[None, StoreError]:
                 graph.enqueue(key)
                 if key.startswith("x:") and len(item.edges) == 1:
                     schedule_evacuation(graph, segment_for_extent(key), item.edges[0])?
-            return Ok(None)
+            return Ok(remaining == 0)
     return Err(failure(StoreFailure.Integrity, key, "unbalanced layout release"))
 
 

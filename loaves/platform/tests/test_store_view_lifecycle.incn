@@ -7,7 +7,7 @@ from loaf.store.history import set_history
 from loaf.store.history_state import HistoryPolicy
 from loaf.store.memory import root
 from loaf.store.public_views import ensure_view
-from loaf.store.view_layers import drop_views
+from loaf.store.view_layers import drop_compared_views, drop_views
 
 
 pub def test_setting_history_requires_a_registered_view() -> Result[None, str]:
@@ -45,6 +45,10 @@ pub def test_dropping_an_unmanaged_view_preserves_managed_history() -> Result[No
         Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
     assert store_result(snapshot(store))?.digest == current.digest
 
+    prior = store_result(snapshot(store, "transient"))?
+    next = store_result(commit(put(begin(prior), "key", b"new owner")))?
+    assert store_result(drop_compared_views(store, {"transient": prior.index}))? == 0
+    assert store_result(snapshot(store, "transient"))?.index == next.index
     store_result(drop_views(store, {"transient"}))?
     updated = store_result(snapshot(store))?
     assert [entry.view for entry in updated.views.as_ref()] == ["retained"]

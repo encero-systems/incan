@@ -7,9 +7,12 @@ from std.primitives.environ import read
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.tempfile import TemporaryDirectory
-from loaf.error_text import io_result, store_result
-from loaf.store import Snapshot, begin, commit, get, lease, put, snapshot
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import Snapshot, begin, begin_compared, commit, commit_strict, get, lease, put, snapshot
 from loaf.store.disk import root as disk_root
+from loaf.store.executable_lifetime import (
+    ExecutablePayload, executable_revision, executable_view, retire_executable, stage_executable,
+)
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import observe_work
 from loaf.store.history import set_history
@@ -23,6 +26,44 @@ const CHILD_ROOT: str = "INCAN_TEST_CHANGED_LAYOUT_ROOT"
 const EXPIRE_HISTORY: str = "INCAN_TEST_EXPIRE_LAYOUT_HISTORY"
 static watched: str = ""
 static rewrites: int = 0
+
+
+pub def test_retiring_one_executable_preserves_the_other_owners_of_its_payloads() -> Result[None, str]:
+    """Release one executable's exact records and private bytes while a second owner keeps shared bytes."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    fixture = disk_root(scratch.path().0)
+    root = fixture.joinpath("store").managed()
+    shared = fixture.joinpath("shared")
+    first = fixture.joinpath("first")
+    let shared_bytes: bytes = b"shared payload"
+    let first_bytes: bytes = b"first only"
+    store_io_result(shared.store_write_bytes(shared_bytes))?
+    store_io_result(first.store_write_bytes(first_bytes))?
+    common = ExecutablePayload(name="shared", source=shared)
+    private = ExecutablePayload(name="binary", source=first)
+    first_revision = publish_executable(root, "first", [common, private])?
+    second_revision = publish_executable(root, "second", [common])?
+    assert retire_executable(root, "first", second_revision).is_err(), "another receipt retired first"
+    released = store_result(retire_executable(root, "first", first_revision))?
+    assert released.records == 3, f"first retired {released.records} records"
+    assert released.bytes == len(first_bytes), f"first released {released.bytes} bytes"
+    assert store_result(retire_executable(root, "first", first_revision))?.records == 0
+    released_shared = store_result(retire_executable(root, "second", second_revision))?
+    assert released_shared.records == 2 and released_shared.bytes == len(shared_bytes), (
+        f"second retired {released_shared.records} records and {released_shared.bytes} bytes"
+    )
+    println(f"single executable released {released.bytes} bytes, last shared owner released {released_shared.bytes}")
+    return Ok(None)
+
+
+def publish_executable(root: StorePath, owner: str, files: list[ExecutablePayload]) -> Result[str, str]:
+    """Publish a managed executable through the same receipt and payload transaction used for retirement."""
+    mut writes = begin_compared(store_result(snapshot(root, executable_view(owner)))?)
+    store_result(stage_executable(writes, owner, owner.encode(), files))?
+    selected = store_result(commit_strict(writes))?
+    match store_result(executable_revision(selected, owner))?:
+        Some(revision) => return Ok(revision)
+        None => return Err("the executable has no selected receipt")
 
 
 pub def test_release_delta_leaves_unchanged_physical_roots_alone() -> Result[None, str]:

@@ -1,0 +1,137 @@
+"""Publish and retire one executable's owned records through the managed backing graph."""
+
+from rust::std::mem import drop, take
+from rust::std::rc import Rc
+from std.primitives.crumb.values import Value
+from std.primitives.hex import hexlify
+from loaf.store import Snapshot, Transaction, locate_value, snapshot, stage_put
+from loaf.store.codec import EXPECT_ABSENT, KIND_VALUE, Write, binding_revision
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, index_failure, io_failure
+from loaf.store.index import IndexCursor
+from loaf.store.path import StorePath
+from loaf.store.record_rows import StoreRow
+from loaf.store.release_readers import backing_roots
+from loaf.store.relocated_frames import segment_path
+from loaf.store.releases import recover_releases, release_withdrawn_backing
+from loaf.store.view_layers import drop_compared_views
+
+
+const EXECUTABLE_PREFIX: str = "incan.store.executable/1\t"
+const EXECUTABLE_VIEW_PREFIX: str = "executable-"
+
+
+pub model ExecutablePayload:
+    """One named file exclusively enrolled by this executable, with shared storage by exact content."""
+
+    pub name: str
+    pub source: StorePath
+
+
+pub model ExecutableRelease:
+    """A completed withdrawal and the physical payload bytes that became free."""
+
+    pub records: int = 0
+    pub bytes: int = 0
+
+
+pub def executable_view(owner: str) -> str:
+    """Place one executable's publication in its own backing group."""
+    return EXECUTABLE_VIEW_PREFIX + hexlify(owner.encode())
+
+
+pub def stage_executable(
+    mut transaction: Transaction, owner: str, receipt: bytes, payloads: list[ExecutablePayload],
+) -> Result[None, StoreError]:
+    """Stage an executable's receipt and mapped files under its unique lifetime identity."""
+    prefix = executable_prefix(transaction.root, transaction.view, owner)?
+    if len(payloads) == 0:
+        return Err(failure(StoreFailure.Format, owner, "an executable owner needs a payload"))
+    mut names: set[str] = set()
+    for payload in payloads:
+        if payload.name == "" or payload.name in names:
+            return Err(failure(StoreFailure.Format, owner, "duplicate or empty executable payload name"))
+        names.add(payload.name)
+        source = payload.source
+        mapped = source.store_map_read().map_err((error) => io_failure(source, error))?
+        view = match mapped.view(0, mapped.len()):
+            Some(found) => found
+            None => return Err(failure(StoreFailure.Format, source.value, "executable payload has no whole view"))
+        key = prefix + "payload\t" + hexlify(payload.name.encode())
+        transaction.writes.append(Rc.new[Write](Write(
+            key=key, kind=KIND_VALUE, value=b"", expect=EXPECT_ABSENT, mapped=Some(view), shared=true,
+        )))
+    key = prefix + "receipt"
+    encoded = receipt_shape().encode(key, [Value.Text(transaction.id), Value.Binary(receipt)])?
+    stage_put(transaction, key, encoded, EXPECT_ABSENT)
+    return Ok(None)
+
+
+pub def executable_revision(selected: Snapshot, owner: str) -> Result[Option[str], StoreError]:
+    """Return the exact receipt revision the runner must present when finishing this executable."""
+    key = executable_prefix(selected.root, selected.view, owner)? + "receipt"
+    if let Some(location) = locate_value(selected, key)?:
+        return Ok(Some(binding_revision(key, location)))
+    return Ok(None)
+
+
+pub def retire_executable(root: StorePath, owner: str, revision: str) -> Result[ExecutableRelease, StoreError]:
+    """Withdraw exactly this executable while older readers and other records retain shared backings."""
+    view = executable_view(owner)
+    prefix = executable_prefix(root, view, owner)?
+    mut selected = snapshot(root, view)?
+    match executable_revision(selected, owner)?:
+        None => return Ok(ExecutableRelease())
+        Some(current) =>
+            if current != revision:
+                return Err(failure(StoreFailure.Conflict, owner, "the executable receipt changed"))
+
+    mut payloads: dict[str, int] = {}
+    mut records = 0
+    mut cursor = IndexCursor.open(root, selected.index)
+    while let Some(entry) = cursor.next().map_err(index_failure)?:
+        if not entry.key.startswith(prefix):
+            return Err(failure(StoreFailure.Conflict, owner, "the executable view contains another owner's record"))
+        if let Some(location) = entry.location:
+            if location.is_shared() and location.segment not in payloads:
+                backing = segment_path(root, location.segment)
+                metadata = backing.store_stat().map_err((error) => io_failure(backing, error))?
+                payloads[location.segment] = metadata.length
+            records += 1
+    if drop_compared_views(root, {view: selected.index})? != 1:
+        return Err(failure(StoreFailure.Conflict, owner, "the executable selection changed before retirement"))
+    return finish_executable_release(selected, payloads, records)
+
+
+def finish_executable_release(
+    mut previous: Snapshot, payloads: dict[str, int], records: int,
+) -> Result[ExecutableRelease, StoreError]:
+    """Reach only the withdrawn backing once this operation's prior reader has ended."""
+    root = previous.root
+    lock = root.joinpath("locks/publication")
+    writer = lock.store_lock_exclusive().map_err((error) => io_failure(lock, error))?
+    backing = backing_roots(previous)
+    drop(take(previous.pin))
+    current = snapshot(root)?
+    recover_releases(current)?
+    release_withdrawn_backing(current, backing)?
+    mut bytes = 0
+    for digest in payloads.keys():
+        path = segment_path(root, digest)
+        if not path.exists():
+            bytes += payloads[digest]
+    return Ok(ExecutableRelease(records=records, bytes=bytes))
+
+
+def executable_prefix(root: StorePath, view: str, owner: str) -> Result[str, StoreError]:
+    """Require a managed, non-layered selection so the backing graph can account for every sharing reader."""
+    if not root.managed_layouts or view != executable_view(owner) or owner == "":
+        return Err(failure(StoreFailure.Format, owner, "an executable owner needs a managed standalone view"))
+    return Ok(EXECUTABLE_PREFIX + hexlify(owner.encode()) + "\t")
+
+
+def receipt_shape() -> StoreRow:
+    """Bind the runner's evidence to this publication, including when a later run reuses an owner name."""
+    return StoreRow.define(b"exerec\x00", "incan.store.executable-receipt/1", [
+        ("publication", "string"), ("receipt", "binary"),
+    ])
