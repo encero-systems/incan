@@ -123,8 +123,11 @@ pub(super) fn project_demands(
     }
     project_extended_demands(demands, version, &mut fields, owner)?;
     match profile.operation_directory() {
-        NominalOperationDirectory::Compact => {
-            fields.push(operation_sites::project_compact(demands.operation_sites.as_ref()))
+        directory @ (NominalOperationDirectory::Compact | NominalOperationDirectory::Inline) => {
+            fields.push(operation_sites::project_compact(
+                demands.operation_sites.as_ref(),
+                directory == NominalOperationDirectory::Inline,
+            ))
         }
         NominalOperationDirectory::Expanded => fields.push(demands.operation_sites.project()),
         NominalOperationDirectory::Empty
@@ -215,8 +218,11 @@ pub(super) fn restore_demands(
     };
     let version = profile.demands();
     let operation_sites = match profile.operation_directory() {
-        NominalOperationDirectory::Compact => {
-            operation_sites::restore_compact(fields.pop().ok_or("missing compact checked operation site directory")?)?
+        directory @ (NominalOperationDirectory::Compact | NominalOperationDirectory::Inline) => {
+            operation_sites::restore_compact(
+                fields.pop().ok_or("missing compact checked operation site directory")?,
+                directory == NominalOperationDirectory::Inline,
+            )?
         }
         NominalOperationDirectory::Expanded => {
             Option::<CheckedOperationSites>::restore(fields.pop().ok_or("missing checked operation site directory")?)?

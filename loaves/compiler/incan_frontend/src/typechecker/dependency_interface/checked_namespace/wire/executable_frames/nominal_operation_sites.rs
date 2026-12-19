@@ -11,8 +11,8 @@ const SITES: u64 = field(b"sites_");
 const OPERATIONS: u64 = field(b"ops___");
 const INDEX: u64 = field(b"index_");
 
-/// Carry the issued directory under the compact profile, including the distinction between absent and empty.
-pub(super) fn project_compact(directory: Option<&CheckedOperationSites>) -> Cell {
+/// Carry the compact fields in their own record or directly in the enclosing frame demand, as selected by its profile.
+pub(super) fn project_compact(directory: Option<&CheckedOperationSites>, inline: bool) -> Cell {
     directory.map_or(Cell::None, |directory| {
         let sites = directory.sites.iter().map(|site| {
             let (selector, index) = site.component.wire_case();
@@ -33,21 +33,34 @@ pub(super) fn project_compact(directory: Option<&CheckedOperationSites>) -> Cell
                 Cell::List(facts.collect()),
             ])
         });
-        Cell::Some(Box::new(Cell::Record(vec![
-            (SITES, Cell::List(sites.collect())),
-            (OPERATIONS, Cell::List(operations.collect())),
-        ])))
+        let sites = Cell::List(sites.collect());
+        let operations = Cell::List(operations.collect());
+        let value = if inline {
+            Cell::Tuple(vec![sites, operations])
+        } else {
+            Cell::Record(vec![(SITES, sites), (OPERATIONS, operations)])
+        };
+        Cell::Some(Box::new(value))
     })
 }
 
 /// Restore the same checked alternatives as the predecessor, with registry validation before binding any fact.
-pub(super) fn restore_compact(directory: Cell) -> Result<Option<CheckedOperationSites>, String> {
+pub(super) fn restore_compact(directory: Cell, inline: bool) -> Result<Option<CheckedOperationSites>, String> {
     let value = match directory {
         Cell::None => return Ok(None),
         Cell::Some(value) => *value,
         _ => return Err("invalid compact checked operation directory option".into()),
     };
-    let [sites, operations] = directory_fields(value)?;
+    let [sites, operations] = if inline {
+        let Cell::Tuple(fields) = value else {
+            return Err("invalid enclosing checked operation directory".into());
+        };
+        fields
+            .try_into()
+            .map_err(|_| "invalid enclosing checked operation fields")?
+    } else {
+        directory_fields(value)?
+    };
     let Cell::List(sites) = sites else {
         return Err("invalid compact checked lexical sites".into());
     };

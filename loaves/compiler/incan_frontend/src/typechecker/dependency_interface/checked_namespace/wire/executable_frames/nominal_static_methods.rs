@@ -357,7 +357,9 @@ pub(super) fn restore_static_collection_read(
             && arity == 0
             && !matches!(
                 profile.operation_directory(),
-                NominalOperationDirectory::Expanded | NominalOperationDirectory::Compact
+                NominalOperationDirectory::Expanded
+                    | NominalOperationDirectory::Compact
+                    | NominalOperationDirectory::Inline
             )
         || matches!(operation, StaticCollectionOperation::TextComparison(_)) && result.is_some()
         || matches!(

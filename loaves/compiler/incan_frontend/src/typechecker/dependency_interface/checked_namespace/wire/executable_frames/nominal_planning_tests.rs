@@ -1,5 +1,6 @@
 use super::{GenericCallFacts, NominalFrameFacts, decode_nominal_frames, encode_nominal_frames};
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind, generic};
+use internal_models_native::namespace_nominal_records::PositionedOperationDirectory;
 use internal_models_native::namespace_nominal_records::{ClosureBranch, ClosureRegion};
 use internal_models_native::namespace_operation_sites::{
     CheckedOperation, CheckedOperationSites, LexicalComponent, OperationAddress, OperationFact, OperationFactKind,
@@ -37,7 +38,10 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
     let empty = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(matches!(
         super::decode_nominal_frame_atoms(&empty)?.1,
-        super::NominalFrameProfile::Positioned { empty: true, .. }
+        super::NominalFrameProfile::Positioned {
+            directory: PositionedOperationDirectory::Empty,
+            ..
+        }
     ));
     assert_eq!(decode_nominal_frames(&empty)?.as_slice(), std::slice::from_ref(&frame));
 
@@ -47,7 +51,10 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
     let mixed = encode_nominal_frames(&frames)?;
     assert!(matches!(
         super::decode_nominal_frame_atoms(&mixed)?.1,
-        super::NominalFrameProfile::Positioned { empty: false, .. }
+        super::NominalFrameProfile::Positioned {
+            directory: PositionedOperationDirectory::Inline,
+            ..
+        }
     ));
     assert_eq!(decode_nominal_frames(&mixed)?.as_slice(), &frames);
     frames[1].demands.operation_sites = Some(CheckedOperationSites::default());
@@ -105,18 +112,22 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
         super::decode_nominal_frame_atoms(&encoded)?.1,
         super::NominalFrameProfile::Positioned {
             demands: super::NominalFrameVersion::SourceBoundaries,
-            empty: false,
+            directory: PositionedOperationDirectory::Inline,
         }
     ));
     assert_eq!(
         decode_nominal_frames(&encoded)?.as_slice(),
         std::slice::from_ref(&frame)
     );
-    for version in [
-        super::NominalFrameVersion::OperationSites,
-        super::NominalFrameVersion::CompactOperationSites,
+    for predecessor in [
+        super::NominalFrameProfile::Historical(super::NominalFrameVersion::OperationSites),
+        super::NominalFrameProfile::Historical(super::NominalFrameVersion::CompactOperationSites),
+        super::NominalFrameProfile::Positioned {
+            demands: super::NominalFrameVersion::SourceBoundaries,
+            directory: PositionedOperationDirectory::Compact,
+        },
     ] {
-        let predecessor = super::encode_frame_version(std::slice::from_ref(&frame), version)?;
+        let predecessor = super::encode_frame_profile(std::slice::from_ref(&frame), predecessor)?;
         assert_eq!(
             decode_nominal_frames(&predecessor)?.as_slice(),
             std::slice::from_ref(&frame)
@@ -742,7 +753,7 @@ fn check_positioned_receiver_comparison(frame: &mut NominalFrameFacts) -> Result
         super::decode_nominal_frame_atoms(&encoded)?.1,
         NominalFrameProfile::Positioned {
             demands: NominalFrameVersion::GuardedStructuralComparisons,
-            empty: false
+            directory: PositionedOperationDirectory::Inline,
         }
     ));
     assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));

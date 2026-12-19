@@ -26,9 +26,21 @@ pub enum NominalFrameProfile {
     Positioned {
         /// Demand fields encoded in the same authenticated Crumb root.
         demands: NominalFrameVersion,
-        /// Every owner issued an empty directory, so no directory field is needed.
-        empty: bool,
+        /// Physical representation of the checked directory.
+        directory: PositionedOperationDirectory,
     },
+}
+
+/// Physical directory formats layered on the smallest sufficient ordinary demand fields.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PositionedOperationDirectory {
+    /// Every frame issued an empty directory, so no directory field is stored.
+    Empty = 0,
+    /// A separately described directory with compact positions and fact references.
+    Compact = 1,
+    /// The same compact fields nested in the enclosing frame demand row.
+    Inline = 2,
 }
 
 /// How the nominal frame proves whether its checked operation directory was issued.
@@ -42,6 +54,8 @@ pub enum NominalOperationDirectory {
     Expanded,
     /// The directory uses the registered selector identities in its compact fields.
     Compact,
+    /// The compact fields are present directly in the frame's demand tuple.
+    Inline,
 }
 
 impl NominalFrameProfile {
@@ -56,12 +70,20 @@ impl NominalFrameProfile {
     pub fn operation_directory(self) -> NominalOperationDirectory {
         match self {
             Self::Historical(NominalFrameVersion::OperationSites) => NominalOperationDirectory::Expanded,
-            Self::Historical(NominalFrameVersion::CompactOperationSites) | Self::Positioned { empty: false, .. } => {
-                NominalOperationDirectory::Compact
-            }
-            Self::Historical(NominalFrameVersion::EmptyOperationSites) | Self::Positioned { empty: true, .. } => {
-                NominalOperationDirectory::Empty
-            }
+            Self::Historical(NominalFrameVersion::CompactOperationSites)
+            | Self::Positioned {
+                directory: PositionedOperationDirectory::Compact,
+                ..
+            } => NominalOperationDirectory::Compact,
+            Self::Historical(NominalFrameVersion::EmptyOperationSites)
+            | Self::Positioned {
+                directory: PositionedOperationDirectory::Empty,
+                ..
+            } => NominalOperationDirectory::Empty,
+            Self::Positioned {
+                directory: PositionedOperationDirectory::Inline,
+                ..
+            } => NominalOperationDirectory::Inline,
             Self::Historical(_) => NominalOperationDirectory::Absent,
         }
     }
@@ -70,10 +92,14 @@ impl NominalFrameProfile {
     pub(super) fn model(self) -> Cow<'static, str> {
         match self {
             Self::Historical(version) => Cow::Borrowed(version.model()),
-            Self::Positioned { demands, empty } => Cow::Owned(format!(
+            Self::Positioned { demands, directory } => Cow::Owned(format!(
                 "{}/positioned-86/{}",
                 demands.model(),
-                if empty { "empty" } else { "directory" },
+                match directory {
+                    PositionedOperationDirectory::Empty => "empty",
+                    PositionedOperationDirectory::Compact => "directory",
+                    PositionedOperationDirectory::Inline => "inline",
+                },
             )),
         }
     }
@@ -87,7 +113,7 @@ impl NominalFrameProfile {
     ) {
         let positioned = match self {
             Self::Historical(_) => None,
-            Self::Positioned { empty, .. } => Some(empty),
+            Self::Positioned { directory, .. } => Some(directory),
         };
         self.demands().schema(positioned)
     }
@@ -141,7 +167,7 @@ macro_rules! nominal_profiles {
             }
 
             /// Reuse the selected profile's prepared dictionary for the lifetime of the process.
-            fn schema(self, positioned: Option<bool>) -> (&'static [Description], &'static LazyLock<Result<PreparedWireReader, String>>) {
+            fn schema(self, positioned: Option<PositionedOperationDirectory>) -> (&'static [Description], &'static LazyLock<Result<PreparedWireReader, String>>) {
                 macro_rules! prepared_schema {
                     ($profile:expr, $description:expr) => {{
                         static DESCRIPTIONS: LazyLock<Vec<Description>> =
@@ -155,13 +181,17 @@ macro_rules! nominal_profiles {
                     ($item:ident, $description:literal) => {{
                         match positioned {
                             None => prepared_schema!(NominalFrameProfile::Historical(NominalFrameVersion::$item), $description),
-                            Some(false) => prepared_schema!(
-                                NominalFrameProfile::Positioned { demands: NominalFrameVersion::$item, empty: false },
+                            Some(PositionedOperationDirectory::Compact) => prepared_schema!(
+                                NominalFrameProfile::Positioned { demands: NominalFrameVersion::$item, directory: PositionedOperationDirectory::Compact },
                                 "namespace nominal frames with positioned operations"
                             ),
-                            Some(true) => prepared_schema!(
-                                NominalFrameProfile::Positioned { demands: NominalFrameVersion::$item, empty: true },
+                            Some(PositionedOperationDirectory::Empty) => prepared_schema!(
+                                NominalFrameProfile::Positioned { demands: NominalFrameVersion::$item, directory: PositionedOperationDirectory::Empty },
                                 "namespace nominal frames with positioned empty directories"
+                            ),
+                            Some(PositionedOperationDirectory::Inline) => prepared_schema!(
+                                NominalFrameProfile::Positioned { demands: NominalFrameVersion::$item, directory: PositionedOperationDirectory::Inline },
+                                "namespace nominal frames with enclosing position rows"
                             ),
                         }
                     }};
@@ -764,14 +794,14 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, profile: NominalFramePr
     let positioned;
     let prefix = match profile {
         NominalFrameProfile::Historical(version) => version.prefix(),
-        NominalFrameProfile::Positioned { demands, empty } => {
+        NominalFrameProfile::Positioned { demands, directory } => {
             if !(NominalFrameVersion::Storage..=NominalFrameVersion::TypedCallableDefaults).contains(&demands) {
                 return Err("unsupported nominal demand version for positioned facts".into());
             }
             let [a, b, c, d, tag] = demands.prefix() else {
                 return Err("positioned nominal facts require a tagged demand profile".into());
             };
-            positioned = [*a, *b, *c, *d, POSITIONED_TAG, *tag, u8::from(!empty)];
+            positioned = [*a, *b, *c, *d, POSITIONED_TAG, *tag, directory as u8];
             &positioned
         }
     };
@@ -814,24 +844,23 @@ fn select_nominal_frame(encoded: &[u8]) -> Option<(NominalFrameProfile, &[u8])> 
     let (&base, tail) = row.split_first()?;
     let (&directory, row) = tail.split_first()?;
     let demands = NominalFrameVersion::from_tag(base)?;
-    if !(NominalFrameVersion::Storage..=NominalFrameVersion::TypedCallableDefaults).contains(&demands) || directory > 1
-    {
+    if !(NominalFrameVersion::Storage..=NominalFrameVersion::TypedCallableDefaults).contains(&demands) {
         return None;
     }
-    Some((
-        NominalFrameProfile::Positioned {
-            demands,
-            empty: directory == 0,
-        },
-        row,
-    ))
+    let directory = match directory {
+        0 => PositionedOperationDirectory::Empty,
+        1 => PositionedOperationDirectory::Compact,
+        2 => PositionedOperationDirectory::Inline,
+        _ => return None,
+    };
+    Some((NominalFrameProfile::Positioned { demands, directory }, row))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        NominalFrameProfile, NominalFrameVersion, POSITIONED_TAG, decode_nominal_frame_atoms,
-        encode_nominal_frame_atoms,
+        NominalFrameProfile, NominalFrameVersion, POSITIONED_TAG, PositionedOperationDirectory,
+        decode_nominal_frame_atoms, encode_nominal_frame_atoms,
     };
     use crate::namespace_rows::{NamespaceAtom, NamespaceField};
 
@@ -849,24 +878,28 @@ mod tests {
             assert!(found == profile);
             assert_eq!(decoded, empty);
             if (NominalFrameVersion::Storage..=NominalFrameVersion::TypedCallableDefaults).contains(&version) {
-                for empty_directory in [false, true] {
+                for directory in [
+                    PositionedOperationDirectory::Empty,
+                    PositionedOperationDirectory::Compact,
+                    PositionedOperationDirectory::Inline,
+                ] {
                     let profile = NominalFrameProfile::Positioned {
                         demands: version,
-                        empty: empty_directory,
+                        directory,
                     };
                     let mut bytes = encode_nominal_frame_atoms(&empty, profile)?;
                     let (decoded, found) = decode_nominal_frame_atoms(&bytes)?;
                     assert!(found == profile);
                     assert_eq!(decoded, empty);
                     assert_eq!(bytes[4], POSITIONED_TAG);
-                    bytes[6] ^= 1;
+                    bytes[6] = (bytes[6] + 1) % 3;
                     assert!(decode_nominal_frame_atoms(&bytes).is_err());
                 }
             }
         }
         let profile = NominalFrameProfile::Positioned {
             demands: NominalFrameVersion::NativeCall,
-            empty: true,
+            directory: PositionedOperationDirectory::Empty,
         };
         let mut bytes = encode_nominal_frame_atoms(&empty, profile)?;
         bytes[5] = NominalFrameVersion::CompiledCall.prefix()[4];

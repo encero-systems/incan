@@ -8,7 +8,8 @@ use internal_models_native::namespace_nominal_records::{
     CallableArgumentSource, CheckedSequenceRead, CheckedTextInput, CloneCallFacts, CloneReceiverStep,
     ClosureFrameFacts, CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver,
     FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameProfile, NominalFrameVersion,
-    NominalOperationDirectory, TextLoopFacts, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    NominalOperationDirectory, PositionedOperationDirectory, TextLoopFacts, decode_nominal_frame_atoms,
+    encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -96,7 +97,11 @@ fn frame_profile(frames: &[NominalFrameFacts]) -> NominalFrameProfile {
     } else {
         NominalFrameProfile::Positioned {
             demands,
-            empty: directory == NominalOperationDirectory::Empty,
+            directory: if directory == NominalOperationDirectory::Empty {
+                PositionedOperationDirectory::Empty
+            } else {
+                PositionedOperationDirectory::Inline
+            },
         }
     }
 }

@@ -40,11 +40,17 @@ pub(super) fn descriptions(profile: NominalFrameProfile) -> Vec<Description> {
     } else {
         predecessor_tail(selected)
     };
-    if matches!(
-        directory,
-        NominalOperationDirectory::Expanded | NominalOperationDirectory::Compact
-    ) {
-        tail.push_str(",option<record@6e6f70736974>");
+    match directory {
+        NominalOperationDirectory::Expanded | NominalOperationDirectory::Compact => {
+            tail.push_str(",option<record@6e6f70736974>")
+        }
+        NominalOperationDirectory::Inline => {
+            use crate::namespace_operation_sites::{COMPACT_OPERATION_FIELDS, COMPACT_SITE_FIELDS};
+            tail.push_str(&format!(
+                ",option<tuple<{COMPACT_SITE_FIELDS},{COMPACT_OPERATION_FIELDS}>>"
+            ));
+        }
+        NominalOperationDirectory::Empty | NominalOperationDirectory::Absent => {}
     }
     descriptions.push(model_description(
         ROOT,
