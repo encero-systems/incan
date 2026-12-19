@@ -12,6 +12,7 @@ from bakery import bakery, payload_current
 from bakery_records import Fact, FactFile
 from bakery_views import ViewSelection, observed_file_digest, read_view, remember_file_digest, write_view
 from files import make_directory, read_json
+from home_paths import installed
 from jec import begin as begin_work, record as record_work
 from json_fields import required_text
 from observation import FileMetadata, PROVEN_STAMP_PREFIX, ObservationClock, file_metadata, observe, query_status
@@ -21,7 +22,7 @@ from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import failure
 from pub::incan_platform.trace import Operation
 from store_path_conversion import payload_intact, payload_path
-from unit_publication import record_path, record_verified_payload, source_origins
+from unit_publication import record_path, record_verified_payload, source_origins, verified_payload
 from view_lock import read_view_lock, write_view_lock
 
 const OPEN_FILE: u32 = 420
@@ -318,10 +319,13 @@ def test_dependency_input(file: FactFile) -> bool:
 
 
 pub def restore_recorded_view(artifact: Path) -> Result[bool, str]:
-    """Restore one present, changed payload view from the Bakery digest named by its producer record."""
+    """Validate an installed payload or restore a changed Bakery member from its recorded digest."""
     record = record_path(artifact)
     if not artifact.is_file() or not record.is_file():
         return Ok(false)
+    if installed(artifact.parent()):
+        _ = verified_payload(artifact)?
+        return Ok(true)
     document = read_json(record)?
     digest = required_text(document, "payload")?
     store = bakery()?

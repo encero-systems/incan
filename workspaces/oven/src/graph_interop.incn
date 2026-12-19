@@ -107,7 +107,7 @@ pub def rust_target(domain: DependencyDomain) -> str:
 
 
 pub def rust_dependencies(directory: Path, artifact: Path, unit: str, digest: str) -> Result[list[JsonValue], str]:
-    """Project link reach from the exact selected Rust archive's completed receipt."""
+    """Project the Bakery-owned link reach of a Rust archive selected from a development view."""
     store = bakery()?
     if let Some(marker) = read_view(directory, observe=true)?:
         if let Some(fact) = library_fact(store, marker)?:
