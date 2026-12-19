@@ -18,18 +18,23 @@ from pub::incan_platform.error_text import io_result, store_io_result, store_res
 pub def test_an_index_page_that_cannot_be_mapped_is_an_io_failure_and_a_gone_one_is_damage() -> Result[None, str]:
     """
     A lookup whose index page lies in a pack that is there but cannot be mapped is an I/O failure, and a writer that
-    expects damage does not write over it. Once the pack is gone, the same lookup is damage.
+    expects damage does not write over it. Previously successful lookups and fresh lookups classify both failures alike.
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
     key = "a record whose index page cannot be mapped"
     view = store_result(write_one(root, key, "value"))?
+    assert text(lookup(view, key)) == "value"
     pack = index_pack(view)?
     replace_file_with_directory(pack)?
     assert text(lookup(view, key)) == "<io>"
+    unreadable = store_result(snapshot(root))?
+    assert text(lookup(unreadable, key)) == "<io>"
     assert error_kind(write_one(root, key, "replaced", EXPECT_ABSENT_OR_DAMAGED)) == Some(StoreFailure.Io)
     store_io_result(pack.store_remove_tree())?
     assert text(lookup(view, key)) == "<integrity>"
+    missing = store_result(snapshot(root))?
+    assert text(lookup(missing, key)) == "<integrity>"
     return Ok(None)
 
 
