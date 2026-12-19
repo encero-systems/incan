@@ -47,7 +47,7 @@ pub def finish_seed[T](run: ReleaseRun, worker: Option[BackgroundStep], outcome:
     scratch = run.paths.output.joinpath("reference-contracts-scratch")
     residents.scratch = Some(scratch)
     # 1. The reference census is the only seed-home client that could still submit work.
-    result = match (worker, outcome):
+    result: Result[tuple[T, Option[Path]], str] = match (worker, outcome):
         (Some(child), Ok(value)) => joined_reference(run, child, value)
         (Some(child), Err(message)) => Err(cancelled_reference(child, message))
         (None, Ok(value)) => Ok((value, None))

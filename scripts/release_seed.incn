@@ -59,10 +59,7 @@ def verify_stage_release(
     require_stage_field(receipt, "host", target, "stage receipt host")?
     require_stage_field(receipt, "outcome", "passed", "stage receipt outcome")?
     terminal = required_text(receipt, "phase")?
-    field, schema = match terminal:
-        STAGE_INSTALLED => ("stage_installation", str(STAGE_INSTALLATION_SCHEMA))
-        "complete" => ("verification", "incan.verified-installation/1")
-        _ => return Err(f"stage receipt terminal phase {terminal} does not prove installation")
+    field, schema = stage_receipt_identity(terminal)?
     require_stage_field(receipt, "published_seed", published, "stage receipt published seed")?
     if receipt.get("stage_seed").is_some():
         return Err("stage receipt must name the published seed directly")
@@ -81,6 +78,15 @@ def verify_stage_release(
     require_installed_member(verification, "launcher_sha256", home.joinpath("bin/incan"))?
     require_installed_member(verification, "lsp_sha256", lsp)?
     return Ok(None)
+
+
+def stage_receipt_identity(terminal: str) -> Result[tuple[str, str], str]:
+    """Select the installation evidence carried by either qualifying terminal phase."""
+    if terminal == STAGE_INSTALLED:
+        return Ok(("stage_installation", str(STAGE_INSTALLATION_SCHEMA)))
+    if terminal == "complete":
+        return Ok(("verification", "incan.verified-installation/1"))
+    return Err(f"stage receipt terminal phase {terminal} does not prove installation")
 
 
 def require_installed_member(verification: JsonValue, key: str, path: Path) -> Result[None, str]:
