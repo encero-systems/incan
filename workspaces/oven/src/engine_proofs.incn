@@ -15,7 +15,6 @@ from engine_programs import ProgramOutcome
 from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, put
 from store_path_conversion import snapshot
 from pub::incan_platform.error_text import store_result
-from error_text import json_result
 from files import json_text, parse_json
 from trace_adapter import worker_retirements, worker_waits
 
@@ -140,8 +139,9 @@ pub def report(store: Path, run: str, selection: Option[ProofSelection] = None) 
         Some(encoded) =>
             if encoded[:4] != b"CRMB":
                 return Ok(str(from_utf8(encoded).map_err((error) => str(error))?))
-            rendered = render_proof(selected, encoded, run, selection)?
-            return report_retirements(selected, run, rendered)
+            mut rendered = render_proof(selected, encoded, run, selection)?
+            append_worker_evidence(selected, run, rendered)?
+            return json_text(JsonValue.object(rendered))
 
 
 def report_key(run: str) -> str:
@@ -154,13 +154,10 @@ def worker_evidence_key(run: str, field: str) -> str:
     return f"{report_key(run)}\t{field}"
 
 
-def report_retirements(selected: Snapshot, run: str, rendered: str) -> Result[str, str]:
-    """Attach only the worker evidence this run published alongside its proof."""
-    mut output = rendered.clone()
+def append_worker_evidence(selected: Snapshot, run: str, mut report: Dict[str, JsonValue]) -> Result[None, str]:
+    """Add only the worker evidence this run published alongside its proof before rendering the report."""
     for field in ["worker-retirements", "worker-waits"]:
         if let Some(encoded) = store_result(get(selected, worker_evidence_key(run, field)))?:
             reasons = parse_json(str(from_utf8(encoded).map_err((error) => str(error))?))?
-            mut document = parse_json(output)?
-            json_result(document.set(field.replace("-", "_"), reasons))?
-            output = json_text(document)?
-    return Ok(output)
+            report[field.replace("-", "_")] = reasons
+    return Ok(None)
