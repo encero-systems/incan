@@ -10,7 +10,7 @@ from check_support import io_result, json_result, required_text
 from portable_driver_pair import DriverReceipts
 from release_helpers import read_json
 from release_run import ReleaseRun
-from release_support import Counts, counts_json, digest, record_tree_sample, write_json
+from release_support import Counts, counts_json, record_tree_sample, write_json
 
 # The origin of a reused reference census, kept beside the release evidence and named in the receipt.
 pub const REFERENCE_ORIGIN: str = "reference-origin.json"
@@ -119,11 +119,7 @@ pub def write_receipt(
     driver_evidence: Option[DriverReceipts] = None,
 ) -> Result[None, str]:
     """Write the release receipt. Counts are available only after the installed census comparison passes."""
-    mut artifacts: Dict[str, JsonValue] = {}
-    for name in ["toolchain.tar.zst", "incan", "incan-lsp"]:
-        path = run.paths.bundle.joinpath(name)
-        if path.is_file():
-            artifacts[name] = JsonValue.string(digest(path)?)
+    artifacts = run.bundle_digests()?
     mut contracts = JsonValue.null()
     mut parity = JsonValue.null()
     if let Some(observed) = counts:

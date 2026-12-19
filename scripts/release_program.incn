@@ -383,6 +383,7 @@ def adopt_candidate(run: ReleaseRun) -> Result[Candidate, str]:
         _ = adopt_pinned_bundle(Path(run.options.verified_bundle), run.paths.bundle)?
     else:
         _ = adopt_signed_bundle(Path(run.options.verified_bundle), run.paths.bundle)?
+    run.admit_bundle()?
     oven = run.paths.bundle.joinpath("incan")
     lsp = run.paths.bundle.joinpath("incan-lsp")
     return Ok(Candidate(context=native_context(run, oven, run.paths.home), oven=oven, lsp=lsp))
@@ -696,6 +697,7 @@ def pack_bundle(run: ReleaseRun, oven: Path, lsp: Path) -> Result[tuple[Path, Pa
             environment,
         ),
     )?
+    run.admit_bundle()?
     return Ok((bundle_oven, bundle_lsp))
 
 

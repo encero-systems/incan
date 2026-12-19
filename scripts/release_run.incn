@@ -3,18 +3,24 @@ The release run's records (its paths, its settings and the candidate it builds) 
 a child process: named, logged, timed and, where the phase needs it, required to succeed.
 """
 
+from rust::std::cell import RefCell
+from rust::std::ops import Deref
+from rust::std::rc import Rc
 from rust::std::time import Instant
 from std.fs import Path
+from std.json import JsonValue
 from driver_evidence import DriverEvidence
 from native_build import NativeContext
 from portable_driver_pair import PortableDriverPair
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, traced_result
+from release_signer import SIGNED_ASSETS
 from release_verifier_teardown import finish_installed_verifier
 from release_support import (
     TOOLCHAIN_DIRECTORY,
     ReleaseOptions,
     Step,
     append_timing,
+    digest,
     log_tail,
     run_step,
 )
@@ -52,6 +58,28 @@ pub model ReleaseRun:
     pub started: Instant
     pub trace: ReleaseTrace
     pub seed: ReleaseSeed = ReleaseSeed()
+
+    artifact_digests: Rc[RefCell[Option[Dict[str, JsonValue]]]] = Rc.new(RefCell.new(None))
+
+    pub def admit_bundle(self) -> Result[None, str]:
+        """Bind the complete invocation-owned bundle after pack or adoption has finished."""
+        selected = self.bundle_digests()?
+        if len(selected) != len(SIGNED_ASSETS):
+            return Err("the completed release bundle is missing a published artifact")
+        _ = self.artifact_digests.replace(Some(selected))
+        return Ok(None)
+
+    pub def bundle_digests(self) -> Result[Dict[str, JsonValue], str]:
+        """Reuse admitted digests or observe the partial bundle while its producer still owns it."""
+        admitted = self.artifact_digests.borrow()
+        if let Some(selected) = admitted.deref():
+            return Ok(selected.clone())
+        mut artifacts: Dict[str, JsonValue] = {}
+        for name in SIGNED_ASSETS:
+            path = self.paths.bundle.joinpath(name)
+            if path.is_file():
+                artifacts[name] = JsonValue.string(digest(path)?)
+        return Ok(artifacts)
 
 
 pub model Candidate:

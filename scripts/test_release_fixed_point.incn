@@ -4,7 +4,7 @@ from rust::std::time import Instant
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, make_directory, read, required_flag, required_text, write
+from check_support import io_result, json_result, make_directory, read, required_flag, required_text, write
 from release_fixed_point import FixedPointCandidate, record_fixed_point_candidate, retained_fixed_point_candidate
 from release_helpers import command_text, host_target, read_json
 from release_receipts import (
@@ -144,11 +144,23 @@ def test_release_receipt_requires_a_compared_census_for_parity() -> Result[None,
     options = parse_release_options([SHA, paths.output.0, "--stamp-signer"])?
     run = fixture_run(paths, options)?
     receipt = paths.output.joinpath(RELEASE_RECEIPT)
+    for name in ["toolchain.tar.zst", "incan", "incan-lsp"]:
+        place(paths.bundle.joinpath(name), name)?
+    run.admit_bundle()?
     write_receipt(run, "packed", "passed", Some(0), None, JsonValue.null(), JsonValue.null())?
     packed = read_json(receipt)?
     match packed.get("baseline_parity"):
         Some(parity) => assert parity.is_null()
         None => return Err("packed receipt has no baseline parity field")
+
+    # Receipt refresh still describes the admitted packed archive after the file is unavailable.
+    io_result(paths.bundle.joinpath("toolchain.tar.zst").unlink())?
+    write_receipt(run, "packed", "refused", Some(1), None, JsonValue.null(), JsonValue.null())?
+    refreshed = read_json(receipt)?
+    refreshed_digests = json_result(refreshed.require("sha256"))?
+    packed_digests = json_result(packed.require("sha256"))?
+    for name in ["toolchain.tar.zst", "incan", "incan-lsp"]:
+        assert required_text(refreshed_digests, name)? == required_text(packed_digests, name)?
 
     qualified = fixture_run(paths, parse_release_options([SHA, paths.output.0])?)?
     counts = Counts(passed=1, failed=0, pending=0)
