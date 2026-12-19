@@ -260,6 +260,16 @@ impl BodyBuilder<'_, '_> {
                 return Err("explicit input parameter was materialized twice".into());
             }
         }
+        Self::bind_lowered_input_args(invocation.parameters, lowered, argument_count, declaration_order)
+    }
+
+    /// Build the native slot binding after all supplied arguments have evaluated in checked source order.
+    fn bind_lowered_input_args(
+        parameters: &[super::CallableParam],
+        lowered: Vec<Option<(bir::Operand, usize)>>,
+        argument_count: usize,
+        declaration_order: bool,
+    ) -> Result<(Vec<bir::ArgumentElement>, bir::ArgumentBinding), String> {
         let mut operands = Vec::with_capacity(argument_count);
         let mut bindings = Vec::with_capacity(argument_count);
         let mut defaulted_slots = Vec::new();
@@ -269,11 +279,7 @@ impl BodyBuilder<'_, '_> {
                     operands.push(bir::ArgumentElement::One(operand));
                     bindings.push(bir::BoundArgument { slot, written_position });
                 }
-                None if invocation
-                    .parameters
-                    .get(slot)
-                    .is_some_and(|parameter| parameter.has_default) =>
-                {
+                None if parameters.get(slot).is_some_and(|parameter| parameter.has_default) => {
                     defaulted_slots.push(slot);
                 }
                 None => return Err("explicit input call omits a required selected parameter".into()),

@@ -270,10 +270,29 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             }
             Ok(1)
         }
+        "native-call" | "native-read" | "native-value" => native_field_end(field),
+        "final-type" => match selector {
+            "empty" if values == ["true"] => Ok(1),
+            "expression" => type_end(values, 0, 0),
+            "binding" if node => type_end(values, 0, 0),
+            _ => Err(Malformed),
+        },
+        "diagnostic" => diagnostic_end(values),
+        "artifact-rust" => rust_artifact_end(field),
+        family => unsupported(family),
+    }
+}
+
+/// Validate the native call, read, and value variants of the checker field profile.
+fn native_field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
+    let values = field.values.as_slice();
+    let selector = field.selector.as_str();
+    let node = !field.node.is_empty();
+    match field.family.as_str() {
         "native-call" => match selector {
             "argument-type" | "result-type" if node => type_end(values, 0, 0),
             "empty" if !node && values == ["true"] => Ok(1),
-            _ => unsupported("native-call"),
+            _ => Err(CodecFault::Unsupported("native-call".to_owned())),
         },
         "native-read" if !node && !selector.is_empty() => match values {
             [outcome] if matches!(outcome.as_str(), "absent" | "projection") => Ok(1),
@@ -294,15 +313,7 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             }
             type_end(values, 1, 0)
         }
-        "final-type" => match selector {
-            "empty" if values == ["true"] => Ok(1),
-            "expression" => type_end(values, 0, 0),
-            "binding" if node => type_end(values, 0, 0),
-            _ => Err(Malformed),
-        },
-        "diagnostic" => diagnostic_end(values),
-        "artifact-rust" => rust_artifact_end(field),
-        family => unsupported(family),
+        family => Err(CodecFault::Unsupported(family.to_owned())),
     }
 }
 

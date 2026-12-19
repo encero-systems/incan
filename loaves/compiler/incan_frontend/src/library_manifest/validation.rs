@@ -38,8 +38,8 @@ mod provider_metadata;
 mod vocab_payload;
 
 use api_identity::{
-    api_declaration_backs_identity_entry, canonical_identity_matches_path, checked_api_alias_chain_reaches,
-    dependency_hop, package_local_identity_target_matches, record_member_identity, root_canonical_identity,
+    ApiIdentityIndex, api_declaration_backs_identity_entry, canonical_identity_matches_path, dependency_hop,
+    package_local_identity_target_matches, record_member_identity, root_canonical_identity,
     validate_canonical_identity, validate_member_identity, validate_method_identities,
     validate_nominal_member_identities,
 };

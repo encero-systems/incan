@@ -6,7 +6,7 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex, Weak};
 
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, Constant, DefaultComputation, Operand, Statement, StatementKind,
+    Body, BodyIrModule, Constant, DefaultComputation, IdentityScope, Operand, Statement, StatementKind,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{
@@ -22,7 +22,8 @@ use crate::{
     NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, SpooledExecutables, namespace_nominal_frames,
 };
 
-type ScopeWitness = Weak<BTreeMap<String, CanonicalSymbolId>>;
+/// Observe the allocation shared with the opened body without retaining it.
+type ScopeWitness = Weak<IdentityScope>;
 
 /// Record each demand and observe its restored storage without keeping the body alive.
 #[derive(Debug)]

@@ -118,8 +118,61 @@ pub fn position_to_offset(source: &str, position: Position) -> Option<usize> {
 /// Convert a span (start, end byte offsets) to an LSP Range.
 pub fn span_to_range(source: &str, start: usize, end: usize) -> Range {
     let start_pos = offset_to_position(source, start);
-    let end_pos = offset_to_position(source, end.max(start + 1));
+    let end_pos = offset_to_position(source, end.max(start.saturating_add(1)));
     Range::new(start_pos, end_pos)
+}
+
+/// Byte offsets of every line start, so a position can be resolved without rescanning the document.
+///
+/// Batched projection indexes the source once and searches the line starts for each endpoint. Counting UTF-16 units
+/// then only reads the prefix of that endpoint's line. The index must be used with the same source revision.
+pub(crate) struct LineIndex {
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    /// Index every line start in `source`.
+    pub(crate) fn new(source: &str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
+        Self { starts }
+    }
+
+    /// Return the 0-based line containing `offset`.
+    pub(crate) fn line_of(&self, offset: usize) -> usize {
+        match self.starts.binary_search(&offset) {
+            Ok(line) => line,
+            Err(next) => next.saturating_sub(1),
+        }
+    }
+
+    /// Count UTF-16 code units between a line's start and `offset`.
+    pub(crate) fn utf16_column(&self, source: &str, line: usize, offset: usize) -> u32 {
+        let line_start = self.starts.get(line).copied().unwrap_or(0);
+        let mut end = offset.min(source.len());
+        while !source.is_char_boundary(end) {
+            end += 1;
+        }
+        protocol_count(source[line_start..end].encode_utf16().count())
+    }
+
+    /// Map a span against the indexed source using the standard LSP empty-span convention.
+    pub(crate) fn range(&self, source: &str, start: usize, end: usize) -> Range {
+        let locate = |offset: usize| {
+            let offset = offset.min(source.len());
+            let line = self.line_of(offset);
+            Position::new(protocol_count(line), self.utf16_column(source, line, offset))
+        };
+        Range::new(locate(start), locate(end.max(start.saturating_add(1))))
+    }
+
+    /// Byte offset one past the end of a line's content, excluding its newline.
+    pub(crate) fn line_end(&self, source: &str, line: usize) -> usize {
+        self.starts
+            .get(line + 1)
+            .map(|next| next.saturating_sub(1))
+            .unwrap_or(source.len())
+    }
 }
 
 /// Convert ErrorKind to LSP DiagnosticSeverity
@@ -243,7 +296,7 @@ struct OverlayRelatedDeclaration {
 
 impl OverlaySpan {
     /// Present an offset only against the source bound by this editor request.
-    fn location(&self, path: &Path, uri: &Url, source: &str) -> Result<Location, String> {
+    fn location(&self, path: &Path, uri: &Url, source: &str, lines: &LineIndex) -> Result<Location, String> {
         if self.file.as_path() != path {
             return Err("stable overlay diagnostic names another document".into());
         }
@@ -257,7 +310,7 @@ impl OverlaySpan {
         }
         Ok(Location {
             uri: uri.clone(),
-            range: span_to_range(source, start, end),
+            range: lines.range(source, start, end),
         })
     }
 }
@@ -268,16 +321,17 @@ pub(crate) fn stable_overlay_diagnostic(
     path: &Path,
     uri: &Url,
     source: &str,
+    lines: &LineIndex,
 ) -> Result<Diagnostic, String> {
     let checked = OverlayPresentation::deserialize(data)
         .map_err(|error| format!("invalid stable overlay diagnostic: {error}"))?;
-    let primary = checked.primary_span.location(path, uri, source)?;
+    let primary = checked.primary_span.location(path, uri, source, lines)?;
     let related_spans = checked
         .related_spans
         .into_iter()
         .map(|related| {
             Ok(DiagnosticRelatedInformation {
-                location: related.span.location(path, uri, source)?,
+                location: related.span.location(path, uri, source, lines)?,
                 message: related.label,
             })
         })
@@ -393,9 +447,10 @@ fn present_stable_diagnostic(
 #[cfg(test)]
 mod tests {
     use super::{
-        CompileError, DiagnosticPhase, DiagnosticSeverity, NumberOrString, Position, RelatedDeclarationSource,
-        RelatedDeclarationSources, Url, compile_error_to_diagnostic, compile_error_to_diagnostic_with_phase,
-        compile_error_to_diagnostic_with_phase_and_sources, offset_to_position, position_to_offset,
+        CompileError, DiagnosticPhase, DiagnosticSeverity, LineIndex, NumberOrString, Position,
+        RelatedDeclarationSource, RelatedDeclarationSources, Url, compile_error_to_diagnostic,
+        compile_error_to_diagnostic_with_phase, compile_error_to_diagnostic_with_phase_and_sources, offset_to_position,
+        position_to_offset, span_to_range,
     };
 
     #[test]
@@ -456,6 +511,14 @@ mod tests {
         assert_eq!(offset_to_position(source, "😀x".len()), Position::new(0, 3));
         assert_eq!(position_to_offset(source, Position::new(0, 2)), Some("😀".len()));
         assert_eq!(position_to_offset(source, Position::new(0, 3)), Some("😀x".len()));
+
+        let lines = LineIndex::new(source);
+        for offset in 0..=source.len() + 1 {
+            assert_eq!(
+                lines.range(source, offset, offset),
+                span_to_range(source, offset, offset)
+            );
+        }
     }
 
     /// A compile-time trust stop is informational in the editor even though it still prevents a checked expansion.

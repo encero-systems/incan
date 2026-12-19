@@ -604,9 +604,13 @@ pub(super) fn descriptions() -> Vec<([u8; 7], Meta)> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::super::blocks::{self, CellType};
     use super::super::column_access::ColumnBuilder;
     use super::super::hash::Value;
+    use super::{GraphArtifactError, GraphWriter};
+    use crate::artifact::crumb::{GraphColumns, write_columns};
 
     /// Values for one column of `rows` rows: every third absent when `optional`, repeating and distinct otherwise.
     fn values(storage: &str, rows: usize, optional: bool) -> Vec<Value> {
@@ -674,6 +678,56 @@ mod tests {
                 }
                 let stored = blocks::stored_type(&cell, absent).ok_or("no stored type")?;
                 assert_eq!(builder.write(&stored, absent), Some(expected), "{spelling}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep a valid record roster while varying the index that certifies a point result.
+    #[test]
+    fn point_lookup_requires_a_complete_ordered_index() -> Result<(), GraphArtifactError> {
+        for edit in ["missing", "omitted", "repeated", "unordered", "reversed ties", "valid"] {
+            let mut writer = GraphWriter::new()?;
+            writer.push(
+                json!({
+                    "record": "header", "schema_version": crate::CODEGRAPH_SCHEMA_VERSION,
+                    "compiler_version": "test", "mode": "strict", "root_path": "src/main.incn",
+                    "languages": ["incan"], "package": null, "degraded": false
+                }),
+                None,
+            )?;
+            for (id, path) in [("a", "src/a.incn"), ("b", "src/b.incn"), ("b", "src/c.incn")] {
+                writer.push(
+                    json!({
+                        "record": "file", "id": id, "language": "incan", "provenance": "checked",
+                        "degraded": false, "path": path, "size_bytes": 1
+                    }),
+                    None,
+                )?;
+            }
+            match edit {
+                "missing" => writer.index.clear(),
+                "omitted" => writer.index.truncate(2),
+                "repeated" => writer.index[2] = writer.index[1].clone(),
+                "unordered" => {
+                    let row = writer.index[0].2;
+                    writer.index[0].2 = writer.index[1].2;
+                    writer.index[1].2 = row;
+                }
+                "reversed ties" => writer.index.swap(1, 2),
+                _ => {}
+            }
+            let bytes = write_columns(writer)?;
+            let graph = GraphColumns::open(&bytes)?;
+            if edit == "valid" {
+                assert!(graph.find(&bytes, "missing")?.is_empty());
+                let found = graph.find(&bytes, "b")?;
+                assert_eq!(found.len(), 2);
+                assert_eq!(found[0]["path"], "src/b.incn");
+                assert_eq!(found[1]["path"], "src/c.incn");
+            } else {
+                assert!(graph.find(&bytes, "a").is_err(), "{edit}: accepted a corrupt index");
+                assert!(graph.find(&bytes, "missing").is_err(), "{edit}: certified absence");
             }
         }
         Ok(())

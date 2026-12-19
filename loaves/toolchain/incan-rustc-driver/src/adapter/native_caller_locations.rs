@@ -21,6 +21,8 @@ const CELL_SECTION: &str = "incan_loc";
 const WITNESS: &str = "INCLOC01";
 const HEADER_BYTES: u64 = 16;
 const CELL_BYTES: u64 = 24;
+const FILE_OFFSET_BYTES: u64 = 4;
+const MAX_PADDING_BYTES: u64 = 7;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 static ACTIVE: Mutex<Option<Locations>> = Mutex::new(None);
@@ -280,6 +282,7 @@ pub(super) fn append_object(session: &Session, compiled: &mut CompiledModules) -
 impl Locations {
     /// Put the live cells first and a bounded file selection for every cell after them. Each file is stored once.
     fn assembly(&self, session: &Session) -> Result<(String, &'static str), String> {
+        let mut size = witness_base_bytes(self.sites.len())?;
         let darwin = session.target.is_like_darwin;
         let mut output = String::new();
         let (prefix, bitcode) = if darwin {
@@ -303,11 +306,15 @@ impl Locations {
         let mut files = BTreeMap::new();
         let mut order = Vec::new();
         for site in &self.sites {
-            let file = *files.entry(site.file).or_insert_with(|| {
-                let slot = order.len();
-                order.push(site.file);
-                slot
-            });
+            let file = match files.entry(site.file) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    size = add_witness_filename(size, site.file.as_str().len())?;
+                    let slot = order.len();
+                    order.push(site.file);
+                    *entry.insert(slot)
+                }
+            };
             writeln!(
                 output,
                 ".quad {labels}_file_{file}\n.quad {}\n.long {}\n.long {}",
@@ -316,10 +323,6 @@ impl Locations {
                 site.column
             )
             .map_err(fmt_error)?;
-        }
-        let names = order.iter().map(|name| name.as_str().len() as u64 + 1).sum::<u64>();
-        if HEADER_BYTES + self.sites.len() as u64 * (CELL_BYTES + 4) + names + 7 > MAX_BYTES {
-            return Err("native caller-location witness exceeds its byte limit".into());
         }
         for site in &self.sites {
             let file = files[&site.file];
@@ -335,7 +338,44 @@ impl Locations {
     }
 }
 
+/// Reserve the header, fixed per-site fields, and worst-case terminal alignment before rendering any cells.
+fn witness_base_bytes(sites: usize) -> Result<u64, String> {
+    u64::try_from(sites)
+        .ok()
+        .and_then(|sites| sites.checked_mul(CELL_BYTES + FILE_OFFSET_BYTES))
+        .and_then(|cells| cells.checked_add(HEADER_BYTES + MAX_PADDING_BYTES))
+        .filter(|&bytes| bytes <= MAX_BYTES)
+        .ok_or_else(|| "native caller-location table exceeds its byte limit".into())
+}
+
+/// Charge one distinct terminated filename without overflowing the reserved caller-location extent.
+fn add_witness_filename(bytes: u64, name_bytes: usize) -> Result<u64, String> {
+    u64::try_from(name_bytes)
+        .ok()
+        .and_then(|name| name.checked_add(1))
+        .and_then(|length| bytes.checked_add(length))
+        .filter(|&bytes| bytes <= MAX_BYTES)
+        .ok_or_else(|| "native caller-location filenames exceed their byte limit".into())
+}
+
 /// Convert the assembler writer's formatting diagnostic at the compiler boundary.
 fn fmt_error(error: std::fmt::Error) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_BYTES, add_witness_filename, witness_base_bytes};
+
+    /// The table and one shared name may fill the extent, and neither component may overflow it.
+    #[test]
+    fn caller_location_witness_bounds_tables_and_file_names() -> Result<(), String> {
+        let cells = witness_base_bytes(2)?;
+        assert_eq!(add_witness_filename(cells, 4)?, cells + 5);
+        assert_eq!(add_witness_filename(MAX_BYTES - 1, 0)?, MAX_BYTES);
+        assert!(add_witness_filename(MAX_BYTES, 0).is_err());
+        assert!(add_witness_filename(cells, usize::MAX).is_err());
+        assert!(witness_base_bytes(usize::MAX).is_err());
+        Ok(())
+    }
 }

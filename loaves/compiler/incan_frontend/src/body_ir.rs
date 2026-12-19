@@ -289,7 +289,6 @@ type LocalValueEnumDeclarations = HashMap<String, bir::ValueEnumDeclaration>;
 /// individual lowering helper's parameter surface as profiles add one bounded source-local fact at a time.
 #[derive(Clone, Copy)]
 struct BodyIrLoweringFacts<'type_info, 'source> {
-    /// Checked deferred callable bodies enter the same module inventory as named functions.
     /// Canonical provider-owned immutable method signatures available at the checked consumer boundary.
     published_methods: &'source [published_methods::PublishedMethod],
     /// Validated source-local model constant values, without static initialization semantics.
@@ -734,6 +733,8 @@ pub use provider_ops::{ProviderCatalogError, ProviderOperationCatalog};
 #[cfg(test)]
 mod representation_tests;
 
+// These predecessor passes compare the ABI and representation of independently built Body IR seeds.
+// Retire an oracle once retained snapshots and semantic cases cover its specific compatibility boundary.
 #[cfg(test)]
 #[path = "body_ir/baselines/union_layouts.rs"]
 mod legacy_union_layouts;

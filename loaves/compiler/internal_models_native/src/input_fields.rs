@@ -342,12 +342,12 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
     };
     let version = r.tag(&["1", "2", "5", "6", "7", "8", "9", "10", "12"])?;
     let family = (field.family.as_str(), field.selector.as_str());
-    let input_flow = family == ("input-flow", "graph");
+    let is_flow = family == ("input-flow", "graph");
     let input_copy = family == ("input-copy", "types");
-    if (input_copy && version != "2") || (input_flow && !matches!(version, "5" | "6" | "7" | "8" | "9" | "10" | "12")) {
+    if (input_copy && version != "2") || (is_flow && !matches!(version, "5" | "6" | "7" | "8" | "9" | "10" | "12")) {
         return Err(Malformed);
     }
-    if !input_copy && !input_flow && version != "1" {
+    if !input_copy && !is_flow && version != "1" {
         return Err(Malformed);
     }
     let capture_snapshots = version == "12";
@@ -391,7 +391,16 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
             r.handle()?;
             r.value_type()?;
         }
-        ("input-flow", "graph") if matches!(version, "7" | "8") => {
+        ("input-flow", "graph") => read_input_flow(&mut r, version, capture_snapshots)?,
+        _ => return Err(Malformed),
+    }
+    Ok(r.pos)
+}
+
+/// Read the retained graph under its admitted ownership profile, including versioned roots and capture state.
+fn read_input_flow(r: &mut Reader<'_>, version: &str, capture_snapshots: bool) -> Checked<()> {
+    match version {
+        "7" | "8" => {
             r.tag(&["prospective"])?;
             r.graph(false, true, true, true, false)?;
             r.node()?;
@@ -414,7 +423,7 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
                 }
             }
         }
-        ("input-flow", "graph") => match r.tag(&["checked", "invalid", "unavailable"])? {
+        _ => match r.tag(&["checked", "invalid", "unavailable"])? {
             "unavailable" if !capture_snapshots => {
                 r.handle()?;
                 r.handle()?;
@@ -448,9 +457,8 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
                 }
             }
         },
-        _ => return Err(Malformed),
     }
-    Ok(r.pos)
+    Ok(())
 }
 
 /// Read the selected method, its trait dispatch and all implementation-bound associated types.

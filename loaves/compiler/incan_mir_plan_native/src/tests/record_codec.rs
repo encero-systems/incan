@@ -15,6 +15,7 @@ use crate::records::unit_interface::UnitTable;
 use crate::types::{ListLeaf, PlanType, TupleElement, source_span};
 use crate::wire::read_wire;
 use incan_lang::lang::derives::{self, DeriveId};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
 
 /// Generator and call-only callback targets retain their distinct signatures through the shared function codec.
 #[test]
@@ -229,6 +230,39 @@ fn complete_plan_round_trip() -> Result<(), String> {
     Ok(())
 }
 
+/// Retain ordered export names and paths while discarding the producer's checked binding.
+fn check_authored_export(plan: &mut Plan) -> Result<(), String> {
+    let mut retained = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), plan.span.clone());
+    let table = UnitTable::Exports;
+    let original = table.encode(plan, &mut retained)?;
+    let whole_original = encode_record_plan(plan)?;
+    plan.exports[0].declaration = Some(CanonicalSymbolId::module_declaration(
+        vec!["native_tables".to_owned()],
+        "Provider",
+        SemanticSourceTargetKind::Model,
+        HirSourceSpan::new(0, 10),
+    ));
+    assert_eq!(table.encode(plan, &mut retained)?, original);
+    assert!(retained.exports[0].declaration.is_none());
+    assert!(table.agrees(plan, &retained));
+    assert_eq!(encode_record_plan(plan)?, whole_original);
+
+    // ---- Changed persisted facts ----
+    retained.exports[0].name.push('2');
+    assert!(!table.agrees(plan, &retained));
+    retained.exports[0].name.pop();
+    retained.exports[0].path.push('2');
+    assert!(!table.agrees(plan, &retained));
+    retained.exports[0].path.pop();
+    retained.exports.swap(0, 1);
+    assert!(!table.agrees(plan, &retained));
+    retained.exports.swap(0, 1);
+    retained.exports.pop();
+    assert!(!table.agrees(plan, &retained));
+    plan.exports[0].declaration = None;
+    Ok(())
+}
+
 /// Keep computed storage and its slot references, library names and generic declarations, and test registration.
 #[test]
 fn complete_native_inventory() -> Result<(), String> {
@@ -292,7 +326,27 @@ fn complete_native_inventory() -> Result<(), String> {
             path: "::dependency::Name".to_owned(),
         },
     ];
+    check_authored_export(&mut plan)?;
     plan.tests.push("test_storage".to_owned());
+    add_generic_native_inventory(&mut plan, span);
+    assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
+    let mut retained = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), plan.span.clone());
+    for &table in UnitTable::ALL {
+        let bytes = table.encode(&plan, &mut retained)?;
+        assert!(table.agrees(&plan, &retained));
+        assert!(table.encode(&plan, &mut retained)? == bytes);
+    }
+    let members: Vec<_> = plan.functions.iter().enumerate().collect();
+    let module = crate::encode_interface_module(&members)?;
+    assert_eq!(module, crate::encode_interface_module(&members)?);
+    assert!(crate::decode_interface_module(&module[..module.len() - 1]).is_err());
+    retained.functions = crate::decode_interface_module(&module)?;
+    assert!(retained == plan);
+    Ok(())
+}
+
+/// Attach generic layout declarations that the unit-table and whole-Plan readers must both preserve.
+fn add_generic_native_inventory(plan: &mut Plan, span: crate::SourceSpan) {
     let parameter = GenericLayoutType::Parameter("T".to_owned());
     let applied = GenericLayoutType::Applied("Provider".to_owned(), vec![parameter.clone()]);
     let signature = GenericLayoutType::FunctionPointer(vec![
@@ -339,20 +393,6 @@ fn complete_native_inventory() -> Result<(), String> {
         derives: Vec::new(),
         span,
     });
-    assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
-    let mut retained = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), plan.span.clone());
-    for &table in UnitTable::ALL {
-        let bytes = table.encode(&plan, &mut retained)?;
-        assert!(table.agrees(&plan, &retained));
-        assert!(table.encode(&plan, &mut retained)? == bytes);
-    }
-    let members: Vec<_> = plan.functions.iter().enumerate().collect();
-    let module = crate::encode_interface_module(&members)?;
-    assert_eq!(module, crate::encode_interface_module(&members)?);
-    assert!(crate::decode_interface_module(&module[..module.len() - 1]).is_err());
-    retained.functions = crate::decode_interface_module(&module)?;
-    assert!(retained == plan);
-    Ok(())
 }
 
 /// A keyed product owns its own demand. The interface independently holds the resolved runtime inventory.

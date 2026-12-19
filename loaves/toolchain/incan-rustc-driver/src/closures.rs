@@ -147,37 +147,8 @@ pub fn declaration_body(
     else {
         return None;
     };
-    let consumes_environment = lifted.consumes;
     let (result, inputs) = signature.split_last()?;
-    let borrows = function
-        .parameters
-        .iter()
-        .zip(&lifted.transfers)
-        .map(|(parameter, transfer)| {
-            let capture = expression(
-                ast::ExprKind::Path(None, ast::Path::from_ident(identifier(&parameter.name, span))),
-                span,
-            );
-            if consumes_environment {
-                return capture;
-            }
-            let (mode, place) = match transfer {
-                CaptureTransfer::Reborrow => (
-                    ast::Mutability::Mut,
-                    expression(ast::ExprKind::Unary(ast::UnOp::Deref, capture), span),
-                ),
-                CaptureTransfer::BorrowOwned => (ast::Mutability::Mut, capture),
-                _ => (ast::Mutability::Not, capture),
-            };
-            expression(ast::ExprKind::AddrOf(ast::BorrowKind::Ref, mode, place), span)
-        })
-        .collect();
-    let capture_use = expression(ast::ExprKind::Tup(borrows), span);
-    let capture_use = if consumes_environment {
-        consume_captures(capture_use, span)
-    } else {
-        capture_use
-    };
+    let capture_use = placeholder_capture_uses(function, lifted, span);
     let diverge = expression(ast::ExprKind::Loop(block(ThinVec::new(), span), None, span), span);
     let closure_body = block(
         thin_vec![
@@ -253,6 +224,40 @@ pub fn declaration_body(
         }],
         span,
     ))
+}
+
+/// Give the never-executed placeholder the capture modes rustc must infer for this constructor.
+fn placeholder_capture_uses(function: &CallableDeclaration<'_>, lifted: &LiftedClosure, span: Span) -> Box<ast::Expr> {
+    let consumes_environment = lifted.consumes;
+    let borrows = function
+        .parameters
+        .iter()
+        .zip(&lifted.transfers)
+        .map(|(parameter, transfer)| {
+            let capture = expression(
+                ast::ExprKind::Path(None, ast::Path::from_ident(identifier(&parameter.name, span))),
+                span,
+            );
+            if consumes_environment {
+                return capture;
+            }
+            let (mode, place) = match transfer {
+                CaptureTransfer::Reborrow => (
+                    ast::Mutability::Mut,
+                    expression(ast::ExprKind::Unary(ast::UnOp::Deref, capture), span),
+                ),
+                CaptureTransfer::BorrowOwned => (ast::Mutability::Mut, capture),
+                _ => (ast::Mutability::Not, capture),
+            };
+            expression(ast::ExprKind::AddrOf(ast::BorrowKind::Ref, mode, place), span)
+        })
+        .collect();
+    let capture_use = expression(ast::ExprKind::Tup(borrows), span);
+    if consumes_environment {
+        consume_captures(capture_use, span)
+    } else {
+        capture_use
+    }
 }
 
 /// Force rustc to infer a consuming environment by moving its captures into a never-executed drop placeholder.

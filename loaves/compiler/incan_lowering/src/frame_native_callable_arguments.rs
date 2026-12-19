@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use incan_mir_plan_native::{EnumDeclaration, PlanType};
+use incan_mir_plan_native::{EnumDeclaration, PlanType, SourceSpan};
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess};
 use internal_models_native::namespace_nominal_records::{
     CallableArgumentFacts, CallableArgumentSource, ClosureFrameFacts,
@@ -153,61 +153,72 @@ impl FrameSelection<'_> {
             }
             return Ok(());
         }
-        let (mode, signature) = match expected {
-            PlanType::ClosureRef(signature) => (CallableArgumentMode::Shared, signature),
-            PlanType::ExclusiveClosure(signature) => (CallableArgumentMode::Exclusive, signature),
-            PlanType::LendingClosure(signature) => (CallableArgumentMode::Lending, signature),
-            _ => return Ok(()),
-        };
-        let pointer = crate::closures::callable_copy_type(carrier);
-        if mode == CallableArgumentMode::Shared && !pointer {
-            return Ok(());
-        }
-        if !(pointer
-            || matches!(
-                carrier,
-                PlanType::Closure(_)
-                    | PlanType::ClosureRef(_)
-                    | PlanType::ExclusiveClosure(_)
-                    | PlanType::BorrowingClosure(_)
-                    | PlanType::BorrowingClosureRef(_)
-                    | PlanType::LendingClosure(_)
-                    | PlanType::ExclusiveClosureRef(_)
-                    | PlanType::LendingClosureRef(_)
-            ))
-            || callable_signature(carrier)? != signature
-        {
-            return Ok(());
-        }
-        let site = argument_site(argument);
-        if pointer {
-            let frame = PointerCallableFrame::declare(declaration.native_owner(), &site, &signature, false, &span)?;
-            declaration.helpers.extend(pointer_helpers(frame));
-        }
-        // A shared parameter lends the existing environment or the pointer's new forwarding owner directly.
-        if mode == CallableArgumentMode::Shared {
-            return Ok(());
-        }
-        let carrier = if pointer {
-            PlanType::Closure(signature.clone())
-        } else {
-            carrier.clone()
-        };
-        let view = CallableView::declare(carrier, &signature)?;
-        let borrowed = BorrowedArgumentFrame::declare(
-            declaration.native_owner(),
-            &site,
-            view.carrier().clone(),
-            &signature,
-            &span,
-            mode,
-        )?;
-        declaration.helpers.extend([
-            LiftedDeclaration::BorrowedArgument(borrowed.evaluator),
-            LiftedDeclaration::Constructor(borrowed.constructor),
-        ]);
-        Ok(())
+        declare_lending_argument(declaration, argument, carrier, expected, &span)
     }
+}
+
+/// Declare the pointer adapter and owning view only when the selected loan requires them.
+fn declare_lending_argument(
+    declaration: &mut FrameDeclaration,
+    argument: &CallableArgumentFacts,
+    carrier: &PlanType,
+    expected: PlanType,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let (mode, signature) = match expected {
+        PlanType::ClosureRef(signature) => (CallableArgumentMode::Shared, signature),
+        PlanType::ExclusiveClosure(signature) => (CallableArgumentMode::Exclusive, signature),
+        PlanType::LendingClosure(signature) => (CallableArgumentMode::Lending, signature),
+        _ => return Ok(()),
+    };
+    let pointer = crate::closures::callable_copy_type(carrier);
+    if mode == CallableArgumentMode::Shared && !pointer {
+        return Ok(());
+    }
+    if !(pointer
+        || matches!(
+            carrier,
+            PlanType::Closure(_)
+                | PlanType::ClosureRef(_)
+                | PlanType::ExclusiveClosure(_)
+                | PlanType::BorrowingClosure(_)
+                | PlanType::BorrowingClosureRef(_)
+                | PlanType::LendingClosure(_)
+                | PlanType::ExclusiveClosureRef(_)
+                | PlanType::LendingClosureRef(_)
+        ))
+        || callable_signature(carrier)? != signature
+    {
+        return Ok(());
+    }
+    let site = argument_site(argument);
+    if pointer {
+        let frame = PointerCallableFrame::declare(declaration.native_owner(), &site, &signature, false, span)?;
+        declaration.helpers.extend(pointer_helpers(frame));
+    }
+    // A shared parameter lends the existing environment or the pointer's new forwarding owner directly.
+    if mode == CallableArgumentMode::Shared {
+        return Ok(());
+    }
+    let carrier = if pointer {
+        PlanType::Closure(signature.clone())
+    } else {
+        carrier.clone()
+    };
+    let view = CallableView::declare(carrier, &signature)?;
+    let borrowed = BorrowedArgumentFrame::declare(
+        declaration.native_owner(),
+        &site,
+        view.carrier().clone(),
+        &signature,
+        span,
+        mode,
+    )?;
+    declaration.helpers.extend([
+        LiftedDeclaration::BorrowedArgument(borrowed.evaluator),
+        LiftedDeclaration::Constructor(borrowed.constructor),
+    ]);
+    Ok(())
 }
 
 /// Identify the checked argument at the same lexical site as native argument preparation.

@@ -478,8 +478,10 @@ fn linked_callable_moves_its_frame_without_copying_implementation() -> Result<()
         declaration_span: HirSourceSpan::new(199, 300),
         ..identity("Hasher", 1)
     };
-    static_member.named_type_identities =
-        std::collections::BTreeMap::from([(owner.declaration_name.clone(), owner)]).into();
+    static_member.named_type_identities = crate::body_ir::IdentityScope::share(std::collections::BTreeMap::from([(
+        owner.declaration_name.clone(),
+        owner,
+    )]));
     let native = static_member
         .stable_callable_identity(None)
         .ok_or("missing native member")?;

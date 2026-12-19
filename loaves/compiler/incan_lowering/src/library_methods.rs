@@ -1,6 +1,6 @@
 //! Lower calls to library methods with their receivers, arguments, and results.
 
-use incan_mir_plan_native::{CalleeKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
+use incan_mir_plan_native::{CalleeKind, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, BodyIrModule, LoafCallable, MethodTarget, Operand as SourceOperand, Place as SourcePlace,
 };
@@ -72,35 +72,15 @@ pub fn lower_library_method(
     parameters.extend(ordinary_types.iter().cloned());
     let argument_types = boxed_closure_argument_types(&ordinary_types);
     let result = library_method_result(builder, delegation, target, destination, &names, &closed, span)?;
-    // A member partial of a linked class binds its presets from the frame its owner retains for that name, as a unit of
-    // the class's own package may call it (DD-0007); every other call binds the callee's own defaults.
-    let partial = match delegation.declaration_frame() {
-        Some(frame) => crate::method_calls::method_partial_arguments(
-            module,
-            builder,
-            target,
-            arguments,
-            frame,
-            &argument_types,
-            span,
-        )?,
-        None => None,
-    };
-    let boxed_operands = match partial {
-        Some(values) => values,
-        None => library_call_operands(
-            module,
-            builder,
-            delegation,
-            &target.binding,
-            arguments,
-            &argument_types,
-            span,
-            1,
-            false,
-        )?,
-    };
-    let ordinary = shared_sdk_operands(builder, &ordinary_types, boxed_operands, span)?;
+    let ordinary = library_method_operands(
+        module,
+        builder,
+        delegation,
+        target,
+        arguments,
+        (&argument_types, &ordinary_types),
+        span,
+    )?;
     let mut operands = vec![read_place(reference.clone(), true, span)];
     operands.extend(ordinary);
     let type_arguments = sdk_callable_type_arguments(builder, delegation, &names, &closed, &owned)?;
@@ -164,6 +144,47 @@ pub fn lower_library_method(
         output,
         span,
     )
+}
+
+/// Prepare bound ordinary operands, using a retained partial's presets or the callee's own defaults.
+fn library_method_operands(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    delegation: &LoafCallable,
+    target: &MethodTarget,
+    arguments: &[ArgumentElement],
+    (argument_types, ordinary_types): (&[PlanType], &[PlanType]),
+    span: &SourceSpan,
+) -> Result<Vec<Operand>, String> {
+    // A member partial of a linked class binds its presets from the frame its owner retains for that name, as a unit of
+    // the class's own package may call it (DD-0007); every other call binds the callee's own defaults.
+    let partial = match delegation.declaration_frame() {
+        Some(frame) => crate::method_calls::method_partial_arguments(
+            module,
+            builder,
+            target,
+            arguments,
+            frame,
+            argument_types,
+            span,
+        )?,
+        None => None,
+    };
+    let boxed_operands = match partial {
+        Some(values) => values,
+        None => library_call_operands(
+            module,
+            builder,
+            delegation,
+            &target.binding,
+            arguments,
+            argument_types,
+            span,
+            1,
+            false,
+        )?,
+    };
+    shared_sdk_operands(builder, ordinary_types, boxed_operands, span)
 }
 
 /// The plan types of a stdlib method's parameters after its receiver: the declaring frame's checked parameter types,

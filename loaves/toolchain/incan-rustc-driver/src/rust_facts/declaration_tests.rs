@@ -212,50 +212,7 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
         input.display().to_string(),
     ])?;
     let cache = RustAbiCache::open(&output.with_extension("incngraph.rustabi"))?;
-    assert!(cache.get_with_origin("provider_native::Constants::COUNT")?.is_some());
-    assert!(cache.get_with_origin("provider_native::count")?.is_some());
-    let carrier = cache
-        .get_with_origin("provider_native::Carrier")?
-        .ok_or("missing published Rust carrier")?;
-    assert_eq!(carrier.item.visibility, incan_lang::interop::RustVisibility::Public);
-    assert!(carrier.item.definition_path.is_none());
-    let RustItemKind::Type(info) = carrier.item.kind else {
-        return Err("published carrier has no type metadata".into());
-    };
-    let template = info
-        .implemented_traits
-        .iter()
-        .find(|item| item.path == "provider_native::LocalEvidence")
-        .ok_or("carrier did not retain the blanket implementation")?;
-    let evidence = cache
-        .get("provider_native::LocalEvidence")?
-        .ok_or("missing published trait")?;
-    let RustItemKind::Trait(evidence) = evidence.kind else {
-        return Err("published evidence is not a trait".into());
-    };
-    assert!(evidence.implementations.contains(template));
-    assert_eq!(
-        template.associated_type_bindings[0].value_path,
-        "provider_native::Carrier"
-    );
-    let function = cache
-        .get("provider_native::carrier")?
-        .ok_or("missing carrier function")?;
-    let incan_lang::interop::RustItemKind::Function(function) = function.kind else {
-        return Err("carrier is not a Rust function".into());
-    };
-    assert_eq!(function.return_type, "provider_native::Carrier");
-    let foreign = cache
-        .get("provider_native::foreign")?
-        .ok_or("missing foreign carrier function")?;
-    let incan_lang::interop::RustItemKind::Function(foreign) = foreign.kind else {
-        return Err("foreign carrier is not a Rust function".into());
-    };
-    assert_eq!(foreign.return_type, "value_owner::Value");
-    assert_eq!(foreign.params[0].type_display, "value_owner::Value");
-    let path = "provider_native::foreign";
-    let raw = cache.get_with_origin(path)?.ok_or("missing foreign declaration")?;
-    check_bound_signatures(directory, &sysroot, &owner, &output, &raw)?;
+    verify_graph_declaration_lookup(&cache, directory, &sysroot, &owner, &output)?;
     let selected = cache.get_with_origin(PATH)?.ok_or("missing published Rust item")?;
     let declaration = selected.declaration.ok_or("missing published declaration origin")?;
     let row = rust_signature_row(&declaration, &selected.item)?;
@@ -306,6 +263,60 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
         serde_json::json!(["provider_native", "Carrier"])
     );
     check_published_derive_macro(directory, &sysroot)
+}
+
+/// Confirm that the published lookup carries constants, local evidence and the foreign declaring owner.
+fn verify_graph_declaration_lookup(
+    cache: &RustAbiCache,
+    directory: &Path,
+    sysroot: &Path,
+    owner: &Path,
+    output: &Path,
+) -> TestResult {
+    assert!(cache.get_with_origin("provider_native::Constants::COUNT")?.is_some());
+    assert!(cache.get_with_origin("provider_native::count")?.is_some());
+    let carrier = cache
+        .get_with_origin("provider_native::Carrier")?
+        .ok_or("missing published Rust carrier")?;
+    assert_eq!(carrier.item.visibility, incan_lang::interop::RustVisibility::Public);
+    assert!(carrier.item.definition_path.is_none());
+    let RustItemKind::Type(info) = carrier.item.kind else {
+        return Err("published carrier has no type metadata".into());
+    };
+    let template = info
+        .implemented_traits
+        .iter()
+        .find(|item| item.path == "provider_native::LocalEvidence")
+        .ok_or("carrier did not retain the blanket implementation")?;
+    let evidence = cache
+        .get("provider_native::LocalEvidence")?
+        .ok_or("missing published trait")?;
+    let RustItemKind::Trait(evidence) = evidence.kind else {
+        return Err("published evidence is not a trait".into());
+    };
+    assert!(evidence.implementations.contains(template));
+    assert_eq!(
+        template.associated_type_bindings[0].value_path,
+        "provider_native::Carrier"
+    );
+    let function = cache
+        .get("provider_native::carrier")?
+        .ok_or("missing carrier function")?;
+    let incan_lang::interop::RustItemKind::Function(function) = function.kind else {
+        return Err("carrier is not a Rust function".into());
+    };
+    assert_eq!(function.return_type, "provider_native::Carrier");
+    let foreign = cache
+        .get("provider_native::foreign")?
+        .ok_or("missing foreign carrier function")?;
+    let incan_lang::interop::RustItemKind::Function(foreign) = foreign.kind else {
+        return Err("foreign carrier is not a Rust function".into());
+    };
+    assert_eq!(foreign.return_type, "value_owner::Value");
+    assert_eq!(foreign.params[0].type_display, "value_owner::Value");
+    let path = "provider_native::foreign";
+    let raw = cache.get_with_origin(path)?.ok_or("missing foreign declaration")?;
+    check_bound_signatures(directory, sysroot, owner, output, &raw)
 }
 
 /// A separately bound crate may witness the type even though the provider never loaded it.

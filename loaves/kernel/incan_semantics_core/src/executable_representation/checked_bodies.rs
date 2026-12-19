@@ -223,7 +223,7 @@ impl<R: Read + Seek> CheckedBodySpool<R> {
         }
 
         let ranges: BTreeMap<CanonicalSymbolId, (PublishedBodyRange, bool)> =
-            crumb_projection::read(Kind::BodyCatalog, &catalog)?;
+            crumb_projection::read(Kind::BodyCatalog, catalog)?;
         if ranges.is_empty() || ranges.len() != lease.owners.len() {
             return Err(malformed("checked body spool lease does not cover its catalog"));
         }
@@ -305,7 +305,7 @@ impl<R: Read + Seek> SpooledBody<'_, R> {
     /// Read and decode just this frame. Its canonical identity and direct-call owner must both match.
     pub fn read(self) -> Result<Body, ExecutableRepresentationError> {
         let bytes = self.encoded()?;
-        let body: Body = crumb_projection::read(Kind::CheckedBody, &bytes)?;
+        let body: Body = crumb_projection::read(Kind::CheckedBody, bytes)?;
         if body.canonical.as_ref() != Some(self.identity) || body.direct_call_id != *self.owner {
             return Err(malformed("checked body spool frame differs from its selected owner"));
         }

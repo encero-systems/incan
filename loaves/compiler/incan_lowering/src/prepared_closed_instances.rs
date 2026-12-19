@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use incan_mir_plan_native::{ExternalFunction, StaticCell};
+use incan_mir_plan_native::StaticCell;
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
@@ -14,9 +14,9 @@ use crate::LoweringError;
 use crate::checked_values::SourcePositions;
 use crate::classes::body_module_identity;
 use crate::decorator_caches::{BindingFrame, CachedBinding, CachedBindingFrame, DecoratorFrame};
-use crate::frame_instances::{InstanceSignature, merge_externals};
+use crate::frame_instances::{ExternalBatch, InstanceSignature};
 use crate::function_frames::{FrameDeclaration, FrameSelection, LoweredFrame};
-use crate::generators::declare_generator_constructor;
+use crate::generators::{GeneratorConstructor, declare_generator_constructor};
 use crate::generic_callable_defaults::{GenericCallableDefault, name_default_instance};
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::ConstructorIndex;
@@ -183,6 +183,26 @@ impl DeclaredInstances {
     }
 }
 
+/// Register the checked generator constructor after the owning instance and its lifted frames.
+fn admit_instance_constructor(
+    constructor: Option<Result<GeneratorConstructor, String>>,
+    source: usize,
+    positions: &mut BTreeMap<Arc<str>, usize>,
+    pending: &mut Vec<PendingFrame>,
+) -> Result<(), String> {
+    if let Some(constructor) = constructor {
+        let constructor = constructor?;
+        PendingFrame {
+            name: Arc::from(constructor.name()),
+            source,
+            runtime_inputs: Vec::new(),
+            declaration: Some(OrdinaryRecipe::GeneratorConstructor(Ok(constructor))),
+        }
+        .admit(positions, pending)?;
+    }
+    Ok(())
+}
+
 impl PreparedOrdinaryFrames {
     /// Admit each plain generic application under the same template and argument authority used for its layouts.
     #[allow(clippy::too_many_arguments)] // Preserve the unit's source, layout and output owners while adding recipes.
@@ -193,7 +213,7 @@ impl PreparedOrdinaryFrames {
         locations: &[SourcePositions<'_>],
         sources: &[String],
         (templates, constructors): (&BodyIrModule, &ConstructorIndex),
-        externals: &mut Vec<ExternalFunction>,
+        externals: &mut ExternalBatch<'_>,
         positions: &mut BTreeMap<Arc<str>, usize>,
         pending: &mut Vec<PendingFrame>,
         cells: &mut Vec<StaticCell>,
@@ -243,7 +263,7 @@ impl PreparedOrdinaryFrames {
         line_starts: Arc<[i64]>,
         source_text: &str,
         (templates, constructors): (&BodyIrModule, &ConstructorIndex),
-        externals: &mut Vec<ExternalFunction>,
+        externals: &mut ExternalBatch<'_>,
         positions: &mut BTreeMap<Arc<str>, usize>,
         pending: &mut Vec<PendingFrame>,
         cells: &mut Vec<StaticCell>,
@@ -298,7 +318,7 @@ impl PreparedOrdinaryFrames {
             &application.callable_defaults,
         )?);
         let runtime_inputs = self.runtime_inputs(&calls);
-        merge_externals(externals, calls)?;
+        externals.merge(calls)?;
         let constructor = placed.has_generator_constructor().then(|| {
             declare_generator_constructor(
                 &self.program.constructors,
@@ -349,17 +369,7 @@ impl PreparedOrdinaryFrames {
         }
         .admit(positions, pending)?;
         self.lifted.declare(owner, source, helpers, positions, pending)?;
-        if let Some(constructor) = constructor {
-            let constructor = constructor?;
-            PendingFrame {
-                name: Arc::from(constructor.name()),
-                source,
-                runtime_inputs: Vec::new(),
-                declaration: Some(OrdinaryRecipe::GeneratorConstructor(Ok(constructor))),
-            }
-            .admit(positions, pending)?;
-        }
-        Ok(())
+        admit_instance_constructor(constructor, source, positions, pending)
     }
 
     /// Lend the already closed signature and checked native carriers for this instance's source owner.
@@ -389,7 +399,7 @@ impl PreparedOrdinaryFrames {
         binding: usize,
         application: &InstanceApplication,
         (wrapper, source): (&FrameDeclaration, usize),
-        externals: &mut Vec<ExternalFunction>,
+        externals: &mut ExternalBatch<'_>,
         positions: &mut BTreeMap<Arc<str>, usize>,
         pending: &mut Vec<PendingFrame>,
         cells: &mut Vec<StaticCell>,
@@ -427,7 +437,7 @@ impl PreparedOrdinaryFrames {
             let mut calls = instance.declaration.prologue_externals(&self.context, selected.file);
             calls.extend(selected.declare_selected_inputs(&self.intrinsics, role, &mut instance.declaration)?);
             let runtime_inputs = self.runtime_inputs(&calls);
-            merge_externals(externals, calls)?;
+            externals.merge(calls)?;
             let name = Arc::from(instance.declaration.native_owner());
             let helpers = instance.declaration.take_lifted_declarations();
             let owner = pending.len();
@@ -444,7 +454,7 @@ impl PreparedOrdinaryFrames {
             let frame = CachedBindingFrame::declare(Arc::clone(&cache), role);
             let calls = frame.externals();
             let runtime_inputs = self.runtime_inputs(&calls);
-            merge_externals(externals, calls)?;
+            externals.merge(calls)?;
             PendingFrame {
                 name: Arc::from(frame.signature().name),
                 source,

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use internal_models_bindings::{Metadata, MetadataEntry};
+use incan_publication_codec::{Metadata, MetadataEntry};
 
 use super::{ExecutableRepresentationError, malformed};
 

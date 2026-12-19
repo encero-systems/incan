@@ -44,7 +44,16 @@ const ROOT: &[u8] = b"\x90\x95\x86\x1e\x2f\x9d\x00";
 
 /// Close the install model over the same types, parameters, and identities used by checked namespaces.
 fn descriptions() -> Vec<Description> {
-    vec![
+    install_root_descriptions()
+        .into_iter()
+        .chain(installed_declaration_descriptions())
+        .chain(install_kind_descriptions())
+        .collect()
+}
+
+/// Describe the install envelope, the Loaf root, and its canonical type inventory.
+fn install_root_descriptions() -> [Description; 4] {
+    [
         model_description(
             ROOT,
             "library_install.InstallRecord",
@@ -102,6 +111,12 @@ fn descriptions() -> Vec<Description> {
                 ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
             ],
         ),
+    ]
+}
+
+/// Describe the module and declaration entries and the identity information they reference.
+fn installed_declaration_descriptions() -> [Description; 8] {
+    [
         model_description(
             b"\x78\xcd\x4b\xc1\xfe\x83\x00",
             "library_install.InstallModule",
@@ -171,6 +186,12 @@ fn descriptions() -> Vec<Description> {
                 ),
             ],
         ),
+    ]
+}
+
+/// Describe the install and export kinds in their original schema order.
+fn install_kind_descriptions() -> [Description; 5] {
+    [
         enum_schema(
             b"\xf9\x83\x2b\xf3\xf4\x53\x00",
             "library_install.InstallExportKind",

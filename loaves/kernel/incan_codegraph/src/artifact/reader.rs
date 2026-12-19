@@ -4,9 +4,11 @@
 //! Opening checks the envelope's directories and that every description is one of the graph's own models, by
 //! selector and digest. A selection scan admits each column it touches completely and decodes each interned row once.
 //! A point read decodes only the blocks holding that record's cells and the interned rows they name. Neither path
-//! decodes a column the request does not use.
+//! decodes unrelated fields. The first point query also checks the identity index against the record and order
+//! columns. Later queries reuse that proof for the opened bytes.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value as Json};
 
@@ -23,6 +25,7 @@ pub(in crate::artifact) struct GraphColumns {
     tables: Vec<Option<usize>>,
     parts: Vec<Vec<Vec<usize>>>,
     registry_groups: HashMap<u32, usize>,
+    identity_index: OnceLock<Result<(), String>>,
 }
 
 /// One read: point reads decode single cells; a scan admits whole columns once and keeps them.
@@ -101,6 +104,7 @@ impl GraphColumns {
             tables,
             parts,
             registry_groups,
+            identity_index: OnceLock::new(),
         };
         if graph.rows(0) != 1 {
             return Err(malformed("expected exactly one leading header"));
@@ -122,8 +126,61 @@ impl GraphColumns {
         Cells::new(self, data, false).record(kind, row, None)
     }
 
+    /// Certify the address permutation and its sort order using only order, index and identity columns.
+    fn verify_identity_index(&self, data: &[u8]) -> Result<(), GraphArtifactError> {
+        let expected = (1..KINDS.len())
+            .try_fold(0usize, |total, kind| total.checked_add(self.rows(kind)))
+            .ok_or_else(|| malformed("graph record count overflow"))?;
+        let Some(index) = self.tables[table_position(Table::Index)] else {
+            return if expected == 0 {
+                Ok(())
+            } else {
+                Err(malformed("missing graph identity index"))
+            };
+        };
+        if self.view.groups()[index].rows() != expected {
+            return Err(malformed("graph identity index does not cover its records"));
+        }
+
+        // ---- Original export positions, moved out as each index address is verified ----
+        let mut cells = Cells::new(self, data, true);
+        let mut positions: Vec<_> = (0..KINDS.len())
+            .map(|kind| Vec::with_capacity(self.rows(kind)))
+            .collect();
+        let order_group = self.tables[table_position(Table::Order)].ok_or_else(|| malformed("missing graph order"))?;
+        self.visit_order(cells.column(order_group, 0)?, |position, kind, _| {
+            positions[kind].push(position);
+            Ok(())
+        })?;
+
+        // ---- Every record address occurs once, with ties in export order ----
+        let mut previous = None;
+        for position in 0..expected {
+            let (kind, row) = cells.indexed(index, position)?;
+            let export = std::mem::replace(&mut positions[kind][row], usize::MAX);
+            if export == usize::MAX {
+                return Err(malformed("graph identity index repeats a record"));
+            }
+            let entry = (cells.record_id(kind, row)?, export);
+            if entry.0.is_empty() || previous.as_ref().is_some_and(|before| before >= &entry) {
+                return Err(malformed("graph identity index is out of order"));
+            }
+            previous = Some(entry);
+        }
+        Ok(())
+    }
+
     /// Every record whose identity is `id`, in export order, found by binary search of the identity index.
     pub(in crate::artifact) fn find(&self, data: &[u8], id: &str) -> Result<Vec<Json>, GraphArtifactError> {
+        self.identity_index
+            .get_or_init(|| {
+                self.verify_identity_index(data).map_err(|error| match error {
+                    GraphArtifactError::Malformed(reason) => reason,
+                    other => other.to_string(),
+                })
+            })
+            .as_ref()
+            .map_err(|reason| malformed(reason))?;
         let Some(index) = self.tables[table_position(Table::Index)] else {
             return Ok(Vec::new());
         };
@@ -172,15 +229,27 @@ impl GraphColumns {
                 }
             })
             .collect();
+        self.visit_order(order, |_, kind, row| {
+            if let Some(kept) = projection[kind] {
+                emit(cells.record(kind, row, kept)?)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Check that the order lists the exact record roster and visit each address with its export position.
+    fn visit_order(
+        &self,
+        order: Vec<Value>,
+        mut visit: impl FnMut(usize, usize, usize) -> Result<(), GraphArtifactError>,
+    ) -> Result<(), GraphArtifactError> {
         let mut seen = vec![0usize; KINDS.len()];
         for (position, kind) in order.into_iter().enumerate() {
             let kind = usize::try_from(number(&kind)?).map_err(|_| malformed("invalid graph order"))?;
             if kind >= KINDS.len() || (position == 0) != (kind == 0) || seen[kind] >= self.rows(kind) {
                 return Err(malformed("graph order does not match its record groups"));
             }
-            if let Some(kept) = projection[kind] {
-                emit(cells.record(kind, seen[kind], kept)?)?;
-            }
+            visit(position, kind, seen[kind])?;
             seen[kind] += 1;
         }
         if (0..KINDS.len()).any(|kind| seen[kind] != self.rows(kind)) {
@@ -244,7 +313,7 @@ impl<'a> Cells<'a> {
                 continue;
             }
             let mut parts = Vec::with_capacity(self.graph.parts[kind][position].len());
-            for column in self.graph.parts[kind][position].clone() {
+            for &column in &self.graph.parts[kind][position] {
                 parts.push(self.get(group, column, row)?);
             }
             let value = if field.form == Form::RegistryValue {
@@ -520,13 +589,21 @@ impl<'a> Cells<'a> {
     /// The identity text of the record an identity index entry names.
     fn indexed_id(&mut self, index: usize, position: usize) -> Result<String, GraphArtifactError> {
         let (kind, row) = self.indexed(index, position)?;
+        self.record_id(kind, row)
+    }
+
+    /// Read only the identity field from a known record address.
+    fn record_id(&mut self, kind: usize, row: usize) -> Result<String, GraphArtifactError> {
         let group = self.graph.kinds[kind].ok_or_else(|| malformed("missing graph record group"))?;
-        let parts = self.graph.parts[kind][0].clone();
-        let digest = unwrap(self.get(group, parts[0], row)?)
+        let [digest, before, after] = self.graph.parts[kind][0].as_slice() else {
+            return Err(malformed("invalid graph identity model"));
+        };
+        let (digest, before, after) = (*digest, *before, *after);
+        let digest = unwrap(self.get(group, digest, row)?)
             .map(|digest| self.digest(&digest))
             .transpose()?;
-        let before = text(&self.get(group, parts[1], row)?)?;
-        let after = unwrap(self.get(group, parts[2], row)?)
+        let before = text(&self.get(group, before, row)?)?;
+        let after = unwrap(self.get(group, after, row)?)
             .map(|after| text(&after))
             .transpose()?;
         match identity(before, digest, after) {

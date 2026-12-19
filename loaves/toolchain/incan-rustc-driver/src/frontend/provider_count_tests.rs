@@ -4,13 +4,18 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use internal_models_bindings::Value;
+use internal_models_native::crumb_rows::{ModelField, model_description, required_value};
+use internal_models_native::graph_crumb_fields::encode_graph_row;
+use sha2::{Digest, Sha256};
+
 use super::compile_unit;
 use crate::identity::loaded_test_sysroot;
 
 const CHILD_TRACE: &str = "INCAN_TEST_PROVIDER_BOUNDARY_TRACE";
 
-/// Exercise the actual provider compilation with and without a concrete callable, proving both the count
-/// companion and the boundary between Plan assembly and releasing the runtime resolver.
+/// Verify that provider compilation reports the actual count and releases checked state after preparing native
+/// declarations.
 #[test]
 fn ordinary_provider_writes_actual_body_counts() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os(CHILD_TRACE).is_some() {
@@ -41,16 +46,16 @@ fn ordinary_provider_writes_actual_body_counts() -> Result<(), Box<dyn std::erro
         if let Some(record) = line.strip_prefix("native-time: ") {
             let record: serde_json::Value = serde_json::from_str(record)?;
             match record["boundary"].as_str() {
-                Some("plan_attempt_finished") => boundaries.push("plan_attempt_finished"),
-                Some("runtime_resolution_heap_released") => boundaries.push("runtime_resolution_heap_released"),
+                Some("native_declarations_prepared") => boundaries.push("native_declarations_prepared"),
+                Some("checked_program_released") => boundaries.push("checked_program_released"),
                 _ => {}
             }
         }
     }
     assert_eq!(
         boundaries,
-        ["plan_attempt_finished", "runtime_resolution_heap_released"].repeat(2),
-        "each provider must mark Plan assembly before releasing the runtime resolver"
+        ["native_declarations_prepared", "checked_program_released"].repeat(2),
+        "each provider must prepare native declarations before releasing the checked program"
     );
     Ok(())
 }
@@ -75,6 +80,7 @@ fn compile_providers() -> Result<(), Box<dyn std::error::Error>> {
         let unit = describe_provider(root, name, source)?;
         let output = root.join(format!("lib{name}.rlib"));
         let counts = root.join("checked-body-counts.crumb");
+        let authored = authored_source_request(root, source)?;
         let arguments = [
             unit.to_string_lossy().into_owned(),
             name.to_owned(),
@@ -83,6 +89,8 @@ fn compile_providers() -> Result<(), Box<dyn std::error::Error>> {
             "--no-codegraph".to_owned(),
             "--checked-body-counts".to_owned(),
             counts.to_string_lossy().into_owned(),
+            "--native-library-reuse".to_owned(),
+            authored,
         ];
         compile_unit(&arguments, false, None)?;
         assert!(output.is_file(), "the ordinary provider did not finish");
@@ -96,6 +104,36 @@ fn compile_providers() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+
+/// Issue the fixture's authored source receipt using the same typed layout as Oven's native library request.
+fn authored_source_request(root: &Path, source: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let selector = b"libsrc\0";
+    let files = b"files_";
+    let description = model_description(
+        selector,
+        "compiler.library.authored-source-inputs/1",
+        &[ModelField::new(files, "files", "list<tuple<string,binary>>")],
+    );
+    let receipt = encode_graph_row(
+        selector,
+        &description,
+        vec![required_value(
+            files,
+            Value::List(vec![Value::Tuple(vec![
+                Value::Text("lib.incn".into()),
+                Value::Binary(Sha256::digest(source.as_bytes()).to_vec()),
+            ])]),
+        )],
+    )?;
+    let path = root.join("authored-source-inputs");
+    fs::write(&path, &receipt)?;
+    Ok(serde_json::json!({
+        "scope": "provider-count-fixture",
+        "authored": { "path": path, "digest": hex::encode(Sha256::digest(&receipt)) },
+        "authored_only": true,
+    })
+    .to_string())
 }
 
 /// Describe the smallest ordinary library to the same reader used by Oven's provider command.

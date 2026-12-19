@@ -97,6 +97,46 @@ pub(crate) fn native_call(
         });
     }
     let (target, arguments, receiver) = selected_native_call(callee, args)?;
+    let operands = checked_bound_operands(body, callee, target, args)?;
+    let trait_arguments = match callee {
+        Callee::Method(call) => call.trait_arguments.clone(),
+        _ => None,
+    };
+    let defaults = selected_ordinary_defaults(callee, target);
+    if matches!(target.origin, SymbolOrigin::Module(_))
+        && operands.is_empty()
+        && arguments.is_empty()
+        && defaults.is_empty()
+        && trait_arguments.is_none()
+        && !future_call_result(body, destination)
+    {
+        return None;
+    }
+    let associated = match callee {
+        Callee::Function(CallableTarget::Named(call)) => associated_owner_arguments(call),
+        _ => &[],
+    };
+    Some(NativeCallFacts {
+        target: target.clone(),
+        arguments: associated.iter().chain(arguments).cloned().collect(),
+        receiver,
+        trait_arguments,
+        future_site: None,
+        result: destination.and_then(whole_slot),
+        operands,
+        defaults,
+        native_constructor: false,
+        start,
+    })
+}
+
+/// Select exact declaration-bound operands and prepend the method receiver in its independent ABI slot.
+fn checked_bound_operands(
+    body: &Body,
+    callee: &Callee,
+    target: &CanonicalSymbolId,
+    args: &[ArgumentElement],
+) -> Option<Vec<internal_models_native::namespace_nominal_records::NativeOperandFacts>> {
     let mut operands = match callee {
         Callee::Function(CallableTarget::Named(call)) if matches!(target.origin, SymbolOrigin::RustCrate(_)) => {
             crate::frame_native_operands::checked_native_operands(body, &call.binding, args)
@@ -140,36 +180,7 @@ pub(crate) fn native_call(
     {
         operands.insert(0, input);
     }
-    let trait_arguments = match callee {
-        Callee::Method(call) => call.trait_arguments.clone(),
-        _ => None,
-    };
-    let defaults = selected_ordinary_defaults(callee, target);
-    if matches!(target.origin, SymbolOrigin::Module(_))
-        && operands.is_empty()
-        && arguments.is_empty()
-        && defaults.is_empty()
-        && trait_arguments.is_none()
-        && !future_call_result(body, destination)
-    {
-        return None;
-    }
-    let associated = match callee {
-        Callee::Function(CallableTarget::Named(call)) => associated_owner_arguments(call),
-        _ => &[],
-    };
-    Some(NativeCallFacts {
-        target: target.clone(),
-        arguments: associated.iter().chain(arguments).cloned().collect(),
-        receiver,
-        trait_arguments,
-        future_site: None,
-        result: destination.and_then(whole_slot),
-        operands,
-        defaults,
-        native_constructor: false,
-        start,
-    })
+    Some(operands)
 }
 
 /// Retain source omissions in declaration parameter order, including a method's separate receiver slot.

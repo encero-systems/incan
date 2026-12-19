@@ -155,6 +155,15 @@ impl BodyIrModule {
                 && crate::body_ir::native_nominal_module(&declaration.canonical).as_deref()
                     == Some(self.module_id.path());
         }
+        self.is_well_formed_authored_nominal_layout(declaration, modules)
+    }
+
+    /// Check the authored nominal layout after its shared record and native identity gates have passed.
+    fn is_well_formed_authored_nominal_layout(
+        &self,
+        declaration: &NominalDeclaration,
+        modules: &[BodyIrModule],
+    ) -> bool {
         if !declaration.native_type_arguments.is_empty() {
             return false;
         }

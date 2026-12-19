@@ -133,56 +133,16 @@ pub(crate) fn declare_collection_method(
 ) -> Result<(), String> {
     let mut receiver_externals = Vec::new();
     let mut receiver_effects = Vec::new();
-    let mut indexed_container = None;
-    let storage = match (&call.receiver_path, call.receiver_index) {
-        (Some(path), _)
-            if call.method.reads_indexed_hashed_receiver()
-                || call.method == CheckedCollectionMethod::List(ListMethodId::Contains) =>
-        {
-            let Some(storage) = crate::frame_indexed_fields::declare_indexed_shared_collection_receiver(
-                frame,
-                slot,
-                path,
-                intrinsics,
-                span,
-                &mut receiver_externals,
-                &mut receiver_effects,
-            )?
-            else {
-                return Ok(());
-            };
-            storage
-        }
-        (Some(path), _) => {
-            let Some(storage) = crate::frame_indexed_fields::declare_indexed_list_input(
-                frame,
-                slot,
-                path,
-                call.method.mutates_indexed_list() || call.method.mutates_indexed_hashed_receiver(),
-                intrinsics,
-                span,
-                &mut receiver_externals,
-                &mut receiver_effects,
-            )?
-            else {
-                return Ok(());
-            };
-            storage
-        }
-        (None, Some(key)) => {
-            let container = selected_field_type(frame, slot, &call.fields, intrinsics)?;
-            let value = if let Some((leaf, depth)) = list_shape(&container) {
-                crate::lists::list_element(&leaf, depth)
-            } else {
-                let Ok([_, value]) = <[PlanType; 2]>::try_from(collection_arguments(&container)) else {
-                    return Ok(());
-                };
-                value
-            };
-            indexed_container = Some((container, key));
-            value
-        }
-        (None, None) => selected_field_type(frame, slot, &call.fields, intrinsics)?,
+    let Some((storage, indexed_container)) = method_receiver(
+        frame,
+        slot,
+        call,
+        intrinsics,
+        span,
+        (&mut receiver_externals, &mut receiver_effects),
+    )?
+    else {
+        return Ok(());
     };
     let (declaration, lent_receiver) = match call.method {
         CheckedCollectionMethod::List(ListMethodId::Contains) => {
@@ -252,6 +212,69 @@ pub(crate) fn declare_collection_method(
         externals.push(declaration);
     }
     Ok(())
+}
+
+/// Select the concrete receiver and remember any exclusive projection needed after its inputs are prepared.
+fn method_receiver(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    call: &CollectionMethodFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    (receiver_externals, receiver_effects): (&mut Vec<ExternalFunction>, &mut Vec<NativeCallee>),
+) -> Result<Option<(PlanType, Option<(PlanType, CheckedTextInput)>)>, String> {
+    let mut indexed_container = None;
+    let storage = match (&call.receiver_path, call.receiver_index) {
+        (Some(path), _)
+            if call.method.reads_indexed_hashed_receiver()
+                || call.method == CheckedCollectionMethod::List(ListMethodId::Contains) =>
+        {
+            let Some(storage) = crate::frame_indexed_fields::declare_indexed_shared_collection_receiver(
+                frame,
+                slot,
+                path,
+                intrinsics,
+                span,
+                receiver_externals,
+                receiver_effects,
+            )?
+            else {
+                return Ok(None);
+            };
+            storage
+        }
+        (Some(path), _) => {
+            let Some(storage) = crate::frame_indexed_fields::declare_indexed_list_input(
+                frame,
+                slot,
+                path,
+                call.method.mutates_indexed_list() || call.method.mutates_indexed_hashed_receiver(),
+                intrinsics,
+                span,
+                receiver_externals,
+                receiver_effects,
+            )?
+            else {
+                return Ok(None);
+            };
+            storage
+        }
+        (None, Some(key)) => {
+            let container = selected_field_type(frame, slot, &call.fields, intrinsics)?;
+            let value = if let Some((leaf, depth)) = list_shape(&container) {
+                crate::lists::list_element(&leaf, depth)
+            } else {
+                let Ok([_, value]) = <[PlanType; 2]>::try_from(collection_arguments(&container)) else {
+                    return Ok(None);
+                };
+                value
+            };
+            indexed_container = Some((container, key));
+            value
+        }
+        (None, None) => selected_field_type(frame, slot, &call.fields, intrinsics)?,
+    };
+    Ok(Some((storage, indexed_container)))
 }
 
 /// Prepare the checked method's arguments in their written evaluation order before lending its receiver.

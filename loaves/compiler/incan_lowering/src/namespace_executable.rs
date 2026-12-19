@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{Read, Seek, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{
@@ -130,17 +130,39 @@ pub struct BodyExecution {
 impl From<Body> for BodyExecution {
     /// Move the executable fields out of an authenticated body and release the duplicate declaration data.
     fn from(body: Body) -> Self {
-        Self {
-            block: body.block,
-            panic_facts: body.panic_facts,
-            scopes: body.scopes,
-            defaults: body.params.into_iter().map(|parameter| parameter.default).collect(),
-            named_type_identities: body.named_type_identities,
-        }
+        Self::take(body, true)
     }
 }
 
 impl BodyExecution {
+    /// Move the selected executable fields, retaining source defaults only when the declaration did not already own
+    /// them.
+    fn take(body: Body, retain_defaults: bool) -> Self {
+        Self {
+            block: body.block,
+            panic_facts: body.panic_facts,
+            scopes: body.scopes,
+            defaults: if retain_defaults {
+                body.params.into_iter().map(|parameter| parameter.default).collect()
+            } else {
+                Vec::new()
+            },
+            named_type_identities: body.named_type_identities,
+        }
+    }
+
+    /// Rejoin a shared spool template at the point a consumer needs its owned Body IR slots.
+    fn rejoin_template(&self, frame: &Body) -> Body {
+        Self {
+            block: Arc::clone(&self.block),
+            panic_facts: self.panic_facts.clone(),
+            scopes: self.scopes.clone(),
+            defaults: Vec::new(),
+            named_type_identities: Arc::clone(&self.named_type_identities),
+        }
+        .rejoin(frame, false)
+    }
+
     /// Move executable storage out of a resident frame, leaving its declaration and its source defaults available.
     pub fn detach(frame: &mut Body) -> Self {
         Self {
@@ -176,10 +198,13 @@ impl BodyExecution {
     }
 }
 
+/// A checked template is decoded once per archive, independently of other templates' demands.
+type SpooledTemplate = Arc<OnceLock<Result<BodyExecution, String>>>;
+
 /// One transferred checked archive, admitted against the unit's independently issued authority.
 pub struct SpooledExecutables<R> {
     spool: CheckedBodySpool<R>,
-    templates: Mutex<BTreeMap<CheckedBodyRole, BTreeMap<CanonicalSymbolId, Result<BodyExecution, String>>>>,
+    templates: Mutex<BTreeMap<CheckedBodyRole, BTreeMap<CanonicalSymbolId, SpooledTemplate>>>,
 }
 
 impl<R> fmt::Debug for SpooledExecutables<R> {
@@ -229,6 +254,16 @@ impl<R: Read + Seek> SpooledExecutables<R> {
                 )
             })
     }
+
+    /// Share a selected template's own cache cell and release the roster lock before decoding or assembling a body.
+    fn template(&self, role: CheckedBodyRole, owner: &CanonicalSymbolId) -> Result<SpooledTemplate, String> {
+        let mut roles = self.templates.lock().map_err(|why| why.to_string())?;
+        let templates = roles.entry(role).or_default();
+        if let Some(cell) = templates.get(owner) {
+            return Ok(Arc::clone(cell));
+        }
+        Ok(Arc::clone(templates.entry(owner.clone()).or_default()))
+    }
 }
 
 impl<R: Read + Seek + Send> NamespaceExecutableSource for SpooledExecutables<R> {
@@ -261,23 +296,22 @@ impl<R: Read + Seek + Send> NamespaceExecutableSource for SpooledExecutables<R> 
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let role = demand.role();
         let selected = self.select_role(frame, role)?;
-        let read = || selected.read().map(BodyExecution::from).map_err(|why| why.to_string());
-        let executable = if demand.shares_template(frame) {
-            let owner = frame
-                .canonical
-                .as_ref()
-                .ok_or("checked spool template has no canonical owner")?;
-            let mut templates = self.templates.lock().map_err(|why| why.to_string())?;
-            let templates = templates.entry(role).or_default();
-            if let Some(executable) = templates.get(owner) {
-                executable.clone()?
-            } else {
-                templates.entry(owner.clone()).or_insert_with(read).clone()?
-            }
-        } else {
-            read()?
+        let read = || {
+            selected
+                .read()
+                .map(|body| BodyExecution::take(body, false))
+                .map_err(|why| why.to_string())
         };
-        Ok(executable.rejoin(frame, false))
+        if !demand.shares_template(frame) {
+            return Ok(read()?.rejoin(frame, false));
+        }
+        let owner = frame
+            .canonical
+            .as_ref()
+            .ok_or("checked spool template has no canonical owner")?;
+        let template = self.template(role, owner)?;
+        let executable = template.get_or_init(read).as_ref().map_err(Clone::clone)?;
+        Ok(executable.rejoin_template(frame))
     }
 
     /// A spool's declaration roster retains all source default computations independently of body demand.

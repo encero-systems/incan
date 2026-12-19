@@ -1,0 +1,28 @@
+"""The executable envelope keeps its model and decode operation at the admission boundary."""
+
+from std.primitives.crumb.values import Metadata
+from loaf.lib import decode_executable_publication, decode_publication_taking, encode_executable_publication
+
+
+pub def test_executable_publication_admits_only_the_selected_model() -> Result[None, str]:
+    """Restore a valid record and retain model and stage when another model is selected."""
+    selector = b"exbody\x00"
+    body_model = "compiler.library.checked-body/2"
+    encoded = encode_executable_publication(selector, body_model, Metadata.Text("checked body"))?
+    match decode_executable_publication(selector, body_model, encoded)?:
+        Metadata.Text(value) => assert value == "checked body"
+        _ => assert false, "publication did not preserve its value"
+
+    mut owned = encode_executable_publication(selector, body_model, Metadata.Text("owned body"))?
+    match decode_publication_taking(selector, body_model, owned)?:
+        Metadata.Text(value) => assert value == "owned body"
+        _ => assert false, "taken publication did not preserve its value"
+    assert len(owned) == 0
+
+    selected = "compiler.library.checked-module/1"
+    match decode_executable_publication(selector, selected, encoded):
+        Err(message) =>
+            assert message.startswith(selected)
+            assert "admit envelope" in message
+        _ => assert false, "publication admitted another model"
+    return Ok(None)

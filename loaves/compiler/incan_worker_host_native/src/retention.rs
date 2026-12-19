@@ -1,6 +1,7 @@
 //! Home-wide accounting for idle compiler processes. The pool lock orders admissions and idle records. The
 //! worker's activation lock and the caller's slot lock protect both submitted work and clients about to submit.
 
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,7 @@ pub(crate) struct Retention {
     slot: String,
     report: PathBuf,
     _owner: File,
+    charged_rank: Cell<Option<u64>>,
 }
 
 /// A retained charge and its recency, assigned under the home lock. The pathname belongs to one worker lifetime.
@@ -82,6 +84,7 @@ impl Retention {
             slot: selection.slot,
             report: selection.report,
             _owner: owner,
+            charged_rank: Cell::new(None),
         })
     }
 
@@ -98,8 +101,15 @@ impl Retention {
 
     /// Exclude retirement as soon as the worker accepts a caller, independently of the caller's lifetime.
     pub(crate) fn protect_activation(&self) -> io::Result<Option<File>> {
-        let activity = lock_file(&self.directory.join(ACTIVATION_LOCK))?;
-        if !try_lock(&activity)? || self.withdrawing() {
+        let path = self.directory.join(ACTIVATION_LOCK);
+        let lock_error = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!("compiler worker activation lock {}: {error}", path.display()),
+            )
+        };
+        let activity = lock_file(&path).map_err(lock_error)?;
+        if !try_lock(&activity).map_err(lock_error)? || self.withdrawing() {
             return Ok(None);
         }
         Ok(Some(activity))
@@ -108,7 +118,9 @@ impl Retention {
     /// The request is accepted. Its memory is now working memory, so return its previous idle charge.
     pub(crate) fn activate(&self) -> io::Result<()> {
         let _pool = lock(&self.root.join(POOL_LOCK))?;
-        remove_if_present(&self.directory.join(IDLE))
+        remove_if_present(&self.directory.join(IDLE))?;
+        self.charged_rank.set(None);
+        Ok(())
     }
 
     /// Make room for a new resident before it accepts work. Startup itself is already covered by working memory.
@@ -180,8 +192,10 @@ impl Retention {
         let Some(_activity) = self.protect_activation()? else {
             return Ok(false);
         };
-        let record = fs::read(self.directory.join(IDLE))?;
-        let (rank, _, _, _, _): IdleCharge = serde_json::from_slice(&record)?;
+        let rank = self
+            .charged_rank
+            .get()
+            .ok_or_else(|| io::Error::other("cannot refresh an uncharged compiler worker"))?;
         let Some(bytes) = retained_footprint(bytes) else {
             self.report("compiler worker retired: idle footprint unavailable after cleanup")?;
             return Ok(false);
@@ -279,7 +293,9 @@ impl Retention {
     /// Install or replace this worker's one idle or readiness charge under the home lock.
     fn write_charge(&self, rank: u64, bytes: u64) -> io::Result<()> {
         let record = (rank, bytes, std::process::id(), &self.slot, &self.socket);
-        fs::write(self.directory.join(IDLE), serde_json::to_vec(&record)?)
+        fs::write(self.directory.join(IDLE), serde_json::to_vec(&record)?)?;
+        self.charged_rank.set(Some(rank));
+        Ok(())
     }
 }
 
@@ -491,6 +507,12 @@ mod tests {
         let third = worker(&scratch.0, "third")?;
         assert!(first.retain_bytes(64, None)?);
         assert!(second.retain_bytes(64, None)?);
+        let idle_charge = first.directory.join(super::IDLE);
+        let rank = first.charged_rank.get().ok_or("the retained worker had no rank")?;
+        fs::remove_file(&idle_charge)?;
+        assert!(first.refresh(64)?);
+        assert!(idle_charge.is_file());
+        assert_eq!(first.charged_rank.get(), Some(rank));
 
         let receiving = first.protect_activation()?.ok_or("could not claim the first worker")?;
         let busy = second
@@ -515,6 +537,18 @@ mod tests {
         let idle = fourth.idle_workers()?;
         assert_eq!(idle.len(), 1);
         assert_eq!(idle[0].directory, first.directory);
+        let lock = first.directory.join(super::ACTIVATION_LOCK);
+        fs::remove_file(&lock)?;
+        fs::create_dir(&lock)?;
+        let error = first
+            .protect_activation()
+            .err()
+            .ok_or("a directory was accepted as an activation lock")?;
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("compiler worker activation lock {}", lock.display()))
+        );
         Ok(())
     }
 

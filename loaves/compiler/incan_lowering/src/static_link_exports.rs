@@ -17,7 +17,6 @@ use crate::collections::is_owned_collection;
 use crate::computed_statics::{module_initializer_name, static_owner};
 use crate::decls::ScalarCellOperation;
 use crate::frame::literal;
-use crate::frame_instances::merge_externals;
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::lowering::Inventories;
 use crate::models::model_type;
@@ -36,7 +35,7 @@ pub(crate) fn publish_static_accessors(
     declare_static_accessors(program, selected, file, exports, |accessor| {
         let (function, externals) = accessor.lower(program)?;
         inventories.functions.push(function.into());
-        merge_externals(&mut inventories.externals, externals)
+        inventories.merge_externals(externals)
     })
 }
 

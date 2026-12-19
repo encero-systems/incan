@@ -352,6 +352,7 @@ pub(super) fn lower_function_body(
         lowering_facts.type_info,
     ));
     let returned_view = result_dependency(&builder);
+    let callable_representation = function_callable_representation(&mut builder, function, decl_span, &param_locals);
     bir::Body {
         type_parameters: builder.type_parameters,
         trait_default_instantiation: None,
@@ -366,27 +367,7 @@ pub(super) fn lower_function_body(
         checked_input_profile,
         explicit_input_bindings: std::mem::take(&mut builder.input_local_bindings),
         returned_view,
-        callable_representation: Some(bir::CallableRepresentation {
-            callable_result_dependency: lowering_facts
-                .type_info
-                .declarations
-                .callable_result_dependencies
-                .get(&decl_span)
-                .copied()
-                .unwrap_or_default(),
-            function_pointer_locals: builder.function_pointer_locals,
-            closure_holding_locals: builder.closure_holding_locals,
-            closure_holding_parameters: function
-                .params
-                .iter()
-                .zip(&param_locals)
-                .filter(|(param, _)| lowering_facts.type_info.is_closure_holding_param(param.span))
-                .map(|(_, local)| *local)
-                .collect(),
-            closure_holding_return: lowering_facts
-                .type_info
-                .is_closure_returning_type(function.return_type.span),
-        }),
+        callable_representation: Some(callable_representation),
         named_type_identities,
         locals: builder.locals,
         params,
@@ -507,12 +488,13 @@ pub(super) fn lower_method_body(
         lowering_facts.type_info,
     ));
     let returned_view = result_dependency(&builder);
-    // A view of the entire receiver returns that place's value type in its declaring frame. Its checked source
-    // slot lets an inherited frame retarget the view together with the receiver.
-    let views_receiver = builder
-        .returned_view
-        .as_ref()
-        .is_some_and(|source| source.view.slot == 0 && source.view.component.is_empty() && source.fields.is_empty());
+    let return_type = method_frame_result(
+        &builder,
+        returned_carrier,
+        class_receiver,
+        return_template,
+        owner_return_type,
+    );
     for (slot, template) in self_parameters {
         params[slot].ty = template;
     }
@@ -526,13 +508,7 @@ pub(super) fn lower_method_body(
         implements: implemented_traits(binding, lowering_facts),
         name: method.name.clone(),
         span: hir_span(decl_span),
-        return_type: if let Some(carrier) = returned_carrier {
-            carrier
-        } else if class_receiver && !views_receiver {
-            return_template
-        } else {
-            owner_return_type
-        },
+        return_type,
         checked_input_profile,
         explicit_input_bindings: std::mem::take(&mut builder.input_local_bindings),
         returned_view,
@@ -553,6 +529,28 @@ pub(super) fn lower_method_body(
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
     })
+}
+
+/// Keep the selected carrier when possible. A view of the whole receiver returns its actual frame type so
+/// an inherited method can retarget the view together with the receiver.
+fn method_frame_result(
+    builder: &BodyBuilder<'_, '_>,
+    carrier: Option<IncanType>,
+    class_receiver: bool,
+    return_template: IncanType,
+    owner_return_type: IncanType,
+) -> IncanType {
+    let views_receiver = builder
+        .returned_view
+        .as_ref()
+        .is_some_and(|source| source.view.slot == 0 && source.view.component.is_empty() && source.fields.is_empty());
+    if let Some(carrier) = carrier {
+        carrier
+    } else if class_receiver && !views_receiver {
+        return_template
+    } else {
+        owner_return_type
+    }
 }
 
 /// Keep the concrete adopter when each checked return path supplies the same nominal type.
@@ -576,6 +574,34 @@ fn retained_nominal_callable_result(
         return None;
     }
     Some(builder.checked_type(ty))
+}
+
+/// Publish the function's checked callable dependency and closure storage for the already allocated frame.
+fn function_callable_representation(
+    builder: &mut BodyBuilder<'_, '_>,
+    function: &ast::FunctionDecl,
+    decl_span: ast::Span,
+    param_locals: &[bir::LocalId],
+) -> bir::CallableRepresentation {
+    bir::CallableRepresentation {
+        callable_result_dependency: builder
+            .type_info
+            .declarations
+            .callable_result_dependencies
+            .get(&decl_span)
+            .copied()
+            .unwrap_or_default(),
+        function_pointer_locals: std::mem::take(&mut builder.function_pointer_locals),
+        closure_holding_locals: std::mem::take(&mut builder.closure_holding_locals),
+        closure_holding_parameters: function
+            .params
+            .iter()
+            .zip(param_locals)
+            .filter(|(param, _)| builder.type_info.is_closure_holding_param(param.span))
+            .map(|(_, local)| *local)
+            .collect(),
+        closure_holding_return: builder.type_info.is_closure_returning_type(function.return_type.span),
+    }
 }
 
 /// Publish checked closure storage for authored parameters, pairing them by span because the frame can also hold a

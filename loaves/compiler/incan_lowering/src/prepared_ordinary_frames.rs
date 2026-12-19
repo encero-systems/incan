@@ -1,7 +1,7 @@
 //! A checked ordinary roster that can lower one executable without opening its siblings.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -26,11 +26,12 @@ use crate::computed_statics::{ModuleInitializer, module_initialization_externals
 use crate::decls::publish_local_layouts;
 use crate::decorator_caches::{CachedBindingFrame, DecoratorFrame};
 use crate::entry_frames::{AsyncRunner, IntegerEntry};
-use crate::frame_instances::merge_externals;
+use crate::frame_instances::ExternalBatch;
 use crate::function_frames::{FrameDeclaration, FrameSelection};
 use crate::generators::{GeneratorConstructor, declare_generator_constructor};
 use crate::method_refusals::FrameRefusal;
 use crate::native_type_identity::ConstructorIndex;
+use crate::nominal_frames::ClosedCallable;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::program_entries::{
@@ -110,6 +111,7 @@ pub struct OrdinaryDeclarationTables {
     pub enums: Vec<EnumDeclaration>,
     /// Externals selected by the initial declaration producers.
     pub externals: Vec<ExternalFunction>,
+    pub(crate) external_index: crate::frame_instances::ExternalIndex,
     /// Storage cells whose initializer signatures and placement are already selected.
     pub statics: Vec<StaticCell>,
     /// Concrete carrier pairs selected from the governed zip result and closed nominal declarations.
@@ -269,6 +271,13 @@ struct DeclaredFrames {
     statics: Vec<StaticCell>,
     library_bodies: Vec<usize>,
     static_exports: Vec<PlanExport>,
+}
+
+/// Ordinary frame positions and recipes passed to the later declaration phases.
+struct PendingRoster {
+    frame_positions: BTreeMap<Arc<str>, usize>,
+    pending: Vec<PendingFrame>,
+    selected_bodies: Vec<usize>,
 }
 
 /// One ordinary declaration in its source scope, still waiting for its executable reader.
@@ -579,7 +588,7 @@ impl PreparedOrdinaryFrames {
             kind,
             &inputs,
             sources,
-            &mut inventories.externals,
+            &mut inventories.external_declarations(),
             pending,
             (&source_context, &template_constructors),
         )?;
@@ -637,39 +646,13 @@ impl PreparedOrdinaryFrames {
             },
             source_enums,
         )?;
-        let entries = PlanEntries::select(
-            &prepared.context,
-            &prepared.program.body_indices,
-            &owners[entry],
-            kind,
-            &inputs.tests,
-        )?
-        .resolve(&tables.enums, |evaluator, visit| {
-            if let Some(&position) = positions.get(evaluator) {
-                let signature = prepared.signature(position).map_err(String::from)?;
-                let output = fold_native_type(signature.return_type, source_enums)?;
-                visit(TestEntryAbi {
-                    has_parameters: !signature.parameters.is_empty(),
-                    output: &output,
-                    is_async: signature.is_async,
-                })?;
-            }
-            Ok(())
-        })?;
-        let declarations = OrdinaryDeclarationTables {
-            models: tables.models,
-            enums: tables.enums,
-            externals: tables.externals,
-            statics: tables.statics,
-            zip_carriers: tables.zip_carriers,
-            exports: tables.exports,
-            generic_models: tables.generic_models,
-            generic_enums: tables.generic_enums,
-            open_traits: tables.open_traits,
+        let declarations = prepared.bind_declaration_entries(
+            tables,
+            inventories.external_index,
             source_enums,
-            tests: entries.tests,
-            programs: entries.programs,
-        };
+            (&owners[entry], kind, &inputs.tests),
+            &positions,
+        )?;
         prepared.products = OrdinaryProducts::select(
             &mut prepared,
             inputs.scalar_products,
@@ -682,6 +665,45 @@ impl PreparedOrdinaryFrames {
         Ok((prepared, declarations))
     }
 
+    /// Bind selected entry ABIs against the completed native table before handing declarations to rustc.
+    fn bind_declaration_entries(
+        &self,
+        tables: Plan,
+        external_index: crate::frame_instances::ExternalIndex,
+        source_enums: i64,
+        (entry_owner, kind, tests): (&str, &str, &[String]),
+        positions: &BTreeMap<Arc<str>, usize>,
+    ) -> Result<OrdinaryDeclarationTables, String> {
+        let entries = PlanEntries::select(&self.context, &self.program.body_indices, entry_owner, kind, tests)?
+            .resolve(&tables.enums, |evaluator, visit| {
+                if let Some(&position) = positions.get(evaluator) {
+                    let signature = self.signature(position).map_err(String::from)?;
+                    let output = fold_native_type(signature.return_type, source_enums)?;
+                    visit(TestEntryAbi {
+                        has_parameters: !signature.parameters.is_empty(),
+                        output: &output,
+                        is_async: signature.is_async,
+                    })?;
+                }
+                Ok(())
+            })?;
+        Ok(OrdinaryDeclarationTables {
+            models: tables.models,
+            enums: tables.enums,
+            externals: tables.externals,
+            external_index,
+            statics: tables.statics,
+            zip_carriers: tables.zip_carriers,
+            exports: tables.exports,
+            generic_models: tables.generic_models,
+            generic_enums: tables.generic_enums,
+            open_traits: tables.open_traits,
+            source_enums,
+            tests: entries.tests,
+            programs: entries.programs,
+        })
+    }
+
     /// Bind an ordinary owner once using its canonical module order and checked native frame name.
     #[allow(clippy::too_many_arguments)] // The ordered source and template inventories have distinct owners.
     fn declare(
@@ -692,12 +714,12 @@ impl PreparedOrdinaryFrames {
         kind: &str,
         inputs: &SourceInputs,
         sources: &[String],
-        externals: &mut Vec<ExternalFunction>,
+        externals: &mut ExternalBatch<'_>,
         declarations: PendingDeclarations,
         templates: (&BodyIrModule, &ConstructorIndex),
     ) -> Result<DeclaredFrames, String> {
         let locations: Vec<_> = sources.iter().map(|text| SourcePositions::new(text)).collect();
-        let tests = &inputs.tests;
+        let tests: HashSet<_> = inputs.tests.iter().map(String::as_str).collect();
         let emitted = no_emitted_frames();
         let mut pending = Vec::new();
         let mut selected_bodies = Vec::new();
@@ -725,15 +747,8 @@ impl PreparedOrdinaryFrames {
                 if kind == "library" {
                     selected_bodies.push(position);
                 }
-                let mut declaration = selected.declare(locations[source].shared(), &self.intrinsics);
-                let prologue = if let Ok(frame) = &mut declaration {
-                    let runtime = selected.declare_inputs(&self.intrinsics, body.role(), frame)?;
-                    let mut externals = frame.prologue_externals(&self.context, selected.file);
-                    externals.extend(runtime);
-                    externals
-                } else {
-                    Vec::new()
-                };
+                let (mut declaration, prologue) =
+                    self.declare_body_inputs(&selected, &locations[source], body.role())?;
                 let name: Arc<str> = match &declaration {
                     Ok(declaration) => Arc::from(declaration.native_owner()),
                     Err(_) => Arc::from(evaluator_name(&self.context, selected.body)),
@@ -774,7 +789,7 @@ impl PreparedOrdinaryFrames {
                     .ok()
                     .and_then(FrameDeclaration::async_evaluator)
                     .and_then(|evaluator| {
-                        async_entry_name(&self.context, selected.body, source == entry_source, tests)
+                        async_entry_name(&self.context, selected.body, source == entry_source, &tests)
                             .map(|name| declare_async_entry(evaluator, &self.intrinsics, &name))
                     });
                 let entry = declaration.as_mut().ok().and_then(FrameDeclaration::take_integer_entry);
@@ -792,54 +807,125 @@ impl PreparedOrdinaryFrames {
                 .admit(&mut frame_positions, &mut pending)?;
                 self.lifted
                     .declare(owner_position, source, helpers, &mut frame_positions, &mut pending)?;
-                if let Some(export) = export {
-                    PendingFrame {
-                        name: Arc::from(export.signature().name),
-                        source,
-                        runtime_inputs: Vec::new(),
-                        declaration: Some(OrdinaryRecipe::BoxedFuture(export)),
-                    }
-                    .admit(&mut frame_positions, &mut pending)?;
-                }
-                if let Some(entry) = entry {
-                    PendingFrame {
-                        name: Arc::from(entry.signature().name),
-                        source,
-                        runtime_inputs: Vec::new(),
-                        declaration: Some(OrdinaryRecipe::IntegerEntry(entry)),
-                    }
-                    .admit(&mut frame_positions, &mut pending)?;
-                }
-                if let Some(entry) = async_entry {
-                    let (runner, constructor) = entry?;
-                    let runtime_inputs = self.runtime_inputs(std::slice::from_ref(runner.external()));
-                    merge_externals(externals, vec![runner.external().clone()])?;
-                    PendingFrame {
-                        name: Arc::from(runner.signature().name),
-                        source,
-                        runtime_inputs,
-                        declaration: Some(OrdinaryRecipe::AsyncRunner(runner)),
-                    }
-                    .admit(&mut frame_positions, &mut pending)?;
-                    PendingFrame {
-                        name: Arc::from(constructor.signature().name),
-                        source,
-                        runtime_inputs: Vec::new(),
-                        declaration: Some(OrdinaryRecipe::BoxedFuture(constructor)),
-                    }
-                    .admit(&mut frame_positions, &mut pending)?;
-                }
-                merge_externals(externals, prologue)?;
+                self.admit_entry_wrappers(
+                    source,
+                    (export, entry, async_entry),
+                    externals,
+                    &mut frame_positions,
+                    &mut pending,
+                )?;
+                externals.merge(prologue)?;
                 if let Some(constructor) = constructor {
                     constructor.admit(&mut frame_positions, &mut pending)?;
                 }
             }
         }
-        let mut statics = self.declare_statics(owners, &locations, externals, &mut frame_positions, &mut pending)?;
-        self.declare_instances(
+        self.finish_roster(
+            (owners, &locations, sources),
+            (entry_source, kind, inputs),
+            templates,
             declarations.callables,
+            externals,
+            PendingRoster {
+                frame_positions,
+                pending,
+                selected_bodies,
+            },
+        )
+    }
+
+    /// Prepare a checked declaration and its prologue demands while its executable body remains unopened.
+    fn declare_body_inputs(
+        &self,
+        selected: &FrameSelection<'_>,
+        locations: &SourcePositions<'_>,
+        role: CheckedBodyRole,
+    ) -> Result<(Result<FrameDeclaration, FrameRefusal>, Vec<ExternalFunction>), String> {
+        let mut declaration = selected.declare(locations.shared(), &self.intrinsics);
+        let prologue = if let Ok(frame) = &mut declaration {
+            let runtime = selected.declare_inputs(&self.intrinsics, role, frame)?;
+            let mut externals = frame.prologue_externals(&self.context, selected.file);
+            externals.extend(runtime);
+            externals
+        } else {
+            Vec::new()
+        };
+        Ok((declaration, prologue))
+    }
+
+    /// Admit the wrappers in their established order and include the runner's selected runtime declaration.
+    fn admit_entry_wrappers(
+        &self,
+        source: usize,
+        (export, entry, async_entry): (
+            Option<BoxedFutureDeclaration>,
+            Option<IntegerEntry>,
+            Option<Result<(AsyncRunner, BoxedFutureDeclaration), String>>,
+        ),
+        externals: &mut ExternalBatch<'_>,
+        positions: &mut BTreeMap<Arc<str>, usize>,
+        pending: &mut Vec<PendingFrame>,
+    ) -> Result<(), String> {
+        if let Some(export) = export {
+            PendingFrame {
+                name: Arc::from(export.signature().name),
+                source,
+                runtime_inputs: Vec::new(),
+                declaration: Some(OrdinaryRecipe::BoxedFuture(export)),
+            }
+            .admit(positions, pending)?;
+        }
+        if let Some(entry) = entry {
+            PendingFrame {
+                name: Arc::from(entry.signature().name),
+                source,
+                runtime_inputs: Vec::new(),
+                declaration: Some(OrdinaryRecipe::IntegerEntry(entry)),
+            }
+            .admit(positions, pending)?;
+        }
+        if let Some(entry) = async_entry {
+            let (runner, constructor) = entry?;
+            let runtime_inputs = self.runtime_inputs(std::slice::from_ref(runner.external()));
+            externals.merge(vec![runner.external().clone()])?;
+            PendingFrame {
+                name: Arc::from(runner.signature().name),
+                source,
+                runtime_inputs,
+                declaration: Some(OrdinaryRecipe::AsyncRunner(runner)),
+            }
+            .admit(positions, pending)?;
+            PendingFrame {
+                name: Arc::from(constructor.signature().name),
+                source,
+                runtime_inputs: Vec::new(),
+                declaration: Some(OrdinaryRecipe::BoxedFuture(constructor)),
+            }
+            .admit(positions, pending)?;
+        }
+        Ok(())
+    }
+
+    /// Settle statics, generic instances, and runtime adapters after ordinary frame positions have been established.
+    fn finish_roster(
+        &mut self,
+        (owners, locations, sources): (&[String], &[SourcePositions<'_>], &[String]),
+        (entry_source, kind, inputs): (usize, &str, &SourceInputs),
+        templates: (&BodyIrModule, &ConstructorIndex),
+        callables: Vec<ClosedCallable>,
+        externals: &mut ExternalBatch<'_>,
+        roster: PendingRoster,
+    ) -> Result<DeclaredFrames, String> {
+        let PendingRoster {
+            mut frame_positions,
+            mut pending,
+            selected_bodies,
+        } = roster;
+        let mut statics = self.declare_statics(owners, locations, externals, &mut frame_positions, &mut pending)?;
+        self.declare_instances(
+            callables,
             owners,
-            &locations,
+            locations,
             sources,
             templates,
             externals,
@@ -849,7 +935,7 @@ impl PreparedOrdinaryFrames {
         )?;
         self.declare_required_callables(
             owners,
-            &locations,
+            locations,
             sources,
             templates,
             externals,
@@ -867,7 +953,7 @@ impl PreparedOrdinaryFrames {
                 |accessor| {
                     let calls = accessor.externals(&self.program)?;
                     let runtime_inputs = self.runtime_inputs(&calls);
-                    merge_externals(externals, calls)?;
+                    externals.merge(calls)?;
                     PendingFrame {
                         name: Arc::from(accessor.signature().name),
                         source: entry_source,
@@ -909,7 +995,7 @@ impl PreparedOrdinaryFrames {
         &mut self,
         owners: &[String],
         locations: &[SourcePositions<'_>],
-        externals: &mut Vec<ExternalFunction>,
+        externals: &mut ExternalBatch<'_>,
         frame_positions: &mut BTreeMap<Arc<str>, usize>,
         pending: &mut Vec<PendingFrame>,
     ) -> Result<Vec<StaticCell>, String> {
@@ -933,7 +1019,7 @@ impl PreparedOrdinaryFrames {
                 )?;
                 let calls = recipe.externals(&self.context)?;
                 let runtime_inputs = self.runtime_inputs(&calls);
-                merge_externals(externals, calls)?;
+                externals.merge(calls)?;
                 cells.push(recipe.cell().clone());
                 PendingFrame {
                     name: Arc::from(recipe.signature().name),
@@ -977,7 +1063,7 @@ impl PreparedOrdinaryFrames {
             .map_err(String::from)?;
             let runtime = selected.declare_inputs(&self.intrinsics, address.role(), &mut declaration)?;
             let runtime_inputs = self.runtime_inputs(&runtime);
-            merge_externals(externals, runtime)?;
+            externals.merge(runtime)?;
             let forced = self.program.initializers.computed_cells(&owner);
             let key = *forced
                 .first()
@@ -998,7 +1084,7 @@ impl PreparedOrdinaryFrames {
                 let initializer = ModuleInitializer::checked(&owner, key, forced, &cell.span);
                 let calls = module_initialization_externals(&cell.span);
                 let runtime_inputs = self.runtime_inputs(&calls);
-                merge_externals(externals, calls)?;
+                externals.merge(calls)?;
                 PendingFrame {
                     name: Arc::from(initializer.signature().name),
                     source,
@@ -1028,7 +1114,7 @@ impl PreparedOrdinaryFrames {
         position: usize,
         source: usize,
         starts: Arc<[i64]>,
-        externals: &mut Vec<ExternalFunction>,
+        externals: &mut ExternalBatch<'_>,
     ) -> Result<(PendingFrame, Vec<LiftedDeclaration>), String> {
         let address = FrameAddress::ModuleOriginal(position);
         let selected = self.frame(address, source)?;
@@ -1038,7 +1124,7 @@ impl PreparedOrdinaryFrames {
                 let mut calls = frame.prologue_externals(&self.context, selected.file);
                 calls.extend(selected.declare_inputs(&self.intrinsics, address.role(), frame)?);
                 let runtime_inputs = self.runtime_inputs(&calls);
-                merge_externals(externals, calls)?;
+                externals.merge(calls)?;
                 (frame.native_owner().to_owned(), runtime_inputs)
             }
             Err(_) => (evaluator_name(&self.context, selected.body), Vec::new()),

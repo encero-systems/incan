@@ -1,6 +1,6 @@
 //! Retain bounded native workers and pure responses through the compilation owner's lifetime.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
@@ -95,6 +95,16 @@ struct Pending {
     digest: String,
 }
 
+/// The exact source binding and request selected during collection for one deferred node.
+struct PreparedNode {
+    dependency: String,
+    keyword: String,
+    digest: String,
+}
+
+/// First authored output position for each keyword and its compound spelling.
+type OutputPositions = HashMap<String, HashMap<Vec<String>, incan_vocab::DesugarTarget>>;
+
 /// Why a reply produced no expansion: the provider's own refusal keeps its worker, a malformed reply retires it.
 enum ReplyFailure {
     /// A well-formed `Err` reply: the provider refused the node and the protocol is intact.
@@ -123,6 +133,10 @@ pub struct NativeDesugarerRuntime {
     responses: HashMap<String, Result<Expansion, VocabDesugarPassError>>,
     /// Module nodes collected by the same traversal that later rewrites them.
     pending: Vec<Pending>,
+    /// Deferred requests in traversal order within each expanded source span.
+    prepared: HashMap<ast::Span, VecDeque<PreparedNode>>,
+    /// Admitted output positions by provider manifest digest.
+    output_positions: HashMap<String, OutputPositions>,
     /// Collection visits source nodes without invoking providers or using placeholder output.
     collecting: bool,
     /// Unit identities explicitly admitted by the build's provider policy.
@@ -173,9 +187,15 @@ impl NativeDesugarerRuntime {
     /// Begin collecting a fresh module, leaving unrelated workers and pure responses retained.
     pub(super) fn begin_module(&mut self) {
         self.pending.clear();
+        self.prepared.clear();
         self.evidence.clear();
         self.responses.retain(|_, response| response.is_ok());
         self.collecting = true;
+    }
+
+    /// The number of collected nodes, used to retain the source subtrees that need the replay.
+    pub(super) fn pending_count(&self) -> usize {
+        self.pending.len()
     }
 
     /// Invoke each provider once for the module's uncached nodes, then make validated outputs available to rewriting.
@@ -214,6 +234,9 @@ impl NativeDesugarerRuntime {
         span: ast::Span,
         module: Option<&str>,
     ) -> Result<Option<Expansion>, VocabDesugarPassError> {
+        if !self.collecting {
+            return self.replay_node(block, span).map(Some);
+        }
         let provider = self.provider(loaves, block)?;
         let failure = |message| native_error(&provider, message);
         if !self.covered_by.contains_key(&provider.name) {
@@ -230,20 +253,39 @@ impl NativeDesugarerRuntime {
         }
         let request = surface::request(block, span, module.unwrap_or(""), provider.syntax_version).map_err(failure)?;
         let digest = request_digest(&provider.identity, &request, span);
-        if self.collecting {
-            self.pending.push(Pending {
-                provider,
-                request,
-                span,
-                digest,
-            });
-            return Ok(None);
+        self.prepared.entry(span).or_default().push_back(PreparedNode {
+            dependency: block.keyword_binding.dependency_key.clone(),
+            keyword: block.keyword.clone(),
+            digest: digest.clone(),
+        });
+        self.pending.push(Pending {
+            provider,
+            request,
+            span,
+            digest,
+        });
+        Ok(None)
+    }
+
+    /// Consume the response selected for this binding by the collection pass.
+    fn replay_node(
+        &mut self,
+        block: &ast::VocabBlockStmt,
+        span: ast::Span,
+    ) -> Result<Expansion, VocabDesugarPassError> {
+        let missing = || VocabDesugarPassError::Resolution {
+            keyword: block.keyword.clone(),
+            message: "module vocabulary request was not prepared".into(),
+        };
+        let request = self
+            .prepared
+            .get_mut(&span)
+            .and_then(VecDeque::pop_front)
+            .ok_or_else(missing)?;
+        if request.dependency != block.keyword_binding.dependency_key || request.keyword != block.keyword {
+            return Err(missing());
         }
-        self.responses
-            .get(&digest)
-            .cloned()
-            .unwrap_or_else(|| Err(failure("module vocabulary request was not prepared".into())))
-            .map(Some)
+        self.responses.get(&request.digest).cloned().ok_or_else(missing)?
     }
 
     /// Write the module's buffered evidence once and mirror it through Oven's trace destination.
@@ -277,24 +319,30 @@ impl NativeDesugarerRuntime {
         };
         let provider = first.provider.clone();
         let packet = json!({"requests": items.iter().map(|item| &item.request).collect::<Vec<_>>()});
-        let result = self.worker_reply(&provider, &packet);
-        let replies = result.and_then(|reply| {
-            reply
-                .get("responses")
-                .and_then(Value::as_array)
-                .filter(|values| values.len() == items.len())
-                .cloned()
-                .ok_or_else(|| "malformed response: batch reply count differs from its request".to_string())
+        let replies = self.worker_reply(&provider, packet).and_then(|mut reply| {
+            match reply.get_mut("responses").map(Value::take) {
+                Some(Value::Array(values)) if values.len() == items.len() => Ok(values),
+                _ => Err("malformed response: batch reply count differs from its request".into()),
+            }
         });
+        let mut replies = replies.map(Vec::into_iter);
         let mut malformed = replies.is_err();
-        for (index, item) in items.into_iter().enumerate() {
-            let reply = match &replies {
-                Ok(replies) => validate_reply(&item.provider, &replies[index], item.span, &item.digest),
-                Err(message) => Err(ReplyFailure::Malformed(native_error(&provider, message.clone()))),
+        for item in items {
+            let frame = replies.as_mut().ok().and_then(Iterator::next);
+            let reply = match &frame {
+                Some(frame) => validate_reply(&item.provider, frame, item.span, &item.digest),
+                None => {
+                    let message = replies
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .unwrap_or_else(|| "malformed response: missing batch item".into());
+                    Err(ReplyFailure::Malformed(native_error(&provider, message)))
+                }
             };
             malformed |= matches!(reply, Err(ReplyFailure::Malformed(_)));
-            if let (Ok(replies), Ok(_)) = (&replies, &reply) {
-                self.write_cached(&item.digest, &replies[index]);
+            if let (Some(frame), Ok(_)) = (frame, &reply) {
+                self.write_cached(&item.digest, &frame);
             }
             self.record(&provider, module, "computed");
             self.responses
@@ -308,7 +356,7 @@ impl NativeDesugarerRuntime {
     /// Retain the native worker through its owner, withdrawing and reaping it after any invocation failure.
     ///
     /// A worker that wrote a frame no request asked for is retired before the request, which a fresh worker serves.
-    fn worker_reply(&mut self, provider: &Provider, request: &Value) -> Result<Value, String> {
+    fn worker_reply(&mut self, provider: &Provider, request: Value) -> Result<Value, String> {
         if self
             .workers
             .get(&provider.identity)
@@ -355,18 +403,27 @@ impl NativeDesugarerRuntime {
             .desugarer_artifact
             .as_ref()
             .ok_or_else(|| refusal(format!("dependency `{key}` has no desugarer artifact")))?;
-        let executable = self.executable(entry, artifact).map_err(refusal)?;
-        let target = vocab
-            .dsl_surfaces
-            .iter()
-            .flat_map(|surface| &surface.declarations)
-            .find_map(|declaration| declaration_target(declaration, block))
+        let path = self.executable(entry, artifact).map_err(refusal)?.path.clone();
+        let digest = &entry.artifact.identity.digest;
+        let positions = if let Some(known) = self.output_positions.get(digest) {
+            known
+        } else {
+            let mut positions = OutputPositions::new();
+            for surface in &vocab.dsl_surfaces {
+                collect_output_positions(&surface.declarations, &mut positions);
+            }
+            self.output_positions.entry(digest.clone()).or_insert(positions)
+        };
+        let target = positions
+            .get(&block.keyword)
+            .and_then(|spellings| spellings.get(block.keyword_binding.compound_tokens.as_slice()))
+            .copied()
             .ok_or_else(|| refusal("native desugarer requires a registered output position".into()))?;
         Ok(Provider {
             name: vocab.package_name.clone(),
             identity: artifact.unit_identity.clone(),
             syntax_version: artifact.abi_version,
-            path: executable.path.clone(),
+            path,
             target,
         })
     }
@@ -410,14 +467,11 @@ impl NativeDesugarerRuntime {
 
     /// Atomically retain a validated pure response; optional persistence failure never changes compilation semantics.
     fn write_cached(&self, digest: &str, reply: &Value) {
-        if self.directory.as_os_str().is_empty() || fs::create_dir_all(&self.directory).is_err() {
-            return;
-        }
-        let staged = self.directory.join(format!("{digest}.{}.tmp", std::process::id()));
-        if let Ok(bytes) = serde_json::to_vec(reply)
-            && fs::write(&staged, bytes).is_ok()
+        if !self.directory.as_os_str().is_empty()
+            && let Ok(bytes) = serde_json::to_vec(reply)
         {
-            let _ = fs::rename(&staged, self.directory.join(format!("{digest}.json")));
+            let path = self.directory.join(format!("{digest}.json"));
+            let _ = crate::loaf_index::publish_private_record(&path, &bytes, "vocab-response");
         }
     }
 
@@ -501,18 +555,16 @@ fn verified_executable(root: &Path, relative_path: &str, sha256: &str) -> Result
     Ok(path)
 }
 
-/// Select the authored output position from the canonical declaration descriptors, including nested declarations.
-fn declaration_target(
-    declaration: &incan_vocab::DeclarationSurface,
-    block: &ast::VocabBlockStmt,
-) -> Option<incan_vocab::DesugarTarget> {
-    if declaration.keyword == block.keyword && declaration.compound_tokens == block.keyword_binding.compound_tokens {
-        return Some(declaration.desugars_to);
+/// Preserve the declaration roster's authored first match, including nested declaration surfaces.
+fn collect_output_positions(declarations: &[incan_vocab::DeclarationSurface], positions: &mut OutputPositions) {
+    for declaration in declarations {
+        positions
+            .entry(declaration.keyword.clone())
+            .or_default()
+            .entry(declaration.compound_tokens.clone())
+            .or_insert(declaration.desugars_to);
+        collect_output_positions(&declaration.declarations, positions);
     }
-    declaration
-        .declarations
-        .iter()
-        .find_map(|child| declaration_target(child, block))
 }
 
 /// Decode a response or provider error only after validating every supplied source range.
@@ -649,14 +701,13 @@ impl Worker {
     ///
     /// The batch carries its number and its reply must echo it, so a frame the worker wrote for no request is refused
     /// rather than read as this batch's reply.
-    fn invoke(&mut self, request: &Value) -> Result<Value, String> {
+    fn invoke(&mut self, mut request: Value) -> Result<Value, String> {
         let batch = self.next_batch;
         self.next_batch += 1;
-        let mut tagged = request.clone();
-        if let Value::Object(fields) = &mut tagged {
+        if let Value::Object(fields) = &mut request {
             fields.insert("batch".into(), Value::from(batch));
         }
-        let mut bytes = serde_json::to_vec(&tagged)
+        let mut bytes = serde_json::to_vec(&request)
             .map_err(|error| format!("cannot encode vocab desugar request batch {batch}: {error}"))?;
         bytes.push(b'\n');
         self.input
@@ -736,5 +787,81 @@ fn pump_output(pipe: impl Read, completed: SyncSender<Result<Value, PipeFailure>
         if completed.send(frame).is_err() || failed {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NativeDesugarerRuntime, Output, Pending, PreparedNode, Provider, ast, json};
+    use crate::loaf_index::LoafIndex;
+    use incan_vocab::{DesugarTarget, KeywordPlacement, KeywordSurfaceKind, LEGACY_VOCAB_SYNTAX_VERSION};
+
+    /// A replay consumes the admitted requests in their collection order, even when two nodes share a source span.
+    #[test]
+    fn replay_uses_the_prepared_node_and_its_validated_cached_reply() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let mut runtime = NativeDesugarerRuntime::new();
+        runtime.directory = root.path().to_owned();
+        runtime.begin_module();
+        let span = ast::Span::new(1, 8);
+        let provider = Provider {
+            name: "fixture".into(),
+            identity: "fixture-unit".into(),
+            syntax_version: LEGACY_VOCAB_SYNTAX_VERSION,
+            path: root.path().join("unused-worker"),
+            target: DesugarTarget::Expression,
+        };
+        let block = ast::VocabBlockStmt {
+            keyword: "query".into(),
+            keyword_binding: ast::VocabKeywordBinding {
+                dependency_key: "fixture".into(),
+                activation_namespace: "fixture.dsl".into(),
+                is_declaration_owned_clause: false,
+                surface_kind: KeywordSurfaceKind::BlockDeclaration,
+                compound_tokens: Vec::new(),
+                placement: KeywordPlacement::TopLevel,
+                clause_body_kind: None,
+            },
+            decorators: Vec::new(),
+            signature_head: None,
+            header_args: Vec::new(),
+            body: Vec::new(),
+            body_item_trailing_commas: Vec::new(),
+            not_checked: false,
+        };
+        for (digest, answer) in [("first", 7), ("second", 9)] {
+            runtime.write_cached(
+                digest,
+                &json!({
+                    "Ok": {
+                        "schema_version": LEGACY_VOCAB_SYNTAX_VERSION,
+                        "output": { "Expression": { "kind": { "Int": answer } } }
+                    }
+                }),
+            );
+            runtime.pending.push(Pending {
+                provider: provider.clone(),
+                request: json!({}),
+                span,
+                digest: digest.into(),
+            });
+            runtime.prepared.entry(span).or_default().push_back(PreparedNode {
+                dependency: block.keyword_binding.dependency_key.clone(),
+                keyword: block.keyword.clone(),
+                digest: digest.into(),
+            });
+        }
+        assert!(runtime.finish_module("main.incn"));
+        for expected in ["7", "9"] {
+            let expansion = runtime
+                .desugar_node(&LoafIndex::default(), &block, span, None)?
+                .ok_or("prepared cached node produced no expansion")?;
+            let Output::Expression(expression) = expansion.output else {
+                return Err("prepared response lost its expression position".into());
+            };
+            assert!(matches!(expression.node, ast::Expr::Literal(ast::Literal::Int(value)) if value.repr == expected));
+        }
+        assert!(runtime.desugar_node(&LoafIndex::default(), &block, span, None).is_err());
+        Ok(())
     }
 }

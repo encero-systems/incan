@@ -149,24 +149,7 @@ const OVEN_OPERATIONS: &str = concat!(
 fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let directory = directory.path();
-    let source = directory.join("src/lib.incn");
-    std::fs::create_dir(directory.join("src"))?;
-    std::fs::write(
-        directory.join("loaf.toml"),
-        concat!(
-            "[project]\nname = \"stored_probe\"\nversion = \"0.1.0\"\n",
-            "[dependencies]\ncallback_provider = { path = \"callback-provider\" }\n",
-        ),
-    )?;
-    let provider = directory.join("callback-provider");
-    std::fs::create_dir_all(provider.join("src"))?;
-    std::fs::write(
-        provider.join("loaf.toml"),
-        "[project]\nname = \"callback_provider\"\nversion = \"0.1.0\"\n",
-    )?;
-    std::fs::write(provider.join("src/lib.incn"), stored_source::CALLBACK_PROVIDER)?;
-    std::fs::write(&source, format!("{}{OVEN_OPERATIONS}", stored_source::SOURCE))?;
-    std::fs::write(directory.join("src/path_probe.incn"), stored_source::PATH_PROBE)?;
+    let source = write_stored_operations_fixture(directory)?;
     let description = crate::adapter::tests::describe_native_fixture(&source, "release")?;
     let bakery = match std::env::var_os("INCAN_BAKERY") {
         Some(configured) => std::path::PathBuf::from(configured),
@@ -177,6 +160,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
         &description,
         &directory.join("libstored_probe.rlib"),
         &bakery,
+        &["src/lib.incn", "src/path_probe.incn"],
     )?;
     verify_body_externals(&native, "rejects_registry", &["incan_std_primitives::strings::str_eq"])?;
     verify_body_externals(&native, "join_retained_field", &["incan_native_runtime::join_text"])?;
@@ -251,58 +235,82 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
             "incan_native_runtime::frozen_dict_str_get",
         ],
     )?;
-    verify_model_clone(&native, "list_indexed_fields")?;
-    verify_model_clone(&native, "optional_path_argument")?;
-    verify_body_externals(&native, "retain_workspace", &["core::clone::Clone::clone"])?;
+    verify_oven_collection_declarations(&native)
+}
+
+/// Write the one consumer and its callback provider for the stored operation probe.
+fn write_stored_operations_fixture(directory: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let source = directory.join("src/lib.incn");
+    std::fs::create_dir(directory.join("src"))?;
+    std::fs::write(
+        directory.join("loaf.toml"),
+        concat!(
+            "[project]\nname = \"stored_probe\"\nversion = \"0.1.0\"\n",
+            "[dependencies]\ncallback_provider = { path = \"callback-provider\" }\n",
+        ),
+    )?;
+    let provider = directory.join("callback-provider");
+    std::fs::create_dir_all(provider.join("src"))?;
+    std::fs::write(
+        provider.join("loaf.toml"),
+        "[project]\nname = \"callback_provider\"\nversion = \"0.1.0\"\n",
+    )?;
+    std::fs::write(provider.join("src/lib.incn"), stored_source::CALLBACK_PROVIDER)?;
+    std::fs::write(&source, format!("{}{OVEN_OPERATIONS}", stored_source::SOURCE))?;
+    std::fs::write(directory.join("src/path_probe.incn"), stored_source::PATH_PROBE)?;
+    Ok(source)
+}
+
+/// Check the collection and cloning calls used by the Oven operations in the fixture.
+fn verify_oven_collection_declarations(native: &CheckedNativeCompilation) -> Result<(), Box<dyn std::error::Error>> {
+    verify_model_clone(native, "list_indexed_fields")?;
+    verify_model_clone(native, "optional_path_argument")?;
+    verify_body_externals(native, "retain_workspace", &["core::clone::Clone::clone"])?;
     verify_body_externals(
-        &native,
+        native,
         "retained_json_objects",
         &["incan_std_primitives::collections::dict_get_with_key_text"],
     )?;
     verify_body_externals(
-        &native,
+        native,
         "measured_dictionary_entry",
         &["incan_native_runtime::length_list", "incan_native_runtime::get_list"],
     )?;
     verify_body_externals(
-        &native,
+        native,
         "nested_length",
         &["incan_native_runtime::get_list", "incan_native_runtime::length_list"],
     )?;
     verify_body_externals(
-        &native,
+        native,
         "checks_stage_membership",
         &[
             "core::convert::AsRef::as_ref",
             "incan_std_primitives::collections::list_contains",
         ],
     )?;
-    verify_body_externals(&native, "remember_child", &["incan_native_runtime::append_list"])?;
-    verify_body_externals(&native, "remembered_labels", &["incan_native_runtime::length_list"])?;
-    verify_body_externals(&native, "remembered_slice", &["incan_native_runtime::slice_list_view"])?;
-    verify_body_externals(&native, "default_label_queue", &[])?;
-    verify_body_externals(&native, "combine_labels_from_cells", &[])?;
-    verify_body_externals(&native, "display_carrier", &["incan_native_runtime::format_carrier"])?;
-    verify_body_externals(&native, "display_path_text", &["incan_native_runtime::clone_text"])?;
+    verify_body_externals(native, "remember_child", &["incan_native_runtime::append_list"])?;
+    verify_body_externals(native, "remembered_labels", &["incan_native_runtime::length_list"])?;
+    verify_body_externals(native, "remembered_slice", &["incan_native_runtime::slice_list_view"])?;
+    verify_body_externals(native, "default_label_queue", &[])?;
+    verify_body_externals(native, "combine_labels_from_cells", &[])?;
+    verify_body_externals(native, "display_carrier", &["incan_native_runtime::format_carrier"])?;
+    verify_body_externals(native, "display_path_text", &["incan_native_runtime::clone_text"])?;
     verify_body_externals(
-        &native,
+        native,
         "replace_frozen_text",
         &[
             "incan_native_runtime::format_frozen",
             "incan_native_runtime::replace_text",
         ],
     )?;
-    verify_body_externals(&native, "square_root", &["std::primitive::f64::sqrt"])?;
+    verify_body_externals(native, "square_root", &["std::primitive::f64::sqrt"])?;
     verify_body_externals(
-        &native,
+        native,
         "selected_function_default",
         &["incan_native_runtime::empty_dict"],
     )?;
-    verify_body_externals(
-        &native,
-        "selected_method_default",
-        &["incan_native_runtime::empty_list"],
-    )
+    verify_body_externals(native, "selected_method_default", &["incan_native_runtime::empty_list"])
 }
 
 /// Compare frozen conversions, observations and length reads with their checked native declarations.
@@ -462,6 +470,44 @@ fn verify_optional_callable(native: &CheckedNativeCompilation) -> Result<(), Box
     Ok(())
 }
 
+/// The checked operation probes and the first authored callback each one selects.
+const STORED_OPERATIONS: &[(&str, &str)] = &[
+    ("walk_model", "begin_model"),
+    ("restore_model", "begin_model"),
+    ("walk_sequence", "begin_sequence"),
+    ("restore_sequence", "begin_sequence"),
+    ("walk_optional", "some"),
+    ("restore_optional", "some"),
+    ("walk_tuple", "begin_sequence"),
+    ("restore_tuple", "begin_sequence"),
+    ("walk_set", "begin_sequence"),
+    ("restore_set", "begin_sequence"),
+    ("walk_dictionary", "begin_dict"),
+    ("restore_dictionary", "begin_dict"),
+    ("walk_enum", "begin_variant"),
+    ("restore_enum", "begin_variant"),
+    ("walk_result", "begin_variant"),
+    ("restore_result", "begin_variant"),
+    ("walk_union", "member"),
+    ("restore_union", "member"),
+    ("walk_newtype", "integer"),
+    ("restore_newtype", "integer"),
+    ("walk_scalar", "bool"),
+    ("restore_scalar", "bool"),
+    ("walk_decimal", "decimal"),
+    ("restore_decimal", "decimal"),
+    ("walk_frozen", "begin_sequence"),
+    ("walk_frozen_set", "begin_sequence"),
+    ("walk_frozen_dict", "begin_dict"),
+    ("walk_text", "str"),
+    ("restore_text", "str"),
+    ("walk_bytes", "bytes"),
+    ("restore_bytes", "bytes"),
+    ("walk_frozen_text", "str"),
+    ("walk_frozen_bytes", "bytes"),
+    ("report_shape", ""),
+];
+
 /// Resolve each probe through its authored entry or its selected generic specialization.
 fn verify_stored_operations(native: &CheckedNativeCompilation) -> Result<(), Box<dyn std::error::Error>> {
     let (plan, headers, _) = native.declarations();
@@ -469,42 +515,7 @@ fn verify_stored_operations(native: &CheckedNativeCompilation) -> Result<(), Box
         DeclarationInputs::from_parts(plan, CallableDeclarations::Headers(headers), &native.roster().indexes);
     let mut selected_calls = Vec::new();
     let mut anchors = Vec::new();
-    for (name, first_callback) in [
-        ("walk_model", "begin_model"),
-        ("restore_model", "begin_model"),
-        ("walk_sequence", "begin_sequence"),
-        ("restore_sequence", "begin_sequence"),
-        ("walk_optional", "some"),
-        ("restore_optional", "some"),
-        ("walk_tuple", "begin_sequence"),
-        ("restore_tuple", "begin_sequence"),
-        ("walk_set", "begin_sequence"),
-        ("restore_set", "begin_sequence"),
-        ("walk_dictionary", "begin_dict"),
-        ("restore_dictionary", "begin_dict"),
-        ("walk_enum", "begin_variant"),
-        ("restore_enum", "begin_variant"),
-        ("walk_result", "begin_variant"),
-        ("restore_result", "begin_variant"),
-        ("walk_union", "member"),
-        ("restore_union", "member"),
-        ("walk_newtype", "integer"),
-        ("restore_newtype", "integer"),
-        ("walk_scalar", "bool"),
-        ("restore_scalar", "bool"),
-        ("walk_decimal", "decimal"),
-        ("restore_decimal", "decimal"),
-        ("walk_frozen", "begin_sequence"),
-        ("walk_frozen_set", "begin_sequence"),
-        ("walk_frozen_dict", "begin_dict"),
-        ("walk_text", "str"),
-        ("restore_text", "str"),
-        ("walk_bytes", "bytes"),
-        ("restore_bytes", "bytes"),
-        ("walk_frozen_text", "str"),
-        ("walk_frozen_bytes", "bytes"),
-        ("report_shape", ""),
-    ] {
+    for &(name, first_callback) in STORED_OPERATIONS {
         let root = headers
             .iter()
             .position(|header| header.name.ends_with(name))

@@ -119,9 +119,27 @@ pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
     };
     let installed = Path::new(installed);
     let output = Path::new(output);
-    if output.exists() {
-        return Err(format!("compiler-record export already exists: {}", output.display()).into());
+    match output.symlink_metadata() {
+        Ok(_) => return Err(format!("compiler-record export already exists: {}", output.display()).into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".compiler-records-")
+        .tempdir_in(parent)?;
+    build_export(installed, staging.path(), typed)?;
+    publish_export(staging.path(), output)?;
+    let _ = staging.keep();
+    Ok(())
+}
+
+/// Build all selected objects and their index inside the unpublished export directory.
+fn build_export(installed: &Path, output: &Path, typed: bool) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(output.join("objects"))?;
     let mut manifests = manifest_paths(installed)?;
     manifests.sort();
@@ -172,6 +190,71 @@ pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
         fs::write(output.join("index.json"), serde_json::to_vec(&index)?)?;
     }
     Ok(())
+}
+
+/// Publish the completed tree without replacing a destination another invocation has claimed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish_export(staged: &Path, output: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let from = CString::new(staged.as_os_str().as_bytes())?;
+    let to = CString::new(output.as_os_str().as_bytes())?;
+    // Both paths are live C strings. The exclusive flag makes an existing destination a refusal.
+    #[cfg(target_os = "macos")]
+    let status = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let status = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Windows refuses replacement of an existing directory when renaming a directory.
+#[cfg(target_os = "windows")]
+fn publish_export(staged: &Path, output: &Path) -> io::Result<()> {
+    fs::rename(staged, output)
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::{export, fs, publish_export};
+
+    /// A failed export leaves the requested destination free for a retry and preserves any competing directory.
+    #[test]
+    fn compiler_record_export_is_retryable_and_exclusive() -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let installed = parent.path().join("installed");
+        let output = parent.path().join("export");
+        fs::create_dir(&installed)?;
+        let malformed = installed.join("malformed.incnlib");
+        fs::write(&malformed, b"not a library manifest")?;
+        let arguments = [
+            installed.to_string_lossy().into_owned(),
+            output.to_string_lossy().into_owned(),
+        ];
+        assert!(export(&arguments).is_err());
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(parent.path())?.count(), 1);
+        fs::remove_file(malformed)?;
+        export(&arguments)?;
+        assert!(output.join("index.json").is_file());
+        let staged = parent.path().join("staged");
+        let competitor = parent.path().join("competitor");
+        fs::create_dir(&staged)?;
+        fs::create_dir(&competitor)?;
+        assert!(publish_export(&staged, &competitor).is_err());
+        assert!(staged.is_dir() && competitor.is_dir());
+        Ok(())
+    }
 }
 
 /// Inventory ordinary manifest files without following directory symlinks or accepting another artifact suffix.

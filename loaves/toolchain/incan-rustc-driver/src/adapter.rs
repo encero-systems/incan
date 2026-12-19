@@ -29,6 +29,7 @@ mod compilation_session;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
+mod incremental_sessions;
 mod late_adoptions;
 mod late_clone_groups;
 mod late_closure;
@@ -333,72 +334,13 @@ fn native_incremental(
     args.push("-C".into());
     args.push(format!("metadata={}", metadata.trim_start_matches("sha256:")));
     if let Some(held) = &mut private {
-        let incremental = incremental_session(parent, crate_name, compiler, linked)?;
+        let incremental = held.incremental_session(parent, crate_name, compiler, linked)?;
         args.push("-C".into());
         args.push(format!("incremental={}", incremental.display()));
         held.session = Some(incremental);
         held.redirect(args);
     }
     Ok(private)
-}
-
-/// The incremental session directory of a program: named by its crate, its compiler and the crates it links, each by
-/// its name, physical path and file generation.
-///
-/// rustc cannot load a session that names a crate whose identity changed since: a Rust facet built under another
-/// `-C metadata` (as when `INCAN_RUST_INCREMENTAL` changes) or an edited Incan library has another `StableCrateId`, and
-/// marking the earlier session's nodes green stops rustc ("uninterned StableCrateId"). A changed linked crate
-/// therefore starts a new session. A compilation that holds the program's private output removes the sessions named
-/// for other crates, except one a compilation is still working in.
-fn incremental_session(
-    parent: &Path,
-    crate_name: &str,
-    compiler: &str,
-    linked: &[(String, PathBuf)],
-) -> Result<PathBuf, DriverError> {
-    let mut crates = linked
-        .iter()
-        .map(|(name, path)| {
-            let physical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            let generation = crate::native_search::file_identity(&physical).unwrap_or_default();
-            format!("{name}\t{}\t{generation}", physical.display())
-        })
-        .collect::<Vec<_>>();
-    crates.sort();
-    let digest = incan_semantics_core::semantic_digest::semantic_digest(&crates)
-        .map_err(|error| DriverError::Invocation(format!("cannot fingerprint linked crates: {error}")))?;
-    let prefix = format!(".{crate_name}.{compiler}.");
-    let name = format!(
-        "{prefix}{}.rustc-incremental",
-        &digest.trim_start_matches("sha256:")[..16]
-    );
-    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
-        let other = entry.file_name().to_string_lossy().into_owned();
-        let earlier = other != name && other.starts_with(&prefix) && other.ends_with(".rustc-incremental");
-        if earlier && !working(&entry.path()) {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-    let session = parent.join(name);
-    std::fs::create_dir_all(&session)
-        .map_err(|error| DriverError::Invocation(format!("cannot create private incremental directory: {error}")))?;
-    Ok(session)
-}
-
-/// Whether a compilation is working in an incremental session directory: rustc keeps each crate's sessions in a
-/// directory of their own and names the one it works in `s-...-working` until it finishes.
-fn working(session: &Path) -> bool {
-    std::fs::read_dir(session)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|crate_sessions| {
-            std::fs::read_dir(crate_sessions.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|entry| entry.file_name().to_string_lossy().ends_with("-working"))
-        })
 }
 
 /// The private output of a program compiled with native incremental reuse, named by its crate and compiler alone.

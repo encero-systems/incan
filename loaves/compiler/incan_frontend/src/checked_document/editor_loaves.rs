@@ -1,7 +1,8 @@
 //! The editor's Loaf index, built from a program's Loaf index: each Loaf's public modules with the declarations an
 //! import of them can name and the hover markdown of each, and the flat exports of its root.
 
-use std::collections::BTreeMap;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap};
 
 use incan_syntax::editor_loaves::{EDITOR_LOAVES_SCHEMA, EditorLoaf, EditorLoaves, LoafMember, LoafModule, MemberKind};
 use sha2::{Digest, Sha256};
@@ -12,8 +13,8 @@ use super::api_markdown::{
     checked_api_markdown,
 };
 use crate::api_metadata::{
-    ApiDeclaration, CheckedApiMetadataPackage, checked_api_declaration_is_public_namespace_member,
-    checked_api_modules_for_public_namespace, checked_api_public_module_paths,
+    ApiDeclaration, CheckedApiMetadataPackage, CheckedApiPublicNamespace,
+    checked_api_declaration_is_public_namespace_member, checked_api_public_namespaces,
 };
 use crate::library_manifest::LibraryManifest;
 use crate::library_manifest::compiler_records::RecordFamily;
@@ -121,65 +122,104 @@ fn editor_loaf(entry: &LoafEntry) -> EditorLoaf {
 
 /// Every public module of a checked API, by path, with its members.
 fn public_modules(api: &CheckedApiMetadataPackage, binding_root: &[String]) -> Vec<LoafModule> {
-    let mut paths = checked_api_public_module_paths(api);
-    paths.sort();
-    paths.dedup();
-    paths
+    let namespaces = checked_api_public_namespaces(api);
+    let mut selected = namespaces
+        .iter()
+        .filter(|namespace| !namespace.path.is_empty())
+        .collect::<Vec<_>>();
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    selected.sort_by(|left, right| left.path.cmp(&right.path));
+    selected.dedup_by(|left, right| left.path == right.path);
+    let declarations = editor_declarations(api);
+    selected
         .into_iter()
-        .filter(|path| !path.is_empty())
-        .map(|path| LoafModule {
-            members: members(api, binding_root, &path),
-            path,
+        .map(|namespace| LoafModule {
+            members: members(&declarations, binding_root, namespace),
+            path: namespace.path.clone(),
         })
         .collect()
 }
 
-/// The public declarations an import of one module can name, by name. A name more than one source module declares
-/// is offered as ambiguous, naming those modules; its hover is the first declaration's.
-fn members(api: &CheckedApiMetadataPackage, binding_root: &[String], path: &[String]) -> Vec<LoafMember> {
-    let module = binding_root.iter().chain(path).cloned().collect::<Vec<_>>();
-    let mut declarations: BTreeMap<String, Vec<(Vec<String>, MemberKind, String)>> = BTreeMap::new();
-    for source_module in checked_api_modules_for_public_namespace(api, path) {
-        for declaration in &source_module.declarations {
+/// One checked declaration's display facts, shared by every namespace that imports it.
+struct EditorDeclaration<'a> {
+    declaration: &'a ApiDeclaration,
+    source_order: usize,
+    kind: MemberKind,
+    markdown: OnceCell<String>,
+}
+
+type EditorDeclarations<'a> = HashMap<&'a [String], HashMap<&'a str, EditorDeclaration<'a>>>;
+
+/// Index the first displayable declaration for each name in its source module, preserving overload display order.
+fn editor_declarations(api: &CheckedApiMetadataPackage) -> EditorDeclarations<'_> {
+    let mut declarations = EditorDeclarations::new();
+    for (source_order, module) in api.modules.iter().enumerate() {
+        let names = declarations.entry(module.module_path.as_slice()).or_default();
+        for declaration in &module.declarations {
             if !checked_api_declaration_is_public_namespace_member(declaration) {
                 continue;
             }
-            let Some((name, kind)) = declaration_member(declaration) else {
-                continue;
-            };
-            declarations.entry(name.to_string()).or_default().push((
-                source_module.module_path.clone(),
-                kind,
-                declaration_markdown(declaration),
-            ));
+            if let Some((name, kind)) = declaration_member(declaration) {
+                names.entry(name).or_insert_with(|| EditorDeclaration {
+                    declaration,
+                    source_order,
+                    kind,
+                    markdown: OnceCell::new(),
+                });
+            }
+        }
+    }
+    declarations
+}
+
+/// The public declarations an import of one module can name, by name. A name more than one source module declares
+/// is offered as ambiguous, naming those modules; its hover is the first declaration's.
+fn members(
+    index: &EditorDeclarations<'_>,
+    binding_root: &[String],
+    namespace: &CheckedApiPublicNamespace,
+) -> Vec<LoafMember> {
+    let module = binding_root.iter().chain(&namespace.path).cloned().collect::<Vec<_>>();
+    let mut declarations = BTreeMap::<&str, BTreeMap<&[String], &EditorDeclaration<'_>>>::new();
+    for member in &namespace.members {
+        let Some((name, path)) = member.source_path.split_last() else {
+            continue;
+        };
+        if let Some(declaration) = index.get(path).and_then(|names| names.get(name.as_str())) {
+            declarations.entry(&member.name).or_default().insert(path, declaration);
         }
     }
     declarations
         .into_iter()
-        .map(|(name, mut candidates)| {
-            let markdown = candidates.first().map(|candidate| candidate.2.clone());
-            candidates.sort_by(|left, right| left.0.cmp(&right.0));
-            candidates.dedup_by(|left, right| left.0 == right.0);
-            let (kind, detail) = match candidates.as_slice() {
-                [only] => (only.1, format!("public declaration of {}", module_display(&module))),
-                _ => (
+        .filter_map(|(name, candidates)| {
+            let first = candidates.values().min_by_key(|candidate| candidate.source_order)?;
+            let markdown = first
+                .markdown
+                .get_or_init(|| declaration_markdown(first.declaration))
+                .clone();
+            let (kind, detail) = if candidates.len() == 1 {
+                (first.kind, format!("public declaration of {}", module_display(&module)))
+            } else {
+                (
                     MemberKind::Reference,
                     format!(
                         "ambiguous public name; qualify one of: {}",
                         candidates
-                            .iter()
-                            .map(|(path, _, _)| path.join("."))
+                            .keys()
+                            .map(|path| path.join("."))
                             .collect::<Vec<_>>()
                             .join(", ")
                     ),
-                ),
+                )
             };
-            LoafMember {
-                name,
+            Some(LoafMember {
+                name: name.to_owned(),
                 kind,
                 detail,
-                markdown,
-            }
+                markdown: Some(markdown),
+            })
         })
         .collect()
 }

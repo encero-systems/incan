@@ -14,7 +14,7 @@ use internal_models_native::records::{ReadScope, StoreRecordSource};
 use internal_models_native::{PREPARED_FAMILY, WORK_FAMILY, envelope_key};
 use sha2::{Digest, Sha256};
 
-use crate::json_text::{Field, object, parse_document};
+use crate::json_text::{Field, object, parse_document, required_text};
 
 pub const SNAPSHOT_FORMAT_PROFILE: &str = "incan.compiler-records/1";
 pub const STORE_VIEW_SCHEMA: &str = "incan.store-view/1";
@@ -547,17 +547,6 @@ fn decode_snapshot_handle(source: &str) -> Result<SnapshotHandle, String> {
         lease: required_text(&document, "lease")?,
         format_profile: required_text(&document, "format_profile")?,
     })
-}
-
-/// Read one required string field without accepting another JSON kind.
-fn required_text(document: &serde_json::Value, name: &str) -> Result<String, String> {
-    match document.get(name) {
-        Some(value) => value
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| format!("`{name}` must be text")),
-        None => Err(format!("missing `{name}`")),
-    }
 }
 
 /// Read one required array containing only strings.

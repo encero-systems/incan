@@ -11,6 +11,15 @@ fn a_consumer_reads_one_public_namespace_record_alone() -> Result<(), Box<dyn st
     let set = installed_library(root.path(), &manifest)?;
     let dir = root.path().join("debug");
     read_summary(&set, &dir, "prices")?.ok_or("the Loaf is installed")?;
+    let outer = super::thread_selection::select(super::RecordSet::new(root.path().to_owned(), set.entries.clone()));
+    let frame = std::sync::Arc::downgrade(&outer.0);
+    {
+        let inner = super::thread_selection::select(super::RecordSet::new(root.path().join("inner"), Vec::new()));
+        assert!(super::thread_selection::selected().is_some_and(|set| std::sync::Arc::ptr_eq(&inner.0, &set)));
+    }
+    assert!(super::thread_selection::selected().is_some_and(|set| std::sync::Arc::ptr_eq(&outer.0, &set)));
+    drop(outer);
+    assert!(frame.upgrade().is_none());
     let admitted = set.reads();
     let (namespaces, _) = read_declaration_in(&set, &dir, "prices", "public-namespace", "money")?
         .ok_or("the namespace record is installed")?;

@@ -20,24 +20,19 @@ pub(crate) struct ReflectedDocstring {
 impl LoafIndex {
     /// Open only the documentation fact named by a checked declaration's anchor.
     pub(crate) fn reflected_docstring(&self, key: &str, anchor: &str) -> Result<ReflectedDocstring, LoafIndexError> {
-        let Some(entry) = self.demand(key)? else {
+        let Some(indexed) = self.entries.get(key) else {
             return Ok(ReflectedDocstring { doc: None, read: None });
         };
-        let artifact = &entry.artifact;
-        let standard = matches!(entry.namespace, LoafNamespace::Standard { .. });
+        let standard = matches!(indexed.namespace, LoafNamespace::Standard { .. });
         let sections = if standard && compiler_record_set::configured() {
-            compiler_record_set::installed_docstring(&artifact.dir, &artifact.name, anchor)?
+            let _ = indexed.summary()?;
+            compiler_record_set::installed_docstring(&indexed.dir, &indexed.name, anchor)?
         } else {
-            let digest = artifact
-                .identity
-                .digest
-                .strip_prefix("sha256:")
-                .unwrap_or(&artifact.identity.digest);
-            compiler_record_set::published_docstring(&artifact.manifest_path(), &artifact.name, digest, anchor)?
+            indexed.path_docstring(anchor)?
         };
         // The installed compiler generation already binds its own immutable standard records.
         let read = (!standard).then(|| SignatureDocumentationRead {
-            provider: entry.key.clone(),
+            provider: indexed.key.clone(),
             anchor: anchor.to_owned(),
             revision: documentation_revision(sections.as_deref()),
         });
@@ -46,7 +41,9 @@ impl LoafIndex {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|error| LoafIndexError::Unreadable {
-                path: artifact.manifest_path(),
+                path: indexed
+                    .dir
+                    .join(format!("{}.{LIBRARY_MANIFEST_EXTENSION}", artifact_stem(&indexed.name))),
                 reason: format!("invalid checked docstring sections: {error}"),
             })?;
         Ok(ReflectedDocstring { doc, read })

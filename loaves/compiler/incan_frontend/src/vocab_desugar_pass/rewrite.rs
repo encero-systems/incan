@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::ast;
 use crate::diagnostics::CompileError;
 use crate::loaf_index::LoafIndex;
@@ -10,8 +12,8 @@ use super::{NativeDesugarerRuntime, VocabDesugarPassError};
 /// Rewrite all raw vocab blocks in a parsed program before typechecking, so downstream phases operate only on
 /// ordinary compiler declarations, statements, and expressions.
 ///
-/// The module is rewritten in place, in at most two passes of the same traversal, so declaration, expression and
-/// statement ownership cannot drift:
+/// The module is rewritten in place. The traversal records the subtrees that need native worker output and
+/// revisits those subtrees after the provider replies:
 /// 1. rewrite every node that needs no provider reply, keeping each provider node and collecting its request;
 /// 2. invoke each provider once for the collected requests;
 /// 3. when a node was kept, rewrite the kept nodes from the validated replies;
@@ -54,6 +56,8 @@ fn rewrite_vocab_blocks(
         runtime,
         errors: Vec::new(),
         helper_imports: Vec::new(),
+        deferred_subtrees: HashSet::new(),
+        replaying: false,
     };
     rewrite.declaration_list(&mut program.declarations);
     if rewrite
@@ -61,6 +65,7 @@ fn rewrite_vocab_blocks(
         .as_deref_mut()
         .is_some_and(|runtime| runtime.finish_module(module_path.unwrap_or("")))
     {
+        rewrite.replaying = true;
         rewrite.declaration_list(&mut program.declarations);
     }
     if let Some(runtime) = rewrite.runtime.as_deref_mut() {
@@ -86,14 +91,47 @@ struct Rewrite<'a> {
     errors: Vec<CompileError>,
     /// Hidden bindings for the validated helpers actually used in expansions.
     helper_imports: Vec<ast::Spanned<ast::Declaration>>,
+    /// Expanded spans of authored subtrees that held at least one prepared node.
+    deferred_subtrees: HashSet<ast::Span>,
+    /// Replay skips subtrees whose collection had no deferred nodes.
+    replaying: bool,
 }
 
 impl Rewrite<'_> {
+    /// Observe the collection count before rewriting a source subtree.
+    fn pending_count(&self) -> Option<usize> {
+        (!self.replaying)
+            .then(|| self.runtime.as_deref().map(NativeDesugarerRuntime::pending_count))
+            .flatten()
+    }
+
+    /// Remember a subtree only if its collection prepared a new request.
+    fn retain_deferred_subtree(&mut self, span: ast::Span, before: Option<usize>) {
+        if let Some(before) = before
+            && self
+                .runtime
+                .as_deref()
+                .is_some_and(|runtime| runtime.pending_count() > before)
+        {
+            self.deferred_subtrees.insert(span);
+        }
+    }
+
+    /// Skip already rewritten subtrees, preserving authored order among the remaining expansions.
+    fn visits(&self, span: ast::Span) -> bool {
+        !self.replaying || self.deferred_subtrees.contains(&span)
+    }
+
     /// Rewrite one declaration list, replacing top-level vocabulary declarations with ordinary lowered declarations.
     fn declaration_list(&mut self, declarations: &mut Vec<ast::Spanned<ast::Declaration>>) {
         let mut rewritten = Vec::new();
         for declaration in std::mem::take(declarations) {
             let span = declaration.span;
+            if !self.visits(span) {
+                rewritten.push(declaration);
+                continue;
+            }
+            let before = self.pending_count();
             let leading_blank_lines = declaration.leading_blank_lines;
             let required_features = declaration.required_features.clone();
             match declaration.node {
@@ -101,6 +139,7 @@ impl Rewrite<'_> {
                     let mut lowered = match self.vocab_declaration(&block, span) {
                         Ok(Some(declarations)) => declarations,
                         Ok(None) => {
+                            self.retain_deferred_subtree(span, before);
                             block.not_checked |= self.runtime.is_none();
                             rewritten.push(ast::Spanned {
                                 node: ast::Declaration::VocabBlock(block),
@@ -141,6 +180,7 @@ impl Rewrite<'_> {
                     });
                 }
             }
+            self.retain_deferred_subtree(span, before);
         }
         *declarations = rewritten;
     }
@@ -178,6 +218,9 @@ impl Rewrite<'_> {
 
     /// Ask the admitted runtime for one node's output, or keep that node when requests are deferred or disabled.
     fn desugar(&mut self, block: &ast::VocabBlockStmt, span: ast::Span) -> Result<Option<Output>, CompileError> {
+        if self.replaying && block.not_checked {
+            return Ok(None);
+        }
         let Some(runtime) = self.runtime.as_deref_mut() else {
             return Ok(None);
         };
@@ -283,6 +326,11 @@ impl Rewrite<'_> {
         let mut rewritten = Vec::new();
         for statement in statements.drain(..) {
             let span = statement.span;
+            if !self.visits(span) {
+                rewritten.push(statement);
+                continue;
+            }
+            let before = self.pending_count();
             match statement.node {
                 // Without a lowering hook, preserve RFC 081's existing owned-fragment path, including ordinary checking
                 // of expression holes and the explicit emission refusal. A registered hook receives the structured
@@ -300,6 +348,7 @@ impl Rewrite<'_> {
                     rewritten.push(ast::Spanned::new(statement, span));
                 }
             }
+            self.retain_deferred_subtree(span, before);
         }
         *statements = rewritten;
     }
@@ -416,8 +465,18 @@ impl Rewrite<'_> {
         }
     }
 
-    /// Recursively rewrite raw vocab expression declarations nested inside ordinary expressions.
+    /// Track whether an expression encloses a prepared node before visiting it on replay.
     fn expr(&mut self, expr: &mut ast::Spanned<ast::Expr>) {
+        let span = expr.span;
+        if self.visits(span) {
+            let before = self.pending_count();
+            self.rewrite_expr(expr);
+            self.retain_deferred_subtree(span, before);
+        }
+    }
+
+    /// Recursively rewrite raw vocab expression declarations nested inside ordinary expressions.
+    fn rewrite_expr(&mut self, expr: &mut ast::Spanned<ast::Expr>) {
         if matches!(expr.node, ast::Expr::VocabBlock(_)) && !self.vocab_expr(expr) {
             return;
         }

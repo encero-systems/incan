@@ -246,7 +246,18 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
         &[],
         Some(&witness),
     )?);
-    let mut selected = select(record.clone())?;
+    check_reopened_call_reads(&owner.identity, &source, &read.reader, record, &reads)
+}
+
+/// Check owner-only call reads across a current retry and an independently reopened caller.
+fn check_reopened_call_reads(
+    owner: &str,
+    source: &str,
+    reader: &str,
+    record: GraphBodyRecord,
+    reads: &[crate::body_ir::SettledCallRead],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut selected = super::GraphBodyRecords::new(vec![record.clone()])?;
     let mut retry = super::GraphBodyRecords::default();
     retry.retain_current(vec![crate::checker_records::CompletedGraphBody {
         record: record.clone(),
@@ -254,39 +265,21 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
     }]);
     assert!(
         retry
-            .current_method_reads(&owner.identity)
+            .current_method_reads(owner)
             .ok_or("missing current owner")?
             .is_empty()
     );
-    assert!(
-        retry
-            .get(&owner.identity)?
-            .ok_or("missing current provider")?
-            .body_ir
-            .is_some()
-    );
-    assert_eq!(retry.selected_call_reads(&source)?, reads);
-    assert!(
-        selected
-            .get(&owner.identity)?
-            .ok_or("missing current frame")?
-            .body_ir
-            .is_some()
-    );
-    assert_eq!(selected.selected_call_reads(&source)?, reads);
+    assert!(retry.get(owner)?.ok_or("missing current provider")?.body_ir.is_some());
+    assert_eq!(retry.selected_call_reads(source)?, reads);
+    assert!(selected.get(owner)?.ok_or("missing current frame")?.body_ir.is_some());
+    assert_eq!(selected.selected_call_reads(source)?, reads);
     selected.reopen_callers(
-        [(source.clone(), [read.reader.clone()].into_iter().collect())]
+        [(source.to_owned(), [reader.to_owned()].into_iter().collect())]
             .into_iter()
             .collect(),
     )?;
-    assert!(
-        selected
-            .get(&owner.identity)?
-            .ok_or("missing checked pair")?
-            .body_ir
-            .is_none()
-    );
-    assert!(selected.selected_call_reads(&source)?.is_empty());
+    assert!(selected.get(owner)?.ok_or("missing checked pair")?.body_ir.is_none());
+    assert!(selected.selected_call_reads(source)?.is_empty());
     Ok(())
 }
 

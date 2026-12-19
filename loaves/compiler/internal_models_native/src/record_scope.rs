@@ -6,6 +6,9 @@ use crate::record_lengths::record_length;
 
 pub const READ_SCHEMA: &str = "incan.compiler-fact-reads/1";
 
+/// Field selector naming the complete value in a store binding.
+pub(crate) const WHOLE_RECORD_FIELD: &str = "value";
+
 /// Full logical identity; locations, revisions and invocation-local table slots are excluded. `context` defaults to
 /// empty.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -360,7 +363,7 @@ pub fn checked_row_request(key: &RecordKey, encoded_bytes: i64) -> Result<Record
     }
     Ok(RecordRequest {
         key: key.clone(),
-        selection: RecordSelection::Field("value".to_owned()),
+        selection: RecordSelection::Field(WHOLE_RECORD_FIELD.to_owned()),
         byte_limit: DEFAULT_READ_BYTES.max(encoded_bytes),
     })
 }
@@ -372,7 +375,7 @@ pub fn valid_request(request: &RecordRequest) -> bool {
     }
     if request.byte_limit > DEFAULT_READ_BYTES
         && (!checked_row_family(&request.key.family)
-            || !matches!(&request.selection, RecordSelection::Field(name) if name == "value"))
+            || !matches!(&request.selection, RecordSelection::Field(name) if name == WHOLE_RECORD_FIELD))
     {
         return false;
     }
@@ -426,6 +429,9 @@ fn witness(scope: &ReadScope, request: &RecordRequest, reply: &RecordRead) -> Re
         }
         RecordRead::Found(fact) => {
             bind(scope, request, &fact.evidence.scope, &fact.evidence.request)?;
+            if matches!(request.selection, RecordSelection::Members(_)) {
+                return Err(ReadFault::SelectionMismatch);
+            }
             if record_length(fact.value.len()) > request.byte_limit
                 || fact.evidence.revision.is_empty()
                 || fact.evidence.semantic_digest.is_empty()

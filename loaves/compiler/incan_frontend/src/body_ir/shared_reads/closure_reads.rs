@@ -4,16 +4,28 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use super::call_proofs::{Checks, Proof};
+use super::read_rules;
 use super::{
-    Candidate, FieldTypes, IncanType, ReadContext, Signatures, bir, call_parameter, operand_type, readonly,
-    scalar_projection, uses, walk_mut, walk_neighbors,
+    Candidate, FieldTypes, IncanType, ReadContext, Signatures, bir, call_parameter, operand_type, scalar_projection,
+    uses, walk_mut, walk_neighbors,
 };
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 
 /// Recognize an immediate callback through canonical built-in semantics or a checked concrete only-called input.
 fn immediate_callback(destination: &bir::Place, next: Option<&bir::Statement>, context: &ReadContext<'_>) -> bool {
+    immediate_proof(destination, next, context, Checks::current(context.candidates)).holds(context.candidates)
+}
+
+/// Check adjacency and a unique callback argument, then retain the checked callee condition when it can change.
+fn immediate_proof(
+    destination: &bir::Place,
+    next: Option<&bir::Statement>,
+    context: &ReadContext<'_>,
+    checks: Checks<'_>,
+) -> Proof {
     let Some(local) = destination.local_id() else {
-        return false;
+        return false.into();
     };
     if !destination.projection.is_empty()
         || !context
@@ -21,28 +33,24 @@ fn immediate_callback(destination: &bir::Place, next: Option<&bir::Statement>, c
             .get(local.index())
             .is_some_and(|local| matches!(local.origin, bir::LocalOrigin::Temporary))
     {
-        return false;
+        return false.into();
     }
     let Some(bir::Statement {
         kind: bir::StatementKind::Call { callee, args, .. },
         ..
     }) = next
     else {
-        return false;
+        return false.into();
     };
-    if args
-        .iter()
-        .filter(|argument| matches!(argument.as_one(), Some(bir::Operand::Place(read)) if read.place == *destination))
-        .count()
-        != 1
-    {
-        return false;
+    let mut matching = args.iter().enumerate().filter(
+        |(_, argument)| matches!(argument.as_one(), Some(bir::Operand::Place(read)) if read.place == *destination),
+    );
+    let Some((index, _)) = matching.next() else {
+        return false.into();
+    };
+    if matching.next().is_some() {
+        return false.into();
     }
-    let Some(index) = args.iter().position(
-        |argument| matches!(argument.as_one(), Some(bir::Operand::Place(read)) if read.place == *destination),
-    ) else {
-        return false;
-    };
     let built_in = matches!(callee, bir::Callee::Method(target) if matches!(
         target.builtin_result(),
         Some(
@@ -54,9 +62,11 @@ fn immediate_callback(destination: &bir::Place, next: Option<&bir::Statement>, c
                 | ResultMethodId::InspectErr
         )
     ) && args.len() == 2 && index == 1);
-    built_in
-        || call_parameter(callee, index, context.signatures, context.candidates)
-            .is_some_and(|parameter| parameter.callback_does_not_escape)
+    if built_in {
+        true.into()
+    } else {
+        checks.immediate(context.signatures, callee, index)
+    }
 }
 
 /// Do not introduce a loan while another input can change or transfer the same storage. Exclusive arguments are
@@ -67,46 +77,68 @@ fn independent_capture(
     next: Option<&bir::Statement>,
     context: &ReadContext<'_>,
 ) -> bool {
+    independent_proof(operand, destination, next, context, Checks::current(context.candidates))
+        .holds(context.candidates)
+}
+
+/// Retain the conditions that keep other arguments independent from the newly introduced capture loan.
+fn independent_proof(
+    operand: &bir::Operand,
+    destination: &bir::Place,
+    next: Option<&bir::Statement>,
+    context: &ReadContext<'_>,
+    checks: Checks<'_>,
+) -> Proof {
     let bir::Operand::Place(capture) = operand else {
-        return true;
+        return true.into();
     };
     let Some(bir::Statement {
         kind: bir::StatementKind::Call { callee, args, .. },
         ..
     }) = next
     else {
-        return false;
+        return false.into();
     };
-    args.iter().enumerate().all(|(index, argument)| {
-        let Some(value) = argument.as_one() else { return false };
-        let bir::Operand::Place(read) = value else { return true };
+    Proof::all(args.iter().enumerate().map(|(index, argument)| {
+        let Some(value) = argument.as_one() else {
+            return false.into();
+        };
+        let bir::Operand::Place(read) = value else {
+            return true.into();
+        };
         if read.place == *destination {
-            return true;
+            return true.into();
         }
-        read.fact != bir::OwnershipFact::MutBorrow
-            && !context
-                .field_types
-                .places
-                .overlaps(&capture.place, &read.place, context.locals)
-            && !call_parameter(callee, index, context.signatures, context.candidates).is_some_and(|parameter| {
-                matches!(parameter.ty, incan_semantics_core::IncanType::RefMut(_))
-                    || parameter.access(context.candidates) == incan_semantics_core::IncanInputAccess::Exclusive
-            })
-    })
+        Proof::from(
+            read.fact != bir::OwnershipFact::MutBorrow
+                && !context
+                    .field_types
+                    .places
+                    .overlaps(&capture.place, &read.place, context.locals),
+        )
+        .and(|| checks.nonexclusive(context.signatures, callee, index))
+    }))
 }
 
 /// Prove a captured local's complete deferred body and result against the same shared-call hypothesis as its caller.
 fn capture_is_read_only(body: &bir::ClosureBody, local: bir::LocalId, context: &ReadContext<'_>) -> bool {
+    capture_proof(body, local, context, Checks::current(context.candidates)).holds(context.candidates)
+}
+
+/// Check a capture's frame once and keep any forwarding conditions in its complete read proof.
+fn capture_proof(body: &bir::ClosureBody, local: bir::LocalId, context: &ReadContext<'_>, checks: Checks<'_>) -> Proof {
     let captured = ReadContext {
         local,
         cursor: false,
         derived: false,
         ..*context
     };
-    !body.consumes_environment
-        && body.native_storage.is_none()
-        && readonly(&body.stmts, &captured)
-        && (!uses(&body.result, &captured) || scalar_projection(&body.result, &captured))
+    Proof::from(
+        !body.consumes_environment
+            && body.native_storage.is_none()
+            && (!uses(&body.result, &captured) || scalar_projection(&body.result, &captured)),
+    )
+    .and(|| read_rules::readonly_proof(&body.stmts, &captured, checks))
 }
 
 /// Let a parameter remain shared when its only capture is read during the immediately following callback call.
@@ -115,7 +147,19 @@ pub(super) fn shared_statement(
     next: Option<&bir::Statement>,
     context: &ReadContext<'_>,
 ) -> bool {
-    if let bir::StatementKind::Assign {
+    statement_proof(statement, next, context, Checks::current(context.candidates)).holds(context.candidates)
+}
+
+/// An immediate capture can be lent under its callback contract. If that contract stops matching, the ordinary
+/// capture rule determines whether the statement can still read this owner.
+pub(super) fn statement_proof(
+    statement: &bir::Statement,
+    next: Option<&bir::Statement>,
+    context: &ReadContext<'_>,
+    checks: Checks<'_>,
+) -> Proof {
+    let owned_capture = || read_rules::statement_proof(statement, context, checks);
+    let bir::StatementKind::Assign {
         place,
         rvalue: bir::Rvalue::Closure {
             captured_operands,
@@ -123,19 +167,28 @@ pub(super) fn shared_statement(
             ..
         },
     } = &statement.kind
-        && immediate_callback(place, next, context)
-        && captured_operands.len() == body.capture_locals.len()
-    {
-        return captured_operands
-            .iter()
-            .zip(&body.capture_locals)
-            .all(|(operand, local)| {
-                !uses(operand, context)
-                    || (independent_capture(operand, place, next, context)
-                        && capture_is_read_only(body, *local, context))
-            });
+    else {
+        return owned_capture();
+    };
+    if captured_operands.len() != body.capture_locals.len() {
+        return owned_capture();
     }
-    super::shared_statement(statement, context)
+    immediate_proof(place, next, context, checks).choose(
+        || {
+            Proof::all(
+                captured_operands
+                    .iter()
+                    .zip(&body.capture_locals)
+                    .filter_map(|(operand, local)| {
+                        uses(operand, context).then(|| {
+                            independent_proof(operand, place, next, context, checks)
+                                .and(|| capture_proof(body, *local, context, checks))
+                        })
+                    }),
+            )
+        },
+        owned_capture,
+    )
 }
 
 /// Retain call-graph dependencies inside admitted immediate closures as well as the caller's lexical statements.

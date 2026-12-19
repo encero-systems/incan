@@ -7,7 +7,8 @@ use incan_semantics_core::body_ir::NativeCallableParameter;
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{
-    ExternalUseOrder, FrameDemandFacts, FrameStorageFacts, NativeCallFacts, RuntimeCallFacts,
+    CallableArgumentFacts, CallableItemFacts, ClosureFrameFacts, ExternalUseOrder, FrameDemandFacts, FrameStorageFacts,
+    NativeCallFacts, RuntimeCallFacts,
 };
 
 use super::{CheckedFrameLocals, FrameDeclaration, FrameSelection, frame_local_storage};
@@ -21,9 +22,7 @@ use crate::frame_storage_inputs::FrameStorageProjection;
 use crate::helper_sites::HelperSite;
 use crate::layout_types::native_source_type;
 use crate::native_callables::{CheckedNativeCallbacks, declare_native_callbacks};
-use crate::nominal_frames::{
-    DeclaredFrameInput, FrameNativeUse, checked_native_use, closure_frames, native_call, visit_declared_inputs,
-};
+use crate::nominal_frames::{FrameNativeUse, closure_frames};
 use crate::plan_indices::plan_index;
 use crate::reflection::field_metadata_carrier;
 use crate::sequence_builtins::TextJoinInput;
@@ -31,6 +30,8 @@ use crate::strings::CheckedTextHelper;
 use crate::type_metadata::{require_field_table, type_metadata_owner};
 use crate::type_parameters::substitute;
 
+#[path = "frame_authored_native_uses.rs"]
+mod authored;
 #[path = "frame_native_callable_arguments.rs"]
 mod callable_arguments;
 #[path = "frame_native_collection_uses.rs"]
@@ -158,92 +159,16 @@ impl FrameSelection<'_> {
         )
         .ok();
         if let Some(types) = &local_types {
-            let mut stored_items = native.stored_items;
-            let helper_owner = declaration.native_owner().to_owned();
-            let item_helpers = stored_items.declare(
-                self,
-                items,
+            self.declare_closure_inputs(
+                declaration,
                 types,
+                (sites, callable_arguments, items),
+                role,
                 intrinsics,
-                (&helper_owner, &declaration.line_starts),
+                native.stored_items,
                 &mut externals,
                 &mut final_carriers,
             )?;
-            declaration.helpers.extend(item_helpers);
-            let mut arguments = callable_arguments.iter().peekable();
-            let pointer_storage = if sites.is_empty() {
-                Vec::new()
-            } else {
-                function_pointer_storage(self.body)
-            };
-            for (position, site) in sites.iter().enumerate() {
-                let slot = site.destination + 1;
-                let evaluator = self.declare_evaluator_inputs(
-                    &role.record_owner(&self.body.direct_call_id),
-                    site,
-                    intrinsics,
-                    declaration,
-                )?;
-                externals.extend(evaluator.externals);
-                declaration.required_callables.extend(evaluator.required_callables);
-                declaration.helpers.extend(evaluator.guarded_helpers);
-                let span = indexed_location(
-                    &declaration.line_starts,
-                    &HirSourceSpan::new(site.start, site.start),
-                    self.file,
-                );
-                let captures = crate::frame_capture_inputs::declare_capture_storage(
-                    self,
-                    types,
-                    &final_carriers,
-                    site,
-                    intrinsics,
-                    &span,
-                    &mut externals,
-                    &mut declaration.native_effects,
-                )?;
-                let target = types.get(slot).ok_or("checked closure destination has no carrier")?;
-                let (helpers, carrier) = LiftedDeclaration::for_site(
-                    &helper_owner,
-                    target,
-                    &captures,
-                    site,
-                    intrinsics,
-                    pointer_storage.contains(&plan_index(slot)),
-                    self.file,
-                    &declaration.line_starts,
-                    evaluator.calls,
-                    evaluator.rust_items,
-                )?;
-                declaration.helpers.extend(helpers);
-                stored_items.declare_literal(site.destination, &carrier, &helper_owner, &mut declaration.helpers);
-                final_carriers.insert(slot, carrier);
-                while arguments.peek().is_some_and(|argument| {
-                    sites
-                        .get(position + 1)
-                        .is_none_or(|next| argument.lexical_address().cmp(next.lexical_address()).is_lt())
-                }) {
-                    let Some(argument) = arguments.next() else { break };
-                    self.declare_selected_callable_argument(
-                        declaration,
-                        argument,
-                        sites,
-                        &final_carriers,
-                        intrinsics,
-                        &mut stored_items,
-                    )?;
-                }
-            }
-            for argument in arguments {
-                self.declare_selected_callable_argument(
-                    declaration,
-                    argument,
-                    sites,
-                    &final_carriers,
-                    intrinsics,
-                    &mut stored_items,
-                )?;
-            }
         }
         self.finish_deferred_calls(
             deferred_calls,
@@ -268,6 +193,106 @@ impl FrameSelection<'_> {
         }
         declaration.authored_storage = authored_storage;
         Ok(externals)
+    }
+
+    /// Prepare stored items, lexical evaluators and forwarded callable arguments in their checked order.
+    fn declare_closure_inputs(
+        &self,
+        declaration: &mut FrameDeclaration,
+        types: &[PlanType],
+        (sites, arguments, items): (&[ClosureFrameFacts], &[CallableArgumentFacts], &[CallableItemFacts]),
+        role: CheckedBodyRole,
+        intrinsics: &[EnumDeclaration],
+        mut stored_items: StoredItemUses,
+        externals: &mut Vec<ExternalFunction>,
+        final_carriers: &mut BTreeMap<usize, PlanType>,
+    ) -> Result<(), String> {
+        let helper_owner = declaration.native_owner().to_owned();
+        let item_helpers = stored_items.declare(
+            self,
+            items,
+            types,
+            intrinsics,
+            (&helper_owner, &declaration.line_starts),
+            externals,
+            final_carriers,
+        )?;
+        declaration.helpers.extend(item_helpers);
+        let mut arguments = arguments.iter().peekable();
+        let pointer_storage = if sites.is_empty() {
+            Vec::new()
+        } else {
+            function_pointer_storage(self.body)
+        };
+        for (position, site) in sites.iter().enumerate() {
+            let slot = site.destination + 1;
+            let evaluator = self.declare_evaluator_inputs(
+                &role.record_owner(&self.body.direct_call_id),
+                site,
+                intrinsics,
+                declaration,
+            )?;
+            externals.extend(evaluator.externals);
+            declaration.required_callables.extend(evaluator.required_callables);
+            declaration.helpers.extend(evaluator.guarded_helpers);
+            let span = indexed_location(
+                &declaration.line_starts,
+                &HirSourceSpan::new(site.start, site.start),
+                self.file,
+            );
+            let captures = crate::frame_capture_inputs::declare_capture_storage(
+                self,
+                types,
+                final_carriers,
+                site,
+                intrinsics,
+                &span,
+                externals,
+                &mut declaration.native_effects,
+            )?;
+            let target = types.get(slot).ok_or("checked closure destination has no carrier")?;
+            let (helpers, carrier) = LiftedDeclaration::for_site(
+                &helper_owner,
+                target,
+                &captures,
+                site,
+                intrinsics,
+                pointer_storage.contains(&plan_index(slot)),
+                self.file,
+                &declaration.line_starts,
+                evaluator.calls,
+                evaluator.rust_items,
+            )?;
+            declaration.helpers.extend(helpers);
+            stored_items.declare_literal(site.destination, &carrier, &helper_owner, &mut declaration.helpers);
+            final_carriers.insert(slot, carrier);
+            while arguments.peek().is_some_and(|argument| {
+                sites
+                    .get(position + 1)
+                    .is_none_or(|next| argument.lexical_address().cmp(next.lexical_address()).is_lt())
+            }) {
+                let Some(argument) = arguments.next() else { break };
+                self.declare_selected_callable_argument(
+                    declaration,
+                    argument,
+                    sites,
+                    final_carriers,
+                    intrinsics,
+                    &mut stored_items,
+                )?;
+            }
+        }
+        for argument in arguments {
+            self.declare_selected_callable_argument(
+                declaration,
+                argument,
+                sites,
+                final_carriers,
+                intrinsics,
+                &mut stored_items,
+            )?;
+        }
+        Ok(())
     }
 
     /// Close the evaluator's own checked runtime and native uses at its stable lifted identity.
@@ -332,145 +357,17 @@ impl FrameSelection<'_> {
             ..FrameDependencies::default()
         };
         let location = |start| indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
-        let retain = |effect: FrameNativeUse<'_>, start: usize, dependencies: &mut FrameDependencies| {
-            let span = location(start);
-            if let Some(kind) = self.native_use(intrinsics, effect, &span, dependencies, native_owner)? {
-                dependencies.calls.push(Callee { kind, span });
-            }
-            Ok::<_, String>(())
-        };
         if let Some(facts) = facts {
             self.declare_retained_native_inputs(facts, intrinsics, location, native_owner, &mut dependencies)?;
         } else {
-            let mut selected = Ok(());
-            let mut callables = closure_frames::Projection::default();
-            let mut helper_site = |position, statement: &incan_semantics_core::body_ir::Statement, branches: &[_]| {
-                if !generator {
-                    callables.observe(self.body, statement, position, branches, |identity| {
-                        self.program
-                            .body_indices
-                            .unique(identity)
-                            .and_then(|index| self.module.bodies.get(index))
-                    });
-                }
-                false
-            };
-            visit_declared_inputs(
-                |identity| {
-                    self.program
-                        .body_indices
-                        .unique(identity)
-                        .and_then(|index| self.module.bodies.get(index))
-                },
-                (self.body, &self.body.block.stmts),
-                Some(generator),
+            self.declare_authored_native_inputs(
                 storage,
-                Some(&self.program.statics),
-                |input, start| {
-                    if selected.is_err() {
-                        return;
-                    }
-                    selected = match input {
-                        DeclaredFrameInput::Runtime(path) => {
-                            declare_fixed_runtime(path, &location(start), &mut dependencies.externals);
-                            Ok(())
-                        }
-                        DeclaredFrameInput::TypedRuntime(path, local) => self.declare_runtime_use(
-                            path,
-                            Some(local),
-                            intrinsics,
-                            &location(start),
-                            &mut dependencies.externals,
-                        ),
-                        DeclaredFrameInput::Collection(call) => self.declare_collection_input(
-                            &call,
-                            &storage.pairs,
-                            intrinsics,
-                            native_owner,
-                            &location(start),
-                            &mut dependencies,
-                        ),
-                        DeclaredFrameInput::Clone(call) => {
-                            retain(FrameNativeUse::Clone(&call), call.start, &mut dependencies)
-                        }
-                        DeclaredFrameInput::Format(format) => {
-                            retain(FrameNativeUse::Format(&format), format.start, &mut dependencies)
-                        }
-                        DeclaredFrameInput::OwnedClone(clone) => {
-                            retain(FrameNativeUse::OwnedClone(&clone), clone.start, &mut dependencies)
-                        }
-                        DeclaredFrameInput::SelectedCall(call) => self.declare_native_call(
-                            NativeCallInput::Authored(call),
-                            intrinsics,
-                            location(start),
-                            native_owner,
-                            None,
-                            &mut dependencies,
-                        ),
-                        DeclaredFrameInput::StaticAccess(access) => self.declare_static_snapshot(
-                            &access,
-                            native_owner,
-                            intrinsics,
-                            &location(start),
-                            &mut dependencies,
-                        ),
-                        DeclaredFrameInput::StaticWrite(write) => self.declare_static_write(
-                            &write,
-                            native_owner,
-                            intrinsics,
-                            &location(start),
-                            &mut dependencies,
-                        ),
-                        DeclaredFrameInput::StaticCollectionRead(read) => self.declare_static_collection_read(
-                            &read,
-                            native_owner,
-                            intrinsics,
-                            &location(start),
-                            &mut dependencies,
-                        ),
-                        DeclaredFrameInput::StaticMethod(call) => {
-                            retain(FrameNativeUse::StaticMethod(&call), call.start, &mut dependencies)
-                        }
-                        DeclaredFrameInput::RustItem(path) => {
-                            if !dependencies.rust_items.iter().any(|item| item == path) {
-                                dependencies.rust_items.push(path.to_owned());
-                            }
-                            Ok(())
-                        }
-                        DeclaredFrameInput::Call(callee, arguments, destination) => {
-                            let shape =
-                                crate::nominal_frames::member_read(callee, arguments).map_or(Ok(false), |member| {
-                                    self.declare_member_input(&member, intrinsics, location(start), &mut dependencies)
-                                });
-                            match shape {
-                                Ok(true) => Ok(()),
-                                Err(reason) => Err(reason),
-                                Ok(false) => {
-                                    if let Some(effect) = checked_native_use(callee, arguments) {
-                                        retain(effect, start, &mut dependencies)
-                                    } else if let Some(call) =
-                                        native_call(self.body, callee, arguments, destination, start)
-                                    {
-                                        self.declare_native_call(
-                                            NativeCallInput::Authored(call),
-                                            intrinsics,
-                                            location(start),
-                                            native_owner,
-                                            None,
-                                            &mut dependencies,
-                                        )
-                                    } else {
-                                        Ok(())
-                                    }
-                                }
-                            }
-                        }
-                    };
-                },
-                Some(&mut helper_site),
-            );
-            selected?;
-            dependencies.authored_callables = callables;
+                generator,
+                intrinsics,
+                location,
+                native_owner,
+                &mut dependencies,
+            )?;
         }
         crate::dictionary_key_text::declare_key_formatters(
             native_owner,
@@ -496,40 +393,63 @@ impl FrameSelection<'_> {
         native_owner: &str,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
-        let mut retain = |effect: FrameNativeUse<'_>, start: usize, dependencies: &mut FrameDependencies| {
-            let span = location(start);
-            if let Some(kind) = self.native_use(intrinsics, effect, &span, dependencies, native_owner)? {
-                dependencies.calls.push(Callee { kind, span });
-            }
-            Ok::<_, String>(())
-        };
         for item in &facts.rust_items {
             if !dependencies.rust_items.contains(item) {
                 dependencies.rust_items.push(item.clone());
             }
         }
         for (target, start) in &facts.foreign_calls {
-            retain(FrameNativeUse::Foreign(target), *start, dependencies)?;
+            self.retain_native_use(
+                FrameNativeUse::Foreign(target),
+                intrinsics,
+                location(*start),
+                native_owner,
+                dependencies,
+            )?;
         }
         for (target, start) in &facts.field_tables {
-            retain(FrameNativeUse::FieldTable(target), *start, dependencies)?;
+            self.retain_native_use(
+                FrameNativeUse::FieldTable(target),
+                intrinsics,
+                location(*start),
+                native_owner,
+                dependencies,
+            )?;
         }
         for member in &facts.members {
             self.declare_member_input(member, intrinsics, location(self.body.span.start), dependencies)?;
         }
         for call in facts.clone_calls.iter().filter(|call| call.projection.is_empty()) {
-            retain(FrameNativeUse::Clone(call), call.start, dependencies)?;
+            self.retain_native_use(
+                FrameNativeUse::Clone(call),
+                intrinsics,
+                location(call.start),
+                native_owner,
+                dependencies,
+            )?;
         }
         for format in &facts.formats {
-            retain(FrameNativeUse::Format(format), format.start, dependencies)?;
+            self.retain_native_use(
+                FrameNativeUse::Format(format),
+                intrinsics,
+                location(format.start),
+                native_owner,
+                dependencies,
+            )?;
         }
         for access in &facts.static_accesses {
             self.declare_static_snapshot(access, native_owner, intrinsics, &location(access.start), dependencies)?;
         }
         for call in &facts.static_methods {
-            retain(FrameNativeUse::StaticMethod(call), call.start, dependencies)?;
+            self.retain_native_use(
+                FrameNativeUse::StaticMethod(call),
+                intrinsics,
+                location(call.start),
+                native_owner,
+                dependencies,
+            )?;
         }
-        self.declare_recorded_external_inputs(facts, intrinsics, location, native_owner, &mut retain, dependencies)?;
+        self.declare_recorded_external_inputs(facts, intrinsics, location, native_owner, dependencies)?;
         Ok(())
     }
 
@@ -540,7 +460,6 @@ impl FrameSelection<'_> {
         intrinsics: &[EnumDeclaration],
         location: impl Fn(usize) -> SourceSpan,
         native_owner: &str,
-        retain: &mut impl FnMut(FrameNativeUse<'_>, usize, &mut FrameDependencies) -> Result<(), String>,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         let mut runtime = facts.runtime_calls.iter();
@@ -561,31 +480,7 @@ impl FrameSelection<'_> {
             && reads.len() == 0
             && projected.peek().is_none()
         {
-            for call in runtime {
-                self.declare_recorded_runtime(call, intrinsics, &location(call.start), &mut dependencies.externals)?;
-            }
-            for (position, call) in native {
-                self.declare_native_call(
-                    NativeCallInput::Retained(position, call),
-                    intrinsics,
-                    location(call.start),
-                    native_owner,
-                    Some(facts),
-                    dependencies,
-                )?;
-            }
-            if dependencies
-                .deferred_calls
-                .as_ref()
-                .is_some_and(|methods| !methods.is_empty())
-            {
-                dependencies.defer_external_sort = true;
-            } else {
-                dependencies
-                    .externals
-                    .sort_by_key(|external| (external.span.line, external.span.column));
-            }
-            return Ok(());
+            return self.declare_legacy_external_inputs(facts, intrinsics, location, native_owner, dependencies);
         }
         let mismatch = "namespace external effect order differs from its declared uses";
         for order in &facts.external_order {
@@ -623,7 +518,13 @@ impl FrameSelection<'_> {
                 }
                 ExternalUseOrder::OwnedClone => {
                     let clone = clones.next().ok_or(mismatch)?;
-                    retain(FrameNativeUse::OwnedClone(clone), clone.start, dependencies)?;
+                    self.retain_native_use(
+                        FrameNativeUse::OwnedClone(clone),
+                        intrinsics,
+                        location(clone.start),
+                        native_owner,
+                        dependencies,
+                    )?;
                 }
                 ExternalUseOrder::StaticWrite => {
                     let write = writes.next().ok_or(mismatch)?;
@@ -647,7 +548,13 @@ impl FrameSelection<'_> {
                 }
                 ExternalUseOrder::ProjectedClone => {
                     let call = projected.next().ok_or(mismatch)?;
-                    retain(FrameNativeUse::Clone(call), call.start, dependencies)?;
+                    self.retain_native_use(
+                        FrameNativeUse::Clone(call),
+                        intrinsics,
+                        location(call.start),
+                        native_owner,
+                        dependencies,
+                    )?;
                 }
             }
         }
@@ -660,6 +567,42 @@ impl FrameSelection<'_> {
             || projected.next().is_some()
         {
             return Err(mismatch.into());
+        }
+        Ok(())
+    }
+
+    /// Restore older runtime and native inventories before applying their original source-order sort.
+    fn declare_legacy_external_inputs(
+        &self,
+        facts: &FrameDemandFacts,
+        intrinsics: &[EnumDeclaration],
+        location: impl Fn(usize) -> SourceSpan,
+        native_owner: &str,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        for call in &facts.runtime_calls {
+            self.declare_recorded_runtime(call, intrinsics, &location(call.start), &mut dependencies.externals)?;
+        }
+        for (position, call) in facts.native_calls.iter().enumerate() {
+            self.declare_native_call(
+                NativeCallInput::Retained(position, call),
+                intrinsics,
+                location(call.start),
+                native_owner,
+                Some(facts),
+                dependencies,
+            )?;
+        }
+        if dependencies
+            .deferred_calls
+            .as_ref()
+            .is_some_and(|methods| !methods.is_empty())
+        {
+            dependencies.defer_external_sort = true;
+        } else {
+            dependencies
+                .externals
+                .sort_by_key(|external| (external.span.line, external.span.column));
         }
         Ok(())
     }
@@ -705,51 +648,8 @@ impl FrameSelection<'_> {
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         let call = input.facts();
-        if let Some(receiver) = call.string_conversion_receiver()
-            && crate::string_conversion::declare_string_conversion(
-                self,
-                call,
-                receiver,
-                intrinsics,
-                &span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-            )?
-        {
+        if self.declare_special_native_call(call, intrinsics, &span, dependencies)? {
             return Ok(());
-        }
-        if let Some(declaration) = crate::frame_float_methods::declare_call(call, &span)? {
-            dependencies.externals.push(declaration);
-            return Ok(());
-        }
-        if let Some(selected) = call.nonlocal_sequence_input() {
-            return crate::frame_sequence_builtins::declare_nonlocal_sequence(
-                self,
-                selected,
-                intrinsics,
-                &span,
-                &mut dependencies.externals,
-            );
-        }
-        if let Some(selected) = call.indexed_list_length() {
-            return crate::frame_sequence_builtins::declare_indexed_list_length(
-                self,
-                selected,
-                intrinsics,
-                &span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-            );
-        }
-        if crate::model_values::is_json_deserialize_identity(&call.target) {
-            return crate::frame_model_deserialize::declare_call(
-                self,
-                call,
-                intrinsics,
-                &span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-            );
         }
         if let Some(receiver) = call.receiver
             && dependencies.deferred_calls.is_some()
@@ -853,6 +753,66 @@ impl FrameSelection<'_> {
             declare_native_callbacks(self, call, &callbacks, declaration, &checked, intrinsics)?
         };
         self.declare_external_operands(call, intrinsics, declaration, native_owner, dependencies)
+    }
+
+    /// Declare fixed checked operations that own their ABI before generic call preparation applies.
+    fn declare_special_native_call(
+        &self,
+        call: &NativeCallFacts,
+        intrinsics: &[EnumDeclaration],
+        span: &SourceSpan,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<bool, String> {
+        if let Some(receiver) = call.string_conversion_receiver()
+            && crate::string_conversion::declare_string_conversion(
+                self,
+                call,
+                receiver,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?
+        {
+            return Ok(true);
+        }
+        if let Some(declaration) = crate::frame_float_methods::declare_call(call, span)? {
+            dependencies.externals.push(declaration);
+            return Ok(true);
+        }
+        if let Some(selected) = call.nonlocal_sequence_input() {
+            crate::frame_sequence_builtins::declare_nonlocal_sequence(
+                self,
+                selected,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+            )?;
+            return Ok(true);
+        }
+        if let Some(selected) = call.indexed_list_length() {
+            crate::frame_sequence_builtins::declare_indexed_list_length(
+                self,
+                selected,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?;
+            return Ok(true);
+        }
+        if crate::model_values::is_json_deserialize_identity(&call.target) {
+            crate::frame_model_deserialize::declare_call(
+                self,
+                call,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Retain the checked storage preparation before publishing one compiled call's linkage.

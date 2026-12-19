@@ -93,6 +93,7 @@ pub struct OpenOwner {
 
 /// A declaration and its body, with locals zero through parameter count reserved.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Function {
     pub name: String,
     pub parameters: Vec<Parameter>,
@@ -117,6 +118,20 @@ pub struct Function {
     pub open_parameters: Vec<OpenParameter>,
     /// The enclosing generic nominal, when this frame is an inherent method.
     pub open_owner: Option<OpenOwner>,
+}
+
+impl Serialize for Function {
+    /// Write the existing ordered function wire record.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Function::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Function {
+    /// Share this function's paths within its decode, reusing an enclosing Plan scope when present.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::span_file::with_decoded_span_files(|| Function::deserialize(deserializer))
+    }
 }
 
 impl Function {
@@ -312,6 +327,7 @@ impl<'de> Deserialize<'de> for FunctionSlot {
 /// External declarations give validation a signature and explicit type arguments before rustc runs. The adapter
 /// verifies those signatures against the loaded dependency metadata.
 #[derive(Clone, PartialEq, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Plan {
     pub enums: Vec<EnumDeclaration>,
     pub models: Vec<ModelDeclaration>,
@@ -333,6 +349,13 @@ pub struct Plan {
     pub generic_enums: Vec<GenericEnumDeclaration>,
     /// Source-owned Rust trait declarations needed by this Loaf's open native items.
     pub open_traits: Vec<OpenTrait>,
+}
+
+impl<'de> Deserialize<'de> for Plan {
+    /// Give the transported Plan one path allocation per source file for all of its native spans.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::span_file::with_decoded_span_files(|| Plan::deserialize(deserializer))
+    }
 }
 
 /// The native wire order is shared by the owned Plan and a report that lends separately held body products.

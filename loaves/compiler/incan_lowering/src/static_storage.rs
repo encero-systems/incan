@@ -33,7 +33,7 @@ use crate::element_places::has_element_steps;
 use crate::frame::{
     Builder, emit_declared_external, forget_owned, literal, place_type, read_place, temporary, terminate_call,
 };
-use crate::frame_instances::{FunctionNames, append_synthesized, function_names, merge_externals, named_functions};
+use crate::frame_instances::{FunctionNames, append_synthesized, function_names, named_functions};
 use crate::frame_static_access::linked_load_declaration;
 use crate::frozen_plan::frozen_observation_type;
 use crate::function_frames::{lower_frame_body, lower_function, prepare_frame_declaration};
@@ -116,7 +116,7 @@ pub fn lower_computed_statics(
             }
             inventories.functions.push(original.into());
             append_synthesized(&mut inventories.functions, &mut names, synthesized)?;
-            merge_externals(&mut inventories.externals, runtime)?;
+            inventories.merge_externals(runtime)?;
             merge_instance_requests(&mut inventories.instances, pending);
         }
         match &declaration.initial {
@@ -149,7 +149,7 @@ pub fn lower_computed_statics(
                 cells.push(literal.cell().clone());
                 let (initializer, runtime) = literal.lower(module, program, unions, intrinsics)?;
                 inventories.functions.push(initializer.into());
-                merge_externals(&mut inventories.externals, runtime)?;
+                inventories.merge_externals(runtime)?;
             }
             _ => {}
         }
@@ -226,11 +226,11 @@ fn computed_static_cell(
         keys.push(key);
         let externals = module_initialization_externals(module_initializer.signature().span);
         inventories.functions.push(module_initializer.lower().into());
-        merge_externals(&mut inventories.externals, externals)?;
+        inventories.merge_externals(externals)?;
     }
     inventories.functions.push(initializer.into());
     append_synthesized(&mut inventories.functions, names, synthesized)?;
-    merge_externals(&mut inventories.externals, runtime)?;
+    inventories.merge_externals(runtime)?;
     merge_instance_requests(&mut inventories.instances, pending);
     Ok(cell)
 }

@@ -19,6 +19,8 @@ mod config;
 mod formatter;
 mod writer;
 
+use std::fmt::Write as _;
+
 #[cfg(test)]
 use comments::buffer::NormalizedLineBuffer;
 use comments::{count_line_comments, reattach_comments};
@@ -172,58 +174,52 @@ pub fn format_diff(source: &str) -> Result<Option<String>, FormatError> {
     Ok(format_diff_from_formatted(source, &formatted))
 }
 
-/// Build the formatter diff for an already-computed formatted source.
+/// Build the formatter diff for an already-computed formatted source, including blank lines and terminators.
 pub fn format_diff_from_formatted(source: &str, formatted: &str) -> Option<String> {
     if source == formatted {
         return None;
     }
 
-    let mut diff = String::new();
-    diff.push_str("--- original\n");
-    diff.push_str("+++ formatted\n");
+    let mut diff = String::from("--- original\n+++ formatted\n");
+    if formatted.strip_suffix('\n') == Some(source) && !source.ends_with('\n') {
+        diff.push_str("@@ trailing-newline @@\n-<no trailing newline>\n+<adds trailing newline>\n");
+        return Some(diff);
+    }
+    if source.strip_suffix('\n') == Some(formatted) && !formatted.ends_with('\n') {
+        diff.push_str("@@ trailing-newline @@\n+<no trailing newline>\n");
+        return Some(diff);
+    }
 
-    let source_has_nl = source.ends_with('\n');
-    let formatted_has_nl = formatted.ends_with('\n');
-
-    let source_lines: Vec<&str> = source.lines().collect();
-    let formatted_lines: Vec<&str> = formatted.lines().collect();
-
-    let mut line_diffs = String::new();
-    let max_lines = source_lines.len().max(formatted_lines.len());
-    for i in 0..max_lines {
-        let orig = source_lines.get(i).unwrap_or(&"");
-        let fmt = formatted_lines.get(i).unwrap_or(&"");
-
-        if orig != fmt {
-            if !orig.is_empty() {
-                line_diffs.push_str(&format!("-{:4} | {}\n", i + 1, orig));
+    let mut original = source.split_inclusive('\n');
+    let mut replacement = formatted.split_inclusive('\n');
+    for number in 1.. {
+        let before = original.next();
+        let after = replacement.next();
+        if before.is_none() && after.is_none() {
+            break;
+        }
+        if before != after {
+            if let Some(line) = before {
+                write_diff_line(&mut diff, '-', number, line);
             }
-            if !fmt.is_empty() {
-                line_diffs.push_str(&format!("+{:4} | {}\n", i + 1, fmt));
+            if let Some(line) = after {
+                write_diff_line(&mut diff, '+', number, line);
             }
         }
     }
-
-    // If only trailing newline differs, surface an explicit, actionable diff.
-    let trailing_newline_only = line_diffs.is_empty()
-        && source.trim_end_matches('\n') == formatted.trim_end_matches('\n')
-        && source_has_nl != formatted_has_nl;
-
-    if trailing_newline_only {
-        diff.push_str("@@ trailing-newline @@\n");
-        if !source_has_nl {
-            diff.push_str("-<no trailing newline>\n");
-        }
-        if formatted_has_nl {
-            diff.push_str("+<adds trailing newline>\n");
-        } else {
-            diff.push_str("+<no trailing newline>\n");
-        }
-    } else {
-        diff.push_str(&line_diffs);
-    }
-
     Some(diff)
+}
+
+/// Write one changed line, displaying noncanonical terminators without sending carriage returns to the terminal.
+fn write_diff_line(diff: &mut String, marker: char, number: usize, line: &str) {
+    let (text, ending) = if let Some(text) = line.strip_suffix("\r\n") {
+        (text, " [CRLF]")
+    } else if let Some(text) = line.strip_suffix('\n') {
+        (text, "")
+    } else {
+        (line, " [no newline]")
+    };
+    let _ = writeln!(diff, "{marker}{number:4} | {text}{ending}");
 }
 
 #[cfg(test)]

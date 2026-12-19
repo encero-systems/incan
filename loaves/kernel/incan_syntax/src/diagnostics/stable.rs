@@ -13,6 +13,7 @@ use super::{CompileError, ErrorKind};
 
 mod catalog;
 
+pub(super) use catalog::BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE;
 pub use catalog::{CONSTRAINED_SCALAR_VALUE_CODE, TYPECHECK_CODE, catalog_entries, explain};
 use catalog::{IMPORT, PARSER_SYNTAX, TOOLING, TYPECHECK};
 

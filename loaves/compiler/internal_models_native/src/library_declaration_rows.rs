@@ -178,51 +178,68 @@ pub fn encode_library_declaration(key: &LibraryDeclarationKey, row: LibraryDecla
     Ok(encoded)
 }
 
-/// Locate identity texts in one writer-produced row after its shared model prefix has been removed.
-/// Only the declaration key and reference keys are visited. The signature, storage and body stay opaque.
-fn emitted_declaration_identities(mut payload: &[u8]) -> Result<Vec<Range<usize>>, String> {
-    let (row, row_origin) = emitted_declaration_cells(&mut payload)?;
-    // The declaration schema has nine required fields in identity order.
-    let (own, own_start) = row.cell(1)?;
-    let (mut references, refs_start) = row.cell(5)?;
-    let refs_len = references.len();
-    let count = read_length(&mut references)?;
-    let refs_origin = row_origin + refs_start + refs_len - references.len();
-    let references = EmittedCells::new(references, count)?;
-    let mut identities = Vec::with_capacity(count + 1);
-    identities.push(text_range(own, row_origin + own_start)?);
-    for index in 0..count {
-        let (mut pair, start) = references.cell(index)?;
-        let pair_len = pair.len();
-        if read_length(&mut pair)? != 2 {
-            return Err("invalid emitted library declaration reference".into());
+/// An admitted producer row with borrowed Crumb framing and its selected cells.
+pub(crate) struct EmittedDeclaration<'a> {
+    payload: &'a [u8],
+    row: EmittedCells<'a>,
+    origin: usize,
+}
+
+impl<'a> EmittedDeclaration<'a> {
+    /// Open the exact single-row envelope emitted by the declaration producer.
+    pub(crate) fn new(payload: &'a [u8]) -> Result<Self, String> {
+        let mut frame = payload;
+        if read_length(&mut frame)? != 1 || read_length(&mut frame)? != 0 {
+            return Err("invalid emitted library declaration envelope".into());
         }
-        let pair_origin = refs_origin + start + pair_len - pair.len();
-        let (identity, start) = EmittedCells::new(pair, 2)?.cell(1)?;
-        identities.push(text_range(identity, pair_origin + start)?);
+        let row = read_frame(&mut frame)?;
+        if !frame.is_empty() {
+            return Err("trailing emitted library declaration bytes".into());
+        }
+        Ok(Self {
+            payload,
+            row: EmittedCells::new(row, 9)?,
+            origin: payload.len() - row.len(),
+        })
     }
-    Ok(identities)
-}
 
-/// Locate the exact encoded signature cell, including the boundary needed for byte-equivalent reconstruction.
-pub(crate) fn emitted_signature_cell(mut payload: &[u8]) -> Result<Range<usize>, String> {
-    let (row, origin) = emitted_declaration_cells(&mut payload)?;
-    let (cell, offset) = row.cell(6)?;
-    let start = origin + offset;
-    Ok(start..start + cell.len())
-}
+    /// Borrow the exact original payload used to reconstruct the publication.
+    pub(crate) fn payload(&self) -> &'a [u8] {
+        self.payload
+    }
 
-/// Open the compiler-generated single declaration cell table at its relative offset.
-fn emitted_declaration_cells<'a>(payload: &mut &'a [u8]) -> Result<(EmittedCells<'a>, usize), String> {
-    let length = payload.len();
-    if read_length(payload)? != 1 || read_length(payload)? != 0 {
-        return Err("invalid emitted library declaration envelope".into());
+    /// Select the signature cell and retain its range in the original payload.
+    pub(crate) fn signature_cell(&self) -> Result<Range<usize>, String> {
+        let (cell, offset) = self.row.cell(6)?;
+        let start = self.origin + offset;
+        Ok(start..start + cell.len())
     }
-    let row = read_frame(payload)?;
-    if !payload.is_empty() {
-        return Err("trailing emitted library declaration bytes".into());
+
+    /// Select the declaration and reference identity texts without opening storage, signature or body values.
+    fn identities(&self) -> Result<Vec<Range<usize>>, String> {
+        let row = &self.row;
+        let row_origin = self.origin;
+        // The declaration schema has nine required fields in identity order.
+        let (own, own_start) = row.cell(1)?;
+        let (mut references, refs_start) = row.cell(5)?;
+        let refs_len = references.len();
+        let count = read_length(&mut references)?;
+        let refs_origin = row_origin + refs_start + refs_len - references.len();
+        let references = EmittedCells::new(references, count)?;
+        let mut identities = Vec::with_capacity(count + 1);
+        identities.push(text_range(own, row_origin + own_start)?);
+        for index in 0..count {
+            let (mut pair, start) = references.cell(index)?;
+            let pair_len = pair.len();
+            if read_length(&mut pair)? != 2 {
+                return Err("invalid emitted library declaration reference".into());
+            }
+            let pair_origin = refs_origin + start + pair_len - pair.len();
+            let (identity, start) = EmittedCells::new(pair, 2)?.cell(1)?;
+            identities.push(text_range(identity, pair_origin + start)?);
+        }
+        Ok(identities)
     }
-    Ok((EmittedCells::new(row, 9)?, length - row.len()))
 }
 
 /// Select a text's bytes while leaving its original Crumb length in the row.

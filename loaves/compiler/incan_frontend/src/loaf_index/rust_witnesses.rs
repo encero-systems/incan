@@ -12,7 +12,60 @@ use sha2::{Digest, Sha256};
 use crate::rust_abi_cache::{LibraryDeclarationKey, NativeDeclaration, RustTypeAliasLookup};
 
 /// Shared compact results for the current native selection, or the exact refusal from encoding a winner.
-pub(super) type RustLookupWitnesses = BTreeMap<String, Result<Arc<RustLookupWitness>, String>>;
+pub(super) type RustLookupWitnesses = BTreeMap<String, Result<Arc<RustLookupWitness>, RustWitnessError>>;
+
+/// Failure to describe an admitted Rust lookup in a compact witness.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum RustWitnessError {
+    /// A selected declaration has no admitted signature digest.
+    #[error("Rust declaration {identity} has no signature digest")]
+    MissingSignatureDigest {
+        /// The selected native declaration.
+        identity: String,
+    },
+    /// The selected projection could not be encoded for observation.
+    #[error("cannot encode the Rust lookup witness: {0}")]
+    Encode(#[source] Arc<serde_json::Error>),
+}
+
+impl From<serde_json::Error> for RustWitnessError {
+    /// Share the encoder diagnostic with later readers of the same captured observation.
+    fn from(error: serde_json::Error) -> Self {
+        Self::Encode(Arc::new(error))
+    }
+}
+
+/// Refusal at the boundary between the checked Rust lookup and its replay observation.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum RustLookupError {
+    /// The current activation's captured witness set was poisoned.
+    #[error("Rust lookup witness set is unavailable for {selector}")]
+    Unavailable {
+        /// The lookup requested by the caller.
+        selector: String,
+    },
+    /// The checked result exists but its witness could not be produced.
+    #[error("Rust lookup witness for {selector}: {source}")]
+    Witness {
+        /// The lookup whose witness failed.
+        selector: String,
+        /// The original typed witness failure.
+        source: RustWitnessError,
+    },
+    /// Replay did not obtain a mutable witness for the selected lookup.
+    #[error("no mutable Rust witness for {selector}")]
+    Missing {
+        /// The selector from the checked dependency graph.
+        selector: String,
+    },
+}
+
+impl From<RustLookupError> for String {
+    /// Render a typed refusal at a caller's string diagnostic boundary.
+    fn from(error: RustLookupError) -> Self {
+        error.to_string()
+    }
+}
 
 /// One compilation's lookup evidence. A checking retry shares it only while the selected Rust inputs stay fixed.
 #[derive(Clone, Debug, Default)]
@@ -44,31 +97,29 @@ impl RustLookupWitness {
         item: &RustItemMetadata,
         declaration: Option<&NativeDeclaration>,
         projected_signature: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RustWitnessError> {
         let definition = declaration.filter(|_| rust_thread_safety_owner(path).is_none());
         let alias = definition.and_then(|record| record.alias.as_ref());
         let definition_digest = definition
             .map(|record| {
-                record.signature_digest.map(hex::encode).ok_or_else(|| {
-                    format!(
-                        "Rust declaration {} has no signature digest",
-                        record.definition.identity
-                    )
-                })
+                record
+                    .signature_digest
+                    .map(hex::encode)
+                    .ok_or_else(|| RustWitnessError::MissingSignatureDigest {
+                        identity: record.definition.identity.clone(),
+                    })
             })
             .transpose()?;
         let alias_digest = definition
             .zip(alias)
             .map(|(record, alias)| signature_digest(&(alias, &record.exporting_library, &record.definition)))
-            .transpose()
-            .map_err(|error| error.to_string())?;
+            .transpose()?;
         let item_digest = match &definition_digest {
             Some(digest) if !projected_signature => {
                 signature_digest(&(&item.canonical_path, &item.definition_path, &item.visibility, digest))
             }
             _ => signature_digest(item),
-        }
-        .map_err(|error| error.to_string())?;
+        }?;
         Ok(Self {
             item_digest: Some(item_digest),
             kind: definition.map(|record| record.definition.kind.name().to_owned()),
@@ -85,12 +136,9 @@ impl RustLookupWitness {
     }
 
     /// Witness just the alias query result, whose reader does not open the full declaration.
-    pub(super) fn alias(alias: Option<&RustTypeAliasLookup>) -> Result<Self, String> {
+    pub(super) fn alias(alias: Option<&RustTypeAliasLookup>) -> Result<Self, RustWitnessError> {
         Ok(Self {
-            item_digest: alias
-                .map(signature_digest)
-                .transpose()
-                .map_err(|error| error.to_string())?,
+            item_digest: alias.map(signature_digest).transpose()?,
             ..Self::default()
         })
     }
@@ -132,7 +180,7 @@ mod tests {
 
     #[test]
     /// Different spellings of the same proof share a slot. A different proof of the same definition has its own slot.
-    fn a_rust_witness_addresses_the_selected_signature() -> Result<(), String> {
+    fn a_rust_witness_addresses_the_selected_signature() -> Result<(), Box<dyn std::error::Error>> {
         let declaration = NativeDeclaration {
             definition: LibraryDeclarationKey {
                 kind: LibraryDeclarationKind::Trait,
@@ -157,7 +205,7 @@ mod tests {
             implementations: Vec::new(),
             derive_macro: None,
         };
-        let observe = |path: &str, info| {
+        let observe = |path: &str, info| -> Result<_, Box<dyn std::error::Error>> {
             let item = RustItemMetadata {
                 canonical_path: path.into(),
                 definition_path: None,
@@ -165,12 +213,17 @@ mod tests {
                 kind: RustItemKind::Trait(info),
             };
             let mut declaration = declaration.clone();
-            declaration.signature_digest = Some(
-                declaration
-                    .digest_signature(true, &item.kind)
-                    .map_err(|error| error.to_string())?,
-            );
-            RustLookupWitness::item(&item.canonical_path, &item, Some(&declaration), false)
+            assert!(matches!(
+                RustLookupWitness::item(&item.canonical_path, &item, Some(&declaration), false),
+                Err(super::RustWitnessError::MissingSignatureDigest { identity }) if identity == declaration.definition.identity
+            ));
+            declaration.signature_digest = Some(declaration.digest_signature(true, &item.kind)?);
+            Ok(RustLookupWitness::item(
+                &item.canonical_path,
+                &item,
+                Some(&declaration),
+                false,
+            )?)
         };
         let original = observe("provider::Trait", trait_info.clone())?;
         let alias = observe("facade::Trait", trait_info.clone())?;

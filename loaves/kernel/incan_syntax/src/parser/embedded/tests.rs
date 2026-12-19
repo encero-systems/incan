@@ -9,8 +9,8 @@
 #[cfg(test)]
 mod embedded_fragment_tests {
     use super::{
-        CompileError, Declaration, EmbeddedFragmentExpr, EmbeddedNode, EmbeddedTypeShape, EmbeddedValue, Expr, Program,
-        Statement, parse, parse_with_source, parse_with_source_and_lex_errors,
+        ClaimedFragments, CompileError, Declaration, EmbeddedFragmentExpr, EmbeddedNode, EmbeddedTypeShape,
+        EmbeddedValue, Expr, Program, Span, Statement, parse, parse_with_source, parse_with_source_and_lex_errors,
     };
     use crate::lexer;
 
@@ -354,6 +354,16 @@ mod embedded_fragment_tests {
     // `loaves/compiler/incan_driver/src/session.rs`), which only falls back to `lex_tolerant` after the strict `lex()`
     // fails, and then reconciles the tolerant lexer's errors through `parse_with_source_and_lex_errors` rather than
     // dropping them outright. The test below exercises that exact reconciliation path directly.
+
+    /// Nested or overlapping claims must not hide a diagnostic that crosses individual fragment boundaries.
+    #[test]
+    fn fragment_claims_distinguish_containment_from_overlap() {
+        let claims = ClaimedFragments::new(vec![Span::new(4, 8), Span::new(1, 5), Span::new(2, 3)]);
+        assert!(claims.contains(Span::new(3, 5)));
+        assert!(!claims.contains(Span::new(3, 6)));
+        assert!(claims.overlaps(Span::new(3, 6)));
+        assert!(!claims.overlaps(Span::new(8, 9)));
+    }
 
     #[test]
     fn tolerant_lex_errors_inside_a_claimed_fragment_are_reconciled_away_but_real_errors_elsewhere_survive()

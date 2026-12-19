@@ -94,67 +94,10 @@ pub(crate) fn visit_value_reads(
     branches: &[ClosureBranch],
     mut retain: impl FnMut(StaticCollectionReadFacts),
 ) {
-    let mut observe = |operand: &Operand, operation: Option<StaticCollectionOperation>| {
-        let Operand::Place(read) = operand else { return };
-        let Some(global) = read.place.global() else { return };
-        if global.identity.kind != SemanticSourceTargetKind::Static {
-            return;
+    let mut observe = |operand: &Operand, operation| {
+        if let Some(read) = selected_value_read(operand, operation, statics, (source.span.start, statement, branches)) {
+            retain(read);
         }
-        let is_list = global.ty.collection_arguments(CollectionTypeId::List).is_some();
-        let is_snapshot_projection = is_list
-            && matches!(
-                read.place.projection.as_slice(),
-                [PlaceElem::Index(_) | PlaceElem::Slice { .. }]
-            );
-        match crate::decls::static_slot(statics, global) {
-            Ok(slot) if has_native_static_cell(&statics[slot]) => {}
-            Err(_) if is_snapshot_projection && matches!(global.identity.origin, SymbolOrigin::Module(_)) => {}
-            _ => return,
-        }
-        let (operation, fields, arity, operands) = match read.place.projection.as_slice() {
-            [PlaceElem::Index(key)] if is_list => (
-                StaticCollectionOperation::ListSnapshotIndex,
-                Vec::new(),
-                1,
-                checked_operand(0, key).into_iter().collect(),
-            ),
-            [PlaceElem::Index(key), ..] => (
-                StaticCollectionOperation::DictionaryEntry,
-                Vec::new(),
-                1,
-                checked_operand(0, key).into_iter().collect(),
-            ),
-            [PlaceElem::Slice { .. }] if is_list => {
-                (StaticCollectionOperation::ListSnapshotSlice, Vec::new(), 0, Vec::new())
-            }
-            _ => {
-                let Some(operation) = operation else { return };
-                let Some(fields) = checked_collection_fields(&read.place) else {
-                    return;
-                };
-                if fields.is_empty() && operation == StaticCollectionOperation::FieldCopy {
-                    return;
-                }
-                (operation, fields, 0, Vec::new())
-            }
-        };
-        retain(StaticCollectionReadFacts {
-            storage: StaticAccessFacts {
-                storage: global.identity.clone(),
-                storage_type: global.ty.clone(),
-                start: source.span.start,
-            },
-            receiver: StaticReceiverProjection {
-                fields,
-                statement,
-                branches: branches.to_vec(),
-            },
-            operation,
-            arity,
-            result: None,
-            operands,
-            match_bindings: Vec::new(),
-        });
     };
     crate::frame_format_uses::visit_format_operands(body, source, |operand, style| {
         observe(operand, Some(StaticCollectionOperation::Format(style)));
@@ -214,6 +157,75 @@ pub(crate) fn visit_value_reads(
         }
         _ => {}
     }
+}
+
+/// Select the guarded source and projected read from one reached operand.
+fn selected_value_read(
+    operand: &Operand,
+    operation: Option<StaticCollectionOperation>,
+    statics: &[StaticDeclaration],
+    (start, statement, branches): (usize, usize, &[ClosureBranch]),
+) -> Option<StaticCollectionReadFacts> {
+    let Operand::Place(read) = operand else { return None };
+    let Some(global) = read.place.global() else { return None };
+    if global.identity.kind != SemanticSourceTargetKind::Static {
+        return None;
+    }
+    let is_list = global.ty.collection_arguments(CollectionTypeId::List).is_some();
+    let is_snapshot_projection = is_list
+        && matches!(
+            read.place.projection.as_slice(),
+            [PlaceElem::Index(_) | PlaceElem::Slice { .. }]
+        );
+    match crate::decls::static_slot(statics, global) {
+        Ok(slot) if has_native_static_cell(&statics[slot]) => {}
+        Err(_) if is_snapshot_projection && matches!(global.identity.origin, SymbolOrigin::Module(_)) => {}
+        _ => return None,
+    }
+    let (operation, fields, arity, operands) = match read.place.projection.as_slice() {
+        [PlaceElem::Index(key)] if is_list => (
+            StaticCollectionOperation::ListSnapshotIndex,
+            Vec::new(),
+            1,
+            checked_operand(0, key).into_iter().collect(),
+        ),
+        [PlaceElem::Index(key), ..] => (
+            StaticCollectionOperation::DictionaryEntry,
+            Vec::new(),
+            1,
+            checked_operand(0, key).into_iter().collect(),
+        ),
+        [PlaceElem::Slice { .. }] if is_list => {
+            (StaticCollectionOperation::ListSnapshotSlice, Vec::new(), 0, Vec::new())
+        }
+        _ => {
+            let Some(operation) = operation else { return None };
+            let Some(fields) = checked_collection_fields(&read.place) else {
+                return None;
+            };
+            if fields.is_empty() && operation == StaticCollectionOperation::FieldCopy {
+                return None;
+            }
+            (operation, fields, 0, Vec::new())
+        }
+    };
+    Some(StaticCollectionReadFacts {
+        storage: StaticAccessFacts {
+            storage: global.identity.clone(),
+            storage_type: global.ty.clone(),
+            start,
+        },
+        receiver: StaticReceiverProjection {
+            fields,
+            statement,
+            branches: branches.to_vec(),
+        },
+        operation,
+        arity,
+        result: None,
+        operands,
+        match_bindings: Vec::new(),
+    })
 }
 
 /// Retain the selected cell and result bindings of a match performed entirely under a shared guard.
@@ -546,6 +558,30 @@ pub(crate) fn declare_read(
         }
         return Ok(reader);
     }
+    declare_guarded_receiver(
+        frame,
+        read,
+        (storage, slot, root),
+        native_owner,
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )
+}
+
+/// Select guard callbacks for matches and dictionary changes before ordinary observations.
+fn declare_guarded_receiver(
+    frame: &FrameSelection<'_>,
+    read: &StaticCollectionReadFacts,
+    (storage, slot, root): (&StaticDeclaration, usize, PlanType),
+    native_owner: &str,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<Option<(GuardedReadSignature, CalleeKind)>, String> {
+    let access = &read.storage;
     let fields = &read.receiver.fields;
     let binding = static_binding_suffix(storage, &frame.program.decorated_bindings);
     let lexical = HelperSite::closure_suffix(&read.receiver.branches, read.receiver.statement);
@@ -621,6 +657,32 @@ pub(crate) fn declare_read(
             guard,
         )));
     }
+    declare_guarded_observation(
+        frame,
+        read,
+        (storage, slot, root),
+        native_owner,
+        &suffix,
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )
+}
+
+/// Close and retain the guarded ABI for a checked collection or projected field observation.
+fn declare_guarded_observation(
+    frame: &FrameSelection<'_>,
+    read: &StaticCollectionReadFacts,
+    (storage, slot, root): (&StaticDeclaration, usize, PlanType),
+    native_owner: &str,
+    suffix: &str,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<Option<(GuardedReadSignature, CalleeKind)>, String> {
+    let fields = &read.receiver.fields;
     if let StaticCollectionOperation::TextComparison(comparison) = read.operation {
         if close_field_path(frame, root.clone(), fields, intrinsics)? != PlanType::String {
             return Ok(None);
@@ -640,7 +702,7 @@ pub(crate) fn declare_read(
         externals.push(helper.declare(span));
         let signature = GuardedReadSignature::observation(
             native_owner,
-            &suffix,
+            suffix,
             shared_receiver_type(root)?,
             [parameter],
             PlanType::Bool,
@@ -658,7 +720,7 @@ pub(crate) fn declare_read(
             frame,
             read.operation,
             native_owner,
-            &suffix,
+            suffix,
             root,
             selected,
             fields,
@@ -698,7 +760,7 @@ pub(crate) fn declare_read(
     )?;
     let declaration = guarded_collection_declaration(&collection, &operation, &parameters, &result, span)?;
     let signature = GuardedReadSignature::new(
-        GuardedReadSignature::name(native_owner, &suffix),
+        GuardedReadSignature::name(native_owner, suffix),
         root_reference,
         &declaration.parameters[1..],
         result,

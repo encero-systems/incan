@@ -1,8 +1,6 @@
 //! Native adapter fixtures and supported build profiles.
 
-use super::{
-    PrivateOutput, UnitKind, debuginfo, incremental_session, native_incremental, optimization_level, split_debuginfo,
-};
+use super::{PrivateOutput, UnitKind, debuginfo, native_incremental, optimization_level, split_debuginfo};
 use std::path::{Path, PathBuf};
 
 const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: Callable[(int) -> bool]) -> bool:
@@ -571,11 +569,22 @@ fn a_program_s_incremental_session_is_named_by_the_crates_it_links() -> Result<(
     let library = crates.path().join("libfacet.rlib");
     std::fs::write(&library, b"facet built under one metadata")?;
     let linked = vec![("facet".to_owned(), library.clone())];
-    let first = incremental_session(units.path(), "oven", "abc", &linked)?;
+    let legacy = units.path().join(".oven.abc.0000000000000000.rustc-incremental");
+    let working = legacy.join("crate/session-working");
+    std::fs::create_dir_all(&working)?;
+    let held =
+        PrivateOutput::acquire(units.path(), "oven", "abc")?.ok_or("could not hold the fixture's private output")?;
+    let first = held.incremental_session(units.path(), "oven", "abc", &linked)?;
     assert!(first.is_dir());
-    assert_eq!(incremental_session(units.path(), "oven", "abc", &linked)?, first);
+    assert!(legacy.is_dir(), "the legacy session was still working");
+    std::fs::remove_dir(working)?;
+    let outside = units.path().join(".oven.abc.1111111111111111.rustc-incremental");
+    std::fs::create_dir(&outside)?;
+    assert_eq!(held.incremental_session(units.path(), "oven", "abc", &linked)?, first);
+    assert!(!legacy.exists(), "the indexed legacy session finished");
+    assert!(outside.is_dir(), "an entry outside the index was inspected");
     std::fs::write(&library, b"facet built under another metadata")?;
-    let second = incremental_session(units.path(), "oven", "abc", &linked)?;
+    let second = held.incremental_session(units.path(), "oven", "abc", &linked)?;
     assert_ne!(second, first, "a changed linked crate kept the earlier session");
     assert!(second.is_dir());
     assert!(!first.exists(), "the session named for the earlier crates was kept");

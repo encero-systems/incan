@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use incan_mir_plan_native::{ExternalFunction, StaticCell};
+use incan_mir_plan_native::StaticCell;
 use incan_semantics_core::body_ir::BodyIrModule;
 
 use crate::native_type_identity::ConstructorIndex;
 
 use super::{FrameAddress, OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames, SourcePositions};
 use crate::classes::body_module_identity;
-use crate::frame_instances::merge_externals;
+use crate::frame_instances::ExternalBatch;
 
 impl PreparedOrdinaryFrames {
     /// Follow checked calls in owning frame order and admit each reached callable application once.
@@ -21,7 +21,7 @@ impl PreparedOrdinaryFrames {
         locations: &[SourcePositions<'_>],
         sources: &[String],
         templates: (&BodyIrModule, &ConstructorIndex),
-        externals: &mut Vec<ExternalFunction>,
+        externals: &mut ExternalBatch<'_>,
         positions: &mut BTreeMap<Arc<str>, usize>,
         pending: &mut Vec<PendingFrame>,
         cells: &mut Vec<StaticCell>,
@@ -78,7 +78,7 @@ impl PreparedOrdinaryFrames {
                 let mut calls = declaration.prologue_externals(&self.context, selected.file);
                 calls.extend(selected.declare_selected_inputs(&self.intrinsics, address.role(), &mut declaration)?);
                 let runtime_inputs = self.runtime_inputs(&calls);
-                merge_externals(externals, calls)?;
+                externals.merge(calls)?;
                 let name = Arc::from(declaration.native_owner());
                 let helpers = declaration.take_lifted_declarations();
                 let method = pending.len();

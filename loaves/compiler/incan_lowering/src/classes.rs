@@ -79,7 +79,16 @@ pub fn frame_type(
 /// frame after an edit moves it. A frame the compiler generated, or one without a checked declaration, keeps its
 /// host's naming.
 pub fn function_name(module: &BodyIrModule, body: &Body) -> String {
-    match declared_frame_name(module, body) {
+    function_name_with_overloads(module, body, |identity| has_overloaded_name(module, identity))
+}
+
+/// Resolve the same native name with an overload lookup already prepared by a batch caller.
+pub(crate) fn function_name_with_overloads(
+    module: &BodyIrModule,
+    body: &Body,
+    overloaded: impl FnOnce(&CanonicalSymbolId) -> bool,
+) -> String {
+    match declared_frame_name(module, body, overloaded) {
         Some(name) => name,
         None => host_frame_name(module, body),
     }
@@ -100,7 +109,11 @@ pub(crate) fn callable_binding_component(body: &Body, identity: &CanonicalSymbol
 /// type arguments. Parameter types are spelled for a single definition too, so adding or removing an overload renames
 /// no other frame. In its own module a function that shares its name with no other function keeps its source name, by
 /// which entries and tests are called; a partial is called as the function it presets.
-fn declared_frame_name(module: &BodyIrModule, body: &Body) -> Option<String> {
+fn declared_frame_name(
+    module: &BodyIrModule,
+    body: &Body,
+    overloaded: impl FnOnce(&CanonicalSymbolId) -> bool,
+) -> Option<String> {
     let identity = body.canonical.as_ref()?;
     if body.span.is_generated() {
         return None;
@@ -114,7 +127,7 @@ fn declared_frame_name(module: &BodyIrModule, body: &Body) -> Option<String> {
     };
     match &identity.kind {
         SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Partial if local => {
-            if !has_overloaded_name(module, identity) {
+            if !overloaded(identity) {
                 return Some(body.name.clone());
             }
             Some(format!("{prefix}_overload{}", signature(body, identity)))
@@ -264,10 +277,15 @@ fn host_frame_name(module: &BodyIrModule, body: &Body) -> String {
 
 /// Read explicit checked entry identities; an ordinary imported main keeps ordinary function semantics.
 pub fn is_program_entry(module: &BodyIrModule, body: &Body) -> bool {
+    body.name == "main" && is_named_program_entry(module, body, &function_name(module, body))
+}
+
+/// Determine program entry membership when the caller already selected the native frame name.
+pub(crate) fn is_named_program_entry(module: &BodyIrModule, body: &Body, name: &str) -> bool {
     if body.name != "main" {
         return false;
     }
-    if function_name(module, body) == "main" {
+    if name == "main" {
         return true;
     }
     match &body.canonical {

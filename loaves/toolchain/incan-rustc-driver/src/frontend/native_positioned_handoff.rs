@@ -53,6 +53,17 @@ pub(super) struct PositionedNativeHandoff<P = StagedLoafPublication, A = crate::
     pub(super) body_count: Option<(PathBuf, usize)>,
 }
 
+/// Paths admitted for one positioned receipt under the process placement that will consume it.
+struct PositionedPaths {
+    output: PathBuf,
+    staging: PathBuf,
+    ranges: PathBuf,
+    carriers: Option<Vec<(String, PathBuf)>>,
+    objects: Option<PathBuf>,
+    body_count_slot: Option<PathBuf>,
+    capture: Option<PathBuf>,
+}
+
 impl<P: Serialize, A: Serialize> PositionedNativeHandoff<P, A> {
     /// Seal the packet that Oven authenticates against the macro-reach receipt.
     pub(super) fn write(&self, path: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>> {
@@ -86,67 +97,45 @@ impl<P: Serialize, A: Serialize> PositionedNativeHandoff<P, A> {
 impl PositionedNativeHandoff {
     /// Reopen the already prepared native inputs from the selected process's authenticated staging.
     fn compile(mut self, packet: &Path, worker: Option<CheckedWorker<'_>>) -> Result<(), Box<dyn std::error::Error>> {
-        let [_, crate_name, original_output, sysroot, ..] = self.arguments.as_slice() else {
+        let arguments = std::mem::take(&mut self.arguments);
+        let [_, crate_name, original_output, sysroot, ..] = arguments.as_slice() else {
             return Err("prepared native receipt omitted its unit arguments".into());
         };
         let original_output = Path::new(original_output);
-        let mut carriers = None;
-        let mut objects = None;
-        let mut capture = self.capture.take();
-        let body_count_slot = worker
-            .as_ref()
-            .map(|worker| worker.exchange.join("out/checked-body-counts.crumb"));
         if self.governed != worker.is_some() {
             return Err("prepared native receipt arrived in a different process placement".into());
         }
         let local_identity;
-        let (identity, output, staging, ranges) = if let Some(worker) = worker {
-            if packet != worker.exchange.join("in/request.rustc-handoff")
-                || Path::new(sysroot).canonicalize()? != worker.identity.sysroot
-            {
-                return Err("prepared native receipt differs from the worker's request slot or sysroot".into());
-            }
-            let inputs = worker.exchange.join("in");
-            let outputs = worker.exchange.join("out");
-            if let Some(records) = &mut self.products {
-                records.root = inputs.join("records");
-            }
-            if self.report.is_some() {
-                self.report = Some(outputs.join("report"));
-            }
-            if capture.is_some() {
-                capture = Some(inputs.join("sources"));
-            }
-            carriers = place_governed_link(
-                &inputs,
-                &outputs,
-                &mut self.shared_native,
-                &mut self.installed,
-                &mut self.rustc_args,
-            )?;
-            objects = carriers.as_ref().map(|_| inputs.join("objects"));
-            crate::rustc_process::apply_worker_link_options(&mut self.rustc_args, worker.link_options);
-            let name = original_output
-                .file_name()
-                .ok_or("prepared native output has no file name")?;
-            (
-                worker.identity,
-                outputs.join("products").join(name),
-                inputs.join("checked"),
-                inputs.join("checked-frames"),
-            )
+        let (identity, paths) = if let Some(worker) = worker {
+            let paths = self.place_governed(packet, Path::new(sysroot), original_output, &worker)?;
+            (worker.identity, paths)
         } else {
-            if !self.matches_detached_stage(packet) {
+            if !self.matches_detached_stage(packet, &arguments) {
                 return Err("prepared native receipt is outside its issued staging directory".into());
             }
             local_identity = crate::identity::verify(Path::new(sysroot))?;
             (
                 &local_identity,
-                original_output.to_path_buf(),
-                self.staging.clone(),
-                self.staging.join("checked-frames"),
+                PositionedPaths {
+                    output: original_output.to_path_buf(),
+                    staging: self.staging.clone(),
+                    ranges: self.staging.join("checked-frames"),
+                    carriers: None,
+                    objects: None,
+                    body_count_slot: None,
+                    capture: self.capture.take(),
+                },
             )
         };
+        let PositionedPaths {
+            output,
+            staging,
+            ranges,
+            carriers,
+            objects,
+            body_count_slot,
+            capture,
+        } = paths;
         let publication_directory = output.parent().ok_or("native publication has no directory")?;
         if let Some(publication) = &mut self.publication {
             publication.adopt(publication_directory)?;
@@ -219,7 +208,7 @@ impl PositionedNativeHandoff {
         if let Some((report, evaluations)) = self.body_count {
             let slot = body_count_slot.as_deref().unwrap_or(&report);
             if let Err(reason) =
-                crate::checked_body_counts::publish_transferred_provider(slot, &report, &self.arguments[0], evaluations)
+                crate::checked_body_counts::publish_transferred_provider(slot, &report, &arguments[0], evaluations)
             {
                 tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
             }
@@ -227,11 +216,55 @@ impl PositionedNativeHandoff {
         Ok(())
     }
 
+    /// Map the issued input and output members to the authenticated worker exchange before opening any payload.
+    fn place_governed(
+        &mut self,
+        packet: &Path,
+        sysroot: &Path,
+        original_output: &Path,
+        worker: &CheckedWorker<'_>,
+    ) -> Result<PositionedPaths, Box<dyn std::error::Error>> {
+        if packet != worker.exchange.join("in/request.rustc-handoff")
+            || sysroot.canonicalize()? != worker.identity.sysroot
+        {
+            return Err("prepared native receipt differs from the worker's request slot or sysroot".into());
+        }
+        let inputs = worker.exchange.join("in");
+        let outputs = worker.exchange.join("out");
+        if let Some(records) = &mut self.products {
+            records.root = inputs.join("records");
+        }
+        if self.report.is_some() {
+            self.report = Some(outputs.join("report"));
+        }
+        let capture = self.capture.take().map(|_| inputs.join("sources"));
+        let carriers = place_governed_link(
+            &inputs,
+            &outputs,
+            &mut self.shared_native,
+            &mut self.installed,
+            &mut self.rustc_args,
+        )?;
+        let objects = carriers.as_ref().map(|_| inputs.join("objects"));
+        crate::rustc_process::apply_worker_link_options(&mut self.rustc_args, worker.link_options);
+        let name = original_output
+            .file_name()
+            .ok_or("prepared native output has no file name")?;
+        Ok(PositionedPaths {
+            output: outputs.join("products").join(name),
+            staging: inputs.join("checked"),
+            ranges: inputs.join("checked-frames"),
+            carriers,
+            objects,
+            body_count_slot: Some(outputs.join("checked-body-counts.crumb")),
+            capture,
+        })
+    }
+
     /// Require the packet and ordinary staging directory to name the same unpublished output.
-    fn matches_detached_stage(&self, packet: &Path) -> bool {
+    fn matches_detached_stage(&self, packet: &Path, arguments: &[String]) -> bool {
         !self.governed
-            && self
-                .arguments
+            && arguments
                 .get(2)
                 .is_some_and(|output| Path::new(output).with_extension("rustc-handoff") == packet)
             && self.staging.parent() == packet.parent()
@@ -267,7 +300,8 @@ pub(crate) fn compile_positioned_handoff(
         );
     }
     drop(encoded);
-    let staging = (worker.is_none() && receipt.matches_detached_stage(path)).then(|| receipt.staging.clone());
+    let staging =
+        (worker.is_none() && receipt.matches_detached_stage(path, &receipt.arguments)).then(|| receipt.staging.clone());
     let result = receipt.compile(path, worker);
     if let Some(staging) = staging {
         let packet = std::fs::remove_file(path);

@@ -1,11 +1,14 @@
 //! Bind the selected program and test entries using native callable declarations.
 
-use incan_mir_plan_native::{Carrier, EnumDeclaration, Plan, PlanType};
-use incan_semantics_core::body_ir::BodyIrModule;
+use std::collections::{HashMap, HashSet};
 
-use crate::async_::{async_test_name, evaluator_name};
+use incan_mir_plan_native::{Carrier, EnumDeclaration, FunctionSlot, Plan, PlanType};
+use incan_semantics_core::body_ir::{Body, BodyIrModule};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
+
+use crate::async_::{async_test_name, evaluator_name_for};
 use crate::body_index::BodyIndex;
-use crate::classes::{function_name, is_program_entry};
+use crate::classes::{function_name, function_name_with_overloads, is_program_entry};
 use crate::plan_indices::table_position;
 
 /// Keep the unit's checked selector order while resolving canonical entries to their native wrappers.
@@ -26,14 +29,15 @@ fn selected_program_entries(context: &BodyIrModule, bodies: &BodyIndex) -> Resul
 
 /// The few selected source names a complete native Plan needs after releasing its checked context.
 pub(crate) struct PlanEntries<'a> {
-    tests: Vec<SelectedTest<'a>>,
+    tests: &'a [String],
+    frames: HashMap<&'a str, Vec<TestFrame>>,
     programs: Result<Option<Vec<String>>, String>,
 }
 
-/// One requested test name and the ordered authored frames under that name in its declaring module.
-struct SelectedTest<'a> {
-    name: &'a str,
-    frames: Vec<(String, String)>,
+/// Native wrapper and evaluator names for one authored test frame.
+struct TestFrame {
+    native: String,
+    evaluator: String,
 }
 
 /// The ABI facts the ordered test roster validates from either source of declarations.
@@ -63,17 +67,7 @@ impl<'a> PlanEntries<'a> {
     ) -> Result<Self, String> {
         let positions = bodies.modules()?.get(entry_owner).map_or(&[][..], Vec::as_slice);
         let frames = positions.iter().map(|position| &context.bodies[*position]);
-        let tests = tests
-            .iter()
-            .map(|name| SelectedTest {
-                name,
-                frames: frames
-                    .clone()
-                    .filter(|body| body.name == *name)
-                    .map(|body| (function_name(context, body), evaluator_name(context, body)))
-                    .collect(),
-            })
-            .collect();
+        let selected = checked_test_frames(context, entry_owner, tests, frames.clone());
         let programs = if kind != "program" {
             Ok(Some(Vec::new()))
         } else if frames.clone().any(|body| is_program_entry(context, body)) {
@@ -83,13 +77,24 @@ impl<'a> PlanEntries<'a> {
         } else {
             Ok(None)
         };
-        Ok(Self { tests, programs })
+        Ok(Self {
+            tests,
+            frames: selected,
+            programs,
+        })
     }
 
     /// Apply the same checked entry binding to the callable declarations in a completed Plan.
     pub(crate) fn apply(self, mut plan: Plan) -> Result<Option<Plan>, String> {
+        let selected = self
+            .frames
+            .values()
+            .flatten()
+            .map(|frame| frame.evaluator.as_str())
+            .collect();
+        let functions = test_evaluators(&plan.functions, &selected);
         let entries = self.resolve(&plan.enums, |evaluator, visit| {
-            for function in plan.functions.iter().filter(|function| function.name == evaluator) {
+            for function in functions.get(evaluator).into_iter().flatten() {
                 visit(TestEntryAbi {
                     has_parameters: !function.parameters.is_empty(),
                     output: &function.return_type,
@@ -112,7 +117,7 @@ impl<'a> PlanEntries<'a> {
         enums: &[EnumDeclaration],
         declarations: impl FnMut(&str, &mut VisitTestEntry<'_>) -> Result<(), String>,
     ) -> Result<ResolvedEntries, String> {
-        let tests = collected_test_entries(&self.tests, enums, declarations)?;
+        let tests = collected_test_entries(self.tests, &self.frames, enums, declarations)?;
         Ok(ResolvedEntries {
             tests,
             programs: self.programs?,
@@ -120,16 +125,99 @@ impl<'a> PlanEntries<'a> {
     }
 }
 
+/// The distinct function spans for one authored name in the entry module. Multiple instantiations of a
+/// single declaration keep the same span and do not become overloads.
+struct FunctionSpans {
+    first: HirSourceSpan,
+    multiple: bool,
+}
+
+impl FunctionSpans {
+    /// Compare a checked declaration, including a partial, against the source function group.
+    fn displaces(&self, identity: &CanonicalSymbolId) -> bool {
+        self.multiple || self.first != identity.declaration_span
+    }
+}
+
+/// Index the checked frames by requested name. Only a locally named frame needs overload evidence.
+fn checked_test_frames<'a, 'body>(
+    context: &BodyIrModule,
+    entry_owner: &str,
+    tests: &'a [String],
+    frames: impl Iterator<Item = &'body Body>,
+) -> HashMap<&'a str, Vec<TestFrame>> {
+    let mut requested: HashMap<&str, Vec<&Body>> = tests.iter().map(|name| (name.as_str(), Vec::new())).collect();
+    if requested.is_empty() {
+        return HashMap::new();
+    }
+    let local = entry_owner == context.module_id.path();
+    let mut groups = HashMap::<_, FunctionSpans>::new();
+    for body in frames {
+        if local
+            && let Some(identity) = body.canonical.as_ref()
+            && identity.kind == SemanticSourceTargetKind::Function
+        {
+            let span = identity.declaration_span;
+            groups
+                .entry(identity.declaration_name.as_str())
+                .and_modify(|group| group.multiple |= span != group.first)
+                .or_insert(FunctionSpans {
+                    first: span,
+                    multiple: false,
+                });
+        }
+        if let Some(matches) = requested.get_mut(body.name.as_str()) {
+            matches.push(body);
+        }
+    }
+    requested
+        .into_iter()
+        .map(|(name, bodies)| {
+            let matches = bodies
+                .into_iter()
+                .map(|body| {
+                    let native = function_name_with_overloads(context, body, |identity| {
+                        groups
+                            .get(identity.declaration_name.as_str())
+                            .is_some_and(|group| group.displaces(identity))
+                    });
+                    let evaluator = evaluator_name_for(context, body, native.clone());
+                    TestFrame { native, evaluator }
+                })
+                .collect();
+            (name, matches)
+        })
+        .collect()
+}
+
+/// Index only the requested evaluator ABI rows, preserving all matching declarations in Plan order.
+fn test_evaluators<'a>(
+    functions: &'a [FunctionSlot],
+    selected: &HashSet<&str>,
+) -> HashMap<&'a str, Vec<&'a FunctionSlot>> {
+    let mut matched: HashMap<&str, Vec<&FunctionSlot>> = HashMap::new();
+    if !selected.is_empty() {
+        for function in functions {
+            let name = function.name.as_str();
+            if selected.contains(name) {
+                matched.entry(name).or_default().push(function);
+            }
+        }
+    }
+    matched
+}
+
 /// Resolve zero-argument tests returning None or Result[None, E]; rustc's test harness reports Err as failure.
 fn collected_test_entries(
-    tests: &[SelectedTest<'_>],
+    tests: &[String],
+    frames: &HashMap<&str, Vec<TestFrame>>,
     enums: &[EnumDeclaration],
     mut declarations: impl FnMut(&str, &mut VisitTestEntry<'_>) -> Result<(), String>,
 ) -> Result<Vec<String>, String> {
     let mut entries = Vec::new();
-    for SelectedTest { name, frames } in tests {
+    for name in tests {
         let mut found = false;
-        for (native, evaluator) in frames {
+        for TestFrame { native, evaluator } in frames.get(name.as_str()).into_iter().flatten() {
             declarations(evaluator, &mut |abi| {
                 if abi.has_parameters || !test_return_type(abi.output, enums) {
                     return Err(format!(

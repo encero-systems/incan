@@ -259,6 +259,8 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
     let placed = positioned_product(&product, &nodes, "positions.incn", 10, &mut names)?;
     assert_eq!(names, vec!["helper".to_owned()]);
     assert!(placed == positioned_product(&product, &nodes, "positions.incn", 10, &mut Vec::new())?);
+    let owner = internal_models_bindings::mapped_bytes(&captured)?;
+    let capture = internal_models_bindings::complete_view(&owner).ok_or("missing capture view")?;
     let finalize = |reused: bool, frames: &[Function]| {
         finalized_plan_product(
             Some(&text),
@@ -267,7 +269,7 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
             reused,
             Vec::new(),
             &nodes,
-            &captured,
+            &capture,
             |names| {
                 assert_eq!(names, ["helper"]);
                 Ok(frames.iter().collect())

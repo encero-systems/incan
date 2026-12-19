@@ -1,5 +1,7 @@
 //! Resolution of source type annotations and rendering of checked types as Rust arguments.
 
+use crate::ast::Spanned;
+
 use super::{
     CallableParam, CollectionTypeId, ResolvedType, RustImportBindingKind, RustItemInfo, SemanticSourceTargetKind,
     SymbolKind, SymbolTable, Type, UNION_TYPE_NAME, collections, numerics, surface_types, union_ty,
@@ -92,10 +94,7 @@ where
         Type::Qualified(segments) => resolve_qualified_rust_type_path(segments, symbols),
         Type::Dotted(segments) => resolve_qualified_type(segments).unwrap_or(ResolvedType::Unknown),
         Type::Simple(name) => resolve_simple_type(name, symbols),
-        Type::ConstrainedPrimitive(name, _) => {
-            let base = Type::Simple(name.clone());
-            resolve(&base)
-        }
+        Type::ConstrainedPrimitive(name, _) => resolve_simple_type(name, symbols),
         Type::Generic(name, args) => {
             if let [argument] = args.as_slice()
                 && is_callable_annotation(name)
@@ -155,27 +154,7 @@ where
             }
         }
         Type::IntLiteral(value) => ResolvedType::TypeVar(value.repr.clone()),
-        Type::Function(params, ret) => {
-            // A `mut`-marked parameter keeps its type and carries the marker on the callable parameter (#1790).
-            let resolved_params: Vec<_> = params
-                .iter()
-                .map(|param| match &param.node {
-                    Type::SignatureParameter(parameter) => CallableParam::named_with_default(
-                        parameter.name.clone(),
-                        value_slot(&parameter.ty.node, resolve(&parameter.ty.node), parameter.is_mut),
-                        parameter.kind,
-                        parameter.omittable,
-                    )
-                    .with_mut(parameter.is_mut),
-                    Type::MutParam(inner) => {
-                        CallableParam::positional(value_slot(&inner.node, resolve(&inner.node), true)).with_mut(true)
-                    }
-                    other => CallableParam::positional(value_slot(other, resolve(other), false)),
-                })
-                .collect();
-            let resolved_ret = value_slot(&ret.node, resolve(&ret.node), false);
-            ResolvedType::Function(resolved_params, Box::new(resolved_ret))
-        }
+        Type::Function(params, ret) => resolve_function_annotation(params, &ret.node, &resolve, &value_slot),
         Type::AsyncFunction(_) => ResolvedType::Unknown,
         Type::SignatureParameter(parameter) => resolve(&parameter.ty.node),
         Type::Ref(inner) => ResolvedType::Ref(Box::new(resolve(&inner.node))),
@@ -194,6 +173,32 @@ where
         Type::SelfType => ResolvedType::SelfType,
         Type::Infer => ResolvedType::CallSiteInfer,
     }
+}
+
+/// Preserve the parameter names, defaults, and mutability that belong to a checked callable annotation.
+fn resolve_function_annotation(
+    params: &[Spanned<Type>],
+    ret: &Type,
+    resolve: &impl Fn(&Type) -> ResolvedType,
+    value_slot: &impl Fn(&Type, ResolvedType, bool) -> ResolvedType,
+) -> ResolvedType {
+    let resolved_params = params
+        .iter()
+        .map(|param| match &param.node {
+            Type::SignatureParameter(parameter) => CallableParam::named_with_default(
+                parameter.name.clone(),
+                value_slot(&parameter.ty.node, resolve(&parameter.ty.node), parameter.is_mut),
+                parameter.kind,
+                parameter.omittable,
+            )
+            .with_mut(parameter.is_mut),
+            Type::MutParam(inner) => {
+                CallableParam::positional(value_slot(&inner.node, resolve(&inner.node), true)).with_mut(true)
+            }
+            other => CallableParam::positional(value_slot(other, resolve(other), false)),
+        })
+        .collect();
+    ResolvedType::Function(resolved_params, Box::new(value_slot(ret, resolve(ret), false)))
 }
 
 /// Authenticate the trait constructor at a stored slot; a bare arrow retains its existing pointer representation.

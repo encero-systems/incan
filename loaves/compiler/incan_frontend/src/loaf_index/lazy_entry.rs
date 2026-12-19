@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::manifest_input::compiler_generation;
 use super::manifest_input::{self, Generation, generation};
-use super::{LoafArtifact, LoafEntry, LoafIdentity, LoafIndexError, LoafNamespace};
+use super::{LIBRARY_MANIFEST_EXTENSION, LoafArtifact, LoafEntry, LoafIdentity, LoafIndexError, LoafNamespace};
 use crate::api_metadata::ApiDeclaration;
 use crate::library_manifest::capabilities::Contributions;
 use crate::library_manifest::compiler_records::RecordFamily;
@@ -541,15 +541,17 @@ impl IndexedLoaf {
         }
     }
 
-    /// The type scope of a module in the selected Loaf's authenticated directory.
+    /// The authenticated type scope of a module. Only an absent row yields `None`; invalid contents refuse admission.
     pub fn type_scope(&self, module: &[String]) -> Result<Option<ModuleTypeScope>, LoafIndexError> {
         let Some(values) = self.named_records(RecordFamily::TypeScope.as_str(), &module.join("::"))? else {
             return Ok(None);
         };
         let [scope] = values.as_slice() else {
-            return Ok(None);
+            return Err(self.inventory_mismatch("a type scope must select exactly one record"));
         };
-        Ok(serde_json::from_value(scope.clone()).ok())
+        ModuleTypeScope::deserialize(scope)
+            .map(Some)
+            .map_err(|error| self.inventory_mismatch(&format!("invalid type scope: {error}")))
     }
 
     /// Share the checked declaration under its attributed key, and retain an invalid publication's refusal.
@@ -648,6 +650,22 @@ impl IndexedLoaf {
     /// Retain the checked path directory across named reads in this compilation.
     fn path_install_facts(&self) -> Result<Option<Arc<PathInstallFacts>>, LoafIndexError> {
         self.path_install.get_or_init(|| self.read_path_install_facts()).clone()
+    }
+
+    /// Fetch one checked anchor from the archive that belongs to this indexed path generation.
+    pub(super) fn path_docstring(&self, anchor: &str) -> Result<Option<String>, LoafIndexError> {
+        let path = self
+            .dir
+            .join(format!("{}.{LIBRARY_MANIFEST_EXTENSION}", artifact_stem(&self.name)));
+        self.validate_path_generation(&path)?;
+        let facts = self
+            .path_install_facts()?
+            .ok_or_else(|| self.inventory_mismatch("missing checked documentation archive"))?;
+        let sections = facts
+            .docstring(anchor)
+            .map_err(|error| self.inventory_mismatch(&error.to_string()))?;
+        self.validate_path_generation(&path)?;
+        Ok(sections)
     }
 
     /// Reuse a guarded path inventory without materializing the manifest's other facts.

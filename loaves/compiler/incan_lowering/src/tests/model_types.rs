@@ -426,7 +426,7 @@ const IMPORTED_OWNER_CASES: &[SourceMutRow<CanonicalSymbolId, String>] = &[
                 close_layout(&NominalInstance {
                     declaration: template.clone(),
                     argument_identities: argument_identities(&declarations, &arguments),
-                    arguments,
+                    arguments: arguments.into(),
                     ancestors: Vec::new(),
                 })
             };

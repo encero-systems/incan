@@ -16,7 +16,9 @@ use crate::plan_product_inputs::{
     ProductInputs, linked_crates, ordinary_product_inputs, positioned_frame, producer_generation,
 };
 use crate::program_entries::{ProductWriter, RecordOwner, record_lowered_ordinary};
-use crate::scalar_store::{event_nodes, event_reference, report_scalar, retained_module_scalar, retained_scalar};
+use crate::scalar_store::{
+    event_nodes, event_reference, report_retained_scalar, restore_keyed_product, retained_module_scalar,
+};
 
 #[path = "prepared_positioned_modules.rs"]
 mod positioned;
@@ -209,7 +211,7 @@ impl OrdinaryProducts {
         if let Some(product) = self.restore_module_member(prepared, position, owner, inputs)? {
             return Ok(Some(product));
         }
-        let Some((function, runtime, references, helpers, encoded)) = retained_scalar(
+        let Ok(((function, runtime, references, helpers, encoded), capture)) = restore_keyed_product(
             &self.directory,
             &inputs.key,
             &self.nominals,
@@ -226,7 +228,7 @@ impl OrdinaryProducts {
         if prepared.unadmitted_instance(&instances).is_some() {
             return Ok(None);
         }
-        report_scalar(
+        report_retained_scalar(
             Some(&self.report),
             &owner.event(
                 &self.directory,
@@ -237,6 +239,7 @@ impl OrdinaryProducts {
                 &references,
                 &inputs.positions,
             ),
+            capture,
         )?;
         Ok(Some((function, runtime, instances, helpers)))
     }
@@ -253,22 +256,14 @@ impl OrdinaryProducts {
             return Ok(None);
         };
         let name = prepared.pending[position].name.as_ref();
-        let Some((selected, view)) = page.event(name).zip(page.event_view(name)) else {
+        let Ok(Some(selected)) = page.select_event(name, &owner.identity) else {
             return Ok(None);
         };
-        let Some(restored) = retained_module_scalar(&view, inputs, &self.nominals, &self.linked, &prepared.context)
+        let Some(restored) = retained_module_scalar(&selected, inputs, &self.nominals, &self.linked, &prepared.context)
         else {
             return Ok(None);
         };
         let event = restored.event;
-        if event.key != selected.key
-            || event.function != selected.function
-            || event.identity != selected.symbol
-            || (selected.identity == selected.symbol && selected.symbol != owner.identity)
-            || !page.owns_event(&event.module)
-        {
-            return Ok(None);
-        }
         let (function, runtime, references, helpers, requests) = restored.product;
         let Some(instances) = restore_requests(&requests, &prepared.context, Some(&prepared.program)) else {
             return Ok(None);

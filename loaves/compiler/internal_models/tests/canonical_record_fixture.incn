@@ -1,0 +1,22 @@
+"""Shared canonical record fixtures from the native checker and the production encoder."""
+
+from checker_records import CheckedRecord, CodecFault, encode_record, from_native_fields, from_native_final_fields
+from rust::incan_frontend::checker_records import fixture_record
+
+
+pub def encoded_record(record: CheckedRecord) -> Result[bytes, CodecFault]:
+    """
+    Encode one record through the production codec.
+
+    The codec borrows its record, so a body that calls it is proven whole. The controls build their records with
+    ordinary Incan and call this body, which only lends the record it was given.
+    """
+    return encode_record(record)
+
+
+pub def checked_fixture(source: str, name: str, declaration: bool) -> Result[CheckedRecord, str]:
+    """Attach the schema-owned family to one native producer's owner, root, profile and canonical field rows."""
+    rows = fixture_record(source, name, declaration).map_err((error) => error.to_string())?
+    if declaration:
+        return from_native_fields(rows).map_err((_) => "declaration record")
+    return from_native_final_fields(rows).map_err((_) => "final record")

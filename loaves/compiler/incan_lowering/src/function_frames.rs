@@ -858,19 +858,7 @@ fn body_builder(
     type_arguments: &[IncanType],
     start: FrameStart<'_>,
 ) -> Result<Builder, String> {
-    let (names, bindings) = if program.constructors.binders.is_empty() {
-        let (mut names, mut bindings) = body_type_bindings(module, body, type_arguments)?;
-        if let Some(first) = start.parameters.first()
-            && program.constructors.open_primitive_receiver.is_none()
-        {
-            append_default_type_bindings(module, body, &first.ty, &mut names, &mut bindings)?;
-        }
-        (names, bindings)
-    } else {
-        let names = program.constructors.binders.to_vec();
-        let bindings = names.iter().cloned().map(IncanType::TypeVar).collect();
-        (names, bindings)
-    };
+    let (names, bindings) = frame_type_bindings(module, program, body, type_arguments, start.parameters)?;
     let mut selected_unions = unions.to_vec();
     retain_body_unions(&mut selected_unions, &program.union_types, body);
     let (scoped_locals, scope_parents) = frame_scopes(body);
@@ -981,6 +969,29 @@ fn body_builder(
         invocation_storage: Vec::new(),
         released: Vec::new(),
     })
+}
+
+/// Bind a frame's checked type arguments, or resolve its defining open binders for native library publication.
+fn frame_type_bindings(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    body: &Body,
+    type_arguments: &[IncanType],
+    parameters: &[Parameter],
+) -> Result<(Vec<String>, Vec<IncanType>), String> {
+    if program.constructors.binders.is_empty() {
+        let (mut names, mut bindings) = body_type_bindings(module, body, type_arguments)?;
+        if let Some(first) = parameters.first()
+            && program.constructors.open_primitive_receiver.is_none()
+        {
+            append_default_type_bindings(module, body, &first.ty, &mut names, &mut bindings)?;
+        }
+        Ok((names, bindings))
+    } else {
+        let names = program.constructors.binders.to_vec();
+        let bindings = names.iter().cloned().map(IncanType::TypeVar).collect();
+        Ok((names, bindings))
+    }
 }
 
 /// Initialize producer storage, parameter ownership and entry effects before lowering the checked body.

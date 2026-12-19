@@ -38,11 +38,14 @@ mod manifest_impls;
 mod provider_metadata;
 mod type_exports;
 
-pub(crate) use checked_conversion::{ParameterDefaults, function_export_from_checked};
+pub(crate) use checked_conversion::{
+    ParameterDefaults, function_export_from_checked, partial_export_from_checked, type_bound_from_checked,
+    type_param_from_checked,
+};
 use checked_conversion::{
     alias_export_from_checked, class_export_from_checked, const_export_from_checked, enum_export_from_checked,
-    export_identity_from_checked, model_export_from_checked, newtype_export_from_checked, partial_export_from_checked,
-    rewrite_type_ref_names, static_export_from_checked, trait_export_from_checked, type_alias_export_from_checked,
+    export_identity_from_checked, model_export_from_checked, newtype_export_from_checked, rewrite_type_ref_names,
+    static_export_from_checked, trait_export_from_checked, type_alias_export_from_checked,
 };
 pub use checked_conversion::{param_default_from_checked, params_from_checked};
 pub use declaration_exports::{

@@ -643,91 +643,7 @@ fn retain_carrier_with_inventory(
                     retain_carrier_with_inventory(constructors, module, declarations, &optional, file, inventory)?;
                 }
             }
-            let kind = collection_type(base);
-            let is_option = kind == Some(CollectionTypeId::Option) || base == OPTIONAL_CALLABLE_INPUT;
-            let is_result = kind == Some(CollectionTypeId::Result);
-            if !is_option && !is_result && !ty.is_union() {
-                return Ok(());
-            }
-            if constructors.open_templates.is_none() && inventory.has_layout(declarations, ty)? {
-                return Ok(());
-            }
-            if ty.is_union() {
-                if constructors.open_templates.is_some() && inventory.has_layout(declarations, ty)? {
-                    return Ok(());
-                }
-                let declaration = lower_union_declaration(constructors, module, ty, file, declarations)?;
-                declarations.push(declaration);
-                return Ok(());
-            }
-            if (is_option && args.len() != 1) || (is_result && args.len() != 2) {
-                return Err(format!("unsupported Body IR type {ty}"));
-            }
-            let mut fields = Vec::with_capacity(args.len());
-            for (index, argument) in args.iter().enumerate() {
-                let field = native_source_type(
-                    constructors,
-                    &module.nominal_declarations,
-                    &module.enum_declarations,
-                    &[],
-                    argument,
-                    declarations,
-                    "",
-                )
-                .map_err(|reason| format!("{reason} in {base} payload {index} of {ty}"))?;
-                fields.push(field);
-            }
-            let carrier = if is_result { Carrier::Result } else { Carrier::Option };
-            let open = fields.iter().any(PlanType::uses_open_parameter);
-            if open {
-                if crate::layout_types::open_carrier_layout(declarations, &carrier, &fields).is_some() {
-                    return Ok(());
-                }
-            } else if constructors.open_templates.is_some() && inventory.has_layout(declarations, ty)? {
-                return Ok(());
-            }
-            let variants = if is_result {
-                vec![
-                    EnumVariant {
-                        name: "Ok".into(),
-                        fields: vec![fields[0].clone()],
-                    },
-                    EnumVariant {
-                        name: "Err".into(),
-                        fields: vec![fields[1].clone()],
-                    },
-                ]
-            } else {
-                vec![
-                    EnumVariant {
-                        name: "None".into(),
-                        fields: Vec::new(),
-                    },
-                    EnumVariant {
-                        name: "Some".into(),
-                        fields: vec![fields[0].clone()],
-                    },
-                ]
-            };
-            let semantic_key =
-                authored_plan_checked_type(ty, file, &constructors.source_files, &constructors.package_versions)?;
-            let name = if open {
-                format!("{}{}", incan_mir_plan_native::OPEN_CARRIER_PREFIX, declarations.len())
-            } else {
-                format!("__IncanCarrier{}", declarations.len())
-            };
-            let mut declaration = EnumDeclaration::new(
-                name,
-                false,
-                variants,
-                vec![derives::as_str(DeriveId::Clone).into()],
-                source_span(file, 1, 1),
-            );
-            declaration.carrier = carrier;
-            declaration.semantic_key = Some(semantic_key);
-            declaration.source_type = ty.to_string();
-            declaration.closure_items = carrier_closure_items(&declaration);
-            declarations.push(declaration);
+            retain_generic_carrier(constructors, module, declarations, (ty, base, args), file, inventory)?;
         }
         IncanType::Function { params, return_type } => {
             for parameter in params {
@@ -740,6 +656,103 @@ fn retain_carrier_with_inventory(
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// Retain the layout of a carrier application after collecting its nested checked argument layouts.
+fn retain_generic_carrier(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    declarations: &mut Vec<EnumDeclaration>,
+    (ty, base, args): (&IncanType, &str, &[IncanType]),
+    file: &str,
+    inventory: &mut CarrierInventory,
+) -> Result<(), String> {
+    let kind = collection_type(base);
+    let is_option = kind == Some(CollectionTypeId::Option) || base == OPTIONAL_CALLABLE_INPUT;
+    let is_result = kind == Some(CollectionTypeId::Result);
+    if !is_option && !is_result && !ty.is_union() {
+        return Ok(());
+    }
+    if constructors.open_templates.is_none() && inventory.has_layout(declarations, ty)? {
+        return Ok(());
+    }
+    if ty.is_union() {
+        if constructors.open_templates.is_some() && inventory.has_layout(declarations, ty)? {
+            return Ok(());
+        }
+        let declaration = lower_union_declaration(constructors, module, ty, file, declarations)?;
+        declarations.push(declaration);
+        return Ok(());
+    }
+    if (is_option && args.len() != 1) || (is_result && args.len() != 2) {
+        return Err(format!("unsupported Body IR type {ty}"));
+    }
+    let mut fields = Vec::with_capacity(args.len());
+    for (index, argument) in args.iter().enumerate() {
+        let field = native_source_type(
+            constructors,
+            &module.nominal_declarations,
+            &module.enum_declarations,
+            &[],
+            argument,
+            declarations,
+            "",
+        )
+        .map_err(|reason| format!("{reason} in {base} payload {index} of {ty}"))?;
+        fields.push(field);
+    }
+    let carrier = if is_result { Carrier::Result } else { Carrier::Option };
+    let open = fields.iter().any(PlanType::uses_open_parameter);
+    if open {
+        if crate::layout_types::open_carrier_layout(declarations, &carrier, &fields).is_some() {
+            return Ok(());
+        }
+    } else if constructors.open_templates.is_some() && inventory.has_layout(declarations, ty)? {
+        return Ok(());
+    }
+    let variants = if is_result {
+        vec![
+            EnumVariant {
+                name: "Ok".into(),
+                fields: vec![fields[0].clone()],
+            },
+            EnumVariant {
+                name: "Err".into(),
+                fields: vec![fields[1].clone()],
+            },
+        ]
+    } else {
+        vec![
+            EnumVariant {
+                name: "None".into(),
+                fields: Vec::new(),
+            },
+            EnumVariant {
+                name: "Some".into(),
+                fields: vec![fields[0].clone()],
+            },
+        ]
+    };
+    let semantic_key =
+        authored_plan_checked_type(ty, file, &constructors.source_files, &constructors.package_versions)?;
+    let name = if open {
+        format!("{}{}", incan_mir_plan_native::OPEN_CARRIER_PREFIX, declarations.len())
+    } else {
+        format!("__IncanCarrier{}", declarations.len())
+    };
+    let mut declaration = EnumDeclaration::new(
+        name,
+        false,
+        variants,
+        vec![derives::as_str(DeriveId::Clone).into()],
+        source_span(file, 1, 1),
+    );
+    declaration.carrier = carrier;
+    declaration.semantic_key = Some(semantic_key);
+    declaration.source_type = ty.to_string();
+    declaration.closure_items = carrier_closure_items(&declaration);
+    declarations.push(declaration);
     Ok(())
 }
 

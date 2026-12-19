@@ -110,9 +110,9 @@ fn instance_native_arguments(
             .collect();
     }
     let closed = if declaration.native_type_arguments.is_empty() {
-        instance.arguments.clone()
+        instance.arguments.as_ref()
     } else {
-        declaration.native_type_arguments.clone()
+        declaration.native_type_arguments.as_slice()
     };
     if templates.len() != closed.len() {
         return Err("invalid Body IR native owner argument templates".into());

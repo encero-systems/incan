@@ -56,10 +56,53 @@ pub(crate) fn checked_collection_call<'a>(
         return None;
     }
     let (local, kind, text_literal) = match &statement.kind {
-        StatementKind::Assign {
-            place,
-            rvalue: Rvalue::Aggregate(AggregateKind::List, elements),
-        } if elements.iter().all(|element| element.as_one().is_some()) => {
+        StatementKind::Assign { place, rvalue } => checked_collection_assignment(body, place, rvalue, taking, polls),
+        StatementKind::Call {
+            callee,
+            args,
+            destination,
+            ..
+        } => checked_collection_builtin(body, callee, args, destination.as_ref()),
+        StatementKind::IterNext {
+            destination,
+            iterator: Operand::Place(read),
+            protocol,
+        } if crate::lists::is_builtin_iteration(protocol) => {
+            checked_collection_poll(body, destination, read, taking, cursors)
+        }
+        _ => None,
+    }?;
+    if kind.uses_iterator() {
+        if !taking.contains(&(plan_index(local) + 1)) {
+            return None;
+        }
+        body.locals
+            .get(local)?
+            .ty
+            .collection_arguments(CollectionTypeId::List)?;
+    }
+    Some(CollectionCallFacts {
+        local,
+        kind,
+        text_literal,
+        start: statement.span.start,
+    })
+}
+
+type CheckedCollectionOperation = (usize, CollectionCallKind, Option<usize>);
+
+/// Identify collection constructors, stores and moves from the checked destination.
+fn checked_collection_assignment(
+    body: &Body,
+    place: &Place,
+    rvalue: &Rvalue,
+    taking: &[i64],
+    polls: &[i64],
+) -> Option<CheckedCollectionOperation> {
+    let selected = match rvalue {
+        Rvalue::Aggregate(AggregateKind::List, elements)
+            if elements.iter().all(|element| element.as_one().is_some()) =>
+        {
             let kind = if elements.is_empty() {
                 CollectionCallKind::Empty
             } else {
@@ -70,13 +113,12 @@ pub(crate) fn checked_collection_call<'a>(
                 .position(|element| matches!(element.as_one(), Some(Operand::Constant(Constant::Str(_)))));
             (whole_slot(place)?, kind, literal)
         }
-        StatementKind::Assign {
-            place,
-            rvalue: Rvalue::Use(Operand::Constant(Constant::Bytes(bytes))),
-        } if let Some(slot) = whole_slot(place)
-            && body.locals.get(slot).is_some_and(|local| {
-                local.ty == incan_semantics_core::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Bytes)
-            }) =>
+        Rvalue::Use(Operand::Constant(Constant::Bytes(bytes)))
+            if let Some(slot) = whole_slot(place)
+                && body.locals.get(slot).is_some_and(|local| {
+                    local.ty
+                        == incan_semantics_core::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Bytes)
+                }) =>
         {
             let kind = if bytes.is_empty() {
                 CollectionCallKind::Empty
@@ -85,24 +127,82 @@ pub(crate) fn checked_collection_call<'a>(
             };
             (slot, kind, None)
         }
-        StatementKind::Call {
-            callee: Callee::Method(target),
-            args,
-            destination: Some(destination),
-            ..
-        } if target.has_valid_builtin_selection()
-            && target.builtin_bytes() == Some(incan_lang::lang::surface::bytes_methods::BytesMethodId::AsSlice) =>
-        {
-            let [source] = args.as_slice() else { return None };
-            let input = crate::frame_native_operands::checked_operand(0, source.as_one()?)?;
-            (whole_slot(destination)?, CollectionCallKind::BytesAsSlice(input), None)
+        _ if matches!(place.projection.last(), Some(PlaceElem::Index(_))) => {
+            let (PlaceElem::Index(key), fields) = place.projection.split_last()? else {
+                return None;
+            };
+            let input = match rvalue {
+                Rvalue::Use(input) => Some(input),
+                _ => None,
+            };
+            let fields = checked_collection_fields_in(fields)?;
+            let operands = [input, Some(key)]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(slot, input)| crate::frame_native_operands::checked_operand(slot, input?))
+                .collect();
+            (
+                place.local_id()?.index(),
+                CollectionCallKind::WriteIndex {
+                    fields,
+                    value: input.map_or(CheckedTextInput::Other, checked_text_input),
+                    index: checked_text_input(key),
+                    operands,
+                },
+                None,
+            )
         }
-        StatementKind::Call {
-            callee: Callee::Helper(HelperOp::ListContains | HelperOp::ListNotContains),
-            args,
-            ..
-        } => {
-            let [haystack, needle] = args.as_slice() else {
+        Rvalue::Use(input)
+            if !place.projection.is_empty()
+                || copies_whole_collection(body, place, input, polls)
+                || copies_nominal_loan(body, place, input)
+                || converts_whole_carrier(body, place, input)
+                || assigns_whole_callable(body, place, input) =>
+        {
+            let value = checked_text_input(input);
+            let operand = crate::frame_native_operands::checked_callable_operand(body, 0, input);
+            if value == CheckedTextInput::Other && operand.is_none() {
+                return None;
+            }
+            (
+                place.local_id()?.index(),
+                CollectionCallKind::StoreField {
+                    fields: checked_collection_fields(place)?,
+                    value,
+                    operand,
+                },
+                None,
+            )
+        }
+        Rvalue::Use(Operand::Place(read))
+            if !taking.is_empty() && read.fact == OwnershipFact::Move && whole_slot(&read.place).is_some() =>
+        {
+            let local = whole_slot(place)?;
+            (local, CollectionCallKind::IteratorStart, None)
+        }
+        _ => return None,
+    };
+    Some(selected)
+}
+
+/// Identify already resolved collection builtins and retain only their checked operands.
+fn checked_collection_builtin(
+    body: &Body,
+    callee: &Callee,
+    args: &[incan_semantics_core::body_ir::ArgumentElement],
+    destination: Option<&Place>,
+) -> Option<CheckedCollectionOperation> {
+    let selected = match callee {
+        Callee::Method(target)
+            if target.has_valid_builtin_selection()
+                && target.builtin_bytes() == Some(incan_lang::lang::surface::bytes_methods::BytesMethodId::AsSlice) =>
+        {
+            let [source] = args else { return None };
+            let input = crate::frame_native_operands::checked_operand(0, source.as_one()?)?;
+            (whole_slot(destination?)?, CollectionCallKind::BytesAsSlice(input), None)
+        }
+        Callee::Helper(HelperOp::ListContains | HelperOp::ListNotContains) => {
+            let [haystack, needle] = args else {
                 return None;
             };
             let literal = matches!(
@@ -118,42 +218,31 @@ pub(crate) fn checked_collection_call<'a>(
                 literal.then_some(1),
             )
         }
-        StatementKind::Call {
-            callee: Callee::Helper(HelperOp::ListRepeat | HelperOp::RangeListFill),
-            args,
-            destination: Some(destination),
-            ..
-        } => {
-            let [value, count] = args.as_slice() else { return None };
+        Callee::Helper(HelperOp::ListRepeat | HelperOp::RangeListFill) => {
+            let [value, count] = args else { return None };
             count.as_one()?;
             (
-                whole_slot(destination)?,
+                whole_slot(destination?)?,
                 CollectionCallKind::Repeat(crate::frame_native_operands::checked_operand(0, value.as_one()?)),
                 None,
             )
         }
-        StatementKind::Call {
-            callee: Callee::Helper(HelperOp::ListConcat),
-            args,
-            destination: Some(destination),
-            ..
-        } => {
-            let [left, right] = args.as_slice() else {
+        Callee::Helper(HelperOp::ListConcat) => {
+            let [left, right] = args else {
                 return None;
             };
             (
-                whole_slot(destination)?,
+                whole_slot(destination?)?,
                 CollectionCallKind::Concatenate {
                     inputs: [checked_text_input(left.as_one()?), checked_text_input(right.as_one()?)],
                 },
                 None,
             )
         }
-        StatementKind::Call { callee, args, .. }
-            if matches!(callee, Callee::Function(CallableTarget::Named(target)) if target.builtin == Some(BuiltinFnId::Len))
-                || matches!(callee, Callee::Method(target) if target.builtin_operation().is_some_and(is_frozen_length_method)) =>
+        _ if matches!(callee, Callee::Function(CallableTarget::Named(target)) if target.builtin == Some(BuiltinFnId::Len))
+            || matches!(callee, Callee::Method(target) if target.builtin_operation().is_some_and(is_frozen_length_method)) =>
         {
-            let [value] = args.as_slice() else {
+            let [value] = args else {
                 return None;
             };
             let Operand::Place(read) = value.as_one()? else {
@@ -191,125 +280,59 @@ pub(crate) fn checked_collection_call<'a>(
             let fields = checked_collection_loan_fields(body, &read.place)?;
             (local, CollectionCallKind::Length(fields), None)
         }
-        StatementKind::Assign { place, rvalue } if matches!(place.projection.last(), Some(PlaceElem::Index(_))) => {
-            let (PlaceElem::Index(key), fields) = place.projection.split_last()? else {
-                return None;
-            };
-            let input = match rvalue {
-                Rvalue::Use(input) => Some(input),
-                _ => None,
-            };
-            let fields = checked_collection_fields_in(fields)?;
-            let operands = [input, Some(key)]
-                .into_iter()
-                .enumerate()
-                .filter_map(|(slot, input)| crate::frame_native_operands::checked_operand(slot, input?))
-                .collect();
-            (
-                place.local_id()?.index(),
-                CollectionCallKind::WriteIndex {
-                    fields,
-                    value: input.map_or(CheckedTextInput::Other, checked_text_input),
-                    index: checked_text_input(key),
-                    operands,
-                },
-                None,
-            )
-        }
-        StatementKind::Assign {
-            place,
-            rvalue: Rvalue::Use(input),
-        } if !place.projection.is_empty()
-            || copies_whole_collection(body, place, input, polls)
-            || copies_nominal_loan(body, place, input)
-            || converts_whole_carrier(body, place, input)
-            || assigns_whole_callable(body, place, input) =>
-        {
-            let value = checked_text_input(input);
-            let operand = crate::frame_native_operands::checked_callable_operand(body, 0, input);
-            if value == CheckedTextInput::Other && operand.is_none() {
-                return None;
-            }
-            (
-                place.local_id()?.index(),
-                CollectionCallKind::StoreField {
-                    fields: checked_collection_fields(place)?,
-                    value,
-                    operand,
-                },
-                None,
-            )
-        }
-        StatementKind::Assign {
-            place,
-            rvalue: Rvalue::Use(Operand::Place(read)),
-        } if !taking.is_empty() && read.fact == OwnershipFact::Move && whole_slot(&read.place).is_some() => {
-            let local = whole_slot(place)?;
-            (local, CollectionCallKind::IteratorStart, None)
-        }
-        StatementKind::IterNext {
-            destination,
-            iterator: Operand::Place(read),
-            protocol,
-        } if crate::lists::is_builtin_iteration(protocol) => {
-            let cursor = whole_slot(&read.place)?;
-            let generator = matches!(&body.locals.get(cursor)?.ty,
-                incan_semantics_core::IncanType::Generic { base, .. } if base == "Generator");
-            if generator
-                || is_text_cursor(body, cursor)
-                || crate::frame_sequence_builtins::is_frozen_cursor(body, cursor)
-            {
-                (
-                    cursor,
-                    CollectionCallKind::BorrowedCursor {
-                        fields: Vec::new(),
-                        item: whole_slot(destination)?,
-                    },
-                    None,
-                )
-            } else if taking.contains(&(plan_index(cursor) + 1)) {
-                (cursor, CollectionCallKind::IteratorNext, None)
-            } else {
-                let read = cursors.get(&cursor)?;
-                let item = whole_slot(destination)?;
-                let source = &read.place;
-                if source.global().is_some() && source.projection.is_empty() {
-                    // The iterator borrows its snapshot. The checked cursor has the snapshot's collection layout.
-                    return Some(CollectionCallFacts {
-                        local: cursor,
-                        kind: CollectionCallKind::BorrowedCursor {
-                            fields: Vec::new(),
-                            item,
-                        },
-                        start: statement.span.start,
-                        text_literal: None,
-                    });
-                }
-                let kind = if let Some(fields) = checked_collection_loan_fields(body, source) {
-                    CollectionCallKind::BorrowedCursor { fields, item }
-                } else {
-                    crate::frame_cursor_access::checked_projected_cursor(read, item)?
-                };
-                (source.local_id()?.index(), kind, None)
-            }
-        }
         _ => return None,
     };
-    if kind.uses_iterator() {
-        if !taking.contains(&(plan_index(local) + 1)) {
-            return None;
+    Some(selected)
+}
+
+/// Identify the checked value, loan or projected source that the cursor will poll.
+fn checked_collection_poll(
+    body: &Body,
+    destination: &Place,
+    read: &PlaceOperand,
+    taking: &[i64],
+    cursors: &BTreeMap<usize, &PlaceOperand>,
+) -> Option<CheckedCollectionOperation> {
+    let cursor = whole_slot(&read.place)?;
+    let generator = matches!(&body.locals.get(cursor)?.ty,
+                incan_semantics_core::IncanType::Generic { base, .. } if base == "Generator");
+    let selected = if generator
+        || is_text_cursor(body, cursor)
+        || crate::frame_sequence_builtins::is_frozen_cursor(body, cursor)
+    {
+        (
+            cursor,
+            CollectionCallKind::BorrowedCursor {
+                fields: Vec::new(),
+                item: whole_slot(destination)?,
+            },
+            None,
+        )
+    } else if taking.contains(&(plan_index(cursor) + 1)) {
+        (cursor, CollectionCallKind::IteratorNext, None)
+    } else {
+        let read = cursors.get(&cursor)?;
+        let item = whole_slot(destination)?;
+        let source = &read.place;
+        if source.global().is_some() && source.projection.is_empty() {
+            // The iterator borrows its snapshot. The checked cursor has the snapshot's collection layout.
+            return Some((
+                cursor,
+                CollectionCallKind::BorrowedCursor {
+                    fields: Vec::new(),
+                    item,
+                },
+                None,
+            ));
         }
-        body.locals
-            .get(local)?
-            .ty
-            .collection_arguments(CollectionTypeId::List)?;
-    }
-    Some(CollectionCallFacts {
-        local,
-        kind,
-        text_literal,
-        start: statement.span.start,
-    })
+        let kind = if let Some(fields) = checked_collection_loan_fields(body, source) {
+            CollectionCallKind::BorrowedCursor { fields, item }
+        } else {
+            crate::frame_cursor_access::checked_projected_cursor(read, item)?
+        };
+        (source.local_id()?.index(), kind, None)
+    };
+    Some(selected)
 }
 
 /// Read a local holding a checked list loan through the same collection ABI as its dereference.
@@ -594,19 +617,9 @@ pub(crate) fn declare_collection_call(
             );
         }
         CollectionCallKind::ProjectedCursor { source, item, writable } => {
-            if let Some(storage) = crate::frame_cursor_access::declare_projected_cursor(
-                frame, call.local, source, *writable, intrinsics, span, externals, effects,
-            )? {
-                if *writable && let Some((leaf, depth)) = list_shape(&storage) {
-                    externals.push(CollectionPoll::Length.declare(&storage, span)?);
-                    externals.push(crate::element_borrows::mutable_list_element_declaration(
-                        leaf, depth, span,
-                    )?);
-                } else {
-                    return declare_borrowed_cursor(frame, storage, *item, intrinsics, span, externals, effects);
-                }
-            }
-            return Ok(());
+            return declare_projected_cursor(
+                frame, call.local, source, *item, *writable, intrinsics, span, externals, effects,
+            );
         }
         CollectionCallKind::IndexedCompare { comparison, operands } => {
             let [left, right] = operands;
@@ -643,6 +656,46 @@ pub(crate) fn declare_collection_call(
         }
         _ => {}
     }
+    declare_collection_value(frame, call, intrinsics, span, externals, effects, callable_storage)
+}
+
+/// Close an indexed cursor's storage and select writable elements or its borrowed poll.
+fn declare_projected_cursor(
+    frame: &FrameSelection<'_>,
+    local: usize,
+    source: &internal_models_native::namespace_nominal_records::NativeOperandFacts,
+    item: usize,
+    writable: bool,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<(), String> {
+    if let Some(storage) = crate::frame_cursor_access::declare_projected_cursor(
+        frame, local, source, writable, intrinsics, span, externals, effects,
+    )? {
+        if writable && let Some((leaf, depth)) = list_shape(&storage) {
+            externals.push(CollectionPoll::Length.declare(&storage, span)?);
+            externals.push(crate::element_borrows::mutable_list_element_declaration(
+                leaf, depth, span,
+            )?);
+        } else {
+            return declare_borrowed_cursor(frame, storage, item, intrinsics, span, externals, effects);
+        }
+    }
+    Ok(())
+}
+
+/// Declare construction and typed carrier operations before resolving positional storage.
+fn declare_collection_value(
+    frame: &FrameSelection<'_>,
+    call: &CollectionCallFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+    callable_storage: &mut crate::callable_item_declarations::StoredItemUses,
+) -> Result<(), String> {
     if let CollectionCallKind::SpreadLiteral { fields, entries } = &call.kind {
         let output = selected_field_type(frame, call.local, fields, intrinsics)?;
         return crate::frame_literal_spreads::declare_literal(
@@ -716,6 +769,19 @@ pub(crate) fn declare_collection_call(
         externals.push(crate::sequence_builtins::list_concat_declaration(leaf, depth, span));
         return Ok(());
     }
+    declare_collection_storage(frame, call, intrinsics, span, externals, effects, callable_storage)
+}
+
+/// Close storage after checking the operation families that determine their own native type.
+fn declare_collection_storage(
+    frame: &FrameSelection<'_>,
+    call: &CollectionCallFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+    callable_storage: &mut crate::callable_item_declarations::StoredItemUses,
+) -> Result<(), String> {
     let native = selected_local_type(frame, call.local, intrinsics)?;
     if let CollectionCallKind::SliceCursor { item } = call.kind {
         return declare_slice_cursor(frame, call.local, item, native, intrinsics, span, externals, effects);
@@ -1041,26 +1107,7 @@ fn declare_collection_access(
             externals.push(list_contains_declaration(element, span)?);
         }
         CollectionCallKind::Length(_) => {
-            if let Some(declaration) = crate::list_methods::frozen_length_declaration(&selected, span)? {
-                externals.push(declaration);
-            } else if let Some(element) = slice_element(&selected) {
-                externals.push(slice_length_declaration(&element, span));
-            } else if let Some((leaf, depth)) = list_shape(&selected) {
-                externals.push(list_length_declaration(leaf, depth, span));
-            } else if !elements.is_empty() {
-                externals.push(crate::hashed_collections::collection_length_declaration(
-                    &selected, span,
-                )?);
-            } else if matches!(selected, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
-                if selected == PlanType::FrozenStr {
-                    if let Some(formatter) = crate::frame_runtime::ScalarFormatter::for_type(&selected) {
-                        externals.push(formatter.declare(span));
-                    }
-                }
-                let length = crate::strings::CheckedTextHelper::for_operation(HelperOp::StrLen)
-                    .ok_or("checked text length is absent from the borrowed text registry")?;
-                externals.push(length.declare(span));
-            }
+            declare_collection_length(&selected, !elements.is_empty(), span, externals)?;
         }
         CollectionCallKind::DictionaryDefault(_) if elements.len() == 2 => {
             let (operation, mut parameters, result) = dictionary_method_signature(&selected, DictMethodId::Get, 3)?;
@@ -1146,6 +1193,36 @@ fn declare_collection_access(
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Select the length ABI from the concrete storage admitted for the checked receiver.
+fn declare_collection_length(
+    selected: &PlanType,
+    has_arguments: bool,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    if let Some(declaration) = crate::list_methods::frozen_length_declaration(selected, span)? {
+        externals.push(declaration);
+    } else if let Some(element) = slice_element(selected) {
+        externals.push(slice_length_declaration(&element, span));
+    } else if let Some((leaf, depth)) = list_shape(selected) {
+        externals.push(list_length_declaration(leaf, depth, span));
+    } else if has_arguments {
+        externals.push(crate::hashed_collections::collection_length_declaration(
+            selected, span,
+        )?);
+    } else if matches!(selected, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
+        if *selected == PlanType::FrozenStr {
+            if let Some(formatter) = crate::frame_runtime::ScalarFormatter::for_type(selected) {
+                externals.push(formatter.declare(span));
+            }
+        }
+        let length = crate::strings::CheckedTextHelper::for_operation(HelperOp::StrLen)
+            .ok_or("checked text length is absent from the borrowed text registry")?;
+        externals.push(length.declare(span));
     }
     Ok(())
 }

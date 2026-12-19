@@ -1,6 +1,8 @@
 //! Rust facts admitted by this unit's bounded extractions.
 
-use super::{LoafIndex, LoafIndexError, LoafNamespace, RustLookupCapture, RustLookupWitness};
+use super::{
+    LoafIndex, LoafIndexError, LoafNamespace, RustLookupCapture, RustLookupError, RustLookupWitness, RustWitnessError,
+};
 use crate::rust_abi_cache::{
     CheckedImplementations, LibraryDeclarationKey, NativeDeclaration, NativeLookup, RustAbiCache, RustPublicRoot,
     RustSignatureView, RustTypeIdentity, select_rust_type, type_paths,
@@ -68,7 +70,7 @@ pub(super) struct ResolvedRustItems {
 
 impl ResolvedRustFact {
     /// Fingerprint the authenticated native values already held by this resolver entry.
-    fn witness(&self, path: &str) -> Result<RustLookupWitness, String> {
+    fn witness(&self, path: &str) -> Result<RustLookupWitness, RustWitnessError> {
         RustLookupWitness::item(path, &self.item, self.declaration.as_deref(), self.projected_signature)
     }
 }
@@ -281,22 +283,28 @@ impl LoafIndex {
     }
 
     /// Borrow the evidence already collected by checking. Restored owner rows may refer to a prior graph witness.
-    pub fn observed_rust_lookup(&self, selector: &str) -> Result<Option<Arc<RustLookupWitness>>, String> {
+    pub fn observed_rust_lookup(&self, selector: &str) -> Result<Option<Arc<RustLookupWitness>>, RustLookupError> {
         let Some(witnesses) = &self.rust_witnesses else {
             return Ok(None);
         };
-        let witnesses = witnesses
-            .0
-            .lock()
-            .map_err(|_| "Rust lookup witness set is unavailable")?;
-        witnesses.get(selector).cloned().transpose()
+        let witnesses = witnesses.0.lock().map_err(|_| RustLookupError::Unavailable {
+            selector: selector.to_owned(),
+        })?;
+        witnesses
+            .get(selector)
+            .cloned()
+            .transpose()
+            .map_err(|source| RustLookupError::Witness {
+                selector: selector.to_owned(),
+                source,
+            })
     }
 
     /// Revalidate exact graph selectors, sharing the bound root inventory for one preparation.
     pub fn validate_rust_lookups<'a>(
         &'a self,
         selectors: impl IntoIterator<Item = &'a str>,
-    ) -> impl Iterator<Item = (&'a str, Result<Arc<RustLookupWitness>, String>)> {
+    ) -> impl Iterator<Item = (&'a str, Result<Arc<RustLookupWitness>, RustLookupError>)> {
         let roots = OnceCell::new();
         selectors.into_iter().map(move |selector| {
             let witness = self.validate_rust_lookup(selector, |path, id| {
@@ -318,7 +326,7 @@ impl LoafIndex {
         &self,
         selector: &str,
         select: impl for<'a> Fn(&'a str, RustTypeIdentity) -> Option<Cow<'a, str>>,
-    ) -> Result<Arc<RustLookupWitness>, String> {
+    ) -> Result<Arc<RustLookupWitness>, RustLookupError> {
         if let Some(path) = rust_type_alias_owner(selector) {
             self.read_rust_type_alias_with(path, &select);
         } else if let Some((library, path)) = rust_reexport_owner(selector) {
@@ -331,7 +339,9 @@ impl LoafIndex {
             self.read_rust_abi_item_with(selector, |_, _, _| {}, &select);
         }
         self.observed_rust_lookup(selector)?
-            .ok_or_else(|| format!("no mutable Rust witness for {selector}"))
+            .ok_or_else(|| RustLookupError::Missing {
+                selector: selector.to_owned(),
+            })
     }
 
     /// Report a checker's read while the winning metadata and declaration share the resolution memo entry.
@@ -421,7 +431,7 @@ impl LoafIndex {
     fn witness_rust_lookup(
         &self,
         selector: &str,
-        witness: impl FnOnce() -> Result<RustLookupWitness, String>,
+        witness: impl FnOnce() -> Result<RustLookupWitness, RustWitnessError>,
     ) -> Option<Arc<RustLookupWitness>> {
         if rust_lookup_is_frozen(selector) {
             return None;

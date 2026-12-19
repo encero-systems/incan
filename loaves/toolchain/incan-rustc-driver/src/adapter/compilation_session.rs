@@ -145,182 +145,91 @@ impl CompilationSession<'_> {
 
     /// Keep the selected requirements shareable if rustc defers before executing a governed macro.
     fn compile_shared(
-        self,
+        mut self,
         requirements: Arc<NativeRequirements>,
         features: Vec<String>,
         mut timing: Timing,
         placement: NativePlacement<'_>,
         prepare_reader: impl FnOnce() -> Result<PlanReader, DriverError>,
     ) -> Result<Option<NativeMacroReach>, DriverError> {
-        let Self {
-            crate_name,
-            output,
-            identity,
-            externs,
-            dependency_search_paths,
-            rustc_args,
-            access,
-            shared_store,
-            installed,
-            kind,
-            archive_reuse,
-            overflow_checks,
-            library_facades,
-            plan_record_report,
-            previous_link_locator,
-            captured,
-            project_root,
-        } = self;
-
         // ---- Optional shared native dependencies ----
         let mut compilation = COMPILATION.lock().map_err(|_| DriverError::State)?;
-        if shared_store.is_some() && kind == UnitKind::Library {
+        if self.shared_store.is_some() && self.kind == UnitKind::Library {
             return Err(DriverError::Invocation(
                 "shared native linking requires a development executable".into(),
             ));
         }
         let (contained, select_macros, retire, admitted_carriers, admitted_objects, issued_output) = match placement {
-            NativePlacement::Local => (false, true, false, None, None, output),
-            NativePlacement::Retiring => (false, true, true, None, None, output),
-            NativePlacement::Detached => (false, false, false, None, None, output),
+            NativePlacement::Local => (false, true, false, None, None, self.output),
+            NativePlacement::Retiring => (false, true, true, None, None, self.output),
+            NativePlacement::Detached => (false, false, false, None, None, self.output),
             NativePlacement::Governed {
                 carriers,
                 objects,
                 issued_output,
-            } => (true, false, false, carriers, objects, issued_output.unwrap_or(output)),
+            } => (
+                true,
+                false,
+                false,
+                carriers,
+                objects,
+                issued_output.unwrap_or(self.output),
+            ),
         };
-        let shared = match shared_store {
-            // The retiring process stops before expansion. The session that runs codegen owns the carrier products.
-            Some(_) if retire => Vec::new(),
-            Some(_) if contained => admitted_carriers.ok_or_else(|| {
-                DriverError::Invocation("governed development compile has no selected carriers".into())
-            })?,
-            Some(store) => {
-                let mut roots: BTreeSet<_> = requirements.roots().collect();
-                if kind == UnitKind::Test {
-                    roots.insert("test");
-                }
-                let governed = select_macros
-                    && !NativeMacroReach::select(
-                        externs
-                            .iter()
-                            .filter(|(name, _)| roots.contains(name.as_str()))
-                            .map(|(_, path)| path.clone()),
-                        externs,
-                        dependency_search_paths,
-                        &identity.sysroot,
-                        &identity.target,
-                    )
-                    .map_err(DriverError::Invocation)?
-                    .macros
-                    .is_empty();
-                if !governed {
-                    crate::native_shared::libraries(
-                        roots,
-                        externs,
-                        dependency_search_paths,
-                        identity,
-                        store,
-                        installed,
-                    )?
-                } else {
-                    Vec::new()
-                }
-            }
-            None => Vec::new(),
-        };
+        let shared = self.shared_carriers(&requirements, retire, contained, select_macros, admitted_carriers)?;
         timing.mark("shared_dependencies");
 
         // ---- Fresh rustc session and planned MIR ----
         let reader = prepare_reader()?;
         reader.write_fingerprint_report()?;
         *FAILURE.lock().map_err(|_| DriverError::State)? = None;
-        let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
-        let mut args = compilation_arguments(
-            crate_name,
-            output,
-            identity,
-            kind,
-            overflow_checks,
-            &all,
-            "2024",
-            SYNTHETIC_SOURCE_NAME,
-        );
-        let search = crate::native_search::dependencies(&all, dependency_search_paths);
-        let links_sysroot = access.links_sysroot() && kind != UnitKind::Library;
-        append_native_linkage(&mut args, &shared, identity, shared_store, links_sysroot)?;
-        let additional_options = args.len();
-        args.extend_from_slice(rustc_args);
-        if kind == UnitKind::Library {
-            let metadata =
-                crate::native_plan_report::library_metadata(&identity.target, &mut args[additional_options..], || {
-                    incan_mir_plan_native::with_native_positions(&captured.documentation, || {
-                        reader.library_digest(project_root)
-                    })
-                })
-                .map_err(DriverError::Invocation)?;
-            if let Some(reuse) = archive_reuse
-                && let Some(metadata) = metadata
-            {
-                let prepared = reuse
-                    .request
-                    .prepare(
-                        output,
-                        project_root,
-                        &args[additional_options + metadata],
-                        &library_facades,
-                        &captured.texts,
-                        &captured.documentation,
-                    )
-                    .map_err(DriverError::Invocation)?;
-                let reused = prepared.reused;
-                *reuse.prepared = Some(prepared);
-                if reused {
-                    return Ok(None);
-                }
-            }
+        let all = self.externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
+        let search = crate::native_search::dependencies(&all, self.dependency_search_paths);
+        let (mut args, additional_options) = self.native_arguments(&all, &shared)?;
+        if self.kind == UnitKind::Library && self.reuse_library(&reader, &mut args[additional_options..])? {
+            return Ok(None);
         }
-        let _capture = crate::spans::captured_source_scope(captured, crate::spans::CapturedSourceNames::Files)
+        let _capture = crate::spans::captured_source_scope(self.captured, crate::spans::CapturedSourceNames::Files)
             .map_err(DriverError::Invocation)?;
-        let private = match plan_record_report {
+        let private = match self.plan_record_report {
             Some(report)
                 if NATIVE_INCREMENTAL_QUALIFIED
-                    && kind == UnitKind::Program
-                    && overflow_checks
+                    && self.kind == UnitKind::Program
+                    && self.overflow_checks
                     && reader.has_record_inputs() =>
             {
                 native_incremental(
                     &mut args,
-                    crate_name,
-                    &identity.toolchain,
-                    &identity.target,
+                    self.crate_name,
+                    &self.identity.toolchain,
+                    &self.identity.target,
                     report,
                     &all,
                 )?
             }
             _ => None,
         };
-        let stores_objects =
-            shared_store.is_some() && (identity.target.ends_with("-apple-darwin") || admitted_objects.is_some());
+        let stores_objects = self.shared_store.is_some()
+            && (self.identity.target.ends_with("-apple-darwin") || admitted_objects.is_some());
         let mut completed = native_object_products::LinkCapture::issue(
-            private.as_ref().zip(shared_store).filter(|_| stores_objects),
+            private.as_ref().zip(self.shared_store).filter(|_| stores_objects),
             &mut args,
-            previous_link_locator,
+            self.previous_link_locator,
             admitted_objects,
         );
         timing.mark("native_arguments");
         let mut callbacks = Callbacks {
             features,
-            library_facades,
+            library_facades: self.library_facades,
             search,
             shared: shared.iter().map(|(name, _)| name.clone()).collect(),
-            development: shared_store.is_some(),
+            development: self.shared_store.is_some(),
             loaded: Vec::new(),
             timing,
             rustc_started: std::time::Instant::now(),
             codegen_started: None,
             completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
-            partition: kind == UnitKind::Program,
+            partition: self.kind == UnitKind::Program,
             reader: Some(Arc::new(reader)),
             requirements,
             plan_report: None,
@@ -328,9 +237,9 @@ impl CompilationSession<'_> {
             macro_selection: select_macros.then(|| MacroSelection {
                 retire,
                 externs: all,
-                search: dependency_search_paths.to_vec(),
-                sysroot: identity.sysroot.clone(),
-                host: identity.target.clone(),
+                search: self.dependency_search_paths.to_vec(),
+                sysroot: self.identity.sysroot.clone(),
+                host: self.identity.target.clone(),
             }),
             deferred: None,
             native_trace: tracing::enabled!(target: "incan::invocation", tracing::Level::TRACE).then(|| {
@@ -347,20 +256,126 @@ impl CompilationSession<'_> {
             return Ok(Some(reach));
         }
 
-        super::record_native_codegen(crate_name, kind);
+        super::record_native_codegen(self.crate_name, self.kind);
 
         // ---- Completed loader witnesses ----
         if let Some(held) = &private {
             // A development link on Darwin has already stored every unit object by its content.
-            held.publish(output, stores_objects)?;
+            held.publish(self.output, stores_objects)?;
         }
-        if let Some(store) = shared_store {
-            publish_loader_witness(output, &callbacks, &shared, store, installed, identity)?;
+        if let Some(store) = self.shared_store {
+            publish_loader_witness(self.output, &callbacks, &shared, store, self.installed, self.identity)?;
         }
         if let Some(capture) = completed {
-            capture.store_result(output);
+            capture.store_result(self.output);
         }
         callbacks.timing.mark("loader_witness");
         Ok(None)
+    }
+
+    /// Select only the shared carriers this placement can use before or after governed macro admission.
+    fn shared_carriers(
+        &self,
+        requirements: &NativeRequirements,
+        retire: bool,
+        contained: bool,
+        select_macros: bool,
+        admitted_carriers: Option<Vec<(String, PathBuf)>>,
+    ) -> Result<Vec<(String, PathBuf)>, DriverError> {
+        let shared = match self.shared_store {
+            // The retiring process stops before expansion. The session that runs codegen owns the carrier products.
+            Some(_) if retire => Vec::new(),
+            Some(_) if contained => admitted_carriers.ok_or_else(|| {
+                DriverError::Invocation("governed development compile has no selected carriers".into())
+            })?,
+            Some(store) => {
+                let mut roots: BTreeSet<_> = requirements.roots().collect();
+                if self.kind == UnitKind::Test {
+                    roots.insert("test");
+                }
+                let governed = select_macros
+                    && !NativeMacroReach::select(
+                        self.externs
+                            .iter()
+                            .filter(|(name, _)| roots.contains(name.as_str()))
+                            .map(|(_, path)| path.clone()),
+                        self.externs,
+                        self.dependency_search_paths,
+                        &self.identity.sysroot,
+                        &self.identity.target,
+                    )
+                    .map_err(DriverError::Invocation)?
+                    .macros
+                    .is_empty();
+                if !governed {
+                    crate::native_shared::libraries(
+                        roots,
+                        self.externs,
+                        self.dependency_search_paths,
+                        self.identity,
+                        store,
+                        self.installed,
+                    )?
+                } else {
+                    Vec::new()
+                }
+            }
+            None => Vec::new(),
+        };
+        Ok(shared)
+    }
+
+    /// Build rustc's arguments and retain the beginning of the caller's options for library metadata.
+    fn native_arguments(
+        &self,
+        all: &[(String, PathBuf)],
+        shared: &[(String, PathBuf)],
+    ) -> Result<(Vec<String>, usize), DriverError> {
+        let mut args = compilation_arguments(
+            self.crate_name,
+            self.output,
+            self.identity,
+            self.kind,
+            self.overflow_checks,
+            all,
+            "2024",
+            SYNTHETIC_SOURCE_NAME,
+        );
+        let links_sysroot = self.access.links_sysroot() && self.kind != UnitKind::Library;
+        append_native_linkage(&mut args, shared, self.identity, self.shared_store, links_sysroot)?;
+        let additional_options = args.len();
+        args.extend_from_slice(self.rustc_args);
+        Ok((args, additional_options))
+    }
+
+    /// Admit or prepare a library archive using the metadata bound to this reader's authored projection.
+    fn reuse_library(&mut self, reader: &PlanReader, options: &mut [String]) -> Result<bool, DriverError> {
+        let metadata = crate::native_plan_report::library_metadata(&self.identity.target, options, || {
+            incan_mir_plan_native::with_native_positions(&self.captured.documentation, || {
+                reader.library_digest(self.project_root)
+            })
+        })
+        .map_err(DriverError::Invocation)?;
+        if let Some(reuse) = self.archive_reuse.take()
+            && let Some(metadata) = metadata
+        {
+            let prepared = reuse
+                .request
+                .prepare(
+                    self.output,
+                    self.project_root,
+                    &options[metadata],
+                    &self.library_facades,
+                    &self.captured.texts,
+                    &self.captured.documentation,
+                )
+                .map_err(DriverError::Invocation)?;
+            let reused = prepared.reused;
+            *reuse.prepared = Some(prepared);
+            if reused {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

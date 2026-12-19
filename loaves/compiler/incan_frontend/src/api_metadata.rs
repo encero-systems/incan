@@ -19,21 +19,18 @@ use crate::diagnostics::CompileError;
 use crate::library_exports::{
     CheckedClassExport, CheckedConstExport, CheckedEnumExport, CheckedExportKind, CheckedExportProjection,
     CheckedField, CheckedFunctionExport, CheckedMethod, CheckedModelExport, CheckedNamedExport, CheckedNewtypeExport,
-    CheckedPartialExport, CheckedPartialTargetKind, CheckedPresetValue, CheckedProperty, CheckedTraitExport,
-    CheckedTypeAliasExport, CheckedTypeBound, CheckedTypeParam, collect_checked_public_exports,
+    CheckedPartialExport, CheckedProperty, CheckedTraitExport, CheckedTypeAliasExport, CheckedTypeParam,
+    collect_checked_public_exports,
 };
 use crate::library_manifest::ParameterDefaults;
 use crate::library_manifest::{
     CanonicalIdentityExport, ClassExport, EnumExport, EnumValueExport, EnumValueTypeExport, EnumVariantAliasExport,
-    EnumVariantExport, FieldExport, FieldRequirementExport, FunctionExport, ImplementationAssociatedTypeExport,
-    ImplementationTraitBoundExport, ImplementationTraitBoundOriginExport, ImplementationTypeParamExport, MethodExport,
-    ModelExport, NewtypeConstraintExport, NewtypeExport, ParamExport, PartialExport, PartialPresetExport,
-    PartialTargetKindExport, PresetDictEntryExport, PresetModelFieldExport, PresetValueExport, PropertyExport,
-    ReceiverExport, TraitExport, TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef,
-    param_default_from_checked, params_from_checked, type_ref_from_resolved,
+    EnumVariantExport, FieldExport, FieldRequirementExport, FunctionExport, MethodExport, ModelExport,
+    NewtypeConstraintExport, NewtypeExport, ParamExport, PartialExport, PartialPresetExport, PartialTargetKindExport,
+    PropertyExport, ReceiverExport, TraitExport, TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef,
+    param_default_from_checked, type_bound_from_checked as type_bound, type_ref_from_resolved,
 };
 use crate::module::canonicalize_source_module_segments;
-use crate::symbols::{ImplementationTraitBoundInfo, ImplementationTraitBoundOriginInfo, ImplementationTypeParamInfo};
 use crate::typechecker::{ConstValue, TypeChecker};
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
@@ -66,9 +63,7 @@ pub use export_conversion::{
     method_export_from_api, model_export_from_api, newtype_export_from_api, partial_export_from_api,
     trait_export_from_api,
 };
-use member_metadata::{
-    canonical_identity_export, field, fields_in_source_order, methods, properties, type_bound, type_params,
-};
+use member_metadata::{canonical_identity_export, field, fields_in_source_order, methods, properties, type_params};
 pub use native_source_docs::native_documentation_spans;
 pub use partial_defaults::{manifest_partial_with_target_defaults, partial_export_with_target_defaults};
 pub use public_namespaces::{
@@ -78,7 +73,7 @@ pub use public_namespaces::{
     validate_checked_api_public_namespaces,
 };
 use public_namespaces::{callable_from_function, checked_kind, public};
-pub(crate) use public_namespaces::{is_package_root_module, resolve_api_alias_target};
+pub(crate) use public_namespaces::{checked_api_public_namespaces, is_package_root_module, resolve_api_alias_target};
 pub use type_names::present_checked_api_type_names;
 
 /// Schema version of checked API metadata packages and modules.
@@ -620,8 +615,6 @@ struct ApiAliasProjectionRequest {
     path: Vec<String>,
     /// The declaration path the alias's target names, resolved against the module that declares the alias.
     target_path: Vec<String>,
-    name: String,
-    anchor: SourceAnchor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

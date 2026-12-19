@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     CalleeKind, EnumDeclaration, ExternalFunction, Function, GenericLayoutType, OpenBound, OpenOwner, OpenParameter,
-    PlanExport, PlanType, TerminatorKind, list_leaf_type, tuple_element_type,
+    OpenTrait, PlanExport, PlanType, TerminatorKind, list_leaf_type, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule, PrimitiveTraitAdapter};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, encode_emitted_symbol};
 
 use crate::decorator_caches::DecoratorFrame;
-use crate::frame_instances::{external_index, merge_indexed};
 use crate::function_frames::{LoweredFrame, lower_function};
 use crate::lowering::Inventories;
+use crate::open_method_calls::Header;
 use crate::open_source_traits::{NominalScope, OpenSourceBound};
 use crate::program_context::ProgramContext;
 
@@ -116,56 +116,16 @@ pub(crate) fn publish(
     )?;
     let private = private_helpers(declarations, &source_bodies, templates);
     let required = &traits.required;
-    let names = declarations
-        .keys()
-        .chain(private.keys())
-        .filter(|identity| !required.contains_key(*identity))
-        .filter_map(|identity| {
-            let (body, _, _) = source_bodies.get(identity).copied().flatten()?;
-            Some((identity, item_names(body, None)?))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let bindings = names
-        .iter()
-        .map(|(identity, names)| (*identity, names))
-        .chain(required.iter().map(|(identity, body)| (identity, &body.names)));
-    let callees = Arc::new(
-        bindings
-            .clone()
-            .map(|(identity, (_, helper))| (identity.clone(), format!("crate::{helper}")))
-            .collect(),
-    );
-    let identities = bindings
-        .map(|(identity, (_, helper))| (helper.clone(), identity))
-        .collect::<BTreeMap<_, _>>();
+    let OpenBindings {
+        names,
+        callees,
+        identities,
+        method_headers,
+        mut pending,
+    } = OpenBindings::checked(declarations, &private, required, &source_bodies);
     let layouts = OpenLayouts::checked(template_constructors, templates);
-    let method_headers = Arc::new(
-        declarations
-            .iter()
-            .chain(&private)
-            .filter_map(|(identity, declaration)| {
-                let method = declaration.method.as_ref().filter(|method| method.receiver)?;
-                let (body, ..) = source_bodies.get(identity).copied().flatten()?;
-                Some((
-                    identity.clone(),
-                    Arc::new(crate::open_method_calls::Header::checked(body, declaration, method)),
-                ))
-            })
-            .collect(),
-    );
     let first_frame = inventories.functions.len();
     let first_external = inventories.externals.len();
-    let mut pending = declarations
-        .iter()
-        .filter_map(|(identity, declaration)| {
-            declaration
-                .method
-                .as_ref()
-                .is_none_or(|method| method.public)
-                .then_some(identity)
-        })
-        .chain(required.keys())
-        .collect::<VecDeque<_>>();
     let native_slots = Arc::new(std::mem::take(&mut traits.slots));
     let native_fields = Arc::new(std::mem::take(&mut traits.fields));
     let mut reached = BTreeSet::new();
@@ -247,11 +207,94 @@ pub(crate) fn publish(
         &layouts,
         &mut refused,
     )?;
+    retain_supported_traits(&mut traits.traits, &identities, &refused);
+    inventories.open_exports.extend(traits.exports);
+    inventories.open_traits.extend(traits.traits);
+    Ok(refused)
+}
+
+/// Native symbol bindings and the ordered roots of a defining Loaf's open-callable reachability.
+struct OpenBindings<'a> {
+    names: BTreeMap<&'a CanonicalSymbolId, (String, String)>,
+    callees: Arc<BTreeMap<CanonicalSymbolId, String>>,
+    identities: BTreeMap<String, &'a CanonicalSymbolId>,
+    method_headers: Arc<BTreeMap<CanonicalSymbolId, Arc<Header>>>,
+    pending: VecDeque<&'a CanonicalSymbolId>,
+}
+
+impl<'a> OpenBindings<'a> {
+    /// Resolve symbols, receiver headers and roots from the same checked declaration roster used for emission.
+    fn checked(
+        declarations: &'a BTreeMap<CanonicalSymbolId, OpenDeclaration>,
+        private: &'a BTreeMap<CanonicalSymbolId, OpenDeclaration>,
+        required: &'a BTreeMap<CanonicalSymbolId, OpenTraitBody>,
+        source_bodies: &BTreeMap<&CanonicalSymbolId, Option<SourceBody<'_>>>,
+    ) -> Self {
+        let names = declarations
+            .keys()
+            .chain(private.keys())
+            .filter(|identity| !required.contains_key(*identity))
+            .filter_map(|identity| {
+                let (body, _, _) = source_bodies.get(identity).copied().flatten()?;
+                Some((identity, item_names(body, None)?))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let bindings = names
+            .iter()
+            .map(|(identity, names)| (*identity, names))
+            .chain(required.iter().map(|(identity, body)| (identity, &body.names)));
+        let callees = Arc::new(
+            bindings
+                .clone()
+                .map(|(identity, (_, helper))| (identity.clone(), format!("crate::{helper}")))
+                .collect(),
+        );
+        let identities = bindings
+            .map(|(identity, (_, helper))| (helper.clone(), identity))
+            .collect::<BTreeMap<_, _>>();
+        let method_headers = Arc::new(
+            declarations
+                .iter()
+                .chain(private)
+                .filter_map(|(identity, declaration)| {
+                    let method = declaration.method.as_ref().filter(|method| method.receiver)?;
+                    let (body, ..) = source_bodies.get(identity).copied().flatten()?;
+                    Some((identity.clone(), Arc::new(Header::checked(body, declaration, method))))
+                })
+                .collect(),
+        );
+        let pending = declarations
+            .iter()
+            .filter_map(|(identity, declaration)| {
+                declaration
+                    .method
+                    .as_ref()
+                    .is_none_or(|method| method.public)
+                    .then_some(identity)
+            })
+            .chain(required.keys())
+            .collect::<VecDeque<_>>();
+        Self {
+            names,
+            callees,
+            identities,
+            method_headers,
+            pending,
+        }
+    }
+}
+
+/// Remove trait defaults and implementations whose native bodies were refused after forwarding settled.
+fn retain_supported_traits(
+    traits: &mut [OpenTrait],
+    identities: &BTreeMap<String, &CanonicalSymbolId>,
+    refused: &BTreeMap<CanonicalSymbolId, String>,
+) {
     let rejected = identities
         .iter()
         .filter_map(|(name, identity)| refused.contains_key(*identity).then_some(name.as_str()))
         .collect::<BTreeSet<_>>();
-    for definition in &mut traits.traits {
+    for definition in traits {
         let missing_defaults = definition
             .methods
             .iter_mut()
@@ -277,9 +320,6 @@ pub(crate) fn publish(
                     .all(|slot| implementation.methods.iter().any(|(name, _)| name.as_str() == *slot))
         });
     }
-    inventories.open_exports.extend(traits.exports);
-    inventories.open_traits.extend(traits.traits);
-    Ok(refused)
 }
 
 /// The source-owned checked body and its own diagnostics, borrowed until its native frame is complete.
@@ -579,7 +619,9 @@ fn settle_forwarding(
             .strip_prefix("crate::")
             .is_none_or(|name| !rejected.contains(name))
     });
-    let unsettled = inventories.externals.split_off(first_external);
+    let unsettled = inventories
+        .external_index
+        .split_off(&mut inventories.externals, first_external);
     let additions = unsettled
         .into_iter()
         .filter(|external| {
@@ -589,7 +631,7 @@ fn settle_forwarding(
                 .is_none_or(|name| !rejected.contains(name))
         })
         .collect();
-    merge_indexed(&mut inventories.externals, &mut external_index(), additions)
+    inventories.merge_externals(additions)
 }
 
 /// Read only selected open call edges, leaving closed callee resolution independent.

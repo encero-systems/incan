@@ -24,9 +24,14 @@ pub model RegistryRequest:
 
     pub def features_covered_by(self, offered: list[str], defines_default: bool) -> bool:
         """Check the request's explicitly named features and its default flag against the selected package's supply."""
-        if requests_default_feature(self.default_features, defines_default) and DEFAULT_FEATURE not in offered:
-            return false
-        return len([feature for feature in self.features if feature not in offered]) == 0
+        return covers_features(self.feature_membership(false), self.default_features, set(offered), defines_default)
+
+    pub def feature_membership(self, defines_default: bool) -> set[str]:
+        """Index authored features, including the default flag when the package defines it."""
+        mut members = set(self.features)
+        if requests_default_feature(self.default_features, defines_default):
+            members.add(DEFAULT_FEATURE)
+        return members
 
     pub def effective_features(self, defines_default: bool) -> list[str]:
         """Expand only the default flag, leaving authored feature names intact."""
@@ -37,3 +42,15 @@ pub model RegistryRequest:
     pub def description(self) -> str:
         """Spell the requirement, feature names, and default flag so a refusal identifies the authored request."""
         return f"{self.requirement} with features {self.features} (default-features = {self.default_features})"
+
+
+pub def covers_features(
+    requested: set[str], default_features: bool, offered: set[str], defines_default: bool,
+) -> bool:
+    """Compare indexed feature sets while applying the requested default flag to the offered version."""
+    if requests_default_feature(default_features, defines_default) and DEFAULT_FEATURE not in offered:
+        return false
+    for feature in requested:
+        if feature not in offered:
+            return false
+    return true

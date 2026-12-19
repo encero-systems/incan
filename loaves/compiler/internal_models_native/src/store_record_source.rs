@@ -1,11 +1,13 @@
 //! Store-backed compiler record reads over one pinned, allowed-root snapshot.
 
+use std::borrow::Cow;
+
 use crate::hex_text::hexlify;
 use crate::overload_members::{OVERLOAD_MEMBERS, read_method_members};
 use crate::record_lengths::record_length;
 use crate::record_scope::{
     AbsentFact, DeletedFact, MemberFact, MemberSelection, ReadFault, ReadScope, RecordKey, RecordRead, RecordRequest,
-    RecordSelection, RecordSource, RevisionEvidence, SelectedFact,
+    RecordSelection, RecordSource, RevisionEvidence, SelectedFact, WHOLE_RECORD_FIELD,
 };
 use crate::source_value_records::{SOURCE_PROFILE, source_value};
 use internal_models_bindings::{
@@ -39,16 +41,21 @@ fn allowed(roots: &[String], key: &str) -> bool {
     })
 }
 
-/// Select a complete field answer or one exact bounded payload range without interpreting family schemas.
+/// Select the whole stored value or one exact bounded payload range without interpreting family schemas.
 pub fn selected_record_bytes(value: &[u8], request: &RecordRequest) -> Option<Vec<u8>> {
-    match &request.selection {
-        RecordSelection::Field(_) => Some(value.to_vec()),
+    select_bytes(Cow::Borrowed(value), &request.selection)
+}
+
+/// Move a whole owned value into the reply, or copy only the selected range from the available bytes.
+fn select_bytes(value: Cow<'_, [u8]>, selection: &RecordSelection) -> Option<Vec<u8>> {
+    match selection {
+        RecordSelection::Field(name) if name == WHOLE_RECORD_FIELD => Some(value.into_owned()),
         RecordSelection::Payload(payload) => {
             let start = usize::try_from(payload.offset).ok()?;
             let length = usize::try_from(payload.length).ok()?;
             value.get(start..start.checked_add(length)?).map(<[u8]>::to_vec)
         }
-        RecordSelection::Members(_) => None,
+        RecordSelection::Field(_) | RecordSelection::Members(_) => None,
     }
 }
 
@@ -181,12 +188,10 @@ impl StoreRecordSource {
         if !allowed(&self.allowed_roots, &key) {
             return RecordRead::Failed(ReadFault::OutsidePreparation);
         }
-        let mut digest_only = false;
-        match &request.selection {
+        let digest_only = match &request.selection {
             RecordSelection::Payload(payload) => {
                 // Source projections must still decode their logical value to compute the semantic digest.
-                digest_only =
-                    request.key.identity_profile != SOURCE_PROFILE && payload.offset == 0 && payload.length == 0;
+                request.key.identity_profile != SOURCE_PROFILE && payload.offset == 0 && payload.length == 0
             }
             RecordSelection::Members(selection) => {
                 if request.key.family == OVERLOAD_MEMBERS {
@@ -194,8 +199,9 @@ impl StoreRecordSource {
                 }
                 return self.members_read(scope, request, key, selection);
             }
-            RecordSelection::Field(_) => {}
-        }
+            RecordSelection::Field(name) if name == WHOLE_RECORD_FIELD => false,
+            RecordSelection::Field(_) => return RecordRead::Failed(ReadFault::SelectionMismatch),
+        };
         let selected = if digest_only {
             lookup_binding_metadata(&self.snapshot, key)
         } else {
@@ -215,18 +221,19 @@ impl StoreRecordSource {
                 exclusion_digest: absent.exclusion_digest,
             }),
             Ok(BindingLookup::Present(present)) => {
-                let Ok(logical) = source_value(&request.key, &present.value) else {
-                    return RecordRead::Failed(ReadFault::DamagedRecord);
+                let (logical, semantic) = if request.key.identity_profile == SOURCE_PROFILE {
+                    let Ok(logical) = source_value(&request.key, &present.value) else {
+                        return RecordRead::Failed(ReadFault::DamagedRecord);
+                    };
+                    let semantic = hexlify(&Sha256::digest(&logical));
+                    (logical, semantic)
+                } else {
+                    (present.value, present.semantic_digest)
                 };
-                let Some(value) = selected_record_bytes(&logical, request) else {
+                let Some(value) = select_bytes(Cow::Owned(logical), &request.selection) else {
                     return RecordRead::Failed(ReadFault::InvalidEvidence);
                 };
                 let digest = selection_digest(&[&present.selection_digest, &selection_name(request)], &value);
-                let semantic = if request.key.identity_profile == SOURCE_PROFILE {
-                    hexlify(&Sha256::digest(&logical))
-                } else {
-                    present.semantic_digest
-                };
                 RecordRead::Found(SelectedFact {
                     evidence: RevisionEvidence {
                         scope: scope.clone(),

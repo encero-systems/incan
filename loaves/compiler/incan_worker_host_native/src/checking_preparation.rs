@@ -13,13 +13,14 @@ use internal_models_native::namespace_order::{
 use internal_models_native::read_receipts::decode_read_receipt;
 use internal_models_native::record_lengths::record_length;
 use internal_models_native::record_scope::{
-    ReadReceipt, ReadScope, ReadWitness, RecordKey, RecordRead, RecordRequest, RecordSelection, checked_row_request,
+    DEFAULT_READ_BYTES, PayloadSelection, ReadReceipt, ReadScope, ReadWitness, RecordKey, RecordRead, RecordRequest,
+    RecordSelection, RevisionEvidence, checked_row_request,
 };
 use internal_models_native::record_service::{
     InputSnapshot, PreparedInputs, ProducerProfile, ProducerRank, ProducerStage, RankCertificate, ReadyWork, RecordRoot,
 };
 use internal_models_native::selection_bindings::read_binding;
-use internal_models_native::store_record_source::encode_record_key;
+use internal_models_native::store_record_source::{StoreRecordSource, encode_record_key};
 
 use crate::record_protocol::{Prepare, Prepared};
 use crate::record_snapshot::{ResolvedSnapshot, digest, resolve_snapshot};
@@ -194,7 +195,23 @@ impl Predecessors {
     }
 }
 
-/// Re-read every witnessed supplier under the current snapshot and keep its exact request.
+/// Project a supplier to its current semantic revision without asking the store for its full payload.
+fn read_supplier_revision(source: &StoreRecordSource, scope: &ReadScope, prior: &RevisionEvidence) -> RecordRead {
+    source.read(
+        scope,
+        &RecordRequest {
+            key: prior.request.key.clone(),
+            selection: RecordSelection::Payload(PayloadSelection {
+                reference: prior.semantic_digest.clone(),
+                offset: 0,
+                length: 0,
+            }),
+            byte_limit: DEFAULT_READ_BYTES,
+        },
+    )
+}
+
+/// Refresh supplier witnesses under the current snapshot and keep the original requests for evaluation.
 fn supplier_reads(
     resolved: &ResolvedSnapshot,
     scope: &ReadScope,
@@ -213,10 +230,15 @@ fn supplier_reads(
         };
         let supplier = &prior.request;
         seen.witness(supplier, output, module)?;
-        let RecordRead::Found(current) = source.read(scope, supplier) else {
+        let family = supplier.key.family.as_str();
+        let reply = if matches!(family, "local" | "declaration" | "declaration-slot") {
+            source.read(scope, supplier)
+        } else {
+            read_supplier_revision(&source, scope, prior)
+        };
+        let RecordRead::Found(current) = reply else {
             return Err("checking supplier is unfinished or outside its preparation".to_owned());
         };
-        let family = supplier.key.family.as_str();
         if family == "local" || family == "declaration" {
             // The selected predecessor may have grown since preparation of the old receipt.
             reads.push(checked_row_request(&supplier.key, record_length(current.value.len()))?);
@@ -298,8 +320,9 @@ fn current_predecessor(
     key: &RecordKey,
     certified: &Certified,
 ) -> Result<RecordRequest, String> {
-    let value = required_record(resolved, &encode_record_key(key)?)?;
-    let completion = required_record(resolved, &completed_checker_key(&encode_record_key(key)?))?;
+    let encoded = encode_record_key(key)?;
+    let value = required_record(resolved, &encoded)?;
+    let completion = required_record(resolved, &completed_checker_key(&encoded))?;
     let receipt = decode_read_receipt(&checking_completion_receipt(&completion, &value)?)?;
     let produced = &receipt.preparation.output;
     if produced.family != key.family
@@ -321,7 +344,7 @@ fn current_predecessor(
         let ReadWitness::Found(prior, _) = witness else {
             return Err("closed owner predecessor has unsupported supplier discovery".to_owned());
         };
-        let RecordRead::Found(current) = source.read(scope, &prior.request) else {
+        let RecordRead::Found(current) = read_supplier_revision(&source, scope, prior) else {
             return Err("closed owner predecessor lost a required input".to_owned());
         };
         if prior.semantic_digest != current.evidence.semantic_digest {
@@ -430,7 +453,12 @@ fn closed_inputs(
         } else if supplier.key.identity != module || (family == "owner-source" && supplier.key.facet != output.facet) {
             return Err("closed owner source belongs to a different function or module".to_owned());
         }
-        let RecordRead::Found(current) = source.read(scope, &supplier) else {
+        let reply = if family == "declaration" {
+            source.read(scope, &supplier)
+        } else {
+            read_supplier_revision(&source, scope, previous)
+        };
+        let RecordRead::Found(current) = reply else {
             return Err("closed owner lost its selected input".to_owned());
         };
         if family != "owner-source" && current.evidence.semantic_digest != previous.semantic_digest {

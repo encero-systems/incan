@@ -283,53 +283,23 @@ impl NativeTrialReceipt {
         let [descriptor, _crate_name, output, sysroot, options @ ..] = arguments.as_slice() else {
             return Err("checked native handoff omitted its unit arguments".into());
         };
-        let origin = Path::new(descriptor);
-        let bytes = if worker.is_some() {
-            std::fs::read(self.staging.join("checked-description"))?
-        } else {
-            std::fs::read(origin)?
-        };
-        let observed: [u8; 32] = Sha256::digest(&bytes).into();
-        if observed != self.description {
-            return Err("checked native handoff changed its selected unit description".into());
-        }
-        let mut unit = UnitDescription::parse(&bytes, origin).map_err(|why| why.message)?;
+        let mut unit = self.open_unit(Path::new(descriptor), worker.is_some())?;
         let identity = crate::identity::verify(Path::new(sysroot))?;
         let (_, options) = crate::certified_options(options);
         let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
         let mut dependencies = parse_dependencies(&unit, options, false, true)?;
-        let mut capture = captured_sources.map(Path::to_path_buf);
-        let mut admitted_objects = None;
-        let mut admitted_carriers = None;
-        let mut output = PathBuf::from(output);
-        if let Some(worker) = &worker {
-            if identity.sysroot != worker.identity.sysroot {
-                return Err("checked native handoff names a different sysroot from its worker".into());
-            }
-            let input = worker.exchange.join("in");
-            let products = worker.exchange.join("out/products");
-            output = products.join(output.file_name().ok_or("checked native output has no file name")?);
-            if capture.is_some() {
-                capture = Some(input.join("sources"));
-            }
-            if let Some(records) = &mut dependencies.plan_record_products {
-                records.root = input.join("records");
-            }
-            if let Some(report) = &mut dependencies.plan_record_report {
-                *report = worker.exchange.join("out/report");
-            }
-            admitted_carriers = crate::rustc_process::place_governed_link(
-                &input,
-                &worker.exchange.join("out"),
-                &mut dependencies.shared_native,
-                &mut dependencies.installed_native,
-                &mut dependencies.rustc_args,
-            )?;
-            if admitted_carriers.is_some() {
-                admitted_objects = Some(input.join("objects"));
-            }
-            crate::rustc_process::apply_worker_link_options(&mut dependencies.rustc_args, worker.link_options);
-        }
+        let TrialPlacement {
+            output,
+            capture,
+            admitted_objects,
+            admitted_carriers,
+        } = place_trial(
+            &identity,
+            worker.as_ref(),
+            PathBuf::from(output),
+            captured_sources,
+            &mut dependencies,
+        )?;
         let selection = dependencies
             .plan_record_products
             .as_ref()
@@ -412,6 +382,20 @@ impl NativeTrialReceipt {
             placement,
             owner,
         )
+    }
+
+    /// Admit the same unit descriptor that the checking process bound to this receipt.
+    fn open_unit(&self, origin: &Path, governed: bool) -> Result<UnitDescription, Box<dyn std::error::Error>> {
+        let bytes = if governed {
+            std::fs::read(self.staging.join("checked-description"))?
+        } else {
+            std::fs::read(origin)?
+        };
+        let observed: [u8; 32] = Sha256::digest(&bytes).into();
+        if observed != self.description {
+            return Err("checked native handoff changed its selected unit description".into());
+        }
+        Ok(UnitDescription::parse(&bytes, origin).map_err(|why| why.message)?)
     }
 
     /// Reopen checked storage with its exact module order before attaching any executable lease.
@@ -553,6 +537,61 @@ impl NativeTrialReceipt {
             capabilities: self.capabilities,
         }
     }
+}
+
+/// Request paths after remapping the checked receipt to the worker's exchange.
+struct TrialPlacement {
+    output: PathBuf,
+    capture: Option<PathBuf>,
+    admitted_carriers: Option<Vec<(String, PathBuf)>>,
+    admitted_objects: Option<PathBuf>,
+}
+
+/// Admit the worker's exact link inputs while leaving the detached invocation's paths as issued.
+fn place_trial(
+    identity: &crate::identity::DriverIdentity,
+    worker: Option<&CheckedWorker<'_>>,
+    mut output: PathBuf,
+    captured_sources: Option<&Path>,
+    dependencies: &mut crate::frontend::Dependencies,
+) -> Result<TrialPlacement, Box<dyn std::error::Error>> {
+    let mut capture = captured_sources.map(Path::to_path_buf);
+    let mut admitted_objects = None;
+    let mut admitted_carriers = None;
+    if let Some(worker) = worker {
+        if identity.sysroot != worker.identity.sysroot {
+            return Err("checked native handoff names a different sysroot from its worker".into());
+        }
+        let input = worker.exchange.join("in");
+        let products = worker.exchange.join("out/products");
+        output = products.join(output.file_name().ok_or("checked native output has no file name")?);
+        if capture.is_some() {
+            capture = Some(input.join("sources"));
+        }
+        if let Some(records) = &mut dependencies.plan_record_products {
+            records.root = input.join("records");
+        }
+        if let Some(report) = &mut dependencies.plan_record_report {
+            *report = worker.exchange.join("out/report");
+        }
+        admitted_carriers = crate::rustc_process::place_governed_link(
+            &input,
+            &worker.exchange.join("out"),
+            &mut dependencies.shared_native,
+            &mut dependencies.installed_native,
+            &mut dependencies.rustc_args,
+        )?;
+        if admitted_carriers.is_some() {
+            admitted_objects = Some(input.join("objects"));
+        }
+        crate::rustc_process::apply_worker_link_options(&mut dependencies.rustc_args, worker.link_options);
+    }
+    Ok(TrialPlacement {
+        output,
+        capture,
+        admitted_carriers,
+        admitted_objects,
+    })
 }
 
 /// Issue the library's checked publication while the source diagnostics and exact archive extents remain available.

@@ -376,7 +376,75 @@ impl PublicationFacts {
             return Err(CliError::failure(docstring_errors.trim_end()));
         }
 
-        // ---- Public names and their identities ----
+        let mut manifest = self.entry_exports(entry, unit, analysis)?;
+        self.made_private_types.sort_by(|left, right| {
+            left.module_path
+                .cmp(&right.module_path)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        manifest.made_private_types = std::mem::take(&mut self.made_private_types);
+        manifest.vocab = vocab::prepared_registration(unit)?;
+        manifest.rust_abi = LibraryRustAbi::from_items(
+            std::mem::take(&mut self.rust_items)
+                .into_values()
+                .map(Arc::unwrap_or_clone)
+                .collect(),
+        );
+        if let Some(abi) = &mut manifest.rust_abi {
+            abi.declarations = std::mem::take(&mut self.rust_declarations);
+        }
+        // A project's shared library publishes its package-internal section; no other Loaf does (DD-0007). It lists
+        // the defaults its public family leaves required, which the units of its own package may omit.
+        if unit.program_checks {
+            let mut section = PackageInternalExports::new();
+            for (module_path, exports) in &self.exports_by_source_module {
+                section = section.with_source_defaults(&self.package, exports);
+                if let Some(module) = modules.iter().find(|module| &module.path_segments == module_path) {
+                    section = section.with_member_partials(&self.package, &module.ast, exports);
+                }
+            }
+            manifest.package_internal = Some(section);
+        }
+        retain_feature_requirements(&mut manifest, modules, unit);
+        manifest.contract_metadata.models = ContractMetadataPackage::new(
+            model_bundles
+                .iter()
+                .filter(|bundle| bundle.publishable)
+                .cloned()
+                .collect(),
+        );
+
+        self.publish_checked_api(&mut manifest, unit, analysis)?;
+
+        // ---- Public registries ----
+        materialize_registry_reexport_projections(&mut self.registry_modules, &self.alias_modules);
+        let inspection = self.inspection;
+        for module in &mut self.registry_modules {
+            if !inspection {
+                module.registries.retain(|registry| registry.public);
+                module.entries.retain(|entry| entry.registry_public);
+            }
+        }
+        self.registry_modules
+            .retain(|module| !module.registries.is_empty() || !module.entries.is_empty());
+        manifest.contract_metadata.registry = Some(CheckedRegistryMetadataPackage {
+            schema_version: CHECKED_REGISTRY_METADATA_SCHEMA_VERSION,
+            package: Some(CheckedRegistryPackageIdentity {
+                name: self.package.clone(),
+                version: Some(unit.version.clone()),
+            }),
+            modules: self.registry_modules,
+        });
+        Ok(manifest)
+    }
+
+    /// Resolve the entry's public names before publishing the contracts of those declarations.
+    fn entry_exports(
+        &self,
+        entry: &ParsedModule,
+        unit: &UnitDescription,
+        analysis: &CompilationAnalysis,
+    ) -> CliResult<LibraryManifest> {
         let selected = LibraryReexportResolver::new(&self.exports_by_source_module)
             .resolve(entry)
             .map_err(|errors| {
@@ -425,47 +493,24 @@ impl PublicationFacts {
                 stored_callables.publish_return(&owner, &mut function.return_type);
             }
         }
-        self.made_private_types.sort_by(|left, right| {
-            left.module_path
-                .cmp(&right.module_path)
-                .then_with(|| left.name.cmp(&right.name))
-        });
-        manifest.made_private_types = self.made_private_types;
-        manifest.vocab = vocab::prepared_registration(unit)?;
-        manifest.rust_abi =
-            LibraryRustAbi::from_items(self.rust_items.into_values().map(Arc::unwrap_or_clone).collect());
-        if let Some(abi) = &mut manifest.rust_abi {
-            abi.declarations = self.rust_declarations;
-        }
-        // A project's shared library publishes its package-internal section; no other Loaf does (DD-0007). It lists
-        // the defaults its public family leaves required, which the units of its own package may omit.
-        if unit.program_checks {
-            let mut section = PackageInternalExports::new();
-            for (module_path, exports) in &self.exports_by_source_module {
-                section = section.with_source_defaults(&self.package, exports);
-                if let Some(module) = modules.iter().find(|module| &module.path_segments == module_path) {
-                    section = section.with_member_partials(&self.package, &module.ast, exports);
-                }
-            }
-            manifest.package_internal = Some(section);
-        }
-        retain_feature_requirements(&mut manifest, modules, unit);
-        manifest.contract_metadata.models = ContractMetadataPackage::new(
-            model_bundles
-                .iter()
-                .filter(|bundle| bundle.publishable)
-                .cloned()
-                .collect(),
-        );
+        Ok(manifest)
+    }
 
-        // ---- Checked API and module identities ----
+    /// Publish the checked API and attach only the provider operations and witnesses the API exposes.
+    fn publish_checked_api(
+        &mut self,
+        manifest: &mut LibraryManifest,
+        unit: &UnitDescription,
+        analysis: &CompilationAnalysis,
+    ) -> CliResult<()> {
+        let stored_callables = &analysis.stored_callable_contracts;
         let mut api = CheckedApiMetadataPackage {
             schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
             package: Some(CheckedApiPackageIdentity {
                 name: self.package.clone(),
                 version: Some(unit.version.clone()),
             }),
-            modules: self.api_modules,
+            modules: std::mem::take(&mut self.api_modules),
             public_namespaces: Vec::new(),
         };
         materialize_checked_api_public_namespaces(&mut api)
@@ -487,8 +532,9 @@ impl PublicationFacts {
             }
         }
         provider_operations.sort_unstable_by(|left, right| left.operation.cmp(&right.operation));
-        manifest.contract_metadata.provider.capability_declarations =
-            self.capability_declarations.into_values().collect();
+        manifest.contract_metadata.provider.capability_declarations = std::mem::take(&mut self.capability_declarations)
+            .into_values()
+            .collect();
         if self.inspection && self.readable_api {
             for module in &mut api.modules {
                 let checked = checked_api_module(analysis, &module.module_path)?;
@@ -521,7 +567,7 @@ impl PublicationFacts {
             }
         }
         manifest.contract_metadata.api = Some(api);
-        let exposed = public_executable_identities(&manifest);
+        let exposed = public_executable_identities(manifest);
         manifest.contract_metadata.stored_callable_witnesses = stored_callables.published_witnesses(&self.package);
         manifest.contract_metadata.stored_callable_witnesses.retain(|witness| {
             witness
@@ -529,27 +575,7 @@ impl PublicationFacts {
                 .hydrate()
                 .is_some_and(|identity| exposed.contains(&identity))
         });
-
-        // ---- Public registries ----
-        materialize_registry_reexport_projections(&mut self.registry_modules, &self.alias_modules);
-        let inspection = self.inspection;
-        for module in &mut self.registry_modules {
-            if !inspection {
-                module.registries.retain(|registry| registry.public);
-                module.entries.retain(|entry| entry.registry_public);
-            }
-        }
-        self.registry_modules
-            .retain(|module| !module.registries.is_empty() || !module.entries.is_empty());
-        manifest.contract_metadata.registry = Some(CheckedRegistryMetadataPackage {
-            schema_version: CHECKED_REGISTRY_METADATA_SCHEMA_VERSION,
-            package: Some(CheckedRegistryPackageIdentity {
-                name: self.package.clone(),
-                version: Some(unit.version.clone()),
-            }),
-            modules: self.registry_modules,
-        });
-        Ok(manifest)
+        Ok(())
     }
 }
 

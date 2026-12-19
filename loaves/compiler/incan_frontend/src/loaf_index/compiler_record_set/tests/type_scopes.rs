@@ -256,6 +256,30 @@ const TYPE_SCOPES_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error:
                 records, 1,
                 "the consumer read {records} records, {bytes} bytes; it needs the type scope record alone"
             );
+            let mut entries = set.entries;
+            let digest = content_name(b"money");
+            let mut duplicate = entries
+                .iter()
+                .find(|entry| entry.key.contains(&format!("/{TYPE_SCOPE}/")) && entry.key.ends_with(&digest))
+                .ok_or("missing selected type-scope directory entry")?
+                .clone();
+            duplicate.key = format!("loaf/debug/prices/{TYPE_SCOPE}/00009999/{digest}");
+            entries.push(duplicate);
+            let _selected = thread_selection::select(super::RecordSet::new(root.path().to_owned(), entries));
+            let indexed = super::super::super::lazy_entry::IndexedLoaf::open(
+                "prices".into(),
+                crate::loaf_index::LoafNamespace::Dependency { key: "prices".into() },
+                dir,
+                "prices",
+            )?;
+            assert!(indexed.type_scope(&["unknown".into()])?.is_none());
+            assert!(
+                matches!(
+                    indexed.type_scope(&["money".into()]),
+                    Err(crate::loaf_index::LoafIndexError::Unreadable { .. })
+                ),
+                "two selected records are an invalid type scope"
+            );
             Ok(())
         },
     },

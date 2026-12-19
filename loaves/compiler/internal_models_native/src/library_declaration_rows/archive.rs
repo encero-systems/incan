@@ -3,25 +3,30 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use super::EmittedDeclaration;
 use crate::graph_crumb_fields::MAX_GRAPH_RECORD_BYTES;
 use crate::library_declaration_cells::{read_length, write_length};
 
 /// Assign an archive-local slot on first use and keep one owned copy of each identity.
 #[derive(Default)]
-pub struct DeclarationIdentities {
+pub(crate) struct DeclarationIdentities {
     slots: BTreeMap<String, usize>,
 }
 
 impl DeclarationIdentities {
     /// Store the identity slots and compact payload while leaving the logical Crumb framing intact.
-    pub fn write_row(&mut self, payload: &[u8], output: &mut Vec<u8>) -> Result<(), String> {
-        self.write(payload, output, None)
+    pub(crate) fn write_row(
+        &mut self,
+        declaration: &EmittedDeclaration<'_>,
+        output: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        self.write(declaration, output, None)
     }
 
     /// Omit a byte-equal typed signature already selected by the directory's signature table.
-    pub fn write_implementation(
+    pub(crate) fn write_implementation(
         &mut self,
-        payload: &[u8],
+        declaration: &EmittedDeclaration<'_>,
         cell: Range<usize>,
         slot: Option<usize>,
         output: &mut Vec<u8>,
@@ -30,17 +35,18 @@ impl DeclarationIdentities {
         if reference.is_none() {
             write_length(output, 0);
         }
-        self.write(payload, output, reference)
+        self.write(declaration, output, reference)
     }
 
     /// Apply the identity patches and the optional terminal signature reference in physical order.
     fn write(
         &mut self,
-        payload: &[u8],
+        declaration: &EmittedDeclaration<'_>,
         output: &mut Vec<u8>,
         signature: Option<(Range<usize>, usize)>,
     ) -> Result<(), String> {
-        let ranges = super::emitted_declaration_identities(payload)?;
+        let payload = declaration.payload();
+        let ranges = declaration.identities()?;
         if let Some((cell, slot)) = &signature {
             let last = ranges.last().ok_or("missing archived declaration identity")?.end;
             let gap = cell
@@ -80,7 +86,7 @@ impl DeclarationIdentities {
     }
 
     /// Transfer the dictionary to the directory writer in its stable slot order.
-    pub fn into_symbols(self) -> Vec<String> {
+    pub(crate) fn into_symbols(self) -> Vec<String> {
         let mut symbols = vec![String::new(); self.slots.len()];
         for (symbol, slot) in self.slots {
             symbols[slot] = symbol;

@@ -374,6 +374,11 @@ def greeting(value: Adopter) -> str:
             "member/variant:engine_messages::Failed#in(enum:engine_messages::CompletionStatus)[0]",
         ]
     );
+    check_sibling_owner_reads(&checker)
+}
+
+/// Check the graph's recorded method and field reads against the same distinct sibling owners.
+fn check_sibling_owner_reads(checker: &TypeChecker) -> Result<(), Box<dyn std::error::Error>> {
     let facts = checker.type_info().semantic_fact_store(&["main".into()]);
     let contexts = stable_dependency_contexts(&facts);
     let (member, context) = contexts

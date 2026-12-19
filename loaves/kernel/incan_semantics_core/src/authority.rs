@@ -1,6 +1,12 @@
 //! Shared runtime authority decisions and grant matching.
 
-pub use incan_authority::authority::*;
+pub use incan_authority::authority::{
+    AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, AuthorityDecisionSource, AuthorityGrantSet, AuthorityRequest,
+    AuthorityRestrictions, CapabilityGrantDeclaration, GrantCatalog, GrantPolicyError, INVOCATION_AUTHORITY_CHANNEL,
+    InvocationAuthority, LaunchAuthority, OperationAuthority, ScopeConstraint, ScopeMatch, ScopeValueKind, ScopedGrant,
+    StaticAuthority, capability_policy_path, host_capability, prepare_launch_authority, program_current_dir,
+    resolve_restriction,
+};
 
 #[cfg(test)]
 mod tests {

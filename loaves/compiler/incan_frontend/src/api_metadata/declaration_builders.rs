@@ -4,85 +4,28 @@ use super::{
     ApiAlias, ApiCallableMetadata, ApiClass, ApiConst, ApiEnum, ApiEnumVariant, ApiEnumVariantAlias, ApiFunction,
     ApiModel, ApiNewtype, ApiPartial, ApiTrait, ApiTypeAlias, CheckedClassExport, CheckedConstExport,
     CheckedEnumExport, CheckedFunctionExport, CheckedModelExport, CheckedNewtypeExport, CheckedPartialExport,
-    CheckedPartialTargetKind, CheckedPresetValue, CheckedTraitExport, CheckedTypeAliasExport, ClassDecl, Declaration,
-    EnumDecl, EnumValueExport, EnumValueTypeExport, FieldExport, FunctionDecl, ImportDecl, ImportItem, ImportKind,
-    ModelDecl, NewtypeConstraintExport, NewtypeDecl, ParameterDefaults, PartialPresetExport, PartialTargetKindExport,
-    PresetDictEntryExport, PresetModelFieldExport, PresetValueExport, Span, SymbolOrigin, TraitDecl, TypeAliasDecl,
-    TypeAliasExport, TypeChecker, anchor, canonical_identity_export, canonicalize_source_module_segments,
-    decorator_resolution, decorators_metadata, field, fields_in_source_order, function_docstring, methods,
-    params_from_checked, parse_docstring, properties, public, safe_value_from_const, type_bound, type_params,
-    type_ref_from_resolved,
+    CheckedTraitExport, CheckedTypeAliasExport, ClassDecl, Declaration, EnumDecl, EnumValueExport, EnumValueTypeExport,
+    FieldExport, FunctionDecl, ImportDecl, ImportItem, ImportKind, ModelDecl, NewtypeConstraintExport, NewtypeDecl,
+    ParameterDefaults, Span, SymbolOrigin, TraitDecl, TypeAliasDecl, TypeAliasExport, TypeChecker, anchor,
+    canonical_identity_export, canonicalize_source_module_segments, decorator_resolution, decorators_metadata, field,
+    fields_in_source_order, function_docstring, methods, parse_docstring, properties, public, safe_value_from_const,
+    type_bound, type_params, type_ref_from_resolved,
 };
 use crate::typechecker::FunctionBindingInfo;
 
-/// Convert checked partial export metadata into the checked API package shape.
+/// Attach an authored source anchor to the shared checked partial export projection.
 pub(super) fn api_partial(export: &CheckedPartialExport, span: Span, module_path: &[String]) -> ApiPartial {
+    let partial = crate::library_manifest::partial_export_from_checked(export);
     ApiPartial {
-        name: export.name.clone(),
-        anchor: anchor(module_path, &export.name, span),
-        target_path: export.target_path.clone(),
-        target_kind: api_partial_target_kind(export.target_kind),
-        presets: export
-            .presets
-            .iter()
-            .map(|preset| PartialPresetExport {
-                name: preset.name.clone(),
-                ty: type_ref_from_resolved(&preset.ty),
-                value: api_preset_value(&preset.value),
-            })
-            .collect(),
-        type_params: type_params(&export.type_params),
-        params: params_from_checked(&export.params, &[]),
-        return_type: type_ref_from_resolved(&export.return_type),
-        is_async: export.is_async,
-    }
-}
-
-/// Convert frontend partial target kind metadata into manifest/API vocabulary.
-pub(super) fn api_partial_target_kind(kind: CheckedPartialTargetKind) -> PartialTargetKindExport {
-    match kind {
-        CheckedPartialTargetKind::Function => PartialTargetKindExport::Function,
-        CheckedPartialTargetKind::ModelConstructor => PartialTargetKindExport::ModelConstructor,
-        CheckedPartialTargetKind::ClassConstructor => PartialTargetKindExport::ClassConstructor,
-        CheckedPartialTargetKind::NewtypeConstructor => PartialTargetKindExport::NewtypeConstructor,
-        CheckedPartialTargetKind::Partial => PartialTargetKindExport::Partial,
-        CheckedPartialTargetKind::Unknown => PartialTargetKindExport::Unknown,
-    }
-}
-
-/// Convert checked preset values into the serialized API metadata representation.
-pub(super) fn api_preset_value(value: &CheckedPresetValue) -> PresetValueExport {
-    match value {
-        CheckedPresetValue::Int(value) => PresetValueExport::Int(*value),
-        CheckedPresetValue::Float(value) => PresetValueExport::Float(value.to_string()),
-        CheckedPresetValue::Bool(value) => PresetValueExport::Bool(*value),
-        CheckedPresetValue::String(value) => PresetValueExport::String(value.clone()),
-        CheckedPresetValue::Bytes(value) => PresetValueExport::Bytes(value.clone()),
-        CheckedPresetValue::None => PresetValueExport::None,
-        CheckedPresetValue::List(values) => PresetValueExport::List(values.iter().map(api_preset_value).collect()),
-        CheckedPresetValue::Set(values) => PresetValueExport::Set(values.iter().map(api_preset_value).collect()),
-        CheckedPresetValue::Tuple(values) => PresetValueExport::Tuple(values.iter().map(api_preset_value).collect()),
-        CheckedPresetValue::Dict(entries) => PresetValueExport::Dict(
-            entries
-                .iter()
-                .map(|(key, value)| PresetDictEntryExport {
-                    key: api_preset_value(key),
-                    value: api_preset_value(value),
-                })
-                .collect(),
-        ),
-        CheckedPresetValue::ConstRef(path) => PresetValueExport::ConstRef(path.clone()),
-        CheckedPresetValue::ModelLiteral { name, fields } => PresetValueExport::ModelLiteral {
-            name: name.clone(),
-            fields: fields
-                .iter()
-                .map(|(field, value)| PresetModelFieldExport {
-                    name: field.clone(),
-                    value: api_preset_value(value),
-                })
-                .collect(),
-        },
-        CheckedPresetValue::Unsupported => PresetValueExport::Unsupported,
+        anchor: anchor(module_path, &partial.name, span),
+        name: partial.name,
+        target_path: partial.target_path,
+        target_kind: partial.target_kind,
+        presets: partial.presets,
+        type_params: partial.type_params,
+        params: partial.params,
+        return_type: partial.return_type,
+        is_async: partial.is_async,
     }
 }
 

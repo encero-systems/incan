@@ -178,20 +178,7 @@ impl NativeRequirements {
         bodies: impl IntoIterator<Item = NativeBodyDeclarations<'a>>,
     ) -> Self {
         let mut requirements = Self::default();
-        let nominals = declarations
-            .models
-            .iter()
-            .map(|model| &model.library_item)
-            .chain(declarations.enums.iter().map(|value| &value.library_item));
-        for path in nominals.filter(|path| !path.is_empty()) {
-            if let Some(root) = callee_root(path) {
-                requirements
-                    .nominal_paths
-                    .entry(root.into())
-                    .or_insert_with(|| path.clone());
-            }
-        }
-        requirements.roots.extend(requirements.nominal_paths.keys().cloned());
+        requirements.retain_nominal_roots(&declarations);
         let mut foreign = BTreeMap::new();
         let mut clones = BTreeSet::new();
         let mut guards = BTreeSet::new();
@@ -210,13 +197,7 @@ impl NativeRequirements {
                     }
                     NativeBodyUse::Call(callee) => callee,
                 };
-                if !frame.open_parameters.is_empty()
-                    && let CalleeKind::Instantiated(path, _) = &callee.kind
-                    && path
-                        .strip_prefix("crate::")
-                        .and_then(&lifted_declaration)
-                        .is_some_and(|target| !target.open_parameters.is_empty())
-                {
+                if Self::needs_open_call(frame, callee, &lifted_declaration) {
                     injected.open_callees.push(callee.clone());
                 }
                 match &callee.kind {
@@ -303,19 +284,50 @@ impl NativeRequirements {
                     _ => {}
                 }
             });
-            if let Some(closure) = &injected.closure {
-                requirements.note_closure_clones(frame, closure);
-            }
-            if injected.generator.is_some()
-                || injected.closure.is_some()
-                || injected.shared
-                || !injected.open_callees.is_empty()
-            {
-                requirements.injected_bodies.insert(frame.name.to_owned(), injected);
-            }
+            requirements.retain_body_injections(frame, injected);
         }
         requirements.retain_declared_aliases(declarations);
         requirements
+    }
+
+    /// An open caller forwards a specialized crate-local call whose declaration also remains open.
+    fn needs_open_call<'a>(
+        frame: &CallableDeclaration<'_>,
+        callee: &Callee,
+        lifted_declaration: &impl Fn(&str) -> Option<CallableDeclaration<'a>>,
+    ) -> bool {
+        !frame.open_parameters.is_empty()
+            && matches!(&callee.kind, CalleeKind::Instantiated(path, _)
+            if path.strip_prefix("crate::").and_then(lifted_declaration)
+                .is_some_and(|target| !target.open_parameters.is_empty()))
+    }
+    /// Keep the native roots for the models and enums already declared by the unit.
+    fn retain_nominal_roots(&mut self, declarations: &NativeUnitDeclarations<'_>) {
+        let nominals = declarations
+            .models
+            .iter()
+            .map(|model| &model.library_item)
+            .chain(declarations.enums.iter().map(|value| &value.library_item));
+        for path in nominals.filter(|path| !path.is_empty()) {
+            if let Some(root) = callee_root(path) {
+                self.nominal_paths.entry(root.into()).or_insert_with(|| path.clone());
+            }
+        }
+        self.roots.extend(self.nominal_paths.keys().cloned());
+    }
+
+    /// Keep the required constructor, generator, or open calls that accompany one declared body.
+    fn retain_body_injections(&mut self, frame: &CallableDeclaration<'_>, injected: InjectedBody) {
+        if let Some(closure) = &injected.closure {
+            self.note_closure_clones(frame, closure);
+        }
+        if injected.generator.is_some()
+            || injected.closure.is_some()
+            || injected.shared
+            || !injected.open_callees.is_empty()
+        {
+            self.injected_bodies.insert(frame.name.to_owned(), injected);
+        }
     }
 
     /// Keep a frame's carrier aliases and the exact native roots named by local generators or a deferred callee.

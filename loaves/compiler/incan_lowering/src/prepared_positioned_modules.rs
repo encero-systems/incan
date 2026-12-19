@@ -1,6 +1,7 @@
 //! Lend the selected whole-module Plan's exact members to individual native requests.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{AdmittedFunction, AdmittedModule, FunctionSlot};
@@ -81,27 +82,11 @@ impl PositionedNativeProducts {
             return Ok(Self::default());
         };
         let emitted = no_emitted_frames();
-        let mut candidates = BTreeMap::<_, (usize, Vec<usize>)>::new();
-        for (position, pending) in prepared.pending.iter().enumerate() {
-            let Some(OrdinaryRecipe::Checked(FrameAddress::Callable(body), Ok(_))) = pending.declaration.as_ref()
-            else {
-                continue;
-            };
-            let Some(selection) = admissions.selection() else {
-                break;
-            };
-            let owner = body_module_identity(&prepared.context.bodies[*body])?;
-            if selection.module(&owner).is_some() {
-                candidates
-                    .entry(owner)
-                    .or_insert_with(|| (pending.source, Vec::new()))
-                    .1
-                    .push(position);
-            }
-        }
+        let candidates = positioned_candidates(prepared, admissions)?;
+        let frames = Arc::clone(admissions.staged(Path::new(&products.directory))?);
         let mut selected = Self::default();
         for (owner, (source, positions)) in candidates {
-            let page = admitted_page(Some(&products.directory), &owner, Some(&products.generation));
+            let page = admitted_page(Some(&frames), &owner, Some(&products.generation));
             let Some(authority) = admissions.selection().and_then(|selection| selection.module(&owner)) else {
                 continue;
             };
@@ -189,8 +174,9 @@ impl PositionedNativeProducts {
         generation: &str,
         admissions: &PlanAdmissions,
     ) -> Result<(), String> {
+        let frames = admissions.staged(Path::new(directory))?;
         for held in &mut self.modules {
-            let page = admitted_page(Some(directory), &held.owner, Some(generation));
+            let page = admitted_page(Some(frames), &held.owner, Some(generation));
             let exact = admissions
                 .selection()
                 .and_then(|selection| selection.module(&held.owner))
@@ -229,6 +215,31 @@ impl PositionedNativeProducts {
         }
         Ok(Some(restored.slot))
     }
+}
+
+/// Group the selected checked callable addresses by owner, preserving their source and declaration order.
+fn positioned_candidates(
+    prepared: &PreparedOrdinaryFrames,
+    admissions: &PlanAdmissions,
+) -> Result<BTreeMap<String, (usize, Vec<usize>)>, String> {
+    let mut candidates = BTreeMap::<_, (usize, Vec<usize>)>::new();
+    for (position, pending) in prepared.pending.iter().enumerate() {
+        let Some(OrdinaryRecipe::Checked(FrameAddress::Callable(body), Ok(_))) = pending.declaration.as_ref() else {
+            continue;
+        };
+        let Some(selection) = admissions.selection() else {
+            break;
+        };
+        let owner = body_module_identity(&prepared.context.bodies[*body])?;
+        if selection.module(&owner).is_some() {
+            candidates
+                .entry(owner)
+                .or_insert_with(|| (pending.source, Vec::new()))
+                .1
+                .push(position);
+        }
+    }
+    Ok(candidates)
 }
 
 impl ModuleLease {

@@ -9,15 +9,13 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use crate::library_declaration_cells::read_frame;
 use crate::library_declaration_index::{
     FactRange, decode_fact_ranges, decode_library_signature_cells, decode_library_symbols, encode_fact_ranges,
     encode_library_signature_cells, encode_library_symbols,
 };
-use crate::library_declaration_rows::archive::{ArchivedDeclaration, DeclarationIdentities, SignatureSelection};
+use crate::library_declaration_rows::archive::{ArchivedDeclaration, SignatureSelection};
 use crate::library_declaration_rows::{
-    LibraryDeclarationKind, emitted_signature_cell, library_declaration_schema_hash,
-    library_declaration_schema_selector,
+    LibraryDeclarationKind, library_declaration_schema_hash, library_declaration_schema_selector,
 };
 use crate::library_documentation::{library_documentation_schema_hash, library_documentation_schema_selector};
 use crate::library_executable_facts;
@@ -33,6 +31,11 @@ use sha2::{Digest, Sha256};
 use crate::hex_text::{hexlify, unhexlify};
 use crate::library_documentation::decode_library_documentation;
 use crate::library_fact_families::{CompilerRecord, REACHABLE_DECLARATION_ORDINAL, RecordFamily};
+
+#[path = "library_fact_archive_transport.rs"]
+mod transport;
+
+use transport::encode_transport;
 
 /// Receipt schema authenticating a library publication's compiler records.
 pub const LOAF_FACTS_SCHEMA: &str = "incan.loaf-facts/1";
@@ -281,138 +284,6 @@ pub fn encode_shared(
     writer: &mut SignatureExtentWriter,
 ) -> Result<(Vec<u8>, String), String> {
     encode_transport(records, Some(writer))
-}
-
-/// Choose only the physical placement. Logical records and their model and revision checks stay identical.
-fn encode_transport(
-    mut ordered: Vec<(String, RecordFamily, Vec<u8>)>,
-    shared: Option<&mut SignatureExtentWriter>,
-) -> Result<(Vec<u8>, String), String> {
-    let mut typed_install = false;
-    let mut typed_contract = false;
-    for (key, family, value) in &ordered {
-        if *family == RecordFamily::InstallRecord {
-            let (schema, _) = crate::library_install_record::schema()?;
-            typed_install |= value.starts_with(schema);
-        }
-        if *family == RecordFamily::ContractMetadata && split_address(key)?.1 == 0 {
-            let (schema, _) = crate::library_contract_record::schema()?;
-            typed_contract |= value.starts_with(schema);
-        }
-    }
-    ordered.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    let use_atlas = typed_contract && shared.is_some();
-    let signatures = shared_signatures(&ordered, use_atlas)?;
-    let extents = if signatures.is_empty() || !use_atlas {
-        Vec::new()
-    } else {
-        let writer = shared.ok_or("missing shared signature writer")?;
-        signatures
-            .keys()
-            .map(|cell| writer.select(cell))
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    let profile = match (typed_contract, typed_install, signatures.is_empty()) {
-        (true, install, empty) => DirectoryProfile::Contract {
-            install,
-            implementations: !empty,
-        },
-        (false, true, true) => DirectoryProfile::TypedInstall,
-        (false, true, false) => DirectoryProfile::SharedInstallImplementations,
-        (false, false, true) => DirectoryProfile::TypedVocabulary,
-        (false, false, false) => DirectoryProfile::SharedVocabularyImplementations,
-    };
-    let mut kinds = Vec::new();
-    let mut ranges: Vec<FactRange> = Vec::with_capacity(ordered.len());
-    let mut output = Vec::new();
-    let mut identities = DeclarationIdentities::default();
-    let mut previous = None;
-    let mut schema = SharedSchema::default();
-    for (key, family, bytes) in &ordered {
-        if previous == Some(key) {
-            return Err(format!("repeated compiler record `{key}`"));
-        }
-        let (_, index, name) = split_address(key)?;
-        if kinds.last() != Some(family) {
-            kinds.push(*family);
-            schema = shared_schema(*family, profile)?;
-        }
-        let schema = schema.at(index)?;
-        let slot = u32::try_from(kinds.len() - 1).map_err(|error| error.to_string())?;
-        let payload = schema
-            .payload(bytes)
-            .filter(|payload| !payload.is_empty())
-            .ok_or_else(|| format!("empty or invalid schema for compiler record `{key}`"))?;
-        // Keep the logical revision shared with the Bakery. Only the transport uses archive-local identity slots.
-        let start = output.len();
-        if schema.shared_implementations || (!extents.is_empty() && schema.declaration) {
-            let cell = emitted_signature_cell(payload)?;
-            let slot = signatures.get(&payload[cell.clone()]).copied();
-            identities.write_implementation(payload, cell, slot, &mut output)?;
-        } else if schema.declaration {
-            identities.write_row(payload, &mut output)?;
-        } else {
-            output.extend_from_slice(payload);
-        }
-        ranges.push((
-            slot,
-            index,
-            name,
-            Sha256::digest(bytes).into(),
-            wire_length(output.len() - start)?,
-        ));
-        previous = Some(key);
-    }
-    let index = encode_directory(kinds, ranges, identities.into_symbols(), signatures, &extents, profile)?;
-    let length = wire_length(index.len())?;
-    if length > MAX_INDEX_BYTES {
-        return Err("library record set index exceeds its byte limit".into());
-    }
-    let directory_digest = format!("{:x}", Sha256::digest(&index));
-    output.extend(index);
-    output.extend_from_slice(&length.to_le_bytes());
-    Ok((output, directory_digest))
-}
-
-/// Select local duplicates or typed extents worth sharing across the complete standard publication.
-fn shared_signatures(
-    records: &[(String, RecordFamily, Vec<u8>)],
-    use_atlas: bool,
-) -> Result<BTreeMap<&[u8], usize>, String> {
-    let mut duplicates = BTreeMap::new();
-    for (key, family, bytes) in records {
-        if !use_atlas && *family != RecordFamily::TraitImplementation {
-            continue;
-        }
-        let (_, ordinal, _) = split_address(key)?;
-        let schema = shared_schema(*family, DirectoryProfile::TypedSurface)?.at(ordinal)?;
-        if !schema.declaration {
-            continue;
-        }
-        let payload = schema
-            .payload(bytes)
-            .ok_or_else(|| format!("invalid implementation row {key}"))?;
-        let cell = &payload[emitted_signature_cell(payload)?];
-        let mut framed = cell;
-        let value = read_frame(&mut framed)?;
-        let shared = if use_atlas {
-            cell.len() >= 64 && crate::library_signature_wire::is_typed(value)
-        } else {
-            value.starts_with(CRUMB_REFERENCE_ROW)
-        };
-        if framed.is_empty() && shared {
-            duplicates
-                .entry(cell)
-                .and_modify(|seen| *seen = true)
-                .or_insert(use_atlas);
-        }
-    }
-    Ok(duplicates
-        .into_iter()
-        .filter_map(|(cell, duplicate)| duplicate.then_some(cell))
-        .enumerate()
-        .map(|(slot, cell)| (cell, slot))
-        .collect())
 }
 
 /// Store kind names, schema hashes and declaration identities once, then encode the ranges using their kind slots.
@@ -711,6 +582,7 @@ pub fn split_address(key: &str) -> Result<(&str, u64, [u8; 32]), String> {
 pub struct PublishedFactSet {
     file: File,
     entries: Vec<PublishedEntry>,
+    documentation: DocumentationSlots,
     identities: Vec<String>,
     signatures: SignatureCells,
     directory_digest: String,
@@ -720,9 +592,13 @@ pub struct PublishedFactSet {
 /// Directory cells authenticated together before any caller selects a record address.
 struct Directory {
     entries: Vec<PublishedEntry>,
+    documentation: DocumentationSlots,
     identities: Vec<String>,
     signatures: SignatureCells,
 }
+
+/// A documentation anchor digest selects one admitted slot. Multiple addresses leave an ambiguous selection.
+type DocumentationSlots = BTreeMap<[u8; 32], Option<usize>>;
 
 /// Offer the same borrowed signature selection for both archive-local and installation-wide extents.
 #[derive(Debug)]
@@ -786,12 +662,14 @@ impl PublishedFactSet {
         let directory_digest = format!("{:x}", Sha256::digest(&bytes));
         let Directory {
             entries,
+            documentation,
             identities,
             signatures,
         } = decode_directory(&bytes, start, &path).map_err(|error| invalid(&path, &error))?;
         Ok(Self {
             file,
             entries,
+            documentation,
             identities,
             signatures,
             directory_digest,
@@ -1045,6 +923,7 @@ fn decode_directory(bytes: &[u8], end: u64, archive: &Path) -> Result<Directory,
     let (schemas, ranges) = read_schemas(&kinds, schemas_and_ranges, profile)?;
     let ranges = decode_fact_ranges(ranges)?;
     let mut checked: Vec<PublishedEntry> = Vec::with_capacity(ranges.len());
+    let mut documentation = DocumentationSlots::new();
     let mut next = 0_u64;
     let mut used = vec![false; kinds.len()];
     for (kind, index, name, digest, length) in ranges {
@@ -1060,6 +939,12 @@ fn decode_directory(bytes: &[u8], end: u64, archive: &Path) -> Result<Directory,
             .checked_add(length)
             .filter(|next| *next <= end)
             .ok_or_else(|| format!("compiler record `{key}` extends beyond the data section"))?;
+        if kind == RecordFamily::Documentation.as_str() {
+            documentation
+                .entry(name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(checked.len()));
+        }
         checked.push(PublishedEntry {
             key,
             digest,
@@ -1076,6 +961,7 @@ fn decode_directory(bytes: &[u8], end: u64, archive: &Path) -> Result<Directory,
     }
     Ok(Directory {
         entries: checked,
+        documentation,
         identities,
         signatures,
     })
@@ -1154,20 +1040,12 @@ fn invalid(path: &Path, reason: &str) -> String {
 
 /// Read exactly the documentable declaration addressed by the publisher's checked anchor.
 pub fn documentation_sections(set: &mut PublishedFactSet, anchor: &str) -> Result<Option<String>, String> {
-    let name = hexlify(&Sha256::digest(anchor.as_bytes()));
-    let family = RecordFamily::Documentation.as_str();
-    let mut matching = set.entries.iter().enumerate().filter(|(_, entry)| {
-        entry
-            .key
-            .split_once('/')
-            .is_some_and(|(kind, leaf)| kind == family && leaf.ends_with(&name))
-    });
-    let Some((slot, _)) = matching.next() else {
-        return Ok(None);
+    let digest: [u8; 32] = Sha256::digest(anchor.as_bytes()).into();
+    let slot = match set.documentation.get(&digest) {
+        None => return Ok(None),
+        Some(None) => return Err(format!("ambiguous documentation record for '{anchor}'")),
+        Some(Some(slot)) => *slot,
     };
-    if matching.next().is_some() {
-        return Err(format!("ambiguous documentation record for '{anchor}'"));
-    }
     let bytes = set.read_slot(slot).map_err(|error| error.to_string())?;
     decode_documentation_sections(&bytes, anchor)
 }
@@ -1258,3 +1136,7 @@ pub const SIGNATURE_DOCUMENTATION_FILE: &str = ".incan-signature-documentation.j
 
 /// The documentation queries consumed in each checked or replayed source module.
 pub type SignatureDocumentation = BTreeMap<String, BTreeSet<SignatureDocumentationRead>>;
+
+#[cfg(test)]
+#[path = "library_fact_archive_tests.rs"]
+mod tests;

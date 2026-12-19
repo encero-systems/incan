@@ -315,7 +315,7 @@ fn runtime_planning_reads_only_the_individually_requested_facade() -> Result<(),
     assert_eq!(read.records - baseline.records, 1);
     assert_eq!(
         read.bytes - baseline.bytes,
-        crate::library_manifest::fact_value::encode(&binding)?.len()
+        internal_models_native::library_runtime_facts::encode_runtime_binding(&binding)?.len()
     );
     assert!(
         !thread_selection::read_keys()

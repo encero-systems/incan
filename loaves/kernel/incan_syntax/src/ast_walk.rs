@@ -12,6 +12,8 @@
 //! The traversal visits expression slots in declarations, statements, and expressions, including:
 //! - declaration values/defaults (`const`/`static`, field defaults, parameter defaults)
 //! - decorator args (positional and expression-valued named args)
+//! - method bodies and partial application presets
+//! - vocabulary block headers, signature defaults, and bodies
 //! - control-flow conditions and bodies (`if`/`elif`/`else`, `while`, `for`)
 //! - assignment RHS and lvalue expressions where applicable (for example tuple/index/field forms)
 //! - call/constructor args, match guards and bodies, comprehensions, and f-string interpolations
@@ -24,7 +26,8 @@
 
 use crate::ast::{
     AssertKind, CallArg, ComprehensionClause, Condition, Declaration, DecoratorArg, DecoratorArgValue, DictEntry, Expr,
-    ImportKind, ListEntry, MatchArm, MatchBody, Program, RaceForBody, Span, Spanned, Statement, SurfaceExprPayload,
+    ImportKind, ListEntry, MatchArm, MatchBody, MethodDecl, MethodPartialDecl, PartialArg, Program, RaceForBody, Span,
+    Spanned, Statement, SurfaceExprPayload, VocabBlockStmt,
 };
 
 /// Returns `true` if any expression in `program` satisfies `pred`.
@@ -114,11 +117,11 @@ where
     match &decl.node {
         Declaration::Import(_)
         | Declaration::Alias(_)
-        | Declaration::Partial(_)
         | Declaration::TypeAlias(_)
         | Declaration::Capability(_)
         | Declaration::Docstring(_) => false,
-        Declaration::VocabBlock(block) => any_expr_in_body_impl(&block.body, pred),
+        Declaration::Partial(partial) => partial_args_have_expr(&partial.args, pred),
+        Declaration::VocabBlock(block) => vocab_block_has_expr(block, pred),
         Declaration::Const(c) => spanned_expr_has(&c.value, pred),
         Declaration::Static(s) => spanned_expr_has(&s.value, pred),
         Declaration::Model(m) => {
@@ -130,7 +133,7 @@ where
                         .as_ref()
                         .is_some_and(|value| spanned_expr_has(&value, pred))
                 })
-                || m.methods.iter().any(|method| method_has_expr(&method.node, pred))
+                || methods_have_expr(&m.methods, &m.method_partials, pred)
         }
         Declaration::Class(c) => {
             decorators_have_expr(&c.decorators, pred)
@@ -141,11 +144,10 @@ where
                         .as_ref()
                         .is_some_and(|value| spanned_expr_has(&value, pred))
                 })
-                || c.methods.iter().any(|method| method_has_expr(&method.node, pred))
+                || methods_have_expr(&c.methods, &c.method_partials, pred)
         }
         Declaration::Trait(t) => {
-            decorators_have_expr(&t.decorators, pred)
-                || t.methods.iter().any(|method| method_has_expr(&method.node, pred))
+            decorators_have_expr(&t.decorators, pred) || methods_have_expr(&t.methods, &t.method_partials, pred)
         }
         Declaration::Newtype(n) => {
             decorators_have_expr(&n.decorators, pred)
@@ -155,9 +157,9 @@ where
                 || n.interop_edges
                     .iter()
                     .any(|edge| spanned_expr_has(&edge.node.adapter, pred))
-                || n.methods.iter().any(|method| method_has_expr(&method.node, pred))
+                || methods_have_expr(&n.methods, &n.method_partials, pred)
         }
-        Declaration::Enum(e) => decorators_have_expr(&e.decorators, pred),
+        Declaration::Enum(e) => decorators_have_expr(&e.decorators, pred) || methods_have_expr(&e.methods, &[], pred),
         Declaration::Function(f) => {
             decorators_have_expr(&f.decorators, pred)
                 || params_have_expr(&f.params, pred)
@@ -165,6 +167,53 @@ where
         }
         Declaration::TestModule(test_module) => test_module.body.iter().any(|decl| declaration_has_expr(decl, pred)),
     }
+}
+
+/// Visit method declarations and partial presets in their authored order, without collecting a joint roster.
+fn methods_have_expr<F>(methods: &[Spanned<MethodDecl>], partials: &[Spanned<MethodPartialDecl>], pred: &mut F) -> bool
+where
+    F: FnMut(&Expr, Option<Span>) -> bool,
+{
+    let mut partials = partials.iter().peekable();
+    for method in methods {
+        while partials
+            .peek()
+            .is_some_and(|partial| partial.span.start < method.span.start)
+        {
+            if partials
+                .next()
+                .is_some_and(|partial| partial_args_have_expr(&partial.node.args, pred))
+            {
+                return true;
+            }
+        }
+        if method_has_expr(&method.node, pred) {
+            return true;
+        }
+    }
+    partials.any(|partial| partial_args_have_expr(&partial.node.args, pred))
+}
+
+/// Visit each partial application's preset expressions in argument order.
+fn partial_args_have_expr<F>(args: &[PartialArg], pred: &mut F) -> bool
+where
+    F: FnMut(&Expr, Option<Span>) -> bool,
+{
+    args.iter().any(|arg| spanned_expr_has(&arg.value, pred))
+}
+
+/// Visit the expression-bearing prefix and body of any vocabulary block, regardless of its AST placement.
+fn vocab_block_has_expr<F>(block: &VocabBlockStmt, pred: &mut F) -> bool
+where
+    F: FnMut(&Expr, Option<Span>) -> bool,
+{
+    decorators_have_expr(&block.decorators, pred)
+        || block
+            .signature_head
+            .as_ref()
+            .is_some_and(|head| params_have_expr(&head.parameters, pred))
+        || block.header_args.iter().any(|arg| spanned_expr_has(arg, pred))
+        || any_expr_in_body_impl(&block.body, pred)
 }
 
 /// Checks whether a method declaration contains any matching expression.
@@ -253,11 +302,7 @@ where
         Statement::Surface(surface_stmt) => match &surface_stmt.payload {
             crate::ast::SurfaceStmtPayload::KeywordArgs(args) => args.iter().any(|arg| spanned_expr_has(&arg, pred)),
         },
-        Statement::VocabBlock(block) => {
-            decorators_have_expr(&block.decorators, pred)
-                || block.header_args.iter().any(|arg| spanned_expr_has(&arg, pred))
-                || any_expr_in_body_impl(&block.body, pred)
-        }
+        Statement::VocabBlock(block) => vocab_block_has_expr(block, pred),
 
         // ---- Context: control-flow statements ----
         Statement::If(s) => {
@@ -414,11 +459,12 @@ where
             crate::ast::FStringPart::Expr { expr, .. } => spanned_expr_has(&expr, pred),
         }),
         Expr::Yield(Some(expr)) => spanned_expr_has(&expr, pred),
-        Expr::VocabBlock(block) => {
-            block.header_args.iter().any(|arg| spanned_expr_has(&arg, pred)) || any_expr_in_body_impl(&block.body, pred)
+        Expr::VocabBlock(block) => vocab_block_has_expr(block, pred),
+        Expr::Partial(partial) => {
+            spanned_expr_has(&partial.target, pred) || partial_args_have_expr(&partial.args, pred)
         }
         Expr::Embedded(fragment) => fragment.holes().iter().any(|hole| spanned_expr_has(&hole, pred)),
-        Expr::Yield(None) | Expr::Partial(_) => false,
+        Expr::Yield(None) => false,
     }
 }
 

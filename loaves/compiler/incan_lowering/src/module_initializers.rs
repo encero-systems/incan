@@ -77,12 +77,15 @@ impl ModuleInitializers {
 
 #[cfg(test)]
 mod tests {
-    use incan_semantics_core::body_ir::LinkedStaticAccessors;
+    use std::sync::Arc;
+
+    use incan_semantics_core::body_ir::{LinkedStaticAccessors, StaticDeclaration, StaticInitializer};
     use incan_semantics_core::{
         CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin,
     };
 
-    use super::*;
+    use super::{ModuleInitializationCall, ModuleInitializers};
+    use crate::computed_statics::static_owner;
     use crate::tests::bodies::empty_body;
 
     /// A computed cell of one checked package module.

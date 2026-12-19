@@ -28,8 +28,9 @@ pub(crate) use native_trial_receipt::{CheckedWorker, compile_native_handoff, is_
 
 #[cfg(test)]
 mod checked_fixture {
-    use super::{UnitDescription, UnitIntake, UnitKind};
+    use super::{Arc, BTreeMap, UnitDescription, UnitIntake, UnitKind};
     use crate::adapter::CheckedNativeCompilation;
+    use sha2::{Digest, Sha256};
     use std::path::Path;
 
     /// Admit a real described library, including the installed declarations it reaches, before any body demand.
@@ -38,8 +39,17 @@ mod checked_fixture {
         description: &[u8],
         output: &Path,
         bakery: &Path,
+        authored: &[&str],
     ) -> Result<(CheckedNativeCompilation, Option<tempfile::TempDir>), Box<dyn std::error::Error>> {
-        let unit = UnitDescription::parse(description, source).map_err(|why| why.message)?;
+        let mut unit = UnitDescription::parse(description, source).map_err(|why| why.message)?;
+        let inputs = authored
+            .iter()
+            .map(|&path| {
+                let bytes = std::fs::read(unit.project_root.join(path))?;
+                Ok::<_, std::io::Error>((path.to_owned(), Sha256::digest(bytes).into()))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        unit.authored_source_inputs = Some(Arc::new(inputs));
         let identity = crate::identity::verify_loaded_test_sysroot()
             .map_err(|why| format!("verify stored fixture sysroot: {why:?}"))?;
         // The sysroot can live in the host cache. The unit names the generation that owns its standard Loaves.
@@ -109,6 +119,18 @@ mod checked_fixture {
 
 #[cfg(test)]
 pub(crate) use checked_fixture::prepare_fixture_native;
+
+/// Stage and publish the checked Incan analysis graph requested by a mixed compilation.
+fn publish_mixed_graph(path: Option<PathBuf>, graph: Option<Vec<u8>>) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(path) = path {
+        let graph = graph.ok_or("mixed analysis produced no checked Incan graph")?;
+        let parent = path.parent().ok_or("mixed Incan graph has no output directory")?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        std::io::Write::write_all(&mut staged, &graph)?;
+        staged.persist(path)?;
+    }
+    Ok(())
+}
 
 /// Compile one unit with the invocation's immutable-input retention policy; source checking and native execution
 /// remain fresh for both short-lived and resident callers. A leading `--certify PATH` option names where a refusal
@@ -264,32 +286,7 @@ impl<'a> UnitIntake<'a> {
             &native_name,
             (self.unit.kind == UnitKind::Library).then_some(self.unit.package.as_str()),
         )?;
-        let debug = !analysis_only && self.unit.kind == UnitKind::Library && self.unit.profile == "debug";
-        let mut debug_texts = BTreeMap::new();
-        if let Some(reuse) = &mut self.dependencies.native_library_reuse
-            && let Some(metadata) = self
-                .dependencies
-                .rustc_args
-                .iter_mut()
-                .find(|argument| argument.starts_with("-Cmetadata=incan-unit-"))
-        {
-            *metadata = reuse.mixed_disambiguator(
-                &self.unit.project_root,
-                sources.modules(),
-                sources.native_documentation(),
-                debug.then_some(&mut debug_texts),
-            )?;
-        }
-        let debug_sources = debug
-            .then(|| {
-                crate::spans::MixedDebugSources::new(
-                    debug_texts,
-                    sources.modules(),
-                    sources.native_documentation(),
-                    &written.plan,
-                )
-            })
-            .transpose()?;
+        let debug_sources = self.prepare_mixed_debug_sources(analysis_only, &sources, &written.plan)?;
         let declarations = MixedDeclarations {
             written,
             requests: incan_driver::session::imported_rust_paths(sources.modules()),
@@ -348,13 +345,7 @@ impl<'a> UnitIntake<'a> {
                 archive,
             })
         })?;
-        if let Some(path) = incan_graph_path {
-            let graph = incan_graph.ok_or("mixed analysis produced no checked Incan graph")?;
-            let parent = path.parent().ok_or("mixed Incan graph has no output directory")?;
-            let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-            std::io::Write::write_all(&mut staged, &graph)?;
-            staged.persist(path)?;
-        }
+        publish_mixed_graph(incan_graph_path, incan_graph)?;
         if let Some(receipt) = archive_receipt {
             receipt.write(output)?;
         }
@@ -369,6 +360,42 @@ impl<'a> UnitIntake<'a> {
             products.publish(directory)?;
         }
         Ok(UnitCompiled::InProcess)
+    }
+
+    /// Disambiguate the selected mixed archive and retain debug source only for a native debug library.
+    fn prepare_mixed_debug_sources(
+        &mut self,
+        analysis_only: bool,
+        sources: &checked_program::CollectedAttempt,
+        plan: &crate::plan::Plan,
+    ) -> Result<Option<crate::spans::MixedDebugSources>, Box<dyn std::error::Error>> {
+        let debug = !analysis_only && self.unit.kind == UnitKind::Library && self.unit.profile == "debug";
+        let mut debug_texts = BTreeMap::new();
+        if let Some(reuse) = &mut self.dependencies.native_library_reuse
+            && let Some(metadata) = self
+                .dependencies
+                .rustc_args
+                .iter_mut()
+                .find(|argument| argument.starts_with("-Cmetadata=incan-unit-"))
+        {
+            *metadata = reuse.mixed_disambiguator(
+                &self.unit.project_root,
+                sources.modules(),
+                sources.native_documentation(),
+                debug.then_some(&mut debug_texts),
+            )?;
+        }
+        let debug_sources = debug
+            .then(|| {
+                crate::spans::MixedDebugSources::new(
+                    debug_texts,
+                    sources.modules(),
+                    sources.native_documentation(),
+                    plan,
+                )
+            })
+            .transpose()?;
+        Ok(debug_sources)
     }
 
     /// Check the authored source once the selected local Rust headers, if any, are available.

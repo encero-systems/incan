@@ -40,6 +40,9 @@ pub(super) const BIDIRECTIONAL_CONTROL_IN_SOURCE: DiagnosticCatalogEntry = Diagn
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/source_security/"),
 };
 
+/// Stable identity shared by source-wide lexer diagnostics and parser reconciliation.
+pub(in crate::diagnostics) const BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE: &str = BIDIRECTIONAL_CONTROL_IN_SOURCE.code;
+
 pub(super) const MALFORMED_UNICODE_SCALAR_ESCAPE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-P0102",
     title: "Malformed Unicode scalar escape",

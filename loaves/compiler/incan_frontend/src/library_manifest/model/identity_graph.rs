@@ -257,6 +257,15 @@ impl LibraryIdentityGraph {
         unique_canonical_identity(self.exports.iter().filter(|entry| entry.public_path == public_path))
     }
 
+    /// Index exact public paths for a batch of lookups, keeping the same ambiguity rule as a single graph query.
+    pub(crate) fn indexed_public_identities(&self) -> impl Fn(&[String]) -> Option<CanonicalSymbolId> + '_ {
+        let mut paths = std::collections::BTreeMap::<&[String], Vec<&ExportIdentity>>::new();
+        for entry in &self.exports {
+            paths.entry(&entry.public_path).or_default().push(entry);
+        }
+        move |path| unique_canonical_identity(paths.get(path)?.iter().copied())
+    }
+
     /// Retain identities from the declaration source the checked namespace selected. A module's own member can
     /// precede a same-named child projection at one public path; its signature and identity must select the same
     /// source. Reexports without an exact source record retain the public path's existing ambiguity.

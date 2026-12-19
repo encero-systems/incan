@@ -53,6 +53,9 @@ path = "src/link_main.rs"
 [tool.incan.codegraph]
 sources = ["../../compiler/incan_native_runtime"]
 
+[envs.test.dependencies]
+internal_models_bindings = { path = "../../compiler/internal_models_bindings" }
+
 # Driver tests start the pinned compiler to verify native records and provider artifacts.
 [tool.incan.authority.environments.test]
 mode = "permissive"

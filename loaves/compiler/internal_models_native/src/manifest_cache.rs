@@ -93,19 +93,16 @@ pub fn decode_manifest_cache(kind: &str, guard: &[u8], encoded: &[u8]) -> Result
     if row.key != key {
         return Err("wrong Loaf manifest cache family".into());
     }
-    if let Value::Record(fields) = &row.value
-        && let [check, observed, digest, payload] = fields.as_slice()
+    if let Value::Record(fields) = row.value
+        && let Ok([check, observed, digest, payload]) = <[_; 4]>::try_from(fields)
         && let (Value::Binary(check), Value::Binary(observed), Value::Binary(digest), Value::Binary(payload)) =
-            (&check.value, &observed.value, &digest.value, &payload.value)
+            (check.value, observed.value, digest.value, payload.value)
         && observed.as_slice() == guard
         && digest.len() == 32
         && (kind == "identity") == payload.is_empty()
-        && *check == checksum(key, guard, digest, payload)
+        && check == checksum(key, guard, &digest, &payload)
     {
-        return Ok(ManifestCacheValue {
-            digest: digest.clone(),
-            payload: payload.clone(),
-        });
+        return Ok(ManifestCacheValue { digest, payload });
     }
     Err("Loaf manifest cache evidence differs".into())
 }

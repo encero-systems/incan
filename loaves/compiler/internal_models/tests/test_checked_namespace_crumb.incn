@@ -1,7 +1,13 @@
 """A nested editable declaration keeps its typed result, anchors and identities across the graph boundary."""
 
 from namespace_proof import encode_namespace_proof, read_namespace_proof
-from executable_scope import decode_executable_scope, encode_executable_scope, executable_scope_key, prepare_executable_scope_reader, read_executable_scope_source
+from executable_scope import (
+    decode_executable_scope,
+    encode_executable_scope,
+    executable_scope_key,
+    prepare_executable_scope_reader,
+    read_executable_scope_source,
+)
 from executable_snapshot import ExecutableSnapshot, select_executable_scope
 from records import encode_record_key
 from pub::incan_platform.store import begin, commit, put, read_counts, snapshot as store_snapshot
@@ -9,7 +15,17 @@ from pub::incan_platform.store.memory import root as memory_root
 from std.encoding.hex import hexlify
 from std.primitives.views import MappedFile
 from std.hash import sha256
-from namespace_rows import NamespaceAtom, NamespaceField, NamespaceEntry, prepare_namespace_reader, decode_prepared_namespace, identify_prepared_namespace, decode_namespace_interface, encode_namespace_interface, publish_namespace_interface
+from namespace_rows import (
+    NamespaceAtom,
+    NamespaceField,
+    NamespaceEntry,
+    prepare_namespace_reader,
+    decode_prepared_namespace,
+    identify_prepared_namespace,
+    decode_namespace_interface,
+    encode_namespace_interface,
+    publish_namespace_interface,
+)
 from pub::incan_platform.error_text import store_result
 
 
@@ -108,9 +124,13 @@ def namespace(
         field("module_path", path), field("declarations", NamespaceAtom.Items(declarations)),
     ])
     return record([
-        field("schema", NamespaceAtom.Unsigned(9u64)), field("module_name", NamespaceAtom.Text("provider")), field("module_path", path),
+        field("schema", NamespaceAtom.Unsigned(9u64)),
+        field("module_name", NamespaceAtom.Text("provider")),
+        field("module_path", path),
         field("api", api), field("identities", NamespaceAtom.Mapping(identities)),
-        field("members", NamespaceAtom.Mapping([])), field("constructor_defaults", NamespaceAtom.Items([])), field("nominal_scope", NamespaceAtom.Mapping([])),
+        field("members", NamespaceAtom.Mapping([])),
+        field("constructor_defaults", NamespaceAtom.Items([])),
+        field("nominal_scope", NamespaceAtom.Mapping([])),
         field("provider_carriers", NamespaceAtom.Missing),
         field("compiled_libraries", NamespaceAtom.Items([])), field("compiled_providers", NamespaceAtom.Items([])),
         field("compiled_types", NamespaceAtom.Mapping([])),
@@ -120,7 +140,11 @@ def namespace(
 pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Result[None, str]:
     """Check the typed round trip, presentation and semantic identities, and reuse of an unchanged scope."""
     text = alternative("Named", [field("name", NamespaceAtom.Text("str")), field("origin", NamespaceAtom.Missing)])
-    result_type = alternative("Applied", [field("name", NamespaceAtom.Text("List")), field("args", NamespaceAtom.Items([text])), field("origin", NamespaceAtom.Missing)])
+    result_type = alternative("Applied", [
+        field("name", NamespaceAtom.Text("List")),
+        field("args", NamespaceAtom.Items([text])),
+        field("origin", NamespaceAtom.Missing),
+    ])
     encoded = encode_namespace_interface(namespace(result_type))?
     first = publish_namespace_interface(namespace(result_type))?
     moved = publish_namespace_interface(namespace(result_type, "The updated labels.", 47u64))?
@@ -143,7 +167,8 @@ pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Re
         with_dependency = publish_namespace_interface(namespace(result_type, dependency=Some(proof)))?
         reopened_dependency = decode_namespace_interface(with_dependency.interface)?
         assert encode_namespace_interface(reopened_dependency)? == with_dependency.interface
-        assert publish_namespace_interface(reopened_dependency)?.semantic_interface == with_dependency.semantic_interface
+        republished = publish_namespace_interface(reopened_dependency)?
+        assert republished.semantic_interface == with_dependency.semantic_interface
 
     reader = prepare_namespace_reader()?
     rebound = decode_prepared_namespace(reader, encoded)?
@@ -158,7 +183,11 @@ pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Re
     assert encode_namespace_interface(namespace(NamespaceAtom.Text("List[str]"))).is_err()
     # An executable scope has its own schema and retains the full source span of each checked binding.
     owner = alternative("Module", [field("arg0", NamespaceAtom.Items([NamespaceAtom.Text("provider")]))])
-    span = record([field("start", NamespaceAtom.Unsigned(7u64)), field("end", NamespaceAtom.Unsigned(31u64)), field("expansion", NamespaceAtom.Present([NamespaceAtom.Binary(physical)]))])
+    span = record([
+        field("start", NamespaceAtom.Unsigned(7u64)),
+        field("end", NamespaceAtom.Unsigned(31u64)),
+        field("expansion", NamespaceAtom.Present([NamespaceAtom.Binary(physical)])),
+    ])
     binding = NamespaceEntry(key=NamespaceAtom.Text("Provider"), value=checked_identity("labels", owner, span))
     scope = encode_executable_scope("src/provider.incn", [binding])?
     assert scope[:4] == b"CRMB"
@@ -177,16 +206,21 @@ pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Re
     scope_key = encode_record_key(executable_scope_key("fixture", "src/provider.incn", digest)?)?
     base = store_result(store_snapshot(memory_root()))?
     origin = store_result(commit(put(begin(base), scope_key, scope)))?
-    initial_scope = select_executable_scope(ExecutableSnapshot(graph=origin, origin="fixture"), "src/provider.incn", digest, None)?
+    initial_snapshot = ExecutableSnapshot(graph=origin, origin="fixture")
+    initial_scope = select_executable_scope(initial_snapshot, "src/provider.incn", digest, None)?
     edited = store_result(commit(put(begin(origin), "unrelated", b"new")))?
     before = read_counts()
-    bound = select_executable_scope(ExecutableSnapshot(graph=edited, origin="fixture"), "src/provider.incn", digest, Some(initial_scope.revision.clone()))?
+    edited_snapshot = ExecutableSnapshot(graph=edited, origin="fixture")
+    previous_revision = Some(initial_scope.revision.clone())
+    bound = select_executable_scope(edited_snapshot, "src/provider.incn", digest, previous_revision)?
     after = read_counts()
     assert after.records == before.records and after.bytes == before.bytes, "resident scope read its frame again"
     assert bound.revision == initial_scope.revision and bound.value is None
     changed_graph = store_result(commit(put(begin(edited), scope_key, b"changed scope")))?
-    replaced = select_executable_scope(ExecutableSnapshot(graph=changed_graph, origin="fixture"), "src/provider.incn", digest, Some(initial_scope.revision.clone()))?
+    changed_snapshot = ExecutableSnapshot(graph=changed_graph, origin="fixture")
+    replaced = select_executable_scope(changed_snapshot, "src/provider.incn", digest, previous_revision)?
     assert replaced.revision != initial_scope.revision and replaced.value is not None
-    assert select_executable_scope(ExecutableSnapshot(graph=changed_graph, origin="other"), "src/provider.incn", digest, Some(initial_scope.revision.clone())).is_err()
+    foreign_snapshot = ExecutableSnapshot(graph=changed_graph, origin="other")
+    assert select_executable_scope(foreign_snapshot, "src/provider.incn", digest, previous_revision).is_err()
     print(f"typed namespace with nested function, schema and canonical declaration identity: {len(encoded)} bytes")
     return Ok(None)

@@ -1,0 +1,193 @@
+//! Collect and close native input facts from an authored checked executable.
+
+use incan_mir_plan_native::{Callee, EnumDeclaration, SourceSpan};
+use internal_models_native::namespace_nominal_records::FrameStorageFacts;
+
+use crate::nominal_frames::{
+    DeclaredFrameInput, FrameNativeUse, checked_native_use, closure_frames, native_call, visit_declared_inputs,
+};
+
+use super::{FrameDependencies, FrameSelection, NativeCallInput, declare_fixed_runtime};
+
+impl FrameSelection<'_> {
+    /// Visit one authored frame and preserve the first refused native input.
+    pub(super) fn declare_authored_native_inputs(
+        &self,
+        storage: &FrameStorageFacts,
+        generator: bool,
+        intrinsics: &[EnumDeclaration],
+        location: impl Fn(usize) -> SourceSpan,
+        native_owner: &str,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        let mut selected = Ok(());
+        let mut callables = closure_frames::Projection::default();
+        let mut helper_site = |position, statement: &incan_semantics_core::body_ir::Statement, branches: &[_]| {
+            if !generator {
+                callables.observe(self.body, statement, position, branches, |identity| {
+                    self.program
+                        .body_indices
+                        .unique(identity)
+                        .and_then(|index| self.module.bodies.get(index))
+                });
+            }
+            false
+        };
+        visit_declared_inputs(
+            |identity| {
+                self.program
+                    .body_indices
+                    .unique(identity)
+                    .and_then(|index| self.module.bodies.get(index))
+            },
+            (self.body, &self.body.block.stmts),
+            Some(generator),
+            storage,
+            Some(&self.program.statics),
+            |input, start| {
+                if selected.is_err() {
+                    return;
+                }
+                selected = self.declare_statement_input(
+                    input,
+                    start,
+                    intrinsics,
+                    storage,
+                    &location,
+                    native_owner,
+                    dependencies,
+                );
+            },
+            Some(&mut helper_site),
+        );
+        selected?;
+        dependencies.authored_callables = callables;
+        Ok(())
+    }
+
+    /// Resolve a checked statement input against its originating frame and current storage facts.
+    fn declare_statement_input(
+        &self,
+        input: DeclaredFrameInput<'_>,
+        start: usize,
+        intrinsics: &[EnumDeclaration],
+        storage: &FrameStorageFacts,
+        location: &impl Fn(usize) -> SourceSpan,
+        native_owner: &str,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        match input {
+            DeclaredFrameInput::Runtime(path) => {
+                declare_fixed_runtime(path, &location(start), &mut dependencies.externals);
+                Ok(())
+            }
+            DeclaredFrameInput::TypedRuntime(path, local) => self.declare_runtime_use(
+                path,
+                Some(local),
+                intrinsics,
+                &location(start),
+                &mut dependencies.externals,
+            ),
+            DeclaredFrameInput::Collection(call) => self.declare_collection_input(
+                &call,
+                &storage.pairs,
+                intrinsics,
+                native_owner,
+                &location(start),
+                dependencies,
+            ),
+            DeclaredFrameInput::Clone(call) => self.retain_native_use(
+                FrameNativeUse::Clone(&call),
+                intrinsics,
+                location(call.start),
+                native_owner,
+                dependencies,
+            ),
+            DeclaredFrameInput::Format(format) => self.retain_native_use(
+                FrameNativeUse::Format(&format),
+                intrinsics,
+                location(format.start),
+                native_owner,
+                dependencies,
+            ),
+            DeclaredFrameInput::OwnedClone(clone) => self.retain_native_use(
+                FrameNativeUse::OwnedClone(&clone),
+                intrinsics,
+                location(clone.start),
+                native_owner,
+                dependencies,
+            ),
+            DeclaredFrameInput::SelectedCall(call) => self.declare_native_call(
+                NativeCallInput::Authored(call),
+                intrinsics,
+                location(start),
+                native_owner,
+                None,
+                dependencies,
+            ),
+            DeclaredFrameInput::StaticAccess(access) => {
+                self.declare_static_snapshot(&access, native_owner, intrinsics, &location(start), dependencies)
+            }
+            DeclaredFrameInput::StaticWrite(write) => {
+                self.declare_static_write(&write, native_owner, intrinsics, &location(start), dependencies)
+            }
+            DeclaredFrameInput::StaticCollectionRead(read) => {
+                self.declare_static_collection_read(&read, native_owner, intrinsics, &location(start), dependencies)
+            }
+            DeclaredFrameInput::StaticMethod(call) => self.retain_native_use(
+                FrameNativeUse::StaticMethod(&call),
+                intrinsics,
+                location(call.start),
+                native_owner,
+                dependencies,
+            ),
+            DeclaredFrameInput::RustItem(path) => {
+                if !dependencies.rust_items.iter().any(|item| item == path) {
+                    dependencies.rust_items.push(path.to_owned());
+                }
+                Ok(())
+            }
+            DeclaredFrameInput::Call(callee, arguments, destination) => {
+                let span = location(start);
+                let shape = crate::nominal_frames::member_read(callee, arguments).map_or(Ok(false), |member| {
+                    self.declare_member_input(&member, intrinsics, span.clone(), dependencies)
+                });
+                match shape {
+                    Ok(true) => Ok(()),
+                    Err(reason) => Err(reason),
+                    Ok(false) => {
+                        if let Some(effect) = checked_native_use(callee, arguments) {
+                            self.retain_native_use(effect, intrinsics, span, native_owner, dependencies)
+                        } else if let Some(call) = native_call(self.body, callee, arguments, destination, start) {
+                            self.declare_native_call(
+                                NativeCallInput::Authored(call),
+                                intrinsics,
+                                span,
+                                native_owner,
+                                None,
+                                dependencies,
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Retain the checked effect with its native signature and source location.
+    pub(super) fn retain_native_use(
+        &self,
+        effect: FrameNativeUse<'_>,
+        intrinsics: &[EnumDeclaration],
+        span: SourceSpan,
+        native_owner: &str,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        if let Some(kind) = self.native_use(intrinsics, effect, &span, dependencies, native_owner)? {
+            dependencies.calls.push(Callee { kind, span });
+        }
+        Ok(())
+    }
+}

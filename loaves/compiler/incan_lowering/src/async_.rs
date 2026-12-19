@@ -10,7 +10,7 @@ use incan_semantics_core::{
 };
 
 use crate::call_arguments::{CallFrame, stored_parameter_type_for_frame};
-use crate::classes::{frame_type, function_name, is_program_entry};
+use crate::classes::{frame_type, function_name, is_named_program_entry, is_program_entry};
 use crate::entry_frames::AsyncRunner;
 use crate::explicit_arguments::direct_view_access;
 use crate::frame::{
@@ -51,9 +51,13 @@ pub fn validate_futures(
 
 /// Separate coroutine and integer main bodies from their process entry and construction shims.
 pub fn evaluator_name(module: &BodyIrModule, body: &Body) -> String {
+    evaluator_name_for(module, body, function_name(module, body))
+}
+
+/// Derive the evaluator from the exact declared native name already resolved by the caller.
+pub(crate) fn evaluator_name_for(module: &BodyIrModule, body: &Body, name: String) -> String {
     use incan_lang::lang::stdlib::{RESTRICTED_COROUTINE_PREFIX, RESTRICTION_GUARD_TYPE};
 
-    let name = function_name(module, body);
     if body.is_async {
         if body
             .locals
@@ -64,7 +68,8 @@ pub fn evaluator_name(module: &BodyIrModule, body: &Body) -> String {
         }
         return format!("__incan_async_body_{name}");
     }
-    if is_program_entry(module, body) && body.return_type == IncanType::Primitive(IncanPrimitiveType::Int) {
+    if is_named_program_entry(module, body, &name) && body.return_type == IncanType::Primitive(IncanPrimitiveType::Int)
+    {
         return format!("__incan_integer_{name}");
     }
     name

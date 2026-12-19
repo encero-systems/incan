@@ -172,12 +172,15 @@ mod tests {
     use std::sync::Arc;
 
     use incan_semantics_core::body_ir::{
-        ArgumentElement, Callee, Constant, DecoratedBinding, DecoratedInitialization, HelperOp, Operand, Statement,
-        StatementKind, StaticDeclaration,
+        ArgumentElement, Body, BodyIrModule, Callee, Constant, DecoratedBinding, DecoratedInitialization, HelperOp,
+        Operand, Statement, StatementKind, StaticDeclaration, StaticInitializer,
     };
-    use incan_semantics_core::{CompilerNodeId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind};
+    use incan_semantics_core::{
+        CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
+    };
 
-    use super::*;
+    use super::ordinary_runtime_uses;
+    use crate::RecordedLayouts;
     use crate::frame_runtime::{MAKE_VALIDATION_ERROR, VALIDATE_RANGE};
     use crate::nominal_frames::namespace_nominal_frames;
     use crate::program_context::synthetic_program_context;

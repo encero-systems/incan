@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::test_batch::{BATCH, BatchPlace, SessionFixture, shareable};
 use crate::test_conftest::{Conftest, appended};
@@ -80,8 +81,8 @@ pub(crate) fn plan(
     source_path: &Path,
     session: &CompilationSession,
     discovery: &DiscoveryResult,
-    conftests: &[Conftest],
-    place: Option<BatchPlace>,
+    conftests: &[Arc<Conftest>],
+    place: Option<BatchPlace<'_>>,
 ) -> Result<NativeCases, String> {
     // 1. Plain tests in a test file register themselves.
     let shared_autouse = conftests
@@ -122,7 +123,7 @@ pub(crate) fn plan(
     }
     let own_program = parse(session, source_path, &own)?;
     let own_imports: HashSet<String> = collect_import_aliases(&own_program).into_keys().collect();
-    let (shared_text, shared) = appended(conftests, &discovery.fixtures, own_imports, session)?;
+    let (shared_text, shared) = appended(conftests, &discovery.fixtures, own_imports);
     let combined = format!("{own}{shared_text}").replace(LEGACY_TESTING_CRATE.0, LEGACY_TESTING_CRATE.1);
     let program = parse(session, source_path, &combined)?;
     let aliases = collect_import_aliases(&program);
@@ -167,10 +168,10 @@ pub(crate) fn plan(
         generated.push_str(&crate::test_batch::accessor_imports(
             source_path,
             &sessions,
-            &place.frame,
+            place.frame,
         ));
         if place.position == 0 {
-            generated.push_str(&crate::test_batch::batch_entry(&place.files, &place.frame));
+            generated.push_str(&crate::test_batch::batch_entry(place.files, place.frame));
         }
     }
 
@@ -189,7 +190,7 @@ pub(crate) fn plan(
 
 /// The plain session fixtures a file group reaches that its conftests declare, which modules below the same conftest
 /// can share (`crate::test_batch`), in name order.
-fn session_fixtures(writer: &EntryWriter<'_>, conftests: &[Conftest]) -> Result<Vec<SessionFixture>, String> {
+fn session_fixtures(writer: &EntryWriter<'_>, conftests: &[Arc<Conftest>]) -> Result<Vec<SessionFixture>, String> {
     let mut names: Vec<&String> = writer.shared.iter().collect();
     names.sort();
     let mut found = Vec::new();

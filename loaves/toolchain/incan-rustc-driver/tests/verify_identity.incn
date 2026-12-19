@@ -79,7 +79,8 @@ pub def verify(settings: Settings) -> Result[None, str]:
 
     1. Establish cold and warm proof decisions and invalidate every stored proof field.
     2. Exercise malformed, unreadable, symlinked, unwritable, and concurrent proof storage.
-    3. Check the installed identity replies and require bootstrap, sysroot, and loaded-library refusals before publication.
+    3. Check the installed identity replies and require bootstrap, sysroot, and loaded-library refusals before
+       publication.
     4. Prove an otherwise valid driver also works without its installation manifest.
     """
     context = prepare(settings)?
@@ -161,7 +162,8 @@ pub def verify(settings: Settings) -> Result[None, str]:
     compile(context, "uninstalled")?
     require_cached(context, "uninstalled", false)?
     println(
-        "PASS identity: cold/warm, all proof keys, malformed/unreadable/unwritable store, concurrency, bootstrap, sysroot, loaded library, uninstalled driver",
+        "PASS identity: cold/warm, all proof keys, malformed/unreadable/unwritable store, "
+        + "concurrency, bootstrap, sysroot, loaded library, uninstalled driver",
     )
     return Ok(None)
 

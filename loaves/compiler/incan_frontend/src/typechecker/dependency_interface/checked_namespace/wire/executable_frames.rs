@@ -536,18 +536,13 @@ impl GraphExecutableBodyRows {
         frame: &Body,
         resolve: impl FnOnce(&str) -> Result<SharedIdentities, String>,
     ) -> Result<Body, String> {
-        let mut body = Body::restore(to_cell(self.rows.body(position)?)?)?;
-        Self::verify_owner(&body, frame)?;
-        if !body.named_type_identities.is_empty() {
-            return Err("executable namespace has conflicting scope ownership".into());
-        }
-        if let Some(digest) = &self.scopes[self.slots[position]] {
-            body.named_type_identities = resolve(digest)?;
-        }
-        Ok(body)
+        let body = Body::restore(to_cell(self.rows.body(position)?)?)?;
+        Self::restore_body_scope(body, frame, || {
+            self.scopes[self.slots[position]].as_deref().map(resolve).transpose()
+        })
     }
 
-    /// Restore the selected static's computed body without decoding that module's ordinary bodies or other cells.
+    /// Restore the selected static's computed body with its admitted nominal scope.
     pub fn static_initializer(&self, position: usize, frame: &Body) -> Result<Body, String> {
         use incan_semantics_core::body_ir::StaticInitializer;
 
@@ -555,24 +550,42 @@ impl GraphExecutableBodyRows {
         let StaticInitializer::Computed(body) = StaticInitializer::restore(to_cell(row)?)? else {
             return Err("selected namespace storage has no computed initializer".into());
         };
-        Self::verify_owner(&body, frame)?;
-        Ok(*body)
+        Self::restore_embedded_scope(*body, frame)
     }
 
-    /// Restore the exact decorated original without reading its wrapper or initializer.
+    /// Restore the exact decorated original and its scope through the selected declaration.
     pub fn decorator_original(&self, position: usize, frame: &Body) -> Result<Body, String> {
         let body = Body::restore(to_cell(self.rows.decorator_original(position)?)?)?;
-        Self::verify_owner(&body, frame)?;
-        Ok(body)
+        Self::restore_embedded_scope(body, frame)
     }
 
-    /// Restore the independently addressed generic decorator computation.
+    /// Restore the independently addressed generic decorator computation and its nominal scope.
     pub fn decorator_initializer(&self, position: usize, frame: &Body) -> Result<Body, String> {
         let row = self.rows.decorator_initializer(position)?;
         let body = Option::<Box<Body>>::restore(to_cell(row)?)?
             .ok_or("selected checked decorator has no per-instance initializer")?;
+        Self::restore_embedded_scope(*body, frame)
+    }
+
+    /// The admitted planning roster retains the full nominal map on embedded frames.
+    fn restore_embedded_scope(body: Body, frame: &Body) -> Result<Body, String> {
+        Self::restore_body_scope(body, frame, || Ok(Some(Arc::clone(&frame.named_type_identities))))
+    }
+
+    /// Check the selected owner and empty wire scope before attaching the map supplied by the admitted records.
+    fn restore_body_scope(
+        mut body: Body,
+        frame: &Body,
+        resolve: impl FnOnce() -> Result<Option<SharedIdentities>, String>,
+    ) -> Result<Body, String> {
         Self::verify_owner(&body, frame)?;
-        Ok(*body)
+        if !body.named_type_identities.is_empty() {
+            return Err("executable namespace has conflicting scope ownership".into());
+        }
+        if let Some(scope) = resolve()? {
+            body.named_type_identities = scope;
+        }
+        Ok(body)
     }
 
     /// Bind an opened executable to the same canonical and direct-call authority that selected its address.
@@ -703,6 +716,7 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
             "native preparation opened full nominal bindings of {owner}: {reason}"
         ))
     })?;
+    verify_indexed_embedded_scopes(source, bytes, packed.slots.len(), &native, &restored)?;
     use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness};
     for (live, planned) in restored.nominal_declarations.iter().zip(&native.nominal_declarations) {
         assert_eq!(
@@ -742,6 +756,102 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
         assert!(declaration.scopes.is_empty());
         assert_eq!(declaration.params, executable.params);
     }
+    Ok(())
+}
+
+/// Restore the full nominal scopes of independently indexed initializer and decorator rows.
+#[cfg(test)]
+fn verify_indexed_embedded_scopes(
+    source: &str,
+    bytes: Vec<u8>,
+    scope_owners: usize,
+    native: &BodyIrModule,
+    executable: &BodyIrModule,
+) -> Result<(), String> {
+    use incan_semantics_core::body_ir::StaticInitializer;
+    use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
+
+    let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        module: source.into(),
+        interface: vec![1],
+        body_ir: bytes,
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+        stored_callable_evidence: Vec::new(),
+    })
+    .map_err(|error| format!("{error:?}"))?;
+    let view = decode_owned_namespace_view(&record).map_err(|error| format!("{error:?}"))?;
+    let rows = GraphExecutableBodyRows::open(
+        &internal_models::prepare_executable_namespace_reader()?,
+        &view.body_ir,
+        source,
+        &native.module_id,
+        native.bodies.len(),
+        scope_owners,
+    )?;
+    let [_, declaration] = native.static_declarations.as_slice() else {
+        return Err("missing the stored and computed static fixtures".into());
+    };
+    let StaticInitializer::Computed(frame) = &declaration.initial else {
+        return Err("missing computed static frame in the planning roster".into());
+    };
+    let [_, expected] = executable.static_declarations.as_slice() else {
+        return Err("missing original static declarations".into());
+    };
+    let StaticInitializer::Computed(expected) = &expected.initial else {
+        return Err("missing computed static body in the executable".into());
+    };
+    assert!(frame.block.stmts.is_empty());
+    assert!(!expected.block.stmts.is_empty());
+    assert!(expected.named_type_identities.contains_key("Order"));
+    assert_eq!(frame.named_type_identities, expected.named_type_identities);
+    let restored = rows.static_initializer(1, frame)?;
+    assert!(rows.static_initializer(0, frame).is_err());
+
+    let [binding] = native.decorated_bindings.as_slice() else {
+        return Err("missing the planned decorator binding".into());
+    };
+    let [expected_binding] = executable.decorated_bindings.as_slice() else {
+        return Err("missing the executable decorator binding".into());
+    };
+    let initializer = binding
+        .initializer
+        .as_deref()
+        .ok_or("missing planned decorator initializer")?;
+    let expected_initializer = expected_binding
+        .initializer
+        .as_deref()
+        .ok_or("missing executable decorator initializer")?;
+    assert!(
+        expected_binding
+            .original_body
+            .named_type_identities
+            .contains_key("Order")
+    );
+    assert_eq!(
+        binding.original_body.named_type_identities,
+        expected_binding.original_body.named_type_identities
+    );
+    let original = rows.decorator_original(0, &binding.original_body)?;
+    let computed = rows.decorator_initializer(0, initializer)?;
+    assert_eq!(
+        (
+            &restored.named_type_identities,
+            &original.named_type_identities,
+            &computed.named_type_identities,
+        ),
+        (
+            &expected.named_type_identities,
+            &expected_binding.original_body.named_type_identities,
+            &expected_initializer.named_type_identities,
+        ),
+    );
+    assert_eq!(restored, **expected);
+    assert_eq!(original, expected_binding.original_body);
+    assert_eq!(computed, *expected_initializer);
     Ok(())
 }
 

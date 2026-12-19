@@ -23,12 +23,7 @@ impl CheckedRanges {
         bakery: &Path,
         mut reference: NamespaceReference,
     ) -> Result<NamespaceReference, String> {
-        let valid = reference.segment.len() == 64
-            && reference
-                .segment
-                .bytes()
-                .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f'));
-        if !valid {
+        if !incan_worker_host_native::valid_digest(&reference.segment) {
             return Err("checked graph namespace has an invalid segment name".into());
         }
         let digest: [u8; 32] = reference

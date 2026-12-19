@@ -21,8 +21,8 @@ struct MethodChainSegment<'a> {
     args: &'a [CallArg],
 }
 
-/// Escape special characters in a string.
-fn escape_string(s: &str) -> String {
+/// Escape a structured string value for the requested delimiter.
+fn escape_string(s: &str, delimiter: &str) -> String {
     let mut result = String::new();
     for c in s.chars() {
         match c {
@@ -30,7 +30,10 @@ fn escape_string(s: &str) -> String {
             '\r' => result.push_str("\\r"),
             '\t' => result.push_str("\\t"),
             '\\' => result.push_str("\\\\"),
-            '"' => result.push_str("\\\""),
+            c if delimiter.starts_with(c) => {
+                result.push('\\');
+                result.push(c);
+            }
             c if incan_syntax::source_security::bidirectional_control_name(c).is_some() => {
                 result.push_str(&incan_syntax::source_security::unicode_scalar_escape(c));
             }
@@ -73,7 +76,7 @@ mod tests {
     #[test]
     fn string_escapes_never_emit_raw_bidirectional_controls() {
         let value = "left\u{202e}{right}";
-        assert_eq!(escape_string(value), "left\\u{202e}{right}");
+        assert_eq!(escape_string(value, "\""), "left\\u{202e}{right}");
         assert_eq!(escape_fstring_literal(value), "left\\u{202e}{{right}}");
     }
 }

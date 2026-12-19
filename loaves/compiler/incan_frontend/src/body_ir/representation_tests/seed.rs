@@ -4,7 +4,7 @@ type CheckedSeed = (crate::ast::Program, TypeCheckInfo, bir::BodyIrModule);
 
 /// Prepare identical checked inputs for the old module pass and the independent native operations. This whole
 /// seed construction exists only in the verification harness and is never a record producer implementation.
-pub(super) fn checked_seed(source: &str) -> Result<CheckedSeed, Box<dyn std::error::Error>> {
+pub(in crate::body_ir) fn checked_seed(source: &str) -> Result<CheckedSeed, Box<dyn std::error::Error>> {
     seed_with(source, TypeChecker::new())
 }
 

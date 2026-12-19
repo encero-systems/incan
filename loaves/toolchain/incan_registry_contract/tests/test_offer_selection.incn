@@ -1,0 +1,30 @@
+"""Verify that installed registry declarations constrain both versions and feature supply."""
+
+from declared_supply import RegistryOffer
+from registry_offers import index_offers
+from registry_request import RegistryRequest
+from semver_req import lower_bound, parse_requirement, version_text
+
+
+pub def test_registry_offer_selection() -> Result[None, str]:
+    """Keep authored feature and default evidence separate from version matches and bound reporting."""
+    offered = RegistryRequest(loaf="crates-io/example", requirement="1", features=["derive"])
+    plain = RegistryRequest(
+        loaf=offered.loaf, requirement="2", features=["derive", "alloc"], default_features=false,
+    )
+    index = index_offers([
+        RegistryOffer(request=offered, version="1.2.0", defines_default=true),
+        RegistryOffer(request=plain, version="2.1.0", defines_default=true),
+    ])?
+    assert index.permitted_versions(offered)? == {"1.2.0": true}
+    assert index.permitted_versions(plain)? == {"2.1.0": true}
+
+    unavailable = RegistryRequest(loaf=offered.loaf, requirement="*", features=["derive", "alloc"])
+    match index.permitted_versions(unavailable):
+        Ok(_) => return Err("unavailable default feature was accepted")
+        Err(reason) => assert "at 1.2.0" in reason and "at 2.1.0" in reason
+    match lower_bound(parse_requirement(">=1.2, ^1.4, <2")?):
+        Some(bound) => assert version_text(bound) == "1.4.0"
+        None => return Err("explicit lower bound was lost")
+    assert lower_bound(parse_requirement(">1, <2")?) is None
+    return Ok(None)

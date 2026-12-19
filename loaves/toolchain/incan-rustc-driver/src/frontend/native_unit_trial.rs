@@ -163,157 +163,28 @@ impl CheckedUnit<'_> {
     fn prepare_leased_native_trial(
         &mut self,
         _arguments: &[String],
-        mut recorded: Arc<RecordedLayouts>,
+        recorded: Arc<RecordedLayouts>,
         spool: Option<&SpooledExecutables<std::fs::File>>,
         mut publication_surface: Option<NativeSurface>,
     ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
-        if let Some(activation) = self.dependencies.caller_activation.take() {
-            let manifest = self
-                .program
-                .manifest
-                .as_ref()
-                .ok_or("caller activation requires checked declarations")?;
-            self.dependencies.open_native_callables = activation.select(manifest, self.mixed_name.is_some())?;
-        }
+        let TrialDeclarations {
+            native,
+            published_unions,
+            layouts: recorded,
+            loaves,
+            product_dependencies,
+        } = self.prepare_trial_declarations(recorded, publication_surface.as_mut())?;
+        self.timing.mark("native_declarations_prepared");
         let program = &mut self.program;
-        let product_dependencies = self
-            .native_products
-            .is_some()
-            .then(|| Arc::new(PlanDependencies::new(&program.dependencies.loaves)));
-        if let Some(dependencies) = &product_dependencies {
-            Arc::make_mut(&mut recorded).select_dependencies(dependencies.clone());
-        }
-        let loaves = Arc::clone(&program.dependencies.loaves);
-        let file = program
-            .files
-            .get(program.entry)
-            .ok_or("selected Body IR entry source is missing")?
-            .clone();
-        let linked_static_exports = publication_surface
-            .as_mut()
-            .map_or_else(Arc::default, |surface| Arc::new(surface.take_statics()));
-        let kind = self.kind.as_str();
-        let selected = SourceInputs {
-            sources: Vec::new(),
-            files: program.files.clone(),
-            tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
-            package_versions: program.dependencies.package_versions.clone(),
-            overflow_checks: self.overflow_checks,
-            scalar_products: self.native_products.take(),
-            scalar_bodies: std::mem::take(&mut program.cacheable_bodies),
-            linked_native_crates: self.dependencies.externs.iter().map(|(name, _)| name.clone()).collect(),
-            open_native_layouts: self.dependencies.open_native_callables,
-            member_owners: Arc::new(std::mem::take(&mut program.member_owners)),
-            record_report: self
-                .dependencies
-                .plan_record_report
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            linked_static_exports,
-            recorded_layouts: Arc::clone(&recorded),
-            dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
-        };
-        let mut attempt = PreparedOrdinaryFrames::start_borrowed(
-            &program.modules,
-            selected,
-            &program.sources,
-            i64::try_from(program.entry)?,
-            kind,
-        )?;
-        let (mut frames, mut tables) = loop {
-            match attempt {
-                CheckedDeclarationAttempt::Ready(ready) => break *ready,
-                CheckedDeclarationAttempt::NeedsRuntime(continuation, requests) => {
-                    let prepared = prepare_runtime_requirements(program, &program.dependencies.loaves, &requests)?;
-                    let selected = apply_runtime_requirements(program, &requests, prepared)?;
-                    attempt = continuation.resume(&RuntimeInputs {
-                        modules: &program.modules,
-                        sources: &program.sources,
-                        files: &program.files,
-                        selected: Some(&selected),
-                        entry: program.entry,
-                        kind,
-                        package_versions: &program.dependencies.package_versions,
-                        dependency_diagnostics: &program.dependencies.diagnostics,
-                    })?;
-                }
-            }
-        };
-        if self.kind == UnitKind::Program
-            && let Some(selection) = self.selection.take()
-        {
-            frames.select_plan_pages(selection, &tables)?;
-        }
-        let mut open_callables = crate::rust_caller_open::OpenCallables::select(
-            program.manifest.as_ref(),
-            self.dependencies.open_native_callables,
-        );
-        let authored = program.own..;
-        open_callables.prepare_native(
-            &mut frames,
-            &mut tables,
-            &program.modules[authored.clone()],
-            &program.sources[authored.clone()],
-            &program.files[authored],
-        )?;
-        open_callables.finish(program.manifest.as_mut());
-        let published_unions = if program.manifest.is_some() {
-            frames.published_unions()?
-        } else {
-            Vec::new()
-        };
-        let native = CheckedNativeInputs::prepare(frames, tables, source_span(&file, 1, 1))?
-            .ok_or("checked source has no program entry")?
-            .into_compilation()?;
         let (declarations, callables, requirements) = native.declarations();
-        let surface = publication_surface
-            .zip(program.manifest.as_ref())
-            .map(|(surface, manifest)| {
-                let directory = self.output.parent().ok_or("library output has no directory")?;
-                let mut stage = LoafPublicationStage::new(directory).map_err(|why| why.to_string())?;
-                let surface = match surface {
-                    NativeSurface::Staged(surface) => surface,
-                    NativeSurface::Fragments(fragments) => {
-                        let authored = program.own..;
-                        let modules = std::mem::take(&mut program.modules).split_off(program.own);
-                        let sources = publication_sources(
-                            &modules,
-                            &program.files[authored.clone()],
-                            &program.sources[authored.clone()],
-                            &self.project_root,
-                        );
-                        let native_exports: std::collections::BTreeMap<_, _> = declarations
-                            .exports
-                            .iter()
-                            .filter_map(|export| Some((export.declaration.as_ref()?, export.name.as_str())))
-                            .collect();
-                        let native_export =
-                            |identity: &incan_semantics_core::CanonicalSymbolId| native_exports.get(identity).copied();
-                        let surface = stage
-                            .encode_checked_archive(&manifest.name, |archive| {
-                                fragments.encode(
-                                    manifest,
-                                    true,
-                                    native_export,
-                                    &sources,
-                                    CompiledSurfaceBodies {
-                                        modules: &modules,
-                                        archived: &|body| match spool {
-                                            Some(spool) => spool.encoded_callable(body),
-                                            None => Ok(None),
-                                        },
-                                    },
-                                    archive,
-                                )
-                            })
-                            .map_err(|why| why.to_string())?;
-                        report_uncovered_declarations(manifest, &surface, &sources);
-                        surface
-                    }
-                };
-                Ok::<_, String>((surface, stage))
-            })
-            .transpose()?;
+        let surface = stage_trial_publication(
+            program,
+            self.output,
+            &self.project_root,
+            publication_surface,
+            declarations,
+            spool,
+        )?;
         let native_facades = FacadeDeclarations::new(
             declarations.into(),
             CallableDeclarations::Headers(callables),
@@ -397,14 +268,230 @@ impl CheckedUnit<'_> {
         })
     }
 
+    /// Select declaration frames and settle their exact runtime requirements before opening rustc.
+    fn prepare_trial_declarations(
+        &mut self,
+        mut recorded: Arc<RecordedLayouts>,
+        publication_surface: Option<&mut NativeSurface>,
+    ) -> Result<TrialDeclarations, Box<dyn std::error::Error>> {
+        if let Some(activation) = self.dependencies.caller_activation.take() {
+            let manifest = self
+                .program
+                .manifest
+                .as_ref()
+                .ok_or("caller activation requires checked declarations")?;
+            self.dependencies.open_native_callables = activation.select(manifest, self.mixed_name.is_some())?;
+        }
+        let program = &mut self.program;
+        let product_dependencies = self
+            .native_products
+            .is_some()
+            .then(|| Arc::new(PlanDependencies::new(&program.dependencies.loaves)));
+        if let Some(dependencies) = &product_dependencies {
+            Arc::make_mut(&mut recorded).select_dependencies(dependencies.clone());
+        }
+        let loaves = Arc::clone(&program.dependencies.loaves);
+        let file = program
+            .files
+            .get(program.entry)
+            .ok_or("selected Body IR entry source is missing")?
+            .clone();
+        let linked_static_exports =
+            publication_surface.map_or_else(Arc::default, |surface| Arc::new(surface.take_statics()));
+        let kind = self.kind.as_str();
+        let selected = SourceInputs {
+            sources: Vec::new(),
+            files: program.files.clone(),
+            tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
+            package_versions: program.dependencies.package_versions.clone(),
+            overflow_checks: self.overflow_checks,
+            scalar_products: self.native_products.take(),
+            scalar_bodies: std::mem::take(&mut program.cacheable_bodies),
+            linked_native_crates: self.dependencies.externs.iter().map(|(name, _)| name.clone()).collect(),
+            open_native_layouts: self.dependencies.open_native_callables,
+            member_owners: Arc::new(std::mem::take(&mut program.member_owners)),
+            record_report: self
+                .dependencies
+                .plan_record_report
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            linked_static_exports,
+            recorded_layouts: Arc::clone(&recorded),
+            dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
+        };
+        let mut attempt = PreparedOrdinaryFrames::start_borrowed(
+            &program.modules,
+            selected,
+            &program.sources,
+            i64::try_from(program.entry)?,
+            kind,
+        )?;
+        let (mut frames, mut tables) = loop {
+            match attempt {
+                CheckedDeclarationAttempt::Ready(ready) => break *ready,
+                CheckedDeclarationAttempt::NeedsRuntime(continuation, requests) => {
+                    let prepared = prepare_runtime_requirements(program, &program.dependencies.loaves, &requests)?;
+                    let selected = apply_runtime_requirements(program, &requests, prepared)?;
+                    attempt = continuation.resume(&RuntimeInputs {
+                        modules: &program.modules,
+                        sources: &program.sources,
+                        files: &program.files,
+                        selected: Some(&selected),
+                        entry: program.entry,
+                        kind,
+                        package_versions: &program.dependencies.package_versions,
+                        dependency_diagnostics: &program.dependencies.diagnostics,
+                    })?;
+                }
+            }
+        };
+        if self.kind == UnitKind::Program
+            && let Some(selection) = self.selection.take()
+        {
+            frames.select_plan_pages(selection, &tables)?;
+        }
+        let mut open_callables = crate::rust_caller_open::OpenCallables::select(
+            program.manifest.as_ref(),
+            self.dependencies.open_native_callables,
+        );
+        let authored = program.own..;
+        open_callables.prepare_native(
+            &mut frames,
+            &mut tables,
+            &program.modules[authored.clone()],
+            &program.sources[authored.clone()],
+            &program.files[authored],
+        )?;
+        open_callables.finish(program.manifest.as_mut());
+        let published_unions = if program.manifest.is_some() {
+            frames.published_unions()?
+        } else {
+            Vec::new()
+        };
+        let native = CheckedNativeInputs::prepare(frames, tables, source_span(&file, 1, 1))?
+            .ok_or("checked source has no program entry")?
+            .into_compilation()?;
+        Ok(TrialDeclarations {
+            native,
+            published_unions,
+            layouts: recorded,
+            loaves,
+            product_dependencies,
+        })
+    }
+
     /// Run rustc and publish companion outputs after the native reader successfully finishes.
     fn compile_prepared(
         mut self,
         arguments: &[String],
-        prepared: PreparedCheckedNative,
+        mut prepared: PreparedCheckedNative,
         placement: NativePlacement<'_>,
         owner: Option<CheckedHandoffOwner<'_>>,
         description: Option<&[u8]>,
+    ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
+        let mut source_paths = std::mem::take(&mut self.program.files);
+        source_paths.retain(|file| std::path::Path::new(file).is_absolute());
+        drop(self.program);
+        self.timing.mark("checked_program_released");
+        let records = prepared.products.as_ref().map(|records| records.root.as_path());
+        let predecessor = records.map(|directory| directory.join(crate::adapter::PREDECESSOR_LOCATOR));
+        let library_facades = Arc::new(std::mem::take(&mut prepared.library_facades));
+        let mut archive_receipt = None;
+        let archive_reuse =
+            self.dependencies
+                .native_library_reuse
+                .take()
+                .map(|request| crate::adapter::NativeArchiveReuse {
+                    request,
+                    prepared: &mut archive_receipt,
+                });
+        let deferred = prepared.native.compile_at(
+            CompilationSession {
+                crate_name: &arguments[1],
+                output: self.output,
+                identity: &self.identity,
+                externs: &prepared.externs,
+                dependency_search_paths: &prepared.directories,
+                rustc_args: &prepared.rustc_args,
+                access: &self.access,
+                shared_store: prepared.shared_native.as_deref(),
+                installed: &prepared.installed_native,
+                kind: self.kind,
+                archive_reuse,
+                overflow_checks: self.overflow_checks,
+                library_facades: Arc::clone(&library_facades),
+                plan_record_report: prepared.report.as_deref(),
+                previous_link_locator: predecessor.as_deref(),
+                captured: crate::spans::CapturedSourceInput {
+                    directory: self.captured_sources.clone(),
+                    texts: std::mem::take(&mut prepared.captured_texts),
+                    documentation: Arc::clone(&prepared.native_documentation),
+                    ..Default::default()
+                },
+                project_root: &self.project_root,
+            },
+            records,
+            placement,
+        )?;
+        if let Some(reach) = deferred {
+            return DeferredTrial {
+                output: self.output,
+                arguments,
+                identity: &self.identity,
+                access: &self.access,
+                project: &self.project_root,
+                source_paths: &source_paths,
+                capture: self.captured_sources.as_deref(),
+                kind: self.kind,
+                overflow_checks: self.overflow_checks,
+            }
+            .issue(prepared, library_facades, archive_receipt, reach, description, owner);
+        }
+        publish_companions(
+            self.output,
+            prepared.tests.as_ref().map(serde_json::to_vec).transpose()?,
+            prepared.capabilities.as_ref().map(serde_json::to_vec).transpose()?,
+        )?;
+        if let Some(receipt) = archive_receipt {
+            receipt.write(self.output)?;
+        }
+        if let Some(publication) = prepared.publication {
+            publication.publish(self.output.parent().ok_or("native publication has no directory")?)?;
+        }
+        if let Some(report) = prepared.count_report
+            && let Err(reason) =
+                crate::checked_body_counts::publish_provider(&report, &arguments[0], prepared.body_evaluations)
+        {
+            tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
+        }
+        incan_frontend::loaf_index::settle_retained_loaves(true);
+        Ok(UnitCompiled::InProcess)
+    }
+}
+
+/// The already selected source and native output authority a deferred trial carries into its worker.
+struct DeferredTrial<'a> {
+    output: &'a std::path::Path,
+    arguments: &'a [String],
+    identity: &'a crate::identity::DriverIdentity,
+    access: &'a incan_driver::unit::ToolchainAccess,
+    project: &'a std::path::Path,
+    source_paths: &'a [String],
+    capture: Option<&'a std::path::Path>,
+    kind: UnitKind,
+    overflow_checks: bool,
+}
+
+impl DeferredTrial<'_> {
+    /// Stage the native receipt or bind an existing issued owner's receipt to the reached native macros.
+    fn issue(
+        self,
+        prepared: PreparedCheckedNative,
+        library_facades: Arc<Vec<crate::library_exports::LibraryFacade>>,
+        archive_receipt: Option<crate::library_native_reuse::Prepared>,
+        reach: crate::native_macro_reach::NativeMacroReach,
+        description: Option<&[u8]>,
+        owner: Option<CheckedHandoffOwner<'_>>,
     ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
         let PreparedCheckedNative {
             native,
@@ -416,166 +503,172 @@ impl CheckedUnit<'_> {
             shared_native,
             installed_native,
             publication,
-            captured_texts,
             native_documentation,
             staging,
             body_inputs,
             tests,
             capabilities,
             externs,
-            library_facades,
             body_evaluations,
+            ..
         } = prepared;
-        let mut source_paths = std::mem::take(&mut self.program.files);
-        source_paths.retain(|file| std::path::Path::new(file).is_absolute());
-        drop(self.program);
+        let arguments = self.arguments;
         let records = products.as_ref().map(|records| records.root.as_path());
-        let predecessor = records.map(|directory| directory.join(crate::adapter::PREDECESSOR_LOCATOR));
-        let library_facades = Arc::new(library_facades);
-        let mut archive_receipt = None;
-        let archive_reuse =
-            self.dependencies
-                .native_library_reuse
-                .take()
-                .map(|request| crate::adapter::NativeArchiveReuse {
-                    request,
-                    prepared: &mut archive_receipt,
-                });
-        let deferred = native.compile_at(
-            CompilationSession {
-                crate_name: &arguments[1],
-                output: self.output,
-                identity: &self.identity,
-                externs: &externs,
-                dependency_search_paths: &directories,
-                rustc_args: &rustc_args,
-                access: &self.access,
-                shared_store: shared_native.as_deref(),
-                installed: &installed_native,
+        let roots = native.declarations().2.roots().collect();
+        let packet = self.output.with_extension("rustc-handoff");
+        let staged = if description.is_some() {
+            Some(prepare_handoff_directory(self.output, staging)?)
+        } else {
+            let _ = staging;
+            None
+        };
+        let linked_archives = crate::foreign::linked_archives(&native.declarations().2.foreign, &rustc_args);
+        let macro_receipt = crate::rustc_process::MacroHandoff {
+            packet: &packet,
+            checked_stage: staged
+                .as_ref()
+                .map(tempfile::TempDir::path)
+                .or(owner.as_ref().map(|owner| owner.staging)),
+            roots,
+            source_paths: self.source_paths,
+            kind: self.kind,
+            externs: &externs,
+            directories: &directories,
+            installed: &installed_native,
+            shared_store: shared_native.as_deref(),
+            output: self.output,
+            unit: &arguments[1],
+            project: self.project,
+            captured_sources: self.capture,
+            plan_record_report: report.as_deref(),
+            plan_record_products: records,
+            body_count_report: count_report.as_deref(),
+            rustc_args: &rustc_args,
+            linked_archives: &linked_archives,
+            publication: publication.as_ref(),
+        };
+        if let (Some(staging), Some(description)) = (staged.as_ref(), description) {
+            let governed = !reach.macros.is_empty();
+            let handoff = PositionedNativeHandoff {
+                descriptor: stage_descriptor(staging.path(), description)?,
+                arguments: arguments.to_vec(),
+                native: native.stage(staging.path())?,
+                bodies: body_inputs.stage(staging.path())?,
+                // This serialization borrows the selected invocation below until the macro proof settles.
+                externs: externs.clone(),
+                directories: directories.clone(),
+                rustc_args: rustc_args.clone(),
+                access: self.access.clone(),
+                shared_native: shared_native.clone(),
+                installed: installed_native.clone(),
                 kind: self.kind,
-                archive_reuse,
                 overflow_checks: self.overflow_checks,
-                library_facades: Arc::clone(&library_facades),
-                plan_record_report: report.as_deref(),
-                previous_link_locator: predecessor.as_deref(),
-                captured: crate::spans::CapturedSourceInput {
-                    directory: self.captured_sources.clone(),
-                    texts: captured_texts,
-                    documentation: Arc::clone(&native_documentation),
-                    ..Default::default()
-                },
-                project_root: &self.project_root,
-            },
-            records,
-            placement,
-        )?;
-        if let Some(reach) = deferred {
-            let roots = native.declarations().2.roots().collect();
-            let packet = self.output.with_extension("rustc-handoff");
-            let staged = if let Some(description) = description {
-                Some(prepare_handoff_directory(self.output, staging)?)
-            } else {
-                let _ = staging;
-                None
-            };
-            let linked_archives = crate::foreign::linked_archives(&native.declarations().2.foreign, &rustc_args);
-            let macro_receipt = crate::rustc_process::MacroHandoff {
-                packet: &packet,
-                checked_stage: staged
-                    .as_ref()
-                    .map(tempfile::TempDir::path)
-                    .or(owner.as_ref().map(|owner| owner.staging)),
-                roots,
-                source_paths: &source_paths,
-                kind: self.kind,
-                externs: &externs,
-                directories: &directories,
-                installed: &installed_native,
-                shared_store: shared_native.as_deref(),
-                output: self.output,
-                unit: &arguments[1],
-                project: &self.project_root,
-                captured_sources: self.captured_sources.as_deref(),
-                plan_record_report: report.as_deref(),
-                plan_record_products: records,
-                body_count_report: count_report.as_deref(),
-                rustc_args: &rustc_args,
-                linked_archives: &linked_archives,
+                facades: Arc::try_unwrap(library_facades).map_err(|_| "native facades still have a live reader")?,
+                report: report.clone(),
+                products: products.clone(),
+                capture: self.capture.map(std::path::Path::to_path_buf),
+                native_documentation: Arc::try_unwrap(native_documentation)
+                    .map_err(|_| "native source documentation still has a live reader")?,
+                project_root: self.project.to_path_buf(),
+                staging: staging.path().to_owned(),
+                governed,
+                tests: tests.as_ref().map(serde_json::to_vec).transpose()?,
+                capabilities: capabilities.as_ref().map(serde_json::to_vec).transpose()?,
                 publication: publication.as_ref(),
+                archive_receipt: archive_receipt.as_ref(),
+                checked_sources: crate::spans::checked_texts()?,
+                body_count: count_report.clone().map(|report| (report, body_evaluations)),
             };
-            if let (Some(staging), Some(description)) = (staged.as_ref(), description) {
-                let governed = !reach.macros.is_empty();
-                let handoff = PositionedNativeHandoff {
-                    descriptor: stage_descriptor(staging.path(), description)?,
-                    arguments: arguments.to_vec(),
-                    native: native.stage(staging.path())?,
-                    bodies: body_inputs.stage(staging.path())?,
-                    // This serialization borrows the selected invocation below until the macro proof settles.
-                    externs: externs.clone(),
-                    directories: directories.clone(),
-                    rustc_args: rustc_args.clone(),
-                    access: self.access.clone(),
-                    shared_native: shared_native.clone(),
-                    installed: installed_native.clone(),
-                    kind: self.kind,
-                    overflow_checks: self.overflow_checks,
-                    facades: Arc::try_unwrap(library_facades).map_err(|_| "native facades still have a live reader")?,
-                    report: report.clone(),
-                    products: products.clone(),
-                    capture: self.captured_sources.clone(),
-                    native_documentation: Arc::try_unwrap(native_documentation)
-                        .map_err(|_| "native source documentation still has a live reader")?,
-                    project_root: self.project_root.clone(),
-                    staging: staging.path().to_owned(),
-                    governed,
-                    tests: tests.as_ref().map(serde_json::to_vec).transpose()?,
-                    capabilities: capabilities.as_ref().map(serde_json::to_vec).transpose()?,
-                    publication: publication.as_ref(),
-                    archive_receipt: archive_receipt.as_ref(),
-                    checked_sources: crate::spans::checked_texts()?,
-                    body_count: count_report.clone().map(|report| (report, body_evaluations)),
-                };
-                let bytes = handoff.write(&packet)?;
-                let completion = if governed {
-                    macro_receipt.write(&self.identity, &reach, bytes)
-                } else {
-                    super::native_positioned_handoff::publish_detached_staging(&packet, staging.path(), bytes)
-                };
-                if let Err(error) = completion {
-                    let _ = std::fs::remove_file(&packet);
-                    return Err(error);
-                }
-                if let Some(staging) = staged {
-                    staging.keep();
-                }
-                if let Some(publication) = publication {
-                    publication.transfer();
-                }
+            let bytes = handoff.write(&packet)?;
+            let completion = if governed {
+                macro_receipt.write(self.identity, &reach, bytes)
             } else {
-                let owner = owner.ok_or("native handoff has no issued checked input")?;
-                macro_receipt.write(&self.identity, &reach, owner.digest)?;
+                super::native_positioned_handoff::publish_detached_staging(&packet, staging.path(), bytes)
+            };
+            if let Err(error) = completion {
+                let _ = std::fs::remove_file(&packet);
+                return Err(error);
             }
-            return Ok(UnitCompiled::HandedOff(packet));
+            if let Some(staging) = staged {
+                staging.keep();
+            }
+            if let Some(publication) = publication {
+                publication.transfer();
+            }
+        } else {
+            let owner = owner.ok_or("native handoff has no issued checked input")?;
+            macro_receipt.write(self.identity, &reach, owner.digest)?;
         }
-        publish_companions(
-            self.output,
-            tests.as_ref().map(serde_json::to_vec).transpose()?,
-            capabilities.as_ref().map(serde_json::to_vec).transpose()?,
-        )?;
-        if let Some(receipt) = archive_receipt {
-            receipt.write(self.output)?;
-        }
-        if let Some(publication) = publication {
-            publication.publish(self.output.parent().ok_or("native publication has no directory")?)?;
-        }
-        if let Some(report) = count_report
-            && let Err(reason) = crate::checked_body_counts::publish_provider(&report, &arguments[0], body_evaluations)
-        {
-            tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
-        }
-        incan_frontend::loaf_index::settle_retained_loaves(true);
-        Ok(UnitCompiled::InProcess)
+        Ok(UnitCompiled::HandedOff(packet))
     }
+}
+
+/// The settled native declaration and runtime inputs needed by a checked trial's publication phase.
+struct TrialDeclarations {
+    native: CheckedNativeCompilation,
+    published_unions: Vec<incan_semantics_core::body_ir::NativeUnionDeclaration>,
+    layouts: Arc<RecordedLayouts>,
+    loaves: Arc<incan_frontend::loaf_index::LoafIndex>,
+    product_dependencies: Option<Arc<PlanDependencies>>,
+}
+
+/// Stage the selected library surface while its authored bodies and exact native declarations remain available.
+fn stage_trial_publication(
+    program: &mut crate::frontend::CheckedProgram,
+    output: &std::path::Path,
+    project: &std::path::Path,
+    publication_surface: Option<NativeSurface>,
+    declarations: &crate::plan::Plan,
+    spool: Option<&SpooledExecutables<std::fs::File>>,
+) -> Result<Option<(PreparedSurface, LoafPublicationStage)>, String> {
+    publication_surface
+        .zip(program.manifest.as_ref())
+        .map(|(surface, manifest)| {
+            let directory = output.parent().ok_or("library output has no directory")?;
+            let mut stage = LoafPublicationStage::new(directory).map_err(|why| why.to_string())?;
+            let surface = match surface {
+                NativeSurface::Staged(surface) => surface,
+                NativeSurface::Fragments(fragments) => {
+                    let authored = program.own..;
+                    let modules = std::mem::take(&mut program.modules).split_off(program.own);
+                    let sources = publication_sources(
+                        &modules,
+                        &program.files[authored.clone()],
+                        &program.sources[authored.clone()],
+                        project,
+                    );
+                    let native_exports: std::collections::BTreeMap<_, _> = declarations
+                        .exports
+                        .iter()
+                        .filter_map(|export| Some((export.declaration.as_ref()?, export.name.as_str())))
+                        .collect();
+                    let native_export =
+                        |identity: &incan_semantics_core::CanonicalSymbolId| native_exports.get(identity).copied();
+                    let surface = stage
+                        .encode_checked_archive(&manifest.name, |archive| {
+                            fragments.encode(
+                                manifest,
+                                true,
+                                native_export,
+                                &sources,
+                                CompiledSurfaceBodies {
+                                    modules: &modules,
+                                    archived: &|body| match spool {
+                                        Some(spool) => spool.encoded_callable(body),
+                                        None => Ok(None),
+                                    },
+                                },
+                                archive,
+                            )
+                        })
+                        .map_err(|why| why.to_string())?;
+                    report_uncovered_declarations(manifest, &surface, &sources);
+                    surface
+                }
+            };
+            Ok::<_, String>((surface, stage))
+        })
+        .transpose()
 }
 
 /// Keep the request's existing checked spool beside the new native declarations and recipes.

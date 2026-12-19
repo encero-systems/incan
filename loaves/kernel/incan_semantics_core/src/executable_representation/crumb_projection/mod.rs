@@ -7,9 +7,10 @@ mod deserialize;
 mod serialize;
 mod table;
 
+use std::borrow::Cow;
 use std::io::Read;
 
-use internal_models_bindings::{Metadata, decode_executable_publication, encode_executable_publication};
+use incan_publication_codec::{Metadata, decode_publication_taking, encode_executable_publication};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -89,11 +90,15 @@ pub fn project_named_record<T: ?Sized + Serialize>(value: &T) -> Result<Metadata
         .map_err(|error| error.to_string())
 }
 
-/// Admit only the expected record model, then restore its checked kernel value.
-pub(super) fn read<T: DeserializeOwned>(kind: Kind, bytes: &[u8]) -> Result<T, ExecutableRepresentationError> {
+/// Admit the expected model, moving an owned frame into Crumb's backing before restoring its checked value.
+pub(super) fn read<'a, T: DeserializeOwned>(
+    kind: Kind,
+    bytes: impl Into<Cow<'a, [u8]>>,
+) -> Result<T, ExecutableRepresentationError> {
     let (selector, model) = kind.model();
-    let projection = decode_executable_publication(&selector.to_vec(), &model.to_owned(), &bytes.to_vec())
-        .map_err(|error| malformed(format!("{model}: {error}")))?;
+    let mut backing = bytes.into().into_owned();
+    let projection =
+        decode_publication_taking(&selector.to_vec(), &model.to_owned(), &mut backing).map_err(malformed)?;
     let projection = if kind.shares_values() {
         table::read(projection)?
     } else {
@@ -106,7 +111,8 @@ pub(super) fn read<T: DeserializeOwned>(kind: Kind, bytes: &[u8]) -> Result<T, E
 #[cfg(test)]
 pub(super) fn assert_distinct_body_slots(bytes: &[u8], repeated_name: &str) -> Result<(), String> {
     let (selector, model) = Kind::CheckedBody.model();
-    let projection = decode_executable_publication(&selector.to_vec(), &model.to_owned(), &bytes.to_vec())?;
+    let mut backing = bytes.to_vec();
+    let projection = decode_publication_taking(&selector.to_vec(), &model.to_owned(), &mut backing)?;
     let Metadata::List(table) = projection else {
         return Err("checked body is missing its shared value table".into());
     };

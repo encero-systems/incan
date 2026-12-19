@@ -1,6 +1,6 @@
 //! Restore checked Rust owners from independently admitted Crumb metadata values.
 
-use internal_models_bindings::{Metadata, MetadataEntry};
+use incan_publication_codec::{Metadata, MetadataEntry};
 use serde::de::value::{MapDeserializer, SeqDeserializer, StringDeserializer};
 use serde::de::{DeserializeSeed, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
 

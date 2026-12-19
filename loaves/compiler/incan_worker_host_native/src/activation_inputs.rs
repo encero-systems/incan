@@ -123,7 +123,10 @@ fn found_value(
         RecordRead::Deleted(_) => Err(format!("{kind} activation input was deleted")),
         RecordRead::Absent(_) => Err(format!("{kind} activation input is absent")),
         RecordRead::Members(_) => Err(format!("{kind} activation input cannot be a member page")),
-        RecordRead::Failed(_) => Err(format!("{kind} activation record read failed")),
+        RecordRead::Failed(fault) => Err(format!(
+            "{kind} activation record read failed for {:?}: {fault:?}",
+            request.key
+        )),
     }
 }
 

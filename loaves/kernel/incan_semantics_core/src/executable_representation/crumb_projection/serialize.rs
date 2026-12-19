@@ -1,6 +1,6 @@
 //! Adapt kernel-owned checked types to the standard Crumb metadata grammar.
 
-use internal_models_bindings::{Metadata, MetadataEntry};
+use incan_publication_codec::{Metadata, MetadataEntry};
 use serde::Serialize;
 use serde::ser::{
     SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple, SerializeTupleStruct,

@@ -94,6 +94,19 @@ fn origin_records() -> Result<Vec<CodegraphRecord>, serde_json::Error> {
     values.into_iter().map(serde_json::from_value).collect()
 }
 
+/// The graph header of a mixed-language project with a resolved standard Loaf.
+fn complete_header() -> Value {
+    json!({
+        "record": "header", "schema_version": CODEGRAPH_SCHEMA_VERSION, "compiler_version": "0.6.0",
+        "mode": "allow_errors", "root_path": ".", "languages": ["incan", "rust"],
+        "package": {"name": "demo", "version": "1.0.0", "root_path": "."},
+        "semantic_contexts": [{"project_root": ".", "loaves": [
+            {"key": "std", "name": "std", "version": "0.6.0", "digest": "sha256:00", "standard": true}
+        ]}],
+        "degraded": true
+    })
+}
+
 /// One record of every kind, with every optional field present somewhere, nested stable owners, embedded digests in
 /// identities, an owner-typed registry and checked C binding values.
 fn every_kind() -> Result<Vec<CodegraphRecord>, serde_json::Error> {
@@ -113,15 +126,7 @@ fn every_kind() -> Result<Vec<CodegraphRecord>, serde_json::Error> {
     });
     let c_type = json!({"kind": "pointer", "mutable": true, "pointee": {"kind": "scalar", "spelling": "c.i32"}});
     let values = [
-        json!({
-            "record": "header", "schema_version": CODEGRAPH_SCHEMA_VERSION, "compiler_version": "0.6.0",
-            "mode": "allow_errors", "root_path": ".", "languages": ["incan", "rust"],
-            "package": {"name": "demo", "version": "1.0.0", "root_path": "."},
-            "semantic_contexts": [{"project_root": ".", "loaves": [
-                {"key": "std", "name": "std", "version": "0.6.0", "digest": "sha256:00", "standard": true}
-            ]}],
-            "degraded": true
-        }),
+        complete_header(),
         json!({"record": "file", "id": format!("graph:{digest}"), "language": "rust", "path": "src/lib.rs",
             "size_bytes": 12345, "provenance": "source", "degraded": false}),
         json!({"record": "namespace", "id": "namespace:demo", "language": "incan", "namespace_path": ["demo"],

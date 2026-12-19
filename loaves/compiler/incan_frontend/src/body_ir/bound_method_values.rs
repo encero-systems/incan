@@ -3,7 +3,8 @@
 use super::args::fixed_elements;
 use super::collect::method_default_key;
 use super::{
-    BodyBuilder, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanType, SemanticSourceTargetKind, ast, bir,
+    BodyBuilder, CompilerNodeId, HirSourceSpan, IncanCallableParam, IncanCallableParamKind, IncanType,
+    SemanticSourceTargetKind, ast, bir,
 };
 use crate::typechecker::MethodReadDecorator;
 
@@ -62,40 +63,7 @@ impl BodyBuilder<'_, '_> {
             receiver_access,
             false,
         )];
-        let mut parameters = Vec::with_capacity(params.len());
-        let declared_defaults: Vec<bool> = params.iter().map(|parameter| parameter.has_default).collect();
-        for parameter in params {
-            let storage = match parameter.kind {
-                IncanCallableParamKind::Normal => parameter.ty.clone(),
-                IncanCallableParamKind::RestPositional => {
-                    super::variadics::parameter_storage_type(parameter.ty.clone(), ast::ParamKind::RestPositional)
-                }
-                IncanCallableParamKind::RestKeyword => {
-                    super::variadics::parameter_storage_type(parameter.ty.clone(), ast::ParamKind::RestKeyword)
-                }
-            };
-            let local = self.new_temp(storage.clone(), frame_scope, span);
-            self.locals[local.index()].origin = bir::LocalOrigin::Parameter;
-            let fact = if parameter.is_mut {
-                bir::OwnershipFact::MutBorrow
-            } else if storage.abi_v0_facts().ownership.is_trivially_copy() {
-                bir::OwnershipFact::Copy
-            } else {
-                bir::OwnershipFact::Move
-            };
-            arguments.push(bir::Operand::place(bir::Place::from_local(local), fact, true));
-            parameters.push(bir::CallableParam {
-                local,
-                kind: parameter.kind,
-                ty: storage,
-                span,
-                name: parameter.name.clone().unwrap_or_default(),
-                default: bir::CallableParamDefault::Required,
-                mutable: parameter.is_mut,
-                native_owned: parameter.native_owned,
-                input_access: parameter.input_access,
-            });
-        }
+        let mut parameters = self.forward_bound_method_parameters(params, frame_scope, span, &mut arguments);
         // Deferred defaults may introduce temporaries; every parameter must already occupy its declaration slot.
         for (index, parameter) in parameters.iter_mut().enumerate() {
             let sourced = defaults
@@ -103,7 +71,7 @@ impl BodyBuilder<'_, '_> {
                 .and_then(|defaults| defaults.get(index))
                 .map(|source| self.lower_callable_default(source.default.as_ref(), frame_scope));
             parameter.default = match sourced {
-                Some(bir::CallableParamDefault::Required) | None if declared_defaults[index] => {
+                Some(bir::CallableParamDefault::Required) | None if params[index].has_default => {
                     bir::CallableParamDefault::Unsupported {
                         span,
                         description: format!(
@@ -158,6 +126,50 @@ impl BodyBuilder<'_, '_> {
             out,
         );
         Some(self.apply_bound_method_decorators(&selected.read_decorators, bound, scope, span, out))
+    }
+
+    /// Allocate the forwarded parameter slots before defaults can allocate temporaries in this frame.
+    fn forward_bound_method_parameters(
+        &mut self,
+        params: &[IncanCallableParam],
+        frame_scope: bir::ScopeId,
+        span: HirSourceSpan,
+        arguments: &mut Vec<bir::Operand>,
+    ) -> Vec<bir::CallableParam> {
+        let mut parameters = Vec::with_capacity(params.len());
+        for parameter in params {
+            let storage = match parameter.kind {
+                IncanCallableParamKind::Normal => parameter.ty.clone(),
+                IncanCallableParamKind::RestPositional => {
+                    super::variadics::parameter_storage_type(parameter.ty.clone(), ast::ParamKind::RestPositional)
+                }
+                IncanCallableParamKind::RestKeyword => {
+                    super::variadics::parameter_storage_type(parameter.ty.clone(), ast::ParamKind::RestKeyword)
+                }
+            };
+            let local = self.new_temp(storage.clone(), frame_scope, span);
+            self.locals[local.index()].origin = bir::LocalOrigin::Parameter;
+            let fact = if parameter.is_mut {
+                bir::OwnershipFact::MutBorrow
+            } else if storage.abi_v0_facts().ownership.is_trivially_copy() {
+                bir::OwnershipFact::Copy
+            } else {
+                bir::OwnershipFact::Move
+            };
+            arguments.push(bir::Operand::place(bir::Place::from_local(local), fact, true));
+            parameters.push(bir::CallableParam {
+                local,
+                kind: parameter.kind,
+                ty: storage,
+                span,
+                name: parameter.name.clone().unwrap_or_default(),
+                default: bir::CallableParamDefault::Required,
+                mutable: parameter.is_mut,
+                native_owned: parameter.native_owned,
+                input_access: parameter.input_access,
+            });
+        }
+        parameters
     }
 
     /// Call the declared generic decorator on the already constructed bound callable. The ordinary call owns its

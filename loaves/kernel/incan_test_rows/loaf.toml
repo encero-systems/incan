@@ -1,0 +1,11 @@
+[project]
+name = "incan_test_rows"
+version = "0.6.0-dev.16"
+description = "Shared table-driven assertions for Incan's native test facets"
+license = "Apache-2.0"
+private = true
+
+[rust]
+name = "incan_test_rows"
+type = "lib"
+edition = "2024"

@@ -355,11 +355,16 @@ pub fn encode_lowering_event(event: &LoweringEvent) -> Result<Vec<u8>, String> {
 
 /// Validate the complete event, including ordinal table, node positions and entry role.
 pub fn decode_lowering_event(encoded: &[u8]) -> Result<LoweringEvent, String> {
-    let owner = take_mapped_bytes(&mut encoded.to_vec())?;
-    let view = complete_view(&owner).ok_or("lowering event has no complete view")?;
-    let (mut event, product) = open_lowering_event(&view)?;
+    let (mut event, product) = take_lowering_event(encoded.to_vec())?;
     event.product = product.0.as_bytes().to_vec();
     Ok(event)
+}
+
+/// Transfer an owned event into an admitted view without copying its embedded product.
+pub fn take_lowering_event(mut encoded: Vec<u8>) -> Result<(LoweringEvent, MappedView), String> {
+    let owner = take_mapped_bytes(&mut encoded)?;
+    let view = complete_view(&owner).ok_or("lowering event has no complete view")?;
+    open_lowering_event(&view)
 }
 
 /// Read the metadata of an admitted event and lend its embedded product from the original page.

@@ -1,6 +1,6 @@
 //! Bind frontend declaration values to the Incan Crumb codec at the existing compiler graph boundary.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use incan_frontend::checker_records::GraphNamespaceInterface;
@@ -74,7 +74,14 @@ impl GraphNamespaceInterface for RetainedInterface {
 /// digest includes documentation and positions as well as the semantic projection.
 #[derive(Default)]
 struct PublishedInterfaces {
-    entries: HashMap<[u8; 32], Arc<RetainedInterface>>,
+    entries: HashMap<[u8; 32], PublishedInterface>,
+    order: VecDeque<[u8; 32]>,
+    wire_bytes: usize,
+}
+
+/// The immutable checked interface and its charge against the resident wire-byte budget.
+struct PublishedInterface {
+    interface: Arc<RetainedInterface>,
     wire_bytes: usize,
 }
 
@@ -82,24 +89,38 @@ const MAX_WIRE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_INTERFACES: usize = 512;
 static PUBLISHED: LazyLock<Mutex<PublishedInterfaces>> = LazyLock::new(Mutex::default);
 
-/// Retain an interface under the digest of its `size` wire bytes, unless it alone exceeds the wire budget or is already
-/// held. A cache that would exceed its entry or byte limit is cleared first.
+impl PublishedInterfaces {
+    /// Retain the checked interface under the digest and size of its complete encoded declaration.
+    fn keep(&mut self, digest: [u8; 32], size: usize, interface: Arc<RetainedInterface>) {
+        if size > MAX_WIRE_BYTES || self.entries.contains_key(&digest) {
+            return;
+        }
+        while self.entries.len() >= MAX_INTERFACES || self.wire_bytes > MAX_WIRE_BYTES - size {
+            let Some(oldest) = self.order.pop_front() else {
+                return;
+            };
+            let Some(entry) = self.entries.remove(&oldest) else {
+                return;
+            };
+            self.wire_bytes -= entry.wire_bytes;
+        }
+        self.order.push_back(digest);
+        self.entries.insert(
+            digest,
+            PublishedInterface {
+                interface,
+                wire_bytes: size,
+            },
+        );
+        self.wire_bytes += size;
+    }
+}
+
+/// Retain an interface in the process-wide cache.
 fn insert(digest: [u8; 32], size: usize, interface: Arc<RetainedInterface>) {
-    if size > MAX_WIRE_BYTES {
-        return;
+    if let Ok(mut cache) = PUBLISHED.lock() {
+        cache.keep(digest, size, interface);
     }
-    let Ok(mut cache) = PUBLISHED.lock() else {
-        return;
-    };
-    if cache.entries.contains_key(&digest) {
-        return;
-    }
-    if cache.entries.len() >= MAX_INTERFACES || cache.wire_bytes + size > MAX_WIRE_BYTES {
-        cache.entries.clear();
-        cache.wire_bytes = 0;
-    }
-    cache.entries.insert(digest, interface);
-    cache.wire_bytes += size;
 }
 
 /// The successful publication consumed this validated interface and produced these exact bytes.
@@ -133,7 +154,8 @@ pub(super) fn resident_interface(digest: &[u8; 32]) -> Option<Arc<dyn GraphNames
 
 /// The retained interface under `digest`, while the process-wide cache still holds it.
 fn published(digest: &[u8; 32]) -> Option<Arc<RetainedInterface>> {
-    PUBLISHED.lock().ok()?.entries.get(digest).cloned()
+    let cache = PUBLISHED.lock().ok()?;
+    cache.entries.get(digest).map(|entry| Arc::clone(&entry.interface))
 }
 
 /// An admitted interface's bytes inside their authenticated namespace frame, with the identity the compiler's proof
@@ -400,6 +422,27 @@ mod tests {
         let second = super::restore(&moved.interface)?.installable()?;
         assert!(std::sync::Arc::ptr_eq(&installed, &second));
         assert!(super::restore(&moved.interface[..moved.interface.len() - 1]).is_err());
+        let mut warm = super::PublishedInterfaces::default();
+        let size = super::MAX_WIRE_BYTES / super::MAX_INTERFACES;
+        let key = |number: usize| {
+            let mut digest = [0; 32];
+            digest[..std::mem::size_of::<usize>()].copy_from_slice(&number.to_le_bytes());
+            digest
+        };
+        for number in 0..super::MAX_INTERFACES {
+            warm.keep(key(number), size, std::sync::Arc::clone(&original));
+        }
+        warm.keep(key(super::MAX_INTERFACES), size, std::sync::Arc::clone(&moved_value));
+        assert_eq!(warm.entries.len(), super::MAX_INTERFACES);
+        assert!(warm.wire_bytes <= super::MAX_WIRE_BYTES);
+        assert!(!warm.entries.contains_key(&key(0)));
+        let kept = warm.entries.get(&key(1)).ok_or("warm declaration was evicted")?;
+        assert!(std::sync::Arc::ptr_eq(&kept.interface, &original));
+        let edited = warm
+            .entries
+            .get(&key(super::MAX_INTERFACES))
+            .ok_or("edited declaration was not retained")?;
+        assert!(std::sync::Arc::ptr_eq(&edited.interface, &moved_value));
         Ok(())
     }
 

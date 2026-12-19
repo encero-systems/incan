@@ -57,8 +57,8 @@ mod signature_documentation;
 mod unit_compilation;
 
 use checked_program::{
-    RuntimeDependencyContext, apply_runtime_requirements, checked_modules, prepare_runtime_layouts,
-    prepare_runtime_requirements, satisfy_runtime_requirements,
+    PreparedRuntimeRequirements, RuntimeDependencyContext, apply_runtime_requirements, checked_modules,
+    prepare_runtime_layouts, prepare_runtime_requirements, satisfy_runtime_requirements,
 };
 use declaration_validation::{validate_module_declarations, validate_retained_storage};
 use graph_body_pages::read_graph_body_records;
@@ -332,134 +332,174 @@ fn parse_dependencies(
     allow_provider_body_count: bool,
 ) -> Result<Dependencies, String> {
     let externs = exact_unit_externs(unit, crate::cross_target::selects_other_target(arguments))?;
-    let mut library = false;
-    let mut collect_codegraph = true;
-    let mut inspection = false;
-    let mut rustc_args = Vec::new();
-    let mut native_library_reuse = None;
-    let mut mixed_rust = None;
-    let mut shared_native = None;
-    let mut installed_native = crate::native_shared::InstalledNative::default();
-    let mut graph_body_directory = None;
-    let mut graph_body_output = None;
-    let mut compile_body_count_report = None;
-    let mut open_native_callables = false;
-    let mut caller_activation = None;
-    let mut plan_record_report = None;
-    let mut plan_record_products = None;
-    let mut plan_module_selection = None;
-    let mut anchors = NativeAnchors::default();
+    let mut options = ParsedNativeOptions {
+        collect_codegraph: true,
+        ..Default::default()
+    };
     let mut remaining = arguments.iter();
     while let Some(option) = remaining.next() {
         if option == "--library" {
-            library = true;
+            options.library = true;
             continue;
         }
         if option == "--inspection" {
-            inspection = true;
+            options.inspection = true;
             continue;
         }
         if option == "--no-codegraph" {
-            collect_codegraph = false;
+            options.collect_codegraph = false;
             continue;
         }
         if option == "--open-native-callables" && !checking {
-            open_native_callables = true;
+            options.open_native_callables = true;
             continue;
         }
         let value = remaining.next().ok_or_else(|| format!("missing value for {option}"))?;
         match option.as_str() {
-            "--rustc-arg" => rustc_args.push(value.clone()),
-            "--rust-caller-activation" if allow_provider_body_count && caller_activation.is_none() => {
-                caller_activation =
+            "--rustc-arg" => options.rustc_args.push(value.clone()),
+            "--rust-caller-activation" if allow_provider_body_count && options.caller_activation.is_none() => {
+                options.caller_activation =
                     Some(serde_json::from_str(value).map_err(|error| format!("invalid caller activation: {error}"))?);
             }
-            "--native-library-reuse" if native_library_reuse.is_none() && unit.kind == UnitKind::Library => {
-                native_library_reuse = Some(
+            "--native-library-reuse" if options.native_library_reuse.is_none() && unit.kind == UnitKind::Library => {
+                options.native_library_reuse = Some(
                     serde_json::from_str(value)
                         .map_err(|error| format!("invalid native library reuse request: {error}"))?,
                 );
             }
-            "--mixed-rust" if mixed_rust.is_none() => {
-                mixed_rust =
+            "--mixed-rust" if options.mixed_rust.is_none() => {
+                options.mixed_rust =
                     Some(serde_json::from_str(value).map_err(|error| format!("invalid mixed Rust source: {error}"))?);
             }
-            "--shared-native" => shared_native = Some(PathBuf::from(value)),
-            "--installed-native" => installed_native.store = Some(PathBuf::from(value)),
-            "--installed-home" => installed_native.home = Some(PathBuf::from(value)),
+            "--shared-native" => options.shared_native = Some(PathBuf::from(value)),
+            "--installed-native" => options.installed_native.store = Some(PathBuf::from(value)),
+            "--installed-home" => options.installed_native.home = Some(PathBuf::from(value)),
             "--installed-extern" => {
-                installed_native.externs.insert(value.clone());
+                options.installed_native.externs.insert(value.clone());
             }
-            "--link-tool" => installed_native.tools.push(PathBuf::from(value)),
-            "--graph-body-records" => graph_body_directory = Some(Path::new(value)),
-            "--graph-body-output" => graph_body_output = Some(PathBuf::from(value)),
+            "--link-tool" => options.installed_native.tools.push(PathBuf::from(value)),
+            "--graph-body-records" => options.graph_body_directory = Some(Path::new(value)),
+            "--graph-body-output" => options.graph_body_output = Some(PathBuf::from(value)),
             "--checked-body-counts" => {
                 if !allow_provider_body_count {
                     return Err("the compilation count companion requires --unit".into());
                 }
-                if compile_body_count_report.is_some() {
+                if options.compile_body_count_report.is_some() {
                     return Err("checked-body count report was supplied more than once".into());
                 }
-                compile_body_count_report = Some(PathBuf::from(value));
+                options.compile_body_count_report = Some(PathBuf::from(value));
             }
-            "--plan-record-report" => plan_record_report = Some(PathBuf::from(value)),
-            "--plan-record-products" => plan_record_products = Some(PathBuf::from(value)),
+            "--plan-record-report" => options.plan_record_report = Some(PathBuf::from(value)),
+            "--plan-record-products" => options.plan_record_products = Some(PathBuf::from(value)),
             "--plan-module-selection-digest" => {
-                if plan_module_selection.is_some() {
+                if options.plan_module_selection.is_some() {
                     return Err("plan module selection digest was supplied more than once".into());
                 }
-                plan_module_selection = Some(canonical_sha256(value)?);
+                options.plan_module_selection = Some(canonical_sha256(value)?);
             }
-            "--toolchain-root" => anchors.toolchain = Some(PathBuf::from(value)),
-            "--bakery-root" => anchors.bakery = Some(PathBuf::from(value)),
+            "--toolchain-root" => options.anchors.toolchain = Some(PathBuf::from(value)),
+            "--bakery-root" => options.anchors.bakery = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown native source option {option}")),
         }
     }
-    if plan_module_selection.is_some() && (plan_record_products.is_none() || plan_record_report.is_none()) {
-        return Err("plan module selection requires both native report and products directories".into());
+    options.admit(unit, externs, checking)
+}
+
+/// Decoded native command options before checking cross-option constraints and opening any graph pages.
+#[derive(Default)]
+struct ParsedNativeOptions<'a> {
+    library: bool,
+    collect_codegraph: bool,
+    inspection: bool,
+    rustc_args: Vec<String>,
+    native_library_reuse: Option<crate::library_native_reuse::Request>,
+    mixed_rust: Option<crate::adapter::MixedRustSource>,
+    shared_native: Option<PathBuf>,
+    installed_native: crate::native_shared::InstalledNative,
+    graph_body_directory: Option<&'a Path>,
+    graph_body_output: Option<PathBuf>,
+    compile_body_count_report: Option<PathBuf>,
+    open_native_callables: bool,
+    caller_activation: Option<crate::rust_caller_demand::Activation>,
+    plan_record_report: Option<PathBuf>,
+    plan_record_products: Option<PathBuf>,
+    plan_module_selection: Option<[u8; 32]>,
+    anchors: NativeAnchors,
+}
+
+impl ParsedNativeOptions<'_> {
+    /// Check relationships before opening the unit's selected graph pages.
+    fn admit(
+        self,
+        unit: &UnitDescription,
+        externs: Vec<(String, PathBuf)>,
+        checking: bool,
+    ) -> Result<Dependencies, String> {
+        let Self {
+            library,
+            collect_codegraph,
+            inspection,
+            rustc_args,
+            native_library_reuse,
+            mixed_rust,
+            shared_native,
+            installed_native,
+            graph_body_directory,
+            graph_body_output,
+            compile_body_count_report,
+            open_native_callables,
+            caller_activation,
+            plan_record_report,
+            plan_record_products,
+            plan_module_selection,
+            anchors,
+        } = self;
+        if plan_module_selection.is_some() && (plan_record_products.is_none() || plan_record_report.is_none()) {
+            return Err("plan module selection requires both native report and products directories".into());
+        }
+        if caller_activation.is_some() && (open_native_callables || !library && unit.kind != UnitKind::Library) {
+            return Err("caller activation requires an Incan library whose native identity is still open".into());
+        }
+        if shared_native.is_some() && (unit.profile != "debug" || unit.kind == UnitKind::Library || library) {
+            return Err("shared native linking requires a debug executable".into());
+        }
+        // Toolchain libraries carry the standard library they were built with; shared carriers would link another copy.
+        if shared_native.is_some() && unit.toolchain_access.links_sysroot() {
+            return Err("shared native linking cannot link the toolchain's own libraries".into());
+        }
+        let (graph_body_records, namespace_pages) = graph_body_inputs(
+            unit,
+            graph_body_directory,
+            anchors.bakery.clone(),
+            graph_body_output.as_deref(),
+            checking || plan_record_products.is_some(),
+        )?;
+        Ok(Dependencies {
+            externs,
+            directories: unit.search.clone(),
+            rust_abi: unit.rust_abi.clone(),
+            library,
+            collect_codegraph,
+            inspection,
+            rustc_args,
+            native_library_reuse,
+            mixed_rust,
+            shared_native,
+            installed_native,
+            graph_body_records,
+            namespace_pages,
+            graph_body_output,
+            compile_body_count_report,
+            open_native_callables,
+            caller_activation,
+            plan_record_report,
+            plan_record_products: plan_record_products.map(|root| PlanRecordProducts {
+                root,
+                selection: plan_module_selection,
+            }),
+            anchors,
+        })
     }
-    if caller_activation.is_some() && (open_native_callables || !library && unit.kind != UnitKind::Library) {
-        return Err("caller activation requires an Incan library whose native identity is still open".into());
-    }
-    if shared_native.is_some() && (unit.profile != "debug" || unit.kind == UnitKind::Library || library) {
-        return Err("shared native linking requires a debug executable".into());
-    }
-    // Toolchain libraries carry the standard library they were built with; shared carriers would link another copy.
-    if shared_native.is_some() && unit.toolchain_access.links_sysroot() {
-        return Err("shared native linking cannot link the toolchain's own libraries".into());
-    }
-    let (graph_body_records, namespace_pages) = graph_body_inputs(
-        unit,
-        graph_body_directory,
-        anchors.bakery.clone(),
-        graph_body_output.as_deref(),
-        checking || plan_record_products.is_some(),
-    )?;
-    Ok(Dependencies {
-        externs,
-        directories: unit.search.clone(),
-        rust_abi: unit.rust_abi.clone(),
-        library,
-        collect_codegraph,
-        inspection,
-        rustc_args,
-        native_library_reuse,
-        mixed_rust,
-        shared_native,
-        installed_native,
-        graph_body_records,
-        namespace_pages,
-        graph_body_output,
-        compile_body_count_report,
-        open_native_callables,
-        caller_activation,
-        plan_record_report,
-        plan_record_products: plan_record_products.map(|root| PlanRecordProducts {
-            root,
-            selection: plan_module_selection,
-        }),
-        anchors,
-    })
 }
 
 /// The 32 bytes of a canonical lowercase SHA-256 spelling.
@@ -851,39 +891,21 @@ fn lower_compilation_plan(
         loaves,
     };
     loop {
-        let prepared = runtime_records.next().and_then(|requirements| {
-            let _prefetch =
-                tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::prepare_recorded_runtime")
-                    .entered();
-            let loaves = Arc::new(program.dependencies.loaves.runtime_prefetch());
-            let batch = prepare_runtime_requirements(program, &loaves, requirements).ok()?;
-            loaves.validate_demands().ok()?;
-            Some((loaves, batch))
-        });
+        let prepared = prefetch_runtime_requirements(program, runtime_records);
         let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::lower_program", modules = program.modules.len()).entered();
         tracing::debug!(target: "incan::invocation", held = %held_modules(&program.modules), "lowering Body IR modules");
         let mut planning =
             plan_lowering_attempt(program, &request, continuation.take(), retry_indices.take(), admissions)?;
         timing.mark("plan_attempt_finished");
-        // Resolve a recorded batch before lowering, but install it only after these ordinary frames demand it.
-        // The checked delta can finish directly with borrowed modules in the very same frame order as a retry.
-        if let (Some((loaves, prepared)), UnitAttempt::NeedsRuntime(_, requirements)) = (prepared, &planning)
-            && runtime_records
-                .next()
-                .is_some_and(|saved| same_requirements(saved, requirements))
-            && let UnitAttempt::NeedsRuntime(preserved, requirements) = planning
-        {
-            program.dependencies.loaves = loaves;
-            planning = runtime_records.complete_matches(
-                program,
-                preserved,
-                requirements,
-                prepared,
-                &completion,
-                admissions,
-            )?;
-            timing.mark("recorded_runtime_plan_finished");
-        }
+        planning = finish_matching_runtime_attempt(
+            program,
+            runtime_records,
+            &completion,
+            admissions,
+            &mut timing,
+            prepared,
+            planning,
+        )?;
         match planning {
             UnitAttempt::NeedsRuntime(preserved, requirements) => {
                 // The attempt's worker contexts and temporaries are freed; return their pages before runtime
@@ -929,6 +951,47 @@ fn lower_compilation_plan(
     report_missing_entrypoint(source)?;
     receipt.deterministic();
     Err(SourceFailure::MissingEntrypoint.into())
+}
+
+/// Prepare one previously recorded runtime batch while leaving the active resolver in the program unchanged.
+fn prefetch_runtime_requirements(
+    program: &CheckedProgram,
+    records: &RuntimePlanRecords,
+) -> Option<(Arc<incan_frontend::loaf_index::LoafIndex>, PreparedRuntimeRequirements)> {
+    records.next().and_then(|requirements| {
+        let _prefetch =
+            tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::prepare_recorded_runtime").entered();
+        let loaves = Arc::new(program.dependencies.loaves.runtime_prefetch());
+        let batch = prepare_runtime_requirements(program, &loaves, requirements).ok()?;
+        loaves.validate_demands().ok()?;
+        Some((loaves, batch))
+    })
+}
+
+/// Resume a recorded batch only when it matches the requirements produced by this attempt.
+fn finish_matching_runtime_attempt(
+    program: &mut CheckedProgram,
+    runtime_records: &mut RuntimePlanRecords,
+    completion: &RuntimeCompletion<'_>,
+    admissions: &mut PlanAdmissions,
+    timing: &mut crate::native_timing::Timing,
+    prepared: Option<(Arc<incan_frontend::loaf_index::LoafIndex>, PreparedRuntimeRequirements)>,
+    mut planning: UnitAttempt,
+) -> Result<UnitAttempt, Box<dyn std::error::Error>> {
+    // Resolve a recorded batch before lowering, but install it only after these ordinary frames demand it.
+    // The checked delta can finish directly with borrowed modules in the very same frame order as a retry.
+    if let (Some((loaves, prepared)), UnitAttempt::NeedsRuntime(_, requirements)) = (prepared, &planning)
+        && runtime_records
+            .next()
+            .is_some_and(|saved| same_requirements(saved, requirements))
+        && let UnitAttempt::NeedsRuntime(preserved, requirements) = planning
+    {
+        program.dependencies.loaves = loaves;
+        planning =
+            runtime_records.complete_matches(program, preserved, requirements, prepared, completion, admissions)?;
+        timing.mark("recorded_runtime_plan_finished");
+    }
+    Ok(planning)
 }
 
 /// The inputs every lowering attempt of one unit shares.

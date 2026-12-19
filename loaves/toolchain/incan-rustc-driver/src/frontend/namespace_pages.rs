@@ -1,6 +1,7 @@
 //! Restore editable namespaces from request-local pages or the pinned store selected by Oven.
 
 use std::collections::HashMap;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -24,6 +25,7 @@ use crate::byte_lengths::recorded_length;
 
 const RETAINED_BODY_BYTES: usize = 128 * 1024 * 1024;
 const RETAINED_NAMESPACES: usize = 512;
+const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProgramScope {
@@ -750,15 +752,9 @@ fn read_references(
     expected_key: impl Fn(&str, &str) -> internal_models_native::records::RecordKey,
 ) -> Result<Option<Vec<NamespaceReference>>, String> {
     let path = directory.join(filename);
-    let metadata = match std::fs::metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot inspect {filename}: {error}")),
+    let Some(bytes) = read_transport_page(&path).map_err(|error| format!("cannot read {filename}: {error}"))? else {
+        return Ok(None);
     };
-    if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
-        return Err(format!("{filename} requires a bounded regular page"));
-    }
-    let bytes = std::fs::read(path).map_err(|error| format!("cannot read {filename}: {error}"))?;
     let mut headers = internal_models::decode_namespace_references(&bytes)?;
     let key = |reference: &NamespaceReference| expected_key(&reference.key.origin, &reference.key.identity);
     if headers.iter().any(|reference| reference.key != key(reference)) {
@@ -779,35 +775,68 @@ fn read_legacy_namespace(
     root: &Path,
     source: &str,
 ) -> Result<Option<GraphNamespaceRecord>, RecordAdapterFault> {
-    const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
     let key = format!("namespace-{}", hex::encode(Sha256::digest(source.as_bytes())));
     let path = root.join(key);
-    let metadata = match std::fs::metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
-                format!("cannot inspect graph namespace page {}: {error}", path.display()),
-            ));
-        }
+    let Some(encoded) = read_transport_page(&path).map_err(|error| {
+        RecordAdapterFault::InvalidField(format!("cannot read graph namespace page {}: {error}", path.display()))
+    })?
+    else {
+        return Ok(None);
     };
-    if !metadata.is_file() || metadata.len() > MAX_PAGE_BYTES {
-        return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
-            "graph namespace page is not a bounded regular file".into(),
-        ));
-    }
-    let _page = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::restore_namespace", module = source, bytes = metadata.len()).entered();
-    let encoded = std::fs::read(&path).map_err(|error| {
-        incan_frontend::checker_records::RecordAdapterFault::InvalidField(format!(
-            "cannot read graph namespace page {}: {error}",
-            path.display()
-        ))
-    })?;
+    let _page = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::restore_namespace", module = source, bytes = encoded.len()).entered();
     let record = internal_models::decode_owned_namespace_view(&encoded).map_err(namespace_codec_error)?;
     admit_namespace(source, record, |body| {
         pages.decode_body_view(body, source, &mut Vec::new())
     })
     .map(|selected| selected.map(|(record, _, _)| record))
+}
+
+/// Read a single regular namespace page. A file that grows during admission still has to fit the transport bound.
+fn read_transport_page(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_PAGE_BYTES {
+        return Err(io::Error::other("namespace transport requires a bounded regular page"));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).map_err(io::Error::other)?);
+    file.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    if recorded_length(bytes.len()) > MAX_PAGE_BYTES {
+        return Err(io::Error::other("namespace transport page exceeds its byte limit"));
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::{MAX_PAGE_BYTES, read_transport_page};
+
+    /// Keep a present page, distinguish a missing path, and refuse an oversized sparse file or directory.
+    #[test]
+    fn reads_only_bounded_regular_namespace_pages() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let page = root.path().join("page");
+        assert!(read_transport_page(&page)?.is_none());
+        std::fs::write(&page, b"namespace")?;
+        assert_eq!(read_transport_page(&page)?.as_deref(), Some(b"namespace".as_slice()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&page)?
+            .set_len(MAX_PAGE_BYTES + 1)?;
+        assert!(read_transport_page(&page).is_err());
+        assert!(read_transport_page(root.path()).is_err());
+        Ok(())
+    }
 }
 
 /// Bind compiler-owned namespace metadata and Body IR to the source whose graph record was opened.

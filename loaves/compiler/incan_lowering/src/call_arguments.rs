@@ -491,6 +491,16 @@ pub fn call_argument_operand(
     if input_access != IncanInputAccess::Inferred {
         return explicit_argument_operand(builder, value, ty, span, input_access);
     }
+    inferred_argument_operand(builder, value, ty, span)
+}
+
+/// Lower the checked inferred boundary after optional packing and explicit input access have been resolved.
+fn inferred_argument_operand(
+    builder: &mut Builder,
+    value: &SourceOperand,
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
     if matches!(value, SourceOperand::Constant(_)) && exclusive_referent(ty).is_some() {
         return mutable_argument(builder, value, ty, span);
     }

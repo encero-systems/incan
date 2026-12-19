@@ -823,7 +823,7 @@ pub fn sync_carriers(unit: &mut UnitNominals, intrinsics: &[EnumDeclaration]) {
 }
 
 /// Retain a fresh product, with the helper frames and generic instance requests its lowering made, naming each model
-/// and enum it uses by declaration; return their current positions.
+/// and enum it uses by declaration. Return their current positions and the exact published bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn retain_named_scalar(
     directory: &str,
@@ -834,10 +834,10 @@ pub fn retain_named_scalar(
     positions: &[(i64, i64)],
     frames: &[Function],
     requests: &[Vec<u8>],
-) -> Result<Vec<NominalReference>, String> {
+) -> Result<(Vec<NominalReference>, Vec<u8>), String> {
     let (references, encoded) = encode_named_scalar(function, runtime, unit, inputs, positions, frames, requests)?;
     crate::scalar_store::publish_record(directory, inputs, &encoded)?;
-    Ok(references)
+    Ok((references, encoded))
 }
 
 /// Encode a function and its named declarations without assuming its selected input directory is writable.

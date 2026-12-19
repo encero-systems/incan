@@ -132,7 +132,21 @@ fn api_modules(value: &mut NamespaceAtom) -> Result<&mut [NamespaceAtom], String
 
 /// Close the published contract model over its checked API, identities, registry, and package-only values.
 fn descriptions(projected_modules: bool) -> Vec<Description> {
-    vec![
+    contract_descriptions()
+        .into_iter()
+        .chain(api_descriptions(projected_modules))
+        .chain(registry_descriptions())
+        .chain(executable_provider_descriptions())
+        .chain(provider_descriptions())
+        .chain(internal_export_descriptions())
+        .chain(registry_value_descriptions())
+        .chain(kind_descriptions())
+        .collect()
+}
+
+/// The published contract, package identity and canonical model vocabulary.
+fn contract_descriptions() -> [Description; 6] {
+    [
         model_description(
             ROOT,
             "library_contract.PublishedContract",
@@ -229,6 +243,12 @@ fn descriptions(projected_modules: bool) -> Vec<Description> {
                 ModelField::new(b"\x45\x44\x7b\x7a\xfb\xd5", "metadata", "map<string,string>"),
             ],
         ),
+    ]
+}
+
+/// The checked API package and its public namespaces.
+fn api_descriptions(projected_modules: bool) -> [Description; 4] {
+    [
         model_description(
             b"\x4f\x29\x50\x09\xd9\x3d\x00",
             "library_contract.CheckedApiMetadataPackage",
@@ -276,6 +296,12 @@ fn descriptions(projected_modules: bool) -> Vec<Description> {
                 ModelField::new(b"\x85\x7d\xc6\xeb\xc7\xd2", "source_path", "list<string>"),
             ],
         ),
+    ]
+}
+
+/// The checked registry package, entries and their source anchors.
+fn registry_descriptions() -> [Description; 9] {
+    [
         model_description(
             b"\xdc\x24\xff\xb5\x49\x01\x00",
             "library_contract.CheckedRegistryMetadataPackage",
@@ -376,6 +402,12 @@ fn descriptions(projected_modules: bool) -> Vec<Description> {
                 ModelField::new(b"\xcd\x42\x40\x4d\x52\xad", "value", "enum@c678d9511ac3"),
             ],
         ),
+    ]
+}
+
+/// The executable representation and compiled provider identity.
+fn executable_provider_descriptions() -> [Description; 3] {
+    [
         model_description(
             b"\x83\xca\x49\xd3\x3f\x9d\x00",
             "library_contract.ExecutableRepresentationExport",
@@ -443,6 +475,12 @@ fn descriptions(projected_modules: bool) -> Vec<Description> {
                 ),
             ],
         ),
+    ]
+}
+
+/// The provider's checked modules, features, dependencies, operations and grants.
+fn provider_descriptions() -> [Description; 6] {
+    [
         model_description(
             b"\xc1\x7f\x79\xd2\xb4\xe0\x00",
             "library_contract.ProviderModuleClaim",
@@ -514,6 +552,12 @@ fn descriptions(projected_modules: bool) -> Vec<Description> {
                 ModelField::new(b"\x5f\x16\x1c\x91\x49\x88", "scope", "map<string,enum@ec0e384f5d41>"),
             ],
         ),
+    ]
+}
+
+/// Checked package-only exports and their declaration-owned defaults.
+fn internal_export_descriptions() -> [Description; 3] {
+    [
         model_description(
             b"\x38\x40\x86\xd7\x9d\xf5\x00",
             "library_contract.PackageInternalExports",
@@ -550,91 +594,101 @@ fn descriptions(projected_modules: bool) -> Vec<Description> {
                 ModelField::new(b"\x47\x00\x15\x3d\x9b\xe6", "presets", "list<u32>"),
             ],
         ),
-        enum_schema(
-            b"\xc6\x78\xd9\x51\x1a\xc3\x00",
-            "library_contract.CheckedRegistryValue",
-            vec![
-                variant_schema(
-                    b"\x0b\x5f\x60\x80\x70\xc6",
-                    "Int",
-                    &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "i64")],
-                ),
-                variant_schema(
-                    b"\x1a\x69\x3c\x00\xc4\x0c",
-                    "Float",
-                    &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "string")],
-                ),
-                variant_schema(
-                    b"\x49\xf4\x11\xf0\xa1\xa7",
-                    "Bool",
-                    &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "boolean")],
-                ),
-                variant_schema(
-                    b"\xb2\xef\x23\x0e\x7f\x4f",
-                    "String",
-                    &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "string")],
-                ),
-                variant_schema(
-                    b"\x4d\x80\x00\x30\x1f\xcc",
-                    "Bytes",
-                    &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "binary")],
-                ),
-                variant_schema(b"\xdc\x93\x7b\x59\x89\x26", "None", &[]),
-                variant_schema(
-                    b"\xba\xad\xdf\x70\xfb\x5d",
-                    "Type",
-                    &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "string")],
-                ),
-                variant_schema(
-                    b"\x45\xaa\xac\xba\x7e\xa1",
-                    "Option",
-                    &[ModelField::new(
-                        b"\xcc\x1d\x0d\xe5\xa7\x73",
-                        "arg0",
-                        "enum@c678d9511ac3",
-                    )],
-                ),
-                variant_schema(
-                    b"\x6f\x20\x2f\x54\xa7\xb2",
-                    "List",
-                    &[ModelField::new(
-                        b"\xcc\x1d\x0d\xe5\xa7\x73",
-                        "arg0",
-                        "list<enum@c678d9511ac3>",
-                    )],
-                ),
-                variant_schema(
-                    b"\x96\x11\xd3\xd8\x00\xfc",
-                    "Dict",
-                    &[ModelField::new(
-                        b"\xcc\x1d\x0d\xe5\xa7\x73",
-                        "arg0",
-                        "list<record@e2d6ee15b31e>",
-                    )],
-                ),
-                variant_schema(
-                    b"\x4f\x04\x11\xeb\xaa\xd2",
-                    "ConstRef",
-                    &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "list<string>")],
-                ),
-                variant_schema(
-                    b"\x2e\x7e\x82\x4e\x59\x50",
-                    "Newtype",
-                    &[
-                        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-                        ModelField::new(b"\xcd\x42\x40\x4d\x52\xad", "value", "enum@c678d9511ac3"),
-                    ],
-                ),
-                variant_schema(
-                    b"\x5e\x2c\x61\x4c\x23\xf0",
-                    "Model",
-                    &[
-                        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-                        ModelField::new(b"\xbf\xe5\xd6\x97\x16\x2d", "fields", "list<record@cb06030c1397>"),
-                    ],
-                ),
-            ],
-        ),
+    ]
+}
+
+/// The stored alternatives for a checked registry value.
+fn registry_value_descriptions() -> [Description; 1] {
+    [enum_schema(
+        b"\xc6\x78\xd9\x51\x1a\xc3\x00",
+        "library_contract.CheckedRegistryValue",
+        vec![
+            variant_schema(
+                b"\x0b\x5f\x60\x80\x70\xc6",
+                "Int",
+                &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "i64")],
+            ),
+            variant_schema(
+                b"\x1a\x69\x3c\x00\xc4\x0c",
+                "Float",
+                &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "string")],
+            ),
+            variant_schema(
+                b"\x49\xf4\x11\xf0\xa1\xa7",
+                "Bool",
+                &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "boolean")],
+            ),
+            variant_schema(
+                b"\xb2\xef\x23\x0e\x7f\x4f",
+                "String",
+                &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "string")],
+            ),
+            variant_schema(
+                b"\x4d\x80\x00\x30\x1f\xcc",
+                "Bytes",
+                &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "binary")],
+            ),
+            variant_schema(b"\xdc\x93\x7b\x59\x89\x26", "None", &[]),
+            variant_schema(
+                b"\xba\xad\xdf\x70\xfb\x5d",
+                "Type",
+                &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "string")],
+            ),
+            variant_schema(
+                b"\x45\xaa\xac\xba\x7e\xa1",
+                "Option",
+                &[ModelField::new(
+                    b"\xcc\x1d\x0d\xe5\xa7\x73",
+                    "arg0",
+                    "enum@c678d9511ac3",
+                )],
+            ),
+            variant_schema(
+                b"\x6f\x20\x2f\x54\xa7\xb2",
+                "List",
+                &[ModelField::new(
+                    b"\xcc\x1d\x0d\xe5\xa7\x73",
+                    "arg0",
+                    "list<enum@c678d9511ac3>",
+                )],
+            ),
+            variant_schema(
+                b"\x96\x11\xd3\xd8\x00\xfc",
+                "Dict",
+                &[ModelField::new(
+                    b"\xcc\x1d\x0d\xe5\xa7\x73",
+                    "arg0",
+                    "list<record@e2d6ee15b31e>",
+                )],
+            ),
+            variant_schema(
+                b"\x4f\x04\x11\xeb\xaa\xd2",
+                "ConstRef",
+                &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "list<string>")],
+            ),
+            variant_schema(
+                b"\x2e\x7e\x82\x4e\x59\x50",
+                "Newtype",
+                &[
+                    ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+                    ModelField::new(b"\xcd\x42\x40\x4d\x52\xad", "value", "enum@c678d9511ac3"),
+                ],
+            ),
+            variant_schema(
+                b"\x5e\x2c\x61\x4c\x23\xf0",
+                "Model",
+                &[
+                    ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+                    ModelField::new(b"\xbf\xe5\xd6\x97\x16\x2d", "fields", "list<record@cb06030c1397>"),
+                ],
+            ),
+        ],
+    )]
+}
+
+/// The registry, provider and runtime vocabulary alternatives.
+fn kind_descriptions() -> [Description; 6] {
+    [
         enum_schema(
             b"\x29\xcd\xdf\x70\x9f\xdc\x00",
             "library_contract.CheckedRegistrySubjectKind",

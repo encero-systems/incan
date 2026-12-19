@@ -21,7 +21,7 @@ use incan_lowering::{
     unit_plan,
 };
 use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, fold_native_frame, source_span};
-use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation, IdentityScope};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
@@ -62,7 +62,7 @@ struct CheckedFixtureReceipt {
     executables: CheckedUnitSpool,
 }
 
-type CheckedScope = Weak<BTreeMap<String, CanonicalSymbolId>>;
+type CheckedScope = Weak<IdentityScope>;
 
 /// Observe only allocations the real checked reader materializes. Weak references leave ownership with the reader.
 #[derive(Debug)]

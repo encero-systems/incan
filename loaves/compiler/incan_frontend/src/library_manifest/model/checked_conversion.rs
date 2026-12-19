@@ -150,7 +150,7 @@ pub(super) fn alias_export_from_checked(package_name: &str, export: &CheckedAlia
 }
 
 /// Convert checked partial metadata into manifest partial export metadata.
-pub(super) fn partial_export_from_checked(export: &CheckedPartialExport) -> PartialExport {
+pub(crate) fn partial_export_from_checked(export: &CheckedPartialExport) -> PartialExport {
     PartialExport {
         name: export.name.clone(),
         target_path: export.target_path.clone(),
@@ -309,7 +309,7 @@ pub(super) fn param_default_call_signature_from_checked(
 }
 
 /// Convert a checked type parameter and its bounds into the serialized manifest shape.
-pub(super) fn type_param_from_checked(type_param: &CheckedTypeParam) -> TypeParamExport {
+pub(crate) fn type_param_from_checked(type_param: &CheckedTypeParam) -> TypeParamExport {
     TypeParamExport {
         name: type_param.name.clone(),
         bounds: type_param.bounds.iter().map(type_bound_from_checked).collect(),
@@ -317,7 +317,7 @@ pub(super) fn type_param_from_checked(type_param: &CheckedTypeParam) -> TypePara
 }
 
 /// Convert checked trait-bound metadata into the serialized manifest shape.
-pub(super) fn type_bound_from_checked(bound: &CheckedTypeBound) -> TypeBoundExport {
+pub(crate) fn type_bound_from_checked(bound: &CheckedTypeBound) -> TypeBoundExport {
     TypeBoundExport {
         name: bound.name.clone(),
         source_name: bound.source_name.clone(),

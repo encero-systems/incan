@@ -6,7 +6,8 @@
 
 use crate::ast::{Declaration, Program, Span};
 use crate::lexer;
-use incan_lang::lang::keywords;
+use crate::parser::INLINE_TEST_MODULE_HEAD;
+use incan_lang::lang::keywords::{self, KeywordId};
 
 /// Whether a byte can continue an identifier.
 fn identifier_byte(byte: u8) -> bool {
@@ -100,44 +101,39 @@ pub fn declaration_binding_span(ast: &Program, source: &str, declaration_span: S
         .declarations
         .iter()
         .find(|declaration| declaration.span == declaration_span)?;
-    let named_spans = identifier_spans(declaration_span, source)
-        .into_iter()
-        .filter(|(name, _)| name == local_name)
-        .map(|(_, span)| span)
-        .collect::<Vec<_>>();
+    let mut tokens = identifier_spans(declaration_span, source).into_iter();
+    let names_binding = |(name, _): &(String, Span)| name == local_name;
     match &declaration.node {
-        Declaration::Import(_) => named_spans.last().copied(),
-        Declaration::Alias(_) | Declaration::Partial(_) => named_spans.first().copied(),
+        Declaration::Import(_) => tokens.rfind(names_binding).map(|(_, span)| span),
+        Declaration::Alias(_) | Declaration::Partial(_) => tokens.find(names_binding).map(|(_, span)| span),
         declaration => {
             let keyword = declaration_binding_keyword(declaration)?;
-            let keyword_end = identifier_spans(declaration_span, source)
-                .into_iter()
-                .find(|(name, _)| name == keyword)
-                .map(|(_, span)| span.end)?;
-            named_spans.into_iter().find(|span| span.start >= keyword_end)
+            tokens.find(|(name, _)| name == keyword)?;
+            tokens.find(names_binding).map(|(_, span)| span)
         }
     }
 }
 
 /// The keyword immediately preceding a named top-level declaration's name, when it has one.
 pub fn declaration_binding_keyword(declaration: &Declaration) -> Option<&'static str> {
-    match declaration {
-        Declaration::Const(_) => Some("const"),
-        Declaration::Static(_) => Some("static"),
-        Declaration::Model(_) => Some("model"),
-        Declaration::Capability(_) => Some("capability"),
-        Declaration::Class(_) => Some("class"),
-        Declaration::Trait(_) => Some("trait"),
-        Declaration::TypeAlias(_) | Declaration::Newtype(_) => Some("type"),
-        Declaration::Enum(_) => Some("enum"),
-        Declaration::Function(_) => Some("def"),
-        Declaration::TestModule(_) => Some("test"),
+    let keyword = match declaration {
+        Declaration::Const(_) => KeywordId::Const,
+        Declaration::Static(_) => KeywordId::Static,
+        Declaration::Model(_) => KeywordId::Model,
+        Declaration::Capability(_) => KeywordId::Capability,
+        Declaration::Class(_) => KeywordId::Class,
+        Declaration::Trait(_) => KeywordId::Trait,
+        Declaration::TypeAlias(_) | Declaration::Newtype(_) => KeywordId::Type,
+        Declaration::Enum(_) => KeywordId::Enum,
+        Declaration::Function(_) => KeywordId::Def,
+        Declaration::TestModule(_) => return Some(INLINE_TEST_MODULE_HEAD),
         Declaration::Import(_)
         | Declaration::Alias(_)
         | Declaration::Partial(_)
         | Declaration::VocabBlock(_)
-        | Declaration::Docstring(_) => None,
-    }
+        | Declaration::Docstring(_) => return None,
+    };
+    Some(keywords::as_str(keyword))
 }
 
 #[cfg(test)]
@@ -175,6 +171,14 @@ mod tests {
         assert_eq!(
             reference_token_span("x.helper(helper)", Span::new(0, 16), "helper"),
             Some(Span::new(2, 8))
+        );
+        let source = "module tests:\n    def example() -> None:\n        pass\n";
+        let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let declaration = program.declarations.first().ok_or("missing test module")?.span;
+        assert_eq!(
+            declaration_binding_span(&program, source, declaration, "tests"),
+            Some(Span::new(7, 12))
         );
         Ok(())
     }

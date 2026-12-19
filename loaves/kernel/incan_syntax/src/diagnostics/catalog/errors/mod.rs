@@ -80,6 +80,7 @@ pub use patterns_and_bounds::{
     pattern_arity_mismatch, pattern_literal_not_matchable, pattern_literal_type_mismatch,
 };
 pub use rust_module::{retired_rust_allow, retired_rust_extern, retired_rust_module};
+pub(crate) use syntax::applies_in_embedded_fragments;
 pub use syntax::{
     BidirectionalControlContext, PubImportForm, RustImportForm, annotated_chained_assignment,
     bidirectional_control_in_source, closure_params_must_be_identifiers, declaration_without_value,

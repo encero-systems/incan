@@ -74,12 +74,12 @@ pub use records::lowering_events::{
     decode_request_module_note, encode_admitted_definitions, encode_evaluated_lowering_refusal, encode_lowering_event,
     encode_lowering_refusal, encode_module_note, encode_native_interface, lowering_refusal_evidence,
     native_interface_filename, open_lowering_event, open_positioned_event, place_admitted_event, placed_admission,
-    projected_definition, read_module_admission, write_module_placement,
+    projected_definition, read_module_admission, take_lowering_event, write_module_placement,
 };
 pub use records::plan_function::{
     CHECKED_MEMBER_INSTANCE, LoweringDemands, PlanFunctionRecord, decode_plan_function_record, encode_entry_record,
     encode_lowering_demand, encode_plan_function_record, open_plan_function_record, plan_function_digest,
-    verify_entry_record,
+    take_plan_function_record, verify_entry_record,
 };
 pub use records::plan_module::{
     ADMITTED_MODULE_NOTE, CompactAdmissionPin, MAX_PLAN_MODULE_SELECTION_BYTES, PARTIAL_MODULE_NOTE,

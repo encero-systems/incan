@@ -139,6 +139,7 @@ fn refresh_runtime_inventory(
         enums: std::mem::take(&mut c.enums),
         functions: std::mem::take(&mut c.functions),
         externals: std::mem::take(&mut c.externals),
+        external_index: Default::default(),
         instances: std::mem::take(&mut c.instances),
         open_exports: Vec::new(),
         open_traits: Vec::new(),

@@ -13,7 +13,8 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin};
 
 use crate::body_index::BodyIndex;
 use crate::classes::function_name;
-use crate::frame_instances::merge_externals;
+use crate::frame_instances::{ExternalBatch, ExternalIndex};
+
 use crate::frame_runtime::{FrameRuntimeCall, MAKE_CODED_VALIDATION_ERROR, VALIDATE_RANGE};
 use crate::function_frames::{frame_parameter_type, frame_parameter_type_for_frame};
 use crate::layout_types::native_source_type;
@@ -585,7 +586,7 @@ mod tests {
 /// The unit's retained inventories that runtime retention reads and extends.
 pub struct RuntimeInventories<'a> {
     pub functions: &'a mut Vec<FunctionSlot>,
-    pub externals: &'a mut Vec<ExternalFunction>,
+    pub(crate) externals: ExternalBatch<'a>,
     pub intrinsics: &'a mut Vec<EnumDeclaration>,
     pub unions: &'a mut Vec<IncanType>,
 }
@@ -615,7 +616,10 @@ pub fn retain_runtime_instances(
 ) -> Result<(), String> {
     let RuntimeInventories {
         functions,
-        externals,
+        externals: ExternalBatch {
+            values: externals,
+            index,
+        },
         intrinsics,
         unions,
     } = inventories;
@@ -655,7 +659,8 @@ pub fn retain_runtime_instances(
         unions,
     };
     let mut linked: Vec<ExternalFunction> = Vec::new();
-    let pending = externals.split_off(external_start);
+    let mut linked_index = ExternalIndex::default();
+    let pending = index.split_off(externals, external_start);
     for external in pending {
         if settled_native(redirects, &external) || redirects.deferred.contains_key(&external.path) {
             externals.push(external);
@@ -680,7 +685,16 @@ pub fn retain_runtime_instances(
             intrinsics: governed.intrinsics,
             unions: governed.unions,
         };
-        if retain_runtime_frame_call(&frame, functions, &mut linked, &external, redirects)? {
+        if retain_runtime_frame_call(
+            &frame,
+            functions,
+            &mut ExternalBatch {
+                values: &mut linked,
+                index: &mut linked_index,
+            },
+            &external,
+            redirects,
+        )? {
             continue;
         }
         settle_native(redirects, &external);
@@ -688,7 +702,7 @@ pub fn retain_runtime_instances(
     }
     // 3. Appended compiled callees remain eligible for the next turn. The checked prefix keeps its order and owner.
     redirects.externals_checked = externals.len();
-    merge_externals(externals, linked)
+    crate::frame_instances::merge_indexed(externals, index, linked)
 }
 
 /// The queues and inventories one governed generic runtime body closes into.
@@ -855,7 +869,7 @@ struct CompiledRuntimeBinding {
 fn retain_runtime_frame_call(
     tables: &RuntimeFrameCall<'_>,
     functions: &mut Vec<FunctionSlot>,
-    externals: &mut Vec<ExternalFunction>,
+    externals: &mut ExternalBatch<'_>,
     external: &ExternalFunction,
     redirects: &mut RuntimeRedirects,
 ) -> Result<bool, String> {
@@ -867,7 +881,7 @@ fn retain_runtime_frame_call(
     }
     retain_runtime_redirect(redirects, external, binding.target, &binding.symbol)?;
     if let Some(compiled) = binding.external {
-        merge_externals(externals, vec![compiled])?;
+        externals.merge(vec![compiled])?;
     }
     Ok(true)
 }
@@ -938,7 +952,7 @@ pub(crate) fn declare_compiled_runtime_frames(
     program: &ProgramContext,
     intrinsics: &[EnumDeclaration],
     unions: &[IncanType],
-    externals: &mut Vec<ExternalFunction>,
+    externals: &mut ExternalBatch<'_>,
 ) -> Result<(RuntimeRedirects, Vec<RuntimeAdapter>), String> {
     let mut redirects = runtime_redirects();
     let mut adapters = Vec::new();
@@ -954,20 +968,20 @@ pub(crate) fn declare_compiled_runtime_frames(
     };
     let mut linked = Vec::new();
     let mut positions = BTreeMap::<String, usize>::new();
-    for external in std::mem::take(externals) {
+    for external in externals.take() {
         if program
             .runtime
             .body_position(module, &program.body_indices, &external.path)?
             .is_some()
         {
-            externals.push(external);
+            externals.values.push(external);
             continue;
         }
         if runtime_redirect(&redirects, &runtime_selection(&external)).is_some() {
             continue;
         }
         let Some(binding) = declare_runtime_frame_call(&tables, &external)? else {
-            externals.push(external);
+            externals.values.push(external);
             continue;
         };
         if let Some(adapter) = binding.adapter {
@@ -984,7 +998,7 @@ pub(crate) fn declare_compiled_runtime_frames(
         retain_runtime_redirect(&mut redirects, &external, binding.target, &binding.symbol)?;
         linked.extend(binding.external);
     }
-    merge_externals(externals, linked)?;
+    externals.merge(linked)?;
     Ok((redirects, adapters))
 }
 

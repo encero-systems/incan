@@ -81,7 +81,10 @@ pub fn lower_instances(
         };
         let runtime = RuntimeInventories {
             functions: &mut inventories.functions,
-            externals: &mut inventories.externals,
+            externals: ExternalBatch {
+                values: &mut inventories.externals,
+                index: &mut inventories.external_index,
+            },
             intrinsics,
             unions: &mut runtime_unions,
         };
@@ -149,7 +152,10 @@ pub fn lower_instances(
             };
             let runtime = RuntimeInventories {
                 functions: &mut inventories.functions,
-                externals: &mut inventories.externals,
+                externals: ExternalBatch {
+                    values: &mut inventories.externals,
+                    index: &mut inventories.external_index,
+                },
                 intrinsics,
                 unions: &mut runtime_unions,
             };
@@ -329,7 +335,7 @@ fn lower_instance_frame(
                 intrinsics,
                 frame.is_generator(program)?,
             )?;
-            merge_externals(&mut inventories.externals, product.runtime)?;
+            inventories.merge_externals(product.runtime)?;
             return Ok(product.requests);
         }
     }
@@ -404,7 +410,7 @@ fn lower_instance_frame(
         intrinsics,
         frame.is_generator(program)?,
     )?;
-    merge_externals(&mut inventories.externals, runtime)?;
+    inventories.merge_externals(runtime)?;
     Ok(pending)
 }
 
@@ -521,20 +527,20 @@ fn retain_generic_decorator_frames(
         let (function, runtime, pending, synthesized) = original.open(demand)?.lower()?;
         retain_instance(&mut inventories.functions, names, function)?;
         append_synthesized(&mut inventories.functions, names, synthesized)?;
-        merge_externals(&mut inventories.externals, runtime)?;
+        inventories.merge_externals(runtime)?;
         merge_instance_requests(instances, pending);
         let (init_function, init_runtime, init_pending, init_synthesized) =
             initializer.map_err(Clone::clone)?.open(demand)?.lower()?;
         let cache = cache?;
         retain_instance(&mut inventories.functions, names, init_function)?;
         append_synthesized(&mut inventories.functions, names, init_synthesized)?;
-        merge_externals(&mut inventories.externals, init_runtime)?;
+        inventories.merge_externals(init_runtime)?;
         merge_instance_requests(instances, init_pending);
         cells.push(cache.cell());
         for role in BindingFrame::ORDER {
             let (frame, runtime) = cache.lower(role, program);
             retain_instance(&mut inventories.functions, names, frame)?;
-            merge_externals(&mut inventories.externals, runtime)?;
+            inventories.merge_externals(runtime)?;
         }
     }
     Ok(())
@@ -578,8 +584,8 @@ fn governed_runtime_module(owners: &[String]) -> bool {
 /// Positions of one plan function list by symbol; each lookup first indexes the rows appended since the last.
 #[derive(Default)]
 pub struct FunctionNames {
-    pub positions: BTreeMap<String, Vec<usize>>,
-    pub indexed: usize,
+    positions: BTreeMap<String, Vec<usize>>,
+    indexed: usize,
 }
 
 /// An empty symbol index over a plan function list; the first lookup indexes every row.
@@ -624,38 +630,50 @@ pub fn append_synthesized(
     Ok(())
 }
 
-/// Retain one exact signature per native path and instantiation; report both checked signatures on conflict.
-pub fn merge_externals(externals: &mut Vec<ExternalFunction>, additions: Vec<ExternalFunction>) -> Result<(), String> {
-    for external in additions {
-        let mut found = false;
-        for retained in externals.iter() {
-            if retained.path == external.path && retained.type_arguments == external.type_arguments {
-                if retained.parameters != external.parameters || retained.return_type != external.return_type {
-                    return Err(conflicting_external_signatures(retained, &external));
-                }
-                found = true;
-            }
-        }
-        if !found {
-            externals.push(external);
-        }
-    }
-    Ok(())
+/// A live append-only declaration list with its request-owned signature index.
+pub(crate) struct ExternalBatch<'a> {
+    pub(crate) values: &'a mut Vec<ExternalFunction>,
+    pub(crate) index: &'a mut ExternalIndex,
 }
 
-/// Positions of each native path's signatures in an externals list that only grows while the index is in use.
+impl ExternalBatch<'_> {
+    /// Retain the additions in order and refuse incompatible declarations for the same instantiation.
+    pub(crate) fn merge(&mut self, additions: Vec<ExternalFunction>) -> Result<(), String> {
+        merge_indexed(self.values, self.index, additions)
+    }
+
+    /// Take the whole ordered roster when it is replaced by a settled one.
+    pub(crate) fn take(&mut self) -> Vec<ExternalFunction> {
+        *self.index = ExternalIndex::default();
+        std::mem::take(self.values)
+    }
+}
+
+/// Positions of each native path's signatures in the settled prefix of an ordered declaration list.
 #[derive(Default)]
 pub struct ExternalIndex {
     pub positions: BTreeMap<String, Vec<usize>>,
     pub indexed: usize,
 }
 
-/// An empty index over an externals list; the first indexed merge indexes every retained signature.
-pub fn external_index() -> ExternalIndex {
-    ExternalIndex::default()
+impl ExternalIndex {
+    /// Release a linkage producer's unsettled suffix and remove only its indexed positions.
+    pub(crate) fn split_off(&mut self, externals: &mut Vec<ExternalFunction>, start: usize) -> Vec<ExternalFunction> {
+        while self.indexed > start {
+            self.indexed -= 1;
+            let path = &externals[self.indexed].path;
+            if let Some(bucket) = self.positions.get_mut(path) {
+                bucket.pop();
+                if bucket.is_empty() {
+                    self.positions.remove(path);
+                }
+            }
+        }
+        externals.split_off(start)
+    }
 }
 
-/// Merge as `merge_externals` does, finding a path's retained signatures by key instead of scanning every entry.
+/// Merge by native path, preserving declaration order and checking all conflicting instantiations.
 pub fn merge_indexed(
     externals: &mut Vec<ExternalFunction>,
     index: &mut ExternalIndex,
@@ -743,5 +761,44 @@ fn entry_error(module: &BodyIrModule, ty: &PlanType) -> bool {
             .get(table_position(*index))
             .is_some_and(|declaration| !library_enum_item(declaration).is_empty()),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use incan_mir_plan_native::{ExternalFunction, PlanType, source_span};
+
+    use super::{ExternalIndex, merge_indexed};
+
+    /// Replacing the unsettled suffix keeps valid prefix order and compares against new signatures.
+    #[test]
+    fn external_index_replaces_an_unsettled_suffix() -> Result<(), String> {
+        let declaration = |path: &str, return_type| ExternalFunction {
+            path: path.into(),
+            type_arguments: Vec::new(),
+            parameters: Vec::new(),
+            return_type,
+            span: source_span("linkage.incn", 1, 1),
+        };
+        let first = declaration("first", PlanType::Int);
+        let old = declaration("unsettled", PlanType::Int);
+        let replacement = declaration("unsettled", PlanType::Bool);
+        let mut externals = Vec::new();
+        let mut index = ExternalIndex::default();
+        merge_indexed(
+            &mut externals,
+            &mut index,
+            vec![first.clone(), old.clone(), old.clone()],
+        )?;
+        assert_eq!(index.split_off(&mut externals, 1), [old]);
+        merge_indexed(&mut externals, &mut index, vec![replacement.clone(), first.clone()])?;
+        assert_eq!(externals, [first.clone(), replacement]);
+        let conflict = declaration("first", PlanType::Bool);
+        let error = merge_indexed(&mut externals, &mut index, vec![conflict])
+            .err()
+            .ok_or("competing signature was accepted")?;
+        assert!(error.contains("conflicting native call signatures for first"));
+        assert_eq!(externals.first(), Some(&first));
+        Ok(())
     }
 }

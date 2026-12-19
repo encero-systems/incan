@@ -12,13 +12,13 @@
 //! descends, and the entry module's logical path is spelled from the frame too, so every module of the batch has one
 //! logical path whichever module imports it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::test_conftest::Conftest;
 use crate::test_entries::{PREFIX, blank, declaration_region};
 use crate::test_groups::GROUP;
-use incan_driver::session::CompilationSession;
 use incan_driver::testing::types::{FixtureInfo, FixtureScope};
 use incan_frontend::ast::Declaration;
 use incan_lang::lang::conventions::NONE_TYPE_NAME;
@@ -28,7 +28,7 @@ pub(crate) const BATCH: &str = "incan_case_batch";
 
 /// A plain session fixture a conftest declares, which every test module below it can share: its conftest, its name
 /// and its written type.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SessionFixture {
     pub(crate) conftest: PathBuf,
     pub(crate) name: String,
@@ -59,10 +59,10 @@ pub(crate) fn project_path<'a>(path: &'a Path, project_root: &Path) -> &'a Path 
 }
 
 /// One module's place in its unit's batch: its position in run order, every module's path, and the batch's frame.
-pub(crate) struct BatchPlace {
+pub(crate) struct BatchPlace<'a> {
     pub(crate) position: usize,
-    pub(crate) files: Vec<PathBuf>,
-    pub(crate) frame: PathBuf,
+    pub(crate) files: &'a [PathBuf],
+    pub(crate) frame: &'a Path,
 }
 
 /// The batch's frame: the deepest directory that holds every module and every conftest on their chains.
@@ -83,7 +83,7 @@ pub(crate) fn frame<'a>(files: &'a [PathBuf], conftests: impl Iterator<Item = &'
     common
 }
 
-impl BatchPlace {
+impl BatchPlace<'_> {
     /// The marker a case of this module carries: its entry, prefixed with the module's position.
     pub(crate) fn marker(&self, entry: &str) -> String {
         format!("f{}.{entry}", self.position)
@@ -93,7 +93,7 @@ impl BatchPlace {
 /// Whether `fixture`, as `chain` offers it to a test module, can be shared by every module of a batch: a plain,
 /// synchronous session fixture without parameters that a conftest declares. Its conftest is the nearest that declares
 /// it, which is the one the module receives it from.
-pub(crate) fn shareable<'a>(fixture: &FixtureInfo, chain: &'a [Conftest]) -> Option<&'a Conftest> {
+pub(crate) fn shareable<'a>(fixture: &FixtureInfo, chain: &'a [Arc<Conftest>]) -> Option<&'a Conftest> {
     if fixture.scope != FixtureScope::Session
         || fixture.has_teardown
         || fixture.is_async
@@ -101,7 +101,7 @@ pub(crate) fn shareable<'a>(fixture: &FixtureInfo, chain: &'a [Conftest]) -> Opt
     {
         return None;
     }
-    chain.iter().find(|conftest| {
+    chain.iter().map(Arc::as_ref).find(|conftest| {
         conftest
             .discovery
             .fixtures
@@ -169,8 +169,7 @@ pub(crate) fn batch_entry(files: &[PathBuf], frame: &Path) -> String {
 /// accessor.
 pub(crate) fn conftest_sources(
     hosted: &[SessionFixture],
-    conftests: &[&Conftest],
-    session: &CompilationSession,
+    conftests: &HashMap<&Path, &Conftest>,
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let mut by_conftest: BTreeMap<&Path, Vec<&SessionFixture>> = BTreeMap::new();
     for fixture in hosted {
@@ -179,14 +178,10 @@ pub(crate) fn conftest_sources(
     let mut sources = Vec::new();
     for (path, fixtures) in by_conftest {
         let declared = conftests
-            .iter()
-            .find(|conftest| conftest.path == path)
+            .get(path)
             .ok_or_else(|| format!("batch conftest {} is not on a module's chain", path.display()))?;
-        let source =
-            std::fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        let program = session
-            .parse_source(path, &source, false)
-            .map_err(|errors| format!("cannot parse {}: {errors:?}", path.display()))?;
+        let source = &declared.authored.text;
+        let program = &declared.authored.program;
         let mut regions = Vec::new();
         for declaration in &program.declarations {
             let Declaration::Function(function) = &declaration.node else {
@@ -198,10 +193,10 @@ pub(crate) fn conftest_sources(
                 .iter()
                 .any(|fixture| fixture.name == function.name && fixture.has_teardown);
             if yields {
-                regions.push(declaration_region(&source, declaration, function));
+                regions.push(declaration_region(source, declaration, function));
             }
         }
-        let mut text = blank(&source, &regions);
+        let mut text = blank(source, &regions);
         for fixture in fixtures {
             let name = &fixture.name;
             let ty = &fixture.ty;

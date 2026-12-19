@@ -309,6 +309,45 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         );
 
         // ---- Lower the body under the closure's own bindings, then restore the enclosing scope's ----
+        let (mut body_stmts, result) =
+            self.lower_deferred_closure_expression(body_expr, expr_span, checked_owner, closure_scope);
+        self.restore_local_bindings(saved_bindings);
+        self.identity_bindings = enclosing_identity_bindings;
+
+        let takes_zip =
+            consumes_zip_environment(&mut captured_operands, &capture_locals, &mut body_stmts, &result, out);
+        let closure_body = bir::ClosureBody {
+            native_storage: self.type_info.rust.closure_storage.get(&expr_span).cloned(),
+            original_callable: None,
+            function_item: false,
+            consumes_environment: consumes_environment || takes_zip,
+            capture_locals,
+            stmts: body_stmts,
+            result,
+        };
+        let ty = self.retain_closure_result_channels(expr_span, &closure_body.result);
+        self.push_assign_temp(
+            bir::Rvalue::Closure {
+                params: closure_params,
+                captured_operands,
+                body: Box::new(closure_body),
+            },
+            ty,
+            scope,
+            hir_span_value,
+            out,
+        )
+    }
+
+    /// Lower the deferred expression under its own checked input proof and keep outer range facts intact.
+    fn lower_deferred_closure_expression(
+        &mut self,
+        body_expr: &ast::Spanned<ast::Expr>,
+        expr_span: ast::Span,
+        checked_owner: Option<&CanonicalSymbolId>,
+        closure_scope: bir::ScopeId,
+    ) -> (Vec<bir::Statement>, bir::Operand) {
+        let hir_span_value = hir_span(expr_span);
         // The closure body is deferred. Its assignments must not update the enclosing body's proof that a local
         // currently has the source-local range aggregate layout; its captured/writeable locals are a distinct
         // invocation frame.
@@ -337,33 +376,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             Ok(_) => self.lower_expr_to_operand(body_expr, closure_scope, &mut body_stmts),
         };
         self.input_body = saved_input_body;
-        self.restore_local_bindings(saved_bindings);
-        self.identity_bindings = enclosing_identity_bindings;
         self.materialized_range_locals = saved_materialized_range_locals;
-
-        let takes_zip =
-            consumes_zip_environment(&mut captured_operands, &capture_locals, &mut body_stmts, &result, out);
-        let closure_body = bir::ClosureBody {
-            native_storage: self.type_info.rust.closure_storage.get(&expr_span).cloned(),
-            original_callable: None,
-            function_item: false,
-            consumes_environment: consumes_environment || takes_zip,
-            capture_locals,
-            stmts: body_stmts,
-            result,
-        };
-        let ty = self.retain_closure_result_channels(expr_span, &closure_body.result);
-        self.push_assign_temp(
-            bir::Rvalue::Closure {
-                params: closure_params,
-                captured_operands,
-                body: Box::new(closure_body),
-            },
-            ty,
-            scope,
-            hir_span_value,
-            out,
-        )
+        (body_stmts, result)
     }
 
     /// Resolve one free name to the enclosing place and checked ownership fact the closure captures.

@@ -2,12 +2,10 @@
 
 use super::{
     ApiCallableMetadata, ApiMethod, ApiProperty, CanonicalIdentityExport, CanonicalSymbolId, CheckedField,
-    CheckedMethod, CheckedProperty, CheckedTypeBound, CheckedTypeParam, FieldDecl, FieldExport, HashMap, HashSet,
-    ImplementationAssociatedTypeExport, ImplementationTraitBoundExport, ImplementationTraitBoundInfo,
-    ImplementationTraitBoundOriginExport, ImplementationTraitBoundOriginInfo, ImplementationTypeParamExport,
-    ImplementationTypeParamInfo, MethodAliasDecl, MethodDecl, ParameterDefaults, ReceiverExport, Span, Spanned,
-    SymbolOrigin, TypeBoundExport, TypeChecker, TypeParamExport, VecDeque, Visibility, anchor, checked_api_ownership,
-    decorators_metadata, function_docstring, param_default_from_checked, parse_docstring, type_ref_from_resolved,
+    CheckedMethod, CheckedProperty, CheckedTypeParam, FieldDecl, FieldExport, HashMap, HashSet, MethodAliasDecl,
+    MethodDecl, ParameterDefaults, ReceiverExport, Span, Spanned, SymbolOrigin, TypeChecker, TypeParamExport, VecDeque,
+    Visibility, anchor, checked_api_ownership, decorators_metadata, function_docstring, param_default_from_checked,
+    parse_docstring, type_ref_from_resolved,
 };
 
 /// Project authored, aliased and compiler-generated checked methods into API metadata without losing callable facts.
@@ -243,56 +241,8 @@ pub(super) fn checked_method_shape_matches(
 pub(super) fn type_params(type_params: &[CheckedTypeParam]) -> Vec<TypeParamExport> {
     type_params
         .iter()
-        .map(|type_param| TypeParamExport {
-            name: type_param.name.clone(),
-            bounds: type_param.bounds.iter().map(type_bound).collect(),
-        })
+        .map(crate::library_manifest::type_param_from_checked)
         .collect()
-}
-
-/// Convert a checked trait bound into the exported API metadata representation.
-pub(super) fn type_bound(bound: &CheckedTypeBound) -> TypeBoundExport {
-    TypeBoundExport {
-        name: bound.name.clone(),
-        source_name: bound.source_name.clone(),
-        module_path: bound.module_path.clone(),
-        type_args: bound.type_args.iter().map(type_ref_from_resolved).collect(),
-        implementation_type_params: bound
-            .implementation_type_params
-            .iter()
-            .map(implementation_type_param)
-            .collect(),
-        inferred: bound.inferred,
-    }
-}
-
-/// Convert one checked implementation parameter into API manifest metadata.
-pub(super) fn implementation_type_param(type_param: &ImplementationTypeParamInfo) -> ImplementationTypeParamExport {
-    ImplementationTypeParamExport {
-        name: type_param.name.clone(),
-        bounds: type_param.bounds.iter().map(implementation_trait_bound).collect(),
-    }
-}
-
-/// Convert one checked implementation requirement into API manifest metadata.
-pub(super) fn implementation_trait_bound(bound: &ImplementationTraitBoundInfo) -> ImplementationTraitBoundExport {
-    ImplementationTraitBoundExport {
-        trait_path: bound.trait_path.clone(),
-        type_args: bound.type_args.iter().map(type_ref_from_resolved).collect(),
-        associated_types: bound
-            .associated_types
-            .iter()
-            .map(|(name, ty)| ImplementationAssociatedTypeExport {
-                name: name.clone(),
-                ty: type_ref_from_resolved(ty),
-            })
-            .collect(),
-        origin: match bound.origin {
-            ImplementationTraitBoundOriginInfo::Standard => ImplementationTraitBoundOriginExport::Standard,
-            ImplementationTraitBoundOriginInfo::RustCapability => ImplementationTraitBoundOriginExport::RustCapability,
-            ImplementationTraitBoundOriginInfo::SourceCallable => ImplementationTraitBoundOriginExport::SourceCallable,
-        },
-    }
 }
 
 /// Convert a checked field into API metadata.

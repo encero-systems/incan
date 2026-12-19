@@ -8,18 +8,21 @@
 //! fully determined by its key, so what it restores is exactly what a fresh read restores; the stores start over
 //! rather than grow past their bounds.
 
+mod full_pages;
+
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use incan_mir_plan_native::{
-    ExternalFunction, FunctionSlot, NominalReference, PlacedRecord, PlanModuleValue, ProductNominal,
-    RestoreApplicability,
+    ExternalFunction, FunctionSlot, NominalReference, PlacedRecord, ProductNominal, RestoreApplicability,
 };
 use sha2::{Digest, Sha256};
 
+use full_pages::FullPages;
+
 use crate::plan_indices::recorded_length;
-use crate::plan_modules::{AdmittedPage, AdmittedProduct, SegmentRange};
+use crate::plan_modules::{AdmittedPage, AdmittedProduct, PublicationPage, SegmentRange};
 use crate::program_entries::modules::PositionedModule;
 use crate::record_positions::placed_record;
 use crate::scalar_store::AdmittedPayload;
@@ -29,12 +32,22 @@ const MAX_PLACEMENTS: usize = 16384;
 /// Distinct module pages one worker keeps.
 const MAX_PAGES: usize = 4096;
 
-static PLACED: Mutex<Option<HashMap<[u8; 32], (PlacedRecord, u64)>>> = Mutex::new(None);
+static PLACED: Mutex<Option<ResidentPlacements>> = Mutex::new(None);
 static PAGES: Mutex<Option<ResidentPages>> = Mutex::new(None);
 /// Module pages with their events, by the digest of their bytes, and the bytes they were read from in all.
-static FULL_PAGES: Mutex<Option<(HashMap<[u8; 32], Arc<PlanModuleValue>>, u64)>> = Mutex::new(None);
+static FULL_PAGES: Mutex<Option<FullPages<PublicationPage>>> = Mutex::new(None);
 /// The bytes of module pages with their events one worker keeps: one program's pages, many times over.
 const MAX_FULL_PAGE_BYTES: u64 = 2 << 30;
+/// Bound admitted directory and reuse metadata by the size of their verified backing.
+const MAX_PAGE_BYTES: u64 = MAX_FULL_PAGE_BYTES;
+/// Bound positioned products by the total encoded product size retained across placements.
+const MAX_PLACED_BYTES: u64 = MAX_FULL_PAGE_BYTES;
+
+#[derive(Default)]
+struct ResidentPlacements {
+    entries: HashMap<[u8; 32], PlacedRecord>,
+    bytes: u64,
+}
 
 /// A verified member before the current unit's carrier fold and runtime redirects.
 // E2-finalized-plan-slot-interop and E2-current-whole-plan-applicability retain the native restore result together.
@@ -82,6 +95,7 @@ pub(crate) type FinalizedSlots = HashMap<([u8; 32], String, i64), Arc<FinalizedM
 #[derive(Default)]
 struct ResidentPages {
     pages: HashMap<[u8; 32], Arc<ResidentPage>>,
+    bytes: u64,
     finalized_bytes: u64,
 }
 
@@ -295,18 +309,16 @@ pub fn resident_page(
     inspect: bool,
     read: impl FnOnce() -> Option<(AdmittedPage, u64)>,
 ) -> Option<Arc<ResidentPage>> {
-    let mut hasher = Sha256::new();
-    hasher.update(recorded_length(module.len()).to_le_bytes());
-    hasher.update(module.as_bytes());
-    hasher.update([u8::from(inspect)]);
-    hasher.update(content);
-    let key: [u8; 32] = hasher.finalize().into();
+    let key = page_key(content, module, inspect);
     if let Ok(guard) = PAGES.lock()
         && let Some(kept) = guard.as_ref().and_then(|pages| pages.pages.get(&key))
     {
         return Some(kept.clone());
     }
     let (page, bytes) = read()?;
+    if bytes > MAX_PAGE_BYTES {
+        return Some(ResidentPage::unkept(page));
+    }
     let page = Arc::new(ResidentPage {
         page,
         bytes,
@@ -319,40 +331,34 @@ pub fn resident_page(
         if let Some(current) = pages.pages.get(&key) {
             return Some(current.clone());
         }
-        if pages.pages.len() >= MAX_PAGES {
-            pages.pages.clear();
-            pages.finalized_bytes = 0;
+        if pages.pages.len() >= MAX_PAGES || pages.bytes.saturating_add(bytes) > MAX_PAGE_BYTES {
+            *pages = ResidentPages::default();
         }
         pages.pages.insert(key, page.clone());
+        pages.bytes += bytes;
     }
     Some(page)
 }
 
-/// The page with its events this worker read and checked for `content`, the SHA-256 digest of its bytes, or the one
-/// `read` makes now with the number of bytes it read. A worker restoring every unchanged module of an edit then reads,
-/// hashes and decodes only the pages whose content changed. A page `read` refuses is not kept, and its refusal is
-/// returned as `read` gave it.
-pub fn resident_full_page<E>(
+/// Bind a page directory and its backing to the exact content and placement selected for its owner.
+pub(crate) fn page_key(content: &[u8; 32], module: &str, inspect: bool) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(recorded_length(module.len()).to_le_bytes());
+    hasher.update(module.as_bytes());
+    hasher.update([u8::from(inspect)]);
+    hasher.update(content);
+    hasher.finalize().into()
+}
+
+/// The page with its events this worker read and checked for `content`, the selected content and placement key, or the
+/// one `read` makes now with the number of bytes it read. A worker restoring every unchanged module of an edit then
+/// reads, hashes and decodes only the pages whose content changed. A page `read` refuses is not kept, and its refusal
+/// is returned as `read` gave it.
+pub(crate) fn resident_full_page<E>(
     content: &[u8; 32],
-    read: impl FnOnce() -> Result<(PlanModuleValue, u64), E>,
-) -> Result<Arc<PlanModuleValue>, E> {
-    if let Ok(guard) = FULL_PAGES.lock()
-        && let Some(kept) = guard.as_ref().and_then(|(pages, _)| pages.get(content))
-    {
-        return Ok(kept.clone());
-    }
-    let (page, bytes) = read()?;
-    let page = Arc::new(page);
-    if let Ok(mut guard) = FULL_PAGES.lock() {
-        let (pages, held) = guard.get_or_insert_with(|| (HashMap::new(), 0));
-        if pages.len() >= MAX_PAGES || *held + bytes > MAX_FULL_PAGE_BYTES {
-            pages.clear();
-            *held = 0;
-        }
-        pages.insert(*content, page.clone());
-        *held += bytes;
-    }
-    Ok(page)
+    read: impl FnOnce() -> Result<(PublicationPage, u64), E>,
+) -> Result<Arc<PublicationPage>, E> {
+    FullPages::read(&FULL_PAGES, *content, read)
 }
 
 /// Place a product's bytes at `positions` in `file` from `line`, or read the placement this worker already made of
@@ -366,17 +372,24 @@ pub(crate) fn resident_placed(
 ) -> Result<(PlacedRecord, bool), String> {
     let key = placement_key(encoded, positions, file, line);
     if let Ok(guard) = PLACED.lock()
-        && let Some((kept, _)) = guard.as_ref().and_then(|placements| placements.get(&key))
+        && let Some(kept) = guard.as_ref().and_then(|placements| placements.entries.get(&key))
     {
         return Ok((kept.clone(), true));
     }
     let placed = placed_record(encoded, positions, file, line)?;
-    if let Ok(mut guard) = PLACED.lock() {
-        let placements = guard.get_or_insert_with(HashMap::new);
-        if placements.len() >= MAX_PLACEMENTS {
-            placements.clear();
+    let bytes = recorded_length(encoded.len());
+    if bytes <= MAX_PLACED_BYTES
+        && let Ok(mut guard) = PLACED.lock()
+    {
+        let placements = guard.get_or_insert_with(ResidentPlacements::default);
+        if let Some(kept) = placements.entries.get(&key) {
+            return Ok((kept.clone(), true));
         }
-        placements.insert(key, (placed.clone(), recorded_length(encoded.len())));
+        if placements.entries.len() >= MAX_PLACEMENTS || placements.bytes.saturating_add(bytes) > MAX_PLACED_BYTES {
+            *placements = ResidentPlacements::default();
+        }
+        placements.entries.insert(key, placed.clone());
+        placements.bytes += bytes;
     }
     Ok((placed, false))
 }
@@ -390,6 +403,7 @@ pub fn release_idle_scratch() {
     if let Ok(mut guard) = PAGES.lock()
         && let Some(pages) = guard.as_mut()
     {
+        let mut bytes = 0;
         pages.pages.retain(|_, page| {
             let Ok(mut outcomes) = page.finalized.lock() else {
                 return false;
@@ -401,13 +415,17 @@ pub fn release_idle_scratch() {
             if let Ok(mut restored) = page.restored.lock() {
                 restored.members = HashMap::new();
             }
+            bytes += page.bytes;
             true
         });
         pages.pages.shrink_to_fit();
-        pages.finalized_bytes = pages.pages.values().map(|page| page.bytes).sum();
+        pages.bytes = bytes;
+        pages.finalized_bytes = bytes;
     }
-    if let Ok(mut guard) = FULL_PAGES.lock() {
-        *guard = None;
+    if let Ok(mut guard) = FULL_PAGES.lock()
+        && let Some(pages) = guard.as_mut()
+    {
+        pages.clear();
     }
 }
 
@@ -418,11 +436,9 @@ pub fn resident_inventory() -> Vec<(&'static str, usize, u64)> {
     if let Ok(guard) = PAGES.lock()
         && let Some(pages) = guard.as_ref()
     {
-        let mut bytes = 0;
         let mut restored_count = 0;
         let mut restored_bytes = 0;
         for page in pages.pages.values() {
-            bytes += page.bytes;
             if let Ok(restored) = page.restored.lock() {
                 restored_count += restored.members.len();
                 restored_bytes += restored
@@ -432,22 +448,19 @@ pub fn resident_inventory() -> Vec<(&'static str, usize, u64)> {
                     .sum::<u64>();
             }
         }
-        inventory.push(("lowering module pages", pages.pages.len(), bytes));
+        inventory.push(("lowering module pages", pages.pages.len(), pages.bytes));
         inventory.push(("lowering restored products", restored_count, restored_bytes));
     }
     if let Ok(guard) = FULL_PAGES.lock()
-        && let Some((pages, held)) = guard.as_ref()
+        && let Some(pages) = guard.as_ref()
     {
-        inventory.push(("lowering module pages with events", pages.len(), *held));
+        let (count, bytes) = pages.inventory();
+        inventory.push(("lowering module pages with events", count, bytes));
     }
     if let Ok(guard) = PLACED.lock()
         && let Some(placements) = guard.as_ref()
     {
-        inventory.push((
-            "lowering placed products",
-            placements.len(),
-            placements.values().map(|(_, bytes)| *bytes).sum(),
-        ));
+        inventory.push(("lowering placed products", placements.entries.len(), placements.bytes));
     }
     inventory
 }

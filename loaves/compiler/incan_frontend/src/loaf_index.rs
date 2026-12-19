@@ -33,7 +33,7 @@ mod retained;
 mod rust_fact_lookup;
 mod rust_facts;
 mod rust_witnesses;
-pub use rust_witnesses::{RustLookupCapture, RustLookupWitness};
+pub use rust_witnesses::{RustLookupCapture, RustLookupError, RustLookupWitness, RustWitnessError};
 
 use lazy_entry::IndexedLoaf;
 pub use lazy_entry::{CHECKED_BODY_ARCHIVE_EXTENSION, EXECUTABLE_REPRESENTATION_EXTENSION};
@@ -68,7 +68,7 @@ pub fn settle_retained_loaves(keep_path_artifacts: bool) {
 /// Publish one private cache record atomically: write `bytes` to a new owner-only file beside `path`, named with this
 /// process and `suffix`, and rename it over `path`. A failed write removes the temporary file; concurrent readers see
 /// either the old record or the complete new one.
-fn publish_private_record(path: &Path, bytes: &[u8], suffix: &str) -> std::io::Result<()> {
+pub(crate) fn publish_private_record(path: &Path, bytes: &[u8], suffix: &str) -> std::io::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -91,7 +91,7 @@ fn publish_private_record(path: &Path, bytes: &[u8], suffix: &str) -> std::io::R
 
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
-use crate::library_manifest::executable_ranges::{HEAD, RANGE, RangeHead, RangeRecord};
+use crate::library_manifest::executable_ranges::{RangeHead, RangeRecord};
 use crate::library_manifest::executable_surface::ExecutableSurface;
 use crate::library_manifest::{ExportIdentity, LibraryManifest};
 
@@ -226,6 +226,8 @@ pub enum LoafIndexError {
 #[derive(Debug, Clone, Default)]
 pub struct LoafIndex {
     entries: BTreeMap<String, IndexedLoaf>,
+    /// Catalog keys by declaring package, shared by clones of the same immutable inventory.
+    package_keys: Arc<OnceLock<BTreeMap<String, Vec<String>>>>,
     /// Indexed providers whose own native archive the unit selected.
     native_links: BTreeSet<String>,
     /// The ABI caches of the Rust crates the compilation links: the toolchain's standard crates and each compiled
@@ -291,6 +293,7 @@ impl LoafIndex {
         }
         Ok(Self {
             entries: indexed,
+            package_keys: Arc::default(),
             native_links: BTreeSet::new(),
             rust_abi_caches: Vec::new(),
             declared_rust_crates: BTreeSet::new(),
@@ -345,9 +348,10 @@ impl LoafIndex {
                 }
             }
             for (profile, (dir, names)) in profiles {
-                for (name, flags) in compiler_record_set::admit_capabilities(dir, &names)? {
-                    contributors.insert((profile.to_owned(), name), flags);
-                }
+                contributors.insert(
+                    profile.to_owned(),
+                    compiler_record_set::admit_capabilities(dir, &names)?,
+                );
             }
         }
         let mut index = Self::default();
@@ -365,7 +369,8 @@ impl LoafIndex {
                 .then(|| {
                     dir.file_name()
                         .and_then(|v| v.to_str())
-                        .and_then(|profile| contributors.get(&(profile.to_owned(), name.clone())).copied())
+                        .and_then(|profile| contributors.get(profile))
+                        .and_then(|flags| flags.get(&name).copied())
                 })
                 .flatten();
             let entry = match flags {
@@ -416,14 +421,13 @@ impl LoafIndex {
     pub(crate) fn executable_surface_artifact(
         &self,
         key: &str,
-    ) -> Result<Option<(Arc<ExecutableSurface>, PathBuf, Option<RangeHead>)>, LoafIndexError> {
+    ) -> Result<Option<(Arc<ExecutableSurface>, PathBuf, Option<Arc<RangeHead>>)>, LoafIndexError> {
         let Some(indexed) = self.entries.get(key) else {
             return Ok(None);
         };
         let identity = &indexed.summary()?.identity;
         if compiler_record_set::configured()
-            && let Some(head) =
-                compiler_record_set::range_value::<RangeHead>(&indexed.dir, &identity.name, HEAD, &identity.name)?
+            && let Some(head) = compiler_record_set::range_head(&indexed.dir, &identity.name)?
         {
             if head.package != identity.name
                 || head.version != identity.version
@@ -455,14 +459,13 @@ impl LoafIndex {
         &self,
         key: &str,
         identity: &CanonicalSymbolId,
-    ) -> Result<Option<RangeRecord>, LoafIndexError> {
+    ) -> Result<Option<Arc<RangeRecord>>, LoafIndexError> {
         let Some(indexed) = self.entries.get(key) else {
             return Ok(None);
         };
-        compiler_record_set::range_value(
+        compiler_record_set::range_record(
             &indexed.dir,
             &indexed.name,
-            RANGE,
             &incan_semantics_core::encode_checked_declaration_identity(identity),
         )
     }
@@ -858,6 +861,40 @@ impl LoafIndex {
         self.entry(&entry.key)
     }
 
+    /// Look up the catalog candidates that name a package, in the same order as the admitted catalog.
+    fn entries_for_package(&self, library: &str) -> impl Iterator<Item = &IndexedLoaf> {
+        let keys = self.package_keys.get_or_init(|| {
+            let mut keys = BTreeMap::<String, Vec<String>>::new();
+            for (key, entry) in &self.entries {
+                keys.entry(entry.name.clone()).or_default().push(key.clone());
+            }
+            keys
+        });
+        keys.get(library)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| self.entries.get(key))
+    }
+
+    /// One package generation can supply a declaration. Multiple import keys for that same admitted generation
+    /// retain their first catalog key; distinct generations that supply the same query are ambiguous.
+    fn select_package_fact<'a, T>(&'a self, library: &str, fact: impl Fn(&'a LoafEntry) -> Option<T>) -> Option<T> {
+        let mut candidates = self.entries_for_package(library);
+        let (owner, selected) = candidates.find_map(|candidate| {
+            let entry = candidate.demand().ok()?;
+            fact(entry).map(|selected| (&entry.artifact.identity, selected))
+        })?;
+        for candidate in candidates {
+            if candidate.summary().is_ok_and(|summary| &summary.identity == owner) {
+                continue;
+            }
+            if candidate.demand().ok().and_then(&fact).is_some() {
+                return None;
+            }
+        }
+        Some(selected)
+    }
+
     /// The Loaf that declares `canonical` (a package identity) among its public exports.
     ///
     /// Every Loaf a compilation reaches is indexed, transitive ones included, so the declaring Loaf is found by the
@@ -866,21 +903,15 @@ impl LoafIndex {
         let SymbolOrigin::Package { library, .. } = &canonical.origin else {
             return None;
         };
-        let entry = self
-            .entries
-            .values()
-            .filter(|entry| &entry.name == library)
-            .filter_map(|entry| entry.demand().ok())
-            .find(|entry| {
-                &entry.artifact.manifest.name == library
-                    && entry
-                        .artifact
-                        .manifest
-                        .contract_metadata
-                        .identity_graph
-                        .publishes(canonical)
-            })?;
-        Some(entry)
+        self.select_package_fact(library, |entry| {
+            entry
+                .artifact
+                .manifest
+                .contract_metadata
+                .identity_graph
+                .publishes(canonical)
+                .then_some(entry)
+        })
     }
 
     /// Find the exact published witness of a callable result or member field.
@@ -891,20 +922,15 @@ impl LoafIndex {
         let SymbolOrigin::Package { library, .. } = &canonical.origin else {
             return None;
         };
-        self.entries
-            .values()
-            .filter(|entry| &entry.name == library)
-            .filter_map(|entry| entry.demand().ok())
-            .filter(|entry| &entry.artifact.manifest.name == library)
-            .find_map(|entry| {
-                entry
-                    .artifact
-                    .manifest
-                    .contract_metadata
-                    .stored_callable_witnesses
-                    .iter()
-                    .find(|witness| witness.slot.represents(canonical))
-            })
+        self.select_package_fact(library, |entry| {
+            entry
+                .artifact
+                .manifest
+                .contract_metadata
+                .stored_callable_witnesses
+                .iter()
+                .find(|witness| witness.slot.represents(canonical))
+        })
     }
 
     /// The public nominal export of `canonical` in its declaring Loaf: its shortest public path.
@@ -927,20 +953,16 @@ impl LoafIndex {
         let SymbolOrigin::Package { library, .. } = &capability.origin else {
             return None;
         };
-        self.entries
-            .values()
-            .filter(|entry| &entry.name == library)
-            .filter_map(|entry| entry.demand().ok())
-            .find_map(|entry| {
-                entry
-                    .artifact
-                    .manifest
-                    .contract_metadata
-                    .provider
-                    .capability_declarations
-                    .iter()
-                    .find(|declaration| &declaration.identity == capability)
-            })
+        self.select_package_fact(library, |entry| {
+            entry
+                .artifact
+                .manifest
+                .contract_metadata
+                .provider
+                .capability_declarations
+                .iter()
+                .find(|declaration| &declaration.identity == capability)
+        })
     }
 
     /// The manifest of the Loaf indexed as `key`.

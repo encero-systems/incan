@@ -1,6 +1,6 @@
 //! Bounds and independently authenticates exact signature cells in a packed standard-Loaf publication.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -117,8 +117,44 @@ pub(super) fn encode(extents: &[Extent]) -> Result<Vec<u8>, String> {
 /// The directory authenticates this exact table. The mapped data is opened only on first signature selection.
 pub(super) struct MappedExtents {
     path: PathBuf,
-    extents: Vec<Extent>,
+    extents: Vec<SelectedExtent>,
     mapping: OnceCell<MappedView>,
+}
+
+/// One directory extent whose successful digest check is scoped to the owning immutable mapping.
+struct SelectedExtent {
+    address: Extent,
+    verified: Cell<bool>,
+}
+
+impl SelectedExtent {
+    /// Begin with the admitted address and defer reading its bytes until selection.
+    fn new(address: Extent) -> Self {
+        Self {
+            address,
+            verified: Cell::new(false),
+        }
+    }
+
+    /// Borrow the exact admitted bounds, authenticating the bytes on their first successful selection.
+    fn bytes<'a>(&self, mapping: &'a MappedView) -> Result<&'a [u8], String> {
+        let Extent { start, length, digest } = self.address;
+        let start = usize::try_from(start).map_err(|error| error.to_string())?;
+        let length = usize::try_from(length).map_err(|error| error.to_string())?;
+        let end = start.checked_add(length).ok_or("shared signature extent overflow")?;
+        let selected = mapping
+            .0
+            .as_bytes()
+            .get(start..end)
+            .ok_or("shared signature extent exceeds its publication")?;
+        if !self.verified.get() {
+            if <[u8; 32]>::from(Sha256::digest(selected)) != digest {
+                return Err("selected shared signature extent differs from its digest".into());
+            }
+            self.verified.set(true);
+        }
+        Ok(selected)
+    }
 }
 
 impl MappedExtents {
@@ -141,14 +177,14 @@ impl MappedExtents {
                 return Err("shared signature extent exceeds its byte limit".into());
             }
             let digest = digest.try_into().map_err(|_| "invalid shared signature digest width")?;
-            extents.push(Extent { start, length, digest });
+            extents.push(SelectedExtent::new(Extent { start, length, digest }));
             Ok(())
         })?;
         let mut bounds = BTreeSet::new();
         if extents.is_empty()
             || extents
                 .iter()
-                .any(|extent| !bounds.insert((extent.start, extent.length)))
+                .any(|extent| !bounds.insert((extent.address.start, extent.address.length)))
         {
             return Err("missing or repeated shared signature extent".into());
         }
@@ -187,17 +223,43 @@ impl SignatureSelection for MappedExtents {
             let _ = self.mapping.set(self.open_mapping()?);
         }
         let mapping = self.mapping.get().ok_or("missing selected signature publication")?;
-        let start = usize::try_from(extent.start).map_err(|error| error.to_string())?;
-        let end = usize::try_from(extent.start + extent.length).map_err(|error| error.to_string())?;
-        let selected = mapping
-            .0
-            .as_bytes()
-            .get(start..end)
-            .ok_or("shared signature extent exceeds its publication")?;
-        if <[u8; 32]>::from(Sha256::digest(selected)) != extent.digest {
-            return Err("selected shared signature extent differs from its digest".into());
-        }
-        Ok(selected)
+        extent.bytes(mapping)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Extent, MappedExtents, SelectedExtent, SignatureSelection, complete_view};
+    use sha2::{Digest, Sha256};
+
+    /// Successful selection stays with its immutable mapping. A different extent needs its own proof.
+    #[test]
+    fn selected_extent_reuses_success_and_keeps_refusals_unverified() -> Result<(), String> {
+        let owner = internal_models_bindings::mapped_bytes(&b"goodbad"[..].to_vec())?;
+        let mapping = complete_view(&owner).ok_or("missing test view")?;
+        let set = MappedExtents {
+            path: std::path::PathBuf::new(),
+            extents: vec![
+                SelectedExtent::new(Extent {
+                    start: 0,
+                    length: 4,
+                    digest: Sha256::digest(b"good").into(),
+                }),
+                SelectedExtent::new(Extent {
+                    start: 4,
+                    length: 3,
+                    digest: Sha256::digest(b"old").into(),
+                }),
+            ],
+            mapping: std::cell::OnceCell::from(mapping),
+        };
+        assert!(!set.extents[0].verified.get());
+        assert_eq!(set.select(0)?, b"good");
+        assert!(set.extents[0].verified.get());
+        assert_eq!(set.select(0)?, b"good");
+        assert!(set.select(1).is_err());
+        assert!(!set.extents[1].verified.get());
+        Ok(())
     }
 }
 

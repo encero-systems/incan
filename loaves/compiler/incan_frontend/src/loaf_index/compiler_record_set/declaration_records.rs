@@ -52,7 +52,7 @@ pub(in crate::loaf_index) fn read_scoped(
     if rows.len() != 1 || entry.key != key {
         return Err(fail("ambiguous or invalid scoped declaration".into()));
     }
-    let Some(summary) = read_summary(set, dir, name)? else {
+    let Some(summary) = read_summary(&set, dir, name)? else {
         return Err(fail("scoped declaration has no library metadata".into()));
     };
     if entry.revision != entry.value {
@@ -76,7 +76,7 @@ pub(in crate::loaf_index) fn read_declaration(
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    read_declaration_in(set, dir, name, family, declaration)
+    read_declaration_in(&set, dir, name, family, declaration)
 }
 
 /// Read the `family` records of the declaration named `declaration` in the Loaf group `name` of `set`, with the

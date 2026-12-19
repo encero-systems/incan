@@ -1,9 +1,11 @@
 //! Session test collection and the outcome policy passed to Oven beside a native test executable.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::test_batch::{BatchPlace, SessionFixture};
-use crate::test_conftest::Conftest;
+use crate::test_conftest::{Conftest, ConftestCensus};
 use incan_driver::session::CompilationSession;
 use incan_driver::testing::discovery::{CollectionEvalContext, discover_tests_and_fixtures_with_context};
 use incan_driver::testing::types::TestMarker;
@@ -71,20 +73,26 @@ pub(crate) fn collect(unit: &UnitDescription, session: &CompilationSession) -> R
         })
         .collect::<Result<Vec<PathBuf>, String>>()?;
     let batched = files.len() > 1;
+    let mut census = ConftestCensus::default();
     let chains = files
         .iter()
-        .map(|file| Conftest::chain(file, &context, session))
-        .collect::<Result<Vec<Vec<Conftest>>, String>>()?;
-    let frame = batched.then(|| {
-        let conftests = chains.iter().flatten().map(|conftest| conftest.path.as_path());
-        crate::test_batch::frame(&files, conftests)
-    });
-    let mut hosted: Vec<SessionFixture> = Vec::new();
+        .map(|file| census.chain(file, &context, session))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut indexed = HashMap::new();
+    if batched {
+        for conftest in chains.iter().flatten() {
+            indexed
+                .entry(conftest.path.as_path())
+                .or_insert_with(|| conftest.as_ref());
+        }
+    }
+    let frame = batched.then(|| crate::test_batch::frame(&files, indexed.keys().copied()));
+    let mut hosted = HashMap::<SessionFixture, usize>::new();
     for (position, (file, conftests)) in files.iter().zip(&chains).enumerate() {
-        let place = frame.as_ref().map(|frame| BatchPlace {
+        let place = frame.as_deref().map(|frame| BatchPlace {
             position,
-            files: files.clone(),
-            frame: frame.clone(),
+            files: &files,
+            frame,
         });
         let module = collect_module(file, conftests, place, &context, session)?;
         if batched && module.source.is_none() {
@@ -95,16 +103,17 @@ pub(crate) fn collect(unit: &UnitDescription, session: &CompilationSession) -> R
             .sources
             .extend(module.source.map(|text| (file.clone(), text)));
         for fixture in module.sessions {
-            if !hosted.contains(&fixture) {
-                hosted.push(fixture);
-            }
+            let position = hosted.len();
+            hosted.entry(fixture).or_insert(position);
         }
     }
     if batched {
-        let conftests: Vec<&Conftest> = chains.iter().flatten().collect();
+        let mut ordered: Vec<_> = hosted.into_iter().collect();
+        ordered.sort_unstable_by_key(|(_, position)| *position);
+        let hosted: Vec<_> = ordered.into_iter().map(|(fixture, _)| fixture).collect();
         unit_collected
             .sources
-            .extend(crate::test_batch::conftest_sources(&hosted, &conftests, session)?);
+            .extend(crate::test_batch::conftest_sources(&hosted, &indexed)?);
     }
     Ok(unit_collected)
 }
@@ -119,8 +128,8 @@ struct CollectedModule {
 /// Collect one test module of a unit with its conftest chain; in a batch its cases name the module.
 fn collect_module(
     file: &Path,
-    conftests: &[Conftest],
-    place: Option<BatchPlace>,
+    conftests: &[Arc<Conftest>],
+    place: Option<BatchPlace<'_>>,
     context: &CollectionEvalContext,
     session: &CompilationSession,
 ) -> Result<CollectedModule, String> {

@@ -198,12 +198,32 @@ pub struct Parser<'a> {
     pending_dedent_blank_lines: u8,
 }
 
-/// Whether `inner` lies entirely within `outer` (RFC 081, `#1023` tolerant-lex-error reconciliation).
-///
-/// Used to decide whether a tolerant-lexer error falls inside a successfully-claimed embedded fragment. Byte
-/// ranges are compared, not source positions, so this is exact regardless of line/column rendering.
-fn span_contains(outer: Span, inner: Span) -> bool {
-    inner.start >= outer.start && inner.end <= outer.end
+/// Claimed fragment starts with the maximum end seen at or before each start.
+struct ClaimedFragments(Vec<Span>);
+
+impl ClaimedFragments {
+    /// Reuse the parser's span storage after tentative claims have been resolved.
+    fn new(mut spans: Vec<Span>) -> Self {
+        spans.sort_unstable_by_key(|span| span.start);
+        let mut end = 0;
+        for span in &mut spans {
+            end = end.max(span.end);
+            span.end = end;
+        }
+        Self(spans)
+    }
+
+    /// A single original fragment must cover the entire diagnostic.
+    fn contains(&self, span: Span) -> bool {
+        let count = self.0.partition_point(|claim| claim.start <= span.start);
+        count > 0 && self.0[count - 1].end >= span.end
+    }
+
+    /// Trivia is owned by a fragment if their half-open ranges intersect.
+    fn overlaps(&self, span: Span) -> bool {
+        let count = self.0.partition_point(|claim| claim.start < span.end);
+        count > 0 && self.0[count - 1].end > span.start
+    }
 }
 
 /// Compares a path segment to an expected spelling for parser path-context checks.
@@ -382,18 +402,14 @@ impl<'a> Parser<'a> {
             self.skip_dedents();
         }
 
-        self.retain_unclaimed_lex_errors();
+        let claims = ClaimedFragments::new(std::mem::take(&mut self.claimed_embedded_fragment_spans));
+        self.retain_unclaimed_lex_errors(&claims);
 
         if self.errors.is_empty() {
             if let Some(trivia) = trivia
-                && !self.claimed_embedded_fragment_spans.is_empty()
+                && !claims.0.is_empty()
             {
-                trivia.retain(|span| {
-                    !self
-                        .claimed_embedded_fragment_spans
-                        .iter()
-                        .any(|fragment| span.start < fragment.end && fragment.start < span.end)
-                });
+                trivia.retain(|span| !claims.overlaps(*span));
             }
             Ok(Program {
                 declarations,
@@ -428,13 +444,10 @@ impl<'a> Parser<'a> {
     ///
     /// A claimed fragment was re-tokenized by its own submode grammar, so ordinary lexer errors within its span are
     /// expected noise. Errors elsewhere must reach the user exactly as if the strict lexer had emitted them.
-    fn retain_unclaimed_lex_errors(&mut self) {
+    fn retain_unclaimed_lex_errors(&mut self, claims: &ClaimedFragments) {
         for lex_error in self.pending_lex_errors.drain(..) {
-            let is_expected_fragment_noise = lex_error.stable_code() != Some("INCAN-P0101")
-                && self
-                    .claimed_embedded_fragment_spans
-                    .iter()
-                    .any(|fragment_span| span_contains(*fragment_span, lex_error.span));
+            let is_expected_fragment_noise =
+                !errors::applies_in_embedded_fragments(&lex_error) && claims.contains(lex_error.span);
             if !is_expected_fragment_noise {
                 self.errors.push(lex_error);
             }
@@ -613,10 +626,17 @@ impl<'a> Parser<'a> {
                     }
                     _ => surface.activation == registration.activation,
                 })
-                .flat_map(|surface| &surface.declarations)
-                .collect::<Vec<_>>();
+                .flat_map(|surface| &surface.declarations);
+            let mut owners = std::collections::HashMap::new();
             let mut owned_keywords = std::collections::HashSet::new();
-            for declaration in &declarations {
+            for declaration in declarations {
+                owners
+                    .entry((
+                        declaration.keyword.as_str(),
+                        declaration.compound_tokens.as_slice(),
+                        &declaration.placement,
+                    ))
+                    .or_insert(declaration);
                 collect_owned_vocab_keywords(declaration, &mut owned_keywords);
             }
 
@@ -626,11 +646,13 @@ impl<'a> Parser<'a> {
                 {
                     self.active_soft_keywords.insert(id);
                 }
-                let declaration = declarations.iter().copied().find(|declaration| {
-                    declaration.keyword == keyword.name
-                        && declaration.compound_tokens == keyword.compound_tokens
-                        && declaration.placement == keyword.placement
-                });
+                let declaration = owners
+                    .get(&(
+                        keyword.name.as_str(),
+                        keyword.compound_tokens.as_slice(),
+                        &keyword.placement,
+                    ))
+                    .copied();
                 if declaration.is_none() && owned_keywords.contains(keyword) {
                     continue;
                 }

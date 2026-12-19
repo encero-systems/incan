@@ -42,42 +42,14 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
         return Err("standard caller projection needs the installed native selection and receipt".into());
     };
     let inputs: NativeInputs = serde_json::from_slice(&std::fs::read(path)?)?;
-    let mut candidates = BTreeMap::new();
-    let mut compilers = BTreeSet::new();
-    let mut capabilities = BTreeMap::new();
-    let mut operations = BTreeMap::new();
-    let mut functions = BTreeMap::new();
-    let mut defaults = BTreeMap::new();
-    for path in &inputs.manifests {
-        let manifest = LibraryManifest::read_from_path(path)?;
-        collect_exports(&manifest, &mut candidates)?;
-        collect_functions(&manifest, &mut functions);
-        compilers.insert(manifest.incan_version);
-        defaults.extend(manifest.contract_metadata.caller_default_docs);
-        for definition in manifest.contract_metadata.provider.capability_declarations {
-            capabilities.insert(definition.identity.clone(), definition);
-        }
-        for operation in manifest.contract_metadata.provider.operation_descriptors {
-            operations.insert(operation.operation.clone(), operation);
-        }
-    }
-    let [compiler]: [String; 1] = compilers
-        .into_iter()
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| "standard caller requires one compiler version across its selected packages")?;
-    let bound = inputs
-        .externs
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .chain(["std", "core", "alloc"])
-        .collect::<BTreeSet<_>>();
-    candidates.retain(|_, export| {
-        export
-            .native
-            .split_once("::")
-            .is_some_and(|(root, _)| bound.contains(root))
-    });
+    let StandardManifests {
+        candidates,
+        functions,
+        capabilities,
+        operations,
+        defaults,
+        compiler,
+    } = StandardManifests::open(&inputs)?;
     let paths = candidates
         .values()
         .map(|export| export.native.clone())
@@ -175,6 +147,66 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
         })
     );
     Ok(())
+}
+
+/// All checked source and provider facts selected from the standard ring's manifests.
+struct StandardManifests {
+    candidates: BTreeMap<Vec<String>, Export>,
+    functions: BTreeMap<FunctionKey, Option<FunctionFacts>>,
+    capabilities: BTreeMap<CanonicalSymbolId, CapabilityGrantDeclaration>,
+    operations: BTreeMap<CanonicalSymbolId, ProviderOperationMetadata>,
+    defaults: BTreeMap<String, Vec<String>>,
+    compiler: String,
+}
+
+impl StandardManifests {
+    /// Admit each manifest once and require a common compiler before describing its native items.
+    fn open(inputs: &NativeInputs) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut candidates = BTreeMap::new();
+        let mut compilers = BTreeSet::new();
+        let mut capabilities = BTreeMap::new();
+        let mut operations = BTreeMap::new();
+        let mut functions = BTreeMap::new();
+        let mut defaults = BTreeMap::new();
+        for path in &inputs.manifests {
+            let manifest = LibraryManifest::read_from_path(path)?;
+            collect_exports(&manifest, &mut candidates)?;
+            collect_functions(&manifest, &mut functions);
+            compilers.insert(manifest.incan_version);
+            defaults.extend(manifest.contract_metadata.caller_default_docs);
+            for definition in manifest.contract_metadata.provider.capability_declarations {
+                capabilities.insert(definition.identity.clone(), definition);
+            }
+            for operation in manifest.contract_metadata.provider.operation_descriptors {
+                operations.insert(operation.operation.clone(), operation);
+            }
+        }
+        let [compiler]: [String; 1] = compilers
+            .into_iter()
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| "standard caller requires one compiler version across its selected packages")?;
+        let bound = inputs
+            .externs
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .chain(["std", "core", "alloc"])
+            .collect::<BTreeSet<_>>();
+        candidates.retain(|_, export| {
+            export
+                .native
+                .split_once("::")
+                .is_some_and(|(root, _)| bound.contains(root))
+        });
+        Ok(Self {
+            candidates,
+            functions,
+            capabilities,
+            operations,
+            defaults,
+            compiler,
+        })
+    }
 }
 
 impl Export {

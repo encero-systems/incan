@@ -41,7 +41,7 @@ pub(super) fn visit_block<'a>(
     visit: &mut DeclarationVisit<'a, '_>,
     mut reached: Option<&mut ReachedSites<'a, '_>>,
 ) -> bool {
-    use incan_semantics_core::body_ir::{AssertionKind, HelperOp, Rvalue, StatementKind, TryErrorRouting};
+    use incan_semantics_core::body_ir::{Rvalue, StatementKind};
 
     for (position, statement) in statements.iter().enumerate() {
         let scoped_evaluator = reached
@@ -77,53 +77,29 @@ pub(super) fn visit_block<'a>(
                     return false;
                 }
             }
-            StatementKind::UnsafeRegion { acknowledgment, body } => {
-                let Ok(owner) = crate::classes::body_module_identity(frame) else {
-                    return false;
-                };
-                if Some(body.scope) != scope
-                    || !acknowledgment.matches_region(&owner, &statement.span, body.scope)
-                    || !visit_branch(
-                        frame,
-                        body,
-                        true,
-                        loop_exit,
-                        visit,
-                        reached.as_deref_mut(),
-                        ClosureBranch {
-                            statement: position,
-                            region: ClosureRegion::Block,
-                        },
-                    )
-                {
+            StatementKind::UnsafeRegion { .. } => {
+                if !visit_unsafe_region(
+                    frame,
+                    statement,
+                    position,
+                    scope,
+                    loop_exit,
+                    visit,
+                    reached.as_deref_mut(),
+                ) {
                     return false;
                 }
             }
             StatementKind::Loop { body } => {
-                visit(
-                    statement,
-                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
-                );
-                if let Some(sites) = reached.as_deref_mut() {
-                    sites.text_loops.push((body.scope.0 as usize, statement.span.start));
-                }
-                let mut exits = false;
-                visit_branch(
+                if !visit_loop(
                     frame,
+                    statement,
                     body,
+                    position,
                     inside_unsafe,
-                    &mut exits,
                     visit,
                     reached.as_deref_mut(),
-                    ClosureBranch {
-                        statement: position,
-                        region: ClosureRegion::Block,
-                    },
-                );
-                if let Some(sites) = reached.as_deref_mut() {
-                    sites.text_loops.pop();
-                }
-                if !exits {
+                ) {
                     return false;
                 }
             }
@@ -174,78 +150,149 @@ pub(super) fn visit_block<'a>(
                     return false;
                 }
             }
-            StatementKind::Assign {
-                rvalue: Rvalue::Generator { .. },
-                ..
-            } => {
-                let Some(generator) = crate::frame_generator_expressions::select(statement) else {
-                    return false;
-                };
-                let mut site = reached_statement(position, inside_unsafe, reached.as_deref());
-                site.generator_expression = Some(generator);
-                visit(statement, Some(site));
-            }
-            StatementKind::Call {
-                callee: Callee::Helper(HelperOp::RaiseValueError),
-                ..
-            } => {
-                visit(
-                    statement,
-                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
-                );
-                return false;
-            }
-            StatementKind::Call { .. }
-            | StatementKind::Assign { .. }
-            | StatementKind::Await { .. }
-            | StatementKind::Drop { .. }
-            | StatementKind::Expr { .. } => visit(
-                statement,
-                Some(reached_statement(position, inside_unsafe, reached.as_deref())),
-            ),
-            StatementKind::TryPropagate {
-                error_routing:
-                    TryErrorRouting::SameType { .. }
-                    | TryErrorRouting::ConversionRequired {
-                        source_error_type: IncanType::Primitive(IncanPrimitiveType::FrozenStr),
-                        destination_error_type: IncanType::Primitive(IncanPrimitiveType::Str),
-                    },
-                ..
-            } => {
-                visit(
-                    statement,
-                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
-                );
-            }
-            StatementKind::Assert {
-                kind: AssertionKind::Condition { cond },
-                ..
-            } => {
-                visit(
-                    statement,
-                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
-                );
-                if matches!(cond, Operand::Constant(Constant::Bool(false))) {
-                    return false;
-                }
-            }
-            StatementKind::Assert { kind, message, .. }
-                if crate::assertions::checked_failure_runtime(kind, message.as_ref()).is_some() =>
-            {
-                visit(
-                    statement,
-                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
-                );
-            }
-            StatementKind::Return { .. } => {
-                visit(
-                    statement,
-                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
-                );
-                return false;
-            }
-            _ => return false,
+            _ if !visit_leaf(statement, position, inside_unsafe, visit, reached.as_deref()) => return false,
+            _ => {}
         }
+    }
+    true
+}
+
+/// Enter only the unsafe region authorized for this exact owner, location and scope.
+fn visit_unsafe_region<'a>(
+    frame: &Body,
+    statement: &'a Statement,
+    position: usize,
+    scope: Option<ScopeId>,
+    loop_exit: &mut bool,
+    visit: &mut DeclarationVisit<'a, '_>,
+    reached: Option<&mut ReachedSites<'a, '_>>,
+) -> bool {
+    let incan_semantics_core::body_ir::StatementKind::UnsafeRegion { acknowledgment, body } = &statement.kind else {
+        return false;
+    };
+    let Ok(owner) = crate::classes::body_module_identity(frame) else {
+        return false;
+    };
+    if Some(body.scope) != scope
+        || !acknowledgment.matches_region(&owner, &statement.span, body.scope)
+        || !visit_branch(
+            frame,
+            body,
+            true,
+            loop_exit,
+            visit,
+            reached,
+            ClosureBranch {
+                statement: position,
+                region: ClosureRegion::Block,
+            },
+        )
+    {
+        return false;
+    }
+    true
+}
+
+/// Visit a loop with its active text checkpoint selection and record whether control reaches its continuation.
+fn visit_loop<'a>(
+    frame: &Body,
+    statement: &'a Statement,
+    body: &'a Block,
+    position: usize,
+    inside_unsafe: bool,
+    visit: &mut DeclarationVisit<'a, '_>,
+    mut reached: Option<&mut ReachedSites<'a, '_>>,
+) -> bool {
+    visit(
+        statement,
+        Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+    );
+    if let Some(sites) = reached.as_deref_mut() {
+        sites.text_loops.push((body.scope.0 as usize, statement.span.start));
+    }
+    let mut exits = false;
+    visit_branch(
+        frame,
+        body,
+        inside_unsafe,
+        &mut exits,
+        visit,
+        reached.as_deref_mut(),
+        ClosureBranch {
+            statement: position,
+            region: ClosureRegion::Block,
+        },
+    );
+    if let Some(sites) = reached.as_deref_mut() {
+        sites.text_loops.pop();
+    }
+    exits
+}
+
+/// Visit a reachable non-region statement. A terminal statement or unsupported route stops its sequence.
+fn visit_leaf<'a>(
+    statement: &'a Statement,
+    position: usize,
+    inside_unsafe: bool,
+    visit: &mut DeclarationVisit<'a, '_>,
+    reached: Option<&ReachedSites<'a, '_>>,
+) -> bool {
+    use incan_semantics_core::body_ir::{AssertionKind, HelperOp, Rvalue, StatementKind, TryErrorRouting};
+
+    match &statement.kind {
+        StatementKind::Assign {
+            rvalue: Rvalue::Generator { .. },
+            ..
+        } => {
+            let Some(generator) = crate::frame_generator_expressions::select(statement) else {
+                return false;
+            };
+            let mut site = reached_statement(position, inside_unsafe, reached);
+            site.generator_expression = Some(generator);
+            visit(statement, Some(site));
+        }
+        StatementKind::Call {
+            callee: Callee::Helper(HelperOp::RaiseValueError),
+            ..
+        } => {
+            visit(statement, Some(reached_statement(position, inside_unsafe, reached)));
+            return false;
+        }
+        StatementKind::Call { .. }
+        | StatementKind::Assign { .. }
+        | StatementKind::Await { .. }
+        | StatementKind::Drop { .. }
+        | StatementKind::Expr { .. } => visit(statement, Some(reached_statement(position, inside_unsafe, reached))),
+        StatementKind::TryPropagate {
+            error_routing:
+                TryErrorRouting::SameType { .. }
+                | TryErrorRouting::ConversionRequired {
+                    source_error_type: IncanType::Primitive(IncanPrimitiveType::FrozenStr),
+                    destination_error_type: IncanType::Primitive(IncanPrimitiveType::Str),
+                },
+            ..
+        } => {
+            visit(statement, Some(reached_statement(position, inside_unsafe, reached)));
+        }
+        StatementKind::Assert {
+            kind: AssertionKind::Condition { cond },
+            ..
+        } => {
+            visit(statement, Some(reached_statement(position, inside_unsafe, reached)));
+            if matches!(cond, Operand::Constant(Constant::Bool(false))) {
+                return false;
+            }
+        }
+        StatementKind::Assert { kind, message, .. }
+            if crate::assertions::checked_failure_runtime(kind, message.as_ref()).is_some() =>
+        {
+            visit(statement, Some(reached_statement(position, inside_unsafe, reached)));
+        }
+        StatementKind::Return { .. } => {
+            visit(statement, Some(reached_statement(position, inside_unsafe, reached)));
+            return false;
+        }
+        _ => return false,
     }
     true
 }

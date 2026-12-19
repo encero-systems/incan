@@ -1,6 +1,6 @@
 //! Reuse an ordinary module's verified contribution to the joined Plan.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -359,7 +359,6 @@ impl PositionedModule {
         inventory: &mut Inventories,
         intrinsics: &mut Vec<EnumDeclaration>,
         names: &mut FunctionNames,
-        signatures: &mut ExternalIndex,
         admissions: &mut PlanAdmissions,
         (directory, report): (&str, &str),
     ) -> Result<bool, String> {
@@ -383,7 +382,7 @@ impl PositionedModule {
             ));
         }
         settle_members(admissions, report, directory, &self.members, content)?;
-        merge_indexed(&mut inventory.externals, signatures, self.externals.clone())?;
+        inventory.merge_externals(self.externals.clone())?;
         merge_instance_requests(&mut inventory.instances, requests);
         // The context digest binds the carrier prefix. Every member position after it names this sealed suffix.
         intrinsics.extend(self.carriers.iter().cloned());
@@ -508,7 +507,7 @@ impl OrdinaryModule<'_> {
         &self,
         context: &BodyIrModule,
         program: &ProgramContext,
-        tests: &[String],
+        tests: &HashSet<&str>,
         intrinsics: &mut Vec<EnumDeclaration>,
         inventories: &mut Inventories,
         emitted: &mut EmittedFrames,
@@ -517,10 +516,9 @@ impl OrdinaryModule<'_> {
         layout: Option<&mut ModuleContext>,
         keyed: &mut KeyedProducts<'_>,
         names: &mut FunctionNames,
-        signatures: &mut ExternalIndex,
         admissions: &mut PlanAdmissions,
     ) -> Result<ModuleReuse, crate::LoweringError> {
-        let page = admitted_page(keyed.directory, self.owner, keyed.generation.as_deref());
+        let page = admitted_page(keyed.staged.as_ref(), self.owner, keyed.generation.as_deref());
         let positioned = self.kind == "program" && selected_positioned_page(admissions, self.owner, &page);
         let input = layout
             .filter(|_| self.kind == "program")
@@ -552,7 +550,6 @@ impl OrdinaryModule<'_> {
                     inventories,
                     intrinsics,
                     names,
-                    signatures,
                     admissions,
                     keyed,
                 )
@@ -562,16 +559,7 @@ impl OrdinaryModule<'_> {
                 Err(reason) => reason,
             },
         };
-        let frame = FrameSource {
-            source: self.source,
-            file: self.file,
-            locations: SourcePositions::new(self.source),
-            witnesses: if page.events.is_empty() {
-                PositionedPlanFrames::default()
-            } else {
-                program.recorded.positioned_plan_frames(self.owner)?
-            },
-        };
+        let frame = self.frame_source(program, &page)?;
         let retained = if positioned {
             sync_carriers(&mut keyed.nominals, intrinsics);
             positioned_slots(&page, self.positions, context, program, emitted, &frame, keyed)
@@ -611,7 +599,6 @@ impl OrdinaryModule<'_> {
             keyed,
             &mut admission,
             names,
-            signatures,
         )?;
         self.finish(
             admission,
@@ -624,6 +611,20 @@ impl OrdinaryModule<'_> {
             admissions,
         )?;
         Ok(ModuleReuse::Members(miss))
+    }
+
+    /// Prepare the positioned facts a staged module page may lend to ordinary body lowering.
+    fn frame_source<'a>(&'a self, program: &'a ProgramContext, page: &ModulePage) -> Result<FrameSource<'a>, String> {
+        Ok(FrameSource {
+            source: self.source,
+            file: self.file,
+            locations: SourcePositions::new(self.source),
+            witnesses: if page.events.is_empty() {
+                PositionedPlanFrames::default()
+            } else {
+                program.recorded.positioned_plan_frames(self.owner)?
+            },
+        })
     }
 
     /// Publish this activation's admission and keep its settled effects only when they cover the whole module.
@@ -683,7 +684,6 @@ impl OrdinaryModule<'_> {
         inventories: &mut Inventories,
         intrinsics: &mut Vec<EnumDeclaration>,
         names: &mut FunctionNames,
-        signatures: &mut ExternalIndex,
         admissions: &mut PlanAdmissions,
         keyed: &KeyedProducts<'_>,
     ) -> Result<Result<ModuleReuse, &'static str>, String> {
@@ -715,7 +715,6 @@ impl OrdinaryModule<'_> {
             inventories,
             intrinsics,
             names,
-            signatures,
             admissions,
             (directory, report),
         )? {
