@@ -92,39 +92,52 @@ impl OperationCursor {
 impl Directory {
     /// Index the admitted table once, preserving its original declaration order.
     fn index(table: Arc<FrameOperationTable>) -> Result<Self, String> {
-        let mut children = (0..table.sites.len()).collect::<Vec<_>>();
-        children.sort_unstable_by_key(|&position| table.sites[position]);
-        let mut operations = (0..table.operations.len()).collect::<Vec<_>>();
-        operations.sort_unstable_by_key(|&position| table.operations[position].address);
+        let scope_count = table.sites.len() + 1;
+        let mut scopes = vec![ScopeOffsets::default(); scope_count + 1];
+        for site in table.sites.iter() {
+            let scope = site.parent.map_or(0, scope_index);
+            if scope >= scope_count {
+                return Err("native recipe has a child outside its lexical directory".into());
+            }
+            scopes[scope].children += 1;
+        }
+        for operation in &table.operations {
+            let scope = scope_index(operation.address.site);
+            if scope >= scope_count {
+                return Err(format!(
+                    "native recipe operation {:?} has no scope in its {} lexical sites",
+                    operation.address,
+                    table.sites.len()
+                ));
+            }
+            scopes[scope].operations += 1;
+        }
+        let mut end = ScopeOffsets::default();
+        for scope in &mut scopes {
+            end.children += scope.children;
+            end.operations += scope.operations;
+            *scope = end;
+        }
 
-        let mut scopes = Vec::with_capacity(table.sites.len() + 2);
-        let mut offset = ScopeOffsets::default();
-        for scope in 0..=table.sites.len() {
-            scopes.push(offset);
-            while children
-                .get(offset.children)
-                .is_some_and(|&position| table.sites[position].parent.map_or(0, scope_index) == scope)
-            {
-                offset.children += 1;
-            }
-            while operations
-                .get(offset.operations)
-                .is_some_and(|&position| scope_index(table.operations[position].address.site) == scope)
-            {
-                offset.operations += 1;
-            }
+        // Fill each interval backward so the same offsets become its start positions.
+        let mut children = vec![0; table.sites.len()];
+        for (position, site) in table.sites.iter().enumerate().rev() {
+            let scope = &mut scopes[site.parent.map_or(0, scope_index)];
+            scope.children -= 1;
+            children[scope.children] = position;
         }
-        scopes.push(offset);
-        if offset.children != children.len() {
-            return Err("native recipe has a child outside its lexical directory".into());
+        let mut operations = vec![0; table.operations.len()];
+        for (position, operation) in table.operations.iter().enumerate().rev() {
+            let scope = &mut scopes[scope_index(operation.address.site)];
+            scope.operations -= 1;
+            operations[scope.operations] = position;
         }
-        if let Some(&position) = operations.get(offset.operations) {
-            return Err(format!(
-                "native recipe operation {:?} has no scope in its {} lexical sites",
-                table.operations[position].address,
-                table.sites.len()
-            ));
+        for [start, end] in scopes.array_windows() {
+            children[start.children..end.children].sort_unstable_by_key(|&position| table.sites[position].component);
+            operations[start.operations..end.operations]
+                .sort_unstable_by_key(|&position| table.operations[position].address.input);
         }
+
         Ok(Self {
             table,
             children,
