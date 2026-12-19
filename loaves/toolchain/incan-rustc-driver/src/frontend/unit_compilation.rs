@@ -167,6 +167,56 @@ mod checked_fixture {
             }),
             "sibling scalar did not retain the exact result position"
         );
+        let frame = restored
+            .iter()
+            .find(|frame| frame.canonical.declaration_name == "combine")
+            .ok_or("sibling scalar fixture lost its checked binary inputs")?;
+        let sites = frame
+            .demands
+            .operation_sites
+            .as_ref()
+            .ok_or("binary inputs lost their operation sites")?;
+        let cell = |operation: &internal_models_native::namespace_operation_sites::CheckedOperation| {
+            let [
+                OperationFact {
+                    kind: OperationFactKind::StaticCollection,
+                    position,
+                },
+            ] = operation.facts.as_slice()
+            else {
+                return None;
+            };
+            Some(
+                frame
+                    .demands
+                    .static_collections
+                    .get(*position)?
+                    .storage
+                    .storage
+                    .declaration_name
+                    .as_str(),
+            )
+        };
+        assert!(
+            sites.operations.iter().any(|left| {
+                left.address.input == OperationInput::WrittenArgument(0)
+                    && cell(left) == Some("VALUE")
+                    && sites.operations.iter().any(|right| {
+                        right.address.site != left.address.site
+                            && sites.sites[left.address.site.0].parent == sites.sites[right.address.site.0].parent
+                            && right.address.input == OperationInput::WrittenArgument(0)
+                            && cell(right) == Some("OTHER")
+                    })
+            }),
+            "the checked temporaries must each retain their own source cell read: {:?}\n{}",
+            sites.operations,
+            reader
+                .bodies
+                .iter()
+                .find(|body| body.name == "combine")
+                .ok_or("missing combine body")?
+                .render_snapshot()
+        );
         Ok(())
     }
 

@@ -291,11 +291,8 @@ pub fn read_static(
     fact: OwnershipFact,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    if matches!(
-        builder.helper_sites.last(),
-        Some(crate::helper_sites::HelperSite::ScalarResult)
-    ) {
-        return scalar_result::read_result(builder, global, span);
+    if let Some(input) = builder.scalar_input() {
+        return scalar_result::read_result(builder, global, input, span);
     }
     if let Some(pointer) = read_generic_decorator(builder, value, global, span)? {
         return Ok(pointer);

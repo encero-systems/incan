@@ -11,11 +11,14 @@ use crate::plan_indices::plan_index;
 use crate::static_guards::{FieldCopy, field_copier};
 
 /// Load a copied scalar using the cell, ABI and initialization policy closed for the checked result.
-pub(super) fn read_result(builder: &mut Builder, global: &GlobalPlace, span: &SourceSpan) -> Result<Operand, String> {
+pub(super) fn read_result(
+    builder: &mut Builder,
+    global: &GlobalPlace,
+    input: internal_models_native::namespace_operation_sites::OperationInput,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
     use incan_mir_plan_native::operation_recipe::{OperationEffect, OperationResult, OperationRoute};
-    use internal_models_native::namespace_operation_sites::OperationInput;
-
-    let claim = builder.require_operation(OperationInput::Result)?;
+    let claim = builder.require_operation(input)?;
     let recipe = claim.recipe();
     let (OperationRoute::ScalarRead(read), OperationResult::Temporary(carrier)) = (&recipe.route, &recipe.result)
     else {

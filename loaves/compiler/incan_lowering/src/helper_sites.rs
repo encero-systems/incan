@@ -28,7 +28,7 @@ pub(crate) enum HelperSite {
     Store(usize),
     Mutation { line: i64, column: i64, input: usize },
     ReturnValue(usize),
-    ScalarResult,
+    ScalarInput(OperationInput),
     Default(usize),
     Variant(usize),
 }
@@ -61,7 +61,7 @@ impl HelperSite {
             Self::Statement(index) => write!(name, "_s{index}"),
             Self::Then => write!(name, "_then"),
             Self::Else => write!(name, "_else"),
-            Self::Block | Self::ArmResult | Self::FormatPart(_) | Self::ScalarResult => Ok(()),
+            Self::Block | Self::ArmResult | Self::FormatPart(_) | Self::ScalarInput(_) => Ok(()),
             Self::MatchArm(index) => write!(name, "_m{index}"),
             Self::RaceArm(index) => write!(name, "_r{index}"),
             Self::MatchGuard => write!(name, "_guard"),
@@ -121,6 +121,32 @@ impl HelperSite {
 }
 
 impl Builder {
+    /// Lend the written scalar input position while its checked source place is materialized.
+    pub(crate) fn at_scalar_input<T>(
+        &mut self,
+        input: OperationInput,
+        operand: &incan_semantics_core::body_ir::Operand,
+        emit: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.operation_cursor.is_some() && crate::frame_static_access::checked_scalar_read(operand).is_some() {
+            self.at_helper_site(HelperSite::ScalarInput(input), emit)
+        } else {
+            emit(self)
+        }
+    }
+
+    /// Read the scalar input marker from the current checked statement, across native-only helper positions.
+    pub(crate) fn scalar_input(&self) -> Option<OperationInput> {
+        self.helper_sites
+            .iter()
+            .rev()
+            .take_while(|site| site.lexical().is_none())
+            .find_map(|site| match site {
+                HelperSite::ScalarInput(input) => Some(*input),
+                _ => None,
+            })
+    }
+
     /// Associate a nested computation with its checked position, restoring the enclosing position on refusal as well.
     pub(crate) fn at_helper_site<T>(
         &mut self,

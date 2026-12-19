@@ -74,36 +74,14 @@ pub(super) fn visit_statement_storage<'a>(
         }
     }
     if let Some(statics) = statics {
-        let result_cell = match &statement.kind {
-            StatementKind::Return { value: Some(operand) } if site.is_some() => {
-                crate::frame_static_access::checked_scalar_result(operand)
-            }
-            _ => None,
-        };
-        let written_cell = match &statement.kind {
-            StatementKind::Assign { place, .. } if site.is_some() => {
-                crate::frame_static_access::checked_scalar_store(place)
-            }
-            _ => None,
-        };
-        let result_input =
-            |cell: Option<&incan_semantics_core::body_ir::GlobalPlace>,
-             access: &internal_models_native::namespace_nominal_records::StaticAccessFacts| {
-                cell.is_some_and(|cell| cell.identity == access.storage)
-                    .then_some(internal_models_native::namespace_operation_sites::OperationInput::Result)
-            };
-        crate::frame_static_access::visit_checked_accesses(statement, statics, |access| {
-            let input = result_input(result_cell, &access);
-            visit(DeclaredFrameInput::StaticAccess(access, input), start);
+        crate::frame_static_access::visit_checked_accesses(statement, statics, |access, input| {
+            visit(
+                DeclaredFrameInput::StaticAccess(access, input.filter(|_| site.is_some())),
+                start,
+            );
         });
         if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site {
-            crate::frame_static_access::visit_scalar_accesses(statement, statics, position, branches, |read| {
-                let cell = if read.operation.scalar_store() == Some(true) {
-                    written_cell
-                } else {
-                    result_cell
-                };
-                let input = result_input(cell, &read.storage);
+            crate::frame_static_access::visit_scalar_accesses(statement, statics, position, branches, |read, input| {
                 visit(DeclaredFrameInput::StaticCollectionRead(read, input), start);
             });
             if let Some(read) =

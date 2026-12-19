@@ -11,6 +11,7 @@ use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{
     ClosureBranch, StaticAccessFacts, StaticCollectionOperation, StaticCollectionReadFacts, StaticReceiverProjection,
 };
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::computed_statics::{declared_static_guard, has_native_static_cell, linked_static, linked_static_item};
 use crate::decls::{ScalarCellOperation, static_slot_for};
@@ -24,53 +25,63 @@ pub(crate) fn visit_scalar_accesses(
     statics: &[StaticDeclaration],
     position: usize,
     branches: &[ClosureBranch],
-    mut retain: impl FnMut(StaticCollectionReadFacts),
+    mut retain: impl FnMut(StaticCollectionReadFacts, Option<OperationInput>),
 ) {
-    let mut read = |operand: &Operand| {
+    let written = |index| Some(OperationInput::WrittenArgument(index));
+    let mut read = |operand: &Operand, input: Option<OperationInput>, include_guarded| {
+        let input = input.filter(|_| checked_scalar_read(operand).is_some());
         if let Operand::Place(operand) = operand
-            && let Some(storage) = checked_scalar_cell(&operand.place, statics, false, statement.span.start)
+            && let Some(storage) = checked_scalar_cell(
+                &operand.place,
+                statics,
+                false,
+                include_guarded && input.is_some(),
+                statement.span.start,
+            )
         {
-            retain(scalar_access(
-                storage,
-                StaticCollectionOperation::ScalarRead,
-                position,
-                branches,
-            ));
+            retain(
+                scalar_access(storage, StaticCollectionOperation::ScalarRead, position, branches),
+                input,
+            );
         }
     };
     match &statement.kind {
         StatementKind::Assign { place, rvalue } => {
             match rvalue {
-                Rvalue::Use(input) | Rvalue::UnaryOp(_, input) => read(input),
+                Rvalue::Use(input) => read(input, written(0), false),
+                Rvalue::UnaryOp(_, input) => read(input, written(0), true),
                 Rvalue::BinaryOp(_, left, right) => {
-                    read(left);
-                    read(right);
+                    read(left, None, false);
+                    read(right, None, false);
                 }
                 Rvalue::Format(parts) => {
                     for part in parts {
                         if let FormatPart::Expr { operand, .. } = part {
-                            read(operand);
+                            read(operand, None, false);
                         }
                     }
                 }
                 _ => {}
             }
-            if let Some(storage) = checked_scalar_cell(place, statics, true, statement.span.start) {
-                retain(scalar_access(
-                    storage,
-                    StaticCollectionOperation::ScalarWrite,
-                    position,
-                    branches,
-                ));
+            let input = checked_scalar_store(place).map(|_| OperationInput::Result);
+            if let Some(storage) = checked_scalar_cell(place, statics, true, input.is_some(), statement.span.start) {
+                retain(
+                    scalar_access(storage, StaticCollectionOperation::ScalarWrite, position, branches),
+                    input,
+                );
             }
         }
-        StatementKind::Call { args, .. } => args.iter().filter_map(ArgumentElement::as_one).for_each(read),
-        StatementKind::Return { value: Some(value) } => read(value),
+        StatementKind::Call { args, .. } => {
+            for operand in args.iter().filter_map(ArgumentElement::as_one) {
+                read(operand, None, false);
+            }
+        }
+        StatementKind::Return { value: Some(value) } => read(value, Some(OperationInput::Result), false),
         StatementKind::If { cond, .. }
         | StatementKind::Assert {
             kind: incan_semantics_core::body_ir::AssertionKind::Condition { cond },
             ..
-        } => read(cond),
+        } => read(cond, written(0), true),
         _ => {}
     }
 }
@@ -81,6 +92,7 @@ fn checked_scalar_cell(
     place: &Place,
     statics: &[StaticDeclaration],
     store: bool,
+    include_guarded: bool,
     start: usize,
 ) -> Option<StaticAccessFacts> {
     if !place.projection.is_empty() {
@@ -89,7 +101,7 @@ fn checked_scalar_cell(
     let storage = place.global()?;
     scalar_cell_intent(storage, store)?;
     match crate::decls::static_slot(statics, storage) {
-        Ok(slot) if has_native_static_cell(&statics[slot]) && !(store && checked_scalar_store(place).is_some()) => {
+        Ok(slot) if has_native_static_cell(&statics[slot]) && !include_guarded => {
             return None;
         }
         Err(_) if !matches!(storage.identity.origin, SymbolOrigin::Module(_)) => return None,
@@ -115,8 +127,8 @@ fn scalar_cell_intent(storage: &GlobalPlace, store: bool) -> Option<()> {
     Some(())
 }
 
-/// Identify a copied result whose module-local or sibling scalar declaration must supply its storage.
-pub(crate) fn checked_scalar_result(operand: &Operand) -> Option<&GlobalPlace> {
+/// Identify a copied input whose module-local or sibling scalar declaration must supply its storage.
+pub(crate) fn checked_scalar_read(operand: &Operand) -> Option<&GlobalPlace> {
     let Operand::Place(read) = operand else { return None };
     if read.fact != OwnershipFact::Copy {
         return None;
@@ -211,25 +223,25 @@ pub(crate) fn linked_load_declaration(
 pub(crate) fn visit_checked_accesses(
     statement: &Statement,
     statics: &[StaticDeclaration],
-    mut retain: impl FnMut(StaticAccessFacts),
+    mut retain: impl FnMut(StaticAccessFacts, Option<OperationInput>),
 ) {
     let start = statement.span.start;
-    let mut read = |operand: &Operand| {
+    let mut read = |operand: &Operand, input: Option<OperationInput>| {
         if let Operand::Place(read) = operand
             && read.place.projection.is_empty()
             && !matches!(read.fact, OwnershipFact::Unknown | OwnershipFact::MutBorrow)
             && let Some(storage) = read.place.global()
             && let Some(access) = checked_access(storage, statics, start)
         {
-            retain(access);
+            retain(access, input.filter(|_| checked_scalar_read(operand).is_some()));
         }
     };
     match &statement.kind {
         StatementKind::Assign {
             rvalue: Rvalue::Use(input),
             ..
-        }
-        | StatementKind::Return { value: Some(input) } => read(input),
+        } => read(input, Some(OperationInput::WrittenArgument(0))),
+        StatementKind::Return { value: Some(input) } => read(input, Some(OperationInput::Result)),
         StatementKind::Call { callee, args, .. } => {
             let inputs = match callee {
                 Callee::Helper(incan_semantics_core::body_ir::HelperOp::StrJoin) => args.as_slice(),
@@ -252,7 +264,7 @@ pub(crate) fn visit_checked_accesses(
                 _ => &[],
             };
             for input in inputs.iter().filter_map(ArgumentElement::as_one) {
-                read(input);
+                read(input, None);
             }
         }
         _ => {}

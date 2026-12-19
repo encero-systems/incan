@@ -155,16 +155,24 @@ fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() 
     let source = root.join("main.incn");
     std::fs::write(
         &source,
-        "from reader import read\nfrom provider import store_values\n\ndef main() -> None:\n    println(read())\n    store_values(11)\n",
+        "from reader import read, combine\nfrom provider import store_values\n\ndef main() -> None:\n    println(read())\n    assert combine(0) == 8\n    store_values(11)\n",
     )?;
     std::fs::write(
         root.join("reader.incn"),
-        "from provider import VALUE\n\npub def read() -> int:\n    return VALUE\n",
+        concat!(
+            "from provider import VALUE, OTHER, ENABLED\n\n",
+            "pub def read() -> int:\n    return VALUE\n\n",
+            "pub def combine(offset: int) -> int:\n",
+            "    first = VALUE\n    assert ENABLED\n",
+            "    if ENABLED:\n        return VALUE + OTHER + offset\n    return first\n",
+        ),
     )?;
     std::fs::write(
         root.join("provider.incn"),
         concat!(
             "pub static VALUE: int = 3\n",
+            "pub static OTHER: int = 5\n",
+            "pub static ENABLED: bool = True\n",
             "static initialized: int = initial()\n\n",
             "def initial() -> int:\n    return 5\n\n",
             "pub def store_values(value: int) -> None:\n    VALUE = value\n    initialized = value\n",
@@ -182,11 +190,12 @@ fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() 
         &bakery,
         true,
     )?;
-    let reader = |header: &CallableHeader| {
+    let from_reader = |header: &CallableHeader| {
         std::path::Path::new(header.span.file.as_str())
             .file_name()
             .is_some_and(|file| file == "reader.incn")
     };
+    let reader = |header: &CallableHeader| from_reader(header) && header.parameters.is_empty();
     let path = "incan_native_runtime::read_static_int_in_unit";
     let resident_body = claim_fixture_body(&resident, reader)?;
     let transferred_body = claim_fixture_body(&transferred, reader)?;
@@ -209,6 +218,22 @@ fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() 
                     if matches!(initial.kind, OperandKind::Literal(Constant::Int(3)))))
     });
     assert!(read, "sibling scalar lost the selected literal runtime read");
+    let combiner = |header: &CallableHeader| from_reader(header) && header.parameters.len() == 1;
+    let resident_operands = claim_fixture_body(&resident, combiner)?;
+    let transferred_operands = claim_fixture_body(&transferred, combiner)?;
+    assert!(**resident_operands == **transferred_operands);
+    let int_reads = resident_operands
+        .blocks
+        .iter()
+        .filter(|block| {
+            matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+            if matches!(&callee.kind, CalleeKind::External(name) if name == path))
+        })
+        .count();
+    assert_eq!(
+        int_reads, 3,
+        "the checked use and two binary inputs each load their scalar"
+    );
     let setter = |header: &CallableHeader| {
         std::path::Path::new(header.span.file.as_str())
             .file_name()

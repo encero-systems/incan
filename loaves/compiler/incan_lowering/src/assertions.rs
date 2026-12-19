@@ -4,6 +4,7 @@ use incan_lang::errors::ErrorKind;
 use incan_lang::lang::errors::as_str as runtime_error_name;
 use incan_mir_plan_native::{Carrier, ExternalFunction, PlanType, SourceSpan, TerminatorKind, assign as plan_assign};
 use incan_semantics_core::body_ir::{AssertionKind, Constant as SourceConstant, Operand as SourceOperand, Pattern};
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::closures::function_assignment;
@@ -110,7 +111,11 @@ pub fn lower_assertion(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let operand = match kind {
-        AssertionKind::Condition { cond } => scalar_operand(builder, cond, span)?,
+        AssertionKind::Condition { cond } => {
+            builder.at_scalar_input(OperationInput::WrittenArgument(0), cond, |builder| {
+                scalar_operand(builder, cond, span)
+            })?
+        }
         AssertionKind::Pattern { scrutinee, pattern } => {
             return lower_pattern_assertion(builder, scrutinee, pattern, message, span);
         }
