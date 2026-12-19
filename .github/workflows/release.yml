@@ -268,6 +268,36 @@ jobs:
           name: signed-bundle-${{ matrix.target }}
           path: bundle
           if-no-files-found: error
+      - name: Sign the package manifest for this host
+        env:
+          TARGET: ${{ matrix.target }}
+          SIGNER: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+        run: |
+          mkdir package
+          manifest="package/package-$TARGET.json"
+          digest() { sha256sum < "bundle/$1" | cut -d ' ' -f 1; }
+          archive="$(digest toolchain.tar.zst)"
+          incan="$(digest incan)"
+          lsp="$(digest incan-lsp)"
+          jq -n --arg release "$GITHUB_REF_NAME" --arg target "$TARGET" \
+            --arg archive "$archive" --arg incan "$incan" --arg lsp "$lsp" '
+            {
+              schema_version: 1, release: $release, target: $target,
+              archive: {file: ("toolchain-" + $target + ".tar.zst"), sha256: $archive},
+              incan: {file: ("incan-" + $target), sha256: $incan},
+              lsp: {file: ("incan-lsp-" + $target), sha256: $lsp}
+            }
+          ' > "$manifest"
+          cosign sign-blob --yes --new-bundle-format --bundle "$manifest.sigstore.json" "$manifest"
+          cosign verify-blob --new-bundle-format --bundle "$manifest.sigstore.json" \
+            --certificate-identity "$SIGNER" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$manifest"
+      - name: Retain the signed package manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-manifest-${{ matrix.target }}
+          path: package
+          if-no-files-found: error
 
   # The stamped incan installs the bundle the sign job signed, verifying each signature against the signer it carries,
   # and the installed toolchain then passes the release's installed verification.
@@ -438,6 +468,50 @@ jobs:
             ${{ runner.temp }}/release/**/*.txt
             !${{ runner.temp }}/release/**/bakery/**
           if-no-files-found: warn
+
+  publish-packages:
+    name: Publish the qualified package assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, docs]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch signed host bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: signed-bundle-*
+          path: signed
+      - name: Fetch signed package manifests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-manifest-*
+          path: manifests
+      - name: Publish archives, launchers, manifests, and signature bundles
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPROVED_HOSTS: aarch64-apple-darwin x86_64-unknown-linux-gnu
+        run: |
+          mkdir assets
+          read -r -a targets <<< "$APPROVED_HOSTS"
+          for target in "${targets[@]}"; do
+            bundle="signed/signed-bundle-$target"
+            manifest="manifests/package-manifest-$target/package-$target.json"
+            filenames="$(jq -er '[.archive.file, .incan.file, .lsp.file] | @tsv' "$manifest")"
+            IFS=$'\t' read -r archive incan lsp <<< "$filenames"
+            sources=(toolchain.tar.zst incan incan-lsp)
+            destinations=("$archive" "$incan" "$lsp")
+            for index in "${!sources[@]}"; do
+              source="$bundle/${sources[index]}"
+              destination="assets/${destinations[index]}"
+              mv "$source" "$destination"
+              mv "$source.sigstore.json" "$destination.sigstore.json"
+            done
+            mv "$manifest" "$manifest.sigstore.json" assets/
+          done
+          options=(--verify-tag --generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${options[@]}" assets/*
 
   docs:
     name: US English and strict docs
