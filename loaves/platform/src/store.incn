@@ -1152,8 +1152,8 @@ pub def claim(root: Path, key: str) -> Result[LockGuard, StoreError]:
     """
     Claim the full `key` for computing its value; waits while another process holds it, and lasts as long as the lock.
 
-    The holder takes a fresh snapshot after the claim, because the previous holder may have committed the key. Claim
-    lock files are never removed while the store is in service.
+    The holder takes a fresh snapshot after the claim, because the previous holder may have committed the key.
+    Collection may retire the claim under its exclusive lock. An acquisition retries if the open file was retired.
     """
     claims = root.joinpath("claims")
     ensure_directory(claims)?

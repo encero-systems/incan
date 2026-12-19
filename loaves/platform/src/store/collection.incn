@@ -282,6 +282,7 @@ def collect_scoped(
             # 3. A producer that registered during traversal retains its digest under the same OS lock.
             mut result = sweep_layouts(root, marked, len(latest.histories.as_ref()) > 0)?
             result.holders = marked.holders
+            result.files += retire_claims(root.joinpath("claims"), work)?
             if payloads:
                 reclaimed = sweep_payloads(root, marked.payloads, work)?
                 result.files += reclaimed.files
@@ -294,6 +295,27 @@ def collect_scoped(
             remember_holder(marked, latest, selected)?
             mark_snapshot(marked, selected, references, payloads)?
     return Err(failure(StoreFailure.Busy, root.value, "collection deferred because new snapshot leases kept arriving"))
+
+
+def retire_claims(directory: Path, work: WorkBudget) -> Result[int, StoreError]:
+    """Unlink ended claim files under their current exclusive guards, one name at a time."""
+    if not directory.is_dir():
+        return Ok(0)
+    mut retired = 0
+    mut entries = CollectionDirectory.open(directory, work)?
+    while let Some(entry) = entries.next()?:
+        name = entry.name()
+        if len(name) != 76 or not name.startswith(".") or not name.endswith(".incan.lock"):
+            continue
+        token = name[1:65]
+        if not lease_digest(token) or entry.is_symlink() or not entry.is_file():
+            continue
+        logical = directory.joinpath(token)
+        if let Some(held) = logical.store_try_lock_exclusive().map_err((error) => io_failure(logical, error))?:
+            entry.store_unlink().map_err((error) => io_failure(entry, error))?
+            retired += 1
+            drop(held)
+    return Ok(retired)
 
 
 def compacted_packs(root: Path, latest: Snapshot, working_bytes: int) -> Result[Snapshot, StoreError]:
