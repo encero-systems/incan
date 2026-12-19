@@ -41,7 +41,7 @@ pub def fork_snapshot(source: Snapshot, name: str, policy: Option[HistoryPolicy]
     return Ok(None)
 
 
-def contains_view(selected: Snapshot, name: str) -> bool:
+pub def contains_view(selected: Snapshot, name: str) -> bool:
     """Check the selected inventory, including empty registered views."""
     for entry in selected.views.as_ref():
         if entry.view == name:

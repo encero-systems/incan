@@ -9,6 +9,7 @@ from loaf.store.history_state import (
     HistoricalRevision, HistoryPolicy, ViewHistory, available, check_policy, history_clock, time_left,
 )
 from loaf.store.path import StorePath as Path
+from loaf.store.public_views import contains_view
 
 
 pub model HistorySelection:
@@ -35,12 +36,14 @@ pub def current_revision(selected: Snapshot) -> int:
 
 
 pub def set_history(root: Path, name: str, policy: HistoryPolicy) -> Result[None, StoreError]:
-    """Atomically apply the new policy to existing and future predecessors of this view."""
+    """Atomically apply the new policy to a registered view's existing and future predecessors."""
     check_policy(policy)?
     locks = root.joinpath("locks")
     ensure_directory(locks)?
     held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     latest = snapshot(root, name)?
+    if latest.index == "" and not contains_view(latest, name):
+        return Err(failure(StoreFailure.Conflict, name, "cannot set history on an unregistered view"))
     now = history_clock(root, checkpoint=true)?
     mut histories = latest.histories.as_ref().clone()
     mut state = match histories.get(name):
