@@ -235,37 +235,10 @@ fn checked_collection_builtin(
             let Operand::Place(read) = value.as_one()? else {
                 return None;
             };
-            let local = read.place.local_id()?.index();
-            let mut ty = &body.locals.get(local)?.ty;
-            while let incan_semantics_core::IncanType::Ref(inner) | incan_semantics_core::IncanType::RefMut(inner) = ty
-            {
-                ty = inner;
-            }
-            if read.place.projection.is_empty()
-                && ![
-                    CollectionTypeId::List,
-                    CollectionTypeId::Dict,
-                    CollectionTypeId::Set,
-                    CollectionTypeId::FrozenList,
-                    CollectionTypeId::FrozenDict,
-                    CollectionTypeId::FrozenSet,
-                ]
-                .into_iter()
-                .any(|kind| ty.collection_arguments(kind).is_some())
-                && !matches!(
-                    ty,
-                    incan_semantics_core::IncanType::Primitive(
-                        incan_semantics_core::IncanPrimitiveType::Str
-                            | incan_semantics_core::IncanPrimitiveType::FrozenStr
-                            | incan_semantics_core::IncanPrimitiveType::Bytes
-                            | incan_semantics_core::IncanPrimitiveType::FrozenBytes
-                    )
-                )
-            {
-                return None;
-            }
+            // The checked call already selects the length operation. A local may carry a byte slice
+            // that has no collection type in Body IR. Close its ABI from native storage.
             let fields = checked_collection_loan_fields(body, &read.place)?;
-            (local, CollectionCallKind::Length(fields), None)
+            (read.place.local_id()?.index(), CollectionCallKind::Length(fields), None)
         }
         _ => return None,
     };

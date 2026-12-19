@@ -7,7 +7,11 @@ use incan_lowering::{
 use incan_mir_plan_native::{Plan, PlanType, TupleElement, fold_native_product};
 use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, RuntimeCallableBinding};
 
-use super::{CheckedUnitSpool, check_fixture_for, eager_fixture_plan_for};
+use super::{
+    CheckedBodyProvider, CheckedNativeInputs, CheckedUnitSpool, NativeBodySource, check_fixture_for,
+    eager_fixture_plan_for,
+};
+use crate::native_declarations::{CallableDeclarations, DeclarationIndexes, DeclarationInputs};
 
 #[path = "active_plan_checked_collection_source.rs"]
 mod collection_source;
@@ -66,17 +70,51 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
         .ok_or("missing checked collection caller's spool")?;
     let _spool = lease.install(directory, &mut layouts)?;
+    let layouts = Arc::new(layouts);
     let inputs = SourceInputs {
         sources: vec![COLLECTION_SOURCE.into()],
         files: vec![file.to_str().ok_or("invalid collection fixture path")?.to_owned()],
-        recorded_layouts: Arc::new(layouts),
+        recorded_layouts: Arc::clone(&layouts),
         ..Default::default()
     };
     let (checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
     verify_collection_runtime_calls(&placed, &checked, &tables)?;
     verify_projected_collection_reads(&placed, &tables)?;
     verify_static_observation_effects(&placed, &checked)?;
-    verify_collection_callback_adapters(&placed, &checked)
+    verify_collection_callback_adapters(&placed, &checked)?;
+    verify_collection_recipe_claims(checked, tables, layouts, placed.span)
+}
+
+/// Demand every fixture frame from both placements against the roster built before any executable opened.
+fn verify_collection_recipe_claims(
+    frames: PreparedOrdinaryFrames,
+    tables: OrdinaryDeclarationTables,
+    layouts: std::sync::Arc<RecordedLayouts>,
+    span: incan_mir_plan_native::SourceSpan,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let source_enums = tables.source_enums;
+    let mut recipe_bytes = Vec::new();
+    frames.write_native_receipt(&mut recipe_bytes)?;
+    let transferred = PreparedOrdinaryFrames::read_native_receipt(&recipe_bytes, layouts, None)?;
+    let transferred = CheckedBodyProvider::new(transferred, source_enums);
+    let native = CheckedNativeInputs::prepare(frames, tables, span)?
+        .ok_or("checked collection library has no native declarations")?;
+    let indexes = DeclarationIndexes::for_names(
+        native.callables.iter().map(|header| header.name.as_str()),
+        &native.declarations.externals,
+    );
+    let inputs = DeclarationInputs::from_parts(
+        &native.declarations,
+        CallableDeclarations::Headers(&native.callables),
+        &indexes,
+    );
+    assert!(!native.callables.is_empty());
+    for (position, header) in native.callables.iter().enumerate() {
+        let resident = native.bodies.claim(position, &inputs)?;
+        let transferred = transferred.claim(position, &inputs)?;
+        assert!(**resident == **transferred, "native body differs for {}", header.name);
+    }
+    Ok(())
 }
 
 /// Verify the producer and consumer agree on the authored nominal demand records.
