@@ -167,7 +167,8 @@ fn group_control() -> String {
     format!(
         r#"
 
-from std.fs import Path as {PREFIX}_Path
+from rust::std::fs import File as {PREFIX}_File
+from rust::std::path import Path as {PREFIX}_Path
 
 static {PREFIX}_began: list[{PREFIX}_clock] = []
 static {PREFIX}_selection: list[str] = []
@@ -190,11 +191,11 @@ def {PREFIX}_selected(entry: str) -> bool:
     return selected == "" or entry in selected.split(",")
 
 def {PREFIX}_stopped() -> bool:
-    return len({PREFIX}_selection) > 1 and {PREFIX}_Path({PREFIX}_selection[1]).is_file()
+    return len({PREFIX}_selection) > 1 and {PREFIX}_Path.new({PREFIX}_selection[1]).is_file()
 
 def {PREFIX}_stop() -> None:
     if len({PREFIX}_selection) > 1:
-        assert {PREFIX}_Path({PREFIX}_selection[1]).write_text("", "utf-8", "strict", None).is_ok()
+        assert {PREFIX}_File.create({PREFIX}_selection[1]).is_ok()
 
 def {PREFIX}_begin(entry: str) -> None:
     if len({PREFIX}_began) == 0:
