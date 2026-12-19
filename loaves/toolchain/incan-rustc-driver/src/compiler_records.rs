@@ -12,6 +12,7 @@ use incan_frontend::library_manifest::{
     compiler_records::{RecordContentVerification, RecordFamily},
     fact_set::{LibraryPublicationHeader, PublishedFactSet},
 };
+use internal_models_native::library_fact_archive::FactExport;
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -244,7 +245,7 @@ mod export_tests {
         assert!(export(&arguments).is_err());
         assert!(!output.exists());
         assert_eq!(fs::read_dir(parent.path())?.count(), 1);
-        fs::remove_file(malformed)?;
+        verify_digest_gates(&malformed, &arguments, &output)?;
         export(&arguments)?;
         assert!(output.join("index.json").is_file());
         let staged = parent.path().join("staged");
@@ -253,6 +254,44 @@ mod export_tests {
         fs::create_dir(&competitor)?;
         assert!(publish_export(&staged, &competitor).is_err());
         assert!(staged.is_dir() && competitor.is_dir());
+        Ok(())
+    }
+    /// A valid transport and a valid logical roster are independently required before objects become visible.
+    fn verify_digest_gates(
+        manifest: &std::path::Path,
+        arguments: &[String],
+        output: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use incan_frontend::library_manifest::LibraryManifest;
+
+        let library = LibraryManifest::from_checked_exports("probe", "0.1.0", &[]);
+        let marker = library.publication_header()?;
+        let prepared = library.prepare_loaf_facts(&marker, None)?;
+        fs::write(manifest, marker)?;
+        fs::write(
+            manifest.with_extension(internal_models_native::library_fact_archive::FACT_SET_EXTENSION),
+            prepared.records,
+        )?;
+        let sidecar = manifest.with_extension("incnfacts");
+        let facts: serde_json::Value = serde_json::from_slice(&prepared.receipt)?;
+        for (field, expected) in [
+            (
+                "record_set_payload",
+                "payload digest differs from its publication receipt",
+            ),
+            (
+                "record_content",
+                "record-content digest differs from its publication receipt",
+            ),
+        ] {
+            let mut altered = facts.clone();
+            altered[field] = serde_json::Value::String("0".repeat(64));
+            fs::write(&sidecar, serde_json::to_vec(&altered)?)?;
+            let error = export(arguments).err().ok_or("export accepted a mismatched receipt")?;
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(!output.exists());
+        }
+        fs::write(&sidecar, prepared.receipt)?;
         Ok(())
     }
 }
@@ -291,29 +330,27 @@ fn export_manifest(
     sharing: Option<&mut SignaturePack>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let prefix = format!("loaf/{profile}/{name}");
-    let (baked, receipt) = PublishedFactSet::open_for_admission(path, manifest_digest)?;
+    let export = FactExport::open(path, manifest_digest)?;
     let mut verification = RecordContentVerification::default();
     let destination = sharing
         .as_ref()
         .and_then(|sharing| sharing.destination(path))
-        .filter(|_| {
-            baked.keys().any(|key| {
-                key.split('/')
-                    .next()
-                    .and_then(internal_models_native::library_declaration_rows::LibraryDeclarationKind::from_name)
-                    .is_some()
-            })
-        });
+        .filter(|_| export.has_declarations());
     let mut packed = Vec::new();
-    for pair in baked.into_records() {
-        let (key, value) = pair?;
+    let receipt = export.stage_records(|key, value, revision| -> Result<(), Box<dyn std::error::Error>> {
         verification.record(&key, &value)?;
         if key.split('/').next() == Some(RecordFamily::Metadata.as_str())
             && let Some(catalog) = catalog.as_deref_mut()
         {
             catalog.insert(name, &value)?;
         }
-        write_object(output, format!("{prefix}/{key}"), &value, records)?;
+        write_verified_object(
+            output,
+            format!("{prefix}/{key}"),
+            &value,
+            hex::encode(revision),
+            records,
+        )?;
         if destination.is_some() {
             let kind = key.split('/').next().ok_or("missing shared signature record kind")?;
             let family = RecordFamily::ALL
@@ -322,7 +359,8 @@ fn export_manifest(
                 .ok_or("unregistered packed compiler record kind")?;
             packed.push((key, family, value));
         }
-    }
+        Ok(())
+    })?;
     verification.verify(&receipt.record_content)?;
     if let (Some(sharing), Some(destination)) = (sharing, destination) {
         sharing.publish(&destination, packed)?;
@@ -337,7 +375,17 @@ fn write_object(
     bytes: &[u8],
     records: &mut Vec<ExportedRecord>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let revision = format!("{:x}", Sha256::digest(bytes));
+    write_verified_object(output, key, bytes, hex::encode(Sha256::digest(bytes)), records)
+}
+
+/// Write bytes whose revision the archive reader has already verified.
+fn write_verified_object(
+    output: &Path,
+    key: String,
+    bytes: &[u8],
+    revision: String,
+    records: &mut Vec<ExportedRecord>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let object = format!("objects/{revision}");
     let path = output.join(&object);
     if path.exists() {

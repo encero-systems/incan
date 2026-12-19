@@ -640,9 +640,106 @@ pub struct FactSetReceipt {
     pub semantic_facts: String,
 }
 
+/// A single-use export of one receipt-pinned archive. The caller stages objects until this cursor finishes and
+/// verifies the logical record-content receipt before publishing them.
+pub struct FactExport {
+    set: PublishedFactSet,
+    receipt: FactSetReceipt,
+    path: std::path::PathBuf,
+    directory: Vec<u8>,
+    footer: [u8; 8],
+}
+
+impl FactExport {
+    /// Select and authenticate the directory without reading any payloads.
+    pub fn open(manifest: &Path, manifest_digest: &str) -> Result<Self, String> {
+        let receipt = FactSetReceipt::read(manifest, manifest_digest)?;
+        let (set, directory, footer) = PublishedFactSet::open_directory(manifest)?;
+        receipt.require_directory(manifest, &set)?;
+        Ok(Self {
+            set,
+            receipt,
+            path: manifest.with_extension(FACT_SET_EXTENSION),
+            directory,
+            footer,
+        })
+    }
+
+    /// Whether this publication includes declaration rows eligible for shared signature extents.
+    pub fn has_declarations(&self) -> bool {
+        self.set.entries.iter().any(|entry| entry.schema.declaration)
+    }
+
+    /// Transfer each locally verified row in physical order and verify the transport before releasing its receipt.
+    pub fn stage_records<E>(
+        self,
+        mut stage: impl FnMut(String, Vec<u8>, [u8; 32]) -> Result<(), E>,
+    ) -> Result<FactSetReceipt, E>
+    where
+        E: From<io::Error>,
+    {
+        let PublishedFactSet {
+            mut file,
+            entries,
+            identities,
+            signatures,
+            ..
+        } = self.set;
+        let mut transport = Sha256::new();
+        file.rewind()?;
+        for entry in entries {
+            let value = entry.decode(&identities, &signatures, |prefix| {
+                let value = read_payload(&mut file, entry.length, prefix)?;
+                transport.update(&value[prefix.len()..]);
+                Ok(value)
+            })?;
+            stage(entry.key, value, entry.digest)?;
+        }
+        transport.update(self.directory);
+        transport.update(self.footer);
+        if hexlify(&transport.finalize()) != self.receipt.record_set_payload {
+            return Err(io::Error::other(invalid(
+                &self.path,
+                "payload digest differs from its publication receipt",
+            ))
+            .into());
+        }
+        Ok(self.receipt)
+    }
+}
+
+impl FactSetReceipt {
+    /// Admit the receipt's format and bind it to the caller's exact library publication.
+    fn read(manifest: &Path, manifest_digest: &str) -> Result<Self, String> {
+        let path = manifest.with_extension("incnfacts");
+        let content = std::fs::read(&path).map_err(|source| invalid(&path, &source.to_string()))?;
+        let receipt: Self = serde_json::from_slice(&content).map_err(|error| invalid(&path, &error.to_string()))?;
+        if receipt.schema != LOAF_FACTS_SCHEMA || receipt.manifest_digest != manifest_digest {
+            return Err(invalid(&path, "receipt names another manifest or schema"));
+        }
+        Ok(receipt)
+    }
+
+    /// Require the opened directory to match the receipt before it selects any payload range.
+    fn require_directory(&self, manifest: &Path, set: &PublishedFactSet) -> Result<(), String> {
+        if set.directory_digest != self.record_directory {
+            return Err(invalid(
+                &manifest.with_extension("incnfacts"),
+                "record directory digest differs from its publication receipt",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl PublishedFactSet {
     /// Open the fact set beside `manifest`, admitting its complete index without reading any record payloads.
     pub fn open(manifest: &Path) -> Result<Self, String> {
+        Self::open_directory(manifest).map(|(set, _, _)| set)
+    }
+
+    /// Read and validate the bounded directory tail once so export can include those same bytes in its transport hash.
+    fn open_directory(manifest: &Path) -> Result<(Self, Vec<u8>, [u8; 8]), String> {
         let path = manifest.with_extension(FACT_SET_EXTENSION);
         let read = |source: io::Error| invalid(&path, &source.to_string());
         let mut file = File::open(&path).map_err(read)?;
@@ -666,7 +763,7 @@ impl PublishedFactSet {
             identities,
             signatures,
         } = decode_directory(&bytes, start, &path).map_err(|error| invalid(&path, &error))?;
-        Ok(Self {
+        let set = Self {
             file,
             entries,
             documentation,
@@ -674,7 +771,8 @@ impl PublishedFactSet {
             signatures,
             directory_digest,
             directory_bytes: length,
-        })
+        };
+        Ok((set, bytes, footer))
     }
 
     /// Size of the encoded directory used to build the resident address table, excluding on-demand record values.
@@ -684,34 +782,9 @@ impl PublishedFactSet {
 
     /// Authenticate the directory without reading unrelated record bytes. Each subsequent read verifies its own range.
     pub fn open_for_read(manifest: &Path, manifest_digest: &str) -> Result<(Self, FactSetReceipt), String> {
-        let path = manifest.with_extension("incnfacts");
-        let content = std::fs::read(&path).map_err(|source| invalid(&path, &source.to_string()))?;
-        let receipt: FactSetReceipt =
-            serde_json::from_slice(&content).map_err(|error| invalid(&path, &error.to_string()))?;
-        if receipt.schema != LOAF_FACTS_SCHEMA || receipt.manifest_digest != manifest_digest {
-            return Err(invalid(&path, "receipt names another manifest or schema"));
-        }
+        let receipt = FactSetReceipt::read(manifest, manifest_digest)?;
         let set = Self::open(manifest)?;
-        if set.directory_digest != receipt.record_directory {
-            return Err(invalid(
-                &path,
-                "record directory digest differs from its publication receipt",
-            ));
-        }
-        Ok((set, receipt))
-    }
-
-    /// Open the exact publication named by the receipt, verifying its bytes before exposing any records to admission.
-    pub fn open_for_admission(manifest: &Path, manifest_digest: &str) -> Result<(Self, FactSetReceipt), String> {
-        let (mut set, receipt) = Self::open_for_read(manifest, manifest_digest)?;
-        let data = manifest.with_extension(FACT_SET_EXTENSION);
-        let read = |source: io::Error| invalid(&data, &source.to_string());
-        set.file.rewind().map_err(read)?;
-        let mut sha = Sha256::new();
-        io::copy(&mut set.file, &mut sha).map_err(read)?;
-        if format!("{:x}", sha.finalize()) != receipt.record_set_payload {
-            return Err(invalid(&data, "payload digest differs from its publication receipt"));
-        }
+        receipt.require_directory(manifest, &set)?;
         Ok((set, receipt))
     }
 
@@ -791,23 +864,26 @@ impl PublishedFactSet {
         }
         Ok(Some(index))
     }
-
-    /// Consume every range in physical order at the admission boundary, transferring each value to its owner.
-    pub fn into_records(mut self) -> impl Iterator<Item = io::Result<(String, Vec<u8>)>> {
-        self.entries.into_iter().map(move |entry| {
-            entry
-                .read(&mut self.file, &self.identities, &self.signatures)
-                .map(|value| (entry.key, value))
-        })
-    }
 }
 
 impl PublishedEntry {
     /// Match the exact fetched bytes against the admitted directory before any reader interprets the value.
     fn read(&self, file: &mut File, identities: &[String], signatures: &SignatureCells) -> io::Result<Vec<u8>> {
+        self.decode(identities, signatures, |prefix| {
+            read_range(file, self.start, self.length, prefix)
+        })
+    }
+
+    /// Reconstruct and verify the logical row from the exact physical bytes selected by either reader.
+    fn decode(
+        &self,
+        identities: &[String],
+        signatures: &SignatureCells,
+        read: impl FnOnce(&[u8]) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Vec<u8>> {
         let mut header = [0; MAX_PREFIX];
         let bytes = if self.schema.declaration {
-            let physical = read_range(file, self.start, self.length, &[])?;
+            let physical = read(&[])?;
             let row = if self.schema.shared_implementations || matches!(signatures, SignatureCells::Mapped(_)) {
                 ArchivedDeclaration::read_implementation(&physical, identities, signatures)
             } else {
@@ -821,7 +897,7 @@ impl PublishedEntry {
             logical
         } else {
             let prefix = self.prefix(self.length, &mut header)?;
-            read_range(file, self.start, self.length, prefix)?
+            read(prefix)?
         };
         if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.digest {
             return Err(io::Error::other(format!(
@@ -1018,6 +1094,11 @@ fn read_schemas<'a>(
 /// Read a validated byte range, placing it directly after its shared prefix in the logical row's buffer.
 fn read_range(file: &mut File, start: u64, length: u64, prefix: &[u8]) -> io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(start))?;
+    read_payload(file, length, prefix)
+}
+
+/// Read the next physical payload, preserving any reconstructed prefix outside the transport bytes.
+fn read_payload(file: &mut File, length: u64, prefix: &[u8]) -> io::Result<Vec<u8>> {
     let length = usize::try_from(length).map_err(io::Error::other)?;
     let length = length
         .checked_add(prefix.len())

@@ -160,12 +160,12 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         assert_eq!(baked.read(&record.key())?.as_deref(), Some(record.value.as_slice()));
     }
     assert!(baked.read("absent")?.is_none());
-    let (baked, receipt) = PublishedFactSet::open_for_admission(&path, &manifest_digest)?;
+    let export = internal_models_native::library_fact_archive::FactExport::open(&path, &manifest_digest)?;
     let mut verification = RecordContentVerification::default();
-    for pair in baked.into_records() {
-        let (key, value) = pair?;
+    let receipt = export.stage_records(|key, value, _| -> Result<(), Box<dyn std::error::Error>> {
         verification.record(&key, &value)?;
-    }
+        Ok(())
+    })?;
     verification.verify(&receipt.record_content)?;
     assert_eq!(published["record_content"], converted.digests.record_content);
     assert_eq!(published["semantic_facts"], converted.digests.semantic_facts);
