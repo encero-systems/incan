@@ -38,6 +38,8 @@ mod callable_arguments;
 mod collections;
 #[path = "frame_native_defaults.rs"]
 mod defaults;
+#[path = "guarded_comparison_recipe.rs"]
+mod guarded_comparison;
 #[path = "frame_native_method_uses.rs"]
 mod methods;
 #[path = "frame_native_static_uses.rs"]
@@ -483,7 +485,7 @@ impl FrameSelection<'_> {
         let mut list = facts.collection_calls.iter().enumerate();
         let mut clones = facts.owned_clones.iter();
         let mut writes = facts.static_writes.iter();
-        let mut reads = facts.static_collections.iter();
+        let mut reads = facts.static_collections.iter().enumerate();
         let mut projected = facts
             .clone_calls
             .iter()
@@ -553,9 +555,9 @@ impl FrameSelection<'_> {
                     )?;
                 }
                 ExternalUseOrder::StaticCollectionRead => {
-                    let read = reads.next().ok_or(mismatch)?;
+                    let (position, read) = reads.next().ok_or(mismatch)?;
                     self.declare_static_collection_read(
-                        read,
+                        (read, Some(position)),
                         native_owner,
                         intrinsics,
                         &location(read.storage.start),

@@ -78,7 +78,7 @@ pub(super) fn visit_statement_storage<'a>(
                 visit(DeclaredFrameInput::StaticCollectionRead(read), start);
             });
             if let Some(read) =
-                crate::frame_static_collections::checked_static_comparison(statement, statics, position, branches)
+                crate::frame_static_collections::checked_static_comparison(statement, position, branches)
                     .or_else(|| {
                         crate::frame_static_collections::checked_hashed_write(statement, statics, position, branches)
                     })

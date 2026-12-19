@@ -149,43 +149,18 @@ pub fn lower_function(
     role: DecoratorFrame,
     callable_defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
-    if role != DecoratorFrame::Normal || body.is_async {
-        return FrameSelection {
-            module,
-            program,
-            body,
-            unions,
-            file,
-            type_arguments,
-            role,
-        }
-        .prepare_eager(line_starts(source).into(), intrinsics, callable_defaults)
-        .open(NamespaceBodyDemand::GenericInstance)?
-        .lower_with_defaults(callable_defaults);
-    }
-    let declaration = prepare_frame_declaration(
+    FrameSelection {
         module,
         program,
         body,
         unions,
-        line_starts(source).into(),
         file,
-        intrinsics,
         type_arguments,
         role,
-        body.is_generator(),
-    )?;
-    lower_frame_body(
-        module,
-        program,
-        body,
-        unions,
-        file,
-        intrinsics,
-        type_arguments,
-        callable_defaults,
-        declaration,
-    )
+    }
+    .prepare_eager(line_starts(source).into(), intrinsics, callable_defaults)
+    .open(NamespaceBodyDemand::GenericInstance)?
+    .lower_with_defaults(callable_defaults)
 }
 
 /// Checked scope and placement of one ordinary frame or closed instance.
@@ -223,7 +198,7 @@ impl<'a> FrameSelection<'a> {
         self.prepare_eager(starts, intrinsics, &[])
     }
 
-    /// Close native operations for eager async frames before any executable lease can be opened.
+    /// Close eager declarations through the same inputs as prepared frames before opening the executable.
     fn prepare_eager(
         self,
         starts: Arc<[i64]>,
@@ -231,14 +206,12 @@ impl<'a> FrameSelection<'a> {
         defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
     ) -> PreparedFrame<'a> {
         let declaration = self.declare(starts, intrinsics).and_then(|mut declaration| {
-            if self.body.is_async {
-                self.declare_selected_inputs_with_defaults(
-                    intrinsics,
-                    self.role.checked_role(),
-                    &mut declaration,
-                    defaults,
-                )?;
-            }
+            self.declare_selected_inputs_with_defaults(
+                intrinsics,
+                self.role.checked_role(),
+                &mut declaration,
+                defaults,
+            )?;
             Ok(declaration)
         });
         self.with_declaration(intrinsics, declaration)

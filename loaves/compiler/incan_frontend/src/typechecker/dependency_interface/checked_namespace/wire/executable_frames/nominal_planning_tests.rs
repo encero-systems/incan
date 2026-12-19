@@ -523,6 +523,7 @@ fn check_static_collection_fields(mut frame: NominalFrameFacts) -> Result<(), St
         StaticReceiverProjection,
     };
     frame.demands.static_collections.push(StaticCollectionReadFacts {
+        reversed: false,
         storage: StaticAccessFacts {
             storage: frame
                 .canonical

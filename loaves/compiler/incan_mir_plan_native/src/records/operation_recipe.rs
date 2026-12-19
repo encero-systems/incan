@@ -8,7 +8,7 @@ use internal_models_native::namespace_operation_sites::{LexicalSite, OperationAd
 use crate::nominal::NominalRemap;
 use crate::positions::WirePositions;
 use crate::wire::{Wire, list, read_list, read_owned_wire, required, wire_fields, write_wire};
-use crate::{Callee, ExternalFunction, PlanType};
+use crate::{Callee, ExternalFunction, PlanType, Projection};
 
 use super::schema_operation_recipe::ROOT;
 use super::wire_operation_recipe::RecipePlacement;
@@ -198,12 +198,91 @@ pub enum ComparisonInstruction {
     /// A closed structural comparison on evaluated operands.
     Native(usize),
     /// Compare a guarded cell read against the other operand.
-    Guarded {
-        /// Reference to the exact read or comparison target.
-        effect: usize,
-        /// The guarded value is the right authored operand.
-        reversed: bool,
+    Guarded(GuardedComparisonRecipe),
+}
+
+/// Exact storage, guard target, and argument preparation for a guarded compared value.
+#[derive(PartialEq)]
+pub struct GuardedComparisonRecipe {
+    /// Reference to the chosen guard target in the frame's ordered effects.
+    pub effect: usize,
+    /// Reference to the issued observation helper.
+    pub helper: usize,
+    /// Cell position in the already selected unit's static table.
+    pub slot: usize,
+    /// Whether the guarded read supplies the right operand.
+    pub reversed: bool,
+    /// Closed projection of the guard's shared receiver.
+    pub projection: Projection,
+    /// Acquisition of the other operand before the cell is guarded.
+    pub argument: GuardedArgument,
+    /// The comparison executed under the issued guard.
+    pub body: GuardedComparisonBody,
+}
+
+/// The native comparison on the two places visible inside the selected guard.
+#[derive(PartialEq)]
+pub enum GuardedComparisonBody<Target = usize> {
+    /// Compare the tags of two checked fieldless enum values.
+    Tags,
+    /// Compare two loans with the declared trait or runtime ABI.
+    Borrowed {
+        /// Closed target in the frame effect pool.
+        target: Target,
+        /// Shared ABI argument type for both observed places.
+        reference: PlanType,
+        /// Negate a native equality operation to implement checked inequality.
+        negate: bool,
     },
+    /// Compare slice views, using the existing loan when that input is already a slice.
+    Sliced {
+        /// Closed comparison target in the frame effect pool.
+        target: Target,
+        /// Retained slice element type.
+        element: PlanType,
+        /// Optional vector reference for each side in written operand order.
+        vectors: [Option<PlanType>; 2],
+    },
+}
+
+impl<Target> GuardedComparisonBody<Target> {
+    /// Place the comparison's target without changing its selected argument instructions.
+    pub fn map_target<Placed>(self, place: impl FnOnce(Target) -> Placed) -> GuardedComparisonBody<Placed> {
+        match self {
+            Self::Tags => GuardedComparisonBody::Tags,
+            Self::Borrowed {
+                target,
+                reference,
+                negate,
+            } => GuardedComparisonBody::Borrowed {
+                target: place(target),
+                reference,
+                negate,
+            },
+            Self::Sliced {
+                target,
+                element,
+                vectors,
+            } => GuardedComparisonBody::Sliced {
+                target: place(target),
+                element,
+                vectors,
+            },
+        }
+    }
+}
+
+/// Observed comparisons select the other operand's storage during declaration preparation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GuardedArgument {
+    /// Borrow a checked text operand.
+    Text,
+    /// Lend the already evaluated slice.
+    Slice,
+    /// Borrow the evaluated vector or equivalent collection.
+    Collection,
+    /// Borrow according to the observation helper's closed reference ABI.
+    Nominal,
 }
 
 /// Closed collection operation using an already chosen carrier and native target.
@@ -342,9 +421,28 @@ impl OperationRoute {
         let helper = |position| matches!(effects.get(position), Some(OperationEffect::Helper { .. }));
         let valid = match self {
             Self::Race(race) => helper(race.constructor) && race.callbacks.into_iter().all(helper),
-            Self::Compare(comparison) => match comparison.instruction {
+            Self::Compare(comparison) => match &comparison.instruction {
                 ComparisonInstruction::Inline => true,
-                ComparisonInstruction::Native(effect) | ComparisonInstruction::Guarded { effect, .. } => target(effect),
+                ComparisonInstruction::Native(effect) => target(*effect),
+                ComparisonInstruction::Guarded(guarded) => {
+                    let guard = match effects.get(guarded.effect) {
+                        Some(OperationEffect::Target { callee, .. }) => match &callee.kind {
+                            crate::CalleeKind::StaticMethod(slot, _) => usize::try_from(*slot) == Ok(guarded.slot),
+                            crate::CalleeKind::LinkedStaticMethod(..) => true,
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    let body = match &guarded.body {
+                        GuardedComparisonBody::Tags => true,
+                        GuardedComparisonBody::Borrowed { target: effect, .. }
+                        | GuardedComparisonBody::Sliced { target: effect, .. } => target(*effect),
+                    };
+                    guard
+                        && body
+                        && helper(guarded.helper)
+                        && matches!(&guarded.projection, Projection::Deref(_) | Projection::DerefFields(_))
+                }
             },
             Self::Collection(collection) => collection.effect.is_none_or(target),
             Self::Call(CallOperation::Declared(effect)) => *effect < effects.len(),

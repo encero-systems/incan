@@ -5,12 +5,10 @@ use incan_mir_plan_native::{
     place as plan_place,
 };
 use incan_semantics_core::SemanticSourceTargetKind;
-use incan_semantics_core::body_ir::{
-    GlobalPlace, Operand as SourceOperand, Place as SourcePlace, PlaceElem, StaticDeclaration,
-};
+use incan_semantics_core::body_ir::{GlobalPlace, Operand as SourceOperand, Place as SourcePlace, PlaceElem};
 use internal_models_native::namespace_nominal_records::CheckedComparison;
 
-use crate::computed_statics::{guarded_static_call, has_native_static_cell, initialize_module_statics, static_owner};
+use crate::computed_statics::{declared_static_guard, has_native_static_cell, initialize_module_statics, static_owner};
 use crate::decls::static_slot;
 use crate::frame::{Builder, place_type, read_place, temporary, terminate_call, track_rvalue_moves};
 use crate::layout_types::shared_receiver_type;
@@ -33,17 +31,15 @@ pub(crate) struct GuardedComparison<'a> {
     pub(crate) other: &'a SourceOperand,
     /// Whether the source had the guarded cell on the right.
     pub(crate) reversed: bool,
-    slot: usize,
 }
 
 impl<'a> GuardedComparison<'a> {
-    /// Select only a native guarded cell whose field path can be published by checked identity.
-    pub(crate) fn checked(
+    /// Identify the checked input eligible for guarded observation. Only declaration preparation supplies storage.
+    pub(crate) fn candidate(
         operator: CheckedComparison,
         left: &'a SourceOperand,
         right: &'a SourceOperand,
-        statics: &[StaticDeclaration],
-    ) -> Result<Option<Self>, String> {
+    ) -> Option<Self> {
         for (selected, other, reversed) in [(left, right, false), (right, left, true)] {
             let SourceOperand::Place(read) = selected else { continue };
             let Some(global) = read.place.global() else { continue };
@@ -62,24 +58,15 @@ impl<'a> GuardedComparison<'a> {
             {
                 continue;
             }
-            let slot = static_slot(statics, global)?;
-            if has_native_static_cell(&statics[slot]) {
-                return Ok(Some(Self {
-                    operator,
-                    global,
-                    place: &read.place,
-                    other,
-                    reversed,
-                    slot,
-                }));
-            }
+            return Some(Self {
+                operator,
+                global,
+                place: &read.place,
+                other,
+                reversed,
+            });
         }
-        Ok(None)
-    }
-
-    /// Close the selected storage for executable lowering without repeating its cell or projection selection.
-    pub(crate) fn observation(&self, builder: &Builder, span: &SourceSpan) -> Result<StaticObservation, String> {
-        StaticObservation::for_cell(builder, self.global, self.slot, &self.place.projection, span)
+        None
     }
 }
 
@@ -182,21 +169,72 @@ impl StaticObservation {
         span: &SourceSpan,
         observe: impl FnOnce(&mut Builder, Place) -> Result<Operand, String>,
     ) -> Result<Place, String> {
+        let signature = GuardedReadSignature::observation(
+            &builder.name,
+            &builder.static_helper_suffix(self.slot),
+            self.receiver.clone(),
+            inputs.iter().map(|(ty, _)| ty.clone()),
+            result,
+            span,
+        );
+        let callee = declared_static_guard(
+            &builder.program.statics[self.slot],
+            self.slot,
+            signature.name.clone(),
+            false,
+        )?;
+        self.emit_declared(
+            builder,
+            &signature,
+            callee,
+            inputs.into_iter().map(|(_, operand)| operand).collect(),
+            span,
+            observe,
+        )
+    }
+
+    /// Build the observer place from declaration-owned projections.
+    pub(crate) fn from_projection(
+        slot: usize,
+        receiver: &PlanType,
+        projection: &Projection,
+        span: &SourceSpan,
+    ) -> Result<Self, String> {
+        let selected = match projection {
+            Projection::Deref(root) => root,
+            Projection::DerefFields(fields) => &fields.last().ok_or("empty native observer field projection")?.ty,
+            _ => return Err("invalid closed native observer projection".into()),
+        };
+        Ok(Self {
+            slot,
+            receiver: receiver.clone(),
+            place: Place {
+                local: 1,
+                projection: projection.clone(),
+                span: span.clone(),
+            },
+            selected: selected.clone(),
+        })
+    }
+
+    /// Execute an observer by lending the issued ABI and exact guard without selecting either again.
+    pub(crate) fn emit_declared(
+        self,
+        builder: &mut Builder,
+        signature: &GuardedReadSignature,
+        callee: incan_mir_plan_native::CalleeKind,
+        inputs: Vec<Operand>,
+        span: &SourceSpan,
+        observe: impl FnOnce(&mut Builder, Place) -> Result<Operand, String>,
+    ) -> Result<Place, String> {
         let GuardedReadSignature {
             name,
             parameters,
             result,
             ..
-        } = GuardedReadSignature::observation(
-            &builder.name,
-            &builder.static_helper_suffix(self.slot),
-            self.receiver,
-            inputs.iter().map(|(ty, _)| ty.clone()),
-            result,
-            span,
-        );
-        let callee = guarded_static_call(builder, self.slot, name.clone(), false)?;
-        let locals = std::iter::once(&result)
+        } = signature;
+        builder.guarded_methods.insert(name.clone());
+        let locals = std::iter::once(result)
             .chain(parameters.iter().map(|parameter| &parameter.ty))
             .map(|ty| Local {
                 ty: ty.clone(),
@@ -226,8 +264,8 @@ impl StaticObservation {
         builder.synthesized.append(&mut observer.synthesized);
         builder.guarded_methods.append(&mut observer.guarded_methods);
         builder.synthesized.push(Function::new(
-            name,
-            parameters,
+            name.clone(),
+            parameters.clone(),
             result.clone(),
             observer.locals,
             observer.blocks,
@@ -236,14 +274,8 @@ impl StaticObservation {
         let owner = static_owner(&builder.program.statics[self.slot]);
         initialize_module_statics(builder, &owner, span);
         let output = temporary(builder, result.clone(), span);
-        terminate_call(
-            builder,
-            callee,
-            inputs.into_iter().map(|(_, operand)| operand).collect(),
-            output.clone(),
-            span,
-        );
-        if snapshot_owns(&result) {
+        terminate_call(builder, callee, inputs, output.clone(), span);
+        if snapshot_owns(result) {
             builder.owned.push(output.local);
         }
         Ok(output)

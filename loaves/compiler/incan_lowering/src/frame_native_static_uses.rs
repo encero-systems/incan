@@ -12,12 +12,52 @@ impl FrameSelection<'_> {
     /// Admit the helper signature and static guard for a checked shared collection read.
     pub(super) fn declare_static_collection_read(
         &self,
-        read: &internal_models_native::namespace_nominal_records::StaticCollectionReadFacts,
+        (read, fact): (
+            &internal_models_native::namespace_nominal_records::StaticCollectionReadFacts,
+            Option<usize>,
+        ),
         native_owner: &str,
         intrinsics: &[EnumDeclaration],
         span: &SourceSpan,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
+        use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
+        if let StaticCollectionOperation::TextComparison(operator)
+        | StaticCollectionOperation::StructuralComparison(operator) = read.operation
+        {
+            let closed = super::guarded_comparison::close(
+                self,
+                read,
+                native_owner,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?;
+            let guarded = closed.map(|closed| {
+                let super::guarded_comparison::GuardedSelection {
+                    signature,
+                    kind,
+                    slot,
+                    projection,
+                    argument,
+                    body,
+                } = closed;
+                let helper = dependencies.retain_static_reader(signature, kind.clone(), span);
+                (
+                    helper,
+                    incan_mir_plan_native::Callee {
+                        kind,
+                        span: span.clone(),
+                    },
+                    slot,
+                    projection,
+                    argument,
+                    body,
+                )
+            });
+            return dependencies.operations.comparison(fact, read, operator, guarded);
+        }
         if let Some((header, kind)) = crate::frame_static_collections::declare_read(
             self,
             read,
@@ -87,18 +127,21 @@ impl FrameSelection<'_> {
 
 impl FrameDependencies<'_> {
     /// Register each observed call and retain one helper for a shared reader of the same checked cell.
-    fn retain_static_reader(&mut self, header: GuardedReadSignature, kind: CalleeKind, span: &SourceSpan) {
-        if !self
+    fn retain_static_reader(&mut self, header: GuardedReadSignature, kind: CalleeKind, span: &SourceSpan) -> usize {
+        let position = self
             .guarded_helpers
             .iter()
-            .any(|declared| declared.signature().name == header.name)
-        {
-            self.guarded_helpers
-                .push(LiftedDeclaration::StaticCollectionRead(header));
-        }
+            .position(|declared| declared.signature().name == header.name)
+            .unwrap_or_else(|| {
+                let position = self.guarded_helpers.len();
+                self.guarded_helpers
+                    .push(LiftedDeclaration::StaticCollectionRead(header));
+                position
+            });
         self.calls.push(Callee {
             kind,
             span: span.clone(),
         });
+        position
     }
 }

@@ -218,8 +218,9 @@ fn checked_access_tail(selected: NominalFrameVersion) -> String {
                 } else {
                     ""
                 };
+                let operand_order = if selected.has_operation_sites() { ",boolean" } else { "" };
                 writes.push_str(&format!(
-                            ",list<tuple<{static_access},{static_projection},option<string>,u64,option<u64>,list<{projected_operand}>{observation}{match_bindings}>>"
+                            ",list<tuple<{static_access},{static_projection},option<string>,u64,option<u64>,list<{projected_operand}>{observation}{match_bindings}{operand_order}>>"
                         ));
             }
             writes

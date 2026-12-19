@@ -100,7 +100,7 @@ pub struct OperationAddress {
 }
 
 /// An existing checked fact list that can supply an operation's native closure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OperationFactKind {
     /// Checked primitive runtime facade.
     Runtime,

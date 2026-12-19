@@ -156,7 +156,48 @@ pub(super) static COMPARISON: Shape = Shape {
         variant(
             b"guard_",
             "Guarded",
-            &[field(P0, "0", "u64"), field(P1, "1", "boolean")],
+            &[field(
+                P0,
+                "0",
+                "tuple<u64,u64,u64,boolean,enum@7b687d4be52b,enum@6f7067617267,enum@6f7067626479>",
+            )],
+        ),
+    ]),
+};
+
+pub(super) static GUARDED_ARGUMENT: Shape = Shape {
+    selector: b"opgarg\0",
+    path: "incan.native-plan-operation-guarded-argument/1",
+    body: ShapeBody::Enum(&[
+        variant(b"text__", "Text", &[]),
+        variant(b"slice_", "Slice", &[]),
+        variant(b"collct", "Collection", &[]),
+        variant(b"nomnal", "Nominal", &[]),
+    ]),
+};
+
+pub(super) static GUARDED_BODY: Shape = Shape {
+    selector: b"opgbdy\0",
+    path: "incan.native-plan-operation-guarded-body/1",
+    body: ShapeBody::Enum(&[
+        variant(b"tags__", "Tags", &[]),
+        variant(
+            b"borrow",
+            "Borrowed",
+            &[
+                field(P0, "0", "u64"),
+                field(P1, "1", "enum@234b6c9b62c7"),
+                field(P2, "2", "boolean"),
+            ],
+        ),
+        variant(
+            b"slice_",
+            "Sliced",
+            &[
+                field(P0, "0", "u64"),
+                field(P1, "1", "enum@234b6c9b62c7"),
+                field(P2, "2", "tuple<option<enum@234b6c9b62c7>,option<enum@234b6c9b62c7>>"),
+            ],
         ),
     ]),
 };

@@ -32,7 +32,6 @@ use crate::static_observations::GuardedComparison;
 /// Keep the same static operand and lexical site as the guarded comparison emitter.
 pub(crate) fn checked_static_comparison(
     source: &Statement,
-    statics: &[StaticDeclaration],
     statement: usize,
     branches: &[ClosureBranch],
 ) -> Option<StaticCollectionReadFacts> {
@@ -56,13 +55,14 @@ pub(crate) fn checked_static_comparison(
         }
         _ => return None,
     };
-    let choice = GuardedComparison::checked(operator, left, right, statics).ok()??;
+    let choice = GuardedComparison::candidate(operator, left, right)?;
     let operation = if text {
         StaticCollectionOperation::TextComparison(choice.operator)
     } else {
         StaticCollectionOperation::StructuralComparison(choice.operator)
     };
     Some(StaticCollectionReadFacts {
+        reversed: choice.reversed,
         storage: StaticAccessFacts {
             storage: choice.global.identity.clone(),
             storage_type: choice.global.ty.clone(),
@@ -225,6 +225,7 @@ fn selected_value_read(
         }
     };
     Some(StaticCollectionReadFacts {
+        reversed: false,
         storage: StaticAccessFacts {
             storage: global.identity.clone(),
             storage_type: global.ty.clone(),
@@ -264,6 +265,7 @@ pub(crate) fn checked_match(
         return None;
     }
     Some(StaticCollectionReadFacts {
+        reversed: false,
         storage: StaticAccessFacts {
             storage: global.identity.clone(),
             storage_type: global.ty.clone(),
@@ -346,6 +348,7 @@ pub(crate) fn checked_hashed_write(
         return None;
     }
     Some(StaticCollectionReadFacts {
+        reversed: false,
         storage: StaticAccessFacts {
             storage: global.identity.clone(),
             storage_type: global.ty.clone(),
@@ -404,6 +407,7 @@ pub(crate) fn checked_list_write(
         return None;
     }
     Some(StaticCollectionReadFacts {
+        reversed: false,
         storage: StaticAccessFacts {
             storage: global.identity.clone(),
             storage_type: global.ty.clone(),
@@ -473,6 +477,7 @@ pub(crate) fn checked_read(
     }
     let fields = checked_collection_fields(&read.place)?;
     Some(StaticCollectionReadFacts {
+        reversed: false,
         storage: StaticAccessFacts {
             storage: global.identity.clone(),
             storage_type: global.ty.clone(),
@@ -700,53 +705,6 @@ fn declare_guarded_observation(
     effects: &mut Vec<NativeCallee>,
 ) -> Result<Option<(GuardedReadSignature, CalleeKind)>, String> {
     let fields = &read.receiver.fields;
-    if let StaticCollectionOperation::TextComparison(comparison)
-    | StaticCollectionOperation::StructuralComparison(comparison) = read.operation
-    {
-        let selected = close_field_path(frame, root.clone(), fields, intrinsics)?;
-        if selected != PlanType::String {
-            return declare_structural_observation(
-                frame,
-                read,
-                selected,
-                (storage, slot, root),
-                (native_owner, suffix),
-                comparison,
-                intrinsics,
-                span,
-                externals,
-                effects,
-            );
-        }
-        if read.operation == StaticCollectionOperation::StructuralComparison(comparison) && read.operands.is_empty() {
-            // An untyped scalar literal cannot supply the shared text argument.
-            // Text helper rows select their own ABI even when the argument is a literal.
-            return Ok(None);
-        }
-        let parameter = PlanType::StringRef;
-        declare_native_operands(
-            frame,
-            &read.operands,
-            std::slice::from_ref(&parameter),
-            intrinsics,
-            span,
-            externals,
-            effects,
-        )?;
-        let helper = crate::strings::CheckedTextHelper::for_operation(comparison.text_helper())
-            .ok_or("checked static text comparison has no runtime operation")?;
-        externals.push(helper.declare(span));
-        let signature = GuardedReadSignature::observation(
-            native_owner,
-            suffix,
-            shared_receiver_type(root)?,
-            [parameter],
-            PlanType::Bool,
-            span,
-        );
-        let guard = declared_static_guard(storage, slot, signature.name.clone(), false)?;
-        return Ok(Some((signature, guard)));
-    }
     if matches!(
         read.operation,
         StaticCollectionOperation::FieldCopy | StaticCollectionOperation::Format(_)
@@ -803,67 +761,6 @@ fn declare_guarded_observation(
         span,
     );
     externals.push(declaration);
-    let guard = declared_static_guard(storage, slot, signature.name.clone(), false)?;
-    Ok(Some((signature, guard)))
-}
-
-/// Close the non-text operand and declare the exact comparison the guarded helper calls.
-fn declare_structural_observation(
-    frame: &FrameSelection<'_>,
-    read: &StaticCollectionReadFacts,
-    selected: PlanType,
-    (storage, slot, root): (&StaticDeclaration, usize, PlanType),
-    (native_owner, suffix): (&str, &str),
-    comparison: CheckedComparison,
-    intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
-    externals: &mut Vec<ExternalFunction>,
-    effects: &mut Vec<NativeCallee>,
-) -> Result<Option<(GuardedReadSignature, CalleeKind)>, String> {
-    let [input] = read.operands.as_slice() else {
-        return Ok(None);
-    };
-    let CheckedTextInput::Local { slot: other_slot, .. } = input.value else {
-        return Ok(None);
-    };
-    let other = match input.access {
-        CheckedOperandAccess::Direct => selected_field_type(frame, other_slot, &input.fields, intrinsics)?,
-        CheckedOperandAccess::IndexedField { .. } => {
-            let Some(other) = crate::frame_indexed_fields::declare_indexed_shared_collection_receiver(
-                frame, other_slot, input, intrinsics, span, externals, effects,
-            )?
-            else {
-                return Ok(None);
-            };
-            other
-        }
-        _ => return Ok(None),
-    };
-    let Some(parameter) = crate::operators::structural_observation_parameter(&selected, &other)? else {
-        return Ok(None);
-    };
-    let (referent, _) = crate::explicit_arguments::reference_contract(&parameter)?;
-    let other = if matches!(referent, PlanType::NativeSlice(_)) {
-        parameter.clone()
-    } else {
-        referent
-    };
-    crate::frame_comparisons::declare_closed_comparison(
-        frame,
-        [selected, other],
-        comparison.operator(),
-        intrinsics,
-        span,
-        externals,
-    )?;
-    let signature = GuardedReadSignature::observation(
-        native_owner,
-        suffix,
-        shared_receiver_type(root)?,
-        [parameter],
-        PlanType::Bool,
-        span,
-    );
     let guard = declared_static_guard(storage, slot, signature.name.clone(), false)?;
     Ok(Some((signature, guard)))
 }

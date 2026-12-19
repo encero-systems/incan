@@ -13,16 +13,17 @@ use crate::wire::{
 };
 use crate::{Callee, CalleeKind, ExternalFunction, PlanType};
 
-use super::body::{restore_type, restore_types, store_type};
+use super::body::{restore_projection, restore_type, restore_types, store_projection, store_type};
 use super::function::{restore_target, store_binding, store_target};
 use super::layout::{read_source_span, wire_source_span};
 use super::operation_recipe::{
     BorrowedOperationFrame, CallOperation, CollectionOperation, ComparisonInstruction, ComparisonOperation,
-    FormatOperation, FrameOperationRecipes, FrameOperationTable, OperandAccess, OperandSource, OperationEffect,
-    OperationFrameOrigin, OperationFrameSelector, OperationOperand, OperationRecipe, OperationRefusal, OperationResult,
-    OperationRoute, RaceOperation,
+    FormatOperation, FrameOperationRecipes, FrameOperationTable, GuardedArgument, GuardedComparisonBody,
+    GuardedComparisonRecipe, OperandAccess, OperandSource, OperationEffect, OperationFrameOrigin,
+    OperationFrameSelector, OperationOperand, OperationRecipe, OperationRefusal, OperationResult, OperationRoute,
+    RaceOperation,
 };
-use super::wire_body_records::{read_stored_type, wire_stored_type};
+use super::wire_body_records::{read_stored_projection, read_stored_type, wire_stored_projection, wire_stored_type};
 use super::wire_function_records::{StoredTarget, read_stored_target, wire_stored_target};
 
 /// Keep all operand and target positions relative to the same admitted declaration as its recipe.
@@ -301,7 +302,7 @@ impl RecipePlacement<'_> {
                 b"compar",
                 vec![
                     ordinal(comparison_code(comparison.operator)),
-                    write_comparison(&comparison.instruction),
+                    self.write_comparison(&comparison.instruction)?,
                 ],
             ),
             OperationRoute::Collection(collection) => alternative(
@@ -337,7 +338,7 @@ impl RecipePlacement<'_> {
             }),
             (b"compar", [operator, instruction]) => OperationRoute::Compare(ComparisonOperation {
                 operator: read_comparison_code(&operator.value)?,
-                instruction: read_comparison(&instruction.value)?,
+                instruction: self.read_comparison(&instruction.value)?,
             }),
             (b"collct", [receiver, effect]) => OperationRoute::Collection(CollectionOperation {
                 receiver: self.read_type(&receiver.value)?,
@@ -357,6 +358,116 @@ impl RecipePlacement<'_> {
             (b"refdst", []) => OperationRoute::Refusal(OperationRefusal::Destination),
             (b"refopr", [operand]) => OperationRoute::Refusal(OperationRefusal::Operand(read_ordinal(&operand.value)?)),
             _ => return Err("invalid native recipe route".into()),
+        })
+    }
+    /// Encode the chosen guard, helper, and already closed projection in the declaration's placement.
+    fn write_comparison(&mut self, value: &ComparisonInstruction) -> Result<Wire, String> {
+        Ok(match value {
+            ComparisonInstruction::Inline => unit(b"inline"),
+            ComparisonInstruction::Native(effect) => indexed(b"native", *effect),
+            ComparisonInstruction::Guarded(recipe) => alternative(
+                b"guard_",
+                vec![Wire::Tuple(vec![
+                    ordinal(recipe.effect),
+                    ordinal(recipe.helper),
+                    ordinal(recipe.slot),
+                    Wire::Boolean(recipe.reversed),
+                    wire_stored_projection(&store_projection(&recipe.projection, self.remap)?)?,
+                    unit(match recipe.argument {
+                        GuardedArgument::Text => b"text__",
+                        GuardedArgument::Slice => b"slice_",
+                        GuardedArgument::Collection => b"collct",
+                        GuardedArgument::Nominal => b"nomnal",
+                    }),
+                    self.write_guarded_body(&recipe.body)?,
+                ])],
+            ),
+        })
+    }
+
+    /// Restore the guard without choosing the receiver projection or operand acquisition again.
+    fn read_comparison(&mut self, value: &Wire) -> Result<ComparisonInstruction, String> {
+        Ok(match wire_variant(value)? {
+            (b"inline", []) => ComparisonInstruction::Inline,
+            (b"native", [effect]) => ComparisonInstruction::Native(read_ordinal(&effect.value)?),
+            (b"guard_", [value]) => {
+                let [effect, helper, slot, reversed, projection, argument, body] = tuple_items(&value.value, 7)? else {
+                    return Err("invalid closed guard comparison".into());
+                };
+                let argument = match wire_variant(argument)? {
+                    (b"text__", []) => GuardedArgument::Text,
+                    (b"slice_", []) => GuardedArgument::Slice,
+                    (b"collct", []) => GuardedArgument::Collection,
+                    (b"nomnal", []) => GuardedArgument::Nominal,
+                    _ => return Err("invalid native recipe guarded comparison argument".into()),
+                };
+                ComparisonInstruction::Guarded(GuardedComparisonRecipe {
+                    effect: read_ordinal(effect)?,
+                    helper: read_ordinal(helper)?,
+                    slot: read_ordinal(slot)?,
+                    reversed: boolean_value(reversed)?,
+                    projection: restore_projection(&read_stored_projection(projection, &self.positions)?, self.remap)?,
+                    argument,
+                    body: self.read_guarded_body(body)?,
+                })
+            }
+            _ => return Err("invalid native recipe comparison instruction".into()),
+        })
+    }
+
+    /// Write one closed comparison instruction for the guard's already positioned operands.
+    fn write_guarded_body(&mut self, body: &GuardedComparisonBody) -> Result<Wire, String> {
+        Ok(match body {
+            GuardedComparisonBody::Tags => unit(b"tags__"),
+            GuardedComparisonBody::Borrowed {
+                target,
+                reference,
+                negate,
+            } => alternative(
+                b"borrow",
+                vec![ordinal(*target), self.write_type(reference)?, Wire::Boolean(*negate)],
+            ),
+            GuardedComparisonBody::Sliced {
+                target,
+                element,
+                vectors: [left, right],
+            } => alternative(
+                b"slice_",
+                vec![
+                    ordinal(*target),
+                    self.write_type(element)?,
+                    Wire::Tuple(vec![
+                        optional(left, |ty| self.write_type(ty))?,
+                        optional(right, |ty| self.write_type(ty))?,
+                    ]),
+                ],
+            ),
+        })
+    }
+
+    /// Restore the guard's inner instruction without classifying the nominal or sequence again.
+    fn read_guarded_body(&mut self, wire: &Wire) -> Result<GuardedComparisonBody, String> {
+        Ok(match wire_variant(wire)? {
+            (b"tags__", []) => GuardedComparisonBody::Tags,
+            (b"borrow", [target, reference, negate]) => GuardedComparisonBody::Borrowed {
+                target: read_ordinal(&target.value)?,
+                reference: self.read_type(&reference.value)?,
+                negate: boolean_value(&negate.value)?,
+            },
+            (b"slice_", [target, element, vectors]) => {
+                let [left, right] = tuple_items(&vectors.value, 2)? else {
+                    return Err("invalid closed guard slice input count".into());
+                };
+                GuardedComparisonBody::Sliced {
+                    target: read_ordinal(&target.value)?,
+                    element: self.read_type(&element.value)?,
+                    vectors: [
+                        read_optional(left, |ty| self.read_type(&ty[0]))?,
+                        read_optional(right, |ty| self.read_type(&ty[0]))?,
+                    ],
+                }
+            }
+            _ => return Err("invalid native recipe guarded comparison body".into()),
         })
     }
 }
@@ -429,30 +540,6 @@ fn read_origin(value: &Wire) -> Result<OperationFrameOrigin, String> {
         b"decini" => OperationFrameOrigin::DecoratorInitializer(position),
         b"instnc" => OperationFrameOrigin::ClosedInstance(position),
         _ => return Err("invalid native recipe frame role".into()),
-    })
-}
-
-/// The comparison instruction refers to the same declaration effect as the enclosing operation.
-fn write_comparison(value: &ComparisonInstruction) -> Wire {
-    match *value {
-        ComparisonInstruction::Inline => unit(b"inline"),
-        ComparisonInstruction::Native(effect) => indexed(b"native", effect),
-        ComparisonInstruction::Guarded { effect, reversed } => {
-            alternative(b"guard_", vec![ordinal(effect), Wire::Boolean(reversed)])
-        }
-    }
-}
-
-/// Read a comparison's chosen effect and operand orientation.
-fn read_comparison(value: &Wire) -> Result<ComparisonInstruction, String> {
-    Ok(match wire_variant(value)? {
-        (b"inline", []) => ComparisonInstruction::Inline,
-        (b"native", [effect]) => ComparisonInstruction::Native(read_ordinal(&effect.value)?),
-        (b"guard_", [effect, reversed]) => ComparisonInstruction::Guarded {
-            effect: read_ordinal(&effect.value)?,
-            reversed: boolean_value(&reversed.value)?,
-        },
-        _ => return Err("invalid native recipe comparison instruction".into()),
     })
 }
 

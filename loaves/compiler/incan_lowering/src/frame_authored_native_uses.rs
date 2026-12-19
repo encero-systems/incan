@@ -137,9 +137,13 @@ impl FrameSelection<'_> {
             DeclaredFrameInput::StaticWrite(write) => {
                 self.declare_static_write(&write, native_owner, intrinsics, &location(start), dependencies)
             }
-            DeclaredFrameInput::StaticCollectionRead(read) => {
-                self.declare_static_collection_read(&read, native_owner, intrinsics, &location(start), dependencies)
-            }
+            DeclaredFrameInput::StaticCollectionRead(read) => self.declare_static_collection_read(
+                (&read, None),
+                native_owner,
+                intrinsics,
+                &location(start),
+                dependencies,
+            ),
             DeclaredFrameInput::StaticMethod(call) => self.retain_native_use(
                 FrameNativeUse::StaticMethod(&call),
                 intrinsics,

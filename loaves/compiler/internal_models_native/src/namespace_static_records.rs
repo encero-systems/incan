@@ -179,6 +179,9 @@ pub struct StaticCollectionReadFacts {
     pub receiver: StaticReceiverProjection,
     /// Typed operation selected by checking.
     pub operation: StaticCollectionOperation,
+    /// A guarded comparison's source cell was its right operand.
+    #[serde(skip)]
+    pub reversed: bool,
     /// Number of written inputs after the guarded receiver.
     pub arity: usize,
     /// Whole checked destination when its intrinsic result selects linkage.

@@ -178,6 +178,7 @@ mod open_trait_calls;
 pub use open_source_traits::{
     OpenSourceBound, OpenSourceField, OpenSourceSlot, OpenSourceTrait, open_native_trait_path,
 };
+mod guarded_comparison_body;
 mod newtype_constants;
 mod newtype_hooks;
 mod newtype_sums;

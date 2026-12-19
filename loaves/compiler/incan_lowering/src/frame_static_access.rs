@@ -111,6 +111,7 @@ fn scalar_access(
     branches: &[ClosureBranch],
 ) -> StaticCollectionReadFacts {
     StaticCollectionReadFacts {
+        reversed: false,
         storage,
         receiver: StaticReceiverProjection {
             fields: Vec::new(),

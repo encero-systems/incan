@@ -23,22 +23,21 @@ pub(crate) struct OperationClosure {
 
 /// Index the already admitted fact positions without reopening the checked executable.
 struct RetainedSites {
-    collections: BTreeMap<usize, OperationAddress>,
+    facts: BTreeMap<(OperationFactKind, usize), OperationAddress>,
     race_arms: BTreeMap<(SiteOrdinal, usize), SiteOrdinal>,
 }
 
 impl OperationClosure {
     /// Bind the retained checked directory once before closing any positioned declaration inputs.
     pub(crate) fn retain(&mut self, sites: &CheckedOperationSites) {
-        let collections = sites
+        let facts = sites
             .operations
             .iter()
             .flat_map(|operation| {
                 operation
                     .facts
                     .iter()
-                    .filter(|fact| fact.kind == OperationFactKind::Collection)
-                    .map(|fact| (fact.position, operation.address))
+                    .map(|fact| ((fact.kind, fact.position), operation.address))
             })
             .collect();
         let race_arms = sites
@@ -51,7 +50,7 @@ impl OperationClosure {
             })
             .collect();
         self.table.sites = Arc::clone(&sites.sites);
-        self.retained = Some(RetainedSites { collections, race_arms });
+        self.retained = Some(RetainedSites { facts, race_arms });
     }
 
     /// Close one race from its checked moves and its just-declared pair of callbacks and constructor.
@@ -104,6 +103,83 @@ impl OperationClosure {
         Ok(())
     }
 
+    /// Close either the exact selected guard or the explicit ordinary outcome for this checked candidate.
+    pub(crate) fn comparison(
+        &mut self,
+        fact: Option<usize>,
+        read: &internal_models_native::namespace_nominal_records::StaticCollectionReadFacts,
+        operator: internal_models_native::namespace_nominal_records::CheckedComparison,
+        guarded: Option<(
+            usize,
+            incan_mir_plan_native::Callee,
+            usize,
+            incan_mir_plan_native::Projection,
+            incan_mir_plan_native::operation_recipe::GuardedArgument,
+            incan_mir_plan_native::operation_recipe::GuardedComparisonBody<incan_mir_plan_native::Callee>,
+        )>,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::{
+            ComparisonInstruction, ComparisonOperation, GuardedComparisonRecipe,
+        };
+
+        let address = if let Some(fact) = fact {
+            let Some(retained) = &self.retained else { return Ok(()) };
+            *retained
+                .facts
+                .get(&(OperationFactKind::StaticCollection, fact))
+                .ok_or("checked comparison has no operation site")?
+        } else {
+            OperationAddress {
+                site: self
+                    .authored
+                    .statement(&read.receiver.branches, read.receiver.statement),
+                input: OperationInput::Primary,
+            }
+        };
+        let (instruction, effects) = if let Some((position, callee, slot, projection, argument, body)) = guarded {
+            let effect = self.table.effects.len();
+            let helper = effect + 1;
+            self.table.effects.extend([
+                OperationEffect::Target { callee, external: None },
+                OperationEffect::Helper {
+                    position,
+                    evaluator: None,
+                },
+            ]);
+            let mut effects = vec![effect, helper];
+            let body = body.map_target(|callee| {
+                let position = self.table.effects.len();
+                self.table
+                    .effects
+                    .push(OperationEffect::Target { callee, external: None });
+                effects.push(position);
+                position
+            });
+            (
+                ComparisonInstruction::Guarded(GuardedComparisonRecipe {
+                    effect,
+                    helper,
+                    slot,
+                    reversed: read.reversed,
+                    projection,
+                    argument,
+                    body,
+                }),
+                effects,
+            )
+        } else {
+            (ComparisonInstruction::Inline, Vec::new())
+        };
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Compare(ComparisonOperation { operator, instruction }),
+            operands: Vec::new(),
+            result: OperationResult::Temporary(incan_mir_plan_native::PlanType::Bool),
+            effects,
+        });
+        Ok(())
+    }
+
     /// Borrow retained positions or intern the same checked branch vocabulary for direct source.
     fn race_sites(
         &mut self,
@@ -115,8 +191,8 @@ impl OperationClosure {
                 return Ok(None);
             };
             let address = *retained
-                .collections
-                .get(&fact)
+                .facts
+                .get(&(OperationFactKind::Collection, fact))
                 .ok_or("checked race has no operation site")?;
             let arm = |position| {
                 retained

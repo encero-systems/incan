@@ -254,6 +254,9 @@ pub(super) fn project_static_collection_read(read: &StaticCollectionReadFacts, v
                 .collect(),
         ));
     }
+    if version.has_operation_sites() {
+        fields.push(read.reversed.project());
+    }
     Cell::Tuple(fields)
 }
 
@@ -264,6 +267,11 @@ pub(super) fn restore_static_collection_read(
 ) -> Result<StaticCollectionReadFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace guarded collection read".into());
+    };
+    let reversed = if version.has_operation_sites() {
+        bool::restore(fields.pop().ok_or("missing checked guarded comparison operand order")?)?
+    } else {
+        false
     };
     let match_bindings = if version.has_static_matches() {
         let Some(Cell::List(bindings)) = fields.pop() else {
@@ -338,6 +346,11 @@ pub(super) fn restore_static_collection_read(
     let receiver = restore_projection(receiver, version, true)?;
     let mut matched_locals = BTreeSet::new();
     if storage.storage.kind != SemanticSourceTargetKind::Static
+        || reversed
+            && !matches!(
+                operation,
+                StaticCollectionOperation::TextComparison(_) | StaticCollectionOperation::StructuralComparison(_)
+            )
         || !operation.accepts_arity(arity)
         || matches!(operation, StaticCollectionOperation::TextComparison(_)) && result.is_some()
         || matches!(
@@ -367,6 +380,7 @@ pub(super) fn restore_static_collection_read(
         storage,
         receiver,
         operation,
+        reversed,
         arity,
         result,
         operands,
