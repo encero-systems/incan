@@ -16,6 +16,20 @@ use incan_driver::testing::types::{DiscoveryResult, FixtureInfo};
 use incan_frontend::ast::{Declaration, Program};
 use incan_frontend::decorator_resolution::collect_declaration_import_aliases;
 
+/// The directories that can supply conftests, starting at the test file and ending at its nearest tests root.
+pub(crate) fn fixture_directories(test_file: &Path) -> impl Iterator<Item = &Path> {
+    let parents = test_file.ancestors().skip(1);
+    let root = parents
+        .clone()
+        .find(|directory| directory.file_name().is_some_and(|name| name == "tests"));
+    parents.take_while(move |directory| root.is_some_and(|tests| directory.starts_with(tests)))
+}
+
+/// The fixture source slot whose presence controls discovery in this directory.
+pub(crate) fn fixture_source(directory: &Path) -> PathBuf {
+    directory.join("conftest.incn")
+}
+
 /// One `conftest.incn` a test file receives fixtures from, and the fixtures it declares.
 pub(crate) struct Conftest {
     pub(crate) path: PathBuf,
@@ -45,18 +59,7 @@ impl ConftestCensus {
         context: &CollectionEvalContext,
         session: &CompilationSession,
     ) -> Result<Vec<Arc<Conftest>>, String> {
-        let Some(root) = test_file
-            .ancestors()
-            .skip(1)
-            .find(|directory| directory.file_name().and_then(|name| name.to_str()) == Some("tests"))
-        else {
-            return Ok(Vec::new());
-        };
-        let directories: Vec<&Path> = test_file
-            .ancestors()
-            .skip(1)
-            .take_while(|directory| directory.starts_with(root))
-            .collect();
+        let directories: Vec<&Path> = fixture_directories(test_file).collect();
         let mut chain = Vec::new();
         for directory in directories.iter().rev() {
             if !self.directories.contains_key(*directory) {
@@ -79,7 +82,7 @@ impl ConftestCensus {
         context: &CollectionEvalContext,
         session: &CompilationSession,
     ) -> Result<Option<Arc<Conftest>>, String> {
-        let path = directory.join("conftest.incn");
+        let path = fixture_source(directory);
         if !path.is_file() {
             return Ok(None);
         }

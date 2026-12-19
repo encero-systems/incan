@@ -368,6 +368,13 @@ pub(crate) fn debug_root_span(body: Span, definition: Span) -> Span {
 /// records, so a file checked as itself resolves against itself. Each copy lives in the temporary directory under its
 /// file's stem and a digest of its text, so an unchanged text reuses its copy.
 pub(crate) fn retain_checked_sources(checked: &[(PathBuf, String)]) -> Result<(), String> {
+    retain_checked_source_refs(checked.iter().map(|(file, text)| (file, text)))
+}
+
+/// Record the same checked texts from a borrow of the test layout's existing overlay index.
+pub(crate) fn retain_checked_source_refs<'a>(
+    checked: impl IntoIterator<Item = (&'a PathBuf, &'a String)>,
+) -> Result<(), String> {
     let mut copies = BTreeMap::new();
     for (file, text) in checked {
         let digest: String = Sha256::digest(text.as_bytes())

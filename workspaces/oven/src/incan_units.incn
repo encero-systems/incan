@@ -61,7 +61,7 @@ from compiler_refusals import (
     PreparedWarnings, check_or_replay, ordinary_compilation, retain_checked_warnings, warning_identity,
 )
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
-from compiler_worker import relay_console
+from compiler_worker import TestWorker, relay_console
 from core_process import wait_for_command
 from exit_status import waited_status
 from engine_overlay import EDITOR_DOCUMENT_SCHEMA
@@ -261,6 +261,7 @@ pub def make_unit(
     development: bool = false,
     provider_body_work: Option[ProviderBodyWork] = None,
     for_execution: bool = false,
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[Made, str]:
     """
     Compile the described program, library or test unit to `output`, and name the file that starts it.
@@ -285,7 +286,8 @@ pub def make_unit(
             shared_provider_paths=built.shared_provider_paths,
         ))
     return obtain_executable(
-        ready, toolchain, output, unit_key(ready, toolchain)?, development, for_execution=for_execution,
+        ready, toolchain, output, unit_key(ready, toolchain)?, development,
+        for_execution=for_execution, test_worker=test_worker,
     )
 
 
@@ -383,6 +385,7 @@ pub def obtain_executable(
     for_execution: bool = false,
     launch_identity: str = "",
     documentation: SignatureDocSelection = SignatureDocSelection(),
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[Made, str]:
     """
     Obtain the executable of `key` from the home bakery and make `output` a view of it.
@@ -413,7 +416,7 @@ pub def obtain_executable(
             scratch = Some(directory)
         completed = compile_staged(
             unit, toolchain, local, key, key.refusal, shared, graph_body_records, records_directory,
-            report_directory=report_directory,
+            report_directory=report_directory, test_worker=test_worker,
         )?
         return Ok(Made(code=completed.code, launch=local, evaluations=1, scratch=scratch,
             plan_module_selection_digest=completed.plan_module_selection_digest))
@@ -426,6 +429,7 @@ pub def obtain_executable(
         return bake_executable(
             store, launch_identity, output, unit, toolchain, key, "", shared, defer_publication, ranked,
             graph_body_records, records_directory, report_directory, held, plan_reads, for_execution,
+            test_worker=test_worker,
         )
     selected = linkage_key(key, shared)?
     identity = unit_identity(selected)
@@ -435,11 +439,17 @@ pub def obtain_executable(
         warnings = warning_identity(key)?
         retained.append(warnings)
     registration = Registration.start(store, unit.project_root, registration_label(unit, shared)?, retained)?
-    mut made = obtain_registered_executable(
-        store, identity, output, unit, toolchain, key, warnings, shared, defer_publication,
-        ranked, graph_body_records, records_directory, report_directory, retry, checker_page_count,
-        recheck_provider_callers, recompile, plan_reads, for_execution, documentation,
-    )?
+    admission = obtain_registered_executable(store, identity, output, unit, retry, recompile, documentation)?
+    mut made = match admission:
+        ExecutableAdmission.Reused(fact) => reuse_executable(
+            store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
+            graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution,
+        )?
+        ExecutableAdmission.Held(held) => bake_executable(
+            store, identity, output, unit, toolchain, key, warnings, shared, defer_publication, ranked,
+            graph_body_records, records_directory, report_directory, held, plan_reads, for_execution,
+            documentation, test_worker,
+        )?
     if made.code == 0:
         if defer_publication:
             made.registration = Some(Rc.new(registration))
@@ -448,38 +458,33 @@ pub def obtain_executable(
     return Ok(made)
 
 
+enum ExecutableAdmission:
+    """The selected executable or the exclusive claim to fill a registered miss."""
+
+    Reused(Fact)
+    Held(LockGuard)
+
+
 def obtain_registered_executable(
-    store: Path, identity: str, output: Path, unit: UnitDescription, toolchain: Toolchain, key: Key,
-    warnings: str, shared: bool, defer_publication: bool, ranked: Option[RankedBuildInputs],
-    graph_body_records: Option[list[SelectedBodyPage]], records_directory: Option[Path],
-    report_directory: Option[Path], retry: Option[NativeUnit], checker_page_count: int,
-    recheck_provider_callers: bool, recompile: bool, plan_reads: PlanReads, for_execution: bool,
-    documentation: SignatureDocSelection,
-) -> Result[Made, str]:
-    """Reuse or bake the executable while its pending registration leases it and its closure."""
+    store: Path, identity: str, output: Path, unit: UnitDescription, retry: Option[NativeUnit],
+    recompile: bool, documentation: SignatureDocSelection,
+) -> Result[ExecutableAdmission, str]:
+    """Resolve reuse before and after the producer claim, while the pending registration leases the unit."""
     label = f"unit {crate_name(unit)} {unit.kind}"
-    # 1. An admitted retry keeps its payload only for this exact executable identity.
     payload = retry_payload(retry, identity, output.name())?
     foreign_retry = retry is not None and payload is None
     if let Some(fact) = reusable_executable(
         store, identity, output, payload, recompile, foreign_retry, unit, documentation,
     )?:
-        made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
-            graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution)?
         trace(f"{label}: reused")
-        return Ok(made)
-    # 2. A concurrent build waits here, and then finds the fact it needs. The claim is held until this returns.
+        return Ok(ExecutableAdmission.Reused(fact))
     held = claim(store, identity)?
-    # 3. A bake another command finished while this one waited is used, not repeated.
     if let Some(fact) = reusable_executable(
         store, identity, output, payload, recompile, foreign_retry, unit, documentation,
     )?:
-        made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
-            graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution)?
         trace(f"{label}: reused (built meanwhile by another command)")
-        return Ok(made)
-    return bake_executable(store, identity, output, unit, toolchain, key, warnings, shared, defer_publication,
-        ranked, graph_body_records, records_directory, report_directory, held, plan_reads, for_execution, documentation)
+        return Ok(ExecutableAdmission.Reused(fact))
+    return Ok(ExecutableAdmission.Held(held))
 
 
 def private_executable_directory(output: Path) -> Result[TemporaryDirectory, str]:
@@ -498,6 +503,7 @@ def bake_executable(
     graph_body_records: Option[list[SelectedBodyPage]], records_directory: Option[Path],
     report_directory: Option[Path], held: LockGuard, plan_reads: PlanReads, for_execution: bool,
     documentation: SignatureDocSelection = SignatureDocSelection(),
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[Made, str]:
     """Compile a missing executable and preserve its producer claim through publication."""
     # 4. A failed bake publishes nothing; its staging directory goes with it.
@@ -524,6 +530,7 @@ def bake_executable(
         records_directory,
         staged_warnings,
         report_directory,
+        test_worker,
     )?
     if completed.code != 0:
         _ = staged.remove_tree()
@@ -700,12 +707,14 @@ def compile_staged(
     records_directory: Option[Path] = None,
     checked_warnings: Option[Path] = None,
     report_directory: Option[Path] = None,
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[PreparedUnitCompletion, str]:
     """Compile a unit to its staged name and retain its successful dispatch authority."""
     return compile_prepared_unit_completion(
         unit, toolchain, staged, Some(key), UnitCompileOptions(
             reason=reason, development=shared, graph_body_records=graph_body_records,
-            records_directory=records_directory, checked_warnings=checked_warnings, report_directory=report_directory,
+            records_directory=records_directory, checked_warnings=checked_warnings,
+            report_directory=report_directory, test_worker=test_worker,
         ),
     )
 

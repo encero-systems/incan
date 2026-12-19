@@ -21,6 +21,7 @@ from std.fs import Path
 from std.json import JsonValue
 from files import parse_json, read, read_bytes, write
 from bakery import bakery, fact_file
+from compiler_worker import TestWorker
 from incan_units import Made, ProgramLaunch, make_unit, stored_executable, test_report, test_source_name
 from pub::incan_platform.children import ChildTerminal, spawn_unmasked, terminal_from_status
 from exit_status import signal_text
@@ -128,12 +129,16 @@ pub def tests_binary(unit: UnitDescription) -> Path:
     return stored_executable(unit, f"tests/{test_source_name(unit)}")
 
 
-pub def compile_tests(unit: UnitDescription, toolchain: Toolchain) -> Result[Made, str]:
+pub def compile_tests(
+    unit: UnitDescription, toolchain: Toolchain, test_worker: Option[Rc[TestWorker]] = None,
+) -> Result[Made, str]:
     """
     Compile a test unit once, unless its stored executable is current; the compiler's status and the executable. A
     test module of a project links the project's shared library (`project_library`) rather than compiling its modules.
     """
-    return make_unit(with_project_library(unit)?, toolchain, tests_binary(unit), true, for_execution=true)
+    return make_unit(
+        with_project_library(unit)?, toolchain, tests_binary(unit), true, for_execution=true, test_worker=test_worker,
+    )
 
 
 pub def run_tests(unit: UnitDescription, toolchain: Toolchain) -> Result[i32, str]:
@@ -404,6 +409,13 @@ def cases_from_report(
 ) -> Result[list[TestCase], str]:
     """Collect metadata without running a program or reopening a replaceable report."""
     document = parse_json(read(report)?)?
+    return decode_cases(document, binary, file, label, path, selected)
+
+
+pub def decode_cases(
+    document: JsonValue, binary: Path, file: str, label: str, path: str, selected: Option[ProgramLaunch] = None,
+) -> Result[list[TestCase], str]:
+    """Name cases from the compiler's census or from the companion to a selected executable."""
     tests = array(document, []).map_err((_) => "compiler test report must be an array")?
     mut cases: list[TestCase] = []
     for test in tests:
@@ -574,6 +586,15 @@ def selection(cases: list[TestCase], runner: RunnerOptions) -> Result[tuple[list
     The tests a run selects, in run order, and the shuffle seed when it shuffles. Slow tests need `--slow`; marker
     selection needs the compiler's marker report.
     """
+    chosen = matching_cases(cases, runner)?
+    if not runner.shuffle:
+        return Ok((chosen, None))
+    seed = shuffle_seed(runner.seed)
+    return Ok(([chosen[index] for index in shuffled(len(chosen), seed)], Some(seed)))
+
+
+pub def matching_cases(cases: list[TestCase], runner: RunnerOptions) -> Result[list[TestCase], str]:
+    """Apply case selection and marker policy in discovery order before choosing a test partition."""
     marker_policy = runner.markers != "" or runner.strict_markers
     for test_case in cases:
         if marker_policy and not test_case.marked:
@@ -591,10 +612,7 @@ def selection(cases: list[TestCase], runner: RunnerOptions) -> Result[tuple[list
         if not markers_match(runner.markers, test_case.markers())?:
             continue
         chosen.append(test_case)
-    if not runner.shuffle:
-        return Ok((chosen, None))
-    seed = shuffle_seed(runner.seed)
-    return Ok(([chosen[index] for index in shuffled(len(chosen), seed)], Some(seed)))
+    return Ok(chosen)
 
 
 model TestJob:

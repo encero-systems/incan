@@ -42,7 +42,8 @@ from darwin_executable import normalize_release_executable
 from bakery import bakery
 from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay_status, replay_checked_warnings
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
-from compiler_worker import compile_resident, macro_handoff_status, served_resident
+from rust::std::rc import Rc
+from compiler_worker import TestWorker, compile_resident, macro_handoff_status, served_resident
 from native_macro_handoff import submitted_handoff
 from compiler_body_rows import PROJECT_SOURCE_MODULES_MARKER
 pub from compiler_plan_frames import FRAME_LIST
@@ -152,6 +153,7 @@ pub model UnitCompileOptions:
     pub provider_counts: Option[bool] = None
     pub caller_activation: Option[CallerActivation] = None
     pub native_library_reuse: Option[NativeLibraryReuse] = None
+    pub test_worker: Option[Rc[TestWorker]] = None
 
 
 pub def compile_prepared_unit_completion(
@@ -175,6 +177,7 @@ pub def compile_prepared_unit_completion(
     trace_boundary("unit_write_begin")
     path, selected_rust = write_selected_unit(
         unit, compiled, None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
+        test_worker=options.test_worker,
     )?
     trace_boundary("unit_written")
     output.parent().mkdir(true, true).map_err((error) => f"{output.parent().0}: {error.message()}")?
@@ -199,7 +202,7 @@ pub def compile_prepared_unit_completion(
     trace_boundary("compiler_request")
     outcome = compile_or_replay_status(
         unit, toolchain, invocation, native, bakery()?, key, options.reason, take(options.checked_warnings),
-        selected_rust, take(options.caller_activation), previous_native_inputs,
+        selected_rust, take(options.caller_activation), previous_native_inputs, take(options.test_worker),
     )?
     if outcome.code != 0:
         return Ok(PreparedUnitCompletion(code=outcome.code, rejection=outcome.rejection))
@@ -690,7 +693,7 @@ pub def write_unit(
 
 def write_selected_unit(
     unit: UnitDescription, compiled: str, owner: Option[Path], described: str,
-    rust_reader: Option[Toolchain], typed: bool,
+    rust_reader: Option[Toolchain], typed: bool, test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[tuple[Path, str], str]:
     """
     Publish a description, retaining its generation only while the exact description witness remains valid.
@@ -716,7 +719,7 @@ def write_selected_unit(
     mut generation = described.clone()
     if let Some(toolchain) = rust_reader:
         if supports_rust_records(toolchain):
-            ready = bind_request_rust_records(ready, toolchain)?
+            ready = bind_request_rust_records(ready, toolchain, test_worker=test_worker)?
         else:
             facts = directory.joinpath(f"{name}.rust-facts")
             facts.mkdir(true, true).map_err((error) => f"{facts.0}: {error.message()}")?

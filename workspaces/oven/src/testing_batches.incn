@@ -3,8 +3,231 @@ Test batches: under one job, the test modules that share a plain session-scoped 
 one test unit and run in one process, so the fixture is set up once for all of them, as 0.5.1's single worker does.
 """
 
+from rust::std::rc import Rc
+from rust::std::ops import Deref
 from std.fs import Path
-from testing import TestCase
+from std.json import JsonValue
+from compiler_refusals import completed
+from compiler_worker import Completion, TestWorker, open_test_worker, show_compiler_warnings
+from files import parse_json
+from json_fields import array_value, required_text
+from program_authority import program_policy
+from project_library import with_testing_features
+from runner_options import RunnerOptions
+from rust_activation import ActivationPurpose
+from rust_target import decoded
+from scratch import scratch_directory
+from testing import TestCase, compile_tests, decode_cases, matching_cases, may_select, selected_cases, tests_binary
+from toolchain import Toolchain
+from unit import UnitDescription, describe, with_c_abi_target
+from unit_options import Options
+from unit_rust import toolchain_for
+from unit_transport import publish_unit_document
+
+
+pub model Collected:
+    """The selected cases and the first failed compilation's status, or zero."""
+
+    pub cases: list[TestCase] = []
+    pub compiled: i32 = 0
+
+
+model TestModule:
+    """The caller's spelling and the complete descriptor used if this module leads a test unit."""
+
+    position: int
+    source: Path
+    unit: UnitDescription
+
+
+model ModuleCollection:
+    """One invocation's partitions, indexed at the source position of their leading module."""
+
+    partitions: Dict[int, Collected] = {}
+
+    def ordered(self, count: int) -> Collected:
+        """Return the cases and the first compilation status in source order."""
+        mut result = Collected()
+        for position in range(count):
+            if let Some(partition) = self.partitions.get(position):
+                result.cases.extend(partition.cases)
+                if result.compiled == 0:
+                    result.compiled = partition.compiled
+        return result
+
+    def collect_context(
+        mut self, options: Options, runner: RunnerOptions, members: list[TestModule], root: Path, here: Path,
+    ) -> Result[None, str]:
+        """Keep the request's descriptor and worker alive through all the selected executable admissions."""
+        scratch = scratch_directory()?
+        lease = scratch.path().joinpath("test-census.json")
+        mut descriptor = members[0].unit.clone()
+        descriptor.test_batch = [member.unit.source for member in members[1:]]
+        toolchain = toolchain_for(descriptor)?
+        publish_unit_document(lease, descriptor, false)?
+        worker, resident = open_test_worker(toolchain, lease, runner.list)?
+        collected = self.use_census(options, runner, members, root, here, toolchain, lease, worker, resident)
+        if let Some(active) = worker:
+            active.deref().finish(toolchain)?
+        return collected
+
+    def use_census(
+        mut self, options: Options, runner: RunnerOptions, members: list[TestModule], root: Path,
+        here: Path, toolchain: Toolchain, lease: Path, worker: Option[Rc[TestWorker]], resident: Option[Completion],
+    ) -> Result[None, str]:
+        """Name the compiler's cases and dispatch only the partitions that can run."""
+        response = match resident:
+            Some(received) => received
+            None => completed(toolchain, ["--test-plan", "list", lease.0])?
+        show_compiler_warnings(response.error, toolchain.console)?
+        if response.code != 0:
+            self.partitions[members[0].position] = Collected(compiled=response.code)
+            return Ok(None)
+        cases = array_value(parse_json(decoded(response.output))?)?
+        if len(cases) != len(members):
+            return Err("compiler census changed the number of test modules")
+        found = self.census_cases(cases, members, runner, root, here, toolchain.console)?
+        return self.collect_partitions(options, runner, members, found, root, here, toolchain, worker)
+
+    def census_cases(
+        mut self, reports: list[JsonValue], members: Borrowed[list[TestModule]], runner: RunnerOptions,
+        root: Path, here: Path, console: str,
+    ) -> Result[list[list[TestCase]], str]:
+        """Apply the runner's file names to every census row before selecting partitions."""
+        mut found: list[list[TestCase]] = []
+        for position in range(len(members)):
+            source = members[position].source
+            if reports[position].get("error") is not None:
+                if may_select(runner, source, relative_name(source, root))?:
+                    message = required_text(reports[position], "error")?
+                    show_compiler_warnings(f"{message}\n".encode(), console)?
+                    self.partitions[members[position].position] = Collected(compiled=1)
+                found.append([])
+                continue
+            found.append(decode_cases(
+                reports[position], Path(""), relative_name(source, root), source.name(), relative_name(source, here),
+            )?)
+        return Ok(found)
+
+
+    def collect_partitions(
+        mut self, options: Options, runner: RunnerOptions, members: list[TestModule], found: list[list[TestCase]],
+        root: Path, here: Path, toolchain: Toolchain, worker: Option[Rc[TestWorker]],
+    ) -> Result[None, str]:
+        """A listing uses census rows directly. A run requests each selected partition's executable once."""
+        if runner.list:
+            for index in range(len(members)):
+                if len(found[index]) > 0:
+                    self.partitions[members[index].position] = Collected(cases=found[index])
+            return Ok(None)
+        mut selected: list[list[TestCase]] = []
+        for cases in found:
+            selected.append(matching_cases(cases, runner)?)
+        for partition in execution_partitions(selected, runner.jobs == 1):
+            lead = members[partition[0]].position
+            self.partitions[lead] = compile_partition(options, members, partition, root, here, toolchain, worker)?
+        return Ok(None)
+
+
+pub def module_cases(
+    options: Options, runner: RunnerOptions, sources: list[Path], root: Path,
+) -> Result[Collected, str]:
+    """
+    1. Describe modules by compiler and project context.
+    2. Census and choose executable partitions within each context.
+    3. Return cases and build statuses in source order.
+    """
+    here = Path.cwd().unwrap_or(root)
+    groups = module_contexts(options, runner, sources)?
+    mut result = ModuleCollection()
+    for members in groups:
+        result.collect_context(options, runner, members, root, here)?
+    return Ok(result.ordered(len(sources)))
+
+
+def module_contexts(
+    options: Options, runner: RunnerOptions, sources: list[Path],
+) -> Result[list[list[TestModule]], str]:
+    """Describe each candidate once and keep incompatible parsing contexts in separate censuses."""
+    mut groups: list[list[TestModule]] = []
+    mut indexed: Dict[str, int] = {}
+    for position in range(len(sources)):
+        source = sources[position]
+        described = describe(
+            source, options.profile, options.request, options.manifests, purpose=ActivationPurpose.Test,
+        )?
+        mut unit = with_c_abi_target(described, options.interop_target)?
+        unit.kind = "test"
+        unit = with_testing_features(unit, runner.features)
+        project = match unit.standalone_script:
+            true => ""
+            false => unit.project_root
+        # Filesystem paths cannot contain NUL, so the two context names stay distinct.
+        key = toolchain_for(unit)?.driver + "\x00" + project
+        if key not in indexed:
+            indexed[key] = len(groups)
+            groups.append([])
+        groups[indexed[key]].append(TestModule(position=position, source=source, unit=unit))
+    return Ok(groups)
+
+
+def execution_partitions(found: list[list[TestCase]], batch: bool) -> list[list[int]]:
+    """Place every selected module in exactly one partition, emitted at its first source position."""
+    mut leading: Dict[int, list[int]] = {}
+    mut assigned: set[int] = set()
+    if batch:
+        for group in batch_groups(found):
+            leading[group[0]] = group
+            for member in group:
+                assigned.add(member)
+    mut partitions: list[list[int]] = []
+    for position in range(len(found)):
+        if let Some(group) = leading.get(position):
+            partitions.append(group)
+        elif position not in assigned and len(found[position]) > 0:
+            partitions.append([position])
+    return partitions
+
+
+def compile_partition(
+    options: Options, modules: Borrowed[list[TestModule]], partition: list[int], root: Path, here: Path,
+    toolchain: Toolchain, worker: Option[Rc[TestWorker]],
+) -> Result[Collected, str]:
+    """Admit one complete unit and attach the exact selected executable to its compiler-reported cases."""
+    lead = modules[partition[0]].source
+    mut unit = modules[partition[0]].unit.clone()
+    unit.test_batch = [modules[member].unit.source for member in partition[1:]]
+    binary = tests_binary(unit)
+    made = compile_tests(unit, toolchain, worker)?
+    if made.code != 0:
+        return Ok(Collected(compiled=made.code))
+    policy = program_policy(options, lead, "test")?
+    if len(partition) == 1:
+        cases = selected_cases(made, binary, relative_name(lead, root), lead.name(), relative_name(lead, here), policy)?
+        return Ok(Collected(cases=cases))
+    selected = selected_cases(made, binary, "", "", "", policy)?
+    mut names = BatchModules.index(Path(unit.project_root), [modules[member].source for member in partition])
+    mut cases: list[TestCase] = []
+    for test_case in selected:
+        match names.module_of(test_case.module):
+            None => return Err(f"batch unit {binary.0} reports a case of an unknown module {test_case.module}")
+            Some(source) =>
+                mut named = test_case.clone()
+                named.file = relative_name(source, root)
+                named.label = source.name()
+                named.path = relative_name(source, here)
+                cases.append(named)
+    return Ok(Collected(cases=cases))
+
+
+def relative_name(source: Path, root: Path) -> str:
+    """A module's path below the chosen root, as listings and reports name it."""
+    mut prefix = root.0.clone()
+    if not prefix.endswith("/"):
+        prefix += "/"
+    if source.0.startswith(prefix):
+        return source.0[len(prefix):]
+    return source.0
 
 
 pub def batch_groups(found: list[list[TestCase]]) -> list[list[int]]:

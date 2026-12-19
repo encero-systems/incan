@@ -267,12 +267,11 @@ pub(super) fn runtime_declarations(
 /// relative to the file, so they resolve in the same project-relative namespace as authored imports.
 pub(crate) fn collect_test_entries(
     path: &Path,
-    sources: Vec<(PathBuf, String)>,
+    sources: &std::collections::HashMap<PathBuf, String>,
     session: &CompilationSession,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
     let segments = incan_driver::modules::entry_module_segments(session, path);
-    let overlay: std::collections::HashMap<PathBuf, String> = sources.into_iter().collect();
-    incan_driver::modules::collect_document_modules(path.to_path_buf(), session, segments, &overlay)
+    incan_driver::modules::collect_document_modules(path.to_path_buf(), session, segments, sources)
 }
 
 /// Merge lowering witnesses from independent accepted products while refusing disagreement for one compiler owner.
@@ -370,6 +369,7 @@ pub(super) fn checked_modules(
         collect_codegraph,
         inspection,
         None,
+        None,
     )
 }
 
@@ -381,6 +381,7 @@ pub(super) fn collect_mixed_sources(
     resident: bool,
     receipt: &RefusalReceipt,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
+    test_layout: Option<&crate::test_unit::TestLayout>,
 ) -> Result<CollectedAttempt, String> {
     attempt::collect_mixed_sources(
         &AttemptRequest {
@@ -393,6 +394,7 @@ pub(super) fn collect_mixed_sources(
             collect_codegraph: false,
             inspection: false,
             checked_metadata: false,
+            test_layout,
         },
         graph_body_records,
     )
@@ -410,6 +412,7 @@ pub(super) fn check_collected_modules(
     collect_codegraph: bool,
     inspection: bool,
     collected: Option<CollectedAttempt>,
+    test_layout: Option<&crate::test_unit::TestLayout>,
 ) -> Result<CheckedProgram, String> {
     let rust_lookup_capture =
         (graph_body_output.is_some() && unit.kind != UnitKind::Library && unit.graph_rust_records.is_some())
@@ -424,6 +427,7 @@ pub(super) fn check_collected_modules(
         collect_codegraph,
         inspection,
         checked_metadata: false,
+        test_layout,
     };
     let mut prior_body_evaluations = 0usize;
     let mut collected = collected.map(|sources| sources.bind_local_headers(rust));

@@ -36,6 +36,7 @@ pub(super) struct AttemptRequest<'a> {
     pub(super) inspection: bool,
     /// Check the library's sources for its checked metadata only: no Rust facts and no native verification.
     pub(super) checked_metadata: bool,
+    pub(super) test_layout: Option<&'a crate::test_unit::TestLayout>,
 }
 
 /// Check the selected program and collect the current imports, physical owners and Body IR for this attempt.
@@ -382,6 +383,7 @@ fn analyzed_attempt(
                 receipt,
                 inspection,
                 checked_metadata,
+                test_layout: request.test_layout,
             },
             graph_body_records,
         )?,
@@ -460,6 +462,7 @@ struct AttemptSession<'a> {
     receipt: &'a RefusalReceipt,
     inspection: bool,
     checked_metadata: bool,
+    test_layout: Option<&'a crate::test_unit::TestLayout>,
 }
 
 /// An attempt's resolved entry, open session, collected modules and tests, and its library publication.
@@ -510,6 +513,7 @@ pub(super) fn collect_mixed_sources(
             receipt: request.receipt,
             inspection: false,
             checked_metadata: false,
+            test_layout: request.test_layout,
         },
         graph_body_records,
     )
@@ -526,6 +530,7 @@ fn collect_attempt_modules(
         receipt,
         inspection,
         checked_metadata,
+        test_layout,
     } = attempt;
     let path = unit
         .source
@@ -551,13 +556,19 @@ fn collect_attempt_modules(
     session
         .resolve_rust_facts(&modules)
         .map_err(|error| error.to_string())?;
-    let collected = crate::test_unit::collect(unit, &session)?;
-    // A test file whose tests take fixtures or parameters is checked with its generated case entries, and rustc reads
-    // their spans from the same text; so is every module and hosting conftest of a test batch.
-    crate::spans::retain_checked_sources(&collected.sources)?;
-    if collected.sources.iter().any(|(file, _)| *file == path) {
+    let local;
+    let layout = match test_layout {
+        Some(staged) => staged,
+        None => {
+            local = crate::test_unit::TestLayout::from(crate::test_unit::collect(unit, &session)?);
+            &local
+        }
+    };
+    // Spans and checking borrow the same generated sources for the chosen test partition.
+    crate::spans::retain_checked_source_refs(&layout.sources)?;
+    if layout.sources.contains_key(&path) {
         modules =
-            collect_test_entries(&path, collected.sources, &session).map_err(|failure| receipt.diagnostic(failure))?;
+            collect_test_entries(&path, &layout.sources, &session).map_err(|failure| receipt.diagnostic(failure))?;
         session
             .resolve_rust_facts(&modules)
             .map_err(|error| error.to_string())?;
@@ -572,7 +583,7 @@ fn collect_attempt_modules(
         session,
         modules,
         native_documentation,
-        tests: collected.tests,
+        tests: layout.tests.clone(),
         publication,
     })
 }
