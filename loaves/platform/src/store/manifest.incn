@@ -1,11 +1,13 @@
 """Names and view keys for the disk store's committed manifests."""
 
 from rust::std::rc import Rc
-from std.primitives.hash import sha256
+from std.primitives.views import MappedView
 from std.primitives.hex import hexlify
 from loaf.store import Snapshot, ViewRoot
 from loaf.store.files import StoreError, decode_text, failure, natural, unreadable_failure
 from loaf.store.history_state import ViewHistory, add_history_line
+from loaf.store.history_manifest import managed_document, managed_publication_link, open_managed_document
+from loaf.store.index import view_digest
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.path import StorePath as Path
 
@@ -46,7 +48,10 @@ pub def publication_link(root: Path, generation: int, digest: str) -> Result[Opt
     path = manifest_path(root, generation, digest)
     if not path.exists():
         return Ok(None)
-    lines = manifest_lines(root, generation, digest)?
+    image = manifest_extent(root, generation, digest)?
+    if typed_manifest(image):
+        return Ok(Some(managed_publication_link(image, generation, digest)?))
+    lines = legacy_manifest_lines(image, generation, path)?
     parent = lines[2].split(" ")
     transaction = lines[3].split(" ")
     if len(parent) != 3 or parent[0] != "parent" or len(transaction) != 2 or transaction[0] != "transaction":
@@ -59,13 +64,43 @@ pub def publication_link(root: Path, generation: int, digest: str) -> Result[Opt
     return Err(failure(StoreFailure.Integrity, path.value, "malformed publication parent"))
 
 
-def manifest_lines(root: Path, generation: int, digest: str) -> Result[list[str], StoreError]:
-    """Authenticate and check the common header before selecting either views or publication ancestry."""
+pub def manifest_document(
+    latest: Snapshot, views: list[ViewRoot], histories: Borrowed[dict[str, ViewHistory]], transaction: str,
+) -> Result[bytes, StoreError]:
+    """Write managed views through the typed manifest, preserving the plain unmanaged wire format."""
+    if latest.root.managed_layouts or len(histories) > 0:
+        return managed_document(latest, views, histories, transaction)
+    following = latest.generation + 1
+    mut lines = [MANIFEST_SCHEMA, f"generation {following}", f"parent {latest.generation} {latest.digest}"]
+    lines.append(f"transaction {transaction}")
+    for entry in views:
+        if entry.root == "":
+            lines.append(f"view {entry.view}")
+        else:
+            lines.append(f"view {entry.view} {entry.root}")
+    return Ok(("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def manifest_extent(root: Path, generation: int, digest: str) -> Result[MappedView, StoreError]:
+    """Admit one immutable backing before either manifest reader opens its fields."""
     path = manifest_path(root, generation, digest)
-    data = path.store_read_bytes().map_err((error) => unreadable_failure(path, error))?
-    if hexlify(sha256.digest(data)) != digest:
-        return Err(failure(StoreFailure.Integrity, path.value, "manifest does not match its committed digest"))
-    match decode_text(data):
+    mapping = path.store_map_read().map_err((error) => unreadable_failure(path, error))?
+    if let Some(view) = mapping.view(0, mapping.len()):
+        if hexlify(view_digest(view)) == digest:
+            return Ok(view)
+    return Err(failure(StoreFailure.Integrity, path.value, "manifest does not match its committed digest"))
+
+
+def typed_manifest(image: MappedView) -> bool:
+    """Distinguish typed managed manifests from the retained positional formats."""
+    if let Some(magic) = image.slice(0, 4):
+        return magic.to_bytes() == b"CRMB"
+    return false
+
+
+def legacy_manifest_lines(data: MappedView, generation: int, path: Path) -> Result[list[str], StoreError]:
+    """Check the common historical header before interpreting its line-oriented fields."""
+    match decode_text(data.to_bytes()):
         None => return Err(failure(StoreFailure.Integrity, path.value, "manifest is not text"))
         Some(text) =>
             lines = text.strip().split("\n")
@@ -111,7 +146,10 @@ pub model ManifestProof:
 pub def checked_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
     """Read, check and decode one committed generation's manifest."""
     path = manifest_path(root, generation, digest)
-    lines = manifest_lines(root, generation, digest)?
+    image = manifest_extent(root, generation, digest)?
+    if typed_manifest(image):
+        return open_managed_document(root, image, generation, digest, view)
+    lines = legacy_manifest_lines(image, generation, path)?
     mut views: list[ViewRoot] = []
     mut histories: dict[str, ViewHistory] = {}
     mut index = ""

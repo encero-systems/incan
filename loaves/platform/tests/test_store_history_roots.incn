@@ -1,0 +1,38 @@
+"""A view revision uses its own persistent history index."""
+
+from loaf.error_text import store_io_result, store_result
+from loaf.store import begin, commit, commit_group, get, manifest_path, put, snapshot
+from loaf.store.history import acquire_revision, current_revision, set_history
+from loaf.store.history_state import HistoryPolicy
+from loaf.store.memory import root
+
+
+pub def test_editing_one_view_reuses_other_history_roots() -> Result[None, str]:
+    """Publish one changed view amid retained histories and keep a previous reader valid."""
+    store = root().managed()
+    names = ["changing", "quiet-a", "quiet-b"]
+    for name in names:
+        initial = store_result(snapshot(store, name))?
+        _ = store_result(commit(put(begin(initial), "value", b"first")))?
+        store_result(set_history(store, name, HistoryPolicy(expire_after=None, keep_last=0)))?
+    for edition in range(4):
+        transactions = [
+            put(begin(store_result(snapshot(store, name))?), "value", str(edition).encode("utf-8"))
+            for name in names
+        ]
+        _ = store_result(commit_group(transactions))?
+    old = store_result(snapshot(store, "changing"))?
+    updated = store_result(commit(put(begin(old), "value", b"next")))?
+    manifest = store_io_result(manifest_path(store, updated.generation, updated.digest).store_read_bytes())?
+    assert manifest[:4] == b"CRMB", "a managed history still serializes its full positional inventory"
+    observed = old.histories.as_ref()
+    advanced = updated.histories.as_ref()
+    assert observed["quiet-a"].index_root != "" and observed["quiet-b"].index_root != ""
+    assert advanced["quiet-a"].index_root == observed["quiet-a"].index_root
+    assert advanced["quiet-b"].index_root == observed["quiet-b"].index_root
+    assert advanced["changing"].index_root != observed["changing"].index_root
+    prior = store_result(acquire_revision(store, "changing", current_revision(old), HistoryPolicy()))?
+    assert store_result(get(prior, "value"))? == Some(b"3")
+    assert store_result(get(old, "value"))? == Some(b"3")
+    assert store_result(get(updated, "value"))? == Some(b"next")
+    return Ok(None)

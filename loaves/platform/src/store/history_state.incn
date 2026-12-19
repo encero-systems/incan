@@ -5,35 +5,12 @@ from loaf.store.age_clock import age_clock
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, natural
 from loaf.store.manifest import check_view_key
+from loaf.store.history_index import advance_history, history_due
+pub from loaf.store.history_policy import HistoricalRevision, HistoryPolicy, ViewHistory, available, time_left
 from loaf.store.path import StorePath as Path
 
 const NANOS_PER_SECOND: int = 1000000000
 const MAX_STAMP: int = 9223372036854775807
-
-
-pub model HistoryPolicy:
-    """Keep a superseded revision while its age or its recency qualifies it."""
-
-    pub expire_after: Option[Duration] = Some(Duration.days(1))
-    pub keep_last: int = 0
-
-
-pub model HistoricalRevision:
-    """A logical revision and the immutable manifest that supplies its last selected layout."""
-
-    pub revision: int
-    pub generation: int
-    pub digest: str
-    pub replaced_at: int
-
-
-pub model ViewHistory:
-    """The current logical revision and its ordered, still available predecessors."""
-
-    pub head: int
-    pub policy: HistoryPolicy
-    pub previous: list[HistoricalRevision] = []
-    pub published_at: int = 0
 
 
 pub def history_clock(root: Path, checkpoint: bool = false) -> Result[int, StoreError]:
@@ -58,33 +35,6 @@ pub def check_policy(policy: HistoryPolicy) -> Result[None, StoreError]:
     return Ok(None)
 
 
-pub def time_left(revision: HistoricalRevision, policy: HistoryPolicy, now: int) -> Option[Duration]:
-    """Return the remaining age allowance on the store's elapsed timeline."""
-    match policy.expire_after:
-        None => return None
-        Some(limit) =>
-            mut elapsed = 0
-            if now >= revision.replaced_at:
-                elapsed = now - revision.replaced_at
-            return Some(limit - Duration.nanoseconds(elapsed))
-
-
-pub def available(state: ViewHistory, now: int) -> list[HistoricalRevision]:
-    """Keep each revision covered by either retention rule, in oldest-first order."""
-    mut retained: list[HistoricalRevision] = []
-    for position in range(len(state.previous)):
-        revision = state.previous[position]
-        if len(state.previous) - position <= state.policy.keep_last:
-            retained.append(revision)
-        else:
-            match time_left(revision, state.policy, now):
-                None => retained.append(revision)
-                Some(left) =>
-                    if left.total_nanoseconds() > 0:
-                        retained.append(revision)
-    return retained
-
-
 pub def with_commits(
     known: Borrowed[dict[str, ViewHistory]], changed: list[str], defaults: dict[str, HistoryPolicy],
     generation: int, digest: str, root: Path,
@@ -100,45 +50,28 @@ pub def with_commits(
         mut state = match known.get(name):
             Some(found) => found
             None => ViewHistory(head=generation, policy=defaults[name])
+        mut addition: Option[HistoricalRevision] = None
         if state.head > 0:
-            mut replaced_at = now.clone()
+            mut last = state.last_replaced_at
             if len(state.previous) > 0:
-                replaced_at = max([now, state.previous[len(state.previous) - 1].replaced_at])
-            state.previous.append(HistoricalRevision(
-                revision=state.head, generation=generation, digest=digest, replaced_at=replaced_at,
+                last = state.previous[len(state.previous) - 1].replaced_at
+            age = max([now, last])
+            addition = Some(HistoricalRevision(
+                revision=state.head, generation=generation, digest=digest, replaced_at=age,
             ))
+            state.last_replaced_at = age
         state.head = generation + 1
         state.published_at = now
-        state.previous = available(state, now)
-        histories[name] = state
+        histories[name] = advance_history(root, state, addition, now)?
+    changed_names = set(changed)
     for name in known.keys():
-        if name not in changed:
-            let previous: Borrowed[ViewHistory] = known[name]
-            histories[name] = ViewHistory(
-                head=previous.head, policy=previous.policy, previous=available(previous, now),
-                published_at=previous.published_at,
-            )
+        if name not in changed_names:
+            prior = known[name]
+            if history_due(prior, now):
+                histories[name] = advance_history(root, prior, None, now)?
+            else:
+                histories[name] = prior
     return Ok(histories)
-
-
-pub def history_lines(known: Borrowed[dict[str, ViewHistory]]) -> list[str]:
-    """Encode policy and exact retained roots in canonical view and revision order."""
-    mut lines: list[str] = []
-    for name in sorted([name for name in known.keys()]):
-        state = known[name]
-        age = match state.policy.expire_after:
-            Some(duration) => str(duration.total_nanoseconds())
-            None => "-"
-        stamp = state.published_at
-        published_seconds = stamp // NANOS_PER_SECOND
-        published_fraction = stamp % NANOS_PER_SECOND
-        cutoff = f"{published_seconds} {published_fraction}"
-        lines.append(f"history {name} {state.head} {state.policy.keep_last} {age} {cutoff}")
-        for item in state.previous:
-            seconds = item.replaced_at // NANOS_PER_SECOND
-            fraction = item.replaced_at % NANOS_PER_SECOND
-            lines.append(f"revision-age {name} {item.revision} {item.generation} {item.digest} {seconds} {fraction}")
-    return lines
 
 
 pub def add_history_line(

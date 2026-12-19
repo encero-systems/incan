@@ -1,0 +1,72 @@
+"""Logical view retention and the compact metadata of one history index."""
+
+from std.datetime.runtime import Duration
+
+
+pub model HistoryPolicy:
+    """Keep a superseded revision while its age or its recency qualifies it."""
+
+    pub expire_after: Option[Duration] = Some(Duration.days(1))
+    pub keep_last: int = 0
+
+
+pub model HistoricalRevision:
+    """A logical revision and the immutable manifest that supplies its last selected layout."""
+
+    pub revision: int
+    pub generation: int
+    pub digest: str
+    pub replaced_at: int
+
+
+pub model ViewHistory:
+    """The current logical revision and its ordered, still available predecessors."""
+
+    pub head: int
+    pub policy: HistoryPolicy
+    pub previous: list[HistoricalRevision] = []
+    pub published_at: int = 0
+    pub explicit_policy: bool = false
+    pub index_root: str = ""
+    pub retained_count: int = 0
+    pub oldest: Option[HistoricalRevision] = None
+    pub last_replaced_at: int = 0
+
+    pub def floor(self) -> int:
+        """Return the oldest retained logical revision without opening its index."""
+        if let Some(first) = self.oldest:
+            return first.revision
+        if len(self.previous) > 0:
+            return self.previous[0].revision
+        return self.head
+
+    pub def count(self) -> int:
+        """Count retained predecessors, including the inline records of a legacy manifest."""
+        return self.retained_count + len(self.previous)
+
+
+pub def time_left(revision: HistoricalRevision, policy: HistoryPolicy, now: int) -> Option[Duration]:
+    """Return the remaining age allowance on the store's elapsed timeline."""
+    match policy.expire_after:
+        None => return None
+        Some(limit) =>
+            mut elapsed = 0
+            if now >= revision.replaced_at:
+                elapsed = now - revision.replaced_at
+            return Some(limit - Duration.nanoseconds(elapsed))
+
+
+pub def available(state: ViewHistory, now: int) -> list[HistoricalRevision]:
+    """Keep each revision covered by either retention rule, in oldest-first order."""
+    mut retained: list[HistoricalRevision] = []
+    for position in range(len(state.previous)):
+        revision = state.previous[position]
+        if len(state.previous) - position <= state.policy.keep_last:
+            retained.append(revision)
+        else:
+            match time_left(revision, state.policy, now):
+                None => retained.append(revision)
+                Some(left) =>
+                    if left.total_nanoseconds() > 0:
+                        retained.append(revision)
+    return retained

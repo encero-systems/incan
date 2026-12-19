@@ -95,6 +95,12 @@ pub class StoreRow:
         1. Admit the input against the declared store schemas.
         2. Open each declared field from the admitted row.
         """
+        return self.select_view(key, view, [index for index in range(len(self.fields))], nested)
+
+    pub def select_view(
+        self, key: str, view: MappedView, positions: list[int], nested: list[StoreRow] = [],
+    ) -> Result[list[Value], StoreError]:
+        """Read only the declared fields the caller requested, in that requested order."""
         # 1. References in the envelope must resolve to the exact declared descriptions.
         mut budget = operation_budget().map_err((error) => failure(StoreFailure.Integrity, key, error.message()))?
         registry = KindRegistry.create([], budget).map_err(
@@ -107,8 +113,10 @@ pub class StoreRow:
             return Err(failure(StoreFailure.Integrity, key, "wrong store row shape"))
         # 2. Field identities carry the declared order across the physical ordering.
         mut values: list[Value] = []
-        for field in self.fields:
-            values.append(rows.read_field(0, field, budget).map_err(
+        for position in positions:
+            if position < 0 or position >= len(self.fields):
+                return Err(failure(StoreFailure.Format, key, "unknown store field position"))
+            values.append(rows.read_field(0, self.fields[position], budget).map_err(
                 (error) => failure(StoreFailure.Integrity, key, error.message()),
             )?)
         return Ok(values)

@@ -8,8 +8,8 @@ from loaf.store import Lookup, Snapshot, ViewRoot, get, install_segment, owned, 
 from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write, encoded_frames, leaf_entries
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, index_failure, publication_staging, remove_tree
-from loaf.store.history_state import ViewHistory
-from loaf.store.index import Entry, IndexCursor, PageWriter, insert, install_pack, installed_reference, page_directory
+from loaf.store.history_policy import ViewHistory
+from loaf.store.index import Entry, IndexCursor, PageWriter, first_stored_key, insert, install_pack, installed_reference, page_directory
 from loaf.store.path import StorePath
 from loaf.store.record_rows import StoreRow
 
@@ -44,7 +44,7 @@ pub def replay_floor(view: Snapshot) -> Result[Option[int], StoreError]:
 
 pub def retire_replay(
     latest: Snapshot, views: list[ViewRoot], histories: Borrowed[dict[str, ViewHistory]],
-    transaction: str, explicit_view: str,
+    transaction: str,
 ) -> Result[list[ViewRoot], StoreError]:
     """Stage only advancing replay floors and return the roots that the next CURRENT will select."""
     if len(histories) == 0:
@@ -52,7 +52,7 @@ pub def retire_replay(
     mut pending: list[tuple[ViewRoot, int]] = []
     for entry in views:
         if let Some(state) = histories.get(entry.view):
-            if let Some(floor) = next_floor(latest, entry, state, entry.view == explicit_view)?:
+            if let Some(floor) = next_floor(latest, entry, state)?:
                 pending.append((entry, floor))
     if len(pending) == 0:
         return Ok(views)
@@ -78,34 +78,23 @@ def stage_replay(
     return Ok([selected_root(entry, replacements, pack) for entry in views])
 
 
-def next_floor(
-    latest: Snapshot, entry: ViewRoot, state: ViewHistory, explicit: bool,
-) -> Result[Option[int], StoreError]:
-    """Consult the replay marker only for a policy activation or a newly advanced history boundary."""
-    if entry.root == "":
+def next_floor(latest: Snapshot, entry: ViewRoot, state: ViewHistory) -> Result[Option[int], StoreError]:
+    """Check only explicit policies with an advancing floor or a newly journaled head."""
+    if entry.root == "" or not state.explicit_policy:
         return Ok(None)
-    next = oldest_revision(state)
-    if not explicit:
-        match latest.histories.as_ref().get(entry.view):
-            None => return Ok(None)
-            Some(prior) =>
-                if next <= oldest_revision(prior):
-                    return Ok(None)
+    next = state.floor()
+    if let Some(prior) = latest.histories.as_ref().get(entry.view):
+        if prior.explicit_policy and next <= prior.floor() and state.head == prior.head:
+            return Ok(None)
     match replay_floor(latest.scope_to(entry.view, entry.root))?:
         Some(current) =>
             if next > current:
                 return Ok(Some(next))
         None =>
-            if explicit:
-                return Ok(Some(next))
+            if let Some(first) = first_stored_key(latest.root, entry.root, JOURNAL_PREFIX).map_err(index_failure)?:
+                if first.startswith(JOURNAL_PREFIX):
+                    return Ok(Some(next))
     return Ok(None)
-
-
-def oldest_revision(state: ViewHistory) -> int:
-    """Select the oldest available logical revision of a view."""
-    if len(state.previous) > 0:
-        return state.previous[0].revision
-    return state.head
 
 
 def stage_floor(selected: Snapshot, writer: PageWriter, floor: int, segment: StorePath) -> Result[str, StoreError]:

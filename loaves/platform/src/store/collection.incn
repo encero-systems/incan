@@ -32,7 +32,8 @@ from loaf.store.files import (
 )
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.history import HistorySelection, current_revision, settle_all, settle_history
-from loaf.store.history_state import HistoryPolicy
+from loaf.store.history_policy import HistoryPolicy, ViewHistory
+from loaf.store.history_index import HistoryCursor, historical_revision
 from loaf.store.index import IndexCursor, Location, page_directory, page_file, page_working_bytes, read_transient_page
 from loaf.store.payloads import lock_payload_registrations, payload_lease_directory
 from loaf.store.repacking import Repacking
@@ -264,8 +265,11 @@ def collect_scoped(
     for entry in latest.views.as_ref():
         selected = select_manifest_root(latest, entry.view, entry.root)
         mark_snapshot(marked, selected, references, payloads)?
-    for name in latest.histories.as_ref().keys():
-        for revision in latest.histories.as_ref()[name].previous:
+    let histories: Borrowed[dict[str, ViewHistory]] = latest.histories.as_ref()
+    for name in histories.keys():
+        state = histories[name].clone()
+        mut revisions = HistoryCursor.open(root, state.index_root, state.previous)
+        while let Some(revision) = revisions.next()?:
             selected, bytes = read_marked_manifest(root, revision.generation, revision.digest, name, work)?
             mark_snapshot(marked, selected, references, payloads)?
             work.release(bytes)?
@@ -431,12 +435,12 @@ def remember_holder(mut marked: Marked, latest: Snapshot, selected: Snapshot) ->
     if selected.view not in latest.histories.as_ref():
         return Ok(None)
     revision = current_revision(selected)
-    policy = latest.histories.as_ref()[selected.view]
+    let histories: Borrowed[dict[str, ViewHistory]] = latest.histories.as_ref()
+    policy = histories[selected.view].clone()
     if revision == policy.head:
         return Ok(None)
-    for item in policy.previous:
-        if item.revision == revision:
-            return Ok(None)
+    if historical_revision(latest.root, policy.index_root, policy.previous, revision)? is not None:
+        return Ok(None)
     marked.work.reserve(inventory_bytes(selected.view), "history holders")?
     marked.holders.append(HistoryHolder(view=selected.view, revision=revision, lease=lease_token(selected)))
     return Ok(None)
@@ -482,8 +486,19 @@ def mark_selection(
         bytes = inventory_bytes(parent)
         marked.work.reserve(bytes, "inherited view mark")?
         roots.append(MarkSelection(view=base, bytes=bytes))
+    if let Some(history) = view.histories.as_ref().get(view.view):
+        if history.index_root != "":
+            mark_index_pages(marked, view, history.index_root, references, false, roots)?
+    return mark_index_pages(marked, view, view.index, references, payloads, roots)
+
+
+def mark_index_pages(
+    mut marked: Marked, view: Snapshot, index: str, references: Callable[(str, bytes) -> Result[list[str], StoreError]],
+    payloads: bool, mut roots: list[MarkSelection],
+) -> Result[None, StoreError]:
+    """Mark one physical index without interpreting history records as application payloads."""
     mut pending: list[str] = []
-    push_page(marked.work, pending, view.index)?
+    push_page(marked.work, pending, index)?
     while len(pending) > 0:
         name = pending.pop()
         marked.work.release(inventory_bytes(name))?
@@ -715,8 +730,11 @@ pub def inspect_payloads(
         selected = select_manifest_root(latest, entry.view, entry.root)
         retain_name(work, seen.roots, lease_token(selected))?
         read_payload_references(retained, selected, prefixes, expiring_home_keys, references, false, work)?
-    for name in latest.histories.as_ref().keys():
-        for revision in latest.histories.as_ref()[name].previous:
+    let histories: Borrowed[dict[str, ViewHistory]] = latest.histories.as_ref()
+    for name in histories.keys():
+        state = histories[name].clone()
+        mut revisions = HistoryCursor.open(root, state.index_root, state.previous)
+        while let Some(revision) = revisions.next()?:
             selected, bytes = read_marked_manifest(root, revision.generation, revision.digest, name, work)?
             retain_name(work, seen.roots, lease_token(selected))?
             read_payload_references(retained, selected, prefixes, expiring_home_keys, references, true, work)?

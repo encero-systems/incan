@@ -6,6 +6,8 @@ from loaf.store.files import StoreError, ensure_directory, failure, index_failur
 from loaf.store.files import publication_boundary, read_text
 from loaf.store.files import place_synced, sync_directory
 from loaf.store.failure_kind import StoreFailure
+from loaf.store.history_index import HistoryCursor, historical_revision
+from loaf.store.history_policy import ViewHistory
 from loaf.store.index import REFERENCE_PACK_PART, read_page
 from loaf.store.path import StorePath as Path
 from loaf.store.reader_leases import ReaderStatus, probe_reader
@@ -41,7 +43,7 @@ pub def manage_layouts(
         return mark_layout_format(root)
     mut graph = ReleaseState.open(root)?
     graph.initialize = true
-    roots = retained(latest)
+    roots = retained(latest)?
     for token in roots.keys():
         add_selection(graph, roots[token].load(latest)?)?
     for view in live(root)?:
@@ -68,8 +70,9 @@ pub def prepare_publication(latest: Snapshot, following: Snapshot) -> Result[Non
         return Ok(None)
     recover_releases(latest)?
     mut graph = ReleaseState.open(latest.root)?
-    previous = retained(latest)
-    next = retained(following)
+    mut previous = current_selections(latest)
+    mut next = current_selections(following)
+    history_changes(latest, following, previous, next)?
     for name in next.keys():
         if name not in previous:
             add_selection(graph, next[name].load(following)?)?
@@ -215,21 +218,62 @@ model Selection:
         return read_manifest(selected.root, self.generation, self.digest, self.name)
 
 
-def retained(selected: Snapshot) -> dict[str, Selection]:
-    """Identify current and historical roots without opening the historical manifests."""
+def current_selections(selected: Snapshot) -> dict[str, Selection]:
+    """Describe the exact present-generation roots without reading historical indexes."""
     mut result: dict[str, Selection] = {}
-    if selected.generation == 0:
-        return result
-    for entry in selected.views.as_ref():
-        view = selection(selected, entry)
-        result[selection_key(view)] = Selection(
-            name=view.view, generation=view.generation, digest=view.digest, current=Some(view),
-        )
-    for name in selected.histories.as_ref().keys():
-        for revision in selected.histories.as_ref()[name].previous:
-            key = "v:" + lease_coordinates(revision.generation, revision.digest, name)
-            result[key] = Selection(name=name, generation=revision.generation, digest=revision.digest)
+    if selected.generation > 0:
+        for entry in selected.views.as_ref():
+            view = selection(selected, entry)
+            result[selection_key(view)] = Selection(
+                name=view.view, generation=view.generation, digest=view.digest, current=Some(view),
+            )
     return result
+
+
+def retained(selected: Snapshot) -> Result[dict[str, Selection], StoreError]:
+    """Read the complete retained inventory only when initializing a managed reference graph."""
+    mut result = current_selections(selected)
+    let histories: Borrowed[dict[str, ViewHistory]] = selected.histories.as_ref()
+    for name in histories.keys():
+        state = histories[name].clone()
+        mut history = HistoryCursor.open(selected.root, state.index_root, state.previous)
+        while let Some(revision) = history.next()?:
+            result["v:" + lease_coordinates(revision.generation, revision.digest, name)] = Selection(
+                name=name, generation=revision.generation, digest=revision.digest,
+            )
+    return Ok(result)
+
+
+def history_changes(
+    latest: Snapshot, following: Snapshot, mut previous: dict[str, Selection], mut next: dict[str, Selection],
+) -> Result[None, StoreError]:
+    """Add the newly retained predecessor and only the old prefix elapsed in this publication."""
+    let previous_histories: Borrowed[dict[str, ViewHistory]] = latest.histories.as_ref()
+    let next_histories: Borrowed[dict[str, ViewHistory]] = following.histories.as_ref()
+    for name in next_histories.keys():
+        state = next_histories[name].clone()
+        original = previous_histories.get(name)
+        prior_head = match original:
+            Some(prior) => prior.head
+            None => latest.generation
+        if prior_head < state.head:
+            if let Some(revision) = historical_revision(following.root, state.index_root, state.previous, prior_head)?:
+                key = "v:" + lease_coordinates(revision.generation, revision.digest, name)
+                next[key] = Selection(name=name, generation=revision.generation, digest=revision.digest)
+    for name in previous_histories.keys():
+        original = previous_histories[name].clone()
+        floor = match next_histories.get(name):
+            Some(found) => found.floor()
+            None => following.generation
+        if original.count() == 0 or original.floor() >= floor:
+            continue
+        mut history = HistoryCursor.open(latest.root, original.index_root, original.previous)
+        while let Some(revision) = history.next()?:
+            if revision.revision >= floor:
+                break
+            key = "v:" + lease_coordinates(revision.generation, revision.digest, name)
+            previous[key] = Selection(name=name, generation=revision.generation, digest=revision.digest)
+    return Ok(None)
 
 
 def selection(manifest: Snapshot, entry: ViewRoot) -> Snapshot:
@@ -259,6 +303,9 @@ def add_selection(mut graph: ReleaseState, view: Snapshot) -> Result[None, Store
     mut edges = [f"m:{view.generation}.{view.digest[:16]}"]
     if view.index != "":
         edges.append("p:" + view.index)
+    if let Some(history) = view.histories.as_ref().get(view.view):
+        if history.index_root != "":
+            edges.append("p:" + history.index_root)
     parent = inherited_index(view)
     if parent != "":
         edges.append("p:" + parent)
