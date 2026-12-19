@@ -1028,8 +1028,8 @@ pub def _io_error(path: Path, operation: str, message: str) -> IoError:
     """
     Convert host filesystem error text into a normalized `IoError`.
 
-    This is public only for sibling std.fs modules. It is intentionally text-based until Rust interop exposes a stable
-    `std::io::ErrorKind` bridge to Incan.
+    This serves sibling std.fs operations that receive only host diagnostic text. Operations with a structured host
+    error can pass its classification directly to `_fs_error`.
 
     Args:
         path: Path associated with the failed operation.
