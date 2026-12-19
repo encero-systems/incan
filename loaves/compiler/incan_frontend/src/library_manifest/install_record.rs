@@ -26,9 +26,6 @@ use super::{
 };
 use crate::typechecker::install_projection;
 
-/// Version of the Oven library-facts sidecar, including optional independently addressed values.
-pub use internal_models_native::library_fact_archive::LOAF_FACTS_SCHEMA;
-
 /// The legacy spelling of the install value, also used to preserve existing semantic receipts.
 #[derive(Serialize, Deserialize)]
 struct InstallValue {

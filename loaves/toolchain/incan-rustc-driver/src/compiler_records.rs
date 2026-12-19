@@ -273,7 +273,9 @@ mod export_tests {
             prepared.records,
         )?;
         let sidecar = manifest.with_extension("incnfacts");
-        let facts: serde_json::Value = serde_json::from_slice(&prepared.receipt)?;
+        use internal_models_native::library_fact_archive::FactSetReceipt;
+        assert!(prepared.receipt.starts_with(b"CRMB"));
+        let facts = FactSetReceipt::decode(&prepared.receipt)?;
         for (field, expected) in [
             (
                 "record_set_payload",
@@ -285,8 +287,12 @@ mod export_tests {
             ),
         ] {
             let mut altered = facts.clone();
-            altered[field] = serde_json::Value::String("0".repeat(64));
-            fs::write(&sidecar, serde_json::to_vec(&altered)?)?;
+            let digest = match field {
+                "record_set_payload" => &mut altered.record_set_payload,
+                _ => &mut altered.record_content,
+            };
+            *digest = "0".repeat(64);
+            fs::write(&sidecar, altered.encode()?)?;
             let error = export(arguments).err().ok_or("export accepted a mismatched receipt")?;
             assert!(error.to_string().contains(expected), "{error}");
             assert!(!output.exists());
@@ -363,7 +369,7 @@ fn export_manifest(
     })?;
     verification.verify(&receipt.record_content)?;
     if let (Some(sharing), Some(destination)) = (sharing, destination) {
-        sharing.publish(&destination, packed)?;
+        sharing.publish(&destination, packed, receipt)?;
     }
     Ok(())
 }

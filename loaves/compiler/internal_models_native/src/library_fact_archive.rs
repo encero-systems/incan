@@ -37,8 +37,10 @@ mod transport;
 
 use transport::encode_transport;
 
-/// Receipt schema authenticating a library publication's compiler records.
-pub const LOAF_FACTS_SCHEMA: &str = "incan.loaf-facts/1";
+#[path = "library_fact_archive_receipt.rs"]
+mod receipt;
+
+pub use receipt::{FactSetReceipt, published_archive_semantic_facts};
 
 /// Extension of a baked compiler record set next to the library artifact.
 pub const FACT_SET_EXTENSION: &str = "incnrecords";
@@ -627,19 +629,6 @@ struct PublishedEntry {
     length: u64,
 }
 
-/// Byte and value identities recorded by the library producer before publishing its manifest.
-#[derive(Deserialize)]
-pub struct FactSetReceipt {
-    schema: String,
-    manifest_digest: String,
-    record_set_payload: String,
-    record_directory: String,
-    /// Full compiler record content identity, including documentation.
-    pub record_content: String,
-    /// Compilation meaning of the published records.
-    pub semantic_facts: String,
-}
-
 /// A single-use export of one receipt-pinned archive. The caller stages objects until this cursor finishes and
 /// verifies the logical record-content receipt before publishing them.
 pub struct FactExport {
@@ -712,10 +701,9 @@ impl FactSetReceipt {
     /// Admit the receipt's format and bind it to the caller's exact library publication.
     fn read(manifest: &Path, manifest_digest: &str) -> Result<Self, String> {
         let path = manifest.with_extension("incnfacts");
-        let content = std::fs::read(&path).map_err(|source| invalid(&path, &source.to_string()))?;
-        let receipt: Self = serde_json::from_slice(&content).map_err(|error| invalid(&path, &error.to_string()))?;
-        if receipt.schema != LOAF_FACTS_SCHEMA || receipt.manifest_digest != manifest_digest {
-            return Err(invalid(&path, "receipt names another manifest or schema"));
+        let receipt = Self::read_path(&path).map_err(|error| invalid(&path, &error))?;
+        if receipt.manifest_digest != manifest_digest {
+            return Err(invalid(&path, "receipt names another manifest"));
         }
         Ok(receipt)
     }

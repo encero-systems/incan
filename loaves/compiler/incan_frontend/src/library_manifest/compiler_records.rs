@@ -30,19 +30,19 @@ use internal_models_native::library_documentation::{
     LibraryDocumentation, encode_library_documentation, library_documentation_hash,
 };
 use internal_models_native::library_executable_facts;
-use internal_models_native::library_fact_archive::surface_schema;
+use internal_models_native::library_fact_archive::{FactSetReceipt, surface_schema};
 use internal_models_native::library_fact_values::{Metadata, encode_value, read_value};
 use internal_models_native::library_metadata::{LibraryMetadata, encode_library_metadata, library_metadata_hash};
 use internal_models_native::library_name_facts;
 use internal_models_native::library_runtime_facts;
 use internal_models_native::source_position_records;
 use serde::Serialize;
-use serde_json::{Map, json};
+use serde_json::Map;
 use sha2::{Digest, Sha256};
 
 use super::executable_surface::{own_public_identities, runtime_bindings};
 use super::fact_set::named_records_digest;
-use super::install_record::{LOAF_FACTS_SCHEMA, LoafInstallRecord, project_typed_install_value, write_install_value};
+use super::install_record::{LoafInstallRecord, project_typed_install_value, write_install_value};
 use super::type_scope::module_type_scopes;
 use super::{LibraryManifest, LibraryManifestError};
 
@@ -637,16 +637,16 @@ impl LibraryManifest {
 
 /// Bind the publisher's record-content hashes and exact archive ranges in one receipt.
 fn seal_loaf_facts(set: CompilerRecordSet, manifest_digest: String) -> Result<PreparedLoafFacts, LibraryManifestError> {
-    let mut facts = Map::from_iter([
-        ("schema".to_owned(), LOAF_FACTS_SCHEMA.into()),
-        ("manifest_digest".to_owned(), manifest_digest.into()),
-        ("semantic_facts".to_owned(), json!(set.digests.semantic_facts)),
-        ("record_content".to_owned(), json!(set.digests.record_content)),
-    ]);
     let (records, directory) = super::fact_set::encode(set.records)?;
-    facts.insert("record_directory".to_owned(), json!(directory));
-    facts.insert("record_set_payload".to_owned(), json!(sha256_hex(&records)));
-    let receipt = serde_json::to_vec(&facts).map_err(|error| LibraryManifestError::Serialize(error.to_string()))?;
+    let receipt = FactSetReceipt {
+        manifest_digest,
+        semantic_facts: set.digests.semantic_facts,
+        record_content: set.digests.record_content,
+        record_directory: directory,
+        record_set_payload: sha256_hex(&records),
+    }
+    .encode()
+    .map_err(LibraryManifestError::Serialize)?;
     Ok(PreparedLoafFacts { receipt, records })
 }
 

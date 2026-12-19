@@ -871,9 +871,9 @@ fn check_released_path_install(
     crate::loaf_index::release_retained_loaves();
 
     let facts = fs::read(&facts_path)?;
-    let mut corrupt: serde_json::Value = serde_json::from_slice(&facts)?;
-    corrupt["record_directory"] = "invalid".into();
-    fs::write(&facts_path, serde_json::to_vec(&corrupt)?)?;
+    let mut corrupt = internal_models_native::library_fact_archive::FactSetReceipt::decode(&facts)?;
+    corrupt.record_directory = "0".repeat(64);
+    fs::write(&facts_path, corrupt.encode()?)?;
     assert!(
         open_path_dependency(directory)
             .and_then(|dependency| dependency.executable_surface())

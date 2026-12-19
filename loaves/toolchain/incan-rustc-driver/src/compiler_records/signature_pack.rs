@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use internal_models_native::library_fact_archive::{FACT_SET_EXTENSION, encode_shared};
+use internal_models_native::library_fact_archive::{FACT_SET_EXTENSION, FactSetReceipt, encode_shared};
 use internal_models_native::library_fact_families::RecordFamily;
 use internal_models_native::shared_signature_extents::{SIGNATURE_EXTENTS_FILE, SignatureExtentWriter};
 use serde_json::{Value, json};
@@ -59,15 +59,14 @@ impl SignaturePack {
         &mut self,
         manifest: &Path,
         records: Vec<(String, RecordFamily, Vec<u8>)>,
+        mut facts: FactSetReceipt,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (archive, directory) = encode_shared(records, &mut self.writer)?;
         let facts_path = manifest.with_extension("incnfacts");
-        let mut facts: Value = serde_json::from_slice(&fs::read(&facts_path)?)?;
-        let facts_fields = facts.as_object_mut().ok_or("invalid staged Loaf facts receipt")?;
         let payload = format!("{:x}", Sha256::digest(&archive));
-        facts_fields.insert("record_directory".into(), json!(directory));
-        facts_fields.insert("record_set_payload".into(), json!(payload));
-        let facts = serde_json::to_vec(&facts)?;
+        facts.record_directory = directory;
+        facts.record_set_payload = payload.clone();
+        let facts = facts.encode()?;
         replace_transport(&manifest.with_extension(FACT_SET_EXTENSION), &archive, &payload)?;
         let facts_digest = format!("{:x}", Sha256::digest(&facts));
         replace_transport(&facts_path, &facts, &facts_digest)
