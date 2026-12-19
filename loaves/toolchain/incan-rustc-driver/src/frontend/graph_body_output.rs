@@ -1158,4 +1158,4 @@ fn compiled_row_path(output: &Path, index: usize) -> PathBuf {
 
 #[cfg(all(test, unix))]
 #[path = "graph_body_output_tests.rs"]
-mod tests;
+pub(super) mod tests;

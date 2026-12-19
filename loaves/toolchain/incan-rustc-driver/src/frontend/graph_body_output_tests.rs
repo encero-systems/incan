@@ -470,3 +470,38 @@ fn library_census_preserves_unavailable_owners(root: &std::path::Path) -> Result
     assert!(visited.get("src/provider.incn").is_some_and(Vec::is_empty));
     Ok(())
 }
+
+/// Build real checked owner pages from bounded namespaces with a range of executable body sizes.
+pub(in crate::frontend) fn checked_body_page_inputs() -> Result<Vec<(String, Vec<u8>)>, Box<dyn std::error::Error>> {
+    use std::fmt::Write;
+
+    let mut rows = Vec::new();
+    for namespace in 0..8 {
+        let mut source = String::new();
+        for index in namespace * 48..(namespace + 1) * 48 {
+            writeln!(source, "pub def example_{index}(limit: int) -> int:")?;
+            writeln!(source, "    mut total = limit + {}", index % 17)?;
+            for step in 0..(index % 10 + 1) {
+                writeln!(
+                    source,
+                    "    if total > {step}:\n        total = total - {step}\n    else:\n        total = total + {step}"
+                )?;
+            }
+            writeln!(source, "    return total\n")?;
+        }
+        let (output, scratch) = attached_output(&source, &format!("decoded-body-working-set-{namespace}"))?;
+        std::fs::remove_dir_all(scratch)?;
+        for value in output.values {
+            let row = internal_models_native::GraphBodyValue {
+                identity: value.identity.clone(),
+                local: value.local,
+                r#final: value.final_value,
+                body_ir: value.body_ir,
+            };
+            let encoded = internal_models_native::encode_graph_body_values(std::slice::from_ref(&row))
+                .map_err(|why| format!("{why:?}"))?;
+            rows.push((row.identity, encoded));
+        }
+    }
+    Ok(rows)
+}
