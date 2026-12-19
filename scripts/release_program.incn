@@ -64,7 +64,7 @@ from release_support import (
     write_json,
 )
 from reference_cache import (
-    CensusInputs, CensusOrigin, CensusSnapshot, census_entry, census_inputs, store_census, stored_census,
+    CensusInputs, CensusOrigin, CensusSnapshot, census_entry, census_inputs, reuse_census, store_census,
 )
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
 from registry_checksums import PreparedRegistrySupply
@@ -715,8 +715,7 @@ def reference_census(run: ReleaseRun, timings: Path) -> Result[Path, str]:
     entry = Path(run.options.reference_cache)
     # 1. A stored census of the same inputs is the same measurement.
     cache_started = Instant.now()
-    if let Some((cached, origin)) = stored_census(entry)?:
-        _ = io_result(cached.copy(log, true, true))?
+    if let Some(origin) = reuse_census(entry, log)?:
         retain_reference_origin(run, origin)?
         append_timing(timings, origin.hit_row(), cache_started.elapsed().as_secs_f64())?
         return Ok(log)

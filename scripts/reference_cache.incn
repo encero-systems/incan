@@ -19,8 +19,7 @@ from release_helpers import command_text, read_json
 from release_support import BaselineReport, FAMILIES, check_baseline, complete_census, digest
 from check_support import io_result, json_result, make_directory, read, required_text, write
 
-const LOG: str = "contracts.log"
-const ORIGIN: str = "origin.json"
+from reference_cache_storage import LOG, ORIGIN, census_reader, lifecycle_gate
 
 
 pub model CensusInputs:
@@ -121,19 +120,21 @@ pub def census_entry(root: Path, inputs: CensusInputs) -> Path:
     return root.joinpath(inputs.identity())
 
 
-pub def stored_census(entry: Path) -> Result[Option[tuple[Path, CensusOrigin]], str]:
-    """Locate retained bytes and their measuring release so the join can admit the selected log."""
-    log = entry.joinpath(LOG)
-    origin = entry.joinpath(ORIGIN)
-    if not log.is_file() or not origin.is_file():
+pub def reuse_census(entry: Path, destination: Path) -> Result[Option[CensusOrigin], str]:
+    """Keep the completed entry in custody until its evidence is copied to the release."""
+    hold = census_reader(entry)?
+    if hold is None:
         return Ok(None)
-    document = read_json(origin)?
+    log = entry.joinpath(LOG)
+    document = read_json(entry.joinpath(ORIGIN))?
     found = CensusOrigin(
         release=text(document, "release")?,
         source_sha=text(document, "source_sha")?,
         census=text(document, "census")?,
     )
-    return Ok(Some((log, found)))
+    _ = io_result(log.copy(destination, true, true))?
+    _ = hold
+    return Ok(Some(found))
 
 
 pub def store_census(entry: Path, census: CensusSnapshot, origin: CensusOrigin) -> Result[bool, str]:
@@ -146,7 +147,10 @@ pub def store_census(entry: Path, census: CensusSnapshot, origin: CensusOrigin) 
     staged = temporary.path()
     _ = io_result(census.log.copy(staged.joinpath(LOG), true, true))?
     write(staged.joinpath(ORIGIN), json_result(origin.json().to_pretty_json())? + "\n")?
-    match staged.move(entry):
+    gate = io_result(lifecycle_gate(root).lock_shared())?
+    published = staged.move(entry)
+    _ = gate
+    match published:
         Ok(_) => return Ok(true)
         Err(error) =>
             if entry.is_dir():

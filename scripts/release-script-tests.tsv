@@ -15,7 +15,7 @@ test_name_glob_imports.incn	installed-clippy	-	-
 test_native_build.incn	tool:/bin/sh,tool:/bin/sleep,tool:awk,tool:chmod,tool:mv	-	-
 test_oven_tests.incn	tool:/bin/sh,tool:/bin/kill,tool:/bin/echo,tool:/bin/ps,tool:sleep,tool:touch,tool:mkdir,tool:rmdir,tool:/usr/bin/false,tool:/usr/bin/printenv,tool:diff	-	-
 test_proc_identities.incn	-	-	tool:/bin/true
-test_reference_cache.incn	tool:git	-	-
+test_reference_cache.incn	tool:git,tool:touch	-	-
 test_release_fixed_point.incn	tool:git	-	-
 test_release_memory.incn	-	-	-
 test_release_pin.incn	tool:git	-	-
