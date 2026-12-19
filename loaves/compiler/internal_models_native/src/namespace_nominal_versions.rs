@@ -245,6 +245,8 @@ nominal_profiles! {
     TypedCallableDefaults = 82, "namespace nominal frames with typed callable defaults";
     /// Checked native operation addresses and references to existing positioned input facts.
     OperationSites = 83, "namespace nominal frames with checked operation sites";
+    /// Every checked frame in the shard already issued its empty operation directory.
+    EmptyOperationSites = 84, "namespace nominal frames with issued empty operation sites";
 }
 
 impl NominalFrameVersion {
@@ -621,9 +623,9 @@ impl NominalFrameVersion {
         self >= Self::TypedCallableDefaults
     }
 
-    /// Whether this frame profile can hold a checked lexical directory for operation closure.
+    /// Whether the row carries an explicit directory and the comparison order that refers to it.
     pub fn has_operation_sites(self) -> bool {
-        self >= Self::OperationSites
+        self == Self::OperationSites
     }
 
     /// Whether the existing omission field grants default computation selections for named calls.

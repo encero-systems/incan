@@ -254,6 +254,8 @@ fn restore_extended_demands(
     if version.has_operation_sites() {
         demands.operation_sites =
             Option::<CheckedOperationSites>::restore(fields.pop().ok_or("missing checked operation site directory")?)?;
+    } else if version == NominalFrameVersion::EmptyOperationSites {
+        demands.operation_sites = Some(CheckedOperationSites::default());
     }
     demands.callable_defaults = if version.has_typed_callable_defaults() {
         fields

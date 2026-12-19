@@ -33,6 +33,29 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
     let old = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(decode_nominal_frames(&old)?[0].demands.operation_sites.is_none());
 
+    frame.demands.operation_sites = Some(CheckedOperationSites::default());
+    let empty = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(matches!(
+        super::decode_nominal_frame_atoms(&empty)?.1,
+        super::NominalFrameVersion::EmptyOperationSites
+    ));
+    assert_eq!(decode_nominal_frames(&empty)?.as_slice(), std::slice::from_ref(&frame));
+
+    let mut second = base_nominal_frame();
+    second.owner.push_str("_later");
+    let mut frames = [frame, second];
+    let mixed = encode_nominal_frames(&frames)?;
+    assert!(matches!(
+        super::decode_nominal_frame_atoms(&mixed)?.1,
+        super::NominalFrameVersion::OperationSites
+    ));
+    assert_eq!(decode_nominal_frames(&mixed)?.as_slice(), &frames);
+    frames[1].demands.operation_sites = Some(CheckedOperationSites::default());
+    let both_issued = encode_nominal_frames(&frames)?;
+    assert!(both_issued.len() < mixed.len());
+    assert_eq!(decode_nominal_frames(&both_issued)?.as_slice(), &frames);
+    let [mut frame, _] = frames;
+
     let mut prefixes = OperationSiteBuilder::default();
     let statement = prefixes.intern(None, LexicalComponent::Statement(2));
     let else_arm = prefixes.intern(Some(statement), LexicalComponent::Else);
