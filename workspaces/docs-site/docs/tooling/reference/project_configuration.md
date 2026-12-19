@@ -4,7 +4,7 @@ A project manifest is a TOML file named `loaf.toml`. Source commands select the 
 
 ## Root tables
 
-The accepted root tables are `project`, `dependencies`, `build`, `rust`, `vocab`, `tool`, `interop`, `c`, `envs` and `workspace`. Unknown root tables are refused. `sdk`, `rust-dependencies` and `rust-dev-dependencies` are not accepted.
+The accepted root tables are `project`, `dependencies`, `build`, `incan`, `rust`, `vocab`, `tool`, `interop`, `c`, `envs` and `workspace`. Unknown root tables are refused. `sdk`, `rust-dependencies` and `rust-dev-dependencies` are not accepted.
 
 ## `[project]`
 
@@ -26,7 +26,7 @@ Omitting the key preserves the existing unit key and records no explicit registr
 
 ### `[project.scripts]`
 
-Maps script names to existing source-path strings. Project intake requires at least one script, an Incan `lib.incn` under the selected source root, a Rust `src/lib.rs`, or a `tests` directory. A script resolving to the conventional Incan library, such as `library = "src/lib.incn"`, is accepted as 0.5.1 accepted it and ignored: the library is built as a library, never as an executable, and `run`, `check`, `build` and `test` print one warning naming the script line. A script does not select what `run`, `check` and `build` compile: without `PATH`, they select the Loaf's `lib.incn` or `main.incn`, as [`oven build`](cli_reference.md#oven-build) states.
+Maps script names to existing source-path strings. Project intake requires at least one script, an Incan `lib.incn` under the selected source root, a Rust `src/lib.rs`, or a `tests` directory. A script resolving to the conventional Incan library, such as `library = "src/lib.incn"`, is accepted and ignored: the library is built as a library, never as an executable, and `run`, `check`, `build` and `test` print one warning naming the script line. A script does not select what `run`, `check` and `build` compile: without `PATH`, they select the Loaf's `lib.incn` or `main.incn`, as [`oven build`](cli_reference.md#oven-build) states.
 
 ### `[project.features]`
 
@@ -102,7 +102,7 @@ vision = { provider = "vision-runtime", version = ">=2.0" }
 
 | Field | Type | Contract |
 | --- | --- | --- |
-| `source-root` | String | Project-relative source directory. Without it, `src` is selected when present, otherwise the project root. |
+| `source-root` | String | Project-relative Incan source directory. Refused when `[incan.source].root` is also present. Without either key, `src` is selected when present, otherwise the project root. |
 | `target` | String | Authored compilation-target intent. |
 | `profile` | String | Authored profile intent; CLI unit commands default to `debug` and accept `--profile`. |
 | `rust-edition` | String | Authored Rust edition intent. |
@@ -144,6 +144,10 @@ An environment resolves through its overlay chain: the project, then `dev` unles
 
 `incan test` selects the root project's `test` environment in addition to its production dependencies, including for a Rust facet's unit-test harness. Ordinary builds do not select that overlay, and a dependency's own test environment does not propagate to consumers.
 
+## `[incan]`
+
+The only accepted key is the optional table `source`. When `[incan.source]` is present, its only accepted key is the required nonempty path string `root`, resolved relative to the project. Declaring `[build].source-root` as well is refused. If `[rust.source].root` is also declared, the resolved paths must be different and neither may contain the other.
+
 ## `[rust]`
 
 Accepted fields are `name`, `type`, `edition`, `source`, `bin`, `lib`, `build-script` and `lints`. The `name` default is the project identity's final component after replacing each hyphen with an underscore. `type` accepts `lib` (the default) or `proc-macro`. `edition` accepts `2015`, `2018`, `2021` or `2024`, overrides `build.rust-edition` and defaults to `2024`. `build-script` is a boolean and defaults to `false`. Local intake refuses `true`, naming the Loaf identity and the absence of an exact recorded build fact.
@@ -180,11 +184,11 @@ A manifest with a `[workspace]` table is a workspace root. `members`, `default-m
 
 `[workspace.envs.NAME]` declares an environment fragment with the keys of `[envs.NAME]`. An environment of the root or a member reaches it only through `extends = ["workspace:NAME"]`, which applies the fragment before the environment's own layer; `oven env list` does not list fragments.
 
-`[workspace.policy]` and `[workspace.sources]` are tables accepted as 0.5.1 accepted them and reserved for later phases; no command reads them. `oven workspace inspect --format json` reports the shared tables as `shared_dependencies` (`libraries`, `rust` and an empty `rust_dev`), `shared_environments`, `shared_policy` and `shared_sources`.
+`[workspace.policy]` and `[workspace.sources]` are accepted tables. Their contents do not affect build or selection behavior. `oven workspace inspect --format json` reports the shared tables as `shared_dependencies` (`libraries`, `rust` and an empty `rust_dev`), `shared_environments`, `shared_policy` and `shared_sources`.
 
 ## `[tool.incan]`
 
-`metadata` and `codegraph` are read as below. Any other `[tool.incan]` key is tolerated, as 0.5.1 tolerated it, and `run`, `check`, `build` and `test` print one warning naming each such key. `[tool.incan.envs]` is refused in favor of `[envs.NAME]`.
+`metadata`, `codegraph`, and `authority` are recognized. `run`, `check`, `build` and `test` warn once per unrecognized key and ignore it. `[tool.incan.envs]` is refused in favor of `[envs.NAME]`.
 
 ## `[tool.incan.metadata]`
 
@@ -194,9 +198,15 @@ A manifest with a `[workspace]` table is a workspace root. `members`, `default-m
 
 `sources` is an array of additional project paths for graph inspection. These paths do not add executable dependencies.
 
+## `[tool.incan.authority]`
+
+`mode` is an optional string, one of `observe`, `permissive`, and `governed`. `allow` is an optional array of grant strings. `[tool.incan.authority.environments.NAME]` and `[tool.incan.authority.targets.TRIPLE]` each accept those two keys. An unknown key, an unknown mode, or a value of the wrong type is refused.
+
+Run and test apply the project layer, then the layer named `run` or `test`, then the selected target's layer, then CLI options. The last specified mode wins. Grant requests accumulate. Relative paths in a manifest grant resolve from the project directory. See the [launch options](cli_reference.md#unit-options).
+
 ## `[interop.c]`
 
-`[interop.c]` accepts `schema`, which is `1` when given (0.5.1's `[oven.interop].schema`), and `targets`. Each `[[interop.c.targets]]` entry requires `target`, a target triple declared once per package, and accepts the target's requirements, `headers`, an array of project-relative paths supplied to the checker, `artifacts` and `bindings`. Header and binding contracts are specified in [`std.interop`](../../language/reference/stdlib/interop.md).
+`[interop.c]` accepts `schema`, which is `1` when given, and `targets`. Each `[[interop.c.targets]]` entry requires `target`, a target triple declared once per package, and accepts the target's requirements, `headers`, an array of project-relative paths supplied to the checker, `artifacts` and `bindings`. Header and binding contracts are specified in [`std.interop`](../../language/reference/stdlib/interop.md).
 
 ```toml
 [[interop.c.targets]]

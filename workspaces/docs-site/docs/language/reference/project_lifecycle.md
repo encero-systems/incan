@@ -6,7 +6,7 @@ A source unit's project root is the nearest directory at or above the source's p
 
 ## Source layout
 
-`[build] source-root` selects a project-relative source directory. Otherwise `src/` is selected when present; otherwise the project root is selected.
+Either `[incan.source].root` or `[build].source-root` selects a project-relative Incan source directory. Declaring both is refused. When neither is declared, `src/` is selected if present. Otherwise the project root is selected.
 
 ## Identity and dependencies
 

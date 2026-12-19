@@ -20,10 +20,12 @@ oven check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 oven lint [PATH] [UNIT OPTIONS]
 oven test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]
 oven describe-unit PATH [--unattended] [UNIT OPTIONS]
-oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [UNIT OPTIONS]
+oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [--report json [--report-output PATH]] [UNIT OPTIONS]
 oven owner stop
 oven bakery gc [--keep-days N] | status [--format text|json] | verify | repair-payload SHA256 FILE
 oven inspect dependencies PATH [UNIT OPTIONS]
+oven inspect facts LIBRARY [DECLARATION] [--docs]
+oven inspect caller-plan PATH [--profile debug|release]
 oven inspect features [PATH] [--format text|json] [--features A,B] [--no-default-features] [--all-features]
 oven inspect interop-plan [--target TRIPLE] [--format text|json] [PATH]
 oven inspect run ID --proofs
@@ -38,9 +40,10 @@ incan check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 incan lint [PATH] [UNIT OPTIONS]
 incan explain CODE [--format text|json]
 incan test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]
-incan build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [UNIT OPTIONS]
+incan build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [--report json [--report-output PATH]] [UNIT OPTIONS]
 incan fmt [--check] [--diff] [PATH...]
 incan inspect codegraph PATH [GRAPH OPTIONS]
+incan inspect caller PATH
 incan inspect bindings [--format text|json|receipt] [--target TRIPLE] [--features A,B] [--no-default-features] [--all-features] [PATH]
 incan inspect registry IDENTITY [--project PATH] [--format json]
 incan tools metadata api [PATH] [--format json|markdown]
@@ -52,9 +55,9 @@ incan toolchain install ARCHIVE
 incan toolchain verify ASSET
 ```
 
-There is no implicit command. Without `PATH`, `run`, `check`, `lint` and `build` select the Loaf at or above the current directory, `test` and `fmt` use the current directory, and every other command that takes `PATH` either states its default in its section or requires it. A command only `oven` runs that 0.5.1 ran as an `incan` command names its `oven` spelling: `incan lock` reports ``incan: unknown command `lock`: run `oven lock` ``, and `incan new`, `incan init`, `incan version BUMP`, `incan workspace` and `incan env` report ``incan: `incan COMMAND` is an Oven command: run `oven COMMAND` ``. Each name runs only its own commands. A command only `oven` runs is an unknown command to `incan`: `incan bakery status` exits `2` and reports ``incan: unknown command `bakery` ``. A language command given to `oven` exits `2` without running and names the command that runs it: `oven fmt` reports ``oven: `oven fmt` is a language command: run `incan fmt` ``.
+Without `PATH`, `run`, `check`, `lint` and `build` select the Loaf at or above the current directory. `test` and `fmt` use the current directory. Other commands specify a default in their command section or require `PATH`. `incan lock` exits `2` and names `oven lock`. `incan new`, `incan init`, `incan version BUMP`, `incan workspace`, and `incan env` exit `2` and name the corresponding `oven` command. Oven-only commands under `incan` and language-only commands under `oven` exit `2`.
 
-0.5.1's `--sdk-profile NAME` or `--sdk-profile=NAME` exits `2` on every command that took it (`check`, `build`, `run`, `test`, `oven lock`, `inspect bindings`, `inspect codegraph` and `oven inspect features`) and names its removal: ``unknown option `--sdk-profile`: 0.6 removed SDK profiles and `[sdk]` (#3144); there is no SDK selection: standard packages are ambient, and a unit reaches every one it uses``.
+`--sdk-profile NAME` and `--sdk-profile=NAME` are refused with exit `2`. Standard packages require no SDK profile.
 
 ## Help and version
 
@@ -70,6 +73,8 @@ There is no implicit command. Without `PATH`, `run`, `check`, `lint` and `build`
 | `--features A,B` | Comma-separated names, empty | Adds public root-package features. |
 | `--no-default-features` | Boolean, false | Disables selection of the root package's `default` feature. |
 | `--all-features` | Boolean, false | Selects every declared root-package feature. |
+| `--mode observe\|permissive\|governed` | Default `observe` for `run`, `governed` for `test` | Overrides [launch policy](project_configuration.md#toolincanauthority) on `run` and `test`. An unknown mode is refused. |
+| `--allow GRANT` | Grant string, repeatable | Adds a requested launch grant on `run` and `test`. Relative paths resolve from the working directory. |
 | `--locked` | Boolean, false | On `oven run`, `oven build` and `oven test`, refuses a missing lock or any resolution that would change it. |
 | `--direct` | Boolean, false | On `incan run`, runs `PATH` as one source file without Oven planning, even when a Loaf is discovered. |
 | `--release` | Not accepted | Refused with exit `2`, naming its spelling `--profile release`. |
@@ -165,8 +170,6 @@ The other fields:
 - `capabilities` is `status` `member_local_only` with its `reason`: capabilities apply to each member, not to the workspace.
 - `warnings` holds an `unused_shared_dependency` warning for each `[workspace.dependencies]` entry no member inherits, in name order, local libraries first: `kind`, `dependency_kind` (`library` for a `path` entry, `rust` for a registry Loaf) and `name`.
 
-0.5.1's `cargo_features` and `semantic` member graphs in a present lock's `state`, and the text report's `Locked semantic member graphs:` lines, are not reported: 0.6 has no Cargo features or SDK profiles.
-
 Outside a workspace it exits `1`.
 
 ## `oven env`
@@ -252,7 +255,7 @@ The profile must be `debug` or `release`. A unit the engine keeps no declaration
 
 ## `oven check`
 
-Checks the source at `PATH` without producing an executable. A directory, or no `PATH`, selects the Loaf at or above it and checks the entry [`oven build`](#oven-build) selects for it; a Loaf without an Incan entry is refused. `--format` accepts `text` (default) or `json`. Successful checks exit zero; errors exit nonzero. A successful check determines the type of every value expression and binding. If the check has no other error, it refuses an unresolved value where the missing type originates (`INCAN-T0139`). An unexpanded vocabulary block and an embedded fragment are exempt, as the [vocabulary fragment contract](../../RFCs/160_vocabulary_in_incan_and_native_desugarers.md#embedded-fragments-rfc-081) assigns their handling to the vocabulary and leaves refusal of a fragment without a lowering hook to emission.
+Checks the source at `PATH` without producing an executable. A directory, or no `PATH`, selects the Loaf at or above it and checks the entry [`oven build`](#oven-build) selects for it; a Loaf without an Incan entry is refused. `--format` accepts `text` (default) or `json`. Successful checks exit zero; errors exit nonzero. A successful check determines the type of every value expression and binding. If the check has no other error, it refuses an unresolved value where the missing type originates (`INCAN-T0139`). Unexpanded vocabulary blocks and embedded fragments are exempt from `INCAN-T0139`.
 
 The JSON report has `schema_version: 2`, Boolean `ok`, and a `diagnostics` array. Diagnostic entries carry `code`, `severity`, `phase`, `origin`, `message`, `primary_span`, `notes`, `hints` and `explain`, with additional related or comparison fields when applicable. `explain` is always the string `incan explain CODE`, with the diagnostic's code. Message wording is not stable. A span carries its source file and positions, including byte offsets.
 
@@ -264,7 +267,7 @@ Checks the Rust libraries of the Loaf at `PATH`, or of the Loaf at or above the 
 
 ## `incan explain`
 
-`CODE` names a stable diagnostic in the installed compiler's catalog, matched without regard to ASCII case. The command prints its title, severity, phase, summary, explanation, examples, common causes, fixes and documentation link when present, then exits `0`. An unknown code exits `1` and names the three nearest catalog codes. Missing or extra operands, unknown options and a `--format` other than `text` or `json` exit `2`. No project is required. This command is available with either engine selection.
+`CODE` names a stable diagnostic in the installed compiler's catalog, matched without regard to ASCII case. The command prints its title, severity, phase, summary, explanation, examples, common causes, fixes and documentation link when present, then exits `0`. An unknown code exits `1` and names the three nearest catalog codes. Missing or extra operands, unknown options and a `--format` other than `text` or `json` exit `2`. No project is required.
 
 `--format json` prints the same entry as one JSON object with `schema_version` `1`, Boolean `found` `true` and `entry`: `code`, `title`, `severity`, `phase`, `summary`, `explanation`, the string arrays `examples`, `common_causes` and `fixes`, and `docs_url`, a string or null. For an unknown code it prints `schema_version` `1`, `found` `false`, `code` as given and `close_matches`, the nearest catalog codes, and exits `1`.
 
@@ -284,6 +287,7 @@ Runner options select, order and report the collected tests. Each option that ta
 
 | Option | Value and default | Contract |
 | --- | --- | --- |
+| `--rust-only` | Boolean, false | Runs only Rust facet tests. Requires a Loaf directory with a Rust facet. |
 | `--list` | Boolean, false | Prints each selected test as `MODULE::TEST`, `MODULE` relative to the selected directory, and runs none. |
 | `-k EXPR` | Expression, empty | Selects tests for which the expression holds; a term holds when `MODULE::TEST` contains it, ignoring case. A test module whose top-level functions give no test the expression can select is not compiled, so its compilation errors are not reported. |
 | `-m`, `--markers EXPR` | Expression, empty | Selects tests whose markers satisfy the expression: `skip`, `xfail`, `slow` and each `@mark` name. |
@@ -346,9 +350,7 @@ Writes the selected source's unit description as a JSON object. Execution-only o
 | `vocab_policy` | String | Vocabulary policy identity. |
 | `externs` | Array of objects | Exact native bindings, each with string `name` and `path`. |
 | `search`, `rust_abi` | Arrays of strings | Additional native search directories and Rust ABI cache paths. |
-| `search_index` | String or null | The toolchain generation's content-named search index. Current compilers use `incan.search-index/2` Crumb rows. Older toolchains use the `incan.search-index/1` JSON representation. The filename contains the SHA-256 of the exact file bytes. `search` lists directories beyond this index. |
-
-Public `describe-unit` defaults to the v1 JSON search index for independently installed readers. A consumer that reads both generations can set `INCAN_DESCRIBE_SEARCH_INDEX=crumb` for this command. Oven returns the Crumb index when the selected compiler supports it. The bundled language server requests this capability.
+| `search_index` | String or null | The toolchain generation's search index path. The default index is `incan.search-index/1` JSON. When `INCAN_DESCRIBE_SEARCH_INDEX=crumb` is set and the selected compiler supports it, the index is `incan.search-index/2` Crumb. The filename contains the SHA-256 of the file bytes. `search` lists directories beyond this index. |
 
 ## `incan fmt`
 
@@ -369,7 +371,7 @@ An engine selects its budget once, when it starts, from the host it runs on and 
 
 Usable memory is `hw.memsize_usable` on macOS and `MemTotal` on Linux. The deployment's memory limit is the `memory.max` of the engine's cgroup v2 group on Linux. macOS publishes no deployment memory limit for a process, so the engine reports that limit as unavailable, with that reason, and assumes none. When the host does not report its CPUs or its memory, the matching variable is required; without it, the engine refuses each build with that reason.
 
-Each build reserves one CPU token and 4 GiB of working memory, or the whole working memory when that is less, and returns both when it completes, is refused, or its engine process ends. A build that does not fit waits; a build is always admitted while no other runs. On macOS the engine also reads the kernel's memory pressure: at a warning, new builds may reserve up to half the working memory, and at a critical level, or once the pressure cannot be read, a new build starts only while no other runs. With [`INCAN_ENGINE_TRACE`](#tracing) set, the engine records its budget and the pressure level, each new reason a build waits (`ordering`, `caller-backlog`, `settlement-slots`, `cpu-tokens`, `memory` or `memory-pressure`), and, for each finished build, its reservation beside the peak memory and the CPU time its processes used.
+Each workload reserves one CPU token and its last positive peak from a successful run. Without a recorded peak, a native workload reserves 2 GiB and runs exclusively, while a check reserves 256 MiB. Reservations are capped at the engine's working memory and released when the work completes, is refused, or its engine process ends. A build that does not fit waits; a build is always admitted while no other runs. On macOS the engine also reads the kernel's memory pressure: at a warning, new builds may reserve up to half the working memory, and at a critical level, or once the pressure cannot be read, a new build starts only while no other runs. With [`INCAN_ENGINE_TRACE`](#tracing) set, the engine records its budget and the pressure level, each new reason a build waits (`ordering`, `caller-backlog`, `settlement-slots`, `cpu-tokens`, `memory` or `memory-pressure`), and, for each finished build, its reservation beside the peak memory and the CPU time its processes used.
 
 ## `oven bakery gc`
 
@@ -451,7 +453,9 @@ A bake whose producer released its claim without sealing has ended. Its staging 
 | --- | --- | --- |
 | `publishers` | Array of scope strings | Every Loaf published under each non-adopted scope |
 | `loaves` | Array of Loaf identity strings | The named Loaves only |
-| `projects` | Array of path strings | Compile-time code authored below each project root; relative paths resolve beside the configuration file and `~` resolves through `HOME` |
+| `projects` | Array of path strings | Compile-time code authored below each project root. Relative paths resolve beside the configuration file and `~` resolves through `HOME`. |
+| `repositories` | Array of repository URL strings | Compile-time code from each named repository. |
+| `commits` | Array of `{ git = URL, rev = COMMIT }` tables | Compile-time code from each exact repository and commit. |
 
 Omitting `[storage]` or one of its keys selects the storage default.
 
@@ -478,6 +482,18 @@ Get a [ranked context pack](agent_context_cli.md#context-selection) for a task i
 incan inspect context --task "add strict padding validation to base32 decoding" --budget 8000 --format compact
 ```
 
+## `oven inspect facts`
+
+`oven inspect facts LIBRARY [DECLARATION] [--docs]` prints facts from a compiled library without building it. `LIBRARY` is an `.incnlib` publication path or a single name resolved against local and installed artifacts. A scoped Loaf name containing `/` requires the explicit publication path. `DECLARATION` selects one declaration. `--docs` includes documentation. Missing or extra operands, unknown options, repeated `--docs`, and an unavailable library are refused.
+
+## `incan inspect caller`
+
+`incan inspect caller PATH` prints JSON caller eligibility for an Incan library using the debug profile, without building a Rust caller artifact. A missing or extra path, an unsupported option, and an unavailable checked library are refused.
+
+## `oven inspect caller-plan`
+
+`oven inspect caller-plan PATH [--profile debug|release]` prints the JSON caller plan from a successful Rust project build. The plan includes the selected caller assets and source maps. The profile defaults to `debug`. An invalid profile, a missing build receipt, and missing or invalid caller assets are refused.
+
 ## `incan inspect bindings`
 
 `incan inspect bindings [--format text|json|receipt] [--target TRIPLE] [--features A,B] [--no-default-features] [--all-features] [PATH]` prints the checked C bindings (see [`std.interop`](../../language/reference/stdlib/interop.md)) of the source or project at `PATH` (default `.`), from the `c_binding` records of its codegraph export, ordered by file and name. The feature options select the root package features the export is checked with, as for [`incan inspect codegraph`](agent_context_cli.md). The text report is:
@@ -493,7 +509,7 @@ binding NAME in FILE: header HEADER, link CAPABILITY("LIBRARY")
 
 `FILE` is relative to the project. A source or project that declares no binding prints `No checked C bindings.`. `--format json` prints `incan.bindings/1`: each binding's `file`, `name`, `header`, `link_capability`, `system_library`, `binding_identity`, `symbols`, `enums`, `structs` and `resources`, as the codegraph records them.
 
-`--format receipt` prints 0.5.1's binding-use receipt, `schema_version` 2, with no source locations or paths: `bindings` (each binding's `module`, `name` and descriptor `identity`), `calls` (each direct native call's `binding_identity`, `symbol` and calling function `owner`, with its `name` and `visibility`), `facades` (each public function over a private raw bridge, with the bridge's calls), and `compatibility`. `--target TRIPLE` joins the project's `[[interop.c.targets]]` contract for `TRIPLE` as the current `oven.lock` records it: the receipt adds `target` with its `locked_target_identity`, and each binding's declared `target_artifacts`. `--target` requires `--format receipt`. Refused: a `--target` without a lock or with a stale one (`run oven lock`), an undeclared target, and a binding relation that names a binding the compilation did not produce.
+`--format receipt` prints a binding-use receipt, `schema_version` 2, with no source locations or paths: `bindings` (each binding's `module`, `name` and descriptor `identity`), `calls` (each direct native call's `binding_identity`, `symbol` and calling function `owner`, with its `name` and `visibility`), `facades` (each public function over a private raw bridge, with the bridge's calls), and `compatibility`. `--target TRIPLE` joins the project's `[[interop.c.targets]]` contract for `TRIPLE` as the current `oven.lock` records it: the receipt adds `target` with its `locked_target_identity`, and each binding's declared `target_artifacts`. `--target` requires `--format receipt`. Refused: a `--target` without a lock or with a stale one (`run oven lock`), an undeclared target, and a binding relation that names a binding the compilation did not produce.
 
 ## `incan inspect registry`
 
@@ -561,7 +577,7 @@ project NAME
 
 ## `oven interop stage`
 
-`oven interop stage --target TRIPLE --adapter android|ios --output PATH [--locked] [--format text|json] [PATH]` copies the bundled artifacts that the project at or above `PATH` (default `.`; 0.5.1's `--project PATH` is accepted for it) declares for `TRIPLE` under [`[interop.c]`](project_configuration.md#interopc) into a new directory `--output`, in the fixed layout a platform packager consumes. It first refreshes the project's `oven.lock`, as `build` does; with `--locked` it refuses a missing lock or one that would change, so it stages only files whose digests the lock records:
+`oven interop stage --target TRIPLE --adapter android|ios --output PATH [--locked] [--format text|json] [PATH]` copies the bundled artifacts that the project at or above `PATH` (default `.`; `--project PATH` also selects the project) declares for `TRIPLE` under [`[interop.c]`](project_configuration.md#interopc) into a new directory `--output`, in the fixed layout a platform packager consumes. It first refreshes the project's `oven.lock`, as `build` does; with `--locked` it refuses a missing lock or one that would change, so it stages only files whose digests the lock records:
 
 | Adapter | Target | Staged file |
 | --- | --- | --- |
@@ -578,9 +594,16 @@ staged TRIPLE for the ADAPTER adapter in PATH
 
 It never starts Gradle, Xcode or a signing tool, and produces no installable application. Refused: a target the project does not declare; with `--locked`, a missing `oven.lock` or a changed contract or bundled file, named by the lock refusal; an adapter whose target or platform facts do not match; an existing `--output`, which is never replaced; a bundled artifact that is not a regular file; and two bundled artifacts with one staged path.
 
-`--format json` prints 0.5.1's stage report instead: `target`, `adapter`, `manifest` (the manifest's path), `lock` (the lock's graph identity, where 0.5.1 named its receipt and plan), `bundled_files`, and `cargo_process_started` and `platform_build_process_started`, both `false`. 0.5.1's `--base-receipt` and `--store` are refused by name, exit `2`: 0.6 stages what `oven.lock` records, from the home's store.
+`--format json` reports `target`, `adapter`, `manifest` (the manifest path), `lock` (the lock's graph identity), `bundled_files`, `cargo_process_started` and `platform_build_process_started`. Both process fields are `false`. `--base-receipt` and `--store` exit `2`.
 
-0.5.1's `incan oven interop bake` has no 0.6 command: an ordinary `oven build` compiles each [`[c]`](project_configuration.md#c) Clove and links the static archives `[interop.c]` declares. `incan oven interop bake` and `oven interop bake` exit `2` naming `oven build`. 0.5.1's `incan oven bake` materialized a project's Loaves and executable plans without running them, which `oven build` does: `incan oven bake` exits `2` naming `oven build`. 0.5.1's `incan oven compiler-libtests`, `incan oven plan` and `incan oven import` exit `2` saying what each did and that 0.6 has no such command. 0.5.1's `incan oven store inspect` and `incan cache inspect` exit `2` naming `oven bakery status`, and `incan oven store prune` and `incan cache prune` naming `oven bakery gc`. Every other `incan oven COMMAND` exits `2` naming `oven COMMAND`, and `incan inspect interop-plan` names `oven inspect interop-plan`.
+| Refused invocation (exit `2`) | Replacement |
+| --- | --- |
+| `incan oven interop bake`, `oven interop bake`, `incan oven bake` | `oven build` |
+| `incan oven compiler-libtests`, `incan oven plan`, `incan oven import` | No equivalent command. |
+| `incan oven store inspect`, `incan cache inspect` | `oven bakery status` |
+| `incan oven store prune`, `incan cache prune` | `oven bakery gc` |
+| Other `incan oven COMMAND` invocations | `oven COMMAND` |
+| `incan inspect interop-plan` | `oven inspect interop-plan` |
 
 ## `incan mcp`
 
@@ -588,7 +611,7 @@ Serves the selected project's graph through newline-delimited JSON-RPC on stdin/
 
 ## `oven inspect run ID --proofs`
 
-`ID` is the 32-character lowercase hexadecimal `run` field printed by a command with `--engine-report`. The command prints that retained report as one JSON object; an unknown or malformed id is an error. Reports are retained only when explicitly requested. 0.5.1's `incan inspect oven` and `oven inspect oven`, which read an Oven Alpha receipt, exit `2` naming this command.
+`ID` is the 32-character lowercase hexadecimal `run` field printed by a command with `--engine-report`. The command prints that retained report as one JSON object; an unknown or malformed id is an error. Reports are retained only when explicitly requested. `incan inspect oven` and `oven inspect oven` exit `2` and name `oven inspect run ID --proofs`.
 
 | Field | JSON type | Contract |
 | --- | --- | --- |
@@ -658,7 +681,7 @@ A release build of `incan` carries a release signer, stamped into the program by
 | `vocab_runtime` | compiler | Vocabulary desugarer responses. |
 | `redo` | compiler | Lowering requests repeated within one invocation. |
 
-These variables select parts of the same records and are read for one release. Each one set gives one notice that names its replacement, written where the variable sends its output:
+These variables select parts of the same records. Each variable that is set produces a notice at its output destination naming its replacement.
 
 | Variable | Replaced by |
 | --- | --- |
