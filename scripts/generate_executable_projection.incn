@@ -18,15 +18,11 @@ const OMITTED_FIELDS: FrozenDict[str, str] = {
     "LoafCallable": "declaration_frame",
     "NominalDeclaration": "linked_layout_witness, owned_callable_fields",
 }
-# The pieces of `ModelField(identity=b"ID", name="NAME", storage="TYPE", ...)` after its opening, split at each quote.
-const FIELD_IDENTITY_PIECE: int = 0
-const FIELD_NAME_LABEL_PIECE: int = 1
-const FIELD_NAME_PIECE: int = 2
-const FIELD_STORAGE_LABEL_PIECE: int = 3
-const FIELD_OPTIONS_PIECE: int = 5
-# Where the selector and the name sit in a declaration `CALL(b"SELECTOR", "NAME", ...)` split at each quote.
-const SELECTOR_PIECE: int = 1
-const NAME_PIECE: int = 3
+const SCHEMA_FILES: FrozenList[str] = [
+    "executable_body_shapes.incn",
+    "executable_body_value_shapes.incn",
+    "executable_declaration_shapes.incn",
+]
 
 
 def label_id(name: str) -> str:
@@ -48,27 +44,88 @@ def hex_literal(source: str, width: int) -> Result[str, str]:
     return Ok(result)
 
 
-def fields(line: str) -> Result[list[str], str]:
+def selector(expression: str, width: int, names: Dict[str, str]) -> Result[str, str]:
+    """Resolve a byte literal or a named selector declared by the schema owner."""
+    if expression.startswith("b\"") and expression.endswith("\""):
+        return hex_literal(expression[2:len(expression) - 1], width)
+    if expression in names:
+        return hex_literal(names[expression], width)
+    return Err("unrecognized executable selector: " + expression)
+
+
+def fields(line: str, names: Dict[str, str]) -> Result[list[str], str]:
     """Validate each authored field selector and format its native projection member."""
     mut output: list[str] = []
     mut selected: set[str] = set()
-    for part in line.split("ModelField(identity=b\"")[1:]:
-        pieces = part.split("\"")
-        if (
-            len(pieces) < 6 or pieces[FIELD_NAME_LABEL_PIECE] != ", name="
-            or pieces[FIELD_STORAGE_LABEL_PIECE] != ", storage="
-        ):
+    for part in line.split("ModelField(")[1:]:
+        pieces = part.strip().split(", name=\"")
+        if len(pieces) != 2 or not pieces[0].startswith("identity="):
             return Err("unrecognized namespace field: " + part)
-        name = pieces[FIELD_NAME_PIECE].clone()
+        details = pieces[1].split("\"")
+        if len(details) < 4 or details[1] != ", storage=":
+            return Err("unrecognized namespace field: " + part)
+        name = details[0]
         mut label = name.clone()
-        if pieces[FIELD_OPTIONS_PIECE].startswith(", canonical=false)"):
+        if details[3].startswith(", canonical=false"):
             label = "checked_namespace.presentation." + name
-        identity = hex_literal(pieces[FIELD_IDENTITY_PIECE], 6)?
+        identity = selector(pieces[0][len("identity="):], 6, names)?
         if identity != label_id(label) or identity in selected:
             return Err("invalid or repeated namespace field: " + name)
         selected.add(identity)
         output.append(name + ": 0x" + identity)
     return Ok(output)
+
+
+def shape_head(line: str, head: str, width: int, names: Dict[str, str]) -> Result[tuple[str, str], str]:
+    """Read the identity and name of a schema or alternative before its fields."""
+    parts = line[len(head):].split(", \"")
+    if len(parts) < 2:
+        return Err("invalid executable shape head: " + line)
+    return Ok((parts[1].split("\"")[0], selector(parts[0].strip(), width, names)?))
+
+
+def selector_names(source: str) -> Result[Dict[str, str], str]:
+    """Read the byte selector definitions authored in the same schema closure."""
+    mut names: Dict[str, str] = {}
+    prefix = "pub const "
+    for raw in source.split("\n"):
+        line = raw.strip()
+        if line.startswith(prefix):
+            parts = line[len(prefix):].split(": bytes = b\"")
+            if len(parts) == 2 and parts[1].endswith("\""):
+                if parts[0] in names:
+                    return Err("duplicate executable selector: " + parts[0])
+                names[parts[0]] = parts[1][:len(parts[1]) - 1]
+    return Ok(names)
+
+
+def schema_lines(source: str) -> Result[list[str], str]:
+    """Join the authored lines of each schema head, field or alternative before interpreting it."""
+    mut lines: list[str] = []
+    mut current: list[str] = []
+    mut closing = ""
+    for raw in source.split("\n"):
+        line = raw.strip()
+        if closing != "":
+            current.append(line)
+            if line.endswith(closing):
+                lines.append(" ".join(current))
+                current = []
+                closing = ""
+        elif line in ["return model_description(", "return enum_schema("]:
+            current.append(line)
+            closing = "["
+        elif line.startswith("variant_schema(") and line.endswith("["):
+            current.append(line)
+            closing = "]),"
+        elif line == "ModelField(":
+            current.append(line)
+            closing = "),"
+        else:
+            lines.append(line)
+    if closing != "":
+        return Err("unclosed executable schema declaration")
+    return Ok(lines)
 
 
 def finish_model(name: str, members: list[str]) -> Result[list[str], str]:
@@ -89,16 +146,14 @@ def finish_model(name: str, members: list[str]) -> Result[list[str], str]:
     return Ok(result)
 
 
-def variant(line: str) -> Result[str, str]:
+def variant(line: str, names: Dict[str, str]) -> Result[str, str]:
     """Validate the exact alternative selector and retain its tuple or named-field payload."""
-    parts = line.split("\"")
-    if not line.startswith("variant_schema(b\"") or len(parts) < 5:
+    if not line.startswith("variant_schema("):
         return Err("invalid executable alternative: " + line)
-    name = parts[NAME_PIECE]
-    key = hex_literal(parts[SELECTOR_PIECE], 6)?
+    name, key = shape_head(line, "variant_schema(", 6, names)?
     if key != label_id(name):
         return Err("invalid executable alternative selector: " + name)
-    payload = fields(line)?
+    payload = fields(line, names)?
     mut suffix = ""
     if len(payload) > 0:
         if payload[0].startswith("arg0: "):
@@ -118,31 +173,19 @@ def projections(source: str) -> Result[Dict[str, list[str]], str]:
     mut is_model = false
     mut members: list[str] = []
     mut alternatives: list[str] = []
-    mut wrapped_field = ""
-    for raw in source.split("\n"):
-        mut line = raw.strip()
-        if owner != "" and is_model:
-            if wrapped_field != "":
-                if line != "),":
-                    wrapped_field += line + " "
-                    continue
-                line = wrapped_field.strip()
-                if line.endswith(","):
-                    line = line[:-1]
-                line += "),"
-                wrapped_field = ""
-            elif line == "ModelField(":
-                wrapped_field = line
-                continue
+    names = selector_names(source)?
+    for line in schema_lines(source)?:
         if line.startswith("return model_description(") or line.startswith("return enum_schema("):
-            parts = line.split("\"")
-            if owner != "" or len(parts) != 5 or not parts[NAME_PIECE].startswith(PREFIX):
-                return Err("invalid executable shape: " + line)
-            owner = parts[NAME_PIECE][len(PREFIX):]
-            key = hex_literal(parts[SELECTOR_PIECE], 7)?
-            if key != label_id(parts[NAME_PIECE]) + "00" or owner in result:
-                return Err("invalid or duplicate executable root: " + owner)
             is_model = line.startswith("return model_description(")
+            mut head = "return enum_schema("
+            if is_model:
+                head = "return model_description("
+            label, key = shape_head(line, head, 7, names)?
+            if owner != "" or not label.startswith(PREFIX):
+                return Err("invalid executable shape: " + line)
+            owner = label[len(PREFIX):]
+            if key != label_id(label) + "00" or owner in result:
+                return Err("invalid or duplicate executable root: " + owner)
             members = []
             alternatives = []
         elif owner != "":
@@ -157,12 +200,12 @@ def projections(source: str) -> Result[Dict[str, list[str]], str]:
                     result[owner] = ["sum! { " + owner + " {"] + alternatives + ["} }", ""]
                 owner = ""
             elif is_model:
-                cell = fields(line)?
+                cell = fields(line, names)?
                 if len(cell) != 1 or cell[0] in members:
                     return Err("invalid or duplicate executable member: " + line)
                 members.append(cell[0])
             else:
-                item = variant(line)?
+                item = variant(line, names)?
                 if item in alternatives:
                     return Err("duplicate executable alternative: " + line)
                 alternatives.append(item)
@@ -174,8 +217,10 @@ def projections(source: str) -> Result[Dict[str, list[str]], str]:
 def run(root: Path, check: bool) -> Result[None, str]:
     """Regenerate the Rust projections or check their complete bytes."""
     schemas = root.joinpath("loaves/compiler/internal_models/src")
-    source = read(schemas.joinpath("executable_body_shapes.incn"))? + read(schemas.joinpath("executable_declaration_shapes.incn"))?
-    generated = projections(source)?
+    mut sources: list[str] = []
+    for file in SCHEMA_FILES:
+        sources.append(read(schemas.joinpath(file))?)
+    generated = projections("\n".join(sources))?
     mut lines = [str(HEADER), ""]
     for name in sorted([name for name in generated.keys()]):
         lines.extend(generated[name])
