@@ -10,6 +10,7 @@ from rust::std::rc import Rc
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
 from loaf.store.segment_data import SegmentData
+from loaf.store.backing import StoreBacking
 
 
 @derive(Clone)
@@ -131,6 +132,7 @@ pub model StorePathOps:
     pub barrier: Callable[(StoreContextRef, str) -> Result[None, str]]
     pub map_read: Callable[(StoreContextRef, str) -> Result[MappedFile, str]]
     pub file_generation: Callable[(StoreContextRef, str) -> Result[Option[str], str]]
+    pub open_backing: Callable[(StoreContextRef, str) -> Result[StoreBacking, str]]
     pub lock_shared: Callable[(StoreContextRef, str) -> Result[LockGuard, str]]
     pub lock_exclusive: Callable[(StoreContextRef, str) -> Result[LockGuard, str]]
     pub try_lock_exclusive: Callable[(StoreContextRef, str) -> Result[Option[LockGuard], str]]
@@ -330,6 +332,11 @@ pub model StorePath:
         """Anchor this immutable object behind the shared bounded-view contract."""
         map_read = self.operations.map_read
         return map_read(self.context.clone(), self.value).map_err((detail) => self.io_error(detail))
+
+    pub def store_open_backing(self) -> Result[StoreBacking, StoreIoError]:
+        """Observe an immutable backing and keep its identity tied to the source of any later mapping."""
+        open = self.operations.open_backing
+        return open(self.context.clone(), self.value).map_err((error) => self.io_error(error))
 
     pub def store_file_generation(self) -> Result[Option[str], StoreIoError]:
         """Observe an object's backing generation for a reuse check. An unavailable generation requires a read."""

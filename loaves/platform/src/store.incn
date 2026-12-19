@@ -87,7 +87,8 @@ from loaf.store.repair import readmit_ordered_payload
 from loaf.store.relocated_frames import open_frame
 from loaf.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
 from loaf.store.retained_registry import RetainedRegistry
-pub from loaf.store.segment_reads import SegmentValue
+pub from loaf.store.page_request import begin_page_request, end_page_request
+from loaf.store.segment_reads import SegmentValue
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
 pub from loaf.store.segment_verification import segments, verify_segments
 from loaf.store.view_layers import (
@@ -610,9 +611,11 @@ pub def lookup_members(
     limit: int,
 ) -> Result[MemberBindings, StoreError]:
     """Read a bounded page below `prefix`, continuing after the prior page's last key, with `end` marking exhaustion."""
+    begin_page_request()
     begin_segment_reads()
     result = select_members(view, prefix, lower, upper, continuation, limit)
     end_segment_reads()
+    end_page_request()
     return result
 
 
@@ -927,7 +930,9 @@ pub class PublicationOrder:
         """Commit and release the lock, pinning the execution view before the switch when named."""
         if self.held is None:
             return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
+        begin_page_request()
         published = self.publish_ordered(transactions, view, require_unchanged)
+        end_page_request()
         self.release()
         return published
 

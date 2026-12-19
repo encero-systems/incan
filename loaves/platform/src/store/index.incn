@@ -16,12 +16,8 @@ then for a leaf the frame's segment name, offset, length, SHA-256 and kind byte,
 reference: its length and bytes (a page file's page: the child's 64-character name). Entries are sorted by key, and
 an inner entry's key is the smallest key below its child.
 
-A process checks each page against its content digest once. It keeps each page it has checked, at most
-`CHECKED_PAGE_LIMIT` of them, laid out over its own copy of the checked bytes and kept by that digest, and a later read
-of a page with the same digest uses that layout instead of mapping, hashing and laying out its file again. The digest
-names those bytes wherever the page lies, so a page found in another pack, as after a compaction, reuses them too; a
-read takes its pack from its own reference, as `located_page` names it. Damage to a file after its page was checked
-cannot reach an answer.
+A request observes each backing once. Exact placement, generation, extent and digest name a checked layout.
+Cached layouts own a copy of the checked page, so a warm page need not map or hash its extent again.
 """
 
 from rust::std::cell import RefCell
@@ -36,6 +32,7 @@ from std.primitives.views import MappedFile, MappedView
 from loaf.store.bytes import append_bytes, append_u64
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.path import StoreIoError, StorePath as Path
+from loaf.store.page_request import PageRequest, page_request
 
 const FANOUT: int = 32
 const NAME_BYTES: int = 64
@@ -171,24 +168,21 @@ model PackState:
 
 
 model CheckedPages:
-    """
-    Each index page this process has checked against its content digest, laid out over its own copy of the checked
-    bytes, by that digest.
-    """
+    """Cache checked layouts by their exact physical admission."""
 
     pages: Dict[str, Layout] = {}
 
-    def checked(self, digest: str) -> Option[Layout]:
-        """The page whose content digest is `digest`, when this process has checked it."""
-        if digest not in self.pages:
+    def checked(self, binding: str) -> Option[Layout]:
+        """Return evidence already checked for this physical extent."""
+        if binding not in self.pages:
             return None
-        return Some(self.pages[digest])
+        return Some(self.pages[binding])
 
-    def keep(mut self, digest: str, page: Layout) -> None:
+    def keep(mut self, binding: str, page: Layout) -> None:
         """Keep one checked page; past `CHECKED_PAGE_LIMIT` pages the process starts again from none."""
         if len(self.pages) >= CHECKED_PAGE_LIMIT:
             self.pages = {}
-        self.pages[digest] = page
+        self.pages[binding] = page
 
 
 # Index pages this process has read, and the bytes it copied out of them, for measuring what a lookup touches.
@@ -311,11 +305,12 @@ def find_location(root: Path, top: str, key: str, record_path: bool, mut pages: 
     """Share the point lookup, retaining root-to-leaf evidence only for a caller that consumes it."""
     if top == "":
         return Ok(None)
+    mut request = page_request()
     mut name, _ = top, 0
     loop:
         if record_path:
             pages.append(page_digest(name))
-        page = mapped_page(root, name)?
+        page = mapped_page(request, root, name)?
         if page.level == 0:
             match select_span(page, key, false).map_err((detail) => malformed_at(name, detail))?:
                 None => return Ok(None)
@@ -363,14 +358,20 @@ def seek_position(page: Borrowed[Layout], wanted: str) -> Result[tuple[int, bool
 
 pub def entries(root: Path, top: str) -> Result[list[Entry], IndexError]:
     """Every leaf entry of the index, sorted by key; a maintenance read over every page."""
+    mut request = page_request()
+    return all_entries(request, root, top)
+
+
+def all_entries(mut request: BorrowedMut[PageRequest], root: Path, top: str) -> Result[list[Entry], IndexError]:
+    """Walk every index entry using one admission for each backing pack."""
     mut result: list[Entry] = []
     if top == "":
         return Ok(result)
-    page = read_page(root, top)?
+    page = decoded_page(mapped_page(request, root, top)?, top)?
     if page.level == 0:
         return Ok(page.entries)
     for entry in page.entries:
-        result.extend(entries(root, entry.child)?)
+        result.extend(all_entries(request, root, entry.child)?)
     return Ok(result)
 
 
@@ -390,6 +391,7 @@ pub class IndexCursor:
     prefix: str
     lower: str
     top: str
+    request: PageRequest
     stack: list[CursorPage] = []
     allowance: Option[int] = None
     pub working_bytes: int = 0
@@ -398,12 +400,12 @@ pub class IndexCursor:
     @staticmethod
     pub def open(root: Path, top: str, prefix: str = "", allowance: Option[int] = None) -> Self:
         """Describe a cursor without opening pages until its first advancement."""
-        return IndexCursor(root=root, prefix=prefix, lower=prefix, top=top, allowance=allowance)
+        return IndexCursor(root=root, prefix=prefix, lower=prefix, top=top, request=page_request(), allowance=allowance)
 
     @staticmethod
     pub def seek(root: Path, top: str, prefix: str, lower: str) -> Self:
         """Start the prefix walk at a checked inclusive lower key in that prefix."""
-        return IndexCursor(root=root, prefix=prefix, lower=lower, top=top)
+        return IndexCursor(root=root, prefix=prefix, lower=lower, top=top, request=page_request())
 
     pub def limit_next(mut self, allowance: int) -> None:
         """Share the caller's remaining capacity and measure the peak of the next advance."""
@@ -444,7 +446,7 @@ pub class IndexCursor:
         capacity = match self.allowance:
             Some(ceiling) => Some(ceiling - self.working_bytes)
             None => None
-        page = mapped_page_at(location, keep=false, cursor_capacity=capacity)?
+        page = mapped_page_at(self.request, location, keep=false, cursor_capacity=capacity)?
         mut reserved = 0
         if capacity is not None:
             reserved = cursor_page_bytes(page.view.len(), len(page.spans.as_ref()))
@@ -470,9 +472,17 @@ pub class IndexCursor:
 
 pub def first_stored_key(root: Path, top: str, lower: str) -> Result[Option[str], IndexError]:
     """Seek the first physical key at or above a lower bound, including keys whose current value is deleted."""
+    mut request = page_request()
+    return first_key_below(request, root, top, lower)
+
+
+def first_key_below(
+    mut request: BorrowedMut[PageRequest], root: Path, top: str, lower: str,
+) -> Result[Option[str], IndexError]:
+    """Seek the earliest matching descendant without admitting the same pack twice."""
     if top == "":
         return Ok(None)
-    page = mapped_page(root, top)?
+    page = mapped_page(request, root, top)?
     position, exact = seek_position(page, lower).map_err((detail) => malformed_at(top, detail))?
     if page.level == 0:
         if position == len(page.spans.as_ref()):
@@ -484,7 +494,7 @@ pub def first_stored_key(root: Path, top: str, lower: str) -> Result[Option[str]
         start -= 1
     for index in range(start, len(page.spans.as_ref())):
         child = child_at(page, page.spans.as_ref()[index]).map_err((detail) => malformed_at(top, detail))?
-        match first_stored_key(root, child, lower)?:
+        match first_key_below(request, root, child, lower)?:
             Some(key) => return Ok(Some(key))
             None => pass
     return Ok(None)
@@ -505,12 +515,15 @@ pub def entries_with_prefixes(root: Path, top: str, prefixes: list[str]) -> Resu
         return Ok([])
     if len(ranges) == 1:
         return entries_with_prefix(root, top, ranges[0])
-    return prefix_entries_below(root, top, ranges)
+    mut request = page_request()
+    return prefix_entries_below(request, root, top, ranges)
 
 
-def prefix_entries_below(root: Path, reference: str, prefixes: list[str]) -> Result[list[Entry], IndexError]:
+def prefix_entries_below(
+    mut request: BorrowedMut[PageRequest], root: Path, reference: str, prefixes: list[str],
+) -> Result[list[Entry], IndexError]:
     """Group the requested prefix intersections by child before following any child reference."""
-    page = mapped_page(root, reference)?
+    page = mapped_page(request, root, reference)?
     mut entries: list[Entry] = []
     mut children: Dict[int, list[str]] = {}
     for prefix in prefixes:
@@ -533,16 +546,24 @@ def prefix_entries_below(root: Path, reference: str, prefixes: list[str]) -> Res
     for position in sorted([position for position in children.keys()]):
         span = page.spans.as_ref()[position]
         child = child_at(page, span).map_err((detail) => malformed_at(reference, detail))?
-        entries.extend(prefix_entries_below(root, child, children[position])?)
+        entries.extend(prefix_entries_below(request, root, child, children[position])?)
     return Ok(entries)
 
 
 pub def limited_entries_with_prefix(root: Path, top: str, prefix: str, limit: int) -> Result[list[Entry], IndexError]:
     """Walk the matching key range in place. Copy only selected leaf entries and traversed child references."""
+    mut request = page_request()
+    return limited_entries_below(request, root, top, prefix, limit)
+
+
+def limited_entries_below(
+    mut request: BorrowedMut[PageRequest], root: Path, top: str, prefix: str, limit: int,
+) -> Result[list[Entry], IndexError]:
+    """Walk the selected key range with one backing admission per pack."""
     mut result: list[Entry] = []
     if top == "":
         return Ok(result)
-    page = mapped_page(root, top)?
+    page = mapped_page(request, root, top)?
     boundary, exact = seek_position(page, prefix).map_err((detail) => malformed_at(top, detail))?
     if page.level == 0:
         for index in range(boundary, len(page.spans.as_ref())):
@@ -565,7 +586,7 @@ pub def limited_entries_with_prefix(root: Path, top: str, prefix: str, limit: in
         mut remaining = 0
         if limit > 0:
             remaining = limit - len(result)
-        result.extend(limited_entries_with_prefix(root, child, prefix, remaining)?)
+        result.extend(limited_entries_below(request, root, child, prefix, remaining)?)
         if limit > 0 and len(result) == limit:
             break
     return Ok(result)
@@ -585,12 +606,15 @@ pub def entries_for_keys(root: Path, top: str, keys: list[str]) -> Result[list[E
     """
     if top == "" or len(keys) == 0:
         return Ok([])
-    return entries_below(root, top, sorted(keys))
+    mut request = page_request()
+    return entries_below(request, root, top, sorted(keys))
 
 
-def entries_below(root: Path, reference: str, keys: list[str]) -> Result[list[Entry], IndexError]:
+def entries_below(
+    mut request: BorrowedMut[PageRequest], root: Path, reference: str, keys: list[str],
+) -> Result[list[Entry], IndexError]:
     """The entries for these sorted keys, after validating this page including its unrequested neighbors."""
-    mapped = mapped_page(root, reference)?
+    mapped = mapped_page(request, root, reference)?
     if mapped.level == 0:
         return selected_leaf_entries(mapped, keys).map_err((detail) => malformed_at(reference, detail))
     page = decoded_page(mapped, reference)?
@@ -605,7 +629,7 @@ def entries_below(root: Path, reference: str, keys: list[str]) -> Result[list[En
                 group.append(keys[taken])
             taken += 1
         if len(group) > 0:
-            result.extend(entries_below(root, page.entries[position].child, group)?)
+            result.extend(entries_below(request, root, page.entries[position].child, group)?)
     return Ok(result)
 
 
@@ -629,7 +653,8 @@ def selected_leaf_entries(page: Borrowed[Layout], keys: list[str]) -> Result[lis
 
 pub def read_page(root: Path, reference: str) -> Result[Page, IndexError]:
     """One page, checked against its content digest and decoded into owned entries, children named absolutely."""
-    return decoded_page(mapped_page(root, reference)?, reference)
+    mut request = page_request()
+    return decoded_page(mapped_page(request, root, reference)?, reference)
 
 
 pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError]:
@@ -645,7 +670,8 @@ pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError
 
 pub def read_transient_page(root: Path, reference: str) -> Result[Page, IndexError]:
     """Decode a collection page without adding it to the process's persistent page cache."""
-    return decoded_page(mapped_page(root, reference, keep=false)?, reference)
+    mut request = page_request()
+    return decoded_page(mapped_page(request, root, reference, keep=false)?, reference)
 
 
 def decoded_page(page: Layout, reference: str) -> Result[Page, IndexError]:
@@ -656,30 +682,35 @@ def decoded_page(page: Layout, reference: str) -> Result[Page, IndexError]:
     return Ok(Page(level=page.level, entries=result))
 
 
-def mapped_page(root: Path, reference: str, keep: bool = true) -> Result[Layout, IndexError]:
-    """
-    The page `reference` names, checked against its content digest and laid out in the pack `reference` names: mapped
-    and hashed in place on this process's first read of that digest, and kept over a copy of its checked bytes for
-    every later one.
-
-    Packs and page files are content-named and never rewritten in place, so their inodes stay unchanged while mapped.
-    """
-    return mapped_page_at(located_page(root, reference)?, keep)
+def mapped_page(
+    mut request: BorrowedMut[PageRequest], root: Path, reference: str, keep: bool = true,
+) -> Result[Layout, IndexError]:
+    """Check one referenced page within the request's exact backing admission."""
+    return mapped_page_at(request, located_page(root, reference)?, keep)
 
 
-def mapped_page_at(location: PageLocation, keep: bool, cursor_capacity: Option[int] = None) -> Result[Layout, IndexError]:
-    """Admit one physical extent and check its layout before the requesting cursor retains it."""
-    pages_read["pages"] = pages_read.get("pages", 0) + 1
-    if let Some(checked) = CHECKED.checked(location.digest):
-        admit_cursor_page(location.file, checked.view.len(), len(checked.spans.as_ref()), cursor_capacity)?
-        mut found = checked.clone()
-        found.pack = location.pack
-        return Ok(found)
+def mapped_page_at(
+    mut request: BorrowedMut[PageRequest], location: PageLocation, keep: bool, cursor_capacity: Option[int] = None,
+) -> Result[Layout, IndexError]:
+    """Use cached evidence only after binding the location to an admitted backing and valid extent."""
     path = location.file
-    mapped = path.store_map_read().map_err((error) => unreadable(path, error))?
-    mut length = location.length.clone()
-    if length < 0:
-        length = mapped.len()
+    physical = f"{len(path.placement)}:{path.placement}{len(path.value)}:{path.value}"
+    mut backing = request.admit(path, physical).map_err((error) => unreadable(path, error))?
+    length = match location.length < 0:
+        true => backing.length
+        false => location.length
+    if location.offset > backing.length or length > backing.length - location.offset:
+        return Err(malformed(path, "the page lies outside its file"))
+    generation = request.generation(backing)
+    binding = f"{physical}{len(generation)}:{generation}:{location.offset}:{length}:{location.digest}"
+    pages_read["pages"] = pages_read.get("pages", 0) + 1
+    if let Some(checked) = CHECKED.checked(binding):
+        admit_cursor_page(path, length, len(checked.spans.as_ref()), cursor_capacity)?
+        return Ok(checked)
+    needs_mapping = not backing.is_mapped()
+    mapped = backing.map().map_err((detail) => unreadable(path, StoreIoError(path=path.value, detail=detail)))?
+    if needs_mapping:
+        request.store_mapping(physical, backing)
     match mapped.view(location.offset, length):
         None => return Err(malformed(path, "the page lies outside its file"))
         Some(view) =>
@@ -694,10 +725,10 @@ def mapped_page_at(location: PageLocation, keep: bool, cursor_capacity: Option[i
             if not keep:
                 return layout(view, location.pack, count).map_err((detail) => malformed(path, detail))
             CHECKED.keep(
-                location.digest,
+                binding,
                 layout(checked_copy(path, view)?, location.pack, count).map_err((detail) => malformed(path, detail))?,
             )
-            match CHECKED.checked(location.digest):
+            match CHECKED.checked(binding):
                 Some(checked) => return Ok(checked)
                 None => return Err(malformed(path, "a checked page was not kept"))
 
@@ -898,8 +929,9 @@ pub def insert(root: Path, top: str, writer: PageWriter, additions: list[Entry])
         return build(writer, ordered)
     if len(ordered) == 0:
         return Ok(top)
-    page = read_page(root, top)?
-    mut parts = merged_into(root, page, ordered, writer)?
+    mut request = page_request()
+    page = decoded_page(mapped_page(request, root, top)?, top)?
+    mut parts = merged_into(request, root, page, ordered, writer)?
     mut level = page.level + 1
     while len(parts) > 1:
         parts = written_chunks(writer, level, parts)?
@@ -909,7 +941,9 @@ pub def insert(root: Path, top: str, writer: PageWriter, additions: list[Entry])
     return Ok(parts[0].child)
 
 
-def merged_into(root: Path, page: Page, additions: list[Entry], writer: PageWriter) -> Result[list[Entry], IndexError]:
+def merged_into(
+    mut request: BorrowedMut[PageRequest], root: Path, page: Page, additions: list[Entry], writer: PageWriter,
+) -> Result[list[Entry], IndexError]:
     """The pages that replace `page` once sorted `additions` are merged below it, as inner entries."""
     if page.level == 0:
         return written_chunks(writer, 0, merged_leaves(page.entries, additions))
@@ -925,8 +959,9 @@ def merged_into(root: Path, page: Page, additions: list[Entry], writer: PageWrit
         if len(group) == 0:
             updated.append(page.entries[position])
         else:
-            child = read_page(root, page.entries[position].child)?
-            updated.extend(merged_into(root, child, group, writer)?)
+            reference = page.entries[position].child
+            child = decoded_page(mapped_page(request, root, reference)?, reference)?
+            updated.extend(merged_into(request, root, child, group, writer)?)
     return written_chunks(writer, page.level, updated)
 
 

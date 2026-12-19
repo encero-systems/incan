@@ -12,6 +12,7 @@ from loaf.store.path import (
     take_context as _take,
 )
 from loaf.store.segment_data import SegmentData
+from loaf.store.backing import StoreBacking
 
 
 static roots: int = 0
@@ -50,6 +51,7 @@ def _operations() -> StorePathOps:
         barrier=_sync,
         map_read=_mapping,
         file_generation=_file_generation,
+        open_backing=_open_backing,
         lock_shared=_lock,
         lock_exclusive=_lock,
         try_lock_exclusive=_try_lock,
@@ -164,6 +166,12 @@ def _mapping(context: StoreContextRef, path: str) -> Result[MappedFile, str]:
 def _file_generation(context: StoreContextRef, path: str) -> Result[Option[str], str]:
     """Observe the generation of the current backing without reading its bytes."""
     return _file(context, path).map((file) => Some(str(file.generation)))
+
+
+def _open_backing(context: StoreContextRef, path: str) -> Result[StoreBacking, str]:
+    """Take one immutable memory generation and its shared mapping from the same observation."""
+    file = _file(context, path)?
+    return Ok(StoreBacking.memory(file.generation, file.mapping))
 
 
 def _install(mut current: BorrowedMut[StoreContext], path: str, mapping: MappedFile) -> None:

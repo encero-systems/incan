@@ -36,6 +36,7 @@ from loaf.store.history_state import HistoryPolicy
 from loaf.store.index import IndexCursor, Location, page_directory, page_file, page_working_bytes, read_transient_page
 from loaf.store.payloads import lock_payload_registrations, payload_lease_directory
 from loaf.store.repacking import Repacking
+from loaf.store.page_request import begin_page_request, end_page_request
 from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_bytes
 from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
 from loaf.store.releases import recover_releases
@@ -233,7 +234,11 @@ pub def collect_records(
     before unlinking. `payloads=false` is layout-only maintenance and does not authorize removing opaque content.
     The collector never waits on a producer's payload lock while holding publication, which that producer needs.
     """
-    return collect_scoped(root, references, payloads, WorkBudget.open(working_bytes)?)
+    work = WorkBudget.open(working_bytes)?
+    begin_page_request()
+    collected = collect_scoped(root, references, payloads, work)
+    end_page_request()
+    return collected
 
 
 def collect_scoped(

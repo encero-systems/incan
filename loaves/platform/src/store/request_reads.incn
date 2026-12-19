@@ -2,6 +2,7 @@
 
 from std.primitives.hex import hexlify
 from loaf.store.index import Location
+from loaf.store.page_request import begin_page_request, end_page_request
 from loaf.store.codec import binding_revision
 from loaf.store.path import StorePath as Path
 from loaf.store.segment_reads import SegmentValue, begin_segment_reads, end_segment_reads
@@ -52,6 +53,7 @@ pub def retain_frame(address: Option[FrameAddress], selected: Lookup) -> None:
 
 pub def begin_request_reads() -> None:
     """Open the current request's reader for the snapshots it independently selects."""
+    begin_page_request()
     begin_segment_reads()
     request_frames.start()
 
@@ -60,6 +62,7 @@ pub def end_request_reads() -> None:
     """Release the active request's authenticated frame views."""
     request_frames.finish()
     end_segment_reads()
+    end_page_request()
 
 
 pub enum Lookup:

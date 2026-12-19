@@ -1,7 +1,6 @@
 """Disk placement for the shared segment-store engine."""
 
 from rust::std::fs import File, metadata, read_dir
-from rust::std::os::unix::fs import MetadataExt
 from rust::std::path import Path as RustPath
 from std.primitives.hash import sha256
 from std.primitives.locking import LockGuard
@@ -10,6 +9,7 @@ from std.primitives.fs import open_read, read_chunk
 from loaf.durability import barrier, sync_ordered
 from loaf.store.path import StoreContextRef, StorePath, StorePathOps, directory_entry_bytes, store_context
 from loaf.store.segment_data import SegmentData
+from loaf.store.backing import StoreBacking, disk_generation
 
 
 pub def root(value: str) -> StorePath:
@@ -43,6 +43,7 @@ def _operations() -> StorePathOps:
         barrier=_barrier,
         map_read=_map_read,
         file_generation=_file_generation,
+        open_backing=_open_backing,
         lock_shared=_lock_shared,
         lock_exclusive=_lock_exclusive,
         try_lock_exclusive=_try_lock_exclusive,
@@ -188,10 +189,12 @@ def _map_read(_context: StoreContextRef, path: str) -> Result[MappedFile, str]:
 def _file_generation(_context: StoreContextRef, path: str) -> Result[Option[str], str]:
     """Observe replacement, writes and permission changes with one status query."""
     observed = metadata(path).map_err((error) => str(error))?
-    if not observed.is_file() or observed.ctime_nsec() == 0:
-        # A whole-second change timestamp may conceal a write in the same tick.
-        return Ok(None)
-    return Ok(Some(f"{observed.dev()}:{observed.ino()}:{observed.size()}:{observed.mode()}:{observed.mtime()}:{observed.mtime_nsec()}:{observed.ctime()}:{observed.ctime_nsec()}"))
+    return Ok(disk_generation(observed))
+
+
+def _open_backing(_context: StoreContextRef, path: str) -> Result[StoreBacking, str]:
+    """Bind the disk generation to the open inode used by the index reader."""
+    return StoreBacking.disk(path)
 
 
 def _lock_shared(_context: StoreContextRef, path: str) -> Result[LockGuard, str]:

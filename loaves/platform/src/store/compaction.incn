@@ -11,6 +11,7 @@ from loaf.store.files import (
 )
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, frame_identity, leaf_entries
+from loaf.store.page_request import begin_page_request, end_page_request
 from loaf.store.path import StorePath as Path
 from loaf.store.releases import recover_releases
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
@@ -177,7 +178,9 @@ pub def compact_bounded(root: Path, working_bytes: int) -> Result[RewriteReport,
         root=root, staged=staged, ceiling=working_bytes, frame_limit=frame_limit,
         io_buffer=io_buffer,
     )
+    begin_page_request()
     result = rewrite(latest, writer)
+    end_page_request()
     writer.finish_reads()
     remove_tree(staged)
     return result
