@@ -9,7 +9,7 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
-from release_support import BaselineReport, append_bytes, reclaim_paths, record_tree_sample
+from release_support import TREE_SAMPLES, BaselineReport, append_bytes, reclaim_paths, record_tree_sample
 from check_support import io_result, json_result, write
 
 # Sources of the native crates the seed installs and its built tools reach by path. The seed links an installed crate
@@ -48,7 +48,7 @@ pub def reclaim_release_scratch(output: Path, label: str, paths: list[Path]) -> 
     """Reclaim exact scratch roots after their last reader and record the logical bytes and remaining tree."""
     reclaimed = reclaim_paths(paths)?
     append_bytes(output.joinpath("timings.tsv"), f"reclaimed/{label}", reclaimed)?
-    _ = record_tree_sample(output, output.joinpath("tree-samples.tsv"), f"after-{label}")?
+    _ = record_tree_sample(output, output.joinpath(TREE_SAMPLES), f"after-{label}")?
     return Ok(None)
 
 

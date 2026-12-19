@@ -36,6 +36,7 @@ from release_source import (
 )
 from release_support import (
     FAMILIES,
+    TREE_SAMPLES,
     REFERENCE_CACHE_ARGUMENT,
     REFERENCE_JOBS_ARGUMENT,
     REFERENCE_OUTPUT_ARGUMENT,
@@ -940,7 +941,7 @@ pub def installed_verification(run: ReleaseRun, installation: PreparedInstallati
     log = runs[0].joinpath("contracts.log")
     _ = record_tree_sample(
         run.paths.output,
-        run.paths.output.joinpath("tree-samples.tsv"),
+        run.paths.output.joinpath(TREE_SAMPLES),
         "installed-verification-complete",
     )?
     mut disposable: list[Path] = []

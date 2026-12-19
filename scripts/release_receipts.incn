@@ -10,7 +10,7 @@ from check_support import io_result, json_result, required_text
 from portable_driver_pair import DriverReceipts
 from release_helpers import read_json
 from release_run import ReleaseRun
-from release_support import Counts, counts_json, record_tree_sample, write_json
+from release_support import TREE_PEAK, TREE_SAMPLES, Counts, counts_json, record_tree_sample, write_json
 
 # The origin of a reused reference census, kept beside the release evidence and named in the receipt.
 pub const REFERENCE_ORIGIN: str = "reference-origin.json"
@@ -55,6 +55,20 @@ pub def release_receipt(
             "exit_code": code,
             "elapsed_seconds": JsonValue.int(elapsed_seconds),
             "tree_bytes": tree_bytes,
+            "tree_peak": JsonValue.object(
+                {
+                    "value_file": JsonValue.string(TREE_PEAK),
+                    "samples": JsonValue.string(TREE_SAMPLES),
+                    "measure": JsonValue.string(
+                        "maximum sampled logical bytes in regular files under the release output",
+                    ),
+                    "checkpoints": JsonValue.array([
+                        JsonValue.string("phase entry"),
+                        JsonValue.string("after scratch reclaim"),
+                        JsonValue.string("installed verification completion"),
+                    ]),
+                },
+            ),
             "sha256": JsonValue.object(artifacts),
             "compiler_build": JsonValue.string(compiler_build),
             "contracts": contracts,
@@ -68,7 +82,7 @@ pub def release_receipt(
 pub def phase(run: ReleaseRun, name: str, build_invocation: Option[str] = None) -> Result[None, str]:
     """Publish a running receipt naming the phase before any of its work starts."""
     run.trace.phase(name)?
-    _ = record_tree_sample(run.paths.output, run.paths.output.joinpath("tree-samples.tsv"), f"before-{name}")?
+    _ = record_tree_sample(run.paths.output, run.paths.output.joinpath(TREE_SAMPLES), f"before-{name}")?
     if let Some(built) = build_invocation:
         return write_fixed_point_receipt(run, built, RUNNING)
     return write_receipt(run, name, RUNNING, None, None, JsonValue.null(), JsonValue.null())

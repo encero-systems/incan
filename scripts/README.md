@@ -31,6 +31,8 @@ The release reuses the candidate Oven observation from the build that produces t
 
 The release writes `receipt.json`, `timings.tsv`, `memory.tsv`, memory timelines and summaries, per-phase logs, `bundle/{incan,incan-lsp,toolchain.tar.zst}`, and installed-verification evidence below `ci/run.*/`. While a phase works the receipt says `running`; a failed phase leaves a refused receipt and its complete log.
 
+The receipt's `tree_peak` field identifies the largest sampled logical size of regular files under the output directory. Its samples come from phase entry, scratch reclaim completion, and installed verification completion. The peak and its samples are written to `tree-peak.txt` and `tree-samples.tsv`.
+
 Release reference censuses remain reusable until you run `incan run scripts/reference_cache_maintenance -- CACHE_DIR KEEP_SECONDS`. The command retires completed entries whose publication is older than the supplied age, skipping entries an active release is reading.
 
 The release stops the seed home's resident workers after its source-tool builds and reference census finish, and stops the candidate build workers before starting installed verification. It also retires the installed verifier and each fixed-point build at their handoff. These stops use `oven owner stop` and preserve compiled Bakery records. A resident that survives retirement refuses the release with its home and process in the diagnostic.
