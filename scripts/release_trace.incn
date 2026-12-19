@@ -85,7 +85,8 @@ pub model ReleaseTrace:
         mut state = held.deref_mut()
         if let Some(active) = state.active_phase:
             trace_write_end(state, active, "passed")?
-        span = trace_begin(state, name, root_parent(state))?
+        parent = root_parent(state)
+        span = trace_begin(state, name, parent)?
         state.active_phase = Some(span)
         return Ok(None)
 
@@ -108,8 +109,10 @@ pub model ReleaseTrace:
             parent = str(active.id)
         return trace_begin(state, name, parent, fields, file)
 
-    pub def finish(self, span: ReleaseSpan, fields: Dict[str, JsonValue] = {}, outcome: str = "passed") -> Result[None, str]:
-        """Close a previously opened step span with any observed result fields."""
+    pub def finish(
+        self, span: ReleaseSpan, mut fields: Dict[str, JsonValue] = {}, outcome: str = "passed",
+    ) -> Result[None, str]:
+        """Close an open span and add the outcome and duration to its result fields."""
         mut held = self.state.as_ref().borrow_mut()
         return trace_write_end(held.deref_mut(), span, outcome, fields)
 
@@ -223,16 +226,15 @@ def trace_begin(
 
 
 def trace_write_end(
-    state: Borrowed[ReleaseTraceState], span: ReleaseSpan, outcome: str, fields: Dict[str, JsonValue] = {},
+    state: Borrowed[ReleaseTraceState], span: ReleaseSpan, outcome: str, mut fields: Dict[str, JsonValue] = {},
 ) -> Result[None, str]:
     """Publish a terminal outcome and elapsed monotonic time for the matching begin record."""
     clock = int(state.started.elapsed().as_nanos())
-    mut completed = fields
-    completed["outcome"] = JsonValue.string(outcome)
-    completed["duration_ns"] = JsonValue.int(clock - span.started_ns)
+    fields["outcome"] = JsonValue.string(outcome)
+    fields["duration_ns"] = JsonValue.int(clock - span.started_ns)
     return trace_write(
         state, JsonValue.object(
-            {"kind": JsonValue.string("end"), "id": JsonValue.string(span.id), "fields": JsonValue.object(completed)},
+            {"kind": JsonValue.string("end"), "id": JsonValue.string(span.id), "fields": JsonValue.object(fields)},
         ), clock,
     )
 

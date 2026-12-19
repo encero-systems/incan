@@ -4,8 +4,8 @@ from std.fs import Path
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from check_support import io_result
 from release_residents import ReleaseResidents
-from release_support import ReleaseTrace, Step, begin_step_trace, require_step
-from release_trace import finish_traced_result
+from release_support import Step, begin_step_trace, require_step
+from release_trace import ReleaseTrace, finish_traced_result
 
 
 pub def collect_retained_verification_bakery(

@@ -8,13 +8,12 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from release_programs import RELEASE_PROFILE, ReleaseProgram, bundle_programs
-from release_trace import finish_traced_result
+from release_trace import ReleaseTrace, finish_traced_result
 from release_support import (
     STANDARD_PACKAGES,
     TOOLCHAIN_DIRECTORY,
     BackgroundStep,
     ReservedStep,
-    ReleaseTrace,
     Step,
     append_timing,
     begin_step_trace,

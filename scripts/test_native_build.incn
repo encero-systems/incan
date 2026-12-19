@@ -17,8 +17,9 @@ from native_build import (
 )
 
 from release_support import (
-    STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReleaseTrace, ReservedStep, Step, run_reserved_steps,
+    STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReservedStep, Step, run_reserved_steps,
 )
+from release_trace import ReleaseTrace
 from check_support import io_result, json_result, make_directory, read, required_text, write
 
 const GIB: int = 1073741824

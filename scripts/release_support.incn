@@ -17,8 +17,7 @@ from std.regex import Regex
 from pub::incan_platform.directory_retention import portable_tree_digest, remove_retained_tree
 from pub::incan_platform.toolchain_location import selected_generation
 from check_support import compile_pattern, io_result, json_result, make_directory, read, write
-pub from release_trace import ReleaseSpan, ReleaseTrace
-from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, traced_result
+from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, traced_result
 from release_census_fields import parse_baseline_keys, positive_or_zero, reference_census_jobs
 from release_processes import (
     decimal, observe_release_processes, stop_child_process_tree,
@@ -503,7 +502,7 @@ pub def run_step(step: Step) -> Result[int, str]:
     return Ok(code)
 
 
-pub def start_background_step(mut step: Step, wait_ns: Option[int] = None) -> Result[BackgroundStep, str]:
+pub def start_background_step(step: Step, wait_ns: Option[int] = None) -> Result[BackgroundStep, str]:
     """Open the step before spawning and leave its span open until the caller joins or cancels it."""
     name = str(step.name)
     log = step.log.clone()
@@ -514,11 +513,7 @@ pub def start_background_step(mut step: Step, wait_ns: Option[int] = None) -> Re
     span = match step.trace:
         Some(selected) => Some(selected.begin(name, fields)?)
         None => None
-    if step.link_trace_child:
-        if let (Some(trace), Some(parent)) = (step.trace, span):
-            step.environment[str(RELEASE_TRACE_DIR)] = trace.directory().0
-            step.environment[str(RELEASE_TRACE_PARENT)] = parent.id
-    child = match start_step(step):
+    child = match start_step(step, span):
         Ok(found) => found
         Err(reason) =>
             closed = finish_step_trace(step.trace, span, "spawn-error")
@@ -657,8 +652,8 @@ pub def reserved_admitted(
     return chosen
 
 
-def start_step(step: Step) -> Result[Child, str]:
-    """Start one fully described step with its stdout and stderr sharing the durable step log."""
+def start_step(step: Step, span: Option[ReleaseSpan]) -> Result[Child, str]:
+    """Start one step, linking its trace when requested and sending both output streams to the step log."""
     make_directory(step.log.parent())?
     log = File.create(step.log.0).map_err((error) => f"{step.log.0}: {error}")?
     errors = log.try_clone().map_err((error) => str(error))?
@@ -667,6 +662,10 @@ def start_step(step: Step) -> Result[Child, str]:
         command.arg(argument)
     for key in sorted([key for key in step.environment.keys()]):
         command.env(key, step.environment[key])
+    if step.link_trace_child:
+        if let (Some(trace), Some(parent)) = (step.trace, span):
+            command.env(str(RELEASE_TRACE_DIR), trace.directory().0)
+            command.env(str(RELEASE_TRACE_PARENT), parent.id)
     for key in step.remove_environment:
         command.env_remove(key)
     if let Some(directory) = step.directory:

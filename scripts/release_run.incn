@@ -8,12 +8,11 @@ from std.fs import Path
 from driver_evidence import DriverEvidence
 from native_build import NativeContext
 from portable_driver_pair import PortableDriverPair
-from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, traced_result
+from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, traced_result
 from release_verifier_teardown import finish_installed_verifier
 from release_support import (
     TOOLCHAIN_DIRECTORY,
     ReleaseOptions,
-    ReleaseTrace,
     Step,
     append_timing,
     log_tail,

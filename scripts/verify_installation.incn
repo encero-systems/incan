@@ -36,7 +36,6 @@ from release_script_tests import GATE as RELEASE_SCRIPT_TESTS, ScriptTests
 from release_support import (
     FAMILIES,
     BaselineReport,
-    ReleaseTrace,
     ReservedStep,
     installed_toolchain,
     Step,
@@ -54,7 +53,7 @@ from release_support import (
     tree_bytes,
     write_json,
 )
-from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, finish_traced_result, traced_result
+from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, finish_traced_result, traced_result
 from shared_residents import shared_places
 from verification_bakery_storage import (
     collect_retained_verification_bakery, owned_verification_builder, retire_used_builder_bakery,

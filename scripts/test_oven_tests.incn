@@ -14,7 +14,7 @@ from check_test_support import write
 from pub::incan_platform.probes import process_table
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from release_residents import ReleaseResidents
-from release_support import ReleaseTrace
+from release_trace import ReleaseTrace
 from oven_test_program import (
     CUSTODY_INTERVAL_MS,
     HEADROOM_BYTES,

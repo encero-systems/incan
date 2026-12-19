@@ -47,7 +47,6 @@ from release_support import (
     BaselineReport,
     Counts,
     ReleaseOptions,
-    ReleaseTrace,
     Step,
     append_timing,
     begin_step_trace,
@@ -125,7 +124,7 @@ from release_verification import (
     verification_bakery,
     verified_installation,
 )
-from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, finish_traced_result, traced_result
+from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, finish_traced_result, traced_result
 from release_verifier_teardown import finish_installed_verifier
 from relink import DriverBuild, Relink, release_relink
 from verify_fixed_point import prove_fixed_point
@@ -247,10 +246,10 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
         candidate_report = candidate_census(run, installed, baseline)?
         store_installed_census(run, prepared.inputs, installed)?
         parity = run.trace.begin("seed-installed-parity")?
-        compared = match reference:
+        compared: Result[None, str] = match reference:
             Some(reference_log) => compare_reference(run, reference_log, candidate_report)
             None => Err("installed qualification requires a seed reference census")
-        run.trace.finish_result(parity, compared)?
+        run.trace.finish_result[None](parity, compared)?
         counts = Some(candidate_report.counts)
         if run.options.retain_verified_home:
             verification_receipt = verified_installation(

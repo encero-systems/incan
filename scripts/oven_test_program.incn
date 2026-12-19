@@ -69,8 +69,7 @@ from check_support import (
 from repository_workspace import oven_copy_workspace
 from oven_test_permissions import permission_test_options, tests_run_as_root
 from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views
-from release_support import ReleaseSpan, ReleaseTrace
-from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, begin_invocation_trace
+from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, begin_invocation_trace
 from release_processes import (
     ReleaseMember,
     ReleaseTermination,
@@ -1087,7 +1086,7 @@ def settle_invocation(
         outcome = match leaked or len(errors) > 0:
             true => "drain-error"
             false => terminal
-        fields = {
+        mut fields = {
             "disposition": JsonValue.string(disposition), "exit_code": code,
             "execution_ns": JsonValue.int(execution_ns), "child_pid": JsonValue.int(int(item.child.borrow().id())),
         }

@@ -26,7 +26,6 @@ from release_support import (
     TOOLCHAIN_VERSION,
     BaselineReport,
     Counts,
-    ReleaseTrace,
     Step,
     append_bytes,
     append_timing_file,
@@ -47,6 +46,7 @@ from release_support import (
     tree_digest,
     verification_program,
 )
+from release_trace import ReleaseTrace
 from release_processes import (
     ProcessIdentity, ReleaseMember, ReleaseTermination, parse_process_identities, process_identities,
     release_process_census, release_process_tree, signal_release_termination,
