@@ -1,0 +1,68 @@
+"""Verify repeat launcher inputs keep one projected project and edits replace only its sources."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from bootstrap_io import io_result, make_directory, read, write
+from projection import prepare_seed_scripts
+from release_git import command_text
+
+
+def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Result[None, str]:
+    """Keep the original projection on an identical request, then read an edit, deletion and new Platform."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    repo = root.joinpath("repo")
+    project = root.joinpath("seed-script-source")
+    platform = root.joinpath("generation-a/platform")
+    newer = root.joinpath("generation-b/platform")
+    for path in [
+        "scripts/main.incn", "scripts/removed.incn", "loaves/kernel/incan_loaf_names/loaf.toml",
+        "loaves/toolchain/incan_registry_contract/loaf.toml", "workspaces/oven/src/rust_release_pin.incn",
+    ]:
+        fixture_file(repo.joinpath(path), path)?
+    for selected in [platform, newer]:
+        fixture_file(selected.joinpath("loaf.toml"), selected.0)?
+    git(repo, ["init", "-q"])?
+    git(repo, ["add", "."])?
+    git(repo, ["commit", "--quiet", "-m", "committed fixture"])?
+    prepare_seed_scripts(repo, project, platform, "")?
+    witness = project.joinpath("projection.comic")
+    original = read(witness).unwrap_or("")
+    marker = project.joinpath("scripts/source-identity")
+    target = project.joinpath("scripts/target/reused-unit")
+    fixture_file(marker, "existing projection")?
+    fixture_file(target, "reusable unit")?
+    prepare_seed_scripts(repo, project, platform, "")?
+    assert marker.is_file(), "identical input replaced the projected sources"
+    assert read(marker)? == "existing projection"
+    assert read(witness)? == original
+
+    fixture_file(repo.joinpath("scripts/main.incn"), "edited")?
+    fixture_file(repo.joinpath("scripts/new.incn"), "added")?
+    io_result(repo.joinpath("scripts/removed.incn").unlink())?
+    prepare_seed_scripts(repo, project, platform, "")?
+    assert read(project.joinpath("scripts/main.incn"))? == "edited"
+    assert read(project.joinpath("scripts/new.incn"))? == "added"
+    assert not project.joinpath("scripts/removed.incn").exists()
+    assert read(target)? == "reusable unit"
+    edited = read(witness)?
+    assert edited != original
+    prepare_seed_scripts(repo, project, newer, "")?
+    assert io_result(project.joinpath("loaves/platform").resolve())? == io_result(newer.resolve())?
+    assert read(witness)? != edited
+    assert read(target)? == "reusable unit"
+    return Ok(None)
+
+
+def fixture_file(path: Path, contents: str) -> Result[None, str]:
+    """Create one file in the fixture's Git view or projected output."""
+    make_directory(path.parent())?
+    return write(path, contents)
+
+
+def git(repo: Path, arguments: list[str]) -> Result[None, str]:
+    """Run Git with a fixture-local identity."""
+    _ = command_text(
+        "git", ["-C", repo.0, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"] + arguments,
+    )?
+    return Ok(None)

@@ -1,10 +1,12 @@
 """Compose the release scripts and seed-native helper in one Oven workspace."""
 
 from std.fs import Path
-from std.tempfile import NamedTemporaryFile
+from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from bootstrap_io import io_result, make_directory, read, write
 from options import RelinkLocation
 from release_git import command_text
+from seed_projection_inputs import LiveSources
+from seed_projection_witness import ProjectionWitness
 
 # The seed tool predates this entry point. Its main is exposed only inside the projected bootstrap program.
 const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
@@ -39,26 +41,72 @@ pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -
 
 
 pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path, seed: str) -> Result[None, str]:
-    """Project the current scripts and their local dependencies with the same seed Platform as stock relink."""
-    make_directory(root)?
+    """Keep the one project locator while the launcher holds the projection lock."""
     paths = [
         "scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract",
         "workspaces/oven/src/" + RUST_PIN_MODULE,
     ]
-    for path in paths + ["loaves/platform"]:
-        projected = root.joinpath(path)
-        if projected.is_symlink():
-            io_result(projected.unlink())?
-        elif projected.is_dir():
-            io_result(projected.remove_tree())?
-    archive_paths(repo, root, "HEAD", paths)?
-    apply_working_sources(repo, root, paths)?
-    shipped_platform = platform.joinpath("loaf.toml").is_file()
-    if not shipped_platform:
+    git = ["-C", repo.0, "rev-parse"]
+    objects = command_text("git", git + ["HEAD"] + [f"HEAD:{path}" for path in paths])?.strip().split("\n")
+    head = objects[0]
+    live = LiveSources.capture(repo, head, paths)?
+    shipped = platform.joinpath("loaf.toml").is_file()
+    mut physical = ""
+    mut legacy = ""
+    if shipped:
+        physical = io_result(platform.resolve())?.0
+    else:
         if seed == "":
             return Err(f"the installed toolchain at {platform.parent().0} has no selected Platform sources")
-        archive_paths(repo, root, seed, ["loaves/platform"])?
-    return bind_seed_platform(root, platform, seed, shipped_platform)
+        legacy = command_text("git", git + [f"{seed}:loaves/platform"])?.strip()
+    witness = ProjectionWitness(
+        scripts=objects[1], loaf_names=objects[2], registry_contract=objects[3], rust_pin=objects[4],
+        live=live.digest, shipped_platform=physical, legacy_platform_tree=legacy,
+    ).canonical()?
+    admission = root.joinpath("projection.comic")
+    if admission.is_file() and io_result(admission.read_bytes())? == witness:
+        return Ok(None)
+
+    make_directory(root)?
+    temporary = io_result(TemporaryDirectory.try_new_with(".seed-sources-", "", Some(root.parent())))?
+    staged = temporary.path()
+    archive_paths(repo, staged, head, paths)?
+    live.place(staged)?
+    if shipped:
+        io_result(staged.joinpath("loaves/platform").symlink_to(Path(physical)))?
+    else:
+        archive_paths(repo, staged, seed, ["loaves/platform"])?
+        bind_seed_platform(staged, platform, seed, false)?
+    return replace_seed_projection(root, staged, paths + ["loaves/platform"], admission, witness)
+
+
+def replace_seed_projection(
+    root: Path, staged: Path, paths: list[str], admission: Path, witness: bytes,
+) -> Result[None, str]:
+    """Install complete staged sources and publish their witness only after the stable project is ready."""
+    # The target belongs to the project locator, so source replacement does not retire previous builds.
+    target = root.joinpath("target")
+    old_target = root.joinpath("scripts/target")
+    if not old_target.is_symlink() and old_target.is_dir():
+        _ = io_result(old_target.move(target))?
+    make_directory(target)?
+    io_result(staged.joinpath("scripts/target").symlink_to(target))?
+    if admission.is_file():
+        io_result(admission.unlink())?
+    for path in paths:
+        destination = root.joinpath(path)
+        if destination.is_symlink() or destination.is_file():
+            io_result(destination.unlink())?
+        elif destination.is_dir():
+            io_result(destination.remove_tree())?
+        source = staged.joinpath(path)
+        if source.exists() or source.is_symlink():
+            make_directory(destination.parent())?
+            _ = io_result(source.move(destination))?
+    staged_admission = staged.joinpath("projection.comic")
+    io_result(staged_admission.write_bytes(witness))?
+    _ = io_result(staged_admission.replace(admission))?
+    return Ok(None)
 
 
 def bind_seed_platform(root: Path, platform: Path, seed: str, shipped_platform: bool) -> Result[None, str]:
