@@ -180,7 +180,19 @@ impl FrameSelection<'_> {
                     Err(reason) => Err(reason),
                     Ok(false) => {
                         if let Some(effect) = checked_native_use(callee, arguments) {
-                            self.retain_native_use(effect, intrinsics, span, native_owner, dependencies)
+                            if let FrameNativeUse::Foreign(target) = effect {
+                                self.declare_foreign_operation(
+                                    target,
+                                    None,
+                                    lexical,
+                                    intrinsics,
+                                    span,
+                                    native_owner,
+                                    dependencies,
+                                )
+                            } else {
+                                self.retain_native_use(effect, intrinsics, span, native_owner, dependencies)
+                            }
                         } else if let Some(call) = native_call(self.body, callee, arguments, destination, start) {
                             self.declare_native_call(
                                 NativeCallInput::Authored(call),
@@ -197,6 +209,37 @@ impl FrameSelection<'_> {
                 }
             }
         }
+    }
+
+    /// Close the verified foreign operation once and share its exact descriptor with declaration preflight.
+    pub(super) fn declare_foreign_operation(
+        &self,
+        target: &incan_semantics_core::body_ir::CheckedForeignCall,
+        position: Option<usize>,
+        lexical: Option<(
+            &[internal_models_native::namespace_nominal_records::ClosureBranch],
+            usize,
+        )>,
+        intrinsics: &[EnumDeclaration],
+        span: SourceSpan,
+        native_owner: &str,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        let kind = self
+            .native_use(
+                intrinsics,
+                FrameNativeUse::Foreign(target),
+                &span,
+                dependencies,
+                native_owner,
+            )?
+            .ok_or("checked foreign operation has no declared native target")?;
+        let callee = Callee { kind, span };
+        dependencies
+            .operations
+            .foreign_call(position, lexical, dependencies.calls.len(), callee.clone())?;
+        dependencies.calls.push(callee);
+        Ok(())
     }
 
     /// Close the formatter selected by declaration preparation and retain it at an issued interpolation input.

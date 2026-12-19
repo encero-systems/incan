@@ -476,7 +476,7 @@ impl OperationRoute {
                 }
             },
             Self::Collection(collection) => collection.effect.is_none_or(target),
-            Self::Call(CallOperation::Declared(effect)) => *effect < effects.len(),
+            Self::Call(CallOperation::Declared(effect)) => target(*effect),
             Self::Call(CallOperation::ForwardPointer { evaluator, constructor }) => {
                 helper(*evaluator) && helper(*constructor)
             }

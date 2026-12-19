@@ -428,9 +428,11 @@ impl FrameSelection<'_> {
                 dependencies.rust_items.push(item.clone());
             }
         }
-        for (target, start) in &facts.foreign_calls {
-            self.retain_native_use(
-                FrameNativeUse::Foreign(target),
+        for (position, (target, start)) in facts.foreign_calls.iter().enumerate() {
+            self.declare_foreign_operation(
+                target,
+                Some(position),
+                None,
                 intrinsics,
                 location(*start),
                 native_owner,

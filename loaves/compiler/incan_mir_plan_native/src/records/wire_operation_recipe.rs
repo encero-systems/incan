@@ -8,10 +8,10 @@ use internal_models_native::namespace_operation_sites::{
 use crate::nominal::NominalRemap;
 use crate::positions::WirePositions;
 use crate::wire::{
-    Wire, alternative, boolean_value, list, optional, read_list, read_optional, required, tuple_items, unit,
+    Wire, alternative, boolean_value, list, optional, read_list, read_optional, required, text, tuple_items, unit,
     unsigned_value, wire_fields, wire_variant,
 };
-use crate::{Callee, CalleeKind, ExternalFunction, PlanType};
+use crate::{Callee, CalleeKind, ExternalFunction, ForeignFunction, PlanType};
 
 use super::body::{restore_projection, restore_type, restore_types, store_projection, store_type};
 use super::function::{restore_target, store_binding, store_target};
@@ -96,6 +96,22 @@ impl RecipePlacement<'_> {
     pub(super) fn write_effect(&mut self, effect: &OperationEffect) -> Result<Wire, String> {
         Ok(match effect {
             OperationEffect::Target {
+                callee:
+                    Callee {
+                        kind: CalleeKind::Foreign(target),
+                        span,
+                    },
+                external: None,
+                declaration,
+            } => alternative(
+                b"frgn__",
+                vec![
+                    self.write_foreign(target)?,
+                    wire_source_span(span)?,
+                    write_optional_ordinal(*declaration)?,
+                ],
+            ),
+            OperationEffect::Target {
                 callee,
                 external,
                 declaration,
@@ -155,6 +171,14 @@ impl RecipePlacement<'_> {
                     declaration: read_optional_ordinal(&declaration.value)?,
                 })
             }
+            (b"frgn__", [target, span, declaration]) => Ok(OperationEffect::Target {
+                callee: Callee {
+                    kind: CalleeKind::Foreign(self.read_foreign(&target.value)?),
+                    span: read_source_span(&span.value, &self.positions)?,
+                },
+                external: None,
+                declaration: read_optional_ordinal(&declaration.value)?,
+            }),
             (b"helper", [position, evaluator]) => Ok(OperationEffect::Helper {
                 position: read_ordinal(&position.value)?,
                 evaluator: read_optional_ordinal(&evaluator.value)?.map(SiteOrdinal),
@@ -162,6 +186,47 @@ impl RecipePlacement<'_> {
             (b"instnc", [position]) => Ok(OperationEffect::Instance(read_ordinal(&position.value)?)),
             _ => Err("invalid native recipe effect".into()),
         }
+    }
+
+    /// Store the exact checked C linkage and native signature without carrying a source call target.
+    fn write_foreign(&mut self, target: &ForeignFunction) -> Result<Wire, String> {
+        Ok(Wire::Tuple(vec![
+            Wire::Text(target.name.clone()),
+            Wire::Text(target.symbol.clone()),
+            Wire::Text(target.library.clone()),
+            Wire::Text(target.clove.clone()),
+            Wire::Text(target.configuration.clone()),
+            Wire::Boolean(target.framework),
+            list(&target.parameters, |ty| self.write_type(ty))?,
+            self.write_type(&target.return_type)?,
+        ]))
+    }
+
+    /// Restore the selected linkage and place its types in this frame's native declaration.
+    fn read_foreign(&mut self, value: &Wire) -> Result<ForeignFunction, String> {
+        let [
+            name,
+            symbol,
+            library,
+            clove,
+            configuration,
+            framework,
+            parameters,
+            result,
+        ] = tuple_items(value, 8)?
+        else {
+            return Err("invalid checked foreign effect".into());
+        };
+        Ok(ForeignFunction {
+            name: text(name)?,
+            symbol: text(symbol)?,
+            library: text(library)?,
+            clove: text(clove)?,
+            configuration: text(configuration)?,
+            framework: boolean_value(framework)?,
+            parameters: read_list(parameters, |ty| self.read_type(ty))?,
+            return_type: self.read_type(result)?,
+        })
     }
 
     /// Check the wire identity and types against its declared slot before returning that declaration's exact alias.

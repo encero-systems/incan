@@ -181,6 +181,49 @@ impl OperationClosure {
         });
     }
 
+    /// Retain the verified foreign descriptor as both an executable target and a declaration occurrence.
+    pub(crate) fn foreign_call(
+        &mut self,
+        fact: Option<usize>,
+        authored: Option<(
+            &[internal_models_native::namespace_nominal_records::ClosureBranch],
+            usize,
+        )>,
+        declaration: usize,
+        callee: incan_mir_plan_native::Callee,
+    ) -> Result<(), String> {
+        let site = if let Some(position) = fact {
+            let Some(retained) = &self.retained else { return Ok(()) };
+            retained
+                .facts
+                .get(&(OperationFactKind::Foreign, position))
+                .ok_or("checked foreign call has no operation site")?
+                .site
+        } else if let Some((branches, statement)) = authored {
+            self.authored.statement(branches, statement)
+        } else {
+            return Ok(());
+        };
+        let effect = self.table.effects.len();
+        self.table.effects.push(OperationEffect::Target {
+            callee,
+            external: None,
+            declaration: Some(declaration),
+        });
+        self.table.operations.push(OperationRecipe {
+            address: OperationAddress {
+                site,
+                input: OperationInput::Primary,
+            },
+            route: OperationRoute::Call(incan_mir_plan_native::operation_recipe::CallOperation::Declared(effect)),
+            // The declaration already holds one ordered carrier for each written operand.
+            operands: Vec::new(),
+            result: OperationResult::None,
+            effects: vec![effect],
+        });
+        Ok(())
+    }
+
     /// Rebase shared declaration occurrences through the existing deferred effect insertion order.
     pub(crate) fn insert_declaration_effects(
         table: &mut FrameOperationTable,

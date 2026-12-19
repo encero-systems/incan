@@ -424,7 +424,17 @@ impl DemandProjection {
             }
             DeclaredFrameInput::Call(callee, args, destination) => {
                 match checked_native_use(callee, args) {
-                    Some(FrameNativeUse::Foreign(target)) => self.facts.foreign_calls.push((target.clone(), start)),
+                    Some(FrameNativeUse::Foreign(target)) => {
+                        if let Some(site) = site {
+                            self.record_operation(
+                                site,
+                                OperationInput::Primary,
+                                OperationFactKind::Foreign,
+                                self.facts.foreign_calls.len(),
+                            );
+                        }
+                        self.facts.foreign_calls.push((target.clone(), start));
+                    }
                     Some(FrameNativeUse::FieldTable(target)) => self.facts.field_tables.push((target.clone(), start)),
                     Some(
                         FrameNativeUse::Clone(_)

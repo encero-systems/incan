@@ -889,6 +889,36 @@ fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(
         postcard::to_allocvec(&requirements)?,
         postcard::to_allocvec(&NativeRequirements::from_plan(&eager))?
     );
+    let (built, _) = fixture_native_inputs(directory, "library", &[])?;
+    let resident = built.into_compilation()?;
+    let receipt = resident.stage(directory)?;
+    let (_, layouts, _) = fixture_layouts(directory)?;
+    let transferred = receipt.open(directory, layouts, None)?;
+    let (placed, transferred_headers, transferred_requirements) = transferred.declarations();
+    assert_eq!(
+        postcard::to_allocvec(transferred_requirements)?,
+        postcard::to_allocvec(&requirements)?
+    );
+    let indexes = DeclarationIndexes::for_names(
+        transferred_headers.iter().map(|header| header.name.as_str()),
+        &placed.externals,
+    );
+    let inputs = DeclarationInputs::from_parts(
+        placed,
+        crate::native_declarations::CallableDeclarations::Headers(transferred_headers),
+        &indexes,
+    );
+    let position = transferred_headers
+        .iter()
+        .position(|header| header.name.ends_with("answer"))
+        .ok_or("missing transferred foreign caller")?;
+    let materialized = checked_frames.claim(position, &inputs)?;
+    let expected = eager
+        .functions
+        .iter()
+        .find(|frame| frame.name == materialized.name)
+        .ok_or("missing eager foreign caller")?;
+    assert!(**materialized == **expected);
     Ok(())
 }
 

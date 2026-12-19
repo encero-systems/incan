@@ -88,6 +88,19 @@ pub(super) static EFFECT: Shape = Shape {
             ],
         ),
         variant(
+            b"frgn__",
+            "ForeignTarget",
+            &[
+                field(
+                    P0,
+                    "0",
+                    "tuple<string,string,string,string,string,boolean,list<enum@234b6c9b62c7>,enum@234b6c9b62c7>",
+                ),
+                field(P1, "1", "record@e9253e623e14"),
+                field(P2, "2", "option<u64>"),
+            ],
+        ),
+        variant(
             b"helper",
             "Helper",
             &[field(P0, "0", "u64"), field(P1, "1", "option<u64>")],
