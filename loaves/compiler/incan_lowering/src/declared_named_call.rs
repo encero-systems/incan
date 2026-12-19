@@ -104,7 +104,7 @@ pub(crate) fn lower_source(
 }
 
 /// Borrow the target and result ABI from the same declared call occurrence.
-fn closed_signature(claim: &OperationClaim) -> Result<(&CalleeKind, &PlanType), String> {
+pub(crate) fn closed_signature(claim: &OperationClaim) -> Result<(&CalleeKind, &PlanType), String> {
     let recipe = claim.recipe();
     let OperationRoute::Call(CallOperation::Declared(effect)) = recipe.route else {
         return Err("native named call has an incompatible recipe".into());

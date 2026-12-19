@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
-use incan_semantics_core::{IncanType, body_ir::LocalOrigin};
+use incan_semantics_core::{
+    IncanInputAccess, IncanType,
+    body_ir::{Body, BodyIrModule, LocalOrigin},
+};
 use internal_models_native::namespace_nominal_records::{CheckedOperandAccess, CheckedTextInput, NativeCallFacts};
 
 use crate::call_arguments::declare_call_parameter_type;
@@ -11,8 +14,9 @@ use crate::frame_call_types::close_arguments;
 use crate::frame_collection_uses::selected_field_type;
 use crate::frame_native_operands::declare_parameter_operand;
 use crate::function_frames::FrameSelection;
-use crate::method_calls::selected_method_body;
+use crate::method_calls::selected_method_abi;
 use crate::owner_implementations::{SelectedImplementation, owner_implementation};
+use crate::program_context::ProgramContext;
 
 /// Close the exact checked trait selection in the caller before resolving the receiving implementation.
 pub(crate) fn selected_implementation(
@@ -73,8 +77,9 @@ pub(crate) fn selected_method_request(
     selected: &SelectedImplementation,
     intrinsics: &[EnumDeclaration],
     carriers: Option<&BTreeMap<usize, PlanType>>,
-) -> Result<Option<CheckedCallableRequest>, String> {
-    let Some(position) = selected_method_body(frame.module, frame.program, selected, owner, intrinsics)? else {
+) -> Result<Option<(CheckedCallableRequest, PlanType)>, String> {
+    let Some((position, receiver)) = selected_method_abi(frame.module, frame.program, selected, owner, intrinsics)?
+    else {
         return Ok(None);
     };
     let arguments = close_arguments(frame, &call.arguments)?;
@@ -94,13 +99,43 @@ pub(crate) fn selected_method_request(
             carriers,
         )?
     };
-    Ok(Some(CheckedCallableRequest {
-        position,
-        arguments,
-        owned_callable_slots,
-        callable_defaults: Vec::new(),
-        invocation_issued: false,
-    }))
+    Ok(Some((
+        CheckedCallableRequest {
+            position,
+            arguments,
+            owned_callable_slots,
+            callable_defaults: Vec::new(),
+            invocation_issued: false,
+        },
+        receiver,
+    )))
+}
+
+/// Whether one ordinary receiver loan fully determines this source method's invocation ABI.
+pub(crate) fn supports_receiver_only_call(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    body: &Body,
+) -> Result<bool, String> {
+    let Some(identity) = &body.canonical else {
+        return Ok(false);
+    };
+    let [receiver] = body.params.as_slice() else {
+        return Ok(false);
+    };
+    Ok(body.type_parameters.is_empty()
+        && !body.is_async
+        && !body.span.is_generated()
+        && !module.body_is_trait_default(body)
+        && !crate::callable_calls::retained_trait_slot(module, identity)
+        && matches!(body.return_type, IncanType::Primitive(_))
+        && body.explicit_result_dependency().is_none()
+        && matches!(
+            receiver.input_access,
+            IncanInputAccess::Inferred | IncanInputAccess::InferredShared
+        )
+        && !program.constructors.open_callees.contains_key(identity)
+        && !program.recorded.is_generator(body)?)
 }
 
 /// Settle ordinary argument storage only after the checked receiver selects an exact source method.

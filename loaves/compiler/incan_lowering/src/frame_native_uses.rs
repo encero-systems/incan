@@ -684,6 +684,7 @@ impl FrameSelection<'_> {
         };
         let address = if input.facts().uses_positioned_rust_abi()
             || input.facts().uses_positioned_source_abi()
+            || input.facts().uses_positioned_receiver_abi()
             || self.body.type_parameters.is_empty() && input.facts().uses_positioned_generic_abi()
             || crate::frame_source_operands::is_declared_value_call(self.body, input.facts())
         {
@@ -771,7 +772,15 @@ impl FrameSelection<'_> {
             return Ok(());
         }
         if let Some(receiver) = call.receiver {
-            return self.declare_method_call(call, receiver, intrinsics, span, native_owner, None, dependencies);
+            return self.declare_method_call(
+                call,
+                receiver,
+                intrinsics,
+                span,
+                (native_owner, address),
+                None,
+                dependencies,
+            );
         }
         if call.future_site.is_some()
             && let Some(target) = self.program.body_indices.unique(&call.target)

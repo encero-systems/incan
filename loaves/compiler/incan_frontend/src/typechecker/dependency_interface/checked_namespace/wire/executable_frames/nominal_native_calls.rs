@@ -263,7 +263,8 @@ fn validate_native_method_operands(call: &NativeCallFacts, version: NominalFrame
             return true;
         }
         match operand.access {
-            CheckedOperandAccess::Direct => !version.has_checked_payloads() || operand.fields.is_empty(),
+            CheckedOperandAccess::Direct if operand.fields.is_empty() => !call.uses_positioned_receiver_abi(),
+            CheckedOperandAccess::Direct => !version.has_checked_payloads(),
             CheckedOperandAccess::Payload => !version.has_checked_payloads() || operand.payload_steps.is_empty(),
             CheckedOperandAccess::Index { .. } => !version.has_indexed_receivers(),
             CheckedOperandAccess::IndexedField { borrowed } => {

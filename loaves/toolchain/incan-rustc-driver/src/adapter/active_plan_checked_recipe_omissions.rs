@@ -28,6 +28,7 @@ pub(super) enum RecipeOmission {
     RustCallbackCall,
     SourceCall,
     GenericSourceCall,
+    SourceReceiverCall,
     SourceDefaultCall,
     GenericCallback,
 }
@@ -61,6 +62,7 @@ impl RecipeOmission {
             Self::RustCallbackCall => "apply_native_callback",
             Self::SourceCall => "sum_nested",
             Self::GenericSourceCall => "call_declared_generic",
+            Self::SourceReceiverCall => "call_declared_method",
             Self::SourceDefaultCall => "format_with_omitted_input",
             Self::GenericCallback => "invoke_layout_check",
         }
@@ -115,7 +117,11 @@ impl RecipeOmission {
                     OperationRoute::Call(CallOperation::Dynamic { .. })
                 )
                 | (
-                    Self::RustCall | Self::SourceCall | Self::GenericSourceCall | Self::SourceDefaultCall,
+                    Self::RustCall
+                        | Self::SourceCall
+                        | Self::GenericSourceCall
+                        | Self::SourceReceiverCall
+                        | Self::SourceDefaultCall,
                     OperationRoute::Call(CallOperation::Declared(_))
                 )
                 | (Self::ClosureBinding, OperationRoute::Closure(_))

@@ -420,6 +420,29 @@ impl NativeCallFacts {
         &self.operands[usize::from(self.receiver_operand().is_some())..]
     }
 
+    /// Identify an ordinary synchronous method whose whole receiver supplies its only written input.
+    pub fn uses_positioned_receiver_abi(&self) -> bool {
+        let [operand] = self.operands.as_slice() else {
+            return false;
+        };
+        self.target.kind == SemanticSourceTargetKind::Method
+            && matches!(
+                self.target.origin,
+                SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
+            )
+            && matches!(operand.value, CheckedTextInput::Local { slot, clone: false } if Some(slot) == self.receiver)
+            && operand.parameter == 0
+            && operand.access == CheckedOperandAccess::Direct
+            && operand.fields.is_empty()
+            && operand.indexed_field.is_empty()
+            && operand.payload_steps.is_empty()
+            && self.arguments.is_empty()
+            && self.defaults.is_empty()
+            && self.trait_arguments.is_none()
+            && self.future_site.is_none()
+            && !self.native_constructor
+    }
+
     /// Whether this boundary retains the ordinary arguments of a selected source instance method.
     pub fn uses_method_arguments(&self) -> bool {
         (!self.operands.is_empty() || !self.defaults.is_empty() || self.has_method_selection())

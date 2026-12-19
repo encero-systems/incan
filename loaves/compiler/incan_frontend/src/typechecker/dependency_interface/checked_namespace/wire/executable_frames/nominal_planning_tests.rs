@@ -22,10 +22,59 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
     );
     check_foreign_and_closure_fields(&mut frame)?;
     check_native_operands(&mut frame)?;
+    check_whole_method_receiver()?;
     check_collection_and_clone_fields(&mut frame)?;
     check_branch_and_collection_access(&mut frame)?;
     check_membership_needle()?;
     check_static_collection_fields(frame)
+}
+
+/// Admit the receiver-only invocation's exact checked local without assigning a projected operand to a sibling slot.
+fn check_whole_method_receiver() -> Result<(), String> {
+    use internal_models_native::namespace_nominal_records::{
+        CheckedOperandAccess, CheckedTextInput, NativeCallFacts, NativeOperandFacts,
+    };
+
+    let mut frame = base_nominal_frame();
+    frame.demands.native_calls.push(NativeCallFacts {
+        target: CanonicalSymbolId {
+            kind: SemanticSourceTargetKind::Method,
+            namespace: incan_semantics_core::SymbolNamespace::Member,
+            ..frame.canonical.clone()
+        },
+        receiver: Some(0),
+        operands: vec![NativeOperandFacts {
+            parameter: 0,
+            value: CheckedTextInput::Local { slot: 0, clone: false },
+            fields: Vec::new(),
+            access: CheckedOperandAccess::Direct,
+            indexed_field: Vec::new(),
+            payload_steps: Vec::new(),
+        }],
+        arguments: Vec::new(),
+        trait_arguments: None,
+        future_site: None,
+        result: Some(1),
+        defaults: Vec::new(),
+        native_constructor: false,
+        start: 17,
+    });
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(matches!(
+        super::decode_nominal_frame_atoms(&encoded)?.1.demands(),
+        super::NominalFrameVersion::MethodArguments
+    ));
+    assert_eq!(
+        decode_nominal_frames(&encoded)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+    frame.demands.native_calls[0].operands[0].value = CheckedTextInput::Local { slot: 1, clone: false };
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert_eq!(
+        decode_nominal_frames(&encoded).err().as_deref(),
+        Some("invalid namespace checked method operand boundary")
+    );
+    Ok(())
 }
 
 /// Preserve an independently prepared needle and refuse a slot other than the written needle.

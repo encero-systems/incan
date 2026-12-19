@@ -506,7 +506,7 @@ fn has_payload_steps(demands: &FrameDemandFacts) -> bool {
     if demands
         .native_calls
         .iter()
-        .any(|call| call.receiver_operand().is_some())
+        .any(|call| call.receiver_operand().is_some() && !call.uses_positioned_receiver_abi())
     {
         return true;
     }

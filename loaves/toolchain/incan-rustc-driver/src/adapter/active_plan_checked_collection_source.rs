@@ -18,6 +18,8 @@ pub(super) const COLLECTION_SOURCE: &str = concat!(
     "pub def borrowed_slice_index(values: List[int], index: int) -> int:\n    item = values[index]\n    return item\n",
     "pub def local_hash_membership(values: Set[int], item: int) -> bool:\n    return item not in values\n",
     "pub def hash_borrowed_key(values: Dict[str, int], key: Borrowed[str]) -> bool:\n    return key in values\n",
+    "pub model MethodGauge:\n    pub reading: int\n    pub def read(self) -> int:\n        return self.reading\n",
+    "pub def call_declared_method(gauge: MethodGauge) -> int:\n    return gauge.read()\n",
     "pub def reserve_snapshot_values(mut snapshot: Snapshot, count: int) -> None:\n",
     "    snapshot.values.reserve(count)\n    snapshot.values.reserve_exact(count)\n",
     "pub def reserve_nested_snapshot_values(mut snapshots: Dict[int, Snapshot], key: int, count: int) -> None:\n",

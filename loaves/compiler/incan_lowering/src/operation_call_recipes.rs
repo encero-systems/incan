@@ -1,0 +1,228 @@
+//! Close invocation operands and results against the selected native target.
+
+use incan_mir_plan_native::operation_recipe::{
+    OperandAccess, OperandSource, OperationEffect, OperationOperand, OperationRecipe, OperationResult, OperationRoute,
+};
+use incan_mir_plan_native::{Callee, CalleeKind, PlanType, SourceSpan};
+use internal_models_native::namespace_operation_sites::OperationAddress;
+
+use super::OperationClosure;
+
+impl OperationClosure {
+    /// Close the value ABI and both positions of every ordinary written argument.
+    pub(crate) fn dynamic_call(
+        &mut self,
+        address: OperationAddress,
+        call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
+        receiver: incan_mir_plan_native::operation_recipe::DynamicReceiver,
+        signature: Vec<incan_mir_plan_native::PlanType>,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::{CallOperation, DynamicReceiver};
+        let (_, inputs) = signature.split_last().ok_or("checked callable has no result carrier")?;
+        let local = call.receiver.ok_or("checked callable has no callee slot")?;
+        let callee = OperationOperand {
+            source: OperandSource::Local(local),
+            access: match receiver {
+                DynamicReceiver::Value => OperandAccess::Copy,
+                DynamicReceiver::OwnedClosure | DynamicReceiver::BorrowingClosure => OperandAccess::Shared,
+                DynamicReceiver::ExclusiveClosure => OperandAccess::Exclusive,
+            },
+            ty: None,
+        };
+        let arguments = call.operands.iter().enumerate().map(|(written, input)| {
+            (
+                input.parameter,
+                OperandSource::Written(written),
+                OperandAccess::Materialize,
+                None,
+            )
+        });
+        let operands = written_call_operands(inputs.len(), Some(callee), arguments)?;
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Call(CallOperation::Dynamic {
+                callee: 0,
+                signature,
+                receiver,
+            }),
+            operands,
+            result: call.result.map_or(OperationResult::None, OperationResult::Local),
+        });
+        Ok(())
+    }
+
+    /// Close ordinary Rust linkage and written-to-bound operands from the same metadata signature.
+    pub(crate) fn external_call(
+        &mut self,
+        address: Option<OperationAddress>,
+        call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
+        external: &incan_mir_plan_native::ExternalFunction,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::CallOperation;
+        let Some(address) = address.filter(|_| {
+            call.uses_positioned_rust_abi()
+                && !matches!(external.return_type, incan_mir_plan_native::PlanType::Future(_))
+                && call.operands.len() == external.parameters.len()
+        }) else {
+            return Ok(());
+        };
+        let arguments = call.operands.iter().enumerate().map(|(written, input)| {
+            (
+                input.parameter,
+                OperandSource::Written(written),
+                OperandAccess::Materialize,
+                external.parameters.get(input.parameter).cloned(),
+            )
+        });
+        let operands = written_call_operands(external.parameters.len(), None, arguments)?;
+        let effect = self.external_effect(external);
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Call(CallOperation::Declared(effect)),
+            operands,
+            result: OperationResult::Temporary(external.return_type.clone()),
+        });
+        Ok(())
+    }
+
+    /// Retain the selected source ABI in its bound slots after preparing the same written inputs.
+    pub(crate) fn source_call(
+        &mut self,
+        address: OperationAddress,
+        call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
+        name: String,
+        (parameters, defaults): (Vec<SourceParameter>, Vec<SourceParameter>),
+        result: incan_mir_plan_native::PlanType,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<(), String> {
+        let count = parameters.len() + defaults.len();
+        let written = call
+            .operands
+            .iter()
+            .zip(parameters)
+            .enumerate()
+            .map(|(written, (input, (ty, access)))| {
+                (
+                    input.parameter,
+                    OperandSource::Written(written),
+                    source_input_access(access),
+                    Some(ty),
+                )
+            });
+        let omitted = call.defaults.iter().copied().zip(defaults).map(|(slot, (ty, access))| {
+            (
+                slot,
+                OperandSource::Default(slot),
+                source_input_access(access),
+                Some(ty),
+            )
+        });
+        let operands = written_call_operands(count, None, written.chain(omitted))?;
+        self.planned_call(address, name, operands, result, span);
+        Ok(())
+    }
+
+    /// Close the receiver loan already selected by the checked method's native declaration.
+    pub(crate) fn receiver_call(
+        &mut self,
+        address: OperationAddress,
+        name: String,
+        slot: usize,
+        receiver: PlanType,
+        result: PlanType,
+        span: &SourceSpan,
+    ) -> Result<(), String> {
+        let access = match receiver {
+            PlanType::ModelRef(..) | PlanType::EnumRef(..) => OperandAccess::Shared,
+            PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..) => OperandAccess::Exclusive,
+            _ => return Err("checked source receiver has an incompatible native loan".into()),
+        };
+        self.planned_call(
+            address,
+            name,
+            vec![OperationOperand {
+                source: OperandSource::Local(slot),
+                access,
+                ty: Some(receiver),
+            }],
+            result,
+            span,
+        );
+        Ok(())
+    }
+
+    /// Record a source invocation whose signature and operand instructions have already been closed.
+    fn planned_call(
+        &mut self,
+        address: OperationAddress,
+        name: String,
+        operands: Vec<OperationOperand>,
+        result: PlanType,
+        span: &SourceSpan,
+    ) {
+        use incan_mir_plan_native::operation_recipe::CallOperation;
+
+        let effect = self.table.effects.len();
+        self.table.effects.push(OperationEffect::Target {
+            callee: Callee {
+                kind: CalleeKind::Planned(name),
+                span: span.clone(),
+            },
+            external: None,
+            declaration: None,
+        });
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Call(CallOperation::Declared(effect)),
+            operands,
+            result: OperationResult::Temporary(result),
+        });
+    }
+}
+
+type SourceParameter = (incan_mir_plan_native::PlanType, incan_semantics_core::IncanInputAccess);
+
+/// Keep authored and inferred input access distinct at the selected source operand boundary.
+fn source_input_access(access: incan_semantics_core::IncanInputAccess) -> OperandAccess {
+    use incan_semantics_core::IncanInputAccess;
+    match access {
+        IncanInputAccess::Inferred => OperandAccess::Materialize,
+        IncanInputAccess::Shared => OperandAccess::Shared,
+        IncanInputAccess::Exclusive => OperandAccess::Exclusive,
+        IncanInputAccess::Owned => OperandAccess::OwnedInput,
+        IncanInputAccess::InferredShared => OperandAccess::InferredShared,
+    }
+}
+
+/// Place checked written and omitted coordinates in their selected ABI slots.
+fn written_call_operands(
+    count: usize,
+    receiver: Option<OperationOperand>,
+    inputs: impl Iterator<
+        Item = (
+            usize,
+            OperandSource,
+            OperandAccess,
+            Option<incan_mir_plan_native::PlanType>,
+        ),
+    >,
+) -> Result<Vec<OperationOperand>, String> {
+    let offset = usize::from(receiver.is_some());
+    let mut arguments = receiver
+        .map(Some)
+        .into_iter()
+        .chain(std::iter::repeat_with(|| None).take(count))
+        .collect::<Vec<_>>();
+    for (bound, source, access, ty) in inputs {
+        let argument = arguments
+            .get_mut(bound + offset)
+            .ok_or("checked callable has an invalid bound slot")?;
+        if argument.replace(OperationOperand { source, access, ty }).is_some() {
+            return Err("checked callable binds a parameter twice".into());
+        }
+    }
+    arguments
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or("checked callable left a parameter unbound".into())
+}

@@ -29,7 +29,7 @@ use internal_models_native::namespace_operation_sites::OperationInput;
 use native_calls::selected_native_call;
 pub(crate) use native_calls::{
     fixed_written_arguments, future_result_type, native_call, positioned_free_arguments, positioned_generic_arguments,
-    positioned_source_arguments,
+    positioned_receiver_method, positioned_source_arguments,
 };
 
 #[path = "nominal_frame_walk.rs"]

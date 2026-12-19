@@ -202,7 +202,7 @@ impl FrameSelection<'_> {
                     receiver,
                     intrinsics,
                     span,
-                    declaration.native_owner(),
+                    (declaration.native_owner(), deferred.address),
                     Some(checked.carriers),
                     &mut selected,
                 )?,
@@ -274,11 +274,11 @@ impl FrameSelection<'_> {
         receiver: usize,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
-        native_owner: &str,
+        use_site: (&str, Option<OperationAddress>),
         carriers: Option<&BTreeMap<usize, PlanType>>,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
-        self.declare_selected_method(call, receiver, intrinsics, span, native_owner, carriers, dependencies)
+        self.declare_selected_method(call, receiver, intrinsics, span, use_site, carriers, dependencies)
             .map_err(|why| {
                 format!(
                     "{why} while declaring {} in {}",
@@ -295,7 +295,7 @@ impl FrameSelection<'_> {
         receiver: usize,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
-        native_owner: &str,
+        (native_owner, address): (&str, Option<OperationAddress>),
         carriers: Option<&BTreeMap<usize, PlanType>>,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
@@ -351,7 +351,7 @@ impl FrameSelection<'_> {
             }
             return self.declare_external_operands(call, intrinsics, declaration, native_owner, dependencies);
         }
-        if let Some(method) =
+        if let Some((method, receiver_type)) =
             crate::frame_method_arguments::selected_method_request(self, call, &owner, &selected, intrinsics, carriers)?
         {
             crate::frame_method_arguments::declare_method_operands(
@@ -364,6 +364,28 @@ impl FrameSelection<'_> {
                 &mut dependencies.calls,
             )?;
             let frame = &self.module.bodies[method.position];
+            if let Some(address) = address.filter(|_| {
+                call.uses_positioned_receiver_abi() && selected.identity == call.target && selected.adoption.is_none()
+            }) && crate::frame_method_arguments::supports_receiver_only_call(self.module, self.program, frame)?
+            {
+                let result = crate::layout_types::native_source_type(
+                    &self.program.constructors,
+                    &self.program.nominals,
+                    &self.program.enums,
+                    self.unions,
+                    &frame.return_type,
+                    intrinsics,
+                    self.file,
+                )?;
+                dependencies.operations.receiver_call(
+                    address,
+                    crate::classes::function_name(self.module, frame),
+                    receiver,
+                    receiver_type,
+                    result,
+                    &span,
+                )?;
+            }
             self.declare_default_slots(
                 (frame, &method.arguments),
                 call,

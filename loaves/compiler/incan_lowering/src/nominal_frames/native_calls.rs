@@ -1,7 +1,7 @@
 //! Project ordinary call identities, selected native arguments, and their checked operands.
 
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, Body, CallableTarget, Callee, MethodTarget, Operand, Place,
+    ArgumentBinding, ArgumentElement, Body, CallableTarget, Callee, MethodTarget, Operand, OwnershipFact, Place,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{NativeCallFacts, is_stored_reconstruction};
@@ -97,7 +97,7 @@ pub(crate) fn native_call(
         });
     }
     let (target, arguments, receiver) = selected_native_call(callee, args)?;
-    let operands = checked_bound_operands(body, callee, target, args)?;
+    let operands = checked_bound_operands(body, callee, target, args, receiver)?;
     let trait_arguments = match callee {
         Callee::Method(call) => call.trait_arguments.clone(),
         _ => None,
@@ -138,6 +138,7 @@ fn checked_bound_operands(
     callee: &Callee,
     target: &CanonicalSymbolId,
     args: &[ArgumentElement],
+    receiver: Option<usize>,
 ) -> Option<Vec<internal_models_native::namespace_nominal_records::NativeOperandFacts>> {
     let mut operands = match callee {
         Callee::Function(CallableTarget::Named(call)) if matches!(target.origin, SymbolOrigin::RustCrate(_)) => {
@@ -184,10 +185,26 @@ fn checked_bound_operands(
         }
         _ => Vec::new(),
     };
-    if let Callee::Method(_) = callee
-        && let Some(input) = checked_receiver_operand(args)
-    {
-        operands.insert(0, input);
+    if let Callee::Method(call) = callee {
+        use internal_models_native::namespace_nominal_records::{
+            CheckedOperandAccess, CheckedTextInput, NativeOperandFacts,
+        };
+
+        if let Some(slot) = receiver.filter(|_| positioned_receiver_method(call, args)) {
+            operands.insert(
+                0,
+                NativeOperandFacts {
+                    parameter: 0,
+                    value: CheckedTextInput::Local { slot, clone: false },
+                    fields: Vec::new(),
+                    access: CheckedOperandAccess::Direct,
+                    indexed_field: Vec::new(),
+                    payload_steps: Vec::new(),
+                },
+            );
+        } else if let Some(input) = checked_receiver_operand(args) {
+            operands.insert(0, input);
+        }
     }
     Some(operands)
 }
@@ -222,6 +239,30 @@ pub(crate) fn positioned_generic_arguments(
     internal_models_native::namespace_nominal_records::fixed_scalar_arguments(&call.type_args)
         && !crate::call_arguments::has_defaulted_slots(&call.binding)
         && positioned_free_arguments(call, args)
+}
+
+/// Require a single ordinary whole receiver before closing a receiver-only source invocation.
+pub(crate) fn positioned_receiver_method(call: &MethodTarget, args: &[ArgumentElement]) -> bool {
+    use incan_semantics_core::body_ir::PlaceElem;
+
+    let [receiver] = args else { return false };
+    let Some(Operand::Place(read)) = receiver.as_one() else {
+        return false;
+    };
+    call.canonical.as_ref().is_some_and(|identity| {
+        identity.kind == SemanticSourceTargetKind::Method
+            && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+    }) && call.type_args.is_empty()
+        && call.trait_arguments.is_none()
+        && call.loaf_trait.is_none()
+        && call.native_trait_delegation.is_none()
+        && call.intrinsic_carrier.is_none()
+        && call.operation.is_none()
+        && !crate::call_arguments::has_defaulted_slots(&call.binding)
+        && call.binding.slot_arguments().is_none_or(<[_]>::is_empty)
+        && matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::MutBorrow)
+        && read.place.local_id().is_some()
+        && matches!(read.place.projection.as_slice(), [] | [PlaceElem::Deref])
 }
 
 /// Require a single checked argument for each supplied slot of an ordinary free function.

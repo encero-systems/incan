@@ -38,7 +38,7 @@ use crate::layout_types::native_source_type;
 #[path = "method_iterator_defaults.rs"]
 mod iterator_defaults;
 use crate::library_methods::{lower_library_method, lower_standard_slot};
-use crate::list_methods::materialized_receiver;
+use crate::list_methods::{call_destination, materialized_receiver};
 use crate::method_refusals::missing_loaf_callable;
 use crate::model_values::is_json_serialize_method;
 use crate::models::model_place;
@@ -68,6 +68,15 @@ pub fn lower_method_call(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    use internal_models_native::namespace_operation_sites::OperationInput;
+
+    if let Some(claim) = builder
+        .operation_cursor
+        .as_ref()
+        .and_then(|cursor| cursor.claim(OperationInput::Callee))
+    {
+        return lower_declared_receiver_call(builder, &claim, target, arguments, destination, span);
+    }
     let mut selected = target.clone();
     if let Some(trait_arguments) = &target.trait_arguments {
         selected.trait_arguments = Some(checked_type_arguments(builder, trait_arguments)?);
@@ -78,6 +87,59 @@ pub fn lower_method_call(
         drop_owned(builder, receiver, span);
     }
     Ok(())
+}
+
+/// Emit the declared method and its exact whole receiver loan without reselecting an implementation.
+fn lower_declared_receiver_call(
+    builder: &mut Builder,
+    claim: &crate::operation_cursor::OperationClaim,
+    target: &MethodTarget,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    use incan_mir_plan_native::operation_recipe::{OperandAccess, OperandSource};
+
+    let (callee, result) = crate::calls::declared_call::closed_signature(claim)?;
+    let [instruction] = claim.recipe().operands.as_slice() else {
+        return Err("checked source receiver call changed its arity".into());
+    };
+    let [receiver] = arguments else {
+        return Err("checked source receiver call lost its input".into());
+    };
+    let (Some(SourceOperand::Place(read)), Some(expected)) = (receiver.as_one(), instruction.ty.as_ref()) else {
+        return Err("checked source receiver call lost its loan".into());
+    };
+    let access_matches = matches!(
+        (&instruction.access, expected),
+        (OperandAccess::Shared, PlanType::ModelRef(..) | PlanType::EnumRef(..))
+            | (
+                OperandAccess::Exclusive,
+                PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..)
+            )
+    );
+    if !matches!(callee, CalleeKind::Planned(_))
+        || !crate::nominal_frames::positioned_receiver_method(target, arguments)
+        || !read
+            .place
+            .local_id()
+            .is_some_and(|local| instruction.source == OperandSource::Local(local.index()))
+        || !access_matches
+    {
+        return Err("checked source receiver call has an incompatible binding".into());
+    }
+    let receiver = borrow_method_receiver(builder, expected, read, target, span)?;
+    let reference = temporary(builder, expected.clone(), span);
+    builder.emit(plan_assign(reference.clone(), receiver, span));
+    let output = call_destination(builder, destination, result.clone(), span)?;
+    crate::callable_calls::lower_callable_result(
+        builder,
+        callee.clone(),
+        vec![read_place(reference, true, span)],
+        output,
+        result.clone(),
+        span,
+    )
 }
 
 /// Borrow the proven receiver and call its canonical method body with bound ordinary arguments.
@@ -574,6 +636,14 @@ fn lower_retained_method_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let index = method_index(module, target, builder, &arguments[0], span)?;
+    let body = &module.bodies[index];
+    if builder.operation_cursor.is_some()
+        && body.canonical == target.canonical
+        && crate::nominal_frames::positioned_receiver_method(target, arguments)
+        && crate::frame_method_arguments::supports_receiver_only_call(module, &builder.program, body)?
+    {
+        builder.require_operation(internal_models_native::namespace_operation_sites::OperationInput::Callee)?;
+    }
     let (receiver_type, borrow) = method_receiver(module, builder, index, &arguments[0], target, span)?;
     let reference = temporary(builder, receiver_type, span);
     builder.emit(plan_assign(reference.clone(), borrow, span));
@@ -624,8 +694,19 @@ pub(crate) fn selected_method_body(
     owner: &PlanType,
     intrinsics: &[incan_mir_plan_native::EnumDeclaration],
 ) -> Result<Option<usize>, String> {
+    Ok(selected_method_abi(module, program, selected, owner, intrinsics)?.map(|(position, _)| position))
+}
+
+/// Share the selected body's concrete receiver ABI with the call closure that needs this same loan.
+pub(crate) fn selected_method_abi(
+    module: &BodyIrModule,
+    program: &crate::program_context::ProgramContext,
+    selected: &crate::owner_implementations::SelectedImplementation,
+    owner: &PlanType,
+    intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+) -> Result<Option<(usize, PlanType)>, String> {
     let identity = &selected.identity;
-    let mut matched = None;
+    let mut matched: Option<(usize, PlanType)> = None;
     for &index in program.body_indices.positions(identity) {
         let body = &module.bodies[index];
         if body.canonical.as_ref() != Some(identity)
@@ -648,14 +729,14 @@ pub(crate) fn selected_method_body(
         if receiver_mode(&body.locals[0].origin).is_none() {
             return Err("unsupported Body IR Method without receiver".into());
         }
-        match matched {
-            Some(previous) => {
+        match &matched {
+            Some((previous, _)) => {
                 // Duplicate publication is harmless if it selects the same checked body.
-                if *body != module.bodies[previous] {
+                if *body != module.bodies[*previous] {
                     return Err("unsupported Body IR conflicting selected method executable bodies".into());
                 }
             }
-            None => matched = Some(index),
+            None => matched = Some((index, receiver)),
         }
     }
     Ok(matched)
@@ -698,6 +779,18 @@ fn method_receiver(
     let SourceOperand::Place(read) = value else {
         return Err("unsupported Body IR Method nonplace receiver".into());
     };
+    let borrow = borrow_method_receiver(builder, &receiver_type, read, target, span)?;
+    Ok((receiver_type, borrow))
+}
+
+/// Materialize the selected receiver loan, reborrowing a carried reference at its existing place.
+fn borrow_method_receiver(
+    builder: &Builder,
+    receiver_type: &PlanType,
+    read: &incan_semantics_core::body_ir::PlaceOperand,
+    target: &MethodTarget,
+    span: &SourceSpan,
+) -> Result<RvalueKind, String> {
     if !matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::MutBorrow)
         && !(read.fact == OwnershipFact::Move && read.last_use && target.callable_trait_owner().is_some())
     {
@@ -712,30 +805,30 @@ fn method_receiver(
     )?;
     receiver.local += builder.local_offset;
     // A receiver stored as a carried reference field.
-    if place_type(&builder.locals, &receiver) == receiver_type {
-        match &receiver_type {
+    if place_type(&builder.locals, &receiver) == *receiver_type {
+        match receiver_type {
             PlanType::ModelRef(owner, name) => {
                 let referent = dereferenced_place(&receiver, PlanType::Model(*owner, name.clone()), span)?;
-                return Ok((receiver_type, RvalueKind::Borrow(referent)));
+                return Ok(RvalueKind::Borrow(referent));
             }
             PlanType::ModelMutRef(owner, name) => {
                 let referent = dereferenced_place(&receiver, PlanType::Model(*owner, name.clone()), span)?;
-                return Ok((receiver_type, RvalueKind::MutBorrow(referent)));
+                return Ok(RvalueKind::MutBorrow(referent));
             }
             PlanType::EnumRef(owner, name) => {
                 let referent = dereferenced_place(&receiver, PlanType::Enum(*owner, name.clone()), span)?;
-                return Ok((receiver_type, RvalueKind::Borrow(referent)));
+                return Ok(RvalueKind::Borrow(referent));
             }
             PlanType::EnumMutRef(owner, name) => {
                 let referent = dereferenced_place(&receiver, PlanType::Enum(*owner, name.clone()), span)?;
-                return Ok((receiver_type, RvalueKind::MutBorrow(referent)));
+                return Ok(RvalueKind::MutBorrow(referent));
             }
             _ => {}
         }
     }
-    match &receiver_type {
-        PlanType::ModelRef(..) | PlanType::EnumRef(..) => Ok((receiver_type, RvalueKind::Borrow(receiver))),
-        PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..) => Ok((receiver_type, RvalueKind::MutBorrow(receiver))),
+    match receiver_type {
+        PlanType::ModelRef(..) | PlanType::EnumRef(..) => Ok(RvalueKind::Borrow(receiver)),
+        PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..) => Ok(RvalueKind::MutBorrow(receiver)),
         _ => Err("invalid Body IR Method receiver type".into()),
     }
 }
