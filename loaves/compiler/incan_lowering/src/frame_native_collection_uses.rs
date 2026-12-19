@@ -26,8 +26,25 @@ impl FrameSelection<'_> {
         location: &dyn Fn(usize) -> SourceSpan,
         dependencies: &mut FrameDependencies<'_>,
     ) -> Result<(), String> {
+        use internal_models_native::namespace_operation_sites::OperationInput;
+
         let span = &location(call.start);
         match &call.kind {
+            CollectionCallKind::Length(fields) => {
+                let storage = crate::frame_collection_uses::selected_field_type(self, call.local, fields, intrinsics)?;
+                if let Some(element) = crate::slice_inputs::slice_element(&storage) {
+                    let external = crate::slice_inputs::slice_length_declaration(&element, span);
+                    dependencies.operations.collection_call(
+                        position,
+                        OperationInput::Receiver,
+                        lexical,
+                        Some((storage, &external)),
+                    )?;
+                    dependencies.externals.push(external);
+                    return Ok(());
+                }
+                return crate::frame_sequence_builtins::declare_length(&storage, span, &mut dependencies.externals);
+            }
             CollectionCallKind::Method(method) => {
                 let storage = crate::frame_collection_methods::declare_collection_method(
                     self,
@@ -48,7 +65,9 @@ impl FrameSelection<'_> {
                                 .ok_or("checked collection method has no chosen ABI")
                         })
                         .transpose()?;
-                    dependencies.operations.list_method(position, lexical, selected)?;
+                    dependencies
+                        .operations
+                        .collection_call(position, OperationInput::Primary, lexical, selected)?;
                 }
                 return Ok(());
             }

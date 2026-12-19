@@ -341,6 +341,12 @@ impl DemandProjection {
                     let position = self.facts.collection_calls.len();
                     match &call.kind {
                         CollectionCallKind::Race(_) => self.record_race(site, position),
+                        CollectionCallKind::Length(_) => self.record_operation(
+                            site,
+                            OperationInput::Receiver,
+                            OperationFactKind::Collection,
+                            position,
+                        ),
                         CollectionCallKind::Method(method)
                             if crate::frame_collection_methods::closes_list_method(method.method) =>
                         {

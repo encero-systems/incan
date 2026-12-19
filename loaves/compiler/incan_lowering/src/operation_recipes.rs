@@ -180,9 +180,10 @@ impl OperationClosure {
     }
 
     /// Close a vector method from the exact declared target, callable arguments and native result.
-    pub(crate) fn list_method(
+    pub(crate) fn collection_call(
         &mut self,
         fact: Option<usize>,
+        input: OperationInput,
         lexical: Option<(
             &[internal_models_native::namespace_nominal_records::ClosureBranch],
             usize,
@@ -199,11 +200,11 @@ impl OperationClosure {
             *retained
                 .facts
                 .get(&(OperationFactKind::Collection, position))
-                .ok_or("checked vector method has no operation site")?
+                .ok_or("checked collection call has no operation site")?
         } else if let Some((branches, statement)) = lexical {
             OperationAddress {
                 site: self.authored.statement(branches, statement),
-                input: OperationInput::Primary,
+                input,
             }
         } else {
             return Ok(());

@@ -12,6 +12,8 @@ use incan_semantics_core::body_ir::{
     Place as SourcePlace, PlaceElem, PlaceOperand, Rvalue,
 };
 
+use internal_models_native::namespace_operation_sites::OperationInput;
+
 use crate::builtin_methods::lower_generator_member;
 use crate::builtins::{list_call, list_declaration};
 use crate::call_arguments::call_argument_operand;
@@ -43,8 +45,7 @@ use crate::options::none_operand;
 use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
 use crate::slice_inputs::{
-    lower_slice_method, slice_argument, slice_element, slice_length, slice_view, snapshot_slice_place,
-    viewed_list_shape,
+    lower_slice_method, slice_argument, slice_element, slice_view, snapshot_slice_place, viewed_list_shape,
 };
 use crate::static_projections;
 use crate::static_storage::{persist_static_value, read_static};
@@ -481,7 +482,12 @@ pub fn lower_list_method(
     let local = matches!(arguments.first().and_then(ArgumentElement::as_one),
         Some(SourceOperand::Place(read)) if read.place.local_id().is_some());
     let closed = if local {
-        Some(checked_list_call(builder, arguments.len(), span)?)
+        Some(checked_list_call(
+            builder,
+            OperationInput::Primary,
+            arguments.len(),
+            span,
+        )?)
     } else {
         None
     };
@@ -576,11 +582,15 @@ pub fn lower_list_method(
 }
 
 /// Lend the chosen vector ABI before opening its receiver or evaluating any written operand.
-fn checked_list_call(builder: &Builder, arity: usize, span: &SourceSpan) -> Result<(bool, ExternalFunction), String> {
+fn checked_list_call(
+    builder: &Builder,
+    input: OperationInput,
+    arity: usize,
+    span: &SourceSpan,
+) -> Result<(bool, ExternalFunction), String> {
     use incan_mir_plan_native::operation_recipe::{OperationEffect, OperationResult, OperationRoute};
-    use internal_models_native::namespace_operation_sites::OperationInput;
 
-    let claim = builder.require_operation(OperationInput::Primary)?;
+    let claim = builder.require_operation(input)?;
     let recipe = claim.recipe();
     let OperationRoute::Collection(selection) = &recipe.route else {
         return Err(format!(
@@ -779,11 +789,23 @@ pub fn lower_list_builtin(
         return Err("unsupported Body IR len arity".into());
     }
     // A lent slice is measured in place.
-    if let Some(place) = slice_argument(builder, arguments, 0, span)?
-        && let Some((view, element)) = slice_view(builder, &place, span)
-    {
+    if let Some(place) = slice_argument(builder, arguments, 0, span)? {
+        let length = if builder.operation_cursor.is_some() {
+            let (lent, declaration) = checked_list_call(builder, OperationInput::Receiver, 1, span)?;
+            if !lent
+                || declaration.parameters.as_slice() != [place_type(&builder.locals, &place)]
+                || declaration.return_type != PlanType::USize
+            {
+                return Err("checked slice length recipe disagrees with its carrier".into());
+            }
+            declaration
+        } else {
+            let element = crate::slice_inputs::slice_element(&place_type(&builder.locals, &place))
+                .ok_or("synthetic slice length lost its carrier")?;
+            crate::slice_inputs::slice_length_declaration(&element, span)
+        };
         let output = call_destination(builder, destination, PlanType::Int, span)?;
-        return slice_length(builder, view, &element, output, span);
+        return crate::slice_inputs::emit_slice_length(builder, read_place(place, false, span), length, output, span);
     }
     // An indexed nested list, such as `len(rows[1])`, is measured through the copy a shared list argument reads.
     if indexes_nested_list(builder, arguments) {

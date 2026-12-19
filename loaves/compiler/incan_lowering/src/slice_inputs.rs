@@ -149,13 +149,19 @@ pub fn slice_length(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    emit_slice_length(builder, view, slice_length_declaration(element, span), output, span)
+}
+
+/// Read the declared native length and convert the result to the checked source integer.
+pub(crate) fn emit_slice_length(
+    builder: &mut Builder,
+    view: Operand,
+    declaration: ExternalFunction,
+    output: Place,
+    span: &SourceSpan,
+) -> Result<(), String> {
     let count = temporary(builder, PlanType::USize, span);
-    emit_instantiated_external(
-        builder,
-        slice_length_declaration(element, span),
-        vec![view],
-        count.clone(),
-    )?;
+    emit_instantiated_external(builder, declaration, vec![view], count.clone())?;
     builder.emit(assign(
         output,
         RvalueKind::NumericCast(read_place(count, false, span), PlanType::USize, PlanType::Int),

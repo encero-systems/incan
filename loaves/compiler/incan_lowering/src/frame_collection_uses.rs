@@ -794,8 +794,7 @@ fn declare_collection_storage(
         let storage = close_field_path(frame, stored, fields, intrinsics)?;
         return declare_borrowed_cursor(frame, storage, item, intrinsics, span, externals, effects);
     }
-    if let CollectionCallKind::Length(fields)
-    | CollectionCallKind::Contains(fields)
+    if let CollectionCallKind::Contains(fields)
     | CollectionCallKind::DictionaryDefault(fields)
     | CollectionCallKind::ClonePlace(fields)
     | CollectionCallKind::HashLiteral { fields, .. }
@@ -805,7 +804,7 @@ fn declare_collection_storage(
         let native = if fields.is_empty()
             && matches!(
                 call.kind,
-                CollectionCallKind::Length(_) | CollectionCallKind::Contains(_) | CollectionCallKind::StoreField { .. }
+                CollectionCallKind::Contains(_) | CollectionCallKind::StoreField { .. }
             ) {
             selected_storage_type(frame, call.local, native)?
         } else {
@@ -1110,9 +1109,6 @@ fn declare_collection_access(
                 )?);
             }
             externals.push(list_contains_declaration(element, span)?);
-        }
-        CollectionCallKind::Length(_) => {
-            crate::frame_sequence_builtins::declare_length(&selected, span, externals)?;
         }
         CollectionCallKind::DictionaryDefault(_) if elements.len() == 2 => {
             let (operation, mut parameters, result) = dictionary_method_signature(&selected, DictMethodId::Get, 3)?;
