@@ -434,8 +434,8 @@ fn checked_dynamic_arguments(
     ))
 }
 
-/// Authenticate an owning higher-order call through a compiler temporary by its enclosing declaration and slot.
-/// Named bindings keep their own identity. A temporary carries the checked signature and the recorded receiver slot.
+/// Identify a checked callable by its authored binding, or by its enclosing declaration and verified receiver slot.
+/// Published bodies deliberately omit authored local identities. Their admitted locals and slot types remain exact.
 fn callable_input_identity<'a>(body: &'a Body, local: &'a LocalDecl) -> Option<Cow<'a, CanonicalSymbolId>> {
     if let Some(identity) = local.identity.as_deref() {
         return Some(Cow::Borrowed(identity));
@@ -443,15 +443,21 @@ fn callable_input_identity<'a>(body: &'a Body, local: &'a LocalDecl) -> Option<C
     let IncanType::Function { params, .. } = local.ty.callable_view_signature() else {
         return None;
     };
-    if local.origin != LocalOrigin::Temporary
-        || !(crate::closures::checked_callable_object(&local.ty)
+    let owner = body.canonical.as_ref()?;
+    let published_binding = matches!(owner.origin, incan_semantics_core::SymbolOrigin::Package { .. })
+        && matches!(
+            local.origin,
+            LocalOrigin::Parameter | LocalOrigin::UserBinding | LocalOrigin::Captured
+        )
+        && has_declared_callable_slot(body, local.id.index());
+    let generated_binding = local.origin == LocalOrigin::Temporary
+        && (crate::closures::checked_callable_object(&local.ty)
             || params
                 .iter()
-                .any(|input| matches!(input.ty.callable_view_signature(), IncanType::Function { .. })))
-    {
+                .any(|input| matches!(input.ty.callable_view_signature(), IncanType::Function { .. })));
+    if !published_binding && !generated_binding {
         return None;
     }
-    let owner = body.canonical.as_ref()?;
     Some(Cow::Owned(owner.generated_member(
         owner.declaration_name.clone(),
         SemanticSourceTargetKind::Local,

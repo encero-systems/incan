@@ -126,6 +126,69 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     )
 }
 
+/// Project the exact callback slot after publication has erased its authored binding identity.
+#[test]
+fn published_callable_parameters_keep_their_recipe_after_body_admission() -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeSet;
+
+    use incan_semantics_core::executable_representation::{SurfaceReader, build_surface};
+    use internal_models_native::namespace_operation_sites::{OperationFactKind, OperationInput};
+
+    let source = concat!(
+        "pub def verify_existing[Layout](label: str, layout: Borrowed[Layout], ",
+        "verify: Callable[(str, Borrowed[Layout]) -> Result[None, str]]) -> Result[None, str]:\n",
+        "    verify(label, layout)?\n",
+        "    return Ok(None)\n",
+    );
+    let mut module = check_fixture_for(source, Some("proof"))?;
+    let checked = module.bodies.first().ok_or("callback fixture has no declaration")?;
+    let owner = checked.canonical.clone().ok_or("callback fixture has no identity")?;
+    let public = BTreeSet::from([owner.clone()]);
+    let surface = build_surface(
+        std::slice::from_ref(&module),
+        "proof",
+        "0.1.0",
+        &public,
+        &BTreeSet::new(),
+    )?;
+    let published = SurfaceReader::open(&surface)?.declaration(&owner)?;
+    let callback = published.params.get(2).ok_or("published callback slot is missing")?;
+    assert!(published.locals[callback.local.index()].identity.is_none());
+    let slot = callback.local.index();
+    module.bodies = vec![published];
+    let frames = incan_lowering::namespace_nominal_frames(&module);
+    let frame = frames
+        .iter()
+        .find(|frame| frame.canonical == owner)
+        .ok_or("published callback has no checked frame")?;
+    let sites = frame
+        .demands
+        .operation_sites
+        .as_ref()
+        .ok_or("published frame has no operation directory")?;
+    let call = sites
+        .operations
+        .iter()
+        .filter(|operation| operation.address.input == OperationInput::Callee)
+        .find_map(|operation| {
+            operation
+                .facts
+                .iter()
+                .find(|fact| fact.kind == OperationFactKind::NativeCall)
+        })
+        .and_then(|fact| frame.demands.native_calls.get(fact.position))
+        .ok_or("published callback call lost its checked Callee recipe")?;
+    assert_eq!(call.receiver, Some(slot));
+    assert_eq!(
+        call.operands
+            .iter()
+            .map(|operand| operand.parameter)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    Ok(())
+}
+
 /// Prepare the checked declaration and spool authorities through the same fixture entry point for both placements.
 fn retain_checked_frames(
     directory: &std::path::Path,
