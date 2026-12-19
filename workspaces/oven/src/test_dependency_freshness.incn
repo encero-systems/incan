@@ -10,7 +10,7 @@ from std.encoding.hex import hexlify
 from std.hash import sha256
 from home_paths import home
 from std.json import JsonValue
-from std.primitives.crumb.values import Metadata, MetadataEntry
+from pub::internal_models_bindings import LibraryDesugarer
 from std.environ import get_or
 from files import json_text, make_directory, parse_json, read, read_bytes, read_json, remove
 from json_fields import required_items, required_text
@@ -63,18 +63,17 @@ pub def test_dependency_artifacts_rekey_their_consumers() -> Result[None, str]:
     assert rebuilt.key != first.key
     assert rebuilt.hashed == 0
     standard_artifacts = artifact_files(Path(setup.unit.loaves[1].dir), "std")?
-    publish_manifest(standard_artifacts[1], "std", "standard package recompiled", Metadata.Null)?
+    publish_manifest(standard_artifacts[1], "std", "standard package recompiled")?
     record_payload(standard_artifacts[1], fingerprint(["rebuilt standard"])?)?
     recompiled = reconcile(scratch.path(), setup)?
     assert recompiled.key != rebuilt.key
     # A manifest that declares a vocabulary worker adds it to the artifact set; rewritten without one, it does not.
     standard = Path(setup.unit.loaves[1].dir)
     manifest = standard.joinpath("std.incnlib")
-    worker = Metadata.Map([MetadataEntry(key="artifact_kind", value=Metadata.Text("NativeWorker"))])
-    vocab = Metadata.Map([MetadataEntry(key="desugarer_artifact", value=worker)])
-    publish_manifest(manifest, "std", "standard package recompiled", vocab)?
+    worker = LibraryDesugarer(artifact_kind=Some("NativeWorker"))
+    publish_manifest(manifest, "std", "standard package recompiled", Some(worker))?
     assert "vocab-worker" in [artifact.name() for artifact in artifact_files(standard, "std")?]
-    publish_manifest(manifest, "std", "standard package recompiled", Metadata.Null)?
+    publish_manifest(manifest, "std", "standard package recompiled")?
     assert "vocab-worker" not in [artifact.name() for artifact in artifact_files(standard, "std")?]
     write(manifest, "malformed manifest")?
     match artifact_files(standard, "std"):
@@ -1004,7 +1003,7 @@ def verify_completed_library_abi(scratch: Path) -> Result[None, str]:
     driver = Path(setup.toolchain.driver)
     # Its manifest is a library header from the compiler's own publication writer.
     header = scratch.joinpath("published-app.incnlib")
-    publish_manifest(header, "app", "published", Metadata.Null)?
+    publish_manifest(header, "app", "published")?
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\nset -eu\n"
     script += "[ \"$1\" = --resident ] && exit 1\n" + f"printf x >> '{attempts.0}'\n"
     script += "directory=${4%/*}\nmkdir -p \"$directory\"\n"

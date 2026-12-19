@@ -1,8 +1,10 @@
 //! Typed publication identity and transport receipts for a baked compiler record set.
 
-use internal_models_native::library_fact_values::{decode_library_header, encode_library_header, project, restore};
+use internal_models_native::library_fact_values::{
+    LibraryDesugarer, LibraryHeader, encode_library_header, restore, select_library_header,
+};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{LibraryManifest, LibraryManifestError};
 
@@ -18,7 +20,8 @@ pub struct LibraryPublicationHeader {
 impl LibraryPublicationHeader {
     /// Admit the typed header before using its library identity.
     pub fn decode(bytes: &[u8]) -> Result<Self, LibraryManifestError> {
-        let fields = decode_library_header(&bytes.to_vec()).map_err(LibraryManifestError::Parse)?;
+        let selectors = vec!["name".to_owned(), "install_record_digest".to_owned()];
+        let fields = select_library_header(&bytes.to_vec(), &selectors).map_err(LibraryManifestError::Parse)?;
         let value: Self = restore(fields).map_err(LibraryManifestError::Parse)?;
         if value.name.is_empty() {
             return Err(LibraryManifestError::Invalid("library publication has no name".into()));
@@ -37,28 +40,48 @@ impl LibraryManifest {
             || contains_rust_surface(
                 &serde_json::to_value(&self.contract_metadata.identity_graph).map_err(serialization_error)?,
             );
-        let vocabulary = self.vocab.as_ref().map(|value| {
-            json!({
-                "metadata_version": value.metadata_version,
-                "desugarer_artifact": value.desugarer_artifact,
-            })
-        });
-        let rust_abi = self
-            .rust_abi
+        let desugarer = self
+            .vocab
             .as_ref()
-            .map(|value| json!({"cache_digest": value.cache_digest}));
-        let fields = json!({
-            "name": self.name,
-            "version": self.version,
-            "install_record_digest": self.contract_metadata.install_record_digest,
-            "executable_digest": self.contract_metadata.executable_representation.as_ref().map(|value| &value.content_digest),
-            "vocab": vocabulary,
-            "rust_abi": rust_abi,
-            "contract_metadata": {"provider": {"active_features": self.contract_metadata.provider.active_features}},
-            "public_rust_surface": surface,
-        });
-        let value = project(&fields).map_err(LibraryManifestError::Serialize)?;
-        encode_library_header(&value).map_err(LibraryManifestError::Serialize)
+            .and_then(|vocab| vocab.desugarer_artifact.as_ref())
+            .map(|artifact| {
+                let Value::String(kind) = serde_json::to_value(artifact.artifact_kind).map_err(serialization_error)?
+                else {
+                    return Err(LibraryManifestError::Serialize(
+                        "invalid desugarer artifact kind".into(),
+                    ));
+                };
+                Ok(LibraryDesugarer {
+                    unit_identity: Some(artifact.unit_identity.clone()),
+                    artifact_kind: Some(kind),
+                    abi_version: Some(i64::from(artifact.abi_version)),
+                    relative_path: Some(artifact.relative_path.clone()),
+                    sha256: Some(artifact.sha256.clone()),
+                })
+            })
+            .transpose()?;
+        let header = LibraryHeader {
+            name: self.name.clone(),
+            version: self.version.clone(),
+            install_record_digest: self.contract_metadata.install_record_digest.clone(),
+            executable_digest: self
+                .contract_metadata
+                .executable_representation
+                .as_ref()
+                .map(|value| value.content_digest.clone()),
+            desugarer,
+            vocabulary_version: self.vocab.as_ref().map(|value| i64::from(value.metadata_version)),
+            rust_abi_digest: self.rust_abi.as_ref().and_then(|value| value.cache_digest.clone()),
+            active_features: self
+                .contract_metadata
+                .provider
+                .active_features
+                .iter()
+                .cloned()
+                .collect(),
+            public_rust_surface: surface,
+        };
+        encode_library_header(&header).map_err(LibraryManifestError::Serialize)
     }
 }
 

@@ -1,21 +1,242 @@
-"""Standard Crumb storage for a compiled library's publication header."""
+"""Crumb fields for the independently selected receipts of a compiled library."""
 
-from std.primitives.crumb.values import Metadata
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.metadata_read import read_metadata
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import RowSet, read_rows
+from std.primitives.crumb.row_writer import write_rows
+from std.primitives.crumb.types import AbsentPolicy
+from std.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, Value, ValueField
+from std.primitives.views import MappedFile
+
 pub from pub::incan_publication_codec import (
     decode_executable_publication,
     encode_executable_publication,
     publication_description,
 )
 
-const LOAF_PUBLICATION: bytes = b"libpub\x00"
-const LOAF_PUBLICATION_MODEL: str = "compiler.library.publication/3"
+const LEGACY: bytes = b"libpub\x00"
+const HEADER: bytes = b"libphd\x00"
+
+pub model LibraryDesugarer:
+    """Transport evidence for the selected vocabulary worker."""
+
+    pub unit_identity: Option[str] = None
+    pub artifact_kind: Option[str] = None
+    pub abi_version: Option[int] = None
+    pub relative_path: Option[str] = None
+    pub sha256: Option[str] = None
 
 
-pub def encode_library_header(value: Metadata) -> Result[bytes, str]:
-    """Write the selected library's transport identity and content receipts under the publication model."""
-    return encode_executable_publication(LOAF_PUBLICATION, LOAF_PUBLICATION_MODEL, value)
+pub model LibraryHeader:
+    """The publication facts readers need before opening any checked declaration."""
+
+    pub name: str
+    pub version: str
+    pub executable_digest: Option[str] = None
+    pub install_record_digest: Option[str] = None
+    pub desugarer: Option[LibraryDesugarer] = None
+    pub vocabulary_version: Option[int] = None
+    pub rust_abi_digest: Option[str] = None
+    pub active_features: list[str] = []
+    pub public_rust_surface: bool = false
 
 
-pub def decode_library_header(data: bytes) -> Result[Metadata, str]:
-    """Read the typed publication header without opening declarations or bodies."""
-    return decode_executable_publication(LOAF_PUBLICATION, LOAF_PUBLICATION_MODEL, data)
+def fields() -> list[tuple[bytes, str, str]]:
+    """Bind the physical selectors to their exposed field names and storage types in canonical order."""
+    return [
+        (b"actfea", "contract_metadata.provider.active_features", "list<string>"),
+        (b"digest", "executable_digest", "option<string>"),
+        (b"instal", "install_record_digest", "option<string>"),
+        (b"name__", "name", "string"),
+        (b"rustab", "rust_abi.cache_digest", "option<string>"),
+        (b"rustsu", "public_rust_surface", "boolean"),
+        (b"versio", "version", "string"),
+        (
+            b"vocart", "vocab.desugarer_artifact",
+            "option<tuple<option<string>,option<string>,option<i64>,option<string>,option<string>>>",
+        ),
+        (b"vocver", "vocab.metadata_version", "option<i64>"),
+    ]
+
+
+pub def encode_library_header(header: Borrowed[LibraryHeader]) -> Result[bytes, str]:
+    """
+    Publish each header fact in the field assigned to its contract.
+
+    1. Bind the transport facts to their declared selectors.
+    2. Write the authenticated Crumb row.
+    """
+    # 1. Project the typed transport facts.
+    selectors = fields()
+    values = [
+        Value.List([Value.Text(item) for item in header.active_features]),
+        optional_text(header.executable_digest),
+        optional_text(header.install_record_digest),
+        Value.Text(header.name),
+        optional_text(header.rust_abi_digest),
+        Value.Boolean(header.public_rust_surface),
+        Value.Text(header.version),
+        desugarer_value(header.desugarer),
+        optional_number(header.vocabulary_version),
+    ]
+    row = RowRecord(key=HEADER, value=Value.Record([
+        ValueField(identity=selectors[index][0], canonical=true, absent=AbsentPolicy.Required, value=values[index])
+        for index in range(len(selectors))
+    ]))
+    # 2. Write the row under its exact description.
+    mut budget = header_budget()?
+    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
+    return write_rows([description(selectors)], [row], registry, false, budget).map_err((error) => error.message())
+
+
+pub def select_library_header(data: bytes, selection: list[str]) -> Result[Metadata, str]:
+    """
+    Return only the named header fields that are present.
+
+    1. Admit the row under one of the two published descriptions.
+    2. Open each requested field in the current header or select from a shipped predecessor.
+    """
+    # 1. Admit the envelope and its declared field boundaries once.
+    owner = MappedFile.owned(data)?
+    view = match owner.view(0, owner.len()):
+        Some(complete) => complete
+        None => return Err("missing complete library header")
+    mut budget = header_budget()?
+    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
+    selectors = fields()
+    rows = read_rows(
+        view, [description(selectors), publication_description(LEGACY, "compiler.library.publication/3")],
+        registry, false, budget,
+    ).map_err((error) => error.message())?
+    if rows.len() != 1:
+        return Err("invalid compiled library header")
+
+    # 2. Open only fields the caller requested.
+    key = rows.key(0)
+    legacy: bytes = LEGACY
+    header: bytes = HEADER
+    if key == legacy:
+        return selected_predecessor(rows, selection, budget)
+    if key != header:
+        return Err("invalid compiled library header selector")
+    mut selected: list[MetadataEntry] = []
+    for identity, name, _ in selectors:
+        if name in selection:
+            value = rows.read_field(0, identity, budget).map_err((error) => error.message())?
+            projection = match name:
+                "vocab.desugarer_artifact" => projected_desugarer(value)?
+                _ => projected_value(value)?
+            if projection != Metadata.Null:
+                selected.append(MetadataEntry(key=name, value=projection))
+    return Ok(Metadata.Map(selected))
+
+
+def selected_predecessor(rows: RowSet, selection: list[str], mut budget: Budget) -> Result[Metadata, str]:
+    """Read the generic field only when the authenticated envelope selects the shipped predecessor model."""
+    field = rows.binary_field_view(0, b"value_", budget).map_err((error) => error.message())?
+    document = read_metadata(field, 0, budget).map_err((error) => error.message())?
+    mut selected: list[MetadataEntry] = []
+    for key in selection:
+        value = metadata_path(document, key.split("."))
+        if value != Metadata.Null:
+            selected.append(MetadataEntry(key=key, value=value))
+    return Ok(Metadata.Map(selected))
+
+
+def metadata_path(value: Borrowed[Metadata], path: list[str], index: int = 0) -> Metadata:
+    """Borrow through the predecessor tree and copy only the terminal field requested."""
+    if index == len(path):
+        return value.clone()
+    match value:
+        Metadata.Map(entries) =>
+            for entry in entries:
+                if entry.key == path[index]:
+                    return metadata_path(entry.value, path, index + 1)
+        _ => pass
+    return Metadata.Null
+
+
+def header_budget() -> Result[Budget, str]:
+    """Use one shared Crumb budget for framing, description admission and the selected fields."""
+    return Budget.create(1073741824, 16777216, 512).map_err((error) => error.message())
+
+
+def optional_text(value: Option[str]) -> Value:
+    """Carry absence and an actual empty string independently."""
+    match value:
+        None => return Value.NoneValue
+        Some(text) => return Value.Some([Value.Text(text)])
+
+
+def optional_number(value: Option[int]) -> Value:
+    """Carry an optional protocol version in the signed Crumb integer domain."""
+    match value:
+        None => return Value.NoneValue
+        Some(number) => return Value.Some([Value.Integer(IntegerValue.Signed(number.wrapping_resize[i128]()))])
+
+
+def desugarer_value(worker: Option[LibraryDesugarer]) -> Value:
+    """Keep the worker authority fields together as one vocabulary artifact receipt."""
+    match worker:
+        None => return Value.NoneValue
+        Some(artifact) =>
+            return Value.Some([Value.Tuple([
+                optional_text(artifact.unit_identity),
+                optional_text(artifact.artifact_kind),
+                optional_number(artifact.abi_version),
+                optional_text(artifact.relative_path),
+                optional_text(artifact.sha256),
+            ])])
+
+
+def projected_value(value: Value) -> Result[Metadata, str]:
+    """Expose selected scalar facts without reading any other public fields."""
+    match value:
+        Value.NoneValue => return Ok(Metadata.Null)
+        Value.Some(items) => return projected_value(items[0])
+        Value.Boolean(flag) => return Ok(Metadata.Boolean(flag))
+        Value.Integer(IntegerValue.Signed(number)) => return Ok(Metadata.Integer(number))
+        Value.Text(text) => return Ok(Metadata.Text(text))
+        Value.List(items) => return Ok(Metadata.List([projected_value(item)? for item in items]))
+        _ => return Err("invalid compiled library header field")
+
+
+def projected_desugarer(value: Value) -> Result[Metadata, str]:
+    """Expose the selected worker artifact with the established public property names."""
+    match value:
+        Value.NoneValue => return Ok(Metadata.Null)
+        Value.Some(items) =>
+            match items[0]:
+                Value.Tuple(fields) =>
+                    names = ["unit_identity", "artifact_kind", "abi_version", "relative_path", "sha256"]
+                    mut selected: list[MetadataEntry] = []
+                    for index in range(len(names)):
+                        field = projected_value(fields[index])?
+                        if field != Metadata.Null:
+                            selected.append(MetadataEntry(key=names[index], value=field))
+                    return Ok(Metadata.Map(selected))
+                _ => return Err("invalid published desugarer artifact")
+        _ => return Err("invalid published desugarer selection")
+
+
+def description(selectors: list[tuple[bytes, str, str]]) -> Description:
+    """Attach the exact nominal field roster used by the typed header."""
+    return Description(mode=DescriptionMode.Reference, metadata=Metadata.Map([
+        MetadataEntry(key="kind", value=Metadata.Text("Record")),
+        MetadataEntry(key="nominal", value=Metadata.Binary(HEADER)),
+        MetadataEntry(key="path", value=Metadata.Text("compiler.library.publication/4")),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+        MetadataEntry(key="fields", value=Metadata.List([
+            Metadata.Map([
+                MetadataEntry(key="id", value=Metadata.Binary(identity)),
+                MetadataEntry(key="name", value=Metadata.Text(name)),
+                MetadataEntry(key="type", value=Metadata.Text(storage)),
+                MetadataEntry(key="canonical", value=Metadata.Boolean(true)),
+                MetadataEntry(key="absent", value=Metadata.Text("required")),
+                MetadataEntry(key="properties", value=Metadata.Map([])),
+            ]) for identity, name, storage in selectors
+        ])),
+    ]))

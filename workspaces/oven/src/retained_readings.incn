@@ -52,11 +52,12 @@ pub def library_publication_reading(source: Path) -> Result[Reading, str]:
     mut clock = begin()
     content = source.read_bytes().map_err((error) => f"{source.0}: {error.message()}")?
     record(Operation.FileRead, source.0, clock, len(content))
-    document = library_header_fields(source, content).map_err((error) => f"{source.0}: {error}")?
+    fields = library_header_fields(
+        source, content, [DESUGARER, VOCABULARY, NATIVE_REVISION, PUBLIC_RUST_SURFACE],
+    ).map_err((error) => f"{source.0}: {error}")?
     clock = begin()
     digest = hexlify(sha256.digest(content))
     record(Operation.FileHash, source.0, clock, len(content))
-    fields = selected_fields(document, [DESUGARER, VOCABULARY, NATIVE_REVISION, PUBLIC_RUST_SURFACE])
     reading = Reading(fields=fields, digest=digest)
     # 3. The fields and the digest are retained together.
     mut value: Dict[str, JsonValue] = {}
@@ -169,18 +170,6 @@ def admitted_observation(source: Path) -> Result[Observation, str]:
     match frozen_observation(source):
         Some(identity) => return Ok(Observation.frozen(identity))
         None => return observe(source)
-
-
-def selected_fields(document: JsonValue, selected: list[str]) -> JsonValue:
-    """The fields of `document` at the selected dotted paths, keyed by those paths; a path it lacks is left out."""
-    mut fields: Dict[str, JsonValue] = {}
-    for path in selected:
-        mut value = document.clone()
-        for name in path.split("."):
-            value = nested(value, name)
-        if not value.is_null():
-            fields[path] = value
-    return JsonValue.object(fields)
 
 
 def reading_record(source: Path, selection: str) -> Option[Path]:
