@@ -2,6 +2,8 @@
 
 use std::mem;
 
+use internal_models_native::namespace_operation_sites::SiteOrdinal;
+
 use crate::ExternalFunction;
 use crate::nominal::NominalRemap;
 use crate::positions::WirePositions;
@@ -151,7 +153,11 @@ pub fn write_operation_recipe_roots<'a>(
             roots.push(&mut part, Table::Effects, placement.write_effect(effect)?)?;
         }
         for operation in &frame.table.operations {
-            roots.push(&mut part, Table::Operations, placement.write_operation(operation)?)?;
+            roots.push(
+                &mut part,
+                Table::Operations(operation.address.site),
+                placement.write_operation(operation)?,
+            )?;
         }
         roots.complete(part)?;
     }
@@ -162,7 +168,7 @@ pub fn write_operation_recipe_roots<'a>(
 enum Table {
     Sites,
     Effects,
-    Operations,
+    Operations(SiteOrdinal),
 }
 
 struct WritePart {
@@ -173,6 +179,15 @@ struct WritePart {
     sites: Vec<Wire>,
     effects: Vec<Wire>,
     operations: Vec<Wire>,
+    tail: Option<OperationTail>,
+}
+
+/// Contiguous operation rows beneath the most recent lexical prefix within this part.
+struct OperationTail {
+    site: SiteOrdinal,
+    start: usize,
+    bytes: usize,
+    nodes: usize,
 }
 
 impl WritePart {
@@ -186,7 +201,61 @@ impl WritePart {
             sites: Vec::new(),
             effects: Vec::new(),
             operations: Vec::new(),
+            tail: None,
         }
+    }
+
+    /// Move the trailing site into its continuation when the whole site so far and the next input fit together.
+    fn continue_at(&mut self, table: Table, bytes: usize, nodes: usize) -> Self {
+        let mut next = Self::new(self.selector, self.sequence + 1);
+        let Table::Operations(site) = table else { return next };
+        let Some(tail) = self.tail.as_ref().filter(|tail| tail.site == site) else {
+            return next;
+        };
+        if (tail.start == 0 && self.sites.is_empty() && self.effects.is_empty())
+            || !next.fits(tail.bytes + bytes, tail.nodes + nodes)
+        {
+            return next;
+        }
+        let Some(mut tail) = self.tail.take() else { return next };
+        next.operations = self.operations.split_off(tail.start);
+        self.bytes -= tail.bytes;
+        self.nodes -= tail.nodes;
+        next.bytes += tail.bytes;
+        next.nodes += tail.nodes;
+        tail.start = 0;
+        next.tail = Some(tail);
+        next
+    }
+
+    /// Check the root budget before committing a site or input to this part.
+    fn fits(&self, bytes: usize, nodes: usize) -> bool {
+        ROOT_HEADER + self.bytes + bytes <= ROOT_BYTES && self.nodes + nodes <= ROOT_NODES
+    }
+
+    /// Add the already encoded row and remember only the current lexical site's budget.
+    fn push(&mut self, table: Table, row: Wire, bytes: usize, nodes: usize) {
+        match table {
+            Table::Sites => self.sites.push(row),
+            Table::Effects => self.effects.push(row),
+            Table::Operations(site) => {
+                if self.tail.as_ref().is_none_or(|tail| tail.site != site) {
+                    self.tail = Some(OperationTail {
+                        site,
+                        start: self.operations.len(),
+                        bytes: 0,
+                        nodes: 0,
+                    });
+                }
+                if let Some(tail) = &mut self.tail {
+                    tail.bytes += bytes;
+                    tail.nodes += nodes;
+                }
+                self.operations.push(row);
+            }
+        }
+        self.bytes += bytes;
+        self.nodes += nodes;
     }
 
     /// Move the ordered wire rows into the part with the exact selected owner and continuation marker.
@@ -233,18 +302,12 @@ impl<'a, Write: FnMut(Vec<u8>) -> Result<(), String>> Roots<'a, Write> {
         if bytes > ROOT_BYTES - ROOT_HEADER - FRAME_HEADER || nodes > ROOT_NODES - FRAME_NODES {
             return Err("one native recipe row exceeds its bounded root".into());
         }
-        if ROOT_HEADER + part.bytes + bytes > ROOT_BYTES || part.nodes + nodes > ROOT_NODES {
-            let continuation = WritePart::new(part.selector, part.sequence + 1);
+        if !part.fits(bytes, nodes) {
+            let continuation = part.continue_at(table, bytes, nodes);
             self.insert(mem::replace(part, continuation), false)?;
             self.flush()?;
         }
-        match table {
-            Table::Sites => part.sites.push(row),
-            Table::Effects => part.effects.push(row),
-            Table::Operations => part.operations.push(row),
-        }
-        part.bytes += bytes;
-        part.nodes += nodes;
+        part.push(table, row, bytes, nodes);
         Ok(())
     }
 

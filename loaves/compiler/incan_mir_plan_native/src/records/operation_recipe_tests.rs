@@ -180,7 +180,21 @@ fn operation_recipe_codec_continues_large_frames_in_bounded_roots() -> Result<()
     let [mut first]: [FrameOperationRecipes; 1] = restored
         .try_into()
         .map_err(|_| "large recipe did not restore one frame")?;
+    first.table.sites = vec![
+        first.table.sites[0],
+        LexicalSite {
+            parent: None,
+            component: LexicalComponent::Statement(4),
+        },
+    ]
+    .into();
+    for operation in &mut first.table.operations[12_000..] {
+        operation.address.site = SiteOrdinal(1);
+    }
+    verify_lexical_continuation(&first)?;
+
     let mut second = frame(4, CalleeKind::FormatValue(PlanType::StringRef, true), None);
+    second.table.sites = std::sync::Arc::clone(&first.table.sites);
     second.table.operations = first.table.operations.split_off(12_000);
     let expected = [first, second];
     let mut reader = OperationRecipeReader::default();
@@ -203,5 +217,48 @@ fn operation_recipe_codec_continues_large_frames_in_bounded_roots() -> Result<()
     )?;
     assert!(expected_frames.next().is_none());
     reader.finish()?;
+    Ok(())
+}
+
+/// Keep two individually fitting sites intact when their shared owner needs more than one root.
+fn verify_lexical_continuation(frame: &FrameOperationRecipes) -> Result<(), String> {
+    use crate::positions::WirePositions;
+    use crate::records::schema_operation_recipe::ROOT;
+    use crate::records::wire_operation_recipe::RecipePlacement;
+    use crate::records::wire_schema::OPERATION_RECIPE_SCHEMA;
+    use crate::wire::{read_list, read_owned_wire, wire_fields};
+
+    let mut groups = Vec::new();
+    let mut remap = preserving_remap();
+    let mut placement = RecipePlacement {
+        remap: &mut remap,
+        externals: &[],
+        positions: WirePositions::preserve(),
+    };
+    write_operation_recipe_roots(
+        frame_views(std::slice::from_ref(frame)).into_iter(),
+        &mut preserving_remap(),
+        &[],
+        |bytes| {
+            let root = read_owned_wire(bytes, ROOT, &OPERATION_RECIPE_SCHEMA)?;
+            let [frames] = wire_fields(&root, 1)? else {
+                return Err("invalid test recipe root".into());
+            };
+            for part in read_list(&frames.value, |row| placement.read_part(row))? {
+                let expected = SiteOrdinal(groups.len());
+                assert_eq!(part.selector, frame.selector);
+                assert_eq!(part.operations.len(), 12_000);
+                assert!(
+                    part.operations
+                        .iter()
+                        .all(|operation| operation.address.site == expected),
+                    "a fitting lexical site was split across roots"
+                );
+                groups.push((part.sites.len(), part.effects.len(), part.last));
+            }
+            Ok(())
+        },
+    )?;
+    assert_eq!(groups, [(2, 1, false), (0, 0, true)]);
     Ok(())
 }
