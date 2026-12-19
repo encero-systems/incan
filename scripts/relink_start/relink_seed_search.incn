@@ -17,6 +17,7 @@ from std.tempfile import NamedTemporaryFile
 from std.toml import TomlValue
 
 pub const SEED_SOURCE_OPTION: str = "SELFBUILD_SEED_SOURCE"
+const PLATFORM_PROJECT: str = "loaves/platform"
 
 
 pub trait SeedSourceRules:
@@ -39,6 +40,7 @@ model NativeSourceProof:
     crate_name: str
     paths: list[str]
     digest: str
+    authored_platform: bool = false
 
 
 pub def select_seed_source[Rules with SeedSourceRules](
@@ -49,18 +51,29 @@ pub def select_seed_source[Rules with SeedSourceRules](
     Resolve the seed commit before any relink build.
 
     1. Honor an explicit commit, including for a same-version relink.
-    2. For a native generation rebuild, read the first helper's installed native producer proofs.
-    3. Find the nearest ancestor with the same recorded source contents within the two versions.
+    2. Check whether the installed Platform matches the checkout's helper inputs.
+    3. When a seed helper is needed, find the nearest ancestor that matches the installed source evidence.
     """
     # 1. An explicit commit has the same authority as a release's --seed-source.
     if explicit != "":
         return bindings.commit(repo, explicit, SEED_SOURCE_OPTION)
-    if not rebuild_native and (previous == "" or previous == candidate):
-        return Ok("")
-    # 2. The helper links this installation's native providers.
+    # 2. Rust producer proofs alone cannot identify changes to the helper's Incan Platform bindings.
     toolchain = helper_home.joinpath(bindings.generation(helper_home.0)?)
-    proofs = installed_proofs(repo, toolchain, bindings)?
-    # 3. Commits are provenance for the source checkout. The producer's digest decides which commit qualifies.
+    live_helper = not rebuild_native and (previous == "" or previous == candidate)
+    mut authored: list[NativeSourceProof] = []
+    match installed_platform_proof(toolchain.joinpath("platform"), bindings)?:
+        Some(proof) =>
+            if live_helper:
+                checkout = repo.joinpath(PLATFORM_PROJECT)
+                paths = platform_source_paths(checkout)?
+                if paths == proof.paths and source_fingerprint(checkout, paths, bindings)? == proof.digest:
+                    return Ok("")
+            authored.append(proof)
+        None =>
+            if live_helper:
+                return Ok("")
+    # 3. Match the shipped Platform alongside the native providers that the helper will link.
+    proofs = installed_proofs(repo, toolchain, bindings)? + authored
     match matching_ancestor(repo, previous, candidate, proofs, bindings)?:
         Some(commit) => return Ok(commit)
         None =>
@@ -69,6 +82,37 @@ pub def select_seed_source[Rules with SeedSourceRules](
                 f"the installed toolchain was not built from a commit in this history (searched for {sought}); "
                 + f"{SEED_SOURCE_OPTION}=<commit> names the commit it was built from",
             )
+
+
+def installed_platform_proof[Rules with SeedSourceRules](
+    platform: Path, bindings: Rules,
+) -> Result[Option[NativeSourceProof], str]:
+    """Capture the manifest and authored Incan inputs that the bootstrap will bind from this installation."""
+    if not platform.joinpath("loaf.toml").is_file():
+        return Ok(None)
+    paths = platform_source_paths(platform)?
+    digest = source_fingerprint(platform, paths, bindings)?
+    return Ok(Some(NativeSourceProof(
+        project=PLATFORM_PROJECT, crate_name="incan_platform", paths=paths, digest=digest, authored_platform=true,
+    )))
+
+
+def platform_source_paths(root: Path) -> Result[list[str], str]:
+    """List the Platform manifest and authored Incan modules inside its source directory."""
+    modules = root.joinpath("src").rglob("*.incn").map_err((error) => error.message())?
+    names = [path.0[len(root.0) + 1:] for path in modules if path.is_file()]
+    return Ok(sorted(["loaf.toml"] + names))
+
+
+def source_fingerprint[Rules with SeedSourceRules](
+    project: Path, paths: list[str], bindings: Rules,
+) -> Result[str, str]:
+    """Hash each selected source once with the seed proof's existing path and content framing."""
+    mut facts: list[str] = []
+    for path in paths:
+        bytes = project.joinpath(path).read_bytes().map_err((error) => error.message())?
+        facts.append(f"{bindings.binding_name(path)} {hexlify(sha256.digest(bytes))}")
+    return bindings.fingerprint(sorted(facts))
 
 
 def read_source_proof[Rules with SeedSourceRules](directory: Path, bindings: Rules) -> Result[str, str]:
@@ -210,7 +254,7 @@ class SourceProofs:
             key = f"{index}:{tree}"
             if key not in self.producers:
                 files = tree_entries(git_text(repo, ["ls-tree", "-r", "-z", tree])?, "blob")
-                if len([path for path in proof.paths if path not in files]) != 0:
+                if not complete_sources(proof, files):
                     self.producers[key] = false
                 else:
                     facts = producer_facts(repo, proof.paths, files, bindings)?
@@ -218,6 +262,14 @@ class SourceProofs:
             if not self.producers[key]:
                 return Ok(false)
         return Ok(true)
+
+
+def complete_sources(proof: NativeSourceProof, files: Dict[str, str]) -> bool:
+    """Require the exact authored Platform inventory or every recorded Rust producer input."""
+    if proof.authored_platform:
+        modules = [path for path in files.keys() if path.startswith("src/") and path.endswith(".incn")]
+        return "loaf.toml" in files and sorted(["loaf.toml"] + modules) == proof.paths
+    return len([path for path in proof.paths if path not in files]) == 0
 
 
 def wait_for_ancestor[Rules with SeedSourceRules](
