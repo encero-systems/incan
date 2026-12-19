@@ -267,20 +267,20 @@ type LocalFunctionDeclarations = HashMap<String, Vec<ast::Span>>;
 ///
 /// Unsupported inheritance and member binding forms never enter this constructor registry; checked field aliases select
 /// canonical storage. Computed properties contribute getter bodies rather than layout fields.
-type LocalNominalDeclarations = HashMap<String, bir::NominalDeclaration>;
+type LocalNominalDeclarations<'a> = seed_facts::LayeredFacts<'a, String, bir::NominalDeclaration>;
 
 /// Source-local fieldless normal enums whose canonical unit variants are retained for direct comparison.
 ///
 /// This map exists only while lowering. The executor receives `BodyIrModule::fieldless_enum_declarations` and
 /// revalidates exact enum/member identities there, so a source spelling never selects an imported or aliased enum.
-type LocalFieldlessEnumDeclarations = HashMap<String, bir::FieldlessEnumDeclaration>;
+type LocalFieldlessEnumDeclarations<'a> = seed_facts::LayeredFacts<'a, String, bir::FieldlessEnumDeclaration>;
 
 /// Source-local RFC 032 value enums whose canonical scalar members are retained for direct execution.
 ///
 /// This map is lowering-only. The executor receives `BodyIrModule::value_enum_declarations` and verifies retained
 /// enum/member identities there, so imports, aliases, ordinary enums, and non-retained same-spelling forms never
 /// become direct runtime targets.
-type LocalValueEnumDeclarations = HashMap<String, bir::ValueEnumDeclaration>;
+type LocalValueEnumDeclarations<'a> = seed_facts::LayeredFacts<'a, String, bir::ValueEnumDeclaration>;
 
 /// Borrowed module facts shared by every body lowerer.
 ///
@@ -289,26 +289,17 @@ type LocalValueEnumDeclarations = HashMap<String, bir::ValueEnumDeclaration>;
 /// individual lowering helper's parameter surface as profiles add one bounded source-local fact at a time.
 #[derive(Clone, Copy)]
 struct BodyIrLoweringFacts<'type_info, 'source> {
-    /// Canonical provider-owned immutable method signatures available at the checked consumer boundary.
-    published_methods: &'source [published_methods::PublishedMethod],
     /// Validated source-local model constant values, without static initialization semantics.
     model_constants: &'source HashMap<CanonicalSymbolId, model_constants::ModelConstant>,
     /// Parsed docs of source declarations actually selected by signature queries in this module.
     signature_docstrings: &'source signature_reflection::SourceDocstrings,
     /// Checked local and published payload layouts indexed by their exact declaring identity.
-    local_enum_declarations: &'source HashMap<CanonicalSymbolId, bir::EnumDeclaration>,
-    /// Return carriers and parameter defaults borrowed from selected callable declarations.
-    published_callables: &'source collect::PublishedCallables<'source>,
-    /// Checked provider-method newtype results; conflicting declarations retain an explicit denial.
-    published_newtype_returns: &'source HashMap<CanonicalSymbolId, Option<collect::PublishedNewtypeReturn>>,
-    /// Exact checked provider storage types; a conflicting declaration records `None` and cannot authorize a global
-    /// place.
-    published_storage_types: &'source HashMap<CanonicalSymbolId, Option<IncanType>>,
-    published_constants: &'source HashMap<CanonicalSymbolId, bir::Constant>,
+    local_enum_declarations: &'source seed_facts::LayeredFacts<'source, CanonicalSymbolId, bir::EnumDeclaration>,
+    /// Exact provider callables, imported storage, and return layouts borrowed from the selected context.
+    selected_declarations: &'source seed_facts::SelectedDeclarations<'source>,
+    published_constants: &'source seed_facts::LayeredFacts<'source, CanonicalSymbolId, bir::Constant>,
     type_info: &'type_info TypeCheckInfo,
     stored_callable_contracts: Option<&'source crate::typechecker::StoredCallableContracts>,
-    /// Checked provider type names that cannot be distinguished from an ambient builtin by a bare signature leaf.
-    runtime_type_conflicts: &'source std::collections::BTreeSet<String>,
     /// Project-aware entry points retain selected pattern carriers before source aliases are erased.
     retain_nominal_carriers: bool,
     function_default_sources: &'source FunctionDefaultSources,
@@ -318,9 +309,9 @@ struct BodyIrLoweringFacts<'type_info, 'source> {
     local_receiver_methods: &'source [LocalReceiverMethod],
     /// Checked literal presets whose calls retain their complete arguments before source facts leave the frontend.
     local_trait_partials: &'source [trait_partials::LocalTraitPartial],
-    local_nominal_declarations: &'source LocalNominalDeclarations,
-    local_fieldless_enum_declarations: &'source LocalFieldlessEnumDeclarations,
-    local_value_enum_declarations: &'source LocalValueEnumDeclarations,
+    local_nominal_declarations: &'source LocalNominalDeclarations<'source>,
+    local_fieldless_enum_declarations: &'source LocalFieldlessEnumDeclarations<'source>,
+    local_value_enum_declarations: &'source LocalValueEnumDeclarations<'source>,
     module_identity: &'source str,
     /// Invocation-owned package name for checked explicit subjects; absence remains a named refusal.
     registry_package: Option<&'source str>,
@@ -398,21 +389,14 @@ struct BodyBuilder<'type_info, 'source> {
     lowering_facts: BodyIrLoweringFacts<'type_info, 'source>,
     /// Owned native payload and iterator-item locals whose exact carrier replaces an opaque pattern placeholder.
     native_enum_payload_bindings: HashSet<bir::LocalId>,
-    /// Provider-owned method records; the Incan consumer receives their selected identity rather than names to
-    /// resolve.
-    published_methods: &'source [published_methods::PublishedMethod],
     /// Checked model constant trees materialized afresh at each read.
     model_constants: &'source HashMap<CanonicalSymbolId, model_constants::ModelConstant>,
     /// The same retained layouts used to close constructor destinations and pattern payload facts.
-    local_enum_declarations: &'source HashMap<CanonicalSymbolId, bir::EnumDeclaration>,
-    /// Return carriers and parameter defaults borrowed from selected callable declarations.
-    published_callables: &'source collect::PublishedCallables<'source>,
-    /// Exact provider-method return layouts, selected only by a checked method identity.
-    published_newtype_returns: &'source HashMap<CanonicalSymbolId, Option<collect::PublishedNewtypeReturn>>,
-    /// Owning declaration types for imported storage, selected only by the checked global identity.
-    published_storage_types: &'source HashMap<CanonicalSymbolId, Option<IncanType>>,
+    local_enum_declarations: &'source seed_facts::LayeredFacts<'source, CanonicalSymbolId, bir::EnumDeclaration>,
+    /// The same borrowed provider declarations used by this module's other bodies.
+    selected_declarations: &'source seed_facts::SelectedDeclarations<'source>,
     /// Immutable values decoded from the selected package representation, indexed by canonical declaration.
-    published_constants: &'source HashMap<CanonicalSymbolId, bir::Constant>,
+    published_constants: &'source seed_facts::LayeredFacts<'source, CanonicalSymbolId, bir::Constant>,
     type_info: &'type_info TypeCheckInfo,
     /// A source ownership proof is retained only for this exact callable. Nested evaluators start without it;
     /// invalid or incomplete evidence refuses the body before ordinary lowering can choose repair copies.
@@ -450,8 +434,6 @@ struct BodyBuilder<'type_info, 'source> {
     input_if_scopes: Vec<bir::ScopeId>,
     /// Statement loops whose exit states are joined for authenticated whole owners, innermost last.
     input_loops: Vec<conditional_inputs::InputLoop>,
-    /// Canonical provider context that requires an explicit refusal for ambiguous bare builtin spellings.
-    runtime_type_conflicts: &'source std::collections::BTreeSet<String>,
     /// Project-aware entry points retain selected pattern carriers before source aliases are erased.
     retain_nominal_carriers: bool,
     /// Source defaults for top-level partial targets, retained only until they lower into Body IR.
@@ -465,11 +447,11 @@ struct BodyBuilder<'type_info, 'source> {
     /// Source-local checked trait targets and effect-free preset values, consumed only while producing call facts.
     local_trait_partials: &'source [trait_partials::LocalTraitPartial],
     /// Checked local and selected package models, used to retain exact constructor identity and layout.
-    local_nominal_declarations: &'source LocalNominalDeclarations,
+    local_nominal_declarations: &'source LocalNominalDeclarations<'source>,
     /// Checked local and selected package fieldless enums, used to retain exact unit-member target identities.
-    local_fieldless_enum_declarations: &'source LocalFieldlessEnumDeclarations,
+    local_fieldless_enum_declarations: &'source LocalFieldlessEnumDeclarations<'source>,
     /// Checked local and selected package value enums, used to retain exact member target identity.
-    local_value_enum_declarations: &'source LocalValueEnumDeclarations,
+    local_value_enum_declarations: &'source LocalValueEnumDeclarations<'source>,
     /// Owning module identity used to construct a source-span declaration identity without consulting a backend.
     module_identity: &'source str,
     /// Invocation-owned package name, consumed only by checked registry subject materialization.
@@ -694,6 +676,7 @@ mod locals_and_types;
 mod module_seed;
 mod partials;
 mod places_and_ownership;
+mod seed_facts;
 mod text_codecs;
 mod trait_returns;
 mod trait_values;

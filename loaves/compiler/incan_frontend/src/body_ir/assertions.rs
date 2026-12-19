@@ -355,7 +355,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Read the selected helper's message default from its declaration record among the linked Loaves' declarations;
     /// deferred statements and non-string results grant no message.
     fn testing_raises_default_message(&self, identity: &CanonicalSymbolId) -> Option<String> {
-        let parameter = self.published_callables.get(identity)?.parameters.get(1)?;
+        let parameter = self.selected_declarations.callable(identity)?.parameters.get(1)?;
         let bir::CallableParamDefault::Source(default) = &parameter.default else {
             return None;
         };

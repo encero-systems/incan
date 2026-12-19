@@ -150,7 +150,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && let Some(returned) = self
                 .type_info
                 .resolved_identity(base.span)
-                .and_then(|method| self.published_newtype_returns.get(method))
+                .and_then(|method| self.selected_declarations.newtype_return(method))
         {
             let identity = self.published_newtype_field_owner(owner, returned.as_ref()).cloned();
             return bir::PlaceElem::field(name, identity);
@@ -196,11 +196,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     fn published_newtype_field_owner<'declaration>(
         &'declaration self,
         owner: &str,
-        returned: Option<&collect::PublishedNewtypeReturn>,
+        returned: Option<&collect::PublishedNewtypeReturn<'_>>,
     ) -> Option<&'declaration CanonicalSymbolId> {
         let returned = returned?;
         let canonical = &returned.declaration.canonical;
-        let IncanType::Named(returned_name) = &returned.ty else {
+        let IncanType::Named(returned_name) = returned.ty else {
             return None;
         };
         let carrier = bir::nominal_carrier_key(canonical);
@@ -219,7 +219,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
         }
         let declaration = self.local_nominal_declarations.get(&canonical.render_compact())?;
-        (declaration == &returned.declaration).then_some(&declaration.canonical)
+        (declaration == returned.declaration).then_some(&declaration.canonical)
     }
 
     /// Compiler-provided metadata results have a checked native owner without requiring a lexical import. Select a

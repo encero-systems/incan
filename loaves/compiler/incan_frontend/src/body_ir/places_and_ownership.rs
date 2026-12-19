@@ -112,7 +112,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// cannot authorize a global place.
     pub(super) fn global_place(&self, identity: CanonicalSymbolId, ty: IncanType) -> Option<bir::GlobalPlace> {
         let ty = if self.retain_nominal_carriers {
-            match self.published_storage_types.get(&identity) {
+            match self.selected_declarations.storage(&identity) {
                 Some(Some(retained)) => retained.clone(),
                 Some(None) => return None,
                 None => ty,

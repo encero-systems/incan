@@ -4,8 +4,7 @@ use crate::session::{CompilationAnalysis, CompilationSession, DeferredNamespace,
 use crate::unit::UnitKind;
 use crate::{diagnostics::CliDiagnosticFailure, error::CliError};
 use incan_frontend::body_ir::{
-    CallRebindings, ContextModules, DependencyCallTargets, ProviderCatalogError, ProviderOperationCatalog,
-    apply_body_call_rebindings,
+    CallRebindings, DependencyCallTargets, ProviderCatalogError, ProviderOperationCatalog, apply_body_call_rebindings,
 };
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::parsed_module::ParsedModule;
@@ -598,7 +597,7 @@ fn lower_component(
                 .chain(peers)
                 .collect::<Vec<_>>();
             let context = incan_frontend::body_ir::BodyIrContext {
-                modules: ContextModules::new(dependency_calls.modules(), &borrowed),
+                modules: dependency_calls.seed_context(&borrowed),
                 provider_operations,
                 registry_package: Some(registry_package),
                 library_package,

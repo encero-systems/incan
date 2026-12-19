@@ -100,28 +100,27 @@ pub(super) fn assert_independently_retained_newtype_return() -> Result<(), Box<d
         .nominal_declarations
         .retain(|declaration| declaration.canonical == owner.canonical);
     assert!(layouts.is_well_formed_nominal_declaration(&owner));
-    for context in [
-        vec![methods.clone(), layouts.clone()],
-        vec![layouts.clone(), methods.clone()],
-    ] {
-        let returns = super::collect::collect_published_newtype_returns((&context).into());
-        let returned = returns
-            .get(&method)
-            .and_then(Option::as_ref)
-            .ok_or("separately retained newtype owner was refused")?;
-        assert_eq!(returned.declaration, owner);
-    }
-    let missing = super::collect::collect_published_newtype_returns((&[methods.clone()]).into());
-    assert!(missing.get(&method).is_some_and(Option::is_none));
+    let facts = super::TypeCheckInfo::default();
+    let method_layout = |loaded: &[bir::BodyIrModule], authored: &[&bir::BodyIrModule]| {
+        let dependencies = super::super::DependencyCallTargets::new(loaded);
+        let (base, authored) = super::super::seed_facts::SeedFacts::select(dependencies.seed_context(authored));
+        super::super::seed_facts::SelectedDeclarations::new(base, &authored, &facts)
+            .newtype_return(&method)
+            .map(|result| result.is_some_and(|returned| returned.declaration == &owner))
+    };
+    assert_eq!(method_layout(std::slice::from_ref(&methods), &[&layouts]), Some(true));
+    assert_eq!(method_layout(std::slice::from_ref(&layouts), &[&methods]), Some(true));
+    assert_eq!(method_layout(std::slice::from_ref(&methods), &[]), Some(false));
     let mut conflict = layouts.clone();
     conflict.nominal_declarations[0].field_types = vec![super::IncanType::Primitive(super::IncanPrimitiveType::Int)];
-    for context in [
-        vec![methods.clone(), layouts.clone(), conflict.clone()],
-        vec![conflict, layouts, methods],
-    ] {
-        let returns = super::collect::collect_published_newtype_returns((&context).into());
-        assert!(returns.get(&method).is_some_and(Option::is_none));
-    }
+    assert_eq!(
+        method_layout(std::slice::from_ref(&conflict), &[&layouts, &methods]),
+        Some(false)
+    );
+    assert_eq!(
+        method_layout(std::slice::from_ref(&layouts), &[&methods, &conflict]),
+        Some(false)
+    );
     Ok(())
 }
 

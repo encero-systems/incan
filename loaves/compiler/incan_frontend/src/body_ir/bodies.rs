@@ -725,7 +725,7 @@ fn function_return_type(
                 &returned_value(binding, facts),
                 facts.type_info,
                 type_parameters,
-                facts.runtime_type_conflicts,
+                facts.selected_declarations,
             )
         })
         .map(|ty| {
@@ -751,7 +751,7 @@ fn method_return_type(
                 &returned_value(binding, facts),
                 facts.type_info,
                 type_parameters,
-                facts.runtime_type_conflicts,
+                facts.selected_declarations,
             )
         })
         .map(|ty| carried_return_type(binding, ty, facts))

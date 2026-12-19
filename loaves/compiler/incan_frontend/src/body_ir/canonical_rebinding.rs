@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
-use super::bir;
+use super::{ContextModules, bir, seed_facts::DependencySeedIndex};
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::stable_identity::StableDeclarationId;
 
@@ -15,7 +15,7 @@ pub type CallRebindings = BTreeMap<CanonicalSymbolId, CanonicalSymbolId>;
 
 /// The immutable Loaf portion of every authored module's call-target view, indexed at first use.
 pub struct DependencyCallTargets<'a> {
-    modules: &'a [bir::BodyIrModule],
+    seed_index: DependencySeedIndex<'a>,
     callables: OnceLock<CallTargets<'a>>,
 }
 
@@ -23,14 +23,17 @@ impl<'a> DependencyCallTargets<'a> {
     /// Borrow the fixed dependencies for one compilation and share their index among its workers.
     pub fn new(modules: &'a [bir::BodyIrModule]) -> Self {
         Self {
-            modules,
+            seed_index: DependencySeedIndex::new(modules),
             callables: OnceLock::new(),
         }
     }
 
-    /// The modules whose exact callable identities back the shared index.
-    pub fn modules(&self) -> &'a [bir::BodyIrModule] {
-        self.modules
+    /// The seed sees the same admitted modules as call rebinding and borrows the shared dependency fact indexes.
+    pub fn seed_context<'module>(
+        &'module self,
+        authored: &'module [&'module bir::BodyIrModule],
+    ) -> ContextModules<'module> {
+        ContextModules::with_dependency_index(self.seed_index.modules(), self.seed_index.facts(), authored)
     }
 
     /// Rebind retained imported calls to their current locations. The known Loaves have a shared index.
@@ -79,7 +82,9 @@ impl<'a> DependencyCallTargets<'a> {
     ) -> impl Fn(&CanonicalSymbolId) -> Option<&'b CanonicalSymbolId> {
         let authored_targets = OnceCell::new();
         move |previous: &CanonicalSymbolId| {
-            let fixed = self.callables.get_or_init(|| index_call_targets(self.modules));
+            let fixed = self
+                .callables
+                .get_or_init(|| index_call_targets(self.seed_index.modules()));
             let local = authored_targets.get_or_init(|| index_call_targets(authored.iter().copied()));
             let name = previous.declaration_name.as_str();
             let fixed = fixed.get(name).map(Vec::as_slice).unwrap_or_default();

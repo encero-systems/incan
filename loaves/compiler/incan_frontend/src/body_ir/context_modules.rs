@@ -2,6 +2,8 @@
 
 use incan_semantics_core::body_ir as bir;
 
+use super::seed_facts::SeedFacts;
+
 /// Every module of a [`ContextModules`] view in order: the loaded modules, then the borrowed ones.
 pub type ContextModulesIter<'a> = std::iter::Chain<
     std::slice::Iter<'a, bir::BodyIrModule>,
@@ -16,12 +18,40 @@ pub type ContextModulesIter<'a> = std::iter::Chain<
 pub struct ContextModules<'a> {
     loaded: &'a [bir::BodyIrModule],
     borrowed: &'a [&'a bir::BodyIrModule],
+    seed_facts: Option<&'a SeedFacts<'a>>,
 }
 
 impl<'a> ContextModules<'a> {
     /// View `loaded` followed by `borrowed`.
     pub fn new(loaded: &'a [bir::BodyIrModule], borrowed: &'a [&'a bir::BodyIrModule]) -> Self {
-        Self { loaded, borrowed }
+        Self {
+            loaded,
+            borrowed,
+            seed_facts: None,
+        }
+    }
+
+    /// Reuse the unit owner's loaded roster index and admit the authored modules visible to this component.
+    pub(super) fn with_dependency_index(
+        loaded: &'a [bir::BodyIrModule],
+        seed_facts: &'a SeedFacts<'a>,
+        borrowed: &'a [&'a bir::BodyIrModule],
+    ) -> Self {
+        Self {
+            loaded,
+            borrowed,
+            seed_facts: Some(seed_facts),
+        }
+    }
+
+    /// The loaded roster's reusable fact index, if the caller owns a tracked lowering pass.
+    pub(super) fn dependency_facts(&self) -> Option<&'a SeedFacts<'a>> {
+        self.seed_facts
+    }
+
+    /// The source modules selected by this component and any already checked cycle peers.
+    pub(super) fn borrowed(&self) -> &'a [&'a bir::BodyIrModule] {
+        self.borrowed
     }
 
     /// Every module in order: the loaded modules, then the borrowed ones.
@@ -43,7 +73,7 @@ impl<'a> IntoIterator for ContextModules<'a> {
 impl<'a> From<&'a [bir::BodyIrModule]> for ContextModules<'a> {
     /// View a run of loaded modules with nothing borrowed.
     fn from(loaded: &'a [bir::BodyIrModule]) -> Self {
-        Self { loaded, borrowed: &[] }
+        Self::new(loaded, &[])
     }
 }
 

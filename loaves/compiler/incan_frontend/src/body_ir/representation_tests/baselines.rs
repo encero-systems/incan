@@ -63,16 +63,12 @@ pub(super) fn assert_settled_function_seeds() -> Result<(), Box<dyn std::error::
         }
         let facts = super::BodyIrLoweringFacts {
             stored_callable_contracts: context.stored_callable_contracts,
-            published_methods: &[],
             model_constants: &Default::default(),
             signature_docstrings: &Default::default(),
             local_enum_declarations: &Default::default(),
-            published_callables: &Default::default(),
-            published_newtype_returns: &Default::default(),
-            published_storage_types: &Default::default(),
+            selected_declarations: &Default::default(),
             published_constants: &Default::default(),
             type_info: &info,
-            runtime_type_conflicts: &Default::default(),
             retain_nominal_carriers: true,
             function_default_sources: &Default::default(),
             local_function_declarations: &Default::default(),
