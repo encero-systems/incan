@@ -228,7 +228,7 @@ pub(super) fn restore_demands(
         operation_sites,
         ..FrameDemandFacts::default()
     };
-    restore_extended_demands(&mut fields, version, &mut demands, owner)?;
+    restore_extended_demands(&mut fields, profile, &mut demands, owner)?;
     restore_effect_demands(&mut fields, version, &mut demands)?;
     let [
         generator,
@@ -277,10 +277,11 @@ pub(super) fn restore_demands(
 /// Read the recent demand groups from the end of the record in reverse projection order.
 fn restore_extended_demands(
     fields: &mut Vec<Cell>,
-    version: NominalFrameVersion,
+    profile: NominalFrameProfile,
     demands: &mut FrameDemandFacts,
     owner: &str,
 ) -> Result<(), String> {
+    let version = profile.demands();
     demands.callable_defaults = if version.has_typed_callable_defaults() {
         fields
             .pop()
@@ -315,7 +316,7 @@ fn restore_extended_demands(
         };
         reads
             .into_iter()
-            .map(|read| restore_static_collection_read(read, version))
+            .map(|read| restore_static_collection_read(read, profile))
             .collect::<Result<_, _>>()?
     } else {
         Vec::new()

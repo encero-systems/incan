@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin, encode_checked_declaration_identity};
 use internal_models_native::namespace_nominal_records::{
-    NominalFrameVersion, StaticAccessFacts, StaticCollectionOperation, StaticCollectionReadFacts,
-    StaticFieldWriteFacts, StaticMatchBinding, StaticMethodFacts, StaticReceiverProjection,
+    NominalFrameProfile, NominalFrameVersion, NominalOperationDirectory, StaticAccessFacts, StaticCollectionOperation,
+    StaticCollectionReadFacts, StaticFieldWriteFacts, StaticMatchBinding, StaticMethodFacts, StaticReceiverProjection,
 };
 
 use super::{Cell, Project, closure_sites, collections, native_calls, restore_identity};
@@ -263,8 +263,9 @@ pub(super) fn project_static_collection_read(read: &StaticCollectionReadFacts, v
 /// Admit only receiver selections that can forward the checked operation through their shared static guard.
 pub(super) fn restore_static_collection_read(
     value: Cell,
-    version: NominalFrameVersion,
+    profile: NominalFrameProfile,
 ) -> Result<StaticCollectionReadFacts, String> {
+    let version = profile.demands();
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace guarded collection read".into());
     };
@@ -354,7 +355,10 @@ pub(super) fn restore_static_collection_read(
         || !operation.accepts_arity(arity)
         || matches!(operation, StaticCollectionOperation::StructuralComparison(_))
             && arity == 0
-            && !version.has_operation_sites()
+            && !matches!(
+                profile.operation_directory(),
+                NominalOperationDirectory::Expanded | NominalOperationDirectory::Compact
+            )
         || matches!(operation, StaticCollectionOperation::TextComparison(_)) && result.is_some()
         || matches!(
             operation,

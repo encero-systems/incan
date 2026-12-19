@@ -693,12 +693,59 @@ fn check_static_collection_fields(mut frame: NominalFrameFacts) -> Result<(), St
         decode_nominal_frames(&encoded)?.as_slice(),
         std::slice::from_ref(&frame)
     );
+    check_positioned_receiver_comparison(&mut frame)?;
     check_race_callbacks(&mut frame)?;
     frame.demands.field_tables[0].0.operation = super::TypeMetadataOperation::FieldCount;
     assert_eq!(
         encode_nominal_frames(&[frame]).err().as_deref(),
         Some("namespace field-table declaration requires the checked fields operation")
     );
+    Ok(())
+}
+
+/// Accept a receiver-only comparison through its issued directory without requiring a precedence field.
+fn check_positioned_receiver_comparison(frame: &mut NominalFrameFacts) -> Result<(), String> {
+    use super::{NominalFrameProfile, NominalFrameVersion};
+    use internal_models_native::namespace_nominal_records::{CheckedComparison, StaticCollectionOperation};
+
+    let read = frame
+        .demands
+        .static_collections
+        .first_mut()
+        .ok_or("missing guarded receiver")?;
+    read.operation = StaticCollectionOperation::StructuralComparison(CheckedComparison::Equal);
+    read.arity = 0;
+    let preceding = super::encode_frame_version(
+        std::slice::from_ref(frame),
+        NominalFrameVersion::GuardedStructuralComparisons,
+    )?;
+    assert!(
+        matches!(decode_nominal_frames(&preceding), Err(why) if why.contains("invalid namespace guarded collection selection"))
+    );
+    let mut prefix = OperationSiteBuilder::default();
+    let statement = prefix.intern(None, LexicalComponent::Statement(4));
+    frame.demands.operation_sites = Some(CheckedOperationSites {
+        sites: prefix.finish().into(),
+        operations: vec![CheckedOperation {
+            address: OperationAddress {
+                site: statement,
+                input: OperationInput::Primary,
+            },
+            facts: vec![OperationFact {
+                kind: OperationFactKind::StaticCollection,
+                position: 0,
+            }],
+        }],
+    });
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
+    assert!(matches!(
+        super::decode_nominal_frame_atoms(&encoded)?.1,
+        NominalFrameProfile::Positioned {
+            demands: NominalFrameVersion::GuardedStructuralComparisons,
+            empty: false
+        }
+    ));
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     Ok(())
 }
 
