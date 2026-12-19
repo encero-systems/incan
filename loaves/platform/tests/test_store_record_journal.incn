@@ -1,6 +1,8 @@
 """Exact change delivery from a saved journal cursor."""
 
 from rust::std::rc import Rc
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
 from loaf.error_text import store_io_result, store_result
 from loaf.store import (
     BindingLookup, Snapshot, begin_compared, commit, durable_commits, lookup_binding_metadata,
@@ -83,6 +85,9 @@ def verify_shared_revision() -> Result[None, str]:
     )))
     store_result(RecordJournal.open(first, "shared").observe(replacement, {"shared"}))?
     latest = store_result(commit(replacement))?
+    match store_result(lookup_binding_metadata(latest, "shared"))?:
+        BindingLookup.Present(binding) => assert binding.semantic_digest == hexlify(sha256.digest(b"two"))
+        _ => return Err("the shared binding did not expose its authenticated value digest")
     changes = store_result(RecordJournal.open(latest, "shared").changes_since(cursor))?
     assert len(changes) == 2
     assert changes[0].before is None and changes[0].after == revision(first, "shared")?

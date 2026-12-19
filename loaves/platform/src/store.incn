@@ -578,7 +578,7 @@ def select_binding(view: Snapshot, key: str, materialize: bool) -> Result[Bindin
             revision = binding_revision(key, location)
             match read_frame(view.root, key, location)?:
                 Lookup.Found(value) =>
-                    semantic = hexlify(view_digest(value.view))
+                    semantic = semantic_value_digest(location, value)
                     mut selected_value: bytes = b""
                     if materialize:
                         selected_value = owned(value)
@@ -647,7 +647,7 @@ def select_members(
                             MemberBinding(
                                 key=entry.key,
                                 revision=binding_revision(entry.key, location),
-                                semantic_digest=hexlify(view_digest(value.view)),
+                                semantic_digest=semantic_value_digest(location, value),
                             ),
                         )
                     Lookup.Deleted => pass
@@ -693,6 +693,13 @@ pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, S
     selected = read_placed_frame(path, frame, key, location, mapped)?
     retain_frame(address, selected)
     return Ok(selected)
+
+
+def semantic_value_digest(location: Location, value: SegmentValue) -> str:
+    """Reuse the already authenticated digest when the complete stored frame is the value."""
+    if location.is_shared():
+        return location.segment
+    return hexlify(view_digest(value.view))
 
 
 def read_placed_frame(
