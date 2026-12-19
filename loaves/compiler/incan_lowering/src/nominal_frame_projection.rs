@@ -11,6 +11,7 @@ use internal_models_native::namespace_nominal_records::{
     ClosureBranch, ClosureFrameFacts, ExternalUseOrder, FrameDemandFacts, NominalFrameFacts, RuntimeCallFacts,
 };
 
+use super::frame_walk::StatementSelection;
 use super::{
     DeclaredFrameInput, FrameNativeUse, GenericCall, checked_native_use, closure_frames, member_read, native_call,
     records_nominal_frame, visit_declared_inputs,
@@ -152,9 +153,10 @@ fn project_frame<'body>(
     let _ = visit_frame_statements(statements, &mut project_statement);
     let storage = storage.finish();
     let mut visit_statement = |position, statement: &'body Statement, branches: &[ClosureBranch]| {
+        let mut selection = StatementSelection::default();
         if !generator {
             let previous = callables.closures.len();
-            callables.observe(body, statement, position, branches, declaration);
+            selection.named_return_source = callables.observe(body, statement, position, branches, declaration);
             if let Some(site) = callables.closures.get(previous)
                 && let StatementKind::Assign {
                     rvalue: Rvalue::Closure { body: closure, .. },
@@ -162,10 +164,10 @@ fn project_frame<'body>(
                 } = &statement.kind
             {
                 scopes.push((evaluator_owner(&owner, site), closure.as_ref(), site.start));
-                return true;
+                selection.scoped_evaluator = true;
             }
         }
-        false
+        selection
     };
     visit_declared_inputs(
         declaration,

@@ -30,6 +30,7 @@ use native_calls::{future_result_type, selected_native_call};
 
 #[path = "nominal_frame_walk.rs"]
 mod frame_walk;
+pub(crate) use frame_walk::StatementSelection;
 use frame_walk::{ReachedSites, StatementSites, visit_block};
 
 #[path = "closure_frame_facts.rs"]
@@ -287,6 +288,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
         branches: Vec::new(),
         text_loops: Vec::new(),
         visit,
+        named_return_source: None,
     });
     let mut cursors = BTreeMap::new();
     visit_block(

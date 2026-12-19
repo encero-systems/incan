@@ -4,7 +4,8 @@ use incan_mir_plan_native::{Callee, EnumDeclaration, SourceSpan};
 use internal_models_native::namespace_nominal_records::FrameStorageFacts;
 
 use crate::nominal_frames::{
-    DeclaredFrameInput, FrameNativeUse, checked_native_use, closure_frames, native_call, visit_declared_inputs,
+    DeclaredFrameInput, FrameNativeUse, StatementSelection, checked_native_use, closure_frames, native_call,
+    visit_declared_inputs,
 };
 
 use super::{FrameDependencies, FrameSelection, NativeCallInput, declare_fixed_runtime};
@@ -23,15 +24,20 @@ impl FrameSelection<'_> {
         let mut selected = Ok(());
         let mut callables = closure_frames::Projection::default();
         let mut helper_site = |position, statement: &incan_semantics_core::body_ir::Statement, branches: &[_]| {
-            if !generator {
+            let named_return_source = if !generator {
                 callables.observe(self.body, statement, position, branches, |identity| {
                     self.program
                         .body_indices
                         .unique(identity)
                         .and_then(|index| self.module.bodies.get(index))
-                });
+                })
+            } else {
+                None
+            };
+            StatementSelection {
+                scoped_evaluator: false,
+                named_return_source,
             }
-            false
         };
         visit_declared_inputs(
             |identity| {

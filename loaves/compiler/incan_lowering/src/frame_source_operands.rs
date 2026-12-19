@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, tuple_element_type};
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentBinding, ArgumentElement, Body, LocalCallableTarget, LocalDecl, LocalOrigin, Place, Rvalue,
-    Statement, StatementKind,
+    AggregateKind, ArgumentBinding, ArgumentElement, Body, LocalCallableTarget, LocalDecl, LocalOrigin, Operand, Place,
+    Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::{
@@ -14,6 +14,7 @@ use internal_models_native::namespace_nominal_records::{
 };
 
 use crate::call_arguments::declare_call_parameter_type;
+use crate::callable_item_declarations::StoredItemUses;
 use crate::frame_collection_uses::selected_field_type;
 use crate::frame_method_arguments::CheckedCallableRequest;
 use crate::frame_native_operands::{
@@ -206,12 +207,29 @@ pub(crate) fn declare_tuple_operand(
 }
 
 /// Record a checked return whose typed boundary materializes an owned result.
-pub(crate) fn checked_projected_return(body: &Body, statement: &Statement) -> Option<CollectionCallFacts> {
+pub(crate) fn checked_projected_return(
+    body: &Body,
+    statement: &Statement,
+    named_source: Option<usize>,
+) -> Option<CollectionCallFacts> {
     let StatementKind::Return { value: Some(operand) } = &statement.kind else {
         return None;
     };
     if body.returned_view.is_some() {
         return None;
+    }
+    if let Some(slot) = named_source {
+        let mut input = checked_callable_operand(body, 0, operand)?;
+        let CheckedTextInput::Local { slot: source, .. } = &mut input.value else {
+            return None;
+        };
+        *source = slot;
+        return Some(CollectionCallFacts {
+            local: slot,
+            kind: CollectionCallKind::ProjectedReturn(input),
+            start: statement.span.start,
+            text_literal: None,
+        });
     }
     let input = checked_operand(0, operand)?;
     let local = match input.value {
@@ -247,7 +265,7 @@ fn returns_owned_collection(body: &Body) -> bool {
             .any(|collection| body.return_type.collection_arguments(collection).is_some())
 }
 
-/// Declare the argument effects shared by a projected return and the ordinary owned carrier boundary.
+/// Close the retained return operand against the frame's owned ABI before its executable is opened.
 pub(crate) fn declare_projected_return(
     frame: &FrameSelection<'_>,
     input: &NativeOperandFacts,
@@ -255,6 +273,7 @@ pub(crate) fn declare_projected_return(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
+    callable_storage: &mut StoredItemUses,
 ) -> Result<(), String> {
     let ty = crate::type_parameters::substitute(
         &frame.body.return_type,
@@ -270,7 +289,14 @@ pub(crate) fn declare_projected_return(
         intrinsics,
         frame.file,
     )?;
-    if matches!(result, PlanType::Model(..) | PlanType::Enum(..) | PlanType::String)
+    if matches!(
+        result,
+        PlanType::FunctionPointer(_) | PlanType::Closure(_) | PlanType::ExclusiveClosure(_)
+    ) && input.payload_steps.is_empty()
+    {
+        let result = crate::closures::return_representation(frame.body, result)?;
+        callable_storage.retain(input, &result, span);
+    } else if matches!(result, PlanType::Model(..) | PlanType::Enum(..) | PlanType::String)
         || crate::call_arguments::owned_collection(&result)
     {
         declare_retained_operand(frame, input, &result, intrinsics, span, externals, effects)?;

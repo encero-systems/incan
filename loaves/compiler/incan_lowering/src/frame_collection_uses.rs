@@ -583,7 +583,13 @@ pub(crate) fn declare_collection_call(
         }
         CollectionCallKind::ProjectedReturn(input) => {
             return crate::frame_source_operands::declare_projected_return(
-                frame, input, intrinsics, span, externals, effects,
+                frame,
+                input,
+                intrinsics,
+                span,
+                externals,
+                effects,
+                callable_storage,
             );
         }
         CollectionCallKind::BytesAsSlice(input) => {

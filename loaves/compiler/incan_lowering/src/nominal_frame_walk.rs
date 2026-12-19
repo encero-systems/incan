@@ -7,8 +7,18 @@ use internal_models_native::namespace_nominal_records::{ClosureBranch, ClosureRe
 
 use super::selected_native_call;
 
-/// A reached statement visitor. True means its evaluator already has an independent demand record.
-pub(super) type StatementSites<'body, 'visit> = dyn FnMut(usize, &'body Statement, &[ClosureBranch]) -> bool + 'visit;
+/// A reached statement visitor that settles callable inputs before native dependencies are recorded.
+pub(super) type StatementSites<'body, 'visit> =
+    dyn FnMut(usize, &'body Statement, &[ClosureBranch]) -> StatementSelection + 'visit;
+
+/// Callable facts already selected at this statement by the lexical projection.
+#[derive(Default)]
+pub(crate) struct StatementSelection {
+    /// The evaluator already has an independent demand record.
+    pub(crate) scoped_evaluator: bool,
+    /// The named item's supplying slot when this statement returns its owned view.
+    pub(crate) named_return_source: Option<usize>,
+}
 
 /// A reached statement's original lexical address and the loops that can lend its text checkpoints.
 #[derive(Clone, Copy)]
@@ -17,6 +27,7 @@ pub(super) struct ReachedStatement<'a> {
     pub(super) branches: &'a [ClosureBranch],
     pub(super) text_loops: &'a [(usize, usize)],
     pub(super) inside_unsafe: bool,
+    pub(super) named_return_source: Option<usize>,
     /// The value a reached match arm stores after its body falls through.
     pub(super) match_result: Option<&'a Operand>,
     pub(super) generator_expression: Option<crate::frame_generator_expressions::GeneratorExpressionSite<'a>>,
@@ -30,6 +41,7 @@ pub(super) struct ReachedSites<'body, 'visit> {
     pub(super) branches: Vec<ClosureBranch>,
     pub(super) text_loops: Vec<(usize, usize)>,
     pub(super) visit: &'visit mut StatementSites<'body, 'visit>,
+    pub(super) named_return_source: Option<usize>,
 }
 
 /// Project literal branches, runtime branches and authorized unsafe regions before opening another executable.
@@ -46,9 +58,13 @@ pub(super) fn visit_block<'a>(
     use incan_semantics_core::body_ir::{Rvalue, StatementKind};
 
     for (position, statement) in statements.iter().enumerate() {
-        let scoped_evaluator = reached
+        let selection = reached
             .as_deref_mut()
-            .is_some_and(|sites| (sites.visit)(position, statement, &sites.branches));
+            .map_or_else(StatementSelection::default, |sites| {
+                let selection = (sites.visit)(position, statement, &sites.branches);
+                sites.named_return_source = selection.named_return_source;
+                selection
+            });
         match &statement.kind {
             StatementKind::Call {
                 callee: Callee::CheckedForeign(_),
@@ -127,7 +143,7 @@ pub(super) fn visit_block<'a>(
                         Some(reached_statement(position, inside_unsafe, reached.as_deref())),
                     );
                 }
-                if !scoped_evaluator {
+                if !selection.scoped_evaluator {
                     visit_evaluator_inputs(frame, &body.stmts, visit);
                 }
             }
@@ -311,6 +327,7 @@ fn reached_statement<'site>(
         branches: reached.map_or(&[], |sites| sites.branches.as_slice()),
         text_loops: reached.map_or(&[], |sites| sites.text_loops.as_slice()),
         inside_unsafe,
+        named_return_source: reached.and_then(|sites| sites.named_return_source),
         match_result: None,
         generator_expression: None,
     }

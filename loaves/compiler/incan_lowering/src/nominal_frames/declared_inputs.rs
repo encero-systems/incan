@@ -175,7 +175,8 @@ pub(super) fn visit_collection_inputs<'a>(
     if let Some(call) = typed_literal.or_else(|| crate::frame_collection_uses::checked_hash_literal(statement)) {
         visit(DeclaredFrameInput::Collection(call), start);
     }
-    if let Some(input) = crate::frame_source_operands::checked_projected_return(body, statement) {
+    let named_return_source = site.and_then(|site| site.named_return_source);
+    if let Some(input) = crate::frame_source_operands::checked_projected_return(body, statement, named_return_source) {
         visit(DeclaredFrameInput::Collection(input), start);
     }
     crate::frame_source_operands::visit_tuple_inputs(body, statement, |input| {

@@ -39,7 +39,7 @@ impl Projection {
         }
     }
 
-    /// Keep a callable locally available until its checked destination changes or its value is dropped.
+    /// Keep a callable locally available until its destination changes and identify the named supplier of a return.
     pub(crate) fn observe<'a>(
         &mut self,
         owner: &Body,
@@ -47,7 +47,7 @@ impl Projection {
         position: usize,
         branches: &[ClosureBranch],
         declaration: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
-    ) {
+    ) -> Option<usize> {
         let item = crate::callable_item_declarations::checked_named_item(owner, statement, position, branches);
         if self.scope != branches {
             self.live.clear();
@@ -128,9 +128,29 @@ impl Projection {
             StatementKind::Drop { local } => {
                 self.live.remove(&local.index());
             }
+            StatementKind::Return {
+                value: Some(Operand::Place(read)),
+            } => {
+                let representation = owner.callable_representation.as_ref()?;
+                let local = read.place.local_id()?;
+                if !representation.closure_holding_return
+                    || representation.function_pointer_locals.contains(&local)
+                    || !read.place.projection.is_empty()
+                {
+                    return None;
+                }
+                if let Some(CallableArgumentSource::Local(source)) = self
+                    .live
+                    .get(&local.index())
+                    .or_else(|| self.dominating.get(&local.index()))
+                {
+                    return Some(*source);
+                }
+            }
             StatementKind::Expr { .. } => {}
             _ => self.live.clear(),
         }
+        None
     }
 
     /// Record the written callable argument and the call site's path before either native helper is emitted.
@@ -401,4 +421,82 @@ fn project(
         },
     };
     Some(closure)
+}
+
+#[cfg(test)]
+mod tests {
+    use incan_semantics_core::body_ir::{
+        CallableRepresentation, LocalDecl, LocalId, LocalOrigin, Operand, OwnershipFact, Place, Rvalue, ScopeId,
+        Statement, StatementKind,
+    };
+    use incan_semantics_core::{IncanPrimitiveType, IncanType};
+    use internal_models_native::namespace_nominal_records::{
+        CallableArgumentSource, CheckedOperandAccess, CheckedTextInput, ClosureBranch, ClosureRegion,
+        CollectionCallKind,
+    };
+
+    use super::Projection;
+    use crate::frame_source_operands::checked_projected_return;
+    use crate::tests::bodies::empty_body;
+
+    /// A returned alias selects its original named item on the reached branch.
+    #[test]
+    fn owned_callable_return_selects_each_returned_local() -> Result<(), String> {
+        let mut body = empty_body("select_callback");
+        body.return_type = IncanType::Function {
+            params: Vec::new(),
+            return_type: Box::new(IncanType::Primitive(IncanPrimitiveType::Int)),
+        };
+        for id in [LocalId(0), LocalId(1), LocalId(2)] {
+            body.locals.push(LocalDecl {
+                id,
+                name: None,
+                identity: None,
+                ty: body.return_type.clone(),
+                origin: LocalOrigin::Temporary,
+                scope: ScopeId(0),
+                span: body.span,
+            });
+        }
+        body.callable_representation = Some(CallableRepresentation {
+            closure_holding_return: true,
+            ..CallableRepresentation::default()
+        });
+        let mut projection = Projection::default();
+        for (slot, source) in [
+            (0, CallableArgumentSource::Local(0)),
+            (2, CallableArgumentSource::Local(2)),
+        ] {
+            projection.live.insert(slot, source);
+            projection.dominating.insert(slot, source);
+        }
+        let alias = Statement {
+            kind: StatementKind::Assign {
+                place: Place::from_local(LocalId(1)),
+                rvalue: Rvalue::Use(Operand::place(Place::from_local(LocalId(0)), OwnershipFact::Move, true)),
+            },
+            span: body.span,
+        };
+        assert_eq!(projection.observe(&body, &alias, 2, &[], |_| None), None);
+        for (region, id, expected) in [
+            (ClosureRegion::Then, LocalId(1), 0),
+            (ClosureRegion::Else, LocalId(2), 2),
+        ] {
+            let returned = Statement {
+                kind: StatementKind::Return {
+                    value: Some(Operand::place(Place::from_local(id), OwnershipFact::Copy, true)),
+                },
+                span: body.span,
+            };
+            let branches = [ClosureBranch { statement: 3, region }];
+            let source = projection.observe(&body, &returned, 0, &branches, |_| None);
+            let selected = checked_projected_return(&body, &returned, source)
+                .ok_or("owned callable return did not retain its source")?;
+            assert_eq!(selected.local, expected);
+            assert!(matches!(selected.kind, CollectionCallKind::ProjectedReturn(input)
+                if input.access == CheckedOperandAccess::Direct
+                    && matches!(input.value, CheckedTextInput::Local { slot, clone: false } if slot == expected)));
+        }
+        Ok(())
+    }
 }
