@@ -167,87 +167,8 @@ pub model BackgroundStep:
 
 
 pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, str]:
-    """Parse release identity, retention, proof, and process budgets without reading process state."""
-    mut positional: list[str] = []
-    mut keep_trees = false
-    mut retain_verified_home = false
-    mut prove = false
-    mut fixed_point_only = false
-    mut jobs = 4
-    mut timeout = 600
-    mut seed_source = ""
-    mut seed_bridge = ""
-    mut build_stage = false
-    mut stage_seed_release = ""
-    mut stamp_signer = false
-    mut verified_bundle = ""
-    mut pinned = false
-    mut reference_cache = ""
-    mut index = 0
-    while index < len(arguments):
-        argument = str(arguments[index])
-        if argument == "--keep-trees":
-            keep_trees = true
-            index += 1
-        elif argument == "--retain-verified-home":
-            retain_verified_home = true
-            index += 1
-        elif argument == "--prove-fixed-point":
-            prove = true
-            index += 1
-        elif argument == "--fixed-point-only":
-            fixed_point_only = true
-            index += 1
-        elif argument == "--seed-source":
-            if index + 1 >= len(arguments) or not full_sha(arguments[index + 1]):
-                return Err("--seed-source needs a full lowercase source commit")
-            seed_source = str(arguments[index + 1])
-            index += 2
-        elif argument == "--seed-bridge":
-            if index + 1 >= len(arguments) or not full_sha(arguments[index + 1]):
-                return Err("--seed-bridge needs a full lowercase source commit")
-            seed_bridge = str(arguments[index + 1])
-            index += 2
-        elif argument == "--stamp-signer":
-            stamp_signer = true
-            index += 1
-        elif argument == "--verify-installed" or argument == "--verify-pinned":
-            if index + 1 >= len(arguments) or arguments[index + 1] == "":
-                if argument == "--verify-pinned":
-                    return Err("--verify-pinned needs the directory of the pinned bundle")
-                return Err("--verify-installed needs the directory of the signed bundle")
-            if verified_bundle != "":
-                return Err("--verify-installed and --verify-pinned each name the bundle to verify: pass one")
-            verified_bundle = str(arguments[index + 1])
-            pinned = argument == "--verify-pinned"
-            index += 2
-        elif argument == "--build-stage":
-            build_stage = true
-            index += 1
-        elif argument == "--stage-seed-release":
-            if index + 1 >= len(arguments) or arguments[index + 1] == "":
-                return Err("--stage-seed-release needs a stage release directory")
-            stage_seed_release = str(arguments[index + 1])
-            index += 2
-        elif argument == "--reference-cache":
-            if index + 1 >= len(arguments) or arguments[index + 1] == "":
-                return Err("--reference-cache needs the directory of reusable seed censuses")
-            reference_cache = str(arguments[index + 1])
-            index += 2
-        elif argument == "--jobs" or argument == "--timeout":
-            if index + 1 >= len(arguments):
-                return Err(f"{argument} needs a positive integer")
-            value = positive(arguments[index + 1], argument)?
-            if argument == "--jobs":
-                jobs = value
-            else:
-                timeout = value
-            index += 2
-        elif argument.startswith("-"):
-            return Err(f"unknown option `{argument}`")
-        else:
-            positional.append(argument)
-            index += 1
+    """Decode and admit release options without reading process state."""
+    mut options, positional = decode_release_options(arguments)?
     if len(positional) != 2:
         return Err(
             "usage: release.incn SHA OUT [--keep-trees] [--retain-verified-home] [--prove-fixed-point] "
@@ -255,49 +176,119 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
             + "[--reference-cache DIR] [--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE "
             + "| --fixed-point-only | --build-stage]",
         )
-    if build_stage and (fixed_point_only or prove or stamp_signer or verified_bundle != ""):
+    require_release_mode(options, positional[0])?
+    options.source_sha = positional[0]
+    options.output = Path(positional[1])
+    options.prove_fixed_point = options.prove_fixed_point or options.stage_seed_release != ""
+    return Ok(options)
+
+
+def decode_release_options(arguments: list[str]) -> Result[tuple[ReleaseOptions, list[str]], str]:
+    """Decode flags and operands into their common options model, retaining token-local errors."""
+    mut options = ReleaseOptions(
+        source_sha="", output=Path(""), keep_trees=false, prove_fixed_point=false, jobs=4, timeout_seconds=600,
+    )
+    mut positional: list[str] = []
+    mut index = 0
+    while index < len(arguments):
+        argument = str(arguments[index])
+        if argument == "--keep-trees":
+            options.keep_trees = true
+            index += 1
+        elif argument == "--retain-verified-home":
+            options.retain_verified_home = true
+            index += 1
+        elif argument == "--prove-fixed-point":
+            options.prove_fixed_point = true
+            index += 1
+        elif argument == "--fixed-point-only":
+            options.fixed_point_only = true
+            index += 1
+        elif argument == "--seed-source":
+            if index + 1 >= len(arguments) or not full_sha(arguments[index + 1]):
+                return Err("--seed-source needs a full lowercase source commit")
+            options.seed_source = str(arguments[index + 1])
+            index += 2
+        elif argument == "--seed-bridge":
+            if index + 1 >= len(arguments) or not full_sha(arguments[index + 1]):
+                return Err("--seed-bridge needs a full lowercase source commit")
+            options.seed_bridge = str(arguments[index + 1])
+            index += 2
+        elif argument == "--stamp-signer":
+            options.stamp_signer = true
+            index += 1
+        elif argument == "--verify-installed" or argument == "--verify-pinned":
+            if index + 1 >= len(arguments) or arguments[index + 1] == "":
+                if argument == "--verify-pinned":
+                    return Err("--verify-pinned needs the directory of the pinned bundle")
+                return Err("--verify-installed needs the directory of the signed bundle")
+            if options.verified_bundle != "":
+                return Err("--verify-installed and --verify-pinned each name the bundle to verify: pass one")
+            options.verified_bundle = str(arguments[index + 1])
+            options.pinned = argument == "--verify-pinned"
+            index += 2
+        elif argument == "--build-stage":
+            options.build_stage = true
+            index += 1
+        elif argument == "--stage-seed-release":
+            if index + 1 >= len(arguments) or arguments[index + 1] == "":
+                return Err("--stage-seed-release needs a stage release directory")
+            options.stage_seed_release = str(arguments[index + 1])
+            index += 2
+        elif argument == "--reference-cache":
+            if index + 1 >= len(arguments) or arguments[index + 1] == "":
+                return Err("--reference-cache needs the directory of reusable seed censuses")
+            options.reference_cache = str(arguments[index + 1])
+            index += 2
+        elif argument == "--jobs" or argument == "--timeout":
+            if index + 1 >= len(arguments):
+                return Err(f"{argument} needs a positive integer")
+            value = positive(arguments[index + 1], argument)?
+            if argument == "--jobs":
+                options.jobs = value
+            else:
+                options.timeout_seconds = value
+            index += 2
+        elif argument.startswith("-"):
+            return Err(f"unknown option `{argument}`")
+        else:
+            positional.append(argument)
+            index += 1
+    return Ok((options, positional))
+
+
+def require_release_mode(options: Borrowed[ReleaseOptions], source_sha: str) -> Result[None, str]:
+    """Admit one compatible phase selection and a full source commit."""
+    if options.build_stage and (
+        options.fixed_point_only or options.prove_fixed_point or options.stamp_signer or options.verified_bundle != ""
+    ):
         return Err("--build-stage requires a source build without qualification or signing options")
-    if build_stage and (stage_seed_release != "" or seed_bridge != "" or reference_cache != ""):
+    if options.build_stage and (
+        options.stage_seed_release != "" or options.seed_bridge != "" or options.reference_cache != ""
+    ):
         return Err("--build-stage uses the published seed directly and runs no reference census")
-    if fixed_point_only and stamp_signer:
+    if options.fixed_point_only and options.stamp_signer:
         return Err("--fixed-point-only cannot be combined with --stamp-signer")
-    if fixed_point_only and verified_bundle != "":
-        verification = match pinned:
+    if options.fixed_point_only and options.verified_bundle != "":
+        verification = match options.pinned:
             true => "--verify-pinned"
             false => "--verify-installed"
         return Err(f"--fixed-point-only cannot be combined with {verification}")
-    if stamp_signer and pinned:
+    if options.stamp_signer and options.pinned:
         return Err("--stamp-signer packs a release to sign; --verify-pinned verifies the pinned one: pass one")
-    if stamp_signer and verified_bundle != "":
+    if options.stamp_signer and options.verified_bundle != "":
         return Err("--stamp-signer packs a release to sign; --verify-installed verifies the signed one: pass one")
-    if stamp_signer and retain_verified_home:
+    if options.stamp_signer and options.retain_verified_home:
         return Err("--retain-verified-home requires installed verification")
-    if not full_sha(positional[0]):
+    if not full_sha(source_sha):
         return Err("SHA must be a full lowercase source commit")
-    if stage_seed_release != "" and (verified_bundle != "" or fixed_point_only or stamp_signer):
+    if options.stage_seed_release != "" and (
+        options.verified_bundle != "" or options.fixed_point_only or options.stamp_signer
+    ):
         return Err("--stage-seed-release requires a source build with full qualification")
-    if seed_bridge != "" and seed_source == "":
+    if options.seed_bridge != "" and options.seed_source == "":
         return Err("--seed-bridge requires --seed-source")
-    return Ok(
-        ReleaseOptions(
-            source_sha=positional[0],
-            output=Path(positional[1]),
-            keep_trees=keep_trees,
-            prove_fixed_point=prove or stage_seed_release != "",
-            jobs=jobs,
-            timeout_seconds=timeout,
-            fixed_point_only=fixed_point_only,
-            seed_source=seed_source,
-            seed_bridge=seed_bridge,
-            build_stage=build_stage,
-            stage_seed_release=stage_seed_release,
-            stamp_signer=stamp_signer,
-            verified_bundle=verified_bundle,
-            pinned=pinned,
-            retain_verified_home=retain_verified_home,
-            reference_cache=reference_cache,
-        ),
-    )
+    return Ok(None)
 
 
 pub def check_baseline(baseline: str, log: str) -> Result[BaselineReport, str]:
