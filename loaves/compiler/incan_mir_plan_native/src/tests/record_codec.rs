@@ -245,7 +245,10 @@ fn check_authored_export(plan: &mut Plan) -> Result<(), String> {
     assert_eq!(table.encode(plan, &mut retained)?, original);
     assert!(retained.exports[0].declaration.is_none());
     assert!(table.agrees(plan, &retained));
-    assert_eq!(encode_record_plan(plan)?, whole_original);
+    let whole_bound = encode_record_plan(plan)?;
+    assert_eq!(whole_bound, whole_original);
+    let decoded = decode_record_plan(&whole_bound)?;
+    assert!(decoded.exports == retained.exports);
 
     // ---- Changed persisted facts ----
     retained.exports[0].name.push('2');
