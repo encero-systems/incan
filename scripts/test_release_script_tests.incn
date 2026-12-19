@@ -112,6 +112,33 @@ def test_a_failing_script_test_refuses_and_keeps_each_files_result() -> Result[N
     return Ok(None)
 
 
+def test_a_degraded_gate_keeps_settled_rows_and_releases_unowned_scratch() -> Result[None, str]:
+    """Force the second log open to fail after the first child has finished."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    gate = fixture(temporary.path())?
+    source = """
+from std.environ import get_or
+from std.fs import Path
+
+def test_fixture_blocks_the_next_log() -> Result[None, str]:
+    println("scratch " + get_or("TMPDIR", ""))
+    return Path("evidence/release-script-tests/test_b.log").mkdir(false, false).map_err((error) => error.message())
+"""
+    write(gate.root, "loaf.toml", LEAKING_PROJECT.replace("test_leaking.incn", "test_a.incn"))?
+    write(gate.root, "scripts/test_a.incn", source)?
+    write(gate.root, "scripts/test_b.incn", PASSING)?
+    write(gate.root, "scripts/test_c.incn", PASSING)?
+    write_inventory(gate.root, ["test_a.incn", "test_b.incn", "test_c.incn"])?
+    message = refusal(gate.run())
+    assert "cannot start test_b" in message, message
+    logs = gate.evidence.joinpath(GATE)
+    scratch = line_value(read(logs.joinpath("test_a.log"))?, "scratch ")?
+    assert not Path(scratch).parent().exists(), message
+    assert read(logs.joinpath("results.tsv"))? == "file\tresult\tlog\ntest_a.incn\tPASS\ttest_a.log\n"
+    assert not logs.joinpath("test_c.log").exists()
+    return Ok(None)
+
+
 def test_a_script_that_passes_but_leaves_a_child_refuses_and_drains() -> Result[None, str]:
     """A child left by an otherwise passing test is identified and stopped before the gate returns."""
     temporary = io_result(TemporaryDirectory.try_new())?

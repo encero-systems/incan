@@ -175,11 +175,18 @@ pub model PlannedOutcome:
     pub succeeded: bool
 
 
-model PoolOutcome:
-    """Positions admitted and failed in a single bounded pool."""
+pub model PoolOutcome:
+    """Started positions, their failures, and any refusal that stopped further admission."""
 
-    started: list[int]
-    failed: list[int]
+    pub started: list[int]
+    pub failed: list[int]
+    pub errors: list[str]
+
+    pub def checked(self) -> Result[PoolOutcome, str]:
+        """Keep the original fail-fast result for callers that do not own per-invocation evidence."""
+        if len(self.errors) > 0:
+            return Err("; ".join(self.errors))
+        return Ok(self)
 
 
 model Running:
@@ -228,6 +235,7 @@ model Admission:
 
     active: list[Running]
     started: list[int]
+    failed: list[int]
     errors: list[str]
 
 
@@ -505,7 +513,7 @@ pub def planned_outcome(
     if keep_going:
         pooled_ignored = len(pooled)
     trace = opening_release_trace()?
-    first = run_pool(oven, pooled, jobs, memory, pooled_ignored, admission_order(pooled), trace)?
+    first = run_pool(oven, pooled, jobs, memory, pooled_ignored, admission_order(pooled), trace).checked()?
     mut logs = [pooled[index].log.0 for index in first.started if index >= len(early)]
     mut succeeded = len([index for index in first.failed if index >= len(early)]) == 0
     if succeeded or keep_going:
@@ -517,7 +525,7 @@ pub def planned_outcome(
         mut settled_ignored = 0
         if keep_going:
             settled_ignored = len(settled)
-        second = run_pool(oven, settled, 1, memory, settled_ignored, trace=trace)?
+        second = run_pool(oven, settled, 1, memory, settled_ignored, trace=trace).checked()?
         for index in second.started:
             logs.append(settled[index].log.0)
         succeeded = succeeded and len(second.failed) == 0
@@ -741,7 +749,14 @@ pub def run_all_failures(
     whenever every started invocation has ended, those residents go back before the next one starts, unless one that
     ended since the last give-back `serves_next`.
     """
-    return Ok(run_pool(oven, planned, jobs, memory, ignored_prefix, trace=trace, quiet=quiet)?.failed)
+    return Ok(run_pool(oven, planned, jobs, memory, ignored_prefix, trace=trace, quiet=quiet).checked()?.failed)
+
+
+pub def run_script_pool(
+    oven: str, planned: list[Invocation], jobs: int, memory: int, trace: Option[ReleaseTrace],
+) -> PoolOutcome:
+    """Attempt every script unless scheduler custody requires stopping, returning all admitted positions."""
+    return run_pool(oven, planned, jobs, memory, len(planned), trace=trace)
 
 
 def run_pool(
@@ -753,7 +768,7 @@ def run_pool(
     order: list[int] = [],
     trace: Option[ReleaseTrace] = None,
     quiet: Option[ReleaseResidents] = None,
-) -> Result[PoolOutcome, str]:
+) -> PoolOutcome:
     """
     Keep the positions this run admitted so earlier logs cannot stand in for unscheduled work. `order` is the order
     positions are admitted in. An empty order uses position order. A Loaf's tests wait for its first one to finish.
@@ -765,6 +780,7 @@ def run_pool(
     mut waiting = OvenTestQueue.build([item.loaf for item in planned], admission_order)
     mut active: list[Running] = []
     mut failed: list[int] = []
+    mut errors: list[str] = []
     pool_started = Instant.now()
     guarded_memory = guarded_release_memory(host_memory())
     mut keep_residents = false
@@ -773,9 +789,8 @@ def run_pool(
         settled = settle_active(oven, active, ignored_prefix, trace)
         for position in settled.failed:
             failed.append(position)
-        if len(settled.errors) > 0:
-            return Err("; ".join(settled.errors))
-        if settled.stopped:
+        errors = settled.errors
+        if settled.stopped or len(errors) > 0:
             break
         completed = len(active) != len(settled.running)
         still = set([item.position for item in settled.running])
@@ -787,27 +802,38 @@ def run_pool(
         if let Some(residents) = quiet:
             if len(active) > 0 and len(settled.running) == 0:
                 if not keep_residents:
-                    match trace:
-                        Some(selected) =>
-                            retirement = selected.begin("resident-retirement")?
-                            selected.finish_result(retirement, residents.retire())?
-                        None => residents.retire()?
+                    if let Err(message) = retire_pool_residents(residents, trace):
+                        errors.append(message)
+                        break
                 keep_residents = false
 
         active = settled.running
         if (capacity_changed or completed) and len(active) < jobs:
             ready = waiting.eligible()
             if guarded_memory > 0 and len(ready) > 0 and len(active) == 0:
-                await_release_headroom(guarded_memory)?
+                if let Err(message) = await_release_headroom(guarded_memory):
+                    errors.append(message)
+                    break
             admission = start_waiting(oven, planned, reservations, ready, active, jobs, memory, trace, pool_started)
-            if len(admission.errors) > 0:
-                return Err("; ".join(admission.errors))
             waiting.admit(admission.started)
+            failed += admission.failed
+            errors = admission.errors
+            if len(errors) > 0:
+                break
             active = admission.active
         capacity_changed = false
         if len(active) > 0:
             sleep(Duration.from_millis(20))
-    return Ok(PoolOutcome(started=waiting.admitted(len(planned)), failed=sorted(failed)))
+    return PoolOutcome(started=waiting.admitted(len(planned)), failed=sorted(failed), errors=errors)
+
+
+def retire_pool_residents(residents: ReleaseResidents, trace: Option[ReleaseTrace]) -> Result[None, str]:
+    """Retire an idle pool with its existing trace span."""
+    match trace:
+        Some(selected) =>
+            retirement = selected.begin("resident-retirement")?
+            return selected.finish_result(retirement, residents.retire())
+        None => return residents.retire()
 
 
 def settle_active(
@@ -846,6 +872,8 @@ def poll_active_once(
     for item in active:
         if stopped:
             errors += settle_invocation(oven, item, trace, true, "cancelled", None).errors
+            if item.scratch != "":
+                failed.append(item.position)
             completed = true
             continue
         match item.child.borrow_mut().try_wait():
@@ -854,6 +882,8 @@ def poll_active_once(
                 report_invocation_failure(item, message)
                 errors.append(message)
                 errors += settle_invocation(oven, item, trace, true, "poll-error", None).errors
+                if item.scratch != "":
+                    failed.append(item.position)
                 stopped = true
                 completed = true
             Ok(Some(status)) =>
@@ -867,7 +897,7 @@ def poll_active_once(
                 errors += ended.errors
                 if succeeded and not ended.leaked and len(ended.errors) == 0:
                     errors += give_back_execution(item.execution)
-                if not succeeded or ended.leaked:
+                if not succeeded or ended.leaked or (item.scratch != "" and len(ended.errors) > 0):
                     failed.append(item.position)
                     if item.position >= ignored_prefix:
                         stopped = true
@@ -911,6 +941,7 @@ def poll_active_once(
                     )
     if stopped or len(errors) > 0:
         errors += stop_owned_children(oven, running, trace)
+        failed += [item.position for item in running if item.scratch != ""]
         running = []
         stopped = true
     return ActiveSettlement(running=running, failed=failed, stopped=stopped, errors=errors, completed=completed)
@@ -983,11 +1014,13 @@ def start_waiting(
                 )
                 if len(errors) > 0:
                     break
+    mut failed: list[int] = []
     if len(errors) > 0:
         write_stderr("\n".join(errors) + "\n")
         errors += stop_owned_children(oven, running, trace)
+        failed = [item.position for item in running if item.scratch != ""]
         running = []
-    return Admission(active=running, started=started, errors=errors)
+    return Admission(active=running, started=started, failed=failed, errors=errors)
 
 
 pub def custody_due(probed_ms: Option[int], elapsed_ms: int) -> bool:
