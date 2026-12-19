@@ -19,6 +19,8 @@ use super::{ExecutableScopeRecords, validate_scope_slots};
 
 mod typed;
 use typed::{TypedRoster, encode_defaults, encode_roster};
+mod positioned;
+pub use positioned::PositionedDeclarations;
 
 const SCOPE_DIRECTORY_VERSION: u32 = 1;
 const LAYOUT_BINDINGS_VERSION: u32 = 2;
@@ -449,7 +451,8 @@ impl NamespaceDefaultRows {
 pub struct NamespacePlanRoster {
     view: MappedView,
     source: String,
-    typed: Option<Arc<TypedRoster>>,
+    typed: bool,
+    typed_rows: OnceLock<Result<Arc<TypedRoster>, NamespacePlanningError>>,
     directory: OnceLock<Result<RosterDirectory, NamespacePlanningError>>,
 }
 
@@ -464,19 +467,26 @@ struct RosterDirectory {
 impl NamespacePlanRoster {
     /// Select the typed model or the exact legacy format while leaving declarations and defaults unopened.
     pub fn open(view: MappedView, source: &str) -> Result<Self, NamespacePlanningError> {
-        let typed = TypedRoster::is_typed(view.0.as_bytes())
-            .then(|| {
-                TypedRoster::open(&view)
-                    .map(Arc::new)
-                    .map_err(NamespacePlanningError::Admission)
-            })
-            .transpose()?;
+        let typed = TypedRoster::is_typed(view.0.as_bytes());
         Ok(Self {
             view,
             source: source.to_owned(),
             typed,
+            typed_rows: OnceLock::new(),
             directory: OnceLock::new(),
         })
+    }
+
+    /// Admit the default directory only for a consumer using the complete typed roster or selecting a default.
+    fn typed_rows(&self) -> Result<&Arc<TypedRoster>, NamespacePlanningError> {
+        self.typed_rows
+            .get_or_init(|| {
+                TypedRoster::open(&self.view)
+                    .map(Arc::new)
+                    .map_err(NamespacePlanningError::Admission)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// Lend the mapped bytes for a selected legacy default extent.
@@ -487,12 +497,12 @@ impl NamespacePlanRoster {
     /// Lend the scope directory, remembering the authenticated source it was validated against.
     fn directory(&self) -> Result<&RosterDirectory, NamespacePlanningError> {
         self.directory
-            .get_or_init(|| match &self.typed {
-                Some(typed) => Ok(RosterDirectory {
-                    scopes: typed.scope_directory(&self.source)?,
+            .get_or_init(|| match self.typed {
+                true => Ok(RosterDirectory {
+                    scopes: self.typed_rows()?.scope_directory(&self.source)?,
                     legacy_module: None,
                 }),
-                None => {
+                false => {
                     let bytes = self.bytes();
                     let (version, roster, defaults) = plan_roster_payload(bytes)?;
                     let (scopes, module) = legacy_directory(roster, &self.source)?;
@@ -514,11 +524,10 @@ impl NamespacePlanRoster {
 
     /// Open the default directory without reading any individual computation.
     pub fn defaults(&self) -> Result<NamespaceDefaultRows, NamespacePlanningError> {
-        match &self.typed {
-            Some(typed) => {
-                NamespaceDefaultRows::open_typed(Arc::clone(typed)).map_err(NamespacePlanningError::Projection)
-            }
-            None => NamespaceDefaultRows::open_legacy(self.bytes()).map_err(NamespacePlanningError::Projection),
+        if self.typed {
+            NamespaceDefaultRows::open_typed(Arc::clone(self.typed_rows()?)).map_err(NamespacePlanningError::Projection)
+        } else {
+            NamespaceDefaultRows::open_legacy(self.bytes()).map_err(NamespacePlanningError::Projection)
         }
     }
 
@@ -536,16 +545,56 @@ impl NamespacePlanRoster {
                 .ok_or_else(|| NamespacePlanningError::Admission("legacy planning module exceeds its roster".into()))?;
             (*version, decode_module(module)?)
         } else {
-            let typed = self
-                .typed
-                .as_ref()
-                .ok_or_else(|| NamespacePlanningError::Admission("missing typed planning roster".into()))?;
             (
                 TYPED_ROSTER_VERSION,
-                typed.module().map_err(NamespacePlanningError::Projection)?,
+                self.typed_rows()?
+                    .module()
+                    .map_err(NamespacePlanningError::Projection)?,
             )
         };
         restore_roster(module, version, &directory.scopes, demand, resolve)
+    }
+
+    /// Share the roster's immutable backing with a request's positioned declaration selection.
+    pub fn positioned(
+        &self,
+        index: internal_models_native::namespace_layout_records::DeclarationIndex,
+    ) -> Result<PositionedDeclarations, NamespacePlanningError> {
+        if !self.typed {
+            return Err(NamespacePlanningError::Version(
+                "indexed planning companion has no typed roster".into(),
+            ));
+        }
+        PositionedDeclarations::open(&self.view, &self.source, index)
+    }
+
+    /// Finish native placement by moving retained rows into their original positions.
+    pub fn finish_positioned(
+        &self,
+        rows: PositionedDeclarations,
+        demand: NamespaceDeclarationUse<'_>,
+        resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, NamespacePlanningError>,
+    ) -> Result<BodyIrModule, NamespacePlanningError> {
+        if rows.is_unopened() {
+            return self.declarations(demand, resolve);
+        }
+        let directory = self
+            .directory
+            .get_or_init(|| {
+                Ok(RosterDirectory {
+                    scopes: rows.scope_directory().map_err(NamespacePlanningError::Projection)?,
+                    legacy_module: None,
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        restore_roster(
+            rows.finish().map_err(NamespacePlanningError::Projection)?,
+            TYPED_ROSTER_VERSION,
+            &directory.scopes,
+            demand,
+            resolve,
+        )
     }
 }
 

@@ -5,9 +5,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use incan_frontend::body_ir::retained_dependency_call_targets;
-use incan_frontend::checker_records::{NamespaceDeclarationUse, NamespacePlanningError, NamespacePlanningSource};
+use incan_frontend::checker_records::{
+    NamespaceDeclarationUse, NamespacePlanningError, NamespacePlanningSource, NamespaceReceiverDemand,
+    NamespaceReceiverRow,
+};
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
-use incan_frontend::typechecker::executable_frames::{NamespaceDefaultRows, NamespacePlanRoster};
+use incan_frontend::typechecker::executable_frames::{
+    NamespaceDefaultRows, NamespacePlanRoster, PositionedDeclarations,
+};
 use incan_lowering::{PlanFrameSource, RecordedLayouts, namespace_plan_frames};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::semantic_digest::{DigestError, enum_layout_witness, model_layout_witness};
@@ -46,6 +51,13 @@ pub(super) struct SelectedPlanning {
     preparation: OnceLock<Result<NamespacePreparationRecord, NamespacePlanningError>>,
     roster: OnceLock<Result<NamespacePlanRoster, NamespacePlanningError>>,
     defaults: OnceLock<Result<NamespaceDefaultRows, String>>,
+    receiver_rows: Mutex<Option<ReceiverRows>>,
+}
+
+/// Declaration rows decoded by this request, or its single admitted projection from a legacy companion.
+enum ReceiverRows {
+    Positioned(Box<PositionedDeclarations>),
+    Legacy(Arc<NamespaceReceiverRow>),
 }
 
 impl std::fmt::Debug for SelectedPlanning {
@@ -77,6 +89,7 @@ impl SelectedPlanning {
             preparation: OnceLock::new(),
             roster: OnceLock::new(),
             defaults: OnceLock::new(),
+            receiver_rows: Mutex::new(None),
         }
     }
 
@@ -110,7 +123,11 @@ impl SelectedPlanning {
     }
 
     /// Decode the compact roster, with graph binding reads attributed to each exact consumer.
-    fn plan_roster(&self, demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, NamespacePlanningError> {
+    fn plan_roster(
+        &self,
+        demand: NamespaceDeclarationUse<'_>,
+        retained: Option<ReceiverRows>,
+    ) -> Result<BodyIrModule, NamespacePlanningError> {
         let roster = self.roster()?;
         let source = &self.reference.key.identity;
         let reason = match demand {
@@ -122,13 +139,27 @@ impl SelectedPlanning {
             module = source.as_str(), revision = self.reference.value_digest.as_str(), reason, bytes = roster.bytes().len(),
         )
         .entered();
-        roster.declarations(demand, |digest, reason, owner| {
+        let resolve = |digest: &str, reason: &str, owner: &str| {
             tracing::trace_span!(
                 target: "incan::invocation", "incan_rustc_driver::demand_declaration_bindings",
                 module = source.as_str(), reason, owner,
             )
             .in_scope(|| self.scopes.resolve(source, digest, reason))
-        })
+        };
+        match retained {
+            Some(ReceiverRows::Positioned(rows)) => roster.finish_positioned(*rows, demand, resolve),
+            Some(ReceiverRows::Legacy(row)) => {
+                match Arc::try_unwrap(row)
+                    .map_err(|_| NamespacePlanningError::Projection("receiver roster is still borrowed".into()))?
+                {
+                    NamespaceReceiverRow::Legacy(module) => Ok(module),
+                    _ => Err(NamespacePlanningError::Projection(
+                        "expected the legacy receiver roster".into(),
+                    )),
+                }
+            }
+            None => roster.declarations(demand, resolve),
+        }
     }
 
     /// Borrow the companion's admitted backing for a consumer that needs one of its fields.
@@ -224,7 +255,44 @@ impl NamespacePlanningSource for SelectedPlanning {
 
     /// Inventory positioned native frames and join the full scopes selected by the checked consumer.
     fn read_declarations(&self, demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, NamespacePlanningError> {
-        self.plan_roster(demand)
+        let retained = self
+            .receiver_rows
+            .lock()
+            .map_err(|_| NamespacePlanningError::Admission("receiver declaration selection lock is poisoned".into()))?
+            .take();
+        self.plan_roster(demand, retained)
+    }
+
+    /// Resolve receiver demands against the request's one admitted declaration selection.
+    fn read_receiver_declaration(
+        &self,
+        demand: NamespaceReceiverDemand<'_>,
+    ) -> Result<Option<Arc<NamespaceReceiverRow>>, NamespacePlanningError> {
+        let mut rows = self
+            .receiver_rows
+            .lock()
+            .map_err(|_| NamespacePlanningError::Admission("receiver declaration selection lock is poisoned".into()))?;
+        if rows.is_none() {
+            *rows = Some(
+                match self
+                    .read()?
+                    .declaration_index()
+                    .map_err(NamespacePlanningError::Projection)?
+                {
+                    Some(index) => ReceiverRows::Positioned(Box::new(self.roster()?.positioned(index)?)),
+                    None => ReceiverRows::Legacy(Arc::new(NamespaceReceiverRow::Legacy(
+                        self.plan_roster(NamespaceDeclarationUse::ReceiverInheritance, None)?,
+                    ))),
+                },
+            );
+        }
+        match rows
+            .as_mut()
+            .ok_or_else(|| NamespacePlanningError::Admission("receiver declaration selection is absent".into()))?
+        {
+            ReceiverRows::Positioned(rows) => rows.read(demand).map_err(NamespacePlanningError::Projection),
+            ReceiverRows::Legacy(module) => Ok(Some(Arc::clone(module))),
+        }
     }
 
     /// Borrow the call and construction facts from the same verified companion.

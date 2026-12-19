@@ -17,8 +17,8 @@ pub mod nominal_planning;
 mod planning_roster;
 
 pub use planning_roster::{
-    NamespaceDefaultRows, NamespacePlanRoster, encode_namespace_plan_roster, has_deferred_declaration,
-    open_namespace_plan_roster,
+    NamespaceDefaultRows, NamespacePlanRoster, PositionedDeclarations, encode_namespace_plan_roster,
+    has_deferred_declaration, open_namespace_plan_roster,
 };
 
 static OWNER_WIRE: LazyLock<Result<PreparedWireReader, String>> =
@@ -717,6 +717,7 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
             "native preparation opened full nominal bindings of {owner}: {reason}"
         )))
     })?;
+    verify_positioned_planning(source, &planning, &native)?;
     verify_indexed_embedded_scopes(source, bytes, packed.slots.len(), &native, &restored)?;
     use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness};
     for (live, planned) in restored.nominal_declarations.iter().zip(&native.nominal_declarations) {
@@ -760,6 +761,58 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
         assert!(declaration.scopes.is_empty());
         assert_eq!(declaration.params, executable.params);
     }
+    Ok(())
+}
+
+/// One selected signature is read once before native preparation fills the remaining positions.
+#[cfg(test)]
+fn verify_positioned_planning(source: &str, planning: &[u8], native: &BodyIrModule) -> Result<(), String> {
+    use crate::checker_records::{
+        NamespaceDeclarationUse, NamespacePlanningError, NamespaceReceiverDemand, NamespaceReceiverRow,
+    };
+    use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
+    use internal_models_native::namespace_layout_records::DeclarationIndex;
+
+    let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        module: source.into(),
+        interface: vec![1],
+        body_ir: planning.to_vec(),
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+        stored_callable_evidence: Vec::new(),
+    })
+    .map_err(|why| format!("{why:?}"))?;
+    let view = decode_owned_namespace_view(&record).map_err(|why| format!("{why:?}"))?;
+    let roster = NamespacePlanRoster::open(view.body_ir, source)?;
+    let (position, target) = native
+        .bodies
+        .iter()
+        .enumerate()
+        .find_map(|(index, body)| body.canonical.as_ref().map(|identity| (index, identity)))
+        .ok_or("missing selected callable test declaration")?;
+    assert!(native.bodies.len() > 1);
+    let mut selected = roster.positioned(DeclarationIndex {
+        bodies: vec![(target.clone(), position)],
+        ..DeclarationIndex::default()
+    })?;
+    let demand = NamespaceReceiverDemand::Parameter(target, 0);
+    let first = selected.read(demand)?.ok_or("missing positioned declaration")?;
+    let again = selected.read(demand)?.ok_or("missing reopened declaration")?;
+    assert!(Arc::ptr_eq(&first, &again));
+    let NamespaceReceiverRow::Body(body) = first.as_ref() else {
+        return Err("position selected a row outside the body directory".into());
+    };
+    assert_eq!(body, &native.bodies[position]);
+    drop((first, again));
+    let prepared = roster.finish_positioned(
+        selected,
+        NamespaceDeclarationUse::NativePreparation(&Default::default()),
+        |_, _, _| Err(NamespacePlanningError::MissingScope),
+    )?;
+    assert_eq!(&prepared, native);
     Ok(())
 }
 

@@ -90,7 +90,7 @@ model_with_omissions! { Body {
     is_async: 0x4e13cb86ec33,
 } default [nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes] }
 
-model_with_omissions! { BodyIrModule {
+module_projection! { BodyIrModule {
     decorated_bindings: 0x68a753a71d25,
     entrypoint_effects: 0x515c29b485ab,
     string_conversion_contract: 0x50568e7e9b8d,

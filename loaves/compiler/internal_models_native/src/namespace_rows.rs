@@ -591,6 +591,7 @@ pub struct IndexedCheckedList {
     count: usize,
     field: Box<dyn Fn(bool, &[u8]) -> Result<NamespaceAtom, String> + Send + Sync>,
     item: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
+    sibling: Box<dyn Fn(&[u8]) -> Result<IndexedCheckedItems, String> + Send + Sync>,
 }
 
 impl IndexedCheckedList {
@@ -636,12 +637,24 @@ impl IndexedCheckedList {
                 .map_err(indexed_row_error)?,
         );
         let fields = Arc::clone(&rows);
+        let items = Arc::clone(&rows);
         Ok(Self {
             count: rows.len(),
             field: Box::new(move |nested, name| {
                 restore_indexed_cell(fields.read_field(nested, name, bytes, elements, depth))
             }),
-            item: Box::new(move |position| restore_indexed_cell(rows.read_item(position, bytes, elements, depth))),
+            item: Box::new(move |position| restore_indexed_cell(items.read_item(position, bytes, elements, depth))),
+            sibling: Box::new(move |name| {
+                let index = rows
+                    .index_sibling(name, bytes, elements, depth)
+                    .map_err(indexed_row_error)?;
+                Ok(IndexedCheckedItems {
+                    count: index.len(),
+                    item: Box::new(move |position| {
+                        restore_indexed_cell(index.read_item(position, bytes, elements, depth))
+                    }),
+                })
+            }),
         })
     }
 
@@ -661,6 +674,34 @@ impl IndexedCheckedList {
     }
 
     /// Restore one list element through its indexed range.
+    pub fn item(&self, position: usize) -> Result<NamespaceAtom, String> {
+        (self.item)(position)
+    }
+
+    /// Open an independently indexed list from the record that owns this list.
+    pub fn sibling(&self, field: &[u8]) -> Result<IndexedCheckedItems, String> {
+        (self.sibling)(field)
+    }
+}
+
+/// Item ranges for a sibling list in the same authenticated checked projection.
+pub struct IndexedCheckedItems {
+    count: usize,
+    item: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
+}
+
+impl IndexedCheckedItems {
+    /// Number of independently selectable items in the sibling list.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Whether this directory has any addressed items.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Restore the selected sibling item under the existing checked projection's limits.
     pub fn item(&self, position: usize) -> Result<NamespaceAtom, String> {
         (self.item)(position)
     }

@@ -82,6 +82,28 @@ macro_rules! model_with_omissions {
     };
 }
 
+/// Keep the selective module reader on the same field identities as the complete projection.
+macro_rules! module_projection {
+    (BodyIrModule { $($field:ident : $id:literal),* $(,)? } default [$($omitted:ident),+]) => {
+        model_with_omissions! { BodyIrModule { $($field : $id),* } default [$($omitted),+] }
+
+        /// Read the module shell without the three declaration lists supplied by indexed row selection.
+        pub(super) fn restore_module_shell(
+            mut read: impl FnMut(&[u8]) -> Result<Cell, String>,
+        ) -> Result<BodyIrModule, String> {
+            let fields: [(&str, u64); 16] = [$( (stringify!($field), $id), )*];
+            let cells = fields.into_iter().map(|(name, identity)| {
+                let cell = match name {
+                    "bodies" | "nominal_declarations" | "loaf_callables" => Cell::List(Vec::new()),
+                    _ => read(&identity.to_be_bytes()[2..])?,
+                };
+                Ok((identity, cell))
+            }).collect::<Result<_, String>>()?;
+            BodyIrModule::restore(Cell::Record(cells))
+        }
+    };
+}
+
 /// Implement [`Project`] for a one-field tuple wrapper as a record of that field under one member identity, keeping
 /// the wrapper distinct from its field's own storage type.
 ///

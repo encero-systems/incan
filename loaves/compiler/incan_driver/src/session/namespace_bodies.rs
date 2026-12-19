@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use incan_frontend::checker_records::{
     GraphBodyRecords, NamespaceDeclarationUse, NamespacePlanningError, NamespacePlanningSource,
+    NamespaceReceiverDemand, NamespaceReceiverRow,
 };
 use incan_frontend::parsed_module::ParsedModule;
 use incan_semantics_core::CanonicalSymbolId;
@@ -13,6 +14,7 @@ use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::executable_representation::visit_executable_namespace_scopes;
 
 use crate::diagnostics::CliDiagnosticFailure;
+use crate::typecheck::receiver_inheritance::ReceiverDeclaration;
 
 /// One selected namespace. Owning a selected address does not open its executable payload.
 #[derive(Clone, Debug)]
@@ -24,7 +26,6 @@ pub(super) enum NamespaceBody {
         source: String,
         targets: Option<Arc<dyn NamespacePlanningSource>>,
         loaded: Arc<OnceLock<Result<Arc<BodyIrModule>, CliDiagnosticFailure>>>,
-        declarations: Arc<OnceLock<Result<BodyIrModule, CliDiagnosticFailure>>>,
     },
 }
 
@@ -35,7 +36,6 @@ impl NamespaceBody {
             source,
             targets,
             loaded: Arc::default(),
-            declarations: Arc::default(),
         }
     }
 
@@ -70,21 +70,21 @@ impl NamespaceBody {
     }
 
     /// Lend the declaration projection when the reader is supplied by the selected planning companion.
-    fn declarations(&self) -> Result<Option<&BodyIrModule>, CliDiagnosticFailure> {
+    fn receiver_declaration(
+        &self,
+        demand: NamespaceReceiverDemand<'_>,
+    ) -> Result<Option<Arc<NamespaceReceiverRow>>, CliDiagnosticFailure> {
         let Self::Selected {
             source,
             targets: Some(planning),
-            declarations,
             ..
         } = self
         else {
             return Ok(None);
         };
-        declarations
-            .get_or_init(|| read_declarations(planning.as_ref(), source, NamespaceDeclarationUse::ReceiverInheritance))
-            .as_ref()
-            .map(Some)
-            .map_err(Clone::clone)
+        planning
+            .read_receiver_declaration(demand)
+            .map_err(|why| preparation_refusal(source, &why))
     }
 
     /// Transfer the authored declarations and keep an unopened exact executable handle for the native planner.
@@ -96,7 +96,6 @@ impl NamespaceBody {
         let Self::Selected {
             source,
             targets: Some(planning),
-            declarations,
             ..
         } = self
         else {
@@ -105,17 +104,11 @@ impl NamespaceBody {
         let call_targets = planning
             .read_targets()
             .map_err(|why| preparation_refusal(&source, &why))?;
-        let read = || {
-            read_declarations(
-                planning.as_ref(),
-                &source,
-                NamespaceDeclarationUse::NativePreparation(selected),
-            )
-        };
-        let mut body = match Arc::try_unwrap(declarations) {
-            Ok(declarations) => declarations.into_inner().unwrap_or_else(read),
-            Err(declarations) => declarations.get_or_init(read).clone(),
-        }?;
+        let mut body = read_declarations(
+            planning.as_ref(),
+            &source,
+            NamespaceDeclarationUse::NativePreparation(selected),
+        )?;
         let mut scope_count = 0;
         visit_executable_namespace_scopes(&mut body, |_| scope_count += 1);
         Ok(RetainedNamespace {
@@ -210,13 +203,22 @@ impl NamespaceBodies {
     }
 
     /// Lend declarations to inheritance checks without opening independently selected executable statements.
-    pub(super) fn declarations(&self, path: &Path) -> Result<Option<&BodyIrModule>, CliDiagnosticFailure> {
+    pub(super) fn declarations(
+        &self,
+        path: &Path,
+        demand: NamespaceReceiverDemand<'_>,
+    ) -> Result<Option<ReceiverDeclaration<'_>>, CliDiagnosticFailure> {
         let Some(namespace) = self.entries.get(path) else {
             return Ok(None);
         };
-        match namespace.declarations()? {
-            Some(declarations) => Ok(Some(declarations)),
-            None => namespace.open(&self.records).map(Arc::as_ref).map(Some),
+        if matches!(namespace, NamespaceBody::Selected { targets: Some(_), .. }) {
+            namespace
+                .receiver_declaration(demand)
+                .map(|row| row.map(ReceiverDeclaration::Restored))
+        } else {
+            namespace
+                .open(&self.records)
+                .map(|body| Some(ReceiverDeclaration::Resident(body)))
         }
     }
 
@@ -268,7 +270,8 @@ mod tests {
     use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
     use incan_frontend::checker_records::{
         GraphBodyRecord, GraphBodyRecordSource, GraphNamespaceRecord, NamespaceDeclarationUse, NamespacePlanningError,
-        NamespacePlanningSource, NamespacePreparationRecord, RecordAdapterFault,
+        NamespacePlanningSource, NamespacePreparationRecord, NamespaceReceiverDemand, NamespaceReceiverRow,
+        RecordAdapterFault,
     };
     use incan_frontend::typechecker::TypeChecker;
     use incan_frontend::typechecker::executable_frames::{
@@ -308,6 +311,14 @@ mod tests {
                     "the scalar fixture has no external nominal scope".into(),
                 ))
             })
+        }
+
+        /// The fixture checks native preparation and has no receiver selector to answer.
+        fn read_receiver_declaration(
+            &self,
+            _: NamespaceReceiverDemand<'_>,
+        ) -> Result<Option<Arc<NamespaceReceiverRow>>, NamespacePlanningError> {
+            Ok(None)
         }
 
         /// The fixture's empty namespace has no checked requirements.
@@ -383,11 +394,6 @@ mod tests {
             ..DeclarationReader::default()
         });
         let namespace = NamespaceBody::selected("main.incn".into(), Some(declarations.clone()));
-        let module = namespace
-            .declarations()
-            .map_err(|error| error.render_human())?
-            .ok_or("namespace declarations are absent")?;
-        assert_eq!(module.module_id.path(), "main");
         let mut prepared = namespace
             .into_planning(&records, &HashSet::new())
             .map_err(|error| error.render_human())?;
@@ -397,6 +403,7 @@ mod tests {
         assert_eq!(executable.source(), "main.incn");
         let body = Arc::get_mut(&mut prepared.body).ok_or("planning did not transfer sole custody of the roster")?;
         assert!(body.enum_declarations.pop().is_some());
+        assert_eq!(body.module_id.path(), "main");
         assert!(body.static_declarations.pop().is_some());
         // The layout and the computed initializer each own a scope alongside the function.
         assert_eq!(scopes.slots.len(), 3);

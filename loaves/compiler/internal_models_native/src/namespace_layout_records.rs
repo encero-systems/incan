@@ -8,16 +8,17 @@ use incan_semantics_core::{
 };
 
 use crate::checker_field_grammar::full_digest;
-use crate::crumb_rows::{ModelField, model_description, required_value};
+use crate::crumb_rows::{ModelField, admit_rows_view, model_description, required_value};
 use crate::graph_crumb_fields::{
-    GraphRowInput, MAX_GRAPH_RECORD_BYTES, admit_graph_input, encode_graph_row, graph_read_budget, integer, number,
-    text_value,
+    MAX_GRAPH_RECORD_BYTES, encode_graph_row, graph_read_budget, integer, number, text_value,
 };
 use internal_models_bindings::{
-    Description, MappedView, RowSet, Value, binary_field_at, binary_message, read_field_at, row_field_count, row_key,
+    Description, DescriptionMode, MappedView, RowSet, Value, binary_field_at, binary_message, read_field_at, row_count,
+    row_descriptions, row_field_count, row_key,
 };
 
-const ROW: &[u8] = b"nslay5\x00";
+const LEGACY_ROW: &[u8] = b"nslay5\x00";
+const ROW: &[u8] = b"nslay6\x00";
 
 /// Refusals while admitting the exact namespace planning companion.
 #[derive(Debug, Clone)]
@@ -50,10 +51,23 @@ pub struct NamespaceLayoutRecord {
 pub struct NamespacePlanningProjection {
     /// The namespace's declaration tables and callable signatures, with exact scope references.
     pub declarations: Vec<u8>,
+    /// Canonical declaration selectors and their original positions in the checked projection.
+    pub declaration_index: DeclarationIndex,
     /// Call and construction facts used independently of the declaration tables.
     pub preparation: NamespacePreparationRecord,
     /// Ordered frame facts shared with the resolved binding projection and encoded by the layout publisher.
     pub nominal_frames: Vec<crate::namespace_nominal_records::NominalFrameFacts>,
+}
+
+/// Exact positions in the three declaration lists consulted by inherited receivers.
+#[derive(Debug, Default)]
+pub struct DeclarationIndex {
+    /// Class declarations carrying inherited method edges.
+    pub extensions: Vec<(CanonicalSymbolId, usize)>,
+    /// Authored bodies indexed by complete canonical identity.
+    pub bodies: Vec<(CanonicalSymbolId, usize)>,
+    /// Declaration-only callables indexed by complete canonical identity.
+    pub callables: Vec<(CanonicalSymbolId, usize)>,
 }
 
 /// Checked facts consumed while assembling a program, before it demands an executable body.
@@ -120,28 +134,33 @@ pub struct LayoutWitness {
 }
 
 /// Describe the durable Crumb planning companion, without imposing a schema on executable Body IR.
-fn description() -> Description {
-    model_description(
-        ROW,
-        "incan.compiler.namespace-layouts/5",
-        &[
-            ModelField::new(b"calls_", "call_targets", "list<string>"),
-            ModelField::new(b"decls_", "declarations", "binary"),
-            ModelField::new(
-                b"frames",
-                "frames",
-                "list<tuple<string,string,string,i64,i64,list<tuple<i64,i64>>>>",
-            ),
-            ModelField::new(b"layout", "layouts", "list<tuple<string,string,string,string>>"),
-            ModelField::new(b"ns____", "namespace", "string"),
-            ModelField::new(
-                b"prep__",
-                "preparation",
-                "tuple<list<tuple<string,boolean,i64,i64>>,list<string>,list<tuple<string,string,i64,i64,i64>>>",
-            ),
-            ModelField::new(b"types_", "nominal_frames", "binary"),
-        ],
-    )
+fn description(indexed: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"calls_", "call_targets", "list<string>"),
+        ModelField::new(b"decls_", "declarations", "binary"),
+        ModelField::new(
+            b"frames",
+            "frames",
+            "list<tuple<string,string,string,i64,i64,list<tuple<i64,i64>>>>",
+        ),
+        ModelField::new(b"layout", "layouts", "list<tuple<string,string,string,string>>"),
+        ModelField::new(b"ns____", "namespace", "string"),
+        ModelField::new(
+            b"prep__",
+            "preparation",
+            "tuple<list<tuple<string,boolean,i64,i64>>,list<string>,list<tuple<string,string,i64,i64,i64>>>",
+        ),
+        ModelField::new(b"types_", "nominal_frames", "binary"),
+    ];
+    if indexed {
+        fields.push(ModelField::new(
+            b"declix",
+            "declaration_positions",
+            "tuple<list<tuple<string,i64>>,list<tuple<string,i64>>,list<tuple<string,i64>>>",
+        ));
+        return model_description(ROW, "incan.compiler.namespace-layouts/6", &fields);
+    }
+    model_description(LEGACY_ROW, "incan.compiler.namespace-layouts/5", &fields)
 }
 
 /// A layout companion can stand beside one exact namespace and name each admitted declaration once.
@@ -211,7 +230,7 @@ pub fn encode_namespace_layouts(
         .collect();
     encode_graph_row(
         ROW,
-        &description(),
+        &description(true),
         vec![
             required_value(
                 b"calls_",
@@ -223,6 +242,7 @@ pub fn encode_namespace_layouts(
                 ),
             ),
             required_value(b"decls_", Value::Binary(projection.declarations)),
+            required_value(b"declix", encode_declaration_index(projection.declaration_index)?),
             required_value(b"frames", Value::List(frames.iter().map(encode_frame).collect())),
             required_value(b"layout", Value::List(layouts)),
             required_value(b"ns____", Value::Text(namespace)),
@@ -230,6 +250,60 @@ pub fn encode_namespace_layouts(
             required_value(b"types_", Value::Binary(nominal_frames)),
         ],
     )
+}
+
+/// Persist only the canonical keys and the original row positions of receiver-relevant declarations.
+fn encode_declaration_index(index: DeclarationIndex) -> Result<Value, String> {
+    [index.extensions, index.bodies, index.callables]
+        .into_iter()
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(identity, position)| {
+                    Ok(Value::Tuple(vec![
+                        Value::Text(encode_checked_declaration_identity(&identity)),
+                        integer(i64::try_from(position).map_err(|error| error.to_string())?),
+                    ]))
+                })
+                .collect::<Result<_, String>>()
+                .map(Value::List)
+        })
+        .collect::<Result<_, String>>()
+        .map(Value::Tuple)
+}
+
+/// Restore the position directory without reading any checked declaration payload.
+fn decode_declaration_index(value: Value) -> Result<DeclarationIndex, String> {
+    let Value::Tuple(fields) = value else {
+        return Err("invalid namespace declaration directory".into());
+    };
+    let [extensions, bodies, callables]: [_; 3] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace declaration directory")?;
+    let decode = |rows| {
+        let Value::List(rows) = rows else {
+            return Err("invalid namespace declaration index".into());
+        };
+        rows.into_iter()
+            .map(|row| {
+                let Value::Tuple(fields) = row else {
+                    return Err("invalid namespace declaration position".into());
+                };
+                let [target, position]: [_; 2] = fields
+                    .try_into()
+                    .map_err(|_| "invalid namespace declaration position")?;
+                let target = decode_checked_declaration_identity(&text_value(target)?)
+                    .map_err(|error| error.to_string())?
+                    .ok_or("namespace declaration position has no canonical identity")?;
+                let position = usize::try_from(number(&position)?).map_err(|error| error.to_string())?;
+                Ok((target, position))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    };
+    Ok(DeclarationIndex {
+        extensions: decode(extensions)?,
+        bodies: decode(bodies)?,
+        callables: decode(callables)?,
+    })
 }
 
 /// Write the call positions and Rust construction paths used by preparation.
@@ -411,14 +485,22 @@ impl NamespaceLayoutRecord {
     /// Validate one bounded companion against the executable digest selected by the same graph snapshot.
     pub fn open(view: &MappedView, expected_namespace: &str) -> Result<Self, NamespaceLayoutAdmissionError> {
         use NamespaceLayoutAdmissionError::{Admission, Owner};
-        let rows = admit_graph_input(
-            GraphRowInput::Mapped(view),
-            &description(),
-            &mut graph_read_budget().map_err(Admission)?,
+        let mut budget = graph_read_budget().map_err(Admission)?;
+        let rows = admit_rows_view(
+            view,
+            &vec![description(true), description(false)],
             MAX_GRAPH_RECORD_BYTES,
+            &mut budget,
         )
         .map_err(Admission)?;
-        if row_key(&rows, 0) != ROW || row_field_count(&rows, 0) != 7 {
+        let dictionary = row_descriptions(&rows, &mut budget).map_err(|error| Admission(binary_message(&error)))?;
+        if row_count(&rows) != 1
+            || !matches!(dictionary.as_slice(), [entry] if entry.mode == DescriptionMode::Reference)
+            || !matches!(
+                (row_key(&rows, 0).as_slice(), row_field_count(&rows, 0)),
+                (ROW, 8) | (LEGACY_ROW, 7)
+            )
+        {
             return Err(Admission("invalid checked namespace layout fields".into()));
         }
         let record = Self { rows };
@@ -442,6 +524,14 @@ impl NamespaceLayoutRecord {
     /// Lend the declaration projection without reconstructing the companion's other fields.
     pub fn declarations(&self) -> Result<MappedView, String> {
         self.binary(b"decls_")
+    }
+
+    /// Read the position directory from current companions. Older companions have no directory.
+    pub fn declaration_index(&self) -> Result<Option<DeclarationIndex>, String> {
+        if row_key(&self.rows, 0) == LEGACY_ROW {
+            return Ok(None);
+        }
+        decode_declaration_index(self.field(b"declix")?).map(Some)
     }
 
     /// Lend the nominal frame inputs without requiring the positioned Plan key roster.

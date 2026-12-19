@@ -16,11 +16,11 @@ use crate::diagnostics::CliDiagnosticFailure;
 use crate::error::{CliError, CliResult};
 use crate::modules::SourceModuleImports;
 pub use crate::typecheck::receiver_inheritance::ReceiverSelection;
-use crate::typecheck::receiver_inheritance::{SourceReceivers, has_extension};
+use crate::typecheck::receiver_inheritance::{ReceiverDeclaration, SourceReceivers, has_extension};
 use crate::typecheck::{TypecheckedModules, typecheck_modules};
 use crate::unit::UnitDescription;
 use incan_frontend::ast::{Program, Span};
-use incan_frontend::checker_records::{GraphBodyRecords, GraphNamespaceRecord};
+use incan_frontend::checker_records::{GraphBodyRecords, GraphNamespaceRecord, NamespaceReceiverDemand};
 use incan_frontend::contract_metadata::{
     CanonicalModelBundle, materialize_contract_models, read_project_model_bundles,
 };
@@ -186,7 +186,7 @@ impl CompilationAnalysis {
         ReceiverSelection::collect(
             modules,
             &self.source_receivers,
-            |index| self.namespace_bodies.declarations(&modules[index].file_path),
+            |index, demand| self.namespace_bodies.declarations(&modules[index].file_path, demand),
             package,
         )
     }
@@ -204,7 +204,7 @@ impl CompilationAnalysis {
         selection.validate(
             modules,
             &source_receivers,
-            |index| self.namespace_bodies.declarations(&modules[index].file_path),
+            |index, demand| self.namespace_bodies.declarations(&modules[index].file_path, demand),
             |index| {
                 let source = &modules[index].file_path;
                 let Some(planning) = self.namespace_planning(source) else {
@@ -648,23 +648,25 @@ impl CompilationSession {
         let retained = (0..modules.len())
             .map(|_| std::cell::OnceCell::new())
             .collect::<Vec<_>>();
-        let namespace = |index: usize| {
+        let namespace = |index: usize, demand: NamespaceReceiverDemand<'_>| {
             if let Some(header) = &checked.header_admitted[index] {
+                if let Some(planning) = &header.planning {
+                    return planning
+                        .read_receiver_declaration(demand)
+                        .map(|row| row.map(ReceiverDeclaration::Restored))
+                        .map_err(|why| namespace_body_refusal(format!("graph namespace {}: {why}", header.source)));
+                }
                 retained[index]
-                    .get_or_init(|| match &header.planning {
-                        Some(planning) => planning
-                            .read_declarations(
-                                incan_frontend::checker_records::NamespaceDeclarationUse::ReceiverInheritance,
-                            )
-                            .map_err(|why| namespace_body_refusal(format!("graph namespace {}: {why}", header.source))),
-                        None => admitted_namespace_body(&self.graph_body_records, &header.source)
-                            .map(|record| record.body_ir),
+                    .get_or_init(|| {
+                        admitted_namespace_body(&self.graph_body_records, &header.source).map(|record| record.body_ir)
                     })
                     .as_ref()
-                    .map(Some)
+                    .map(|module| Some(ReceiverDeclaration::Resident(module)))
                     .map_err(Clone::clone)
             } else {
-                Ok(checked.namespace_bodies[index].as_ref())
+                Ok(checked.namespace_bodies[index]
+                    .as_ref()
+                    .map(ReceiverDeclaration::Resident))
             }
         };
         let selection = ReceiverSelection::collect(modules, &checked.source_receivers, namespace, &self.unit.package)?;

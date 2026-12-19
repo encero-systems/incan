@@ -2,16 +2,22 @@
 //! these bootstrap adapters expose existing checked values and current native position bindings as field primitives.
 
 use crate::body_ir::{SettledCallError, SettledCallRead};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId, StableDeclarationLocation};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
+mod namespace_planning;
+mod namespace_planning_error;
 mod owner_records;
 
 pub use crate::typechecker::canonical_nodes::NodeBindingError as RecordAdapterFault;
+pub use namespace_planning::{
+    NamespaceDeclarationUse, NamespacePlanningSource, NamespaceReceiverDemand, NamespaceReceiverRow,
+};
+pub use namespace_planning_error::NamespacePlanningError;
 pub use owner_records::CheckedRecordError;
 use owner_records::checked_callable_record_outputs;
 
@@ -69,34 +75,6 @@ impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
 }
 
 pub use internal_models_native::namespace_layout_records::{NamespacePreparationRecord, NamespaceReceiverCall};
-
-/// Authority to join full nominal bindings to the independently positioned native declarations.
-#[derive(Clone, Copy, Debug)]
-pub enum NamespaceDeclarationUse<'a> {
-    /// Validate the calling contract of an inherited receiver.
-    ReceiverInheritance,
-    /// Supply the native roster, adding full bindings only for the rechecked sources' exact declarations.
-    NativePreparation(&'a HashSet<&'a CanonicalSymbolId>),
-}
-
-mod namespace_planning_error;
-pub use namespace_planning_error::NamespacePlanningError;
-
-/// Independently authenticated namespace facts used before opening executable statements.
-pub trait NamespacePlanningSource: std::fmt::Debug + Send + Sync {
-    /// Return the exact positioned targets of this namespace that may need canonical rebinding.
-    fn read_targets(&self)
-    -> Result<std::sync::Arc<[incan_semantics_core::CanonicalSymbolId]>, NamespacePlanningError>;
-
-    /// Restore the positioned native declarations and join only the full scopes authorized by this use.
-    fn read_declarations(
-        &self,
-        demand: NamespaceDeclarationUse<'_>,
-    ) -> Result<incan_semantics_core::body_ir::BodyIrModule, NamespacePlanningError>;
-
-    /// Lend the positioned calls and exact constructions proved by this namespace.
-    fn read_preparation(&self) -> Result<&NamespacePreparationRecord, NamespacePlanningError>;
-}
 
 /// Immutable metadata shared by checking and a resident compiler's verified namespace body.
 #[derive(Debug, Clone)]
