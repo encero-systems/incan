@@ -11,6 +11,7 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, MethodTarget, Operand as SourceOperand,
     OwnershipFact, Place as SourcePlace, Rvalue, UnOp,
 };
+use internal_models_native::namespace_nominal_records::CheckedComparison;
 
 use crate::assignments::lower_assignment;
 use crate::bytes_plan::bytes_literal;
@@ -46,7 +47,7 @@ use crate::result_carriers::retained_reference_value;
 use crate::sequence_builtins::source_operand_type;
 use crate::slice_inputs::{slice_comparison, slice_view};
 use crate::statements::is_text_or_nominal;
-use crate::static_observations::{StaticObservation, borrow_observed_place, observed_argument};
+use crate::static_observations::{GuardedComparison, StaticObservation, borrow_observed_place, observed_argument};
 use crate::strings::CheckedTextHelper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::value_enums::value_variant;
@@ -271,7 +272,9 @@ fn scalar_binary(
     if let Some(result) = optional_none_comparison(builder, operator, left, right, span)? {
         return Ok(result);
     }
-    if let Some(result) = compare_static_place(builder, operator, left, right, span)? {
+    if let Some(comparison) = CheckedComparison::from_operator(operator)
+        && let Some(result) = compare_static_place(builder, comparison, left, right, span)?
+    {
         return Ok(RvalueKind::Use(result));
     }
     if enum_operand(builder, left, span)? || enum_operand(builder, right, span)? {
@@ -336,45 +339,41 @@ fn open_parameter_comparison(
 /// Compare one guarded place and an already-evaluated operand without taking a snapshot of the guarded field.
 pub(crate) fn compare_static_place(
     builder: &mut Builder,
-    operator: BinOp,
+    operator: CheckedComparison,
     left: &SourceOperand,
     right: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    if !matches!(operator, BinOp::Eq | BinOp::Ne) && !is_ordering(operator) {
+    let Some(choice) = GuardedComparison::checked(operator, left, right, &builder.program.statics)? else {
         return Ok(None);
-    }
-    for (selected, other, reversed) in [(left, right, false), (right, left, true)] {
-        let SourceOperand::Place(read) = selected else {
-            continue;
-        };
-        let Some(observation) = StaticObservation::for_place(builder, &read.place, span)? else {
-            continue;
-        };
-        let Some((reference, lent)) = comparison_argument(builder, &observation.selected, other, span)? else {
-            continue;
-        };
-        let ty = observation.selected.clone();
-        let referent = crate::explicit_arguments::reference_contract(&reference)?.0;
-        let output = observation.emit(
-            builder,
-            PlanType::Bool,
-            vec![(reference, lent)],
-            span,
-            |frame, source| {
-                let argument = observed_argument(span);
-                let other = if matches!(referent, PlanType::NativeSlice(_)) {
-                    argument
-                } else {
-                    dereferenced_place(&argument, referent, span)?
-                };
-                let (left, right) = if reversed { (other, source) } else { (source, other) };
-                compare_observed_places(frame, operator, ty, left, right, span)
-            },
-        )?;
-        return Ok(Some(read_place(output, false, span)));
-    }
-    Ok(None)
+    };
+    let observation = choice.observation(builder, span)?;
+    let Some((reference, lent)) = comparison_argument(builder, &observation.selected, choice.other, span)? else {
+        return Ok(None);
+    };
+    let ty = observation.selected.clone();
+    let referent = crate::explicit_arguments::reference_contract(&reference)?.0;
+    let output = observation.emit(
+        builder,
+        PlanType::Bool,
+        vec![(reference, lent)],
+        span,
+        |frame, source| {
+            let argument = observed_argument(span);
+            let other = if matches!(referent, PlanType::NativeSlice(_)) {
+                argument
+            } else {
+                dereferenced_place(&argument, referent, span)?
+            };
+            let (left, right) = if choice.reversed {
+                (other, source)
+            } else {
+                (source, other)
+            };
+            compare_observed_places(frame, choice.operator.operator(), ty, left, right, span)
+        },
+    )?;
+    Ok(Some(read_place(output, false, span)))
 }
 
 /// Prepare the matching text, collection, tuple or enum operand before the static's guard is acquired.
@@ -384,9 +383,6 @@ fn comparison_argument(
     other: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<Option<(PlanType, Operand)>, String> {
-    if matches!(other, SourceOperand::Place(read) if read.place.global().is_some()) {
-        return Ok(None);
-    }
     if ty == &PlanType::String && text_comparison_operand(builder, other, span)? {
         return Ok(Some((PlanType::StringRef, borrow_text_operand(builder, other, span)?)));
     }

@@ -27,6 +27,7 @@ use crate::options::retained_carrier_layout;
 use crate::static_guards::{
     GuardedHashMutation, GuardedReadSignature, guarded_collection_declaration, has_guarded_hash_storage,
 };
+use crate::static_observations::GuardedComparison;
 
 /// Keep the same static operand and lexical site as the guarded comparison emitter.
 pub(crate) fn checked_static_comparison(
@@ -35,15 +36,11 @@ pub(crate) fn checked_static_comparison(
     statement: usize,
     branches: &[ClosureBranch],
 ) -> Option<StaticCollectionReadFacts> {
-    let (operation, left, right) = match &source.kind {
+    let (operator, left, right, text) = match &source.kind {
         StatementKind::Assign {
             rvalue: Rvalue::BinaryOp(operator, left, right),
             ..
-        } => (
-            StaticCollectionOperation::StructuralComparison(CheckedComparison::from_operator(*operator)?),
-            left,
-            right,
-        ),
+        } => (CheckedComparison::from_operator(*operator)?, left, right, false),
         StatementKind::Call {
             callee: Callee::Helper(helper),
             args,
@@ -51,47 +48,37 @@ pub(crate) fn checked_static_comparison(
         } => {
             let [left, right] = args.as_slice() else { return None };
             (
-                StaticCollectionOperation::TextComparison(CheckedComparison::from_text_helper(*helper)?),
+                CheckedComparison::from_text_helper(*helper)?,
                 left.as_one()?,
                 right.as_one()?,
+                true,
             )
         }
         _ => return None,
     };
-    for (selected, other) in [(left, right), (right, left)] {
-        let Operand::Place(read) = selected else { continue };
-        if !crate::static_observations::StaticObservation::selects_place(&read.place) {
-            continue;
-        }
-        let Some(global) = read.place.global() else { continue };
-        if global.identity.kind != SemanticSourceTargetKind::Static
-            || matches!(other, Operand::Place(read) if read.place.global().is_some())
-        {
-            continue;
-        }
-        let slot = crate::decls::static_slot(statics, global).ok()?;
-        if !has_native_static_cell(&statics[slot]) {
-            continue;
-        }
-        return Some(StaticCollectionReadFacts {
-            storage: StaticAccessFacts {
-                storage: global.identity.clone(),
-                storage_type: global.ty.clone(),
-                start: source.span.start,
-            },
-            receiver: StaticReceiverProjection {
-                fields: checked_collection_fields(&read.place)?,
-                statement,
-                branches: branches.to_vec(),
-            },
-            operation,
-            arity: 1,
-            result: None,
-            operands: checked_comparison_input(other).into_iter().collect(),
-            match_bindings: Vec::new(),
-        });
-    }
-    None
+    let choice = GuardedComparison::checked(operator, left, right, statics).ok()??;
+    let operation = if text {
+        StaticCollectionOperation::TextComparison(choice.operator)
+    } else {
+        StaticCollectionOperation::StructuralComparison(choice.operator)
+    };
+    Some(StaticCollectionReadFacts {
+        storage: StaticAccessFacts {
+            storage: choice.global.identity.clone(),
+            storage_type: choice.global.ty.clone(),
+            start: source.span.start,
+        },
+        receiver: StaticReceiverProjection {
+            fields: checked_collection_fields(choice.place)?,
+            statement,
+            branches: branches.to_vec(),
+        },
+        operation,
+        arity: 1,
+        result: None,
+        operands: checked_comparison_input(choice.other).into_iter().collect(),
+        match_bindings: Vec::new(),
+    })
 }
 
 /// Retain the checked comparison place even when a Copy read needs no ordinary operand preparation.

@@ -5,7 +5,10 @@ use incan_mir_plan_native::{
     place as plan_place,
 };
 use incan_semantics_core::SemanticSourceTargetKind;
-use incan_semantics_core::body_ir::{Place as SourcePlace, PlaceElem};
+use incan_semantics_core::body_ir::{
+    GlobalPlace, Operand as SourceOperand, Place as SourcePlace, PlaceElem, StaticDeclaration,
+};
+use internal_models_native::namespace_nominal_records::CheckedComparison;
 
 use crate::computed_statics::{guarded_static_call, has_native_static_cell, initialize_module_statics, static_owner};
 use crate::decls::static_slot;
@@ -17,6 +20,68 @@ use crate::statements::finish_return;
 use crate::static_guards::GuardedReadSignature;
 use crate::static_storage::{snapshot_owns, static_carrier};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
+
+/// One checked comparison with a statically addressable, guarded operand and a separately evaluated input.
+pub(crate) struct GuardedComparison<'a> {
+    /// Comparison family selected from the checked binary or text helper.
+    pub(crate) operator: CheckedComparison,
+    /// Guarded cell's checked identity and source type.
+    pub(crate) global: &'a GlobalPlace,
+    /// Exact checked field path, with an empty path observing the whole cell.
+    pub(crate) place: &'a SourcePlace,
+    /// Input evaluated before taking the cell's guard.
+    pub(crate) other: &'a SourceOperand,
+    /// Whether the source had the guarded cell on the right.
+    pub(crate) reversed: bool,
+    slot: usize,
+}
+
+impl<'a> GuardedComparison<'a> {
+    /// Select only a native guarded cell whose field path can be published by checked identity.
+    pub(crate) fn checked(
+        operator: CheckedComparison,
+        left: &'a SourceOperand,
+        right: &'a SourceOperand,
+        statics: &[StaticDeclaration],
+    ) -> Result<Option<Self>, String> {
+        for (selected, other, reversed) in [(left, right, false), (right, left, true)] {
+            let SourceOperand::Place(read) = selected else { continue };
+            let Some(global) = read.place.global() else { continue };
+            if global.identity.kind != SemanticSourceTargetKind::Static
+                || matches!(other, SourceOperand::Place(read) if read.place.global().is_some())
+                || !read.place.projection.iter().all(|step| {
+                    matches!(
+                        step,
+                        PlaceElem::Field {
+                            canonical: Some(_),
+                            structural: false,
+                            ..
+                        }
+                    )
+                })
+            {
+                continue;
+            }
+            let slot = static_slot(statics, global)?;
+            if has_native_static_cell(&statics[slot]) {
+                return Ok(Some(Self {
+                    operator,
+                    global,
+                    place: &read.place,
+                    other,
+                    reversed,
+                    slot,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Close the selected storage for executable lowering without repeating its cell or projection selection.
+    pub(crate) fn observation(&self, builder: &Builder, span: &SourceSpan) -> Result<StaticObservation, String> {
+        StaticObservation::for_cell(builder, self.global, self.slot, &self.place.projection, span)
+    }
+}
 
 /// A checked cell and a projection that can be observed through a shared loan of that cell.
 pub(crate) struct StaticObservation {
@@ -75,6 +140,17 @@ impl StaticObservation {
         if !has_native_static_cell(&builder.program.statics[slot]) {
             return Ok(None);
         }
+        Self::for_cell(builder, global, slot, fields, span).map(Some)
+    }
+
+    /// Resolve native field placement for an already selected guarded cell.
+    fn for_cell(
+        builder: &Builder,
+        global: &GlobalPlace,
+        slot: usize,
+        fields: &[PlaceElem],
+        span: &SourceSpan,
+    ) -> Result<Self, String> {
         let root = static_carrier(builder, global)?;
         let receiver = shared_receiver_type(root.clone())?;
         let fields = field_path(builder.tables(), root.clone(), fields, fields.len())?;
@@ -84,7 +160,7 @@ impl StaticObservation {
         } else {
             Projection::DerefFields(fields)
         };
-        Ok(Some(Self {
+        Ok(Self {
             slot,
             receiver,
             place: Place {
@@ -93,7 +169,7 @@ impl StaticObservation {
                 span: span.clone(),
             },
             selected,
-        }))
+        })
     }
 
     /// Run one operation on the selected place. The caller evaluates inputs before locking. The helper borrows

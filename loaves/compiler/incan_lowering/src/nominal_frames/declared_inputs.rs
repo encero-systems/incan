@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use incan_semantics_core::body_ir::{ArgumentElement, Body, Callee, Place, Statement};
+use incan_semantics_core::body_ir::{ArgumentElement, Body, Callee, Place, Statement, StatementKind};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::{CollectionCallKind, FrameStorageFacts};
 
@@ -21,9 +21,13 @@ pub(super) fn visit_statement_storage<'a>(
 ) {
     let start = statement.span.start;
     if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site
-        && let Some((race, _)) = crate::frame_races::checked_race(statement, position, branches)
+        && let StatementKind::Race { destination, arms } = &statement.kind
+        && let Ok(race) = crate::frame_races::RaceSelection::checked(destination.as_ref(), arms)
     {
-        visit(DeclaredFrameInput::Collection(race), start);
+        visit(
+            DeclaredFrameInput::Collection(race.into_facts(start, position, branches)),
+            start,
+        );
     }
     let guarded_match = if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site
         && let Some(statics) = statics

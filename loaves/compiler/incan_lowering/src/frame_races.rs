@@ -1,7 +1,7 @@
 //! Project and declare the exact callback frames selected by a native race.
 
 use incan_mir_plan_native::{EnumDeclaration, PlanType, SourceSpan};
-use incan_semantics_core::body_ir::{Operand, OwnershipFact, RaceArm, Statement, StatementKind};
+use incan_semantics_core::body_ir::{Operand, OwnershipFact, Place, RaceArm};
 use internal_models_native::namespace_nominal_records::{
     CheckedRace, CheckedRaceArm, ClosureBranch, CollectionCallFacts, CollectionCallKind,
 };
@@ -14,42 +14,73 @@ use crate::helper_sites::HelperSite;
 use crate::nominal_frames::whole_slot;
 use crate::races::{race_constructor_parts, race_evaluator};
 
-/// Retain the checked two-arm selection and borrow the corresponding scoped source bodies.
-pub(crate) fn checked_race<'a>(
-    statement: &'a Statement,
-    position: usize,
-    branches: &[ClosureBranch],
-) -> Option<(CollectionCallFacts, &'a [RaceArm; 2])> {
-    let StatementKind::Race {
-        destination: Some(destination),
-        arms,
-    } = &statement.kind
-    else {
-        return None;
-    };
-    let arms: &[RaceArm; 2] = arms.as_slice().try_into().ok()?;
-    let select = |arm: &RaceArm| {
-        let Operand::Place(read) = &arm.awaitable else {
-            return None;
+/// One checked race with movable whole-local futures and a positioned result and callback for each arm.
+pub(crate) struct RaceSelection<'a> {
+    /// Checked result place for executable lowering.
+    pub(crate) destination: &'a Place,
+    result_slot: usize,
+    /// Arms in authored order, shared by callback projection and executable lowering.
+    pub(crate) arms: [RaceArmSelection<'a>; 2],
+}
+
+/// The source callback and its exact owned input.
+pub(crate) struct RaceArmSelection<'a> {
+    /// Checked evaluator for this future.
+    pub(crate) arm: &'a RaceArm,
+    /// Whole place moved into the race.
+    pub(crate) future: &'a Place,
+    future_slot: usize,
+}
+
+impl<'a> RaceSelection<'a> {
+    /// Select only the source storage that has an independent native declaration in this checked frame.
+    pub(crate) fn checked(destination: Option<&'a Place>, arms: &'a [RaceArm]) -> Result<Self, &'static str> {
+        let (destination, result_slot) = destination
+            .and_then(|place| whole_slot(place).map(|slot| (place, slot)))
+            .ok_or("unsupported Body IR native Race without a whole result local")?;
+        let [first, second] = arms else {
+            return Err("unsupported Body IR native Race arm count");
         };
-        (read.fact == OwnershipFact::Move).then_some(CheckedRaceArm {
-            future: whole_slot(&read.place)?,
-            binding: arm.binding.index(),
+        Ok(Self {
+            destination,
+            result_slot,
+            arms: [RaceArmSelection::checked(first)?, RaceArmSelection::checked(second)?],
         })
-    };
-    Some((
+    }
+
+    /// Keep declaration positions and the selector's owned inputs without retaining the executable arms.
+    pub(crate) fn into_facts(self, start: usize, statement: usize, branches: &[ClosureBranch]) -> CollectionCallFacts {
         CollectionCallFacts {
-            local: whole_slot(destination)?,
+            local: self.result_slot,
             kind: CollectionCallKind::Race(CheckedRace {
-                arms: [select(&arms[0])?, select(&arms[1])?],
-                statement: position,
+                arms: self.arms.map(|arm| CheckedRaceArm {
+                    future: arm.future_slot,
+                    binding: arm.arm.binding.index(),
+                }),
+                statement,
                 branches: branches.to_vec(),
             }),
-            start: statement.span.start,
+            start,
             text_literal: None,
-        },
-        arms,
-    ))
+        }
+    }
+}
+
+impl<'a> RaceArmSelection<'a> {
+    /// Extract the checked move from the same local the callback declaration is keyed to.
+    fn checked(arm: &'a RaceArm) -> Result<Self, &'static str> {
+        if let Operand::Place(read) = &arm.awaitable
+            && read.fact == OwnershipFact::Move
+            && let Some(future_slot) = whole_slot(&read.place)
+        {
+            return Ok(Self {
+                arm,
+                future: &read.place,
+                future_slot,
+            });
+        }
+        Err("unsupported Body IR native Race without an owned future local")
+    }
 }
 
 /// Name one callback's independently retained namespace scope from its enclosing frame and checked address.

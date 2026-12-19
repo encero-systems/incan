@@ -444,7 +444,8 @@ pub fn lower_runtime_helper(
         _ => {}
     }
     if let Some(selected) = CheckedTextHelper::for_operation(helper) {
-        if let Some(operator) = text_helper_comparison(helper)
+        if let Some(operator) =
+            internal_models_native::namespace_nominal_records::CheckedComparison::from_text_helper(helper)
             && let [ArgumentElement::One(left), ArgumentElement::One(right)] = arguments
             && let Some(value) = crate::operators::compare_static_place(builder, operator, left, right, span)?
         {
@@ -475,12 +476,6 @@ pub fn lower_runtime_helper(
         HelperOp::ValidationErrorWithCode => lower_validation_error(builder, arguments, destination, true, span),
         _ => Err(format!("unsupported Body IR Helper {helper:?}")),
     }
-}
-
-/// Read the comparison kind of a checked text helper without relying on its native symbol spelling.
-fn text_helper_comparison(helper: HelperOp) -> Option<incan_semantics_core::body_ir::BinOp> {
-    internal_models_native::namespace_nominal_records::CheckedComparison::from_text_helper(helper)
-        .map(internal_models_native::namespace_nominal_records::CheckedComparison::operator)
 }
 
 /// Raise the checked value error with its borrowed message; the call never returns.

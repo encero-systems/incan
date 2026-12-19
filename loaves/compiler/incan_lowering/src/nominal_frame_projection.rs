@@ -172,11 +172,12 @@ fn project_frame<'body>(
                 selection.scoped_evaluator = true;
             }
         }
-        if let StatementKind::Race { arms, .. } = &statement.kind
-            && let [first, second] = arms.as_slice()
+        if let StatementKind::Race { destination, arms } = &statement.kind
+            && let Ok(race) = crate::frame_races::RaceSelection::checked(destination.as_ref(), arms)
         {
             let suffix = HelperSite::closure_suffix(branches, position);
-            for (index, arm) in [first, second].into_iter().enumerate() {
+            for (index, selected) in race.arms.into_iter().enumerate() {
+                let arm = selected.arm;
                 scopes.push((
                     crate::frame_races::race_arm_owner(&owner, &suffix, index),
                     &arm.body.stmts,
