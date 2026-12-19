@@ -287,10 +287,11 @@ def update_relocations(data: bytes, addresses: Dict[int, int]) -> Result[bytes, 
     for index in range(len(data) // RELA_BYTES):
         at = index * RELA_BYTES
         old = word(data, at, 8)?
-        if old not in addresses:
-            return Err("ELF line relocation does not name a retained address operand")
+        mapped = match addresses.get(old):
+            Some(address) => address
+            None => return Err("ELF line relocation does not name a retained address operand")
         _ = io_result(output.seek(at, 0))?
-        new: u64 = addresses[old].wrapping_resize()
+        new: u64 = mapped.wrapping_resize()
         _ = io_result(output.write(new, Endian.Little))?
     return Ok(output.getvalue())
 
