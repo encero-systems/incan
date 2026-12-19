@@ -100,11 +100,45 @@ pub struct OrdinaryFrameSignature<'a> {
     /// Generated callback operation, selected before either containing or injected executable is lowered.
     pub injected_call: Option<&'a Callee>,
     /// Checked native declarations selected by this owner before its executable opens.
-    pub native_effects: &'a [Callee],
+    pub native_effects: NativeFrameEffects<'a>,
     /// Named Rust constant paths retained for this callable's native body.
     pub rust_items: &'a [String],
     /// Generated callee rustc boxes directly under the constructor ABI.
     pub future_callee: Option<&'a Callee>,
+}
+
+/// Ordered effects of the callable's declaration, including targets shared with its executable recipes.
+#[derive(Clone, Copy, Default)]
+pub struct NativeFrameEffects<'a> {
+    pub(crate) legacy: &'a [Callee],
+    pub(crate) operations: Option<&'a incan_mir_plan_native::operation_recipe::FrameOperationTable>,
+}
+
+impl<'a> NativeFrameEffects<'a> {
+    /// Lend the exact declaration sequence without rebuilding or allocating a target list.
+    pub fn iter(self) -> impl Iterator<Item = &'a Callee> {
+        let mut legacy = self.legacy.iter();
+        let mut positioned = self
+            .operations
+            .into_iter()
+            .flat_map(|table| table.declaration_effects())
+            .peekable();
+        (0..).map_while(move |position| {
+            if positioned.peek().is_some_and(|(next, _)| *next == position) {
+                positioned.next().map(|(_, callee)| callee)
+            } else {
+                legacy.next()
+            }
+        })
+    }
+
+    /// Keep a compiler-issued effect list whose owning declaration has no checked operation table.
+    pub(crate) fn independent(legacy: &'a [Callee]) -> Self {
+        Self {
+            legacy,
+            operations: None,
+        }
+    }
 }
 
 /// The native layout and linkage tables settled by ordinary declaration preparation.

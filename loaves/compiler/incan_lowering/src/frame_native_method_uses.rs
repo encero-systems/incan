@@ -206,6 +206,12 @@ impl FrameSelection<'_> {
             instances.push((deferred.order.instances, selected.required_callables));
             helpers.push((helper_start + deferred.order.helpers, selected.guarded_helpers));
         }
+        if let Some(table) = declaration.operation_table.as_mut() {
+            crate::operation_recipes::OperationClosure::insert_declaration_effects(
+                table,
+                calls.iter().map(|(position, values)| (*position, values.len())),
+            );
+        }
         insert_in_order(&mut declaration.native_effects, calls);
         let prefix = sort_externals.map(|length| length + linked.iter().map(|(_, rows)| rows.len()).sum::<usize>());
         insert_in_order(externals, linked);

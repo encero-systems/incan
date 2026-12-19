@@ -349,8 +349,56 @@ impl OpenFrame<'_> {
 
 impl FrameDeclaration {
     /// Lend the checked effects that can be restored under this sealed operation owner.
-    pub(crate) fn checked_header_effects(&self) -> Option<&[Callee]> {
-        self.operation_table.as_ref().map(|_| self.native_effects.as_slice())
+    pub(crate) fn checked_header_effects(&self) -> Option<crate::NativeFrameEffects<'_>> {
+        self.operation_table.as_ref().map(|_| self.effect_view())
+    }
+
+    /// Select the single ordered declaration view shared with the executable's typed targets.
+    fn effect_view(&self) -> crate::NativeFrameEffects<'_> {
+        crate::NativeFrameEffects {
+            legacy: &self.native_effects,
+            operations: self.operation_table.as_ref(),
+        }
+    }
+
+    /// Remove each moved declaration effect after the existing closure and deferred ordering complete.
+    pub(crate) fn compact_native_effects(&mut self) -> Result<(), String> {
+        let Some(table) = self.operation_table.as_ref() else {
+            return Ok(());
+        };
+        let mut positioned = table.declaration_effects().peekable();
+        if positioned.peek().is_none() {
+            return Ok(());
+        }
+        let mut position = 0;
+        let mut valid = true;
+        self.native_effects.retain(|effect| {
+            let shared = positioned.peek().is_some_and(|(next, _)| *next == position);
+            if shared && let Some((_, typed)) = positioned.next() {
+                valid &= effect == typed;
+            }
+            position += 1;
+            !shared
+        });
+        if !valid || positioned.next().is_some() {
+            return Err("native operation target disagrees with its declaration occurrence".into());
+        }
+        Ok(())
+    }
+
+    /// Restore the checked table only when its shared declarations fit the paired control segment.
+    pub(crate) fn attach_operations(
+        &mut self,
+        table: incan_mir_plan_native::operation_recipe::FrameOperationTable,
+    ) -> Result<(), String> {
+        let (shared, last) = table
+            .declaration_effects()
+            .fold((0, None), |(count, _), (position, _)| (count + 1, Some(position)));
+        if last.is_some_and(|position| position >= self.native_effects.len() + shared) {
+            return Err("native operation effects disagree with the paired declaration extent".into());
+        }
+        self.operation_table = Some(table);
+        Ok(())
     }
 
     /// Lend the line index once per source when encoding the body's prepared recipe.
@@ -408,7 +456,7 @@ impl FrameDeclaration {
             generic_loans: &loans.generic,
             retained_result_source: self.retained_result_source,
             injected_call: None,
-            native_effects: &self.native_effects,
+            native_effects: self.effect_view(),
             rust_items: &self.rust_items,
             future_callee: None,
         })

@@ -138,7 +138,7 @@ impl OperationClosure {
             OperationInput,
         )>,
         style: incan_semantics_core::body_ir::FormatStyle,
-        callee: Option<incan_mir_plan_native::Callee>,
+        callee: Option<(usize, incan_mir_plan_native::Callee)>,
     ) {
         use incan_mir_plan_native::operation_recipe::FormatOperation;
 
@@ -156,11 +156,13 @@ impl OperationClosure {
         let Some(address) = address.filter(|address| matches!(address.input, OperationInput::FormatPart(_))) else {
             return;
         };
-        let (route, effects) = if let Some(callee) = callee {
+        let (route, effects) = if let Some((declaration, callee)) = callee {
             let effect = self.table.effects.len();
-            self.table
-                .effects
-                .push(OperationEffect::Target { callee, external: None });
+            self.table.effects.push(OperationEffect::Target {
+                callee,
+                external: None,
+                declaration: Some(declaration),
+            });
             (FormatOperation::Native(effect), vec![effect])
         } else {
             (
@@ -177,6 +179,32 @@ impl OperationClosure {
             result: OperationResult::Temporary(incan_mir_plan_native::PlanType::String),
             effects,
         });
+    }
+
+    /// Rebase shared declaration occurrences through the existing deferred effect insertion order.
+    pub(crate) fn insert_declaration_effects(
+        table: &mut FrameOperationTable,
+        insertions: impl Iterator<Item = (usize, usize)>,
+    ) {
+        let mut insertions = insertions.peekable();
+        let mut offset = 0;
+        for effect in &mut table.effects {
+            let OperationEffect::Target {
+                declaration: Some(position),
+                ..
+            } = effect
+            else {
+                continue;
+            };
+            while let Some(&(before, count)) = insertions.peek() {
+                if before > *position {
+                    break;
+                }
+                offset += count;
+                insertions.next();
+            }
+            *position += offset;
+        }
     }
 
     /// Close a vector method from the exact declared target, callable arguments and native result.
@@ -231,6 +259,7 @@ impl OperationClosure {
                 span: external.span.clone(),
             },
             external: None,
+            declaration: None,
         });
         self.table.operations.push(OperationRecipe {
             address,
@@ -342,7 +371,11 @@ impl OperationClosure {
             let effect = self.table.effects.len();
             let helper = effect + 1;
             self.table.effects.extend([
-                OperationEffect::Target { callee, external: None },
+                OperationEffect::Target {
+                    callee,
+                    external: None,
+                    declaration: None,
+                },
                 OperationEffect::Helper {
                     position,
                     evaluator: None,
@@ -351,9 +384,11 @@ impl OperationClosure {
             let mut effects = vec![effect, helper];
             let body = body.map_target(|callee| {
                 let position = self.table.effects.len();
-                self.table
-                    .effects
-                    .push(OperationEffect::Target { callee, external: None });
+                self.table.effects.push(OperationEffect::Target {
+                    callee,
+                    external: None,
+                    declaration: None,
+                });
                 effects.push(position);
                 position
             });

@@ -309,7 +309,7 @@ impl GeneratorConstructor {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: (!self.parameters.is_empty()).then_some(&self.spawn),
-            native_effects: &[],
+            native_effects: crate::NativeFrameEffects::default(),
             rust_items: &[],
             future_callee: None,
         }

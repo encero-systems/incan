@@ -95,7 +95,11 @@ impl RecipePlacement<'_> {
     /// Reuse Plan target and span bytes and carry the admitted slot for exact runtime bindings.
     pub(super) fn write_effect(&mut self, effect: &OperationEffect) -> Result<Wire, String> {
         Ok(match effect {
-            OperationEffect::Target { callee, external } => {
+            OperationEffect::Target {
+                callee,
+                external,
+                declaration,
+            } => {
                 if matches!(callee.kind, CalleeKind::Value(_)) {
                     return Err("native recipe cannot retain an executable value target".into());
                 }
@@ -113,6 +117,7 @@ impl RecipePlacement<'_> {
                         wire_stored_target(&store_target(&callee.kind, self.remap)?)?,
                         wire_source_span(&callee.span)?,
                         write_optional_ordinal(*external)?,
+                        write_optional_ordinal(*declaration)?,
                     ],
                 )
             }
@@ -130,7 +135,7 @@ impl RecipePlacement<'_> {
     /// Restore the stored target against the same nominal placement and preserve a bound signature's exact path.
     fn read_effect(&mut self, value: &Wire) -> Result<OperationEffect, String> {
         match wire_variant(value)? {
-            (b"target", [target, span, external]) => {
+            (b"target", [declaration, target, span, external]) => {
                 let target = read_stored_target(&target.value, &self.positions)?;
                 let external = read_optional_ordinal(&external.value)?;
                 let kind = if let Some(position) = external {
@@ -147,6 +152,7 @@ impl RecipePlacement<'_> {
                         span: read_source_span(&span.value, &self.positions)?,
                     },
                     external,
+                    declaration: read_optional_ordinal(&declaration.value)?,
                 })
             }
             (b"helper", [position, evaluator]) => Ok(OperationEffect::Helper {

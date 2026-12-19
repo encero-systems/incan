@@ -717,7 +717,7 @@ impl ItemAdapter {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            native_effects: &self.effects,
+            native_effects: crate::NativeFrameEffects::independent(&self.effects),
             rust_items: &[],
             future_callee: None,
         }

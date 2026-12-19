@@ -8,6 +8,7 @@ pub(super) const ROOT: &[u8] = b"oprcpt\0";
 const P0: &[u8] = b"\x5f\xec\xeb\x66\xff\xc8";
 const P1: &[u8] = b"\x6b\x86\xb2\x73\xff\x34";
 const P2: &[u8] = b"\xd4\x73\x5e\x3a\x26\x5e";
+const P3: &[u8] = b"\x4e\x07\x40\x85\x62\xbe";
 const POSITION: &[ShapeField] = &[field(P0, "0", "u64")];
 const TARGET: &str = "enum@575be152b314";
 const PLAN_TYPE: &str = "enum@234b6c9b62c7";
@@ -74,7 +75,7 @@ pub(super) static INPUT: Shape = Shape {
 
 pub(super) static EFFECT: Shape = Shape {
     selector: b"opefct\0",
-    path: "incan.native-plan-operation-effect/1",
+    path: "incan.native-plan-operation-effect/2",
     body: ShapeBody::Enum(&[
         variant(
             b"target",
@@ -83,6 +84,7 @@ pub(super) static EFFECT: Shape = Shape {
                 field(P0, "0", TARGET),
                 field(P1, "1", "record@e9253e623e14"),
                 field(P2, "2", "option<u64>"),
+                field(P3, "3", "option<u64>"),
             ],
         ),
         variant(

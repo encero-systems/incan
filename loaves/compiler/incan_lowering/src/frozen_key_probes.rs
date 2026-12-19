@@ -537,7 +537,7 @@ impl FrozenKeyPredicate {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            native_effects: &[],
+            native_effects: crate::NativeFrameEffects::default(),
             rust_items: &[],
             future_callee: None,
         }

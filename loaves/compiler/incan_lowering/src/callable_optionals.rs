@@ -147,7 +147,7 @@ impl OptionalAdapterHeader {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: Some(&self.implementation),
-            native_effects: &[],
+            native_effects: crate::NativeFrameEffects::default(),
             rust_items: &[],
             future_callee: None,
         }

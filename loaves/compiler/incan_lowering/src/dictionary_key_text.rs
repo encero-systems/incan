@@ -126,7 +126,7 @@ impl DictionaryKeyFormatter {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            native_effects: std::slice::from_ref(&self.effect),
+            native_effects: crate::NativeFrameEffects::independent(std::slice::from_ref(&self.effect)),
             rust_items: &[],
             future_callee: None,
         }

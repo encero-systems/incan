@@ -315,7 +315,7 @@ impl ClosureEvaluator {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            native_effects: &self.native_effects,
+            native_effects: crate::NativeFrameEffects::independent(&self.native_effects),
             rust_items: &self.rust_items,
             future_callee: None,
         }

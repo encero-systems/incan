@@ -120,6 +120,8 @@ pub enum OperationEffect {
         callee: Callee,
         /// External slot for a bound runtime call, preserving its exact selected alias.
         external: Option<usize>,
+        /// The position of this same occurrence in the callable's declaration effect view.
+        declaration: Option<usize>,
     },
     /// A compiler-issued helper declaration in the frame's closed helper inventory.
     Helper {
@@ -389,6 +391,11 @@ pub enum OperationResult {
 }
 
 impl FrameOperationTable {
+    /// Lend the targets shared with the header in their original declaration order.
+    pub fn declaration_effects(&self) -> impl Iterator<Item = (usize, &Callee)> {
+        self.effects.iter().filter_map(OperationEffect::declared_target)
+    }
+
     /// Check addresses, reference kinds and prior-result order before the executable provider sees this frame.
     pub(super) fn validate(&self) -> Result<(), String> {
         validate_lexical_sites(&self.sites)?;
@@ -408,12 +415,33 @@ impl FrameOperationTable {
             }
             operation.route.validate(&self.effects, operation.operands.len())?;
         }
+        let mut previous = None;
+        for (position, _) in self.declaration_effects() {
+            if previous.is_some_and(|earlier| earlier >= position) {
+                return Err("native recipe has unordered declaration effects".into());
+            }
+            previous = Some(position);
+        }
         for effect in &self.effects {
             if matches!(effect, OperationEffect::Helper { evaluator: Some(site), .. } if site.0 >= self.sites.len()) {
                 return Err("native recipe helper names an absent evaluator".into());
             }
         }
         Ok(())
+    }
+}
+
+impl OperationEffect {
+    /// Lend a target that also supplies one native declaration occurrence.
+    pub fn declared_target(&self) -> Option<(usize, &Callee)> {
+        match self {
+            Self::Target {
+                callee,
+                declaration: Some(position),
+                ..
+            } => Some((*position, callee)),
+            _ => None,
+        }
     }
 }
 

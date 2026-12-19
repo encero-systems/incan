@@ -11,7 +11,7 @@ use incan_mir_plan_native::operation_recipe::{
 
 use super::{FrameAddress, OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames};
 
-const SECTION: &[u8; 8] = b"INCOPR02";
+const SECTION: &[u8; 8] = b"INCOPR03";
 
 /// Keep each staged root in its own owned backing so Plan admission can take it without a copy.
 pub struct NativeRecipeExtent {
@@ -67,7 +67,7 @@ impl NativeRecipeExtent {
                     .as_mut()
                     .and_then(OrdinaryRecipe::recipe_frame_mut)
                     .ok_or("checked operation receipt has no checked declaration for its owner")?;
-                declaration.operation_table = Some(frame.table);
+                declaration.attach_operations(frame.table)?;
                 Ok(())
             })?;
         }

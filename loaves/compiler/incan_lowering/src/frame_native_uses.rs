@@ -137,6 +137,7 @@ impl FrameSelection<'_> {
         {
             declaration.authored_storage = authored_storage;
             declaration.operation_table = recipes_issued.then(|| operations.finish(0));
+            declaration.compact_native_effects()?;
             return Ok(externals);
         }
         let mut final_carriers = BTreeMap::new();
@@ -181,6 +182,7 @@ impl FrameSelection<'_> {
             sort_externals,
             &mut externals,
         )?;
+        declaration.compact_native_effects()?;
         if let Some(types) = local_types {
             declaration.locals = Some(CheckedFrameLocals {
                 types,

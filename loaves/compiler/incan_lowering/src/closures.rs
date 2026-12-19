@@ -583,7 +583,7 @@ impl PointerForwarder {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            native_effects: &[],
+            native_effects: crate::NativeFrameEffects::default(),
             rust_items: &[],
             future_callee: None,
         }
@@ -703,7 +703,7 @@ impl BorrowedCallableForwarder {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            native_effects: std::slice::from_ref(&self.callee),
+            native_effects: crate::NativeFrameEffects::independent(std::slice::from_ref(&self.callee)),
             rust_items: &[],
             future_callee: None,
         }

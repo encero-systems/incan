@@ -16,7 +16,7 @@ struct SourceLines(#[serde(with = "crate::receipt_fields")] Arc<[i64]>);
 
 impl PreparedOrdinaryFrames {
     /// Borrow the authority behind the checked header at the same pending position.
-    pub fn checked_header_effects(&self, position: usize) -> Option<&[incan_mir_plan_native::Callee]> {
+    pub fn checked_header_effects(&self, position: usize) -> Option<crate::NativeFrameEffects<'_>> {
         self.pending
             .get(position)?
             .declaration

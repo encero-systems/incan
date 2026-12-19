@@ -69,7 +69,11 @@ impl Serialize for WireCallables<'_> {
 
 impl WireCallable {
     /// Restore the placed checked effects or retain the effects of an independently issued header.
-    fn place(self, checked: Option<&[Callee]>, source_enums: i64) -> Result<CallableHeader, String> {
+    fn place(
+        self,
+        checked: Option<incan_lowering::NativeFrameEffects<'_>>,
+        source_enums: i64,
+    ) -> Result<CallableHeader, String> {
         let Self(abi, effects) = self;
         let native_effects = match (effects, checked) {
             (None, Some(effects)) => place_checked_effects(effects, source_enums)?,

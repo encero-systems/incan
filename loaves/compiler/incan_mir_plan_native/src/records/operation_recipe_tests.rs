@@ -34,6 +34,7 @@ fn frame(pending: usize, target: CalleeKind, external: Option<usize>) -> FrameOp
                     },
                 },
                 external,
+                declaration: Some(0),
             }],
             operations: vec![OperationRecipe {
                 address: OperationAddress {
@@ -108,7 +109,7 @@ fn operation_recipe_codec_binds_nominals_and_checks_effect_references() -> Resul
         .map_err(|_| "native operation codec changed the frame count")?;
     assert!(matches!(
         &restored.table.effects[..],
-        [OperationEffect::Target { callee: Callee { kind: CalleeKind::FormatValue(PlanType::Model(9, name), true), .. }, external: None }]
+        [OperationEffect::Target { callee: Callee { kind: CalleeKind::FormatValue(PlanType::Model(9, name), true), .. }, external: None, declaration: Some(0) }]
             if name == "Rebound"
     ));
 

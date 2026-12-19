@@ -225,9 +225,12 @@ impl FrameSelection<'_> {
                 native_owner,
             )?
             .map(|kind| Callee { kind, span });
-        dependencies
-            .operations
-            .format_value(position, lexical, format.style, callee.clone());
+        dependencies.operations.format_value(
+            position,
+            lexical,
+            format.style,
+            callee.clone().map(|callee| (dependencies.calls.len(), callee)),
+        );
         dependencies.calls.extend(callee);
         Ok(())
     }

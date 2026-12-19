@@ -589,7 +589,10 @@ pub fn native_format_text(
     let target = if let Some(claim) = builder.checked_format_part()
         && let OperationRoute::Format(FormatOperation::Native(effect)) = claim.recipe().route
     {
-        let Some(OperationEffect::Target { callee, external: None }) = claim.effects().get(effect) else {
+        let Some(OperationEffect::Target {
+            callee, external: None, ..
+        }) = claim.effects().get(effect)
+        else {
             return Err("interpolation formatter has an incompatible native effect".into());
         };
         if !matches!(&callee.kind, CalleeKind::FormatValue(expected, style) if expected == &ty && *style == debug) {
