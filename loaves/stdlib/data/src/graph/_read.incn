@@ -449,6 +449,26 @@ model _EdgeSlot:
     pub active: bool
 
 
+model _NodeSlotIndex:
+    """Map live node handles to packed positions independently of the payload type."""
+
+    positions: dict[int, int] = {}
+
+    def bind(mut self, node: int, index: int) -> None:
+        """Record the position of an inserted or moved node."""
+        _ = HashMap.insert(self.positions, node, index)
+
+    def remove(mut self, node: int) -> None:
+        """Forget a node that is leaving the live slots."""
+        _ = HashMap.remove(self.positions, node)
+
+    def find(self, node: int) -> int:
+        """Return the packed position, or -1 when the node is absent."""
+        if let Some(index) = self.positions.get(node):
+            return index
+        return -1
+
+
 pub model _GraphStore[T]:
     """Indexed live node slots and local adjacency lists keyed by monotonic handles."""
 
@@ -456,7 +476,7 @@ pub model _GraphStore[T]:
     next_edge_id: int = 0
     first_live: int = -1
     last_live: int = -1
-    node_slots: dict[int, int] = {}
+    node_slots: _NodeSlotIndex = _NodeSlotIndex()
     nodes: list[_NodeSlot[T]] = []
     edges: list[_EdgeSlot] = []
 
@@ -474,7 +494,7 @@ pub model _GraphStore[T]:
         else:
             tail = self.node_index(NodeId(self.last_live))
             self.nodes[tail].next_live = id.to_int()
-        _ = HashMap.insert(self.node_slots, id.to_int(), len(self.nodes))
+        self.node_slots.bind(id.to_int(), len(self.nodes))
         self.nodes.append(
             _NodeSlot(
                 id=id,
@@ -519,12 +539,12 @@ pub model _GraphStore[T]:
         else:
             slot = self.node_index(NodeId(following))
             self.nodes[slot].previous_live = previous
-        _ = HashMap.remove(self.node_slots, node.to_int())
+        self.node_slots.remove(node.to_int())
         last = len(self.nodes) - 1
         if index != last:
             moved = self.nodes[last].id.to_int()
             self.nodes.swap(index, last)
-            _ = HashMap.insert(self.node_slots, moved, index)
+            self.node_slots.bind(moved, index)
         _ = self.nodes.pop()
 
     pub def contains_node(self, node: NodeId) -> bool:
@@ -855,9 +875,7 @@ pub model _GraphStore[T]:
 
     pub def node_index(self, node: NodeId) -> int:
         """Return the dense live node slot, or `-1`."""
-        if let Some(index) = self.node_slots.get(node.to_int()):
-            return index
-        return -1
+        return self.node_slots.find(node.to_int())
 
     pub def edge_index(self, edge: EdgeId) -> int:
         """Return the dense live edge slot, or `-1`."""
