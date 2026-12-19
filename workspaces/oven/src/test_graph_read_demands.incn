@@ -7,12 +7,13 @@ from std.json import JsonValue
 from pub::incan_platform.store import (
     Snapshot, begin, begin_request_reads, commit, end_request_reads, finish_frame_reads, get, measure_frame_reads, put,
 )
-from pub::incan_platform.store.index import find
+from pub::incan_platform.store.index import find, page_reads
 from pub::internal_models import encode_read_receipt
 from pub::internal_models.records import (
     PreparationEvidence, ReadScope, RecordKey, RecordRead, RecordReads, RecordRequest, RecordSelection,
     StoreRecordSource, encode_record_key,
 )
+from compiler_plan_reads import PlanReads
 from benchmark_graph_frames import required_graph_frames
 from graph_read_demands import GraphDemand, begin_graph_demands, finish_graph_demands, note_graph_demand
 from scratch import scratch_directory
@@ -84,6 +85,7 @@ pub def test_request_reads_share_authentication_without_hiding_a_new_revision() 
     first = store_result(commit(put(begin(empty), "wanted", b"a")))?
     second = store_result(commit(put(begin(first), "other", b"b")))?
     third = store_result(commit(put(begin(second), "wanted", b"changed")))?
+    check_plan_point_locations(first, second)?
     begin_request_reads()
     measure_frame_reads(true)
     selected = shared_request_values(first, second, third)
@@ -93,6 +95,25 @@ pub def test_request_reads_share_authentication_without_hiding_a_new_revision() 
     assert len(frames) == 2
     for frame in frames:
         assert frame.reads == 1
+    return Ok(None)
+
+
+
+def check_plan_point_locations(first: Snapshot, second: Snapshot) -> Result[None, str]:
+    """Reuse exact point addresses and misses without accepting an unrelated snapshot."""
+    reads = PlanReads()
+    initial = page_reads()
+    assert reads.location(first, "wanted")? is not None
+    assert reads.location(first, "other")? is None
+    opened = page_reads()
+    assert opened > initial, "the first two selectors did not read an index page"
+    assert reads.location(first, "wanted")? is not None
+    assert reads.location(first, "other")? is None
+    assert page_reads() == opened, "repeated point locations sought the same index pages again"
+    match reads.location(second, "other"):
+        Ok(_) => return Err("the read scope accepted a different snapshot")
+        Err(reason) => assert "different graph snapshot" in reason, reason
+    assert PlanReads().location(second, "other")? is not None
     return Ok(None)
 
 

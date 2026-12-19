@@ -114,7 +114,10 @@ class PlanReadState:
         self.bind(selected)?
         match self.locations.get(key):
             Some(found) => return Ok(found)
-            None => return store_result(visible_location(selected, key))
+            None =>
+                resolved = store_result(visible_location(selected, key))?
+                self.locations[key] = resolved
+                return Ok(resolved)
 
     pub def keep_authority(mut self, selected: Snapshot, key: str, authority: PlanAuthority) -> Result[None, str]:
         """Carry the selected evaluation's evidence when its product is dispatched."""
