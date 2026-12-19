@@ -36,7 +36,7 @@ use crate::frame::{
 use crate::frame_instances::{FunctionNames, append_synthesized, function_names, named_functions};
 use crate::frame_static_access::linked_load_declaration;
 use crate::frozen_plan::frozen_observation_type;
-use crate::function_frames::{lower_frame_body, lower_function, prepare_frame_declaration};
+use crate::function_frames::{FrameSelection, lower_function};
 use crate::hashed_collections::dictionary_value_read;
 use crate::layout_types::{mutable_receiver_type, native_source_type, shared_receiver_type};
 use crate::list_methods::set_list_element;
@@ -191,18 +191,17 @@ fn computed_static_cell(
     )?;
     let source = &sources.sources[source_index];
     let file = &sources.files[source_index];
-    let frame = prepare_frame_declaration(
+    let selection = FrameSelection {
         module,
         program,
-        lowered.body,
+        body: lowered.body,
         unions,
-        line_starts(source).into(),
         file,
-        intrinsics,
-        &[],
-        DecoratorFrame::Normal,
-        lowered.body.is_generator(),
-    )?;
+        type_arguments: &[],
+        role: DecoratorFrame::StaticInitializer,
+    };
+    let mut frame = selection.declare(line_starts(source).into(), intrinsics)?;
+    selection.declare_selected_inputs(intrinsics, selection.role.checked_role(), &mut frame)?;
     let forced = program.initializers.computed_cells(&owner);
     let key = *forced
         .first()
@@ -210,12 +209,10 @@ fn computed_static_cell(
     let module_initialization =
         (!keys.contains(&key)).then(|| ModuleInitializer::checked(&owner, key, forced, frame.span()));
     let cell = declare_computed_cell(module, program, unions, intrinsics, lowered.slot, key, frame.span());
-    let executable = program
-        .recorded
-        .executable(lowered.body, NamespaceBodyDemand::StaticInitializer)?;
-    let (mut initializer, runtime, pending, synthesized) =
-        lower_frame_body(module, program, &executable, unions, file, intrinsics, &[], &[], frame)?;
-    drop(executable);
+    let (mut initializer, runtime, pending, synthesized) = selection
+        .with_declaration(intrinsics, Ok(frame))
+        .open(NamespaceBodyDemand::StaticInitializer)?
+        .lower()?;
     // Keep an invalid initializer body ahead of the cell's carrier refusal.
     let cell = cell?;
     if initializer.return_type != cell.ty {

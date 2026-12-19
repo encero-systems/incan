@@ -116,20 +116,24 @@ fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), Strin
     recorded.select_executable("app".into(), reader.clone())?;
     let mut program = synthetic_program_context(&module, Arc::default());
     program.recorded = Arc::new(recorded);
-    let prepare = |body| {
-        FrameSelection {
-            module: &module,
-            program: &program,
-            body,
-            unions: &[],
-            file: "app.incn",
-            type_arguments: &[],
-            role: DecoratorFrame::Normal,
-        }
-        .prepare("def first(): pass\ndef second(): pass\n", &[])
+    let select = |body| FrameSelection {
+        module: &module,
+        program: &program,
+        body,
+        unions: &[],
+        file: "app.incn",
+        type_arguments: &[],
+        role: DecoratorFrame::Normal,
     };
-    let first = prepare(&module.bodies[0]);
-    let second = prepare(&module.bodies[1]);
+    let raw = select(&module.bodies[0]);
+    let declaration = raw.declare(Arc::from([0]), &[])?;
+    let unopened = raw
+        .with_declaration(&[], Ok(declaration))
+        .open(NamespaceBodyDemand::OrdinaryFrame { page_miss: "test" });
+    assert!(matches!(unopened, Err(reason) if reason == "checked frame first has no native operation table"));
+    let source = "def first(): pass\ndef second(): pass\n";
+    let first = select(&module.bodies[0]).prepare(source, &[]);
+    let second = select(&module.bodies[1]).prepare(source, &[]);
     assert!(reader.observed.lock().map_err(|error| error.to_string())?.is_empty());
 
     for (prepared, expected, length, result) in [(second, &module.bodies[1], 1, 12), (first, &module.bodies[0], 2, 7)] {

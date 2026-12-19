@@ -183,8 +183,16 @@ pub(crate) struct PreparedFrame<'a> {
 
 /// The selected checked payload, lent by the current unit or restored by its record reader.
 pub(crate) struct OpenFrame<'a> {
-    prepared: PreparedFrame<'a>,
+    frame: FrameSelection<'a>,
+    intrinsics: &'a [EnumDeclaration],
+    declaration: Result<ExecutableFrameDeclaration, crate::method_refusals::FrameRefusal>,
     executable: Cow<'a, Body>,
+}
+
+/// ABI and the operation authority required to enter a checked executable builder.
+struct ExecutableFrameDeclaration {
+    abi: FrameDeclaration,
+    operations: incan_mir_plan_native::operation_recipe::FrameOperationTable,
 }
 
 impl<'a> FrameSelection<'a> {
@@ -281,19 +289,22 @@ impl<'a> PreparedFrame<'a> {
 
     /// Open exactly the selected checked frame. Admission keeps its existing priority over an ABI refusal.
     pub(crate) fn open(self, demand: NamespaceBodyDemand) -> Result<OpenFrame<'a>, String> {
-        if self.frame.body.is_async
-            && let Ok(declaration) = &self.declaration
-            && declaration.operation_table.is_none()
-        {
-            return Err(format!(
-                "checked frame {} has no native operation table",
-                declaration.native_owner()
-            ));
-        }
+        let declaration = match self.declaration {
+            Ok(mut abi) => {
+                let operations = abi
+                    .operation_table
+                    .take()
+                    .ok_or_else(|| format!("checked frame {} has no native operation table", abi.native_owner()))?;
+                Ok(ExecutableFrameDeclaration { abi, operations })
+            }
+            Err(refusal) => Err(refusal),
+        };
         let demand = self.frame.role.executable_demand(demand);
         let executable = self.frame.program.recorded.executable(self.frame.body, demand)?;
         Ok(OpenFrame {
-            prepared: self,
+            frame: self.frame,
+            intrinsics: self.intrinsics,
+            declaration,
             executable,
         })
     }
@@ -310,7 +321,7 @@ impl OpenFrame<'_> {
         mut self,
         defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
     ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
-        let frame = self.prepared.frame;
+        let frame = self.frame;
         if defaults
             .iter()
             .any(crate::generic_callable_defaults::GenericCallableDefault::demanded)
@@ -328,10 +339,10 @@ impl OpenFrame<'_> {
             &self.executable,
             frame.unions,
             frame.file,
-            self.prepared.intrinsics,
+            self.intrinsics,
             frame.type_arguments,
             defaults,
-            self.prepared.declaration?,
+            self.declaration?,
         )
     }
 }
@@ -605,7 +616,7 @@ fn producer_declaration(
 /// Emit one checked body against its prepared ABI. Source-order lowering still settles its helper and instance
 /// requests, and signature loan checks retain their original refusal precedence.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lower_frame_body(
+fn lower_frame_body(
     module: &BodyIrModule,
     program: &ProgramContext,
     body: &Body,
@@ -614,7 +625,7 @@ pub(crate) fn lower_frame_body(
     intrinsics: &[EnumDeclaration],
     type_arguments: &[IncanType],
     callable_defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
-    declaration: FrameDeclaration,
+    ExecutableFrameDeclaration { abi, operations }: ExecutableFrameDeclaration,
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
     let FrameDeclaration {
         line_starts,
@@ -640,9 +651,9 @@ pub(crate) fn lower_frame_body(
         rust_items: _,
         required_callables: _,
         helpers,
-        operation_table,
+        operation_table: _,
         mut operation_helpers,
-    } = declaration;
+    } = abi;
     // ---- Executable locals and blocks ----
     record_lowering(program.observe_work, body, &selected_name, type_arguments, file);
     let generator = !matches!(&producer, Ok(None));
@@ -660,15 +671,13 @@ pub(crate) fn lower_frame_body(
         text_loops,
     };
     let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, start)?;
-    if let Some(table) = operation_table {
-        if !helpers.is_empty() {
-            crate::operation_recipes::lend_eager_helpers(&table, helpers, &mut operation_helpers)?;
-        }
-        builder.operation_cursor = Some(
-            crate::operation_cursor::OperationCursor::new(table).map_err(|why| format!("{}: {why}", builder.name))?,
-        );
-        builder.operation_helpers = operation_helpers;
+    if !helpers.is_empty() {
+        crate::operation_recipes::lend_eager_helpers(&operations, helpers, &mut operation_helpers)?;
     }
+    builder.operation_cursor = Some(
+        crate::operation_cursor::OperationCursor::new(operations).map_err(|why| format!("{}: {why}", builder.name))?,
+    );
+    builder.operation_helpers = operation_helpers;
     builder.forwarded_callable_defaults = callable_defaults
         .iter()
         .map(|authority| (body.params[authority.slot].local, authority.source.clone()))
