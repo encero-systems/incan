@@ -14,11 +14,18 @@ from graph_bindings import retire_graph_bindings, write_graph_bindings
 from observation import trace
 from sealed_set import payload_record_prefixes, payload_references as sealed_payload_references
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.store import PublicationOrder, Snapshot, SnapshotAdmission, begin, delete, get, keys_with_prefix
-from pub::incan_platform.store.collection import StoredPayload, inspect_payloads
+from pub::incan_platform.store import (
+    Lookup, PublicationOrder, Snapshot, SnapshotAdmission, begin, delete, get, keys_with_prefix,
+    owned, read_frame,
+)
+from pub::incan_platform.store.collection import (
+    PayloadMarking, PayloadWitnesses, StoredPayload, collect_selected_records, inspect_payloads, payload_frame,
+)
+from pub::incan_platform.store.index import IndexCursor
+from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
 from pub::incan_platform.store.failure_kind import StoreFailure
-from pub::incan_platform.store.files import StoreError, failure
-from store_path_conversion import collect_records, snapshot, store_path
+from pub::incan_platform.store.files import StoreError, failure, index_failure
+from store_path_conversion import snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from bakery_registration import (
     canonical_digest, registration_lock, registered, registered_lines,
@@ -52,14 +59,19 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     unpublished content. Unit staging is removed only under its free claim. Nothing expires by age: `keep_days`
     remains accepted for CLI compatibility and does not expire a registration.
     """
-    # 1. Expiry only removes records from the current snapshot; step 2 then finds their payloads unreachable.
-    expired = expire_unregistered(store, installed)?
+    # 1. Expiry removes records from the current snapshot before marking their payloads.
+    expired, ownership = expire_unregistered(store, installed)?
     trace(
         f"bakery {store.0}: registration collection (keep-days {keep_days} unused), expired {expired.records}/{expired.roots}",
     )
     # 2. Live views, snapshots and preparations still protect what they name.
     retire_unowned_editors(store)?
-    collected = collect_records(store, payload_references).map_err(store_failure)?
+    marking = PayloadMarking(
+        prefixes=[record_key("")] + payload_record_prefixes(),
+        known=ownership,
+        references=Some((key, value) => payload_references(key, value)),
+    )
+    collected = collect_selected_records(store_path(store), marking).map_err(store_failure)?
     # 3. Staging is cleared only under its producer's free claim.
     staging_cleared, staging_bytes = collect_staging(store)?
     return Ok(
@@ -93,19 +105,15 @@ model Registrations:
     leased: list[str]
 
 
-def expire_unregistered(store: Path, installed: list[Path] = []) -> Result[Expired, str]:
-    """
-    Tombstone the units no live root reaches and then retire orphaned project markers.
-
-    Order against registrations, lease enrollment and selector publication. Payloads, including those handed out
-    by a still-leased old store snapshot, are reclaimed separately by the substrate's existing collector.
-    """
+def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expired, PayloadWitnesses], str]:
+    """Retire unregistered units in publication order and carry their checked ownership into the payload mark."""
     graph_writes = write_graph_bindings(store)?
     guard = registration_lock(store)?
     mut order = PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(store))).map_err(store_failure)?
     registrations = read_registrations(store)?
     current = order.home().map_err(store_failure)?
-    facts = snapshot_facts(current)?
+    units = unit_inventory(current, true)?
+    facts = units.facts
     expired = expiring(store, current, facts, registrations, installed)?
     retire_graph_bindings(store, facts, expired)?
     remove_expired_records(order, current, expired)?
@@ -115,7 +123,8 @@ def expire_unregistered(store: Path, installed: list[Path] = []) -> Result[Expir
     log = store.joinpath("roots").joinpath("superseded")
     if log.is_file():
         log.unlink().map_err((error) => f"cannot {error.message()}")?
-    return Ok(Expired(kept=len(facts) - len(expired), records=len(expired), roots=len(registrations.orphaned)))
+    counts = Expired(kept=len(facts) - len(expired), records=len(expired), roots=len(registrations.orphaned))
+    return Ok((counts, units.ownership))
 
 def remove_expired_records(
     mut order: PublicationOrder, current: Snapshot, expired: dict[str, bool],
@@ -320,15 +329,41 @@ pub def unit_facts(store: Path) -> Result[dict[str, list[Fact]], str]:
 
 
 def snapshot_facts(current: Snapshot) -> Result[dict[str, list[Fact]], str]:
-    """Decode unit and installed-library reachability from the same manifest as the selectors."""
-    mut facts: dict[str, list[Fact]] = {}
-    for key in keys_with_prefix(current, record_key("")).map_err(store_failure)?:
-        match get(current, key).map_err(store_failure)?:
-            None => pass
-            Some(value) =>
-                alternatives = checked_variants(key, value).map_err(store_failure)?
-                facts[alternatives[0].fact.identity] = [variant.fact for variant in alternatives]
-    return Ok(facts)
+    """Read the selected facts without retaining a collection inventory."""
+    return Ok(unit_inventory(current, false)?.facts)
+
+
+model UnitInventory:
+    """Unit facts used for root traversal and the checked payload ownership the collector can reuse."""
+
+    facts: dict[str, list[Fact]] = {}
+    ownership: PayloadWitnesses = PayloadWitnesses()
+
+
+def unit_inventory(current: Snapshot, retain_payloads: bool) -> Result[UnitInventory, str]:
+    """Share one admitted segment backing across unit decodes for this home snapshot."""
+    begin_segment_reads()
+    result = read_units(current, retain_payloads)
+    end_segment_reads()
+    return result
+
+
+def read_units(current: Snapshot, retain_payloads: bool) -> Result[UnitInventory, str]:
+    """Select a unit's extent and authenticate its facts and ownership in one frame read."""
+    mut units = UnitInventory()
+    mut cursor = IndexCursor.open(current.root, current.index, record_key(""))
+    while let Some(entry) = cursor.next().map_err(index_failure).map_err(store_failure)?:
+        if let Some(location) = entry.location:
+            if location.tombstone:
+                continue
+            if let Lookup.Found(value) = read_frame(current.root, entry.key, location).map_err(store_failure)?:
+                variants = checked_variants(entry.key, owned(value)).map_err(store_failure)?
+                if retain_payloads:
+                    units.ownership.remember(payload_frame(entry.key, location), unit_payloads(variants)).map_err(
+                        store_failure,
+                    )?
+                units.facts[variants[0].fact.identity] = [variant.fact for variant in variants]
+    return Ok(units)
 
 
 pub def fact_reaches(facts: list[Fact]) -> list[str]:
@@ -359,14 +394,19 @@ pub def reached_from(roots: list[str], reaches: dict[str, list[str]]) -> dict[st
 
 def payload_references(key: str, value: bytes) -> Result[list[str], StoreError]:
     """Decode payload ownership at its family's boundary; malformed units abort collection before any unlink."""
-    if key.startswith("incan.bakery.unit\t"):
-        mut payloads: list[str] = []
-        for variant in checked_variants(key, value)?:
-            for file in variant.fact.files:
-                payloads.append(file.digest)
-            payloads.extend(variant.receipts)
-        return Ok(payloads)
+    if key.startswith(record_key("")):
+        return Ok(unit_payloads(checked_variants(key, value)?))
     return sealed_payload_references(key, value)
+
+
+def unit_payloads(variants: Borrowed[list[UnitVariant]]) -> list[str]:
+    """Project the digests from typed unit fields without retaining the encoded record."""
+    mut payloads: list[str] = []
+    for variant in variants:
+        for file in variant.fact.files:
+            payloads.append(file.digest)
+        payloads.extend(variant.receipts)
+    return payloads
 
 
 def checked_variants(key: str, value: bytes) -> Result[list[UnitVariant], StoreError]:

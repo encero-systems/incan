@@ -6,11 +6,17 @@ from rust::std::process import Command, exit
 from std.primitives.environ import read
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
-from loaf.store import Snapshot, begin, check_retained, claim, commit_group, get, lease, put, snapshot, view_snapshot
-from loaf.store.collection import collect_layouts
+from loaf.store import (
+    Lookup, Snapshot, begin, check_retained, claim, commit, commit_group, get, lease, locate_value,
+    owned, put, read_counts, read_frame, snapshot, view_snapshot,
+)
+from loaf.store.collection import (
+    PayloadMarking, PayloadWitnesses, collect_layouts, collect_records, collect_selected_records, payload_frame,
+)
 from loaf.store.disk import root as disk_root
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import observe_work
+from loaf.store.files import StoreError, observe_work
+from loaf.store.index import Location
 from loaf.store.memory import root as memory_root
 from loaf.store.path import StorePath
 from loaf.store.reader_leases import DiskReader, lock_entry
@@ -18,7 +24,59 @@ from loaf.store.release_readers import exact_reader_path
 from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
 
 static reads: dict[str, int] = {}
+static owner_decodes: int = 0
 const CRASH_ROOT: str = "INCAN_TEST_INTERRUPTED_SNAPSHOT_ROOT"
+
+
+pub def test_payload_mark_opens_only_owning_frames_and_reuses_authenticated_ownership() -> Result[None, str]:
+    """Measure the collection's physical frame accesses and the codec calls for the same selected unit."""
+    root = memory_root()
+    key = "unit/one"
+    mut writes = begin(store_result(snapshot(root))?)
+    writes = put(writes, key, b"unit")
+    for row in range(12):
+        writes = put(writes, f"unrelated/{row}", b"other")
+    selected = store_result(commit(writes))?
+    location = match store_result(locate_value(selected, key))?:
+        Some(found) => found
+        None => return Err("the unit fixture is missing")
+
+    before = read_counts().records
+    owner_decodes = 0
+    _ = selected_digests(root, key, location)?
+    _ = store_result(collect_records(root, decode_owner))?
+    baseline_frames = read_counts().records - before
+    baseline_decodes = owner_decodes.clone()
+
+    before_selected = read_counts().records
+    owner_decodes = 0
+    digests = selected_digests(root, key, location)?
+    mut known = PayloadWitnesses()
+    store_result(known.remember(payload_frame(key, location), digests))?
+    marking = PayloadMarking(
+        prefixes=["unit/"], known=known,
+        references=Some((key, value) => decode_owner(key, value)),
+    )
+    _ = store_result(collect_selected_records(root, marking))?
+    selected_frames = read_counts().records - before_selected
+    println(f"payload marking: frames {baseline_frames}->{selected_frames}, unit decodes {baseline_decodes}->{owner_decodes}")
+    assert baseline_frames == 14 and selected_frames == 1
+    assert baseline_decodes == 2 and owner_decodes == 1
+    return Ok(None)
+
+
+def selected_digests(root: StorePath, key: str, location: Location) -> Result[list[str], str]:
+    """Derive expiry's ownership once from its authenticated selected frame."""
+    match store_result(read_frame(root, key, location))?:
+        Lookup.Found(value) => return store_result(decode_owner(key, owned(value)))
+        _ => return Err("the unit fixture is not live")
+
+
+def decode_owner(key: str, value: bytes) -> Result[list[str], StoreError]:
+    """Count the unit codec independently of physical frame reads."""
+    if key.startswith("unit/") and value == b"unit":
+        owner_decodes += 1
+    return Ok([])
 
 
 pub def test_snapshot_registrations_end_with_the_last_reader() -> Result[None, str]:
