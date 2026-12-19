@@ -10,19 +10,29 @@ from pub::internal_models.graph_crumb_fields import encode_graph_row, integer as
 from engine_proof_pages import demand_values, frame_values, render_proof, stage_pages
 from record_pages import PAGE_ROWS, size_limit
 from engine_proof_records import PROOF, proof_description
+from engine_proof_lifetime import report_key, withdraw_proof_contents
 from engine_lowering_evidence import LoweringWork, ProofSelection
 from engine_programs import ProgramOutcome
-from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, put
-from store_path_conversion import snapshot
+from pub::incan_platform.store import (
+    PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin_compared, get, put, view_snapshot,
+)
+from pub::incan_platform.store.history import acquire_revision, current_revision
+from pub::incan_platform.store.history_state import default_policy
+from pub::incan_platform.store.replay_control import retain_locator, retained_locator
+from store_path_conversion import snapshot, store_path
 from pub::incan_platform.error_text import store_result
 from files import json_text, parse_json
 from trace_adapter import worker_retirements, worker_waits
 
 
+pub const PROOF_VIEW: str = "engine-proof-history"
+
+
 pub def retain(store: Path, run: str, capture: CaptureCounters, produced: Borrowed[ProgramOutcome]) -> Result[str, str]:
     """Retain one requested report; ordinary unchanged requests never write a report or grow the store."""
-    selected = store_result(snapshot(store))?
-    _ = store_result(commit(prepare_report(selected, run, capture, produced)?))?
+    mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(store))))?
+    transaction = prepare_report(store_result(order.home())?, run, capture, produced)?
+    _ = store_result(order.commit([transaction]))?
     return Ok(run)
 
 
@@ -85,7 +95,7 @@ pub def prepare_report(
         "store_digest_only_payload_bytes": produced.store_digest_only_payload_bytes,
         "store_digest_only_reads": produced.store_digest_only_reads,
     }
-    mut transaction = begin(selected)
+    mut transaction = begin_proof(selected, run)?
     for field, reasons in [("worker-retirements", worker_retirements()), ("worker-waits", worker_waits())]:
         if len(reasons) != 0:
             encoded = json_text(JsonValue.array([JsonValue.string(reason) for reason in reasons]))?
@@ -104,6 +114,18 @@ pub def prepare_report(
                     return Err(reason)
     summary = encode_proof(run, produced.checker_reuse, counts, produced.artifact_refusals, [], [])?
     stage_pages(transaction, report_key(run), run, summary, produced.frame_reads, produced.graph_demands, lowering)?
+    return Ok(transaction)
+
+
+def begin_proof(selected: Snapshot, run: str) -> Result[Transaction, str]:
+    """Keep the previous report solely in the history of the proof view that published it."""
+    proof = store_result(view_snapshot(selected, PROOF_VIEW))?
+    if store_result(retained_locator(proof, run))? is not None:
+        return Err(f"proof run {run} already has a retained publication")
+    mut transaction = begin_compared(proof)
+    transaction.history_default = Some(default_policy(proof.root.placement != "disk"))
+    withdraw_proof_contents(proof, transaction)?
+    store_result(retain_locator(transaction, run, selected.generation + 1))?
     return Ok(transaction)
 
 
@@ -133,7 +155,7 @@ pub def report(store: Path, run: str, selection: Option[ProofSelection] = None) 
     for character in run:
         if character not in "0123456789abcdef":
             return Err(f"invalid proof run id {run}")
-    selected = store_result(snapshot(store))?
+    selected = proof_selection(store_result(snapshot(store))?, run)?
     match store_result(get(selected, report_key(run)))?:
         None => return Err("no retained proof report for this run")
         Some(encoded) =>
@@ -144,9 +166,17 @@ pub def report(store: Path, run: str, selection: Option[ProofSelection] = None) 
             return json_text(JsonValue.object(rendered))
 
 
-def report_key(run: str) -> str:
-    """The record family of proof reports explicitly retained by their caller."""
-    return f"incan.engine.proofs\t{run}"
+def proof_selection(home: Snapshot, run: str) -> Result[Snapshot, str]:
+    """Select the publication that owns the complete proof group with one exact lookup."""
+    proof = store_result(view_snapshot(home, PROOF_VIEW))?
+    match store_result(retained_locator(proof, run))?:
+        None => return Ok(home)
+        Some(revision) =>
+            if revision == current_revision(proof):
+                return Ok(proof)
+            return store_result(acquire_revision(
+                proof.root, PROOF_VIEW, revision, default_policy(proof.root.placement != "disk"),
+            ))
 
 
 def worker_evidence_key(run: str, field: str) -> str:

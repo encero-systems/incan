@@ -11,6 +11,7 @@ from bakery_selection_roots import (
 )
 from bakery_views import layout_identity
 from editor_view_owners import retire_unowned_editors
+from engine_proof_lifetime import settle_legacy_proofs
 from files import make_directory, read
 from graph_bindings import retire_graph_bindings, write_graph_bindings
 from observation import trace
@@ -136,10 +137,11 @@ def remove_expired_records(
     mut order: PublicationOrder, current: Snapshot, expired: dict[str, bool], stale: list[str],
 ) -> Result[None, str]:
     """Tombstone records and their name bindings in the publication that selected the expiry candidates."""
-    if len(expired) == 0 and len(stale) == 0:
+    mut transaction = begin(current)
+    settle_legacy_proofs(current, transaction)?
+    if len(expired) == 0 and len(stale) == 0 and len(transaction.writes) == 0:
         order.release()
         return Ok(None)
-    mut transaction = begin(current)
     for key in stale:
         stage_remove_binding(transaction, key).map_err(store_failure)?
     for identity in expired.keys():

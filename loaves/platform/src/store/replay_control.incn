@@ -3,10 +3,12 @@
 from std.primitives.crumb.values import Value
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
-from loaf.store import Lookup, Snapshot, ViewRoot, owned, read_frame, sync_pages
+from rust::std::rc import Rc
+from loaf.store import Lookup, Snapshot, Transaction, ViewRoot, get, owned, read_frame, stage_put, sync_pages
 from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, index_failure, publication_staging, remove_tree
+from loaf.store.history_index import history_int, history_integer
 from loaf.store.history_policy import ViewHistory
 from loaf.store.index import Entry, IndexCursor, PageWriter, insert, install_pack, installed_reference, page_directory
 from loaf.store.path import StorePath
@@ -14,6 +16,7 @@ from loaf.store.record_rows import StoreRow
 
 pub const JOURNAL_PREFIX: str = "incan.store.record-journal/1\t"
 const EXPIRY_PREFIX: str = "incan.store.record-replay-expiry/1\t"
+const LOCATOR_PREFIX: str = "incan.store.retained-locator/1\t"
 const GENERATION_BASE: int = 1000000000000000000
 
 
@@ -23,6 +26,23 @@ pub def journal_expiry(batch: str, revision: int) -> Result[Write, StoreError]:
     key = f"{expiry_boundary(revision)}{identity}"
     value = expiry_shape().encode(key, [Value.Text(batch)])?
     return Ok(Write(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ANY))
+
+
+pub def retain_locator(mut transaction: Transaction, owner: str, revision: int) -> Result[None, StoreError]:
+    """Keep an exact historical address until the selected view's retention floor passes its revision."""
+    key = LOCATOR_PREFIX + owner
+    stage_put(transaction, key, locator_shape().encode(key, [history_integer(revision)])?)
+    transaction.writes.append(Rc.new[Write](journal_expiry(key, revision)?))
+    return Ok(None)
+
+
+pub def retained_locator(selected: Snapshot, owner: str) -> Result[Option[int], StoreError]:
+    """Resolve an owner's revision directly from its selected locator."""
+    key = LOCATOR_PREFIX + owner
+    if let Some(data) = get(selected, key)?:
+        cells = locator_shape().decode(key, data)?
+        return Ok(Some(history_int(key, cells[0])?))
+    return Ok(None)
 
 
 pub def replay_floor(view: Snapshot) -> Option[int]:
@@ -95,13 +115,18 @@ def expired_entries(selected: Snapshot, floor: int) -> Result[list[Entry], Store
                 cells = expiry_shape().decode(entry.key, owned(value))?
                 if let Value.Text(batch) = cells[0]:
                     identity = hexlify(sha256.digest(batch.encode("utf-8")))
-                    if not batch.startswith(JOURNAL_PREFIX) or "\tbatch\t" not in batch or not entry.key.endswith(identity):
-                        return Err(failure(StoreFailure.Integrity, entry.key, "expiry entry names a non-journal record"))
+                    if not replay_owned(batch) or not entry.key.endswith(identity):
+                        return Err(failure(StoreFailure.Integrity, entry.key, "expiry entry names a non-replay record"))
                     drops.append(Entry(key=entry.key, location=None, child=""))
                     drops.append(Entry(key=batch, location=None, child=""))
                     continue
         return Err(failure(StoreFailure.Integrity, entry.key, "invalid replay expiry entry"))
     return Ok(drops)
+
+
+def replay_owned(key: str) -> bool:
+    """Limit expiry entries to records whose owner is the view's retained history."""
+    return key.startswith(LOCATOR_PREFIX) or (key.startswith(JOURNAL_PREFIX) and "\tbatch\t" in key)
 
 
 def selected_root(entry: ViewRoot, changes: Borrowed[dict[str, str]], pack: str) -> ViewRoot:
@@ -119,3 +144,8 @@ def expiry_boundary(revision: int) -> str:
 def expiry_shape() -> StoreRow:
     """Describe the exact record key owned by one expiry coordinate."""
     return StoreRow.define(b"\x91\xb8\x48\x9c\x9f\xc1\x00", EXPIRY_PREFIX, [("batch", "string")])
+
+
+def locator_shape() -> StoreRow:
+    """Describe the exact logical revision where one retained owner published its records."""
+    return StoreRow.define(b"locrev\x00", "incan.store.retained-locator/1", [("revision", "i64")])
