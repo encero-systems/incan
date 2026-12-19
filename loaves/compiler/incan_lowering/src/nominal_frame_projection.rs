@@ -8,10 +8,15 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use internal_models_native::namespace_nominal_records::{
-    ClosureBranch, ClosureFrameFacts, ExternalUseOrder, FrameDemandFacts, NominalFrameFacts, RuntimeCallFacts,
+    ClosureBranch, ClosureFrameFacts, CollectionCallKind, ExternalUseOrder, FrameDemandFacts, NominalFrameFacts,
+    RuntimeCallFacts, StaticCollectionOperation,
+};
+use internal_models_native::namespace_operation_sites::{
+    CheckedOperation, CheckedOperationSites, OperationAddress, OperationFact, OperationFactKind, OperationInput,
+    OperationSiteBuilder,
 };
 
-use super::frame_walk::StatementSelection;
+use super::frame_walk::{ReachedStatement, StatementSelection};
 use super::{
     DeclaredFrameInput, FrameNativeUse, GenericCall, checked_native_use, closure_frames, member_read, native_call,
     records_nominal_frame, visit_declared_inputs,
@@ -194,7 +199,7 @@ fn project_frame<'body>(
         Some(generator),
         &storage,
         Some(&module.static_declarations),
-        |input, start| projection.observe(body, input, start),
+        |input, start, site| projection.observe(body, input, start, site),
         Some(&mut visit_statement),
     );
     for (address, statements, result, start) in scopes {
@@ -216,7 +221,7 @@ fn project_frame<'body>(
     if let Some((result, start)) = evaluator_result
         && let Some(copy) = crate::frame_clone_uses::closure_result_copy(body, result, start)
     {
-        projection.observe(body, DeclaredFrameInput::OwnedClone(copy), start);
+        projection.observe(body, DeclaredFrameInput::OwnedClone(copy), start, None);
     }
     let mut demands = projection.finish();
     demands.generator = generator;
@@ -242,11 +247,28 @@ fn project_frame<'body>(
 #[derive(Default)]
 struct DemandProjection {
     facts: FrameDemandFacts,
+    sites: OperationSiteBuilder,
+    operations: Vec<CheckedOperation>,
     last_external: Option<usize>,
     nonlexical: bool,
 }
 
 impl DemandProjection {
+    /// Reuse the reached statement's lexical prefix and keep the original input position.
+    fn record_operation(
+        &mut self,
+        reached: ReachedStatement<'_>,
+        input: OperationInput,
+        kind: OperationFactKind,
+        position: usize,
+    ) {
+        let site = self.sites.statement(reached.branches, reached.position);
+        self.operations.push(CheckedOperation {
+            address: OperationAddress { site, input },
+            facts: vec![OperationFact { kind, position }],
+        });
+    }
+
     /// Record the merge order of linkage and native effects across source operands.
     fn ordered(&mut self, order: ExternalUseOrder, start: usize) {
         self.nonlexical |= self.last_external.is_some_and(|last| last > start);
@@ -255,7 +277,13 @@ impl DemandProjection {
     }
 
     /// Retain the checked declaration associated with one reached executable operation.
-    fn observe(&mut self, body: &Body, input: DeclaredFrameInput<'_>, start: usize) {
+    fn observe(
+        &mut self,
+        body: &Body,
+        input: DeclaredFrameInput<'_>,
+        start: usize,
+        site: Option<ReachedStatement<'_>>,
+    ) {
         match input {
             DeclaredFrameInput::Runtime(path) | DeclaredFrameInput::TypedRuntime(path, _) => {
                 let local = match input {
@@ -270,6 +298,16 @@ impl DemandProjection {
                 self.ordered(ExternalUseOrder::Runtime, start);
             }
             DeclaredFrameInput::Collection(call) => {
+                if matches!(&call.kind, CollectionCallKind::Race(_))
+                    && let Some(site) = site
+                {
+                    self.record_operation(
+                        site,
+                        OperationInput::Primary,
+                        OperationFactKind::Collection,
+                        self.facts.collection_calls.len(),
+                    );
+                }
                 self.facts.collection_calls.push(call);
                 self.ordered(ExternalUseOrder::Collection, start);
             }
@@ -279,7 +317,12 @@ impl DemandProjection {
                 }
                 self.facts.clone_calls.push(call);
             }
-            DeclaredFrameInput::Format(format) => self.facts.formats.push(format),
+            DeclaredFrameInput::Format(input, format) => {
+                if let Some(site) = site {
+                    self.record_operation(site, input, OperationFactKind::Format, self.facts.formats.len());
+                }
+                self.facts.formats.push(format);
+            }
             DeclaredFrameInput::OwnedClone(clone) => {
                 self.ordered(ExternalUseOrder::OwnedClone, start);
                 self.facts.owned_clones.push(clone);
@@ -291,6 +334,18 @@ impl DemandProjection {
                 self.facts.static_writes.push(write);
             }
             DeclaredFrameInput::StaticCollectionRead(read) => {
+                if matches!(
+                    read.operation,
+                    StaticCollectionOperation::StructuralComparison(_) | StaticCollectionOperation::TextComparison(_)
+                ) && let Some(site) = site
+                {
+                    self.record_operation(
+                        site,
+                        OperationInput::Primary,
+                        OperationFactKind::StaticCollection,
+                        self.facts.static_collections.len(),
+                    );
+                }
                 self.ordered(ExternalUseOrder::StaticCollectionRead, start);
                 self.facts.static_collections.push(read);
             }
@@ -326,6 +381,12 @@ impl DemandProjection {
     /// Keep a merge row only when source offsets and declaration families cannot recover the order.
     fn finish(mut self) -> FrameDemandFacts {
         let facts = &mut self.facts;
+        if !self.operations.is_empty() {
+            facts.operation_sites = Some(CheckedOperationSites {
+                sites: self.sites.finish(),
+                operations: self.operations,
+            });
+        }
         if facts.collection_calls.is_empty()
             && facts.owned_clones.is_empty()
             && facts.static_writes.is_empty()

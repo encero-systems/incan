@@ -50,7 +50,7 @@ impl FrameSelection<'_> {
             Some(generator),
             storage,
             Some(&self.program.statics),
-            |input, start| {
+            |input, start, _| {
                 if selected.is_err() {
                     return;
                 }
@@ -104,7 +104,7 @@ impl FrameSelection<'_> {
                 native_owner,
                 dependencies,
             ),
-            DeclaredFrameInput::Format(format) => self.retain_native_use(
+            DeclaredFrameInput::Format(_, format) => self.retain_native_use(
                 FrameNativeUse::Format(&format),
                 intrinsics,
                 location(format.start),

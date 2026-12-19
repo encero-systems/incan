@@ -11,6 +11,7 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{CloneReceiverStep, FrameFormatFacts};
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::decls::{has_derive, library_enum_item, library_item};
 use crate::frame_collection_uses::{checked_collection_fields, selected_field_type};
@@ -20,20 +21,27 @@ use crate::layout_types::shared_receiver_type;
 use crate::numerics::has_sized_numeric;
 
 /// Retain the checked sites where the formatter can require a native trait operation.
-pub(crate) fn visit_format_uses(body: &Body, statement: &Statement, mut retain: impl FnMut(FrameFormatFacts)) {
-    let mut observe = |operand: &Operand, style| {
+pub(crate) fn visit_format_uses(
+    body: &Body,
+    statement: &Statement,
+    mut retain: impl FnMut(OperationInput, FrameFormatFacts),
+) {
+    let mut observe = |input, operand: &Operand, style| {
         let Operand::Place(read) = operand else { return };
         let Some(local) = read.place.local_id().map(|local| local.index()) else {
             return;
         };
         if let Some(indexed) = checked_frozen_format_path(body, operand) {
-            retain(FrameFormatFacts {
-                local,
-                fields: Vec::new(),
-                indexed,
-                style,
-                start: statement.span.start,
-            });
+            retain(
+                input,
+                FrameFormatFacts {
+                    local,
+                    fields: Vec::new(),
+                    indexed,
+                    style,
+                    start: statement.span.start,
+                },
+            );
             return;
         }
         if style == FormatStyle::Display
@@ -56,13 +64,16 @@ pub(crate) fn visit_format_uses(body: &Body, statement: &Statement, mut retain: 
             checked_collection_fields(&read.place)
         };
         if let Some(fields) = fields {
-            retain(FrameFormatFacts {
-                local,
-                fields,
-                indexed: Vec::new(),
-                style,
-                start: statement.span.start,
-            });
+            retain(
+                input,
+                FrameFormatFacts {
+                    local,
+                    fields,
+                    indexed: Vec::new(),
+                    style,
+                    start: statement.span.start,
+                },
+            );
         }
     };
     visit_format_operands(body, statement, &mut observe);
@@ -95,16 +106,16 @@ pub(crate) fn checked_frozen_format_path(body: &Body, operand: &Operand) -> Opti
 pub(crate) fn visit_format_operands(
     body: &Body,
     statement: &Statement,
-    mut observe: impl FnMut(&Operand, FormatStyle),
+    mut observe: impl FnMut(OperationInput, &Operand, FormatStyle),
 ) {
     match &statement.kind {
         StatementKind::Assign {
             rvalue: Rvalue::Format(parts),
             ..
         } => {
-            for part in parts {
+            for (position, part) in parts.iter().enumerate() {
                 if let FormatPart::Expr { operand, style } = part {
-                    observe(operand, *style);
+                    observe(OperationInput::FormatPart(position), operand, *style);
                 }
             }
         }
@@ -113,21 +124,23 @@ pub(crate) fn visit_format_operands(
             args,
             ..
         } if matches!(call.builtin, Some(BuiltinFnId::Str | BuiltinFnId::Print)) => {
-            for operand in args.iter().filter_map(|argument| argument.as_one()) {
-                observe(operand, FormatStyle::Display);
+            for (position, argument) in args.iter().enumerate() {
+                if let Some(operand) = argument.as_one() {
+                    observe(OperationInput::WrittenArgument(position), operand, FormatStyle::Display);
+                }
             }
         }
         StatementKind::Return { value: Some(operand) }
             if body.return_type == IncanType::Primitive(IncanPrimitiveType::Str) && body.returned_view.is_none() =>
         {
-            observe(operand, FormatStyle::Display);
+            observe(OperationInput::Result, operand, FormatStyle::Display);
         }
         StatementKind::Assert {
             kind: AssertionKind::Condition { cond },
             message: Some(operand),
             ..
         } if !matches!(cond, Operand::Constant(Constant::Bool(true))) => {
-            observe(operand, FormatStyle::Display);
+            observe(OperationInput::WrittenArgument(1), operand, FormatStyle::Display);
         }
         _ => {}
     }

@@ -75,6 +75,7 @@ pub mod manifest_cache;
 pub mod namespace_headers;
 pub mod namespace_layout_records;
 pub mod namespace_nominal_records;
+pub mod namespace_operation_sites;
 pub mod namespace_order;
 pub mod namespace_proof;
 pub mod namespace_references;

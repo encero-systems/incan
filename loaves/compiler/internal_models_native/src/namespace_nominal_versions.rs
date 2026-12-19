@@ -243,6 +243,8 @@ nominal_profiles! {
     RaceCallbacks = 81, "namespace nominal frames with checked race callbacks";
     /// Callable default facts have field-addressed parameter uses and supplier alternatives.
     TypedCallableDefaults = 82, "namespace nominal frames with typed callable defaults";
+    /// Checked native operation addresses and references to existing positioned input facts.
+    OperationSites = 83, "namespace nominal frames with checked operation sites";
 }
 
 impl NominalFrameVersion {
@@ -617,6 +619,11 @@ impl NominalFrameVersion {
     /// Whether callable default evidence uses the typed field dictionary.
     pub fn has_typed_callable_defaults(self) -> bool {
         self >= Self::TypedCallableDefaults
+    }
+
+    /// Whether this frame profile can hold a checked lexical directory for operation closure.
+    pub fn has_operation_sites(self) -> bool {
+        self >= Self::OperationSites
     }
 
     /// Whether the existing omission field grants default computation selections for named calls.

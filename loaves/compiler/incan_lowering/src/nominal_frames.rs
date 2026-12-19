@@ -25,6 +25,7 @@ use crate::type_parameters::{
 mod calls;
 mod native_calls;
 use calls::{GenericCall, visit_nominal_calls};
+use internal_models_native::namespace_operation_sites::OperationInput;
 pub(crate) use native_calls::native_call;
 use native_calls::{future_result_type, selected_native_call};
 
@@ -206,7 +207,7 @@ pub(crate) fn visit_runtime_calls<'a>(
         None,
         &FrameStorageFacts::default(),
         None,
-        |input, start| {
+        |input, start, _| {
             if let DeclaredFrameInput::Runtime(path) | DeclaredFrameInput::TypedRuntime(path, _) = input {
                 visit(path, start);
             }
@@ -258,7 +259,7 @@ pub(crate) enum DeclaredFrameInput<'a> {
     /// Checked plain-local clone whose native carrier is selected after closing its receiver.
     Clone(CloneCallFacts),
     /// A formatting site belonging to this executable.
-    Format(FrameFormatFacts),
+    Format(OperationInput, FrameFormatFacts),
     /// Stored authority for an implicit copy.
     OwnedClone(OwnedCloneFacts),
     /// Checked borrower of a whole static model's native guard.
@@ -280,16 +281,16 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
     generator: Option<bool>,
     storage: &FrameStorageFacts,
     statics: Option<&[incan_semantics_core::body_ir::StaticDeclaration]>,
-    mut visit: impl FnMut(DeclaredFrameInput<'a>, usize),
+    mut visit: impl FnMut(DeclaredFrameInput<'a>, usize, Option<frame_walk::ReachedStatement<'_>>),
     reached: Option<&'visit mut StatementSites<'a, 'visit>>,
 ) {
     let generator = generator.map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from);
-    let mut reached = reached.map(|visit| ReachedSites {
+    let mut reached = ReachedSites {
         branches: Vec::new(),
         text_loops: Vec::new(),
-        visit,
+        visit: reached,
         named_return_source: None,
-    });
+    };
     let mut cursors = BTreeMap::new();
     visit_block(
         body,
@@ -298,6 +299,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
         false,
         &mut false,
         &mut |statement, site| {
+            let mut visit = |input, start| visit(input, start, site);
             let start = statement.span.start;
             if let Some(result) = site.and_then(|site| site.match_result) {
                 if let incan_semantics_core::body_ir::StatementKind::Assign { place, .. } = &statement.kind
@@ -387,7 +389,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 }
             }
         },
-        reached.as_mut(),
+        Some(&mut reached),
     );
 }
 
@@ -448,7 +450,7 @@ pub(crate) fn closure_format_uses(owner: &Body, statements: &[Statement]) -> Vec
         &mut false,
         &mut |statement, site| {
             if site.is_some_and(|site| site.match_result.is_none()) {
-                crate::frame_format_uses::visit_format_uses(owner, statement, |format| formats.push(format));
+                crate::frame_format_uses::visit_format_uses(owner, statement, |_, format| formats.push(format));
             }
         },
         None,

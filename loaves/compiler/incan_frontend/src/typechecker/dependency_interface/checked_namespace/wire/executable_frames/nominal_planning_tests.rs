@@ -1,6 +1,10 @@
 use super::{GenericCallFacts, NominalFrameFacts, decode_nominal_frames, encode_nominal_frames};
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind, generic};
 use internal_models_native::namespace_nominal_records::{ClosureBranch, ClosureRegion};
+use internal_models_native::namespace_operation_sites::{
+    CheckedOperation, CheckedOperationSites, LexicalComponent, OperationAddress, OperationFact, OperationFactKind,
+    OperationInput, OperationSiteBuilder, SiteOrdinal,
+};
 
 /// Preserve checked frame storage and a named member selection without any executable frame.
 #[test]
@@ -20,6 +24,75 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
     check_collection_and_clone_fields(&mut frame)?;
     check_branch_and_collection_access(&mut frame)?;
     check_static_collection_fields(frame)
+}
+
+/// Distinguish same-byte operations by their original checked input slots and refuse unbound positions.
+#[test]
+fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> Result<(), String> {
+    let mut frame = base_nominal_frame();
+    let old = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(decode_nominal_frames(&old)?[0].demands.operation_sites.is_none());
+
+    let mut prefixes = OperationSiteBuilder::default();
+    let statement = prefixes.intern(None, LexicalComponent::Statement(2));
+    let else_arm = prefixes.intern(Some(statement), LexicalComponent::Else);
+    let format = prefixes.intern(Some(else_arm), LexicalComponent::Statement(0));
+    assert_eq!(prefixes.intern(Some(else_arm), LexicalComponent::Statement(0)), format);
+    let operation = |position| CheckedOperation {
+        address: OperationAddress {
+            site: format,
+            input: OperationInput::FormatPart(position),
+        },
+        facts: vec![OperationFact {
+            kind: OperationFactKind::Runtime,
+            position: 0,
+        }],
+    };
+    frame.demands.operation_sites = Some(CheckedOperationSites {
+        sites: prefixes.finish(),
+        operations: vec![operation(1), operation(4)],
+    });
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(matches!(
+        super::decode_nominal_frame_atoms(&encoded)?.1,
+        super::NominalFrameVersion::OperationSites
+    ));
+    assert_eq!(
+        decode_nominal_frames(&encoded)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+
+    let sites = frame
+        .demands
+        .operation_sites
+        .as_mut()
+        .ok_or("missing operation sites")?;
+    sites.operations[1].address.input = OperationInput::FormatPart(1);
+    let malformed = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(matches!(decode_nominal_frames(&malformed), Err(why) if why.contains("duplicate checked operation")));
+
+    let sites = frame
+        .demands
+        .operation_sites
+        .as_mut()
+        .ok_or("missing operation sites")?;
+    sites.operations[1].address.input = OperationInput::FormatPart(4);
+    sites.operations[1].facts[0].position = 1;
+    let malformed = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(matches!(decode_nominal_frames(&malformed), Err(why) if why.contains("absent fact")));
+
+    let sites = frame
+        .demands
+        .operation_sites
+        .as_mut()
+        .ok_or("missing operation sites")?;
+    sites.operations[1].facts[0].position = 0;
+    sites.sites[0].parent = Some(SiteOrdinal(0));
+    let malformed = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(
+        matches!(decode_nominal_frames(&malformed), Err(why) if why.contains("invalid or duplicate checked lexical prefix"))
+    );
+    Ok(())
 }
 
 /// Start with checked generic storage and member selection, before any optional demand fields are added.
@@ -42,6 +115,7 @@ fn base_nominal_frame() -> NominalFrameFacts {
             rebindable: true,
         }],
         demands: super::FrameDemandFacts {
+            operation_sites: None,
             generator: true,
             receiver_aliases: vec![(1, 0)],
             carriers: vec![

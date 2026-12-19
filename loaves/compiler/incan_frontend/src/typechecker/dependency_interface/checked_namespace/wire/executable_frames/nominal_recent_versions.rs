@@ -11,9 +11,11 @@ use internal_models_native::namespace_nominal_records::{
 pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
     let mut required = None;
     for frame in frames {
-        required = required.max(recent_frame_version(&frame.demands));
-        if required == Some(Version::TypedCallableDefaults) {
-            break;
+        if frame.demands.operation_sites.is_some() {
+            return Some(Version::OperationSites);
+        }
+        if required < Some(Version::TypedCallableDefaults) {
+            required = required.max(recent_frame_version(&frame.demands));
         }
     }
     required

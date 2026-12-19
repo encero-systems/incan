@@ -114,7 +114,7 @@ pub(crate) fn visit_value_reads(
             retain(read);
         }
     };
-    crate::frame_format_uses::visit_format_operands(body, source, |operand, style| {
+    crate::frame_format_uses::visit_format_operands(body, source, |_, operand, style| {
         observe(operand, Some(StaticCollectionOperation::Format(style)));
     });
     let field_copy = Some(StaticCollectionOperation::FieldCopy);

@@ -27,12 +27,18 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     if selected.has_typed_callable_defaults() {
         descriptions.extend(callable_default_shapes());
     }
+    if selected.has_operation_sites() {
+        descriptions.extend(crate::namespace_operation_sites::checked_operation_descriptions());
+    }
     let common = common_fields(selected);
-    let tail = if selected >= NominalFrameVersion::SelectedEffects {
+    let mut tail = if selected >= NominalFrameVersion::SelectedEffects {
         checked_access_tail(selected)
     } else {
         predecessor_tail(selected)
     };
+    if selected.has_operation_sites() {
+        tail.push_str(",option<record@6e6f70736974>");
+    }
     descriptions.push(model_description(
         ROOT,
         selected.model(),

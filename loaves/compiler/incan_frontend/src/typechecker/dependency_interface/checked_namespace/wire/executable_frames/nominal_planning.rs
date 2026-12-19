@@ -42,6 +42,9 @@ use demands::{project_demands, restore_demands};
 #[path = "nominal_runtime_facts.rs"]
 mod runtime_facts;
 
+#[path = "nominal_operation_sites.rs"]
+mod operation_sites;
+
 #[path = "nominal_recent_versions.rs"]
 mod recent_versions;
 use recent_versions::additional_read_version;

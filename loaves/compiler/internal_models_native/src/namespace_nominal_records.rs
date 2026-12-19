@@ -78,6 +78,9 @@ pub struct NominalFrameFacts {
 /// Statement-derived facts independently usable with any checked specialization of an authored frame.
 #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FrameDemandFacts {
+    /// Checked positions for native operations. Predecessor frames have no position authority.
+    #[serde(skip)]
+    pub operation_sites: Option<super::namespace_operation_sites::CheckedOperationSites>,
     /// Generic callable suppliers and omission sites selected before body storage is detached.
     pub callable_defaults: CallableDefaultInputs,
     /// Whether this callable owns a yield and needs a generator constructor.

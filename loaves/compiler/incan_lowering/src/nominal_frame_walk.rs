@@ -22,7 +22,7 @@ pub(crate) struct StatementSelection {
 
 /// A reached statement's original lexical address and the loops that can lend its text checkpoints.
 #[derive(Clone, Copy)]
-pub(super) struct ReachedStatement<'a> {
+pub(crate) struct ReachedStatement<'a> {
     pub(super) position: usize,
     pub(super) branches: &'a [ClosureBranch],
     pub(super) text_loops: &'a [(usize, usize)],
@@ -40,7 +40,7 @@ pub(super) type DeclarationVisit<'body, 'visit> = dyn FnMut(&'body Statement, Op
 pub(super) struct ReachedSites<'body, 'visit> {
     pub(super) branches: Vec<ClosureBranch>,
     pub(super) text_loops: Vec<(usize, usize)>,
-    pub(super) visit: &'visit mut StatementSites<'body, 'visit>,
+    pub(super) visit: Option<&'visit mut StatementSites<'body, 'visit>>,
     pub(super) named_return_source: Option<usize>,
 }
 
@@ -61,7 +61,9 @@ pub(super) fn visit_block<'a>(
         let selection = reached
             .as_deref_mut()
             .map_or_else(StatementSelection::default, |sites| {
-                let selection = (sites.visit)(position, statement, &sites.branches);
+                let selection = sites.visit.as_mut().map_or_else(StatementSelection::default, |visit| {
+                    visit(position, statement, &sites.branches)
+                });
                 sites.named_return_source = selection.named_return_source;
                 selection
             });

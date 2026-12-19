@@ -2,7 +2,8 @@
 
 use std::fmt::Write as _;
 
-use internal_models_native::namespace_nominal_records::{ClosureBranch, ClosureRegion};
+use internal_models_native::namespace_nominal_records::ClosureBranch;
+use internal_models_native::namespace_operation_sites::LexicalComponent;
 
 use crate::computed_statics::static_binding_suffix;
 use crate::frame::Builder;
@@ -74,16 +75,15 @@ impl HelperSite {
         let mut suffix = String::new();
         for branch in branches {
             Self::Statement(branch.statement).append(&mut suffix);
-            match branch.region {
-                ClosureRegion::Then => Self::Then.append(&mut suffix),
-                ClosureRegion::Else => Self::Else.append(&mut suffix),
-                ClosureRegion::Block => {}
-                ClosureRegion::Match { arm, body } => {
-                    Self::MatchArm(arm).append(&mut suffix);
-                    if !body {
-                        Self::MatchGuard.append(&mut suffix);
-                    }
-                }
+            let (region, nested) = LexicalComponent::from_closure_region(branch.region);
+            match region {
+                LexicalComponent::Then => Self::Then.append(&mut suffix),
+                LexicalComponent::Else => Self::Else.append(&mut suffix),
+                LexicalComponent::MatchArm(arm) => Self::MatchArm(arm).append(&mut suffix),
+                _ => {}
+            }
+            if nested == Some(LexicalComponent::Guard) {
+                Self::MatchGuard.append(&mut suffix);
             }
         }
         Self::Statement(position).append(&mut suffix);

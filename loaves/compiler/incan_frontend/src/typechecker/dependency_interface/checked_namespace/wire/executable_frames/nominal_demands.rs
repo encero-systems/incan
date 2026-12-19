@@ -1,5 +1,7 @@
 //! Project and restore the checked demand fields of a nominal frame in dictionary order.
 
+use internal_models_native::namespace_operation_sites::CheckedOperationSites;
+
 use super::clone_calls::{project_clone_call, restore_clone_call};
 use super::closure_sites::{project_callable_argument, project_closure, restore_callable_argument, restore_closure};
 use super::collections::{
@@ -180,6 +182,9 @@ fn project_extended_demands(
                 .map_err(|why| format!("namespace nominal frame {owner}: legacy callable_defaults: {why}"))?,
         ));
     }
+    if version.has_operation_sites() {
+        fields.push(demands.operation_sites.project());
+    }
     Ok(())
 }
 
@@ -214,7 +219,7 @@ pub(super) fn restore_demands(
     let [polls, taking, pairs] = storage
         .try_into()
         .map_err(|_| "invalid namespace frame storage fields")?;
-    Ok(FrameDemandFacts {
+    let demands = FrameDemandFacts {
         generator: bool::restore(generator)?,
         receiver_aliases: Vec::<(usize, usize)>::restore(aliases)?,
         carriers: carriers
@@ -230,7 +235,13 @@ pub(super) fn restore_demands(
             text_loops,
         },
         ..demands
-    })
+    };
+    if let Some(sites) = &demands.operation_sites {
+        sites
+            .validate(&demands)
+            .map_err(|why| format!("namespace nominal frame {owner}: {why}"))?;
+    }
+    Ok(demands)
 }
 
 /// Read the recent demand groups from the end of the record in reverse projection order.
@@ -240,6 +251,10 @@ fn restore_extended_demands(
     demands: &mut FrameDemandFacts,
     owner: &str,
 ) -> Result<(), String> {
+    if version.has_operation_sites() {
+        demands.operation_sites =
+            Option::<CheckedOperationSites>::restore(fields.pop().ok_or("missing checked operation site directory")?)?;
+    }
     demands.callable_defaults = if version.has_typed_callable_defaults() {
         fields
             .pop()
