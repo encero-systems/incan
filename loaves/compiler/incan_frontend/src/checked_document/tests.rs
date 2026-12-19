@@ -27,13 +27,14 @@ fn document_of(source: &str) -> Result<(EditorDocument, Result<(), Vec<CompileEr
         native_trivia: Vec::new(),
         source_positions: SourcePositionIndex::new(source),
         source: source.to_string(),
+        document_tokens: None,
         ast,
         gated_exports: Vec::new(),
     };
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
     let result = checker.check_test_program(&module.ast);
-    Ok((editor_document(&module, &checker), result))
+    Ok((editor_document(&module, &checker, &tokens), result))
 }
 
 /// The occurrences exactly on the `nth` appearance of `token` in `source`.

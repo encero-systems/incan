@@ -404,6 +404,7 @@ fn collect_file(
     let ParsedSource {
         source,
         mut ast,
+        document_tokens,
         native_trivia,
         gated_exports,
     } = parse_collected_source(file_path, &path_segments, session, open_sources)?;
@@ -488,6 +489,7 @@ fn collect_file(
             file_path: PathBuf::from(file_path),
             physical_import_path: None,
             source_positions,
+            document_tokens,
             native_trivia,
             source,
             ast,
@@ -503,6 +505,7 @@ struct ParsedSource {
     source: String,
     ast: Program,
     native_trivia: Vec<incan_frontend::ast::Span>,
+    document_tokens: Option<std::sync::Arc<Vec<incan_frontend::lexer::Token>>>,
     gated_exports: Vec<incan_frontend::library_manifest::ProviderFactRequirement>,
 }
 
@@ -516,8 +519,9 @@ fn parse_collected_source(
     let source = collected_source(file_path, session, open_sources)?;
     let mut native_trivia = Vec::new();
     let trivia = (session.unit().kind == UnitKind::Library).then_some(&mut native_trivia);
+    let mut document_tokens = session.document_tokens_requested(Path::new(file_path)).then(Vec::new);
     let projected = session
-        .parse_source_with_trivia(Path::new(file_path), &source, true, trivia)
+        .parse_source_with_trivia(Path::new(file_path), &source, true, trivia, document_tokens.as_mut())
         .and_then(|parsed| {
             let gated = incan_frontend::library_exports::gated_public_exports(&parsed, segments);
             session.project_parsed_program(parsed).map(|ast| (ast, gated))
@@ -529,6 +533,7 @@ fn parse_collected_source(
                 source,
                 ast,
                 native_trivia,
+                document_tokens: document_tokens.map(std::sync::Arc::new),
                 gated_exports: gated,
             })
         }

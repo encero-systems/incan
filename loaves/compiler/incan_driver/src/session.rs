@@ -269,6 +269,8 @@ pub struct CompilationSession {
     /// Where Rust facts no ABI cache holds come from, when the compiler can read them.
     /// Whether this session checks source metadata without native verification or worker expansion.
     checked_metadata: bool,
+    /// Whether this check requested its entry module's authored token stream.
+    retain_document_tokens: bool,
     /// Native vocabulary workers and pure responses shared across cloned sessions.
     pub(crate) vocab_runtime: Arc<Mutex<vocab_desugar_pass::NativeDesugarerRuntime>>,
     /// Node-local expansion failures retained while the rest of each module undergoes ordinary checking.
@@ -369,6 +371,7 @@ impl CompilationSession {
         };
         Ok(Self {
             checked_metadata: false,
+            retain_document_tokens: false,
             vocab_runtime: Arc::default(),
             desugar_diagnostics: Arc::default(),
             source_root: unit.source_root.clone(),
@@ -787,6 +790,16 @@ impl CompilationSession {
         })
     }
 
+    /// Retain the current parse's tokens for the document projected from the checked entry module.
+    pub(crate) fn retain_document_tokens(&mut self, requested: bool) {
+        self.retain_document_tokens = requested;
+    }
+
+    /// The one module whose lexer allocation the document projection will borrow.
+    pub(crate) fn document_tokens_requested(&self, file: &Path) -> bool {
+        self.retain_document_tokens && file == self.unit.source
+    }
+
     /// Lex and parse one source file using the project-aware vocabulary surfaces, without running desugarers or
     /// compile-time materialization passes.
     ///
@@ -801,6 +814,7 @@ impl CompilationSession {
     ) -> Result<Program, Vec<diagnostics::CompileError>> {
         let file_path_display = file_path.to_string_lossy();
         self.parse_source_in_context(Some(file_path_display.as_ref()), source)
+            .map(|(program, _)| program)
     }
 
     /// Parse syntax for formatting with the unit's vocabulary, without enforcing source-file placement rules.
@@ -808,15 +822,15 @@ impl CompilationSession {
     /// Formatting a standalone module must preserve public reexports even before that module is placed under `src/`.
     /// Compilation and collection retain their actual module path and its context-sensitive diagnostics.
     pub fn parse_source_for_formatting(&self, source: &str) -> Result<Program, Vec<diagnostics::CompileError>> {
-        self.parse_source_in_context(None, source)
+        self.parse_source_in_context(None, source).map(|(program, _)| program)
     }
 
-    /// Share vocabulary activation and tolerant fragment lexing across contextual parsing and syntax-only formatting.
+    /// Parse in the active vocabulary context, returning the original lexer allocation for callers that retain it.
     fn parse_source_in_context(
         &self,
         module_path: Option<&str>,
         source: &str,
-    ) -> Result<Program, Vec<diagnostics::CompileError>> {
+    ) -> Result<(Program, Vec<lexer::Token>), Vec<diagnostics::CompileError>> {
         match lexer::lex(source) {
             Ok(tokens) => parser::parse_with_source(
                 &tokens,
@@ -824,7 +838,8 @@ impl CompilationSession {
                 Some(&self.library_imported_vocab),
                 Some(&self.library_imported_dsl_surfaces),
                 source,
-            ),
+            )
+            .map(|program| (program, tokens)),
             Err(_) => {
                 let (tokens, lex_errors) = lexer::lex_tolerant(source);
                 parser::parse_with_source_and_lex_errors(
@@ -835,6 +850,7 @@ impl CompilationSession {
                     source,
                     lex_errors,
                 )
+                .map(|program| (program, tokens))
             }
         }
     }
@@ -857,21 +873,22 @@ impl CompilationSession {
         source: &str,
         materialize_models: bool,
     ) -> Result<Program, Vec<diagnostics::CompileError>> {
-        self.parse_source_with_trivia(file_path, source, materialize_models, None)
+        self.parse_source_with_trivia(file_path, source, materialize_models, None, None)
     }
 
-    /// Parse and desugar the authored source, optionally retaining lexer trivia for native source projection.
+    /// Parse and desugar authored source, retaining only the lexer products requested by native or editor projection.
     pub(crate) fn parse_source_with_trivia(
         &self,
         file_path: &Path,
         source: &str,
         materialize_models: bool,
         trivia: Option<&mut Vec<Span>>,
+        document_tokens: Option<&mut Vec<lexer::Token>>,
     ) -> Result<Program, Vec<diagnostics::CompileError>> {
         let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::parse_desugar_source", input = %file_path.display()).entered();
-        let mut ast = if let Some(trivia) = trivia {
+        let (mut ast, tokens) = if let Some(trivia) = trivia {
             let (tokens, lex_errors) = lexer::lex_with_trivia(source, trivia);
-            parser::parse_with_source_and_trivia(
+            let ast = parser::parse_with_source_and_trivia(
                 &tokens,
                 Some(file_path.to_string_lossy().as_ref()),
                 Some(&self.library_imported_vocab),
@@ -879,10 +896,14 @@ impl CompilationSession {
                 source,
                 lex_errors,
                 trivia,
-            )?
+            )?;
+            (ast, tokens)
         } else {
-            self.parse_source_for_collection(file_path, source)?
+            self.parse_source_in_context(Some(file_path.to_string_lossy().as_ref()), source)?
         };
+        if let Some(document_tokens) = document_tokens {
+            *document_tokens = tokens;
+        }
         if self.unit.vocabulary {
             crate::vocabulary::validate_source(&ast, &self.unit, file_path)?;
         }

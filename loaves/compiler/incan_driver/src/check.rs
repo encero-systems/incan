@@ -234,6 +234,7 @@ fn check_report_observed(
         session.capture_rust_lookup_witnesses(&Default::default());
     }
     session.set_graph_body_records(records);
+    session.retain_document_tokens(document);
     let modules = match collect_modules_detailed_with_session(unit.source.clone(), &session) {
         Ok(modules) => modules,
         Err(failure) => return Ok(diagnostic_report_from_failure(failure)),
@@ -276,8 +277,10 @@ fn check_report_observed(
             &mut |module, checker, _| {
                 bodies.observe(&roots, module, checker);
                 observe(module, checker);
-                if observed.is_some_and(|index| std::ptr::eq(module, &modules[index])) {
-                    captured = Some(checked_document::editor_document(module, checker));
+                if observed.is_some_and(|index| std::ptr::eq(module, &modules[index]))
+                    && let Some(tokens) = &module.document_tokens
+                {
+                    captured = Some(checked_document::editor_document(module, checker, tokens));
                 }
             },
             crate::typecheck::TypecheckOutput::Diagnostics {
