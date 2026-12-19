@@ -48,7 +48,6 @@ fn frame(pending: usize, target: CalleeKind, external: Option<usize>) -> FrameOp
                     ty: None,
                 }],
                 result: OperationResult::Temporary(PlanType::String),
-                effects: vec![0],
             }],
         },
     }
@@ -113,11 +112,11 @@ fn operation_recipe_codec_binds_nominals_and_checks_effect_references() -> Resul
             if name == "Rebound"
     ));
 
-    frames[0].table.operations[0].effects[0] = 4;
+    frames[0].table.operations[0].route = OperationRoute::Format(FormatOperation::Native(4));
     let malformed = encode_operation_recipe_root(&frame_views(&frames), &mut preserving_remap(), &[])?;
     assert!(matches!(
         decode_operation_recipe_root(malformed, &mut preserving_remap(), &[]),
-        Err(why) if why.contains("absent effect")
+        Err(why) if why.contains("invalid route reference")
     ));
     Ok(())
 }
@@ -135,7 +134,6 @@ fn operation_recipe_codec_continues_large_frames_in_bounded_roots() -> Result<()
             route: OperationRoute::Format(FormatOperation::Native(0)),
             operands: Vec::new(),
             result: OperationResult::None,
-            effects: vec![0],
         })
         .collect();
     let mut roots = Vec::new();

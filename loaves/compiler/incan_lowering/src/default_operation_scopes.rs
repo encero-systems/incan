@@ -18,9 +18,6 @@ pub(crate) fn offset_operation(recipe: &mut OperationRecipe, effects: usize, res
 /// Keep every reference to an effect on the same occurrence through placement of its owner's table.
 pub(crate) fn place_effects(recipe: &mut OperationRecipe, place: impl Fn(usize) -> usize) {
     let update = |effect: &mut usize| *effect = place(*effect);
-    for effect in &mut recipe.effects {
-        update(effect);
-    }
     match &mut recipe.route {
         OperationRoute::Compare(comparison) => match &mut comparison.instruction {
             ComparisonInstruction::Inline => {}
@@ -52,6 +49,12 @@ pub(crate) fn place_effects(recipe: &mut OperationRecipe, place: impl Fn(usize) 
                 update(callback);
             }
             update(&mut race.constructor);
+        }
+        OperationRoute::Closure(closure) => {
+            update(&mut closure.evaluator);
+            if let Some(constructor) = &mut closure.constructor {
+                update(constructor);
+            }
         }
         OperationRoute::Call(CallOperation::ForwardPointer { evaluator, constructor }) => {
             update(evaluator);

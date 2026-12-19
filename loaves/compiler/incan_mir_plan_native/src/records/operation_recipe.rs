@@ -147,8 +147,6 @@ pub struct OperationRecipe {
     pub operands: Vec<OperationOperand>,
     /// Where the operation puts its result.
     pub result: OperationResult,
-    /// Effect occurrences needed by the operation, in declaration order.
-    pub effects: Vec<usize>,
 }
 
 /// One native selection with a route-specific closed payload.
@@ -472,9 +470,6 @@ impl FrameOperationTable {
         for (position, operation) in self.operations.iter().enumerate() {
             if operation.address.site.0 >= self.sites.len() || !operations.insert(operation.address) {
                 return Err("invalid or duplicate native operation address".into());
-            }
-            if operation.effects.iter().any(|&effect| effect >= self.effects.len()) {
-                return Err("native operation names an absent effect".into());
             }
             if operation.operands.iter().any(|operand| {
                 matches!(operand.source, OperandSource::PriorResult(prior)

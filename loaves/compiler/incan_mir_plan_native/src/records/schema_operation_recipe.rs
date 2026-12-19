@@ -120,7 +120,7 @@ pub(super) static EFFECT: Shape = Shape {
 
 pub(super) static OPERATION: Shape = Shape {
     selector: b"operow\0",
-    path: "incan.native-plan-operation/1",
+    path: "incan.native-plan-operation/2",
     body: ShapeBody::Record(&[
         field(b"addr__", "address", "tuple<u64,enum@6f70696e7074>"),
         field(b"route_", "route", "enum@6f70726f7574"),
@@ -130,7 +130,6 @@ pub(super) static OPERATION: Shape = Shape {
             "list<tuple<enum@6f7073726365,enum@6f7061636373,option<enum@234b6c9b62c7>>>",
         ),
         field(b"result", "result", "enum@6f7072736c74"),
-        field(b"effect", "effects", "list<u64>"),
     ]),
 };
 

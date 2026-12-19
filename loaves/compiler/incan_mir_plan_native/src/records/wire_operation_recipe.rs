@@ -267,13 +267,12 @@ impl RecipePlacement<'_> {
                 list(&operation.operands, |operand| self.write_operand(operand))?,
             ),
             required(b"result", result),
-            required(b"effect", list(&operation.effects, |&position| Ok(ordinal(position)))?),
         ]))
     }
 
     /// Restore an operation without resolving or materializing its executable inputs.
     fn read_operation(&mut self, value: &Wire) -> Result<OperationRecipe, String> {
-        let [address, effects, operands, result, route] = wire_fields(value, 5)? else {
+        let [address, operands, result, route] = wire_fields(value, 4)? else {
             return Err("invalid native recipe operation".into());
         };
         let [site, input] = tuple_items(&address.value, 2)? else {
@@ -295,7 +294,6 @@ impl RecipePlacement<'_> {
             route: self.read_route(&route.value)?,
             operands: read_list(&operands.value, |operand| self.read_operand(operand))?,
             result,
-            effects: read_list(&effects.value, read_ordinal)?,
         })
     }
 

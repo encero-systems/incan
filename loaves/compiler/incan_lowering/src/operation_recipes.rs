@@ -141,14 +141,12 @@ impl OperationClosure {
             external: None,
             declaration,
         });
-        let mut effects = vec![target];
         let helper = selection.helper.map(|position| {
             let effect = self.table.effects.len();
             self.table.effects.push(OperationEffect::Helper {
                 position,
                 evaluator: None,
             });
-            effects.push(effect);
             effect
         });
         let cell = ScalarCellOperation {
@@ -180,7 +178,6 @@ impl OperationClosure {
             route,
             operands,
             result,
-            effects,
         });
     }
 
@@ -302,7 +299,6 @@ impl OperationClosure {
                 })
                 .collect(),
             result: OperationResult::Local(result),
-            effects: vec![callbacks[0], callbacks[1], constructor],
         });
         Ok(())
     }
@@ -345,14 +341,12 @@ impl OperationClosure {
             position: first_helper,
             evaluator: Some(child),
         });
-        let mut effects = vec![evaluator];
         let constructor = if count == 2 {
             let effect = self.table.effects.len();
             self.table.effects.push(OperationEffect::Helper {
                 position: first_helper + 1,
                 evaluator: None,
             });
-            effects.push(effect);
             Some(effect)
         } else {
             None
@@ -381,7 +375,6 @@ impl OperationClosure {
                 })
                 .collect::<Result<_, _>>()?,
             result: OperationResult::Local(site.destination),
-            effects,
         });
         Ok(())
     }
@@ -432,21 +425,18 @@ impl OperationClosure {
         let Some(address) = address.filter(|address| matches!(address.input, OperationInput::FormatPart(_))) else {
             return;
         };
-        let (route, effects) = if let Some((declaration, callee)) = callee {
+        let route = if let Some((declaration, callee)) = callee {
             let effect = self.table.effects.len();
             self.table.effects.push(OperationEffect::Target {
                 callee,
                 external: None,
                 declaration: Some(declaration),
             });
-            (FormatOperation::Native(effect), vec![effect])
+            FormatOperation::Native(effect)
         } else {
-            (
-                FormatOperation::Scalar {
-                    debug: style == incan_semantics_core::body_ir::FormatStyle::Debug,
-                },
-                Vec::new(),
-            )
+            FormatOperation::Scalar {
+                debug: style == incan_semantics_core::body_ir::FormatStyle::Debug,
+            }
         };
         self.table.operations.push(OperationRecipe {
             address,
@@ -460,7 +450,6 @@ impl OperationClosure {
                 .into_iter()
                 .collect(),
             result: OperationResult::Temporary(incan_mir_plan_native::PlanType::String),
-            effects,
         });
     }
 
@@ -492,7 +481,6 @@ impl OperationClosure {
                 ty: Some(carrier.clone()),
             }],
             result: OperationResult::Temporary(external.return_type.clone()),
-            effects: vec![effect],
         });
         Ok(())
     }
@@ -549,7 +537,6 @@ impl OperationClosure {
             }),
             operands,
             result: call.result.map_or(OperationResult::None, OperationResult::Local),
-            effects: Vec::new(),
         });
         Ok(())
     }
@@ -591,7 +578,6 @@ impl OperationClosure {
             // The declaration already holds one ordered carrier for each written operand.
             operands: Vec::new(),
             result: OperationResult::None,
-            effects: vec![effect],
         });
         Ok(())
     }
@@ -655,7 +641,6 @@ impl OperationClosure {
                 route: OperationRoute::Refusal(OperationRefusal::Operand(0)),
                 operands: Vec::new(),
                 result: OperationResult::None,
-                effects: Vec::new(),
             });
             return Ok(());
         };
@@ -693,7 +678,6 @@ impl OperationClosure {
                 })
                 .collect(),
             result: OperationResult::Temporary(external.return_type.clone()),
-            effects: vec![effect],
         });
         Ok(())
     }
@@ -736,7 +720,6 @@ impl OperationClosure {
             route: OperationRoute::Call(CallOperation::ForwardPointer { evaluator, constructor }),
             operands: Vec::new(),
             result: OperationResult::None,
-            effects: vec![evaluator, constructor],
         });
         Ok(())
     }
@@ -779,53 +762,46 @@ impl OperationClosure {
                 input: OperationInput::Primary,
             }
         };
-        let (instruction, effects) =
-            if let Some((position, declaration, callee, slot, projection, argument, body)) = guarded {
-                let effect = self.table.effects.len();
-                let helper = effect + 1;
-                self.table.effects.extend([
-                    OperationEffect::Target {
-                        callee,
-                        external: None,
-                        declaration: Some(declaration),
-                    },
-                    OperationEffect::Helper {
-                        position,
-                        evaluator: None,
-                    },
-                ]);
-                let mut effects = vec![effect, helper];
-                let body = body.map_target(|callee| {
-                    let position = self.table.effects.len();
-                    self.table.effects.push(OperationEffect::Target {
-                        callee,
-                        external: None,
-                        declaration: None,
-                    });
-                    effects.push(position);
-                    position
+        let instruction = if let Some((position, declaration, callee, slot, projection, argument, body)) = guarded {
+            let effect = self.table.effects.len();
+            let helper = effect + 1;
+            self.table.effects.extend([
+                OperationEffect::Target {
+                    callee,
+                    external: None,
+                    declaration: Some(declaration),
+                },
+                OperationEffect::Helper {
+                    position,
+                    evaluator: None,
+                },
+            ]);
+            let body = body.map_target(|callee| {
+                let position = self.table.effects.len();
+                self.table.effects.push(OperationEffect::Target {
+                    callee,
+                    external: None,
+                    declaration: None,
                 });
-                (
-                    ComparisonInstruction::Guarded(GuardedComparisonRecipe {
-                        effect,
-                        helper,
-                        slot,
-                        reversed: read.reversed,
-                        projection,
-                        argument,
-                        body,
-                    }),
-                    effects,
-                )
-            } else {
-                (ComparisonInstruction::Inline, Vec::new())
-            };
+                position
+            });
+            ComparisonInstruction::Guarded(GuardedComparisonRecipe {
+                effect,
+                helper,
+                slot,
+                reversed: read.reversed,
+                projection,
+                argument,
+                body,
+            })
+        } else {
+            ComparisonInstruction::Inline
+        };
         self.table.operations.push(OperationRecipe {
             address,
             route: OperationRoute::Compare(ComparisonOperation { operator, instruction }),
             operands: Vec::new(),
             result: OperationResult::Temporary(incan_mir_plan_native::PlanType::Bool),
-            effects,
         });
         Ok(())
     }
@@ -889,7 +865,6 @@ fn format_text(address: OperationAddress) -> OperationRecipe {
         route: OperationRoute::Format(incan_mir_plan_native::operation_recipe::FormatOperation::Text),
         operands: Vec::new(),
         result: OperationResult::None,
-        effects: Vec::new(),
     }
 }
 
