@@ -580,7 +580,7 @@ The LSP, MCP, graph and contract runner use the same snapshot and read contract.
 
 ## Built-in profiling
 
-Every logical operation emits structured spans and counters from the start: capture, reads, preparation, checking, Body IR, lowering, native work, admission, claims, mapping, publication, materialization, launch, query, cancellation and cleanup. `EngineSpan` and `ResourceSample` travel on a separate trace channel and never reach compared stdout or stderr. Default retention is request-scoped; `--record-engine-run` keeps a `RunObservation` root. `oven inspect run <id> --proofs` and `--engine-report` print each proof as `proved`, `failed` or `unmeasured`, with counts and evidence handles. Observation overhead is held at or below 5% of the uninstrumented run.
+The design calls for separate spans and counters for capture, reads, preparation, checking, Body IR, native work, admission, claims, mapping, publication, materialization, launch, query, cancellation, and cleanup. The design caps observation overhead at 5% of the uninstrumented run. Oven exposes retained proof reports through `--engine-report` and `oven inspect run ID --proofs`.
 
 ## Source positions, comments and docs
 
@@ -898,9 +898,9 @@ The platform is one Loaf, `incan_platform` in `loaves/platform`, between foundat
 | Component | One home | State | API contract | Two-home flags |
 | --- | --- | --- | --- | --- |
 | Unit identity | `workspaces/oven/src/invocation_identity.incn`, `source_identity.incn`, `compiler_facts.incn` | Reused: [#2493](https://github.com/encero-systems/incan/pull/2493), 18ce40d88 | Identity from compiled inputs, no paths or mtimes | `unit_freshness.incn` stamps remain a second freshness authority until evaluation records replace them (E2) |
-| Record read API | `loaves/compiler/incan_mir_lowering/src/records.incn` | Reused: 411329faa | `RecordKey`, `RecordRead = Found / Absent / Failed`, `ReadWitness` | `loaves/compiler/incan_frontend/src/record_read.rs` repeats the type in Rust as a bootstrap adapter; its `Failed(str)` and string-refusal retry become typed outcomes (E2) |
+| Installed record reads | `loaves/compiler/incan_frontend/src/loaf_index/compiler_record_set/request_reads.rs` | Implemented | Tracks selected installed records during a check | The general record read contract above describes the target service |
 | Keyed manifest reads | `loaves/compiler/incan_frontend/src/loaf_index.rs` | Reused: a436df28b | Read a standard manifest only when reached | Process-global `ARTIFACTS` / `ABI` stores in `loaf_index/retained.rs` duplicate the store; removed in S3 |
-| Lowering context | `loaves/compiler/incan_mir_lowering/src/project.incn`, `lowering.incn` | Reused: [#2491](https://github.com/encero-systems/incan/pull/2491) | Borrowed project context | Joins every std module per compile; per-record plan functions replace it (E2) |
+| Lowering context | `loaves/compiler/incan_lowering/src/project.rs` | Implemented | Forms the project context from checked modules and the entry index | Per-record plan functions are the E2 target |
 | Producers (`prepare`, `evaluate`) | Compiler record-service module | To be built | The three contracts above | — |
 | Rust inspection | The Rust facts extractor that already serves duckborrowing | Reused: present extractor | Declaration, signature and ownership records | Must become one producer over the shared IR, not a second facts store; named in the E2 producer map |
 | Doc and position records | Compiler record-service module | To be built | Doc record, position map | — |
