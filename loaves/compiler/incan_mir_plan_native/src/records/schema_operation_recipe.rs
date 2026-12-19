@@ -13,6 +13,13 @@ const P4: &[u8] = b"\x4b\x22\x77\x77\xd4\xdd";
 const POSITION: &[ShapeField] = &[field(P0, "0", "u64")];
 const TARGET: &str = "enum@575be152b314";
 const PLAN_TYPE: &str = "enum@234b6c9b62c7";
+const SCALAR_CELL: &[ShapeField] = &[
+    field(P0, "0", "u64"),
+    field(P1, "1", "u64"),
+    field(P2, "2", "boolean"),
+    field(P3, "3", "boolean"),
+    field(P4, "4", "option<u64>"),
+];
 
 pub(super) static ROOT_SHAPE: Shape = Shape {
     selector: ROOT,
@@ -149,17 +156,8 @@ pub(super) static ROUTE: Shape = Shape {
             "Collection",
             &[field(P0, "0", PLAN_TYPE), field(P1, "1", "option<u64>")],
         ),
-        variant(
-            b"stread",
-            "ScalarRead",
-            &[
-                field(P0, "0", "u64"),
-                field(P1, "1", "u64"),
-                field(P2, "2", "boolean"),
-                field(P3, "3", "boolean"),
-                field(P4, "4", "option<u64>"),
-            ],
-        ),
+        variant(b"stread", "ScalarRead", SCALAR_CELL),
+        variant(b"stwrit", "ScalarWrite", SCALAR_CELL),
         variant(b"decl__", "DeclaredCall", POSITION),
         variant(b"argptr", "ForwardPointer", &[field(P0, "0", "tuple<u64,u64>")]),
         variant(

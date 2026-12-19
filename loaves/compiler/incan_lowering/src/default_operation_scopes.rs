@@ -41,7 +41,7 @@ pub(crate) fn place_effects(recipe: &mut OperationRecipe, place: impl Fn(usize) 
                 update(effect);
             }
         }
-        OperationRoute::ScalarRead(read) => {
+        OperationRoute::ScalarRead(read) | OperationRoute::ScalarWrite(read) => {
             update(&mut read.target);
             if let Some(helper) = &mut read.helper {
                 update(helper);

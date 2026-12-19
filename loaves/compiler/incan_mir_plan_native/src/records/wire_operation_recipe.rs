@@ -20,7 +20,7 @@ use super::operation_recipe::{
     BorrowedOperationFrame, CallOperation, CollectionOperation, ComparisonInstruction, ComparisonOperation,
     FormatOperation, GuardedArgument, GuardedComparisonBody, GuardedComparisonRecipe, OperandAccess, OperandSource,
     OperationEffect, OperationFrameOrigin, OperationFrameSelector, OperationOperand, OperationRecipe, OperationRefusal,
-    OperationResult, OperationRoute, RaceOperation, RecipePart, ScalarReadOperation,
+    OperationResult, OperationRoute, RaceOperation, RecipePart, ScalarCellOperation,
 };
 use super::wire_body_records::{read_stored_projection, read_stored_type, wire_stored_projection, wire_stored_type};
 use super::wire_function_records::{StoredTarget, read_stored_target, wire_stored_target};
@@ -376,14 +376,18 @@ impl RecipePlacement<'_> {
                     write_optional_ordinal(collection.effect)?,
                 ],
             ),
-            OperationRoute::ScalarRead(read) => alternative(
-                b"stread",
+            OperationRoute::ScalarRead(cell) | OperationRoute::ScalarWrite(cell) => alternative(
+                if matches!(route, OperationRoute::ScalarRead(_)) {
+                    b"stread"
+                } else {
+                    b"stwrit"
+                },
                 vec![
-                    ordinal(read.slot),
-                    ordinal(read.target),
-                    Wire::Boolean(read.initialize),
-                    Wire::Boolean(read.literal),
-                    write_optional_ordinal(read.helper)?,
+                    ordinal(cell.slot),
+                    ordinal(cell.target),
+                    Wire::Boolean(cell.initialize),
+                    Wire::Boolean(cell.literal),
+                    write_optional_ordinal(cell.helper)?,
                 ],
             ),
             OperationRoute::Call(CallOperation::Declared(effect)) => indexed(b"decl__", *effect),
@@ -421,14 +425,19 @@ impl RecipePlacement<'_> {
                 receiver: self.read_type(&receiver.value)?,
                 effect: read_optional_ordinal(&effect.value)?,
             }),
-            (b"stread", [helper, literal, slot, target, initialize]) => {
-                OperationRoute::ScalarRead(ScalarReadOperation {
+            (tag @ (b"stread" | b"stwrit"), [helper, literal, slot, target, initialize]) => {
+                let cell = ScalarCellOperation {
                     slot: read_ordinal(&slot.value)?,
                     target: read_ordinal(&target.value)?,
                     initialize: boolean_value(&initialize.value)?,
                     literal: boolean_value(&literal.value)?,
                     helper: read_optional_ordinal(&helper.value)?,
-                })
+                };
+                if tag == b"stread" {
+                    OperationRoute::ScalarRead(cell)
+                } else {
+                    OperationRoute::ScalarWrite(cell)
+                }
             }
             (b"decl__", [target]) => OperationRoute::Call(CallOperation::Declared(read_ordinal(&target.value)?)),
             (b"argptr", [helpers]) => {

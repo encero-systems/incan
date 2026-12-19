@@ -38,15 +38,17 @@ impl RetainedSites {
 }
 
 /// Static storage and guard selected in the joined unit before it is assigned effect positions.
-pub(crate) struct SelectedScalarRead {
+pub(crate) struct SelectedScalarCell {
     /// Canonical declaration's final slot in the joined unit.
     pub(crate) slot: usize,
     /// The declaring module initializes this storage before the load.
     pub(crate) initialize: bool,
-    /// Runtime storage takes its initial literal and identity as arguments.
+    /// Runtime storage takes the unit and cell identity as arguments.
     pub(crate) literal: bool,
     /// A declared helper that copies the scalar under the producer's guard.
     pub(crate) helper: Option<usize>,
+    /// This operation supplies a replacement to the cell.
+    pub(crate) store: bool,
 }
 
 impl OperationClosure {
@@ -120,16 +122,16 @@ impl OperationClosure {
         }
     }
 
-    /// Bind one copied cell load to its selected runtime entry or native guard.
-    pub(crate) fn scalar_read(
+    /// Bind one scalar operation to its selected runtime entry or native guard.
+    pub(crate) fn scalar_cell(
         &mut self,
         address: OperationAddress,
-        selection: SelectedScalarRead,
+        selection: SelectedScalarCell,
         callee: incan_mir_plan_native::Callee,
         declaration: Option<usize>,
         carrier: incan_mir_plan_native::PlanType,
     ) {
-        use incan_mir_plan_native::operation_recipe::ScalarReadOperation;
+        use incan_mir_plan_native::operation_recipe::ScalarCellOperation;
 
         let target = self.table.effects.len();
         self.table.effects.push(OperationEffect::Target {
@@ -147,17 +149,35 @@ impl OperationClosure {
             effects.push(effect);
             effect
         });
+        let cell = ScalarCellOperation {
+            slot: selection.slot,
+            target,
+            initialize: selection.initialize,
+            literal: selection.literal,
+            helper,
+        };
+        let (route, operands, result) = if selection.store {
+            (
+                OperationRoute::ScalarWrite(cell),
+                vec![OperationOperand {
+                    source: OperandSource::Written(0),
+                    access: OperandAccess::Copy,
+                    ty: Some(carrier),
+                }],
+                OperationResult::None,
+            )
+        } else {
+            (
+                OperationRoute::ScalarRead(cell),
+                Vec::new(),
+                OperationResult::Temporary(carrier),
+            )
+        };
         self.table.operations.push(OperationRecipe {
             address,
-            route: OperationRoute::ScalarRead(ScalarReadOperation {
-                slot: selection.slot,
-                target,
-                initialize: selection.initialize,
-                literal: selection.literal,
-                helper,
-            }),
-            operands: Vec::new(),
-            result: OperationResult::Temporary(carrier),
+            route,
+            operands,
+            result,
             effects,
         });
     }

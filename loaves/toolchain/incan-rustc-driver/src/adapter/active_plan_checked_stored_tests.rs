@@ -155,13 +155,21 @@ fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() 
     let source = root.join("main.incn");
     std::fs::write(
         &source,
-        "from reader import read\n\ndef main() -> None:\n    println(read())\n",
+        "from reader import read\nfrom provider import store_values\n\ndef main() -> None:\n    println(read())\n    store_values(11)\n",
     )?;
     std::fs::write(
         root.join("reader.incn"),
         "from provider import VALUE\n\npub def read() -> int:\n    return VALUE\n",
     )?;
-    std::fs::write(root.join("provider.incn"), "pub static VALUE: int = 3\n")?;
+    std::fs::write(
+        root.join("provider.incn"),
+        concat!(
+            "pub static VALUE: int = 3\n",
+            "static initialized: int = initial()\n\n",
+            "def initial() -> int:\n    return 5\n\n",
+            "pub def store_values(value: int) -> None:\n    VALUE = value\n    initialized = value\n",
+        ),
+    )?;
     let descriptor = crate::adapter::tests::describe_native_fixture(&source, "release")?;
     let bakery = root.join("native-bakery");
     std::fs::create_dir(&bakery)?;
@@ -201,6 +209,25 @@ fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() 
                     if matches!(initial.kind, OperandKind::Literal(Constant::Int(3)))))
     });
     assert!(read, "sibling scalar lost the selected literal runtime read");
+    let setter = |header: &CallableHeader| {
+        std::path::Path::new(header.span.file.as_str())
+            .file_name()
+            .is_some_and(|file| file == "provider.incn")
+            && matches!(header.parameters.as_slice(), [parameter] if parameter.ty == PlanType::Int)
+            && header.return_type == PlanType::Unit
+    };
+    let resident_write = claim_fixture_body(&resident, setter)?;
+    let transferred_write = claim_fixture_body(&transferred, setter)?;
+    assert!(**resident_write == **transferred_write);
+    let emitted = |check: fn(&CalleeKind) -> bool| {
+        resident_write
+            .blocks
+            .iter()
+            .any(|block| matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..) if check(&callee.kind)))
+    };
+    assert!(emitted(|kind| matches!(kind, CalleeKind::External(path)
+        if path == "incan_native_runtime::write_static_int_in_unit")));
+    assert!(emitted(|kind| matches!(kind, CalleeKind::StaticStore(_))));
     Ok(())
 }
 

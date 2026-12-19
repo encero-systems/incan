@@ -25,7 +25,18 @@ impl FrameSelection<'_> {
     ) -> Result<(), String> {
         use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
         if let Some(address) = result {
-            return self.declare_scalar_result(&read.storage, address, native_owner, intrinsics, span, dependencies);
+            let store = read
+                .operation
+                .scalar_store()
+                .ok_or("positioned scalar lost its checked read or write intent")?;
+            return self.declare_scalar_result(
+                &read.storage,
+                (address, store),
+                native_owner,
+                intrinsics,
+                span,
+                dependencies,
+            );
         }
         if let StaticCollectionOperation::TextComparison(operator)
         | StaticCollectionOperation::StructuralComparison(operator) = read.operation
@@ -90,7 +101,7 @@ impl FrameSelection<'_> {
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         if let Some(address) = result {
-            return self.declare_scalar_result(access, address, native_owner, intrinsics, span, dependencies);
+            return self.declare_scalar_result(access, (address, false), native_owner, intrinsics, span, dependencies);
         }
         if let Some((header, kind)) = crate::frame_static_access::declare_access(
             self,
@@ -106,18 +117,18 @@ impl FrameSelection<'_> {
         Ok(())
     }
 
-    /// Resolve a checked scalar against the joined cell declaration before the reader opens its executable.
+    /// Resolve a checked scalar against the joined cell declaration before its executable opens.
     fn declare_scalar_result(
         &self,
         access: &StaticAccessFacts,
-        address: OperationAddress,
+        (address, store): (OperationAddress, bool),
         native_owner: &str,
         intrinsics: &[EnumDeclaration],
         span: &SourceSpan,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
-        use crate::computed_statics::{has_native_static_cell, is_computed_static};
-        use crate::operation_recipes::SelectedScalarRead;
+        use crate::computed_statics::{has_native_static_cell, is_computed_static, linked_static};
+        use crate::operation_recipes::SelectedScalarCell;
 
         let slot = crate::decls::static_slot_for(&self.program.statics, &access.storage, &access.storage_type)?;
         let cell = &self.program.statics[slot];
@@ -131,8 +142,16 @@ impl FrameSelection<'_> {
             self.file,
         )?;
         let guarded = has_native_static_cell(cell);
-        let initialize = guarded && is_computed_static(cell);
-        let (target, placed, literal, helper) = if guarded {
+        let initialize = if guarded { is_computed_static(cell) } else { store };
+        let (target, placed, literal, helper) = if guarded && store && linked_static(cell).is_none() {
+            let placed = dependencies.calls.len();
+            let target = Callee {
+                kind: CalleeKind::StaticStore(crate::plan_indices::plan_index(slot)),
+                span: span.clone(),
+            };
+            dependencies.calls.push(target.clone());
+            (target, Some(placed), false, None)
+        } else if guarded && !store {
             let placed = dependencies.calls.len();
             let declared = crate::frame_static_access::declare_native_cell_access(
                 self,
@@ -153,8 +172,8 @@ impl FrameSelection<'_> {
                 .clone();
             (target, Some(placed), false, helper)
         } else {
-            let external = crate::frame_static_access::declare_scalar_access(cell, &carrier, false, span)?;
-            let literal = !external.parameters.is_empty();
+            let external = crate::frame_static_access::declare_scalar_access(cell, &carrier, store, span)?;
+            let literal = external.parameters.len() == 3;
             let target = Callee {
                 kind: CalleeKind::External(external.path.clone()),
                 span: span.clone(),
@@ -162,13 +181,14 @@ impl FrameSelection<'_> {
             dependencies.externals.push(external);
             (target, None, literal, None)
         };
-        dependencies.operations.scalar_read(
+        dependencies.operations.scalar_cell(
             address,
-            SelectedScalarRead {
+            SelectedScalarCell {
                 slot,
                 initialize,
                 literal,
                 helper,
+                store,
             },
             target,
             placed,

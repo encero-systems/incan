@@ -159,7 +159,9 @@ pub enum OperationRoute {
     /// Collection storage is set by the selected external or inline instruction.
     Collection(CollectionOperation),
     /// Read a checked scalar cell through its selected storage and declaration.
-    ScalarRead(ScalarReadOperation),
+    ScalarRead(ScalarCellOperation),
+    /// Replace a checked scalar cell through its selected storage and declaration.
+    ScalarWrite(ScalarCellOperation),
     /// Execute a selected declaration or a typed dynamic value.
     Call(CallOperation),
     /// Render this input using the selected inline, scalar, or native formatter.
@@ -294,16 +296,16 @@ pub struct CollectionOperation {
     pub effect: Option<usize>,
 }
 
-/// One copied scalar whose native storage has been resolved in the joined unit.
+/// One scalar whose native storage has been resolved in the joined unit.
 #[derive(PartialEq)]
-pub struct ScalarReadOperation {
+pub struct ScalarCellOperation {
     /// Exact declaration slot in the unit's static table.
     pub slot: usize,
-    /// Target that loads this cell.
+    /// Target that reads or replaces this cell.
     pub target: usize,
     /// Whether this cell needs its declaring module's computed initialization.
     pub initialize: bool,
-    /// Supply the unit ID, cell slot and initial literal to legacy runtime storage.
+    /// Supply the unit ID and cell slot to legacy runtime storage.
     pub literal: bool,
     /// The native accessor taking a shared producer guard, when needed.
     pub helper: Option<usize>,
@@ -493,16 +495,27 @@ impl OperationRoute {
                 }
             },
             Self::Collection(collection) => collection.effect.is_none_or(target),
-            Self::ScalarRead(read) => {
-                let Some(OperationEffect::Target { callee, .. }) = effects.get(read.target) else {
-                    return Err("native scalar recipe names an absent target".into());
+            Self::ScalarRead(cell) | Self::ScalarWrite(cell) => {
+                let reads = matches!(self, Self::ScalarRead(_));
+                if operands != usize::from(!reads) {
+                    return Err("native scalar recipe has an invalid number of inputs".into());
+                }
+                let Some(OperationEffect::Target { callee, .. }) = effects.get(cell.target) else {
+                    return Err("native scalar recipe names an absent cell target".into());
                 };
                 match &callee.kind {
-                    crate::CalleeKind::External(_) => read.helper.is_none() && !(read.literal && read.initialize),
-                    crate::CalleeKind::StaticLoad(slot) => {
-                        usize::try_from(*slot) == Ok(read.slot) && !read.literal && read.helper.is_none()
+                    crate::CalleeKind::External(_) => {
+                        cell.helper.is_none() && !(reads && cell.literal && cell.initialize)
                     }
-                    crate::CalleeKind::LinkedStaticMethod(..) => !read.literal && read.helper.is_some_and(helper),
+                    crate::CalleeKind::StaticLoad(slot) => {
+                        reads && usize::try_from(*slot) == Ok(cell.slot) && !cell.literal && cell.helper.is_none()
+                    }
+                    crate::CalleeKind::StaticStore(slot) => {
+                        !reads && usize::try_from(*slot) == Ok(cell.slot) && !cell.literal && cell.helper.is_none()
+                    }
+                    crate::CalleeKind::LinkedStaticMethod(..) => {
+                        reads && !cell.literal && cell.helper.is_some_and(helper)
+                    }
                     _ => false,
                 }
             }

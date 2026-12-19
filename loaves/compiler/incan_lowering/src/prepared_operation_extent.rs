@@ -11,7 +11,7 @@ use incan_mir_plan_native::operation_recipe::{
 
 use super::{FrameAddress, OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames};
 
-const SECTION: &[u8; 8] = b"INCOPR04";
+const SECTION: &[u8; 8] = b"INCOPR05";
 
 /// Keep each staged root in its own owned backing so Plan admission can take it without a copy.
 pub struct NativeRecipeExtent {

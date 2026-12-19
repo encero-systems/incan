@@ -893,6 +893,9 @@ pub fn write_static(
     {
         return Err("unsupported Body IR static write policy".into());
     }
+    if builder.operation_cursor.is_some() && crate::frame_static_access::checked_scalar_store(destination).is_some() {
+        return scalar_result::write_result(module, builder, global, value, span);
+    }
     let slot = static_slot(&builder.program.statics, global)?;
     let ty = if has_native_static_cell(&builder.program.statics[slot]) {
         static_carrier(builder, global)?

@@ -588,7 +588,7 @@ impl FrameSelection<'_> {
                 ExternalUseOrder::StaticCollectionRead => {
                     use internal_models_native::namespace_operation_sites::OperationFactKind;
                     let (position, read) = reads.next().ok_or(mismatch)?;
-                    let scalar = if read.operation.scalar_store() == Some(false) {
+                    let scalar = if read.operation.scalar_store().is_some() {
                         dependencies
                             .operations
                             .fact_address(Some((OperationFactKind::StaticCollection, position)), None)

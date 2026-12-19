@@ -80,18 +80,30 @@ pub(super) fn visit_statement_storage<'a>(
             }
             _ => None,
         };
-        let result_input = |access: &internal_models_native::namespace_nominal_records::StaticAccessFacts| {
-            result_cell
-                .is_some_and(|cell| cell.identity == access.storage)
-                .then_some(internal_models_native::namespace_operation_sites::OperationInput::Result)
+        let written_cell = match &statement.kind {
+            StatementKind::Assign { place, .. } if site.is_some() => {
+                crate::frame_static_access::checked_scalar_store(place)
+            }
+            _ => None,
         };
+        let result_input =
+            |cell: Option<&incan_semantics_core::body_ir::GlobalPlace>,
+             access: &internal_models_native::namespace_nominal_records::StaticAccessFacts| {
+                cell.is_some_and(|cell| cell.identity == access.storage)
+                    .then_some(internal_models_native::namespace_operation_sites::OperationInput::Result)
+            };
         crate::frame_static_access::visit_checked_accesses(statement, statics, |access| {
-            let input = result_input(&access);
+            let input = result_input(result_cell, &access);
             visit(DeclaredFrameInput::StaticAccess(access, input), start);
         });
         if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site {
             crate::frame_static_access::visit_scalar_accesses(statement, statics, position, branches, |read| {
-                let input = result_input(&read.storage);
+                let cell = if read.operation.scalar_store() == Some(true) {
+                    written_cell
+                } else {
+                    result_cell
+                };
+                let input = result_input(cell, &read.storage);
                 visit(DeclaredFrameInput::StaticCollectionRead(read, input), start);
             });
             if let Some(read) =
