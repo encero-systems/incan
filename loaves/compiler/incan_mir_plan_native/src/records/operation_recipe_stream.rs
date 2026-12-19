@@ -168,6 +168,8 @@ enum Table {
 struct WritePart {
     selector: OperationFrameSelector,
     sequence: usize,
+    bytes: usize,
+    nodes: usize,
     sites: Vec<Wire>,
     effects: Vec<Wire>,
     operations: Vec<Wire>,
@@ -179,6 +181,8 @@ impl WritePart {
         Self {
             selector,
             sequence,
+            bytes: FRAME_HEADER,
+            nodes: FRAME_NODES,
             sites: Vec::new(),
             effects: Vec::new(),
             operations: Vec::new(),
@@ -194,11 +198,6 @@ impl WritePart {
             required(b"effect", Wire::List(self.effects)),
             required(b"ops___", Wire::List(self.operations)),
         ])
-    }
-
-    /// Report whether a continuation has any observed table positions to publish.
-    fn has_rows(&self) -> bool {
-        !self.sites.is_empty() || !self.effects.is_empty() || !self.operations.is_empty()
     }
 }
 
@@ -228,17 +227,15 @@ impl<'a, Write: FnMut(Vec<u8>) -> Result<(), String>> Roots<'a, Write> {
         }
     }
 
-    /// Append the already encoded logical value once, continuing the same owner across any necessary boundary.
+    /// Reserve room in this owner before attempting to pack it into the current root.
     fn push(&mut self, part: &mut WritePart, table: Table, row: Wire) -> Result<(), String> {
         let (bytes, nodes) = row_cost(&row, ROW_DEPTH)?;
         if bytes > ROOT_BYTES - ROOT_HEADER - FRAME_HEADER || nodes > ROOT_NODES - FRAME_NODES {
             return Err("one native recipe row exceeds its bounded root".into());
         }
-        if self.bytes + FRAME_HEADER + bytes > ROOT_BYTES || self.nodes + FRAME_NODES + nodes > ROOT_NODES {
-            if part.has_rows() {
-                let continuation = WritePart::new(part.selector, part.sequence + 1);
-                self.frames.push(mem::replace(part, continuation).finish(false));
-            }
+        if ROOT_HEADER + part.bytes + bytes > ROOT_BYTES || part.nodes + nodes > ROOT_NODES {
+            let continuation = WritePart::new(part.selector, part.sequence + 1);
+            self.insert(mem::replace(part, continuation), false)?;
             self.flush()?;
         }
         match table {
@@ -246,19 +243,24 @@ impl<'a, Write: FnMut(Vec<u8>) -> Result<(), String>> Roots<'a, Write> {
             Table::Effects => part.effects.push(row),
             Table::Operations => part.operations.push(row),
         }
-        self.bytes += bytes;
-        self.nodes += nodes;
+        part.bytes += bytes;
+        part.nodes += nodes;
         Ok(())
     }
 
     /// Account for an empty issued table and seal the final part of every owner.
     fn complete(&mut self, part: WritePart) -> Result<(), String> {
-        if self.bytes + FRAME_HEADER > ROOT_BYTES || self.nodes + FRAME_NODES > ROOT_NODES {
+        self.insert(part, true)
+    }
+
+    /// Keep a fitting frame together, even when it needs a new root after preceding owners.
+    fn insert(&mut self, part: WritePart, last: bool) -> Result<(), String> {
+        if self.bytes + part.bytes > ROOT_BYTES || self.nodes + part.nodes > ROOT_NODES {
             self.flush()?;
         }
-        self.bytes += FRAME_HEADER;
-        self.nodes += FRAME_NODES;
-        self.frames.push(part.finish(true));
+        self.bytes += part.bytes;
+        self.nodes += part.nodes;
+        self.frames.push(part.finish(last));
         Ok(())
     }
 

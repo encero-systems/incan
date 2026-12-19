@@ -126,7 +126,7 @@ fn operation_recipe_codec_binds_nominals_and_checks_effect_references() -> Resul
 #[test]
 fn operation_recipe_codec_continues_large_frames_in_bounded_roots() -> Result<(), String> {
     let mut large = frame(3, CalleeKind::FormatValue(PlanType::StringRef, true), None);
-    large.table.operations = (0..20_000)
+    large.table.operations = (0..24_000)
         .map(|part| OperationRecipe {
             address: OperationAddress {
                 site: SiteOrdinal(0),
@@ -176,5 +176,32 @@ fn operation_recipe_codec_continues_large_frames_in_bounded_roots() -> Result<()
     }
     reader.finish()?;
     assert!(restored == expected);
+
+    let [mut first]: [FrameOperationRecipes; 1] = restored
+        .try_into()
+        .map_err(|_| "large recipe did not restore one frame")?;
+    let mut second = frame(4, CalleeKind::FormatValue(PlanType::StringRef, true), None);
+    second.table.operations = first.table.operations.split_off(12_000);
+    let expected = [first, second];
+    let mut reader = OperationRecipeReader::default();
+    let mut expected_frames = expected.iter();
+    write_operation_recipe_roots(
+        frame_views(&expected).into_iter(),
+        &mut preserving_remap(),
+        &[],
+        |root| {
+            let expected = expected_frames.next().ok_or("unexpected additional recipe root")?;
+            let mut owners = 0;
+            reader.read(root, &mut preserving_remap(), &[], |restored| {
+                assert!(restored == *expected);
+                owners += 1;
+                Ok(())
+            })?;
+            assert_eq!(owners, 1, "each fitting owner must be complete within one root");
+            Ok(())
+        },
+    )?;
+    assert!(expected_frames.next().is_none());
+    reader.finish()?;
     Ok(())
 }
