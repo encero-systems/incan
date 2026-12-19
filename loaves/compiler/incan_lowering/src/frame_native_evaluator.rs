@@ -72,7 +72,7 @@ impl FrameSelection<'_> {
             }
         }
         let scoped = facts.is_some_and(|record| record.demands.operation_sites.is_some())
-            && closure_frames::has_uncaptured_scope(site);
+            && closure_frames::has_scoped_evaluator(self.body, site);
         Ok((dependencies, scoped))
     }
 }

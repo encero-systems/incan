@@ -178,7 +178,7 @@ pub(super) const COLLECTION_SOURCE: &str = concat!(
     "pub def byte_slice_count(data: bytes) -> int:\n    return len(data.as_slice())\n",
     "pub def hash_length(values: Set[int]) -> int:\n    return len(values)\n",
     "pub def formatted_evaluator(value: int) -> int:\n",
-    "    render: Callable[(int) -> int] = (number) => len(f\"number {number}\")\n",
+    "    render: Callable[(int) -> int] = (number) => len(f\"number {number + value}\")\n",
     "    return render(value)\n",
     "pub const BAKED_PAIR: FrozenList[tuple[str, str]] = [(\"a\", \"b\")]\n",
     "pub def baked_pair_count() -> int:\n    mut count = 0\n",

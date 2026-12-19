@@ -317,6 +317,7 @@ impl OperationClosure {
         pointer: bool,
     ) -> Result<(), String> {
         use incan_mir_plan_native::operation_recipe::ClosureOperation;
+        use internal_models_native::namespace_nominal_records::ClosureCaptureAccess;
         let (address, child) = if let Some(position) = fact {
             let Some(retained) = &self.retained else { return Ok(()) };
             let address = retained
@@ -363,7 +364,22 @@ impl OperationClosure {
                 constructor,
                 pointer,
             }),
-            operands: Vec::new(),
+            operands: site
+                .capture_sources
+                .iter()
+                .map(|capture| {
+                    let access = match capture.access {
+                        ClosureCaptureAccess::Copy => OperandAccess::Copy,
+                        ClosureCaptureAccess::Move => OperandAccess::Move,
+                        _ => return Err("scoped evaluator has an incompatible capture instruction"),
+                    };
+                    Ok(OperationOperand {
+                        source: OperandSource::Local(capture.source),
+                        access,
+                        ty: None,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
             result: OperationResult::Local(site.destination),
             effects,
         });

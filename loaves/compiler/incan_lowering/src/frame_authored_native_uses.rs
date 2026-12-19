@@ -40,7 +40,7 @@ impl FrameSelection<'_> {
                 None
             };
             let scoped_evaluator = if let Some(site) = callables.closures.get(previous)
-                && closure_frames::has_uncaptured_scope(site)
+                && closure_frames::has_scoped_evaluator(self.body, site)
                 && let StatementKind::Assign {
                     rvalue: Rvalue::Closure { body, .. },
                     ..

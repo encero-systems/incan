@@ -262,7 +262,7 @@ fn project_frame<'body>(
         projection.observe(body, DeclaredFrameInput::OwnedClone(copy), start, None);
     }
     projection.record_callable_arguments(&callables.arguments);
-    projection.record_closure_bindings(&callables.closures);
+    projection.record_closure_bindings(body, &callables.closures);
     let mut demands = projection.finish();
     demands.generator = generator;
     if evaluator_result.is_none() {
@@ -295,9 +295,9 @@ struct DemandProjection {
 
 impl DemandProjection {
     /// Record the independently declared evaluator at the original closure binding and child address.
-    fn record_closure_bindings(&mut self, closures: &[ClosureFrameFacts]) {
+    fn record_closure_bindings(&mut self, body: &Body, closures: &[ClosureFrameFacts]) {
         for (position, closure) in closures.iter().enumerate() {
-            if closure_frames::has_uncaptured_scope(closure) {
+            if closure_frames::has_scoped_evaluator(body, closure) {
                 let parent = self.sites.statement(&closure.branches, closure.statement);
                 self.sites.intern(Some(parent), LexicalComponent::Evaluator);
                 self.operations.push(CheckedOperation {

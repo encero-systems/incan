@@ -791,8 +791,8 @@ fn verify_collection_callback_adapters(
         .collect::<Vec<_>>();
     assert_eq!(
         helpers.len(),
-        14,
-        "expected six checked evaluator and constructor pairs and two capture-free evaluators"
+        15,
+        "expected seven checked evaluator and constructor pairs and one capture-free evaluator"
     );
     for helper in helpers {
         assert!(

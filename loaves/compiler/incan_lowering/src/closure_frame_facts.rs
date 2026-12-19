@@ -384,6 +384,7 @@ fn project(
         if scalar
             && matches!(access, ClosureCaptureAccess::Copy | ClosureCaptureAccess::Move)
             && read.place.local_id().is_some()
+            && !read.place.projection.is_empty()
             && read.place.projection.iter().all(|step| {
                 matches!(
                     step,
@@ -392,7 +393,8 @@ fn project(
                 )
             })
         {
-            // A scalar place read carries no native allocation or copy effect.
+            // Projected scalars already have their exact binding carrier. Keep the whole-local source for scoped
+            // evaluator instructions that must choose the original copy or move before emission.
             continue;
         }
         let source = read.place.local_id()?.index();
@@ -416,14 +418,7 @@ fn project(
         });
     }
     let defaults = default_flags(params);
-    let formats = if separate_evaluator_demands
-        || scoped_uncaptured_evaluator(branches, body.capture_locals.is_empty(), &defaults)
-    {
-        Vec::new()
-    } else {
-        crate::nominal_frames::closure_format_uses(owner, &body.stmts)
-    };
-    let closure = ClosureFrameFacts {
+    let mut closure = ClosureFrameFacts {
         branches: branches.to_vec(),
         statement: position,
         start: statement.span.start,
@@ -435,19 +430,38 @@ fn project(
         consumes: body.consumes_environment,
         send: body.native_storage.as_ref().is_some_and(|storage| storage.send),
         sync: body.native_storage.as_ref().is_some_and(|storage| storage.sync),
-        formats,
+        formats: Vec::new(),
     };
+    if !separate_evaluator_demands && !has_scoped_evaluator(owner, &closure) {
+        closure.formats = crate::nominal_frames::closure_format_uses(owner, &body.stmts);
+    }
     Some(closure)
 }
 
-/// This evaluator has a direct binding and no environment or default computation to prepare.
-fn scoped_uncaptured_evaluator(branches: &[ClosureBranch], uncaptured: bool, defaults: &[bool]) -> bool {
-    branches.is_empty() && uncaptured && !defaults.contains(&true)
-}
-
-/// Identify the checked scope whose binding can use its issued evaluator and constructor directly.
-pub(crate) fn has_uncaptured_scope(site: &ClosureFrameFacts) -> bool {
-    scoped_uncaptured_evaluator(&site.branches, site.captures.is_empty(), &site.defaults)
+/// Identify a direct evaluator whose binding needs no unclosed loan or default.
+pub(crate) fn has_scoped_evaluator(body: &Body, site: &ClosureFrameFacts) -> bool {
+    site.branches.is_empty()
+        && !site.defaults.contains(&true)
+        && site.capture_sources.len() == site.captures.len()
+        && site
+            .capture_sources
+            .iter()
+            .zip(&site.captures)
+            .all(|(source, binding)| {
+                !source.is_projected()
+                    && matches!(source.access, ClosureCaptureAccess::Copy | ClosureCaptureAccess::Move)
+                    && body.locals.get(*binding).is_some_and(|local| {
+                        matches!(
+                            local.ty,
+                            IncanType::Primitive(
+                                IncanPrimitiveType::Int
+                                    | IncanPrimitiveType::Float
+                                    | IncanPrimitiveType::Bool
+                                    | IncanPrimitiveType::Unit
+                            )
+                        )
+                    })
+            })
 }
 
 #[cfg(test)]

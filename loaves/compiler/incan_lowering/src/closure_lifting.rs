@@ -238,6 +238,10 @@ pub fn synthesize(builder: &mut Builder, function: Function) {
     builder.synthesized.push(function);
 }
 
+#[path = "declared_closure.rs"]
+mod declared_closure;
+use declared_closure::{bind_closure_item, lower_declared_closure, selects_scalar_captures};
+
 /// The checked parts of one closure expression.
 pub struct ClosureExpression<'a> {
     pub parameters: &'a [CallableParam],
@@ -276,7 +280,7 @@ pub fn lower_closure(
         if let Some(operation) = operation {
             return lower_declared_closure(module, builder, target, closure, &operation, span);
         }
-        if closure.captures.is_empty()
+        if selects_scalar_captures(builder, closure)
             && builder.generator_handle < 0
             && builder.at_direct_checked_statement()
             && closure
@@ -352,97 +356,12 @@ pub fn lower_closure(
         builder,
         target,
         constructor?.lower(),
-        capture_types,
+        capture_types.iter(),
         operands,
         signature,
         flags,
         span,
     )
-}
-
-/// Bind the exact placed evaluator before generating its closure object or pointer.
-fn lower_declared_closure(
-    module: &BodyIrModule,
-    builder: &mut Builder,
-    target: Place,
-    closure: &ClosureExpression<'_>,
-    claim: &crate::operation_cursor::OperationClaim,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    use crate::closure_evaluator::LiftedDeclaration;
-    use incan_mir_plan_native::operation_recipe::{OperationResult, OperationRoute};
-    use internal_models_native::namespace_operation_sites::LexicalComponent;
-
-    let recipe = claim.recipe();
-    let (OperationRoute::Closure(binding), OperationResult::Local(result)) = (&recipe.route, &recipe.result) else {
-        return Err("closure binding has another native operation recipe".into());
-    };
-    if target.local != plan_index(*result) + 1 || !closure.captures.is_empty() {
-        return Err("checked closure binding disagrees with its result or capture layout".into());
-    }
-    claim.verify_evaluator(binding.evaluator, LexicalComponent::Evaluator)?;
-    let evaluator = builder.recipe_helper(claim.effects(), binding.evaluator)?;
-    let LiftedDeclaration::Evaluator(evaluator) = evaluator.as_ref() else {
-        return Err("checked closure binding has a mismatched evaluator declaration".into());
-    };
-    let abi = evaluator.signature();
-    let constructor = binding
-        .constructor
-        .map(|effect| builder.recipe_helper(claim.effects(), effect))
-        .transpose()?;
-    let constructor = match constructor.as_deref() {
-        Some(LiftedDeclaration::Constructor(constructor)) if constructor.signature().parameters.is_empty() => {
-            Some(constructor)
-        }
-        Some(_) => return Err("checked closure binding has a mismatched environment declaration".into()),
-        None => None,
-    };
-    let (locals, blocks) = lift_closure(module, builder, evaluator, 0, closure)?;
-    synthesize(builder, evaluator.finish_borrowed(locals, blocks));
-    let signature = abi
-        .parameters
-        .iter()
-        .map(|parameter| parameter.ty.clone())
-        .chain(std::iter::once(abi.return_type.clone()))
-        .collect();
-    if let Some(constructor) = constructor {
-        return construct_environment(
-            builder,
-            target,
-            constructor.lower_borrowed(),
-            Vec::new(),
-            Vec::new(),
-            signature,
-            default_flags(closure.parameters),
-            span,
-        );
-    }
-    bind_closure_item(builder, target, abi.name.to_owned(), signature, binding.pointer, span)
-}
-
-/// Bind the already emitted evaluator as a named function item or a concrete function pointer.
-fn bind_closure_item(
-    builder: &mut Builder,
-    target: Place,
-    name: String,
-    signature: Vec<PlanType>,
-    pointer: bool,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let item = RvalueKind::FunctionItem(Callee {
-        kind: CalleeKind::Planned(name.clone()),
-        span: span.clone(),
-    });
-    let item_type = PlanType::FunctionItem(name, signature);
-    if pointer {
-        let held = temporary(builder, item_type, span);
-        builder.emit(plan_assign(held.clone(), item, span));
-        return assign_callable(builder, target, read_place(held, false, span), true, span);
-    }
-    builder.locals[table_position(target.local)].ty = item_type;
-    record_partial(builder, target.local, Vec::new());
-    builder.emit(plan_assign(target, item, span));
-    Ok(())
 }
 
 /// A bound method over a temporary moves its single capture in, then lends that capture as the method receiver.
@@ -510,11 +429,11 @@ fn prepare_environment_storage(
 
 /// Box the selected environment through its synthesized constructor and bind the owned object.
 #[allow(clippy::too_many_arguments)] // The constructor uses its prepared storage, exact captures and signature.
-fn construct_environment(
+fn construct_environment<'a>(
     builder: &mut Builder,
     target: Place,
     constructor: Function,
-    capture_types: Vec<PlanType>,
+    capture_types: impl Iterator<Item = &'a PlanType>,
     operands: Vec<Operand>,
     signature: Vec<PlanType>,
     flags: Vec<bool>,
@@ -528,12 +447,10 @@ fn construct_environment(
     let local = target.local;
     terminate_call(builder, CalleeKind::Planned(constructor_name), operands, target, span);
     let (scalar_environment, releases_only_storage) =
-        capture_types
-            .iter()
-            .fold((true, true), |(all_scalar, all_storage), ty| {
-                let scalar = scalar_capture(ty);
-                (all_scalar && scalar, all_storage && (scalar || borrowed_capture(ty)))
-            });
+        capture_types.fold((true, true), |(all_scalar, all_storage), ty| {
+            let scalar = scalar_capture(ty);
+            (all_scalar && scalar, all_storage && (scalar || borrowed_capture(ty)))
+        });
     record_scalar_closure(builder, local, scalar_environment);
     builder.record_closure_drop(local, releases_only_storage);
     builder.owned.push(local);
