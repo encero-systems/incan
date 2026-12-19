@@ -11,6 +11,6 @@ incan --version
 
 The command shims run the provisioned toolchain commands directly. The Incan 0.6 release qualifies Linux x64 and macOS arm64.
 
-First use requires `jq` and `cosign` to admit the host package manifest. Keep both tools on `PATH`. The native installer checks the pinned Rust compiler and its components and prints the command to run if they are missing.
+On first use, the bundled installer checks the release manifest and bootstrap with `shasum` or `sha256sum`. The verified bootstrap checks the archive's signature and installs the toolchain. It also checks the pinned Rust compiler and its components and prints the command to run if they are missing.
 
-Run `install-incan` for an explicit install, or pass `--manifest` to use a signed manifest from another location. Set `INCAN_NPM_TOOLCHAIN_HOME` and `INCAN_NPM_BIN_DIR` to choose the private home and command link directory.
+Run `install-incan` for an explicit install, or pass `--manifest` to use a mirror of the pinned host manifest and its release assets. Set `INCAN_NPM_TOOLCHAIN_HOME` and `INCAN_NPM_BIN_DIR` to choose the private home and command link directory.

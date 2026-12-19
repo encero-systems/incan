@@ -6,25 +6,18 @@ import os
 import sys
 from pathlib import Path
 
-from incan_toolchain import __release_version__
-
-
-def _installer_script() -> Path:
-    package = Path(__file__).resolve().parent
-    bundled = package / "vendor" / "install-incan.sh"
-    return bundled if bundled.is_file() else package.parents[2] / "install-incan.sh"
-
 
 def _run_installer(args: list[str]) -> None:
-    cache = Path(__file__).resolve().parents[2] / ".incan"
+    cli = Path(__file__).resolve()
+    installer = cli.parent / "vendor" / "install-incan.sh"
+    cache = cli.parents[2] / ".incan"
     env = {
         **os.environ,
-        "INCAN_INSTALL_VERSION": __release_version__,
         "INCAN_HOME": os.environ.get("INCAN_PIP_TOOLCHAIN_HOME") or str(cache / "home"),
         "INCAN_BIN_DIR": os.environ.get("INCAN_PIP_BIN_DIR") or str(cache / "bin"),
         "INCAN_INSTALL_TOOLCHAIN_DIR": "",
     }
-    os.execvpe("bash", ["bash", str(_installer_script()), *args], env)
+    os.execvpe("bash", ["bash", str(installer), *args], env)
 
 
 def install() -> None:

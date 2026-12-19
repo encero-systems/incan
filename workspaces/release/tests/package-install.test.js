@@ -10,7 +10,8 @@ const test = require("node:test");
 const releaseRoot = path.resolve(__dirname, "..");
 const version = "0.6.0-dev.16";
 const target = process.platform === "darwin" ? "aarch64-apple-darwin" : "x86_64-unknown-linux-gnu";
-const installer = process.env.TEST_INSTALLER || path.join(releaseRoot, "install-incan.sh");
+const signer = `https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags/v${version}`;
+const template = fs.readFileSync(process.env.TEST_INSTALLER || path.join(releaseRoot, "install-incan.sh"), "utf8");
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(__dirname, "fixture-"));
@@ -26,7 +27,6 @@ function fixture(t) {
     PATH: `${bin}:${process.env.PATH}`,
     TMPDIR: root,
     INCAN_TOOLCHAIN_MANIFEST: manifestPath,
-    INCAN_INSTALL_VERSION: version,
     INCAN_INSTALL_TOOLCHAIN_DIR: "",
     INCAN_NPM_TOOLCHAIN_DIR: "",
     INCAN_HOME: home,
@@ -44,26 +44,21 @@ function fixture(t) {
     return { file: name, sha256: createHash("sha256").update(contents).digest("hex") };
   }
 
-  file("fixture-tools/cosign", `#!/bin/bash
-set -eu
-[ "$1" = verify-blob ] && [ "$2" = --new-bundle-format ] && [ "$3" = --bundle ]
-[ "$(cat "$4")" = verified ] || { echo "manifest signature refused" >&2; exit 31; }
-[ "$5" = --certificate-identity ]
-[ "$6" = "https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags/v$INCAN_INSTALL_VERSION" ]
-[ "$7" = --certificate-oidc-issuer ] && [ "$8" = https://token.actions.githubusercontent.com ]
-[ -s "$9" ]
-`);
-  fs.chmodSync(path.join(bin, "cosign"), 0o755);
+  for (const dependency of ["cosign", "jq"]) {
+    file(`fixture-tools/${dependency}`, `#!/bin/bash\necho "unexpected dependency: ${dependency}" >&2\nexit 31\n`);
+    fs.chmodSync(path.join(bin, dependency), 0o755);
+  }
   const archive = file(`toolchain-${target}.tar.zst`, "archive contents");
   file(`${archive.file}.sigstore.json`, "native signature sidecar");
   const incan = file(`incan-${target}`, `#!/bin/bash
 set -eu
-[ "$#" = 3 ] && [ "$1" = toolchain ] && [ "$2" = install ]
+[ "$#" = 3 ]
+[ "$1" = toolchain ]
+[ "$2" = install ]
 [ "$(cat "$3")" = "archive contents" ]
-[ "$(cat "$3.sigstore.json")" = "native signature sidecar" ]
 printf 'install\n' >> "$TEST_NATIVE_INSTALLS"
-if [ "\${TEST_NATIVE_REFUSAL:-}" = yes ]; then
-  echo "native installer refused" >&2
+if [ "$(cat "$3.sigstore.json")" != "native signature sidecar" ]; then
+  echo "$3 is refused: native signature rejected" >&2
   exit 42
 fi
 printf '#!/bin/bash\nset -eu\nprintf "incan[%%s] %%s\\n" "$INCAN_HOME" "$*"\n' > "$INCAN_HOME/bin/incan"
@@ -71,8 +66,14 @@ chmod +x "$INCAN_HOME/bin/incan"
 `);
   const lsp = file(`incan-lsp-${target}`, '#!/bin/bash\nprintf "lsp[%s] %s\\n" "$INCAN_HOME" "$*"\n');
   const manifest = { schema_version: 1, release: `v${version}`, target, archive, incan, lsp };
-  file("manifest.json", JSON.stringify(manifest));
-  file("manifest.json.sigstore.json", "verified");
+  const manifestAsset = file("manifest.json", JSON.stringify(manifest));
+  const assetPins = [archive, incan, lsp].flatMap(({ file, sha256 }) => [file, sha256]);
+  const pins = [target, manifestAsset.sha256, ...assetPins].join(" ");
+  file("install.sh", template.replace("@release_tag@", manifest.release)
+    .replace("@release_repository@", "encero-systems/incan")
+    .replace("@release_signer@", signer)
+    .replace("@release_hosts@", pins));
+  const installer = path.join(root, "install.sh");
 
   const run = (program, args, overrides = {}) =>
     spawnSync(program, args, { env: { ...env, ...overrides }, encoding: "utf8" });
@@ -88,12 +89,18 @@ test("the shell verifies a local override and hands the archive and sidecar to t
   const site = fixture(t);
   const override = path.join(site.root, "offline archive");
   fs.copyFileSync(path.join(site.root, site.manifest.archive.file), override);
-  const rejected = site.shell(["--archive", override], { TEST_NATIVE_REFUSAL: "yes" });
+  const sidecar = `${site.manifest.archive.file}.sigstore.json`;
+  fs.unlinkSync(path.join(site.root, sidecar));
+  assert.match(site.shell(["--archive", override]).stderr, /\.sigstore\.json/);
+  assert.equal(fs.existsSync(site.installs), false);
+  site.file(sidecar, "refused by fixture verifier");
+  const rejected = site.shell(["--archive", override]);
   assert.equal(rejected.status, 42, rejected.stderr);
-  assert.match(rejected.stderr, /native installer refused/);
+  assert.match(rejected.stderr, /toolchain-.*\.tar\.zst is refused: native signature rejected/);
   assert.deepEqual(fs.readdirSync(site.links), []);
   assert.deepEqual(fs.readdirSync(site.home), ["bin"]);
   assert.deepEqual(fs.readdirSync(site.home + "/bin"), []);
+  site.file(sidecar, "native signature sidecar");
   succeeded(site.shell(["--archive", override]));
   assert.equal(fs.readlinkSync(path.join(site.links, "incan")), path.join(site.home, "bin", "incan"));
   assert.equal(fs.readFileSync(site.installs, "utf8"), "install\ninstall\n");
@@ -101,25 +108,35 @@ test("the shell verifies a local override and hands the archive and sidecar to t
 
 test("manifest and asset failures refuse before bootstrap", (t) => {
   const site = fixture(t);
-  site.file("manifest.json.sigstore.json", "unverified");
-  assert.match(site.shell([]).stderr, /manifest signature refused/);
-  site.file("manifest.json.sigstore.json", "verified");
-  site.file("manifest.json", JSON.stringify({ ...site.manifest, target: "another-host" }));
-  assert.match(site.shell([]).stderr, /invalid package manifest/);
-  site.file("manifest.json", JSON.stringify(site.manifest) + "\n" + JSON.stringify(site.manifest));
-  assert.match(site.shell([]).stderr, /expected one package manifest/);
+  site.file("manifest.json", JSON.stringify({ ...site.manifest, release: "v0.6.0-dev.17" }));
+  assert.match(site.shell([]).stderr, /checksum mismatch for .*manifest\.json/);
   site.file("manifest.json", JSON.stringify(site.manifest));
+  site.file(site.manifest.archive.file, "unexpected archive");
+  assert.match(site.shell([]).stderr, /checksum mismatch for toolchain-/);
+  site.file(site.manifest.archive.file, "archive contents");
+  site.file(site.manifest.lsp.file, "unexpected language server");
+  assert.match(site.shell([]).stderr, /checksum mismatch for incan-lsp-/);
   site.file(site.manifest.incan.file, "unexpected bootstrap");
   assert.match(site.shell([]).stderr, /checksum mismatch for incan-/);
   assert.equal(fs.existsSync(site.installs), false);
 });
 
-test("dry run reads a single plan without fetching assets or creating a home", (t) => {
+test("dry run checks the pinned manifest without fetching payloads or creating a home", (t) => {
   const site = fixture(t);
   fs.unlinkSync(path.join(site.root, site.manifest.archive.file));
-  const result = site.shell(["--dry-run", `--manifest=${site.manifestPath}`]);
+  const url = `https://github.com/encero-systems/incan/releases/download/v${version}/package-${target}.json`;
+  site.file("fixture-tools/curl", `#!/bin/bash
+set -eu
+shift "$(($# - 3))"
+[ "$1" = "${url}" ]
+[ "$2" = -o ]
+cp "$TEST_MANIFEST" "$3"
+`);
+  fs.chmodSync(path.join(site.root, "fixture-tools", "curl"), 0o755);
+  const result = site.shell(["--dry-run"], { INCAN_TOOLCHAIN_MANIFEST: "", TEST_MANIFEST: site.manifestPath });
   succeeded(result);
   assert.match(result.stdout, new RegExp(site.manifest.archive.file));
+  assert.ok(result.stdout.includes(signer));
   assert.equal(fs.existsSync(site.home), false);
 });
 
@@ -162,7 +179,8 @@ test("npm and pip use the same first-run refusal, then reuse the native command"
     const staged = path.join(site.root, `_${ecosystem}-package`);
     const pythonPath = path.join(staged, "src");
     const vendor = ecosystem === "npm" ? path.join(staged, "vendor") : path.join(pythonPath, "incan_toolchain/vendor");
-    fs.copyFileSync(installer, path.join(vendor, "install-incan.sh"));
+    assert.deepEqual(fs.readFileSync(path.join(vendor, "install-incan.sh")),
+      fs.readFileSync(path.join(site.root, "install.sh")));
     const command = (name, args, overrides) => {
       if (ecosystem === "npm") {
         return site.run(process.execPath, [path.join(staged, "bin", name + ".js"), ...args], overrides);
@@ -171,9 +189,12 @@ test("npm and pip use the same first-run refusal, then reuse the native command"
       return site.run("python3", ["-m", "incan_toolchain.cli", ...entry, ...args], { PYTHONPATH: pythonPath, ...overrides });
     };
 
-    const refusal = command("incan-lsp", [], { TEST_NATIVE_REFUSAL: "yes" });
+    const sidecar = `${site.manifest.archive.file}.sigstore.json`;
+    site.file(sidecar, "refused by fixture verifier");
+    const refusal = command("incan-lsp", []);
     assert.equal(refusal.status, 42, refusal.stderr);
-    assert.match(refusal.stderr, /native installer refused/);
+    assert.match(refusal.stderr, /native signature rejected/);
+    site.file(sidecar, "native signature sidecar");
     const first = command("incan-lsp", ["--stdio"]);
     succeeded(first);
     assert.match(first.stdout, /lsp\[.*\] --stdio/);

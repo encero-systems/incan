@@ -9,6 +9,6 @@ pipx install incan
 incan --version
 ```
 
-The command shims install the toolchain into a package-local cache on first use and default to the release manifest that matches this package version. If `pipx` warns that `~/.local/bin` is not on `PATH`, run `pipx ensurepath` or add that directory to your shell startup before calling `incan`. Set `INCAN_PIP_TOOLCHAIN_HOME`, `INCAN_PIP_BIN_DIR`, or `INCAN_TOOLCHAIN_MANIFEST` when you need a custom cache location or manifest.
+The command shims install the toolchain into a package-local cache on first use and use the release manifest pinned by this package version. If `pipx` warns that `~/.local/bin` is not on `PATH`, run `pipx ensurepath` or add that directory to your shell startup before calling `incan`. Set `INCAN_PIP_TOOLCHAIN_HOME` and `INCAN_PIP_BIN_DIR` to choose the private home and command link directory. Set `INCAN_TOOLCHAIN_MANIFEST` to use a mirror of the pinned host manifest and its release assets.
 
-First use requires `jq` and `cosign` on `PATH` to admit the host package manifest. The native installer checks the pinned Rust compiler and its components and prints the command to run if they are missing.
+On first use, the bundled installer checks the release manifest and bootstrap with `shasum` or `sha256sum`. The verified bootstrap checks the archive's signature and installs the toolchain. It also checks the pinned Rust compiler and its components and prints the command to run if they are missing.

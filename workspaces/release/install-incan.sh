@@ -2,7 +2,9 @@
 set -euo pipefail
 
 manifest_ref="${INCAN_TOOLCHAIN_MANIFEST:-}"
-version="${INCAN_INSTALL_VERSION:-}"
+release="@release_tag@"
+signer="@release_signer@"
+release_base="https://github.com/@release_repository@/releases/download"
 incan_home="${INCAN_HOME:-$HOME/.incan}"
 bin_dir="${INCAN_BIN_DIR:-$HOME/.local/bin}"
 toolchain_dir="${INCAN_INSTALL_TOOLCHAIN_DIR:-}"
@@ -13,12 +15,12 @@ command=""
 
 usage() {
   cat <<'USAGE'
-Install a qualified Incan 0.6 bundle. Requires jq and cosign for bootstrap.
+Install a qualified Incan 0.6 bundle using the pinned release bootstrap.
 
 Usage: install-incan.sh [options]
 
-  --manifest <URL|PATH>   Signed host manifest (defaults to the latest GitHub release)
-  --target <TRIPLE>       Select a different host manifest for dry-run inspection
+  --manifest <URL|PATH>   Mirror of this release's pinned host manifest
+  --target <TRIPLE>       Select a different qualified host for dry-run inspection
   --archive <PATH>        Verify and install a local copy of the named archive
   --incan-home <PATH>     Native installation home (default: $INCAN_HOME or ~/.incan)
   --bin-dir <PATH>        Expose commands here (default: $INCAN_BIN_DIR or ~/.local/bin)
@@ -96,8 +98,10 @@ verify_checksum() {
   local digest
   if command -v shasum >/dev/null 2>&1; then
     digest="$(shasum -a 256 < "$1")"
-  else
+  elif command -v sha256sum >/dev/null 2>&1; then
     digest="$(sha256sum < "$1")"
+  else
+    fail "shasum or sha256sum is required to verify $3"
   fi
   [ "${digest%% *}" = "$2" ] || fail "checksum mismatch for $3"
 }
@@ -133,66 +137,40 @@ expose_commands() (
   done
 )
 
-read_plan() {
-  # Require one complete document and emit one row. The basenames are relative to the signed manifest.
-  jq -ser --arg target "$1" --arg version "$version" '
-    def name: type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]*\\z");
-    def digest: type == "string" and test("\\A[0-9a-f]{64}\\z");
-    def asset: type == "object" and (.file | name) and (.sha256 | digest);
-    if length != 1 then error("expected one package manifest") else .[0] end
-    | if .schema_version != 1 or .target != $target
-        or (.release | type != "string" or (test("\\Av[0-9][A-Za-z0-9.+-]*\\z") | not))
-        or ($version != "" and .release != ("v" + $version))
-        or ([.archive, .incan, .lsp] | all(asset) | not)
-        or (.archive.file | endswith(".tar.zst") | not)
-        or ([.archive.file, .incan.file, .lsp.file, (.archive.file + ".sigstore.json")] | unique | length != 4)
-      then error("invalid package manifest for " + $target)
-      else [.release, .archive.file, .archive.sha256, .incan.file, .incan.sha256, .lsp.file, .lsp.sha256] | @tsv
-      end
-  ' "$2"
+release_pins() {
+  local host pins
+  # The release workflow fills these rows. The downloaded manifest supplies no executable data.
+  while read -r host pins; do
+    if [ "$host" = "$1" ]; then
+      printf '%s\n' "$pins"
+      return
+    fi
+  done <<'HOST_PINS'
+@release_hosts@
+HOST_PINS
+  fail "no qualified Incan 0.6 bundle for $1"
 }
 
 provision() (
-  for dependency in jq cosign; do
-    command -v "$dependency" >/dev/null 2>&1 || fail "required bootstrap command not found: $dependency"
-  done
-
+  [[ "$release" =~ ^v[0-9][A-Za-z0-9.+-]*$ ]] || fail "use the generated installer for a qualified release"
   local_target=""
   if [ "$dry_run" = false ] || [ -z "$target_override" ]; then
     local_target="$(detect_target)" || exit 1
   fi
   target="${target_override:-$local_target}"
-  case "$target" in
-    aarch64-apple-darwin|x86_64-unknown-linux-gnu) ;;
-    *) fail "no qualified Incan 0.6 bundle for $target" ;;
-  esac
   [ "$dry_run" = true ] || [ "$target" = "$local_target" ] || fail "cannot install a bundle for $target on $local_target"
-  release_base="https://github.com/encero-systems/incan/releases"
-  release_path="latest/download"
-  if [ -n "$version" ]; then
-    [[ "$version" =~ ^[0-9][A-Za-z0-9.+-]*$ ]] || fail "invalid package release version: $version"
-    release_path="download/v$version"
-  fi
-  ref="${manifest_ref:-$release_base/$release_path/package-$target.json}"
+  pins="$(release_pins "$target")" || exit 1
+  read -r manifest_sha archive archive_sha incan incan_sha lsp lsp_sha <<< "$pins"
+  ref="${manifest_ref:-$release_base/$release/package-$target.json}"
   case "$ref" in */*) base="${ref%/*}";; *) base=.;; esac
 
   stage="$(mktemp -d)"
   pending_lsp=""
   trap 'rm -rf -- "$stage"; if [ -n "$pending_lsp" ]; then rm -f -- "$pending_lsp"; fi' EXIT
   fetch "$ref" "$stage/manifest.json"
-  fetch "$ref.sigstore.json" "$stage/manifest.json.sigstore.json"
-  identity="https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags"
-  if [ -n "$version" ]; then
-    signer=(--certificate-identity "$identity/v$version")
-  else
-    signer=(--certificate-identity-regexp '^https://github\.com/encero-systems/incan/\.github/workflows/release\.yml@refs/tags/v[0-9][A-Za-z0-9.+-]*$')
-  fi
-  cosign verify-blob --new-bundle-format --bundle "$stage/manifest.json.sigstore.json" \
-    "${signer[@]}" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$stage/manifest.json"
-  plan="$(read_plan "$target" "$stage/manifest.json")" || fail "could not read package manifest for $target"
-  IFS=$'\t' read -r release archive archive_sha incan incan_sha lsp lsp_sha <<< "$plan"
-  printf 'Incan %s (%s)\n  archive: %s\n  incan home: %s\n  bin dir: %s\n' \
-    "$release" "$target" "$archive" "$incan_home" "$bin_dir"
+  verify_checksum "$stage/manifest.json" "$manifest_sha" "$ref"
+  printf 'Incan %s (%s)\n  archive: %s\n  release signer: %s\n  incan home: %s\n  bin dir: %s\n' \
+    "$release" "$target" "$archive" "$signer" "$incan_home" "$bin_dir"
   [ "$dry_run" = false ] || exit 0
 
   # Expose only commands whose external destinations are available before invoking the native installer.
@@ -206,18 +184,18 @@ provision() (
     done
   fi
 
-  fetch "${archive_override:-$base/$archive}" "$stage/toolchain.tar.zst"
-  verify_checksum "$stage/toolchain.tar.zst" "$archive_sha" "$archive"
-  fetch "$base/$archive.sigstore.json" "$stage/toolchain.tar.zst.sigstore.json"
   fetch "$base/$incan" "$stage/incan"
   verify_checksum "$stage/incan" "$incan_sha" "$incan"
+  fetch "${archive_override:-$base/$archive}" "$stage/$archive"
+  verify_checksum "$stage/$archive" "$archive_sha" "$archive"
+  fetch "$base/$archive.sigstore.json" "$stage/$archive.sigstore.json"
   fetch "$base/$lsp" "$stage/incan-lsp"
   verify_checksum "$stage/incan-lsp" "$lsp_sha" "$lsp"
 
   pending_lsp="$(mktemp "$incan_home/.incan-lsp.XXXXXX")"
   cp -- "$stage/incan-lsp" "$pending_lsp"
   chmod +x "$stage/incan" "$pending_lsp"
-  "$stage/incan" toolchain install "$stage/toolchain.tar.zst"
+  "$stage/incan" toolchain install "$stage/$archive"
   mv -f -- "$pending_lsp" "$incan_home/bin/incan-lsp"
   pending_lsp=""
 
