@@ -99,7 +99,9 @@ pub from loaf.store.request_reads import (
 )
 from loaf.store.segment_data import SegmentData
 from loaf.store.stage import stage_view
-from loaf.store.releases import advance_releases, check_selection, finish_publication
+from loaf.store.releases import check_selection
+from loaf.store.publication_receipt import pinned_publication
+pub from loaf.store.publication_receipt import Publication
 pub from loaf.store.reader_leases import ReaderLease
 from loaf.store.reader_leases import acquire_reader
 from loaf.store.releases import prepare_publication, recover_releases
@@ -260,16 +262,15 @@ pub model Snapshot:
         sync_directory(root)?
         sync_directory(root.parent())?
         # The manifest is the pin's durable descriptor; its live OS lock precedes visibility.
-        pinned = pinned_publication(selected, execution_view, publishing=true)?
+        mut pinned = pinned_publication(selected, execution_view, publishing=true)?
         # FORMAT names packs before CURRENT names a graph holding one; a first commit places both under the readers' gate.
         marker = (marked_current(root)?, f"{store_format(root)}\n".encode("utf-8"))
         place_selection(root, self.generation == 0, marker, f"{following} {digest}\n".encode("utf-8"))?
         sync_durable(root.joinpath("CURRENT"))?
         publication_boundary("current-durable")
         publication_boundary("root-synced")
-        finish_publication(selected)?
         counted["durable_commits"] = counted.get("durable_commits", 0) + 1
-        return Ok(pinned)
+        return Ok(pinned.finish_selection())
 
 
 pub model Transaction:
@@ -867,18 +868,16 @@ pub def commit(transaction: Transaction) -> Result[Snapshot, StoreError]:
 
 pub def commit_strict(transaction: Transaction) -> Result[Snapshot, StoreError]:
     """Publish a compared write only while its starting revision is current, including equal writes."""
+    return commit_strict_receipt(transaction).map((published) => published.snapshot)
+
+
+pub def commit_strict_receipt(transaction: Transaction) -> Result[Publication, StoreError]:
+    """Return a strict selection and the outcome of maintenance after its commit."""
     if transaction.compared is None or transaction.fork != "":
         return Err(
             failure(StoreFailure.Format, "transaction", "strict publication requires a compared write transaction"),
         )
-    return publish_group([transaction], "", require_unchanged=true).map((published) => published.snapshot)
-
-pub model Publication:
-    """One atomic generation and its optional already-held execution pin."""
-
-    pub snapshot: Snapshot
-    pub pin: Option[ReaderLease] = None
-
+    return publish_group([transaction], "", require_unchanged=true)
 
 pub class PublicationOrder:
     """One store's publication lock, for reconciling and committing against the same current revision."""
@@ -961,7 +960,7 @@ pub class PublicationOrder:
         if len(transactions) == 1 and transactions[0].fork != "":
             if execution_view != "":
                 return Err(failure(StoreFailure.Format, "transaction", "a fork does not select an execution view"))
-            return publish_fork(root, latest, transactions[0]).map((view) => Publication(snapshot=view))
+            return publish_fork(latest, transactions[0])
         # 1. Duplicate views are combined before their preconditions are checked.
         mut writes: Dict[str, list[Rc[Write]]] = {}
         mut compared: Dict[str, ViewComparison] = {}
@@ -1003,17 +1002,16 @@ pub class PublicationOrder:
                     return Err(revision_conflict(view))
                 changed[view] = (current, remaining)
         if len(changed) == 0:
-            advance_releases(latest)?
-            return pinned_publication(latest, execution_view)
+            mut retained = pinned_publication(latest, execution_view)?
+            return Ok(retained.maintain_selection())
 
         staged = publication_staging(root).joinpath(transaction_id)
         staged_result = stage_and_switch(
             root, latest, changed, observations, defaults, staged, transaction_id, execution_view,
         )
         remove_tree(staged)
-        published = staged_result?
-        advance_releases(published.snapshot)?
-        return Ok(published)
+        mut published = staged_result?
+        return Ok(published.maintain_selection())
 
 
 def stage_and_switch(
@@ -1054,7 +1052,13 @@ def stage_and_switch(
 
 pub def commit_group(transactions: list[Transaction]) -> Result[Snapshot, StoreError]:
     """Publish all requested views in one durable generation without an execution pin."""
-    return publish_group(transactions, "").map((published) => published.snapshot)
+    return commit_group_receipt(transactions).map((published) => published.snapshot)
+
+
+pub def commit_group_receipt(transactions: list[Transaction]) -> Result[Publication, StoreError]:
+    """Return the selected generation and its separate release-maintenance outcome."""
+    return publish_group(transactions, "")
+
 
 pub def commit_pinned(transactions: list[Transaction], view: str) -> Result[Publication, StoreError]:
     """Publish a request's durable view under one switch, with its execution pin held before visibility."""
@@ -1079,19 +1083,14 @@ pub def durable_commits() -> int:
     """Successful durable generation switches in this process; no-op commits add zero."""
     return counted.get("durable_commits", 0)
 
-def publish_fork(root: Path, latest: Snapshot, transaction: Transaction) -> Result[Snapshot, StoreError]:
+def publish_fork(latest: Snapshot, transaction: Transaction) -> Result[Publication, StoreError]:
     """Name a new view at the source view's root; the caller holds the publication lock."""
     check_view_key(transaction.fork)?
     for existing in latest.views.as_ref():
         if existing.view == transaction.fork:
             return Err(failure(StoreFailure.Conflict, transaction.fork, "a view of this name already exists"))
-    published = switch(
-        root,
-        latest,
-        with_views(latest.views.as_ref(), {transaction.fork: latest.index}),
-        transaction.id,
-    )?
-    return Ok(published)
+    views = with_views(latest.views.as_ref(), {transaction.fork: latest.index})
+    return latest.publish_views(views, transaction.id, "", latest.histories)
 
 
 def with_views(views: Borrowed[list[ViewRoot]], replacements: Dict[str, str]) -> list[ViewRoot]:
@@ -1157,22 +1156,6 @@ pub def claim(root: Path, key: str) -> Result[LockGuard, StoreError]:
     ensure_directory(claims)?
     lock = claims.joinpath(hexlify(sha256.digest(key.encode("utf-8"))))
     return lock.store_lock_exclusive().map_err((error) => io_failure(lock, error))
-
-
-def pinned_publication(view: Snapshot, name: str, publishing: bool = false) -> Result[Publication, StoreError]:
-    """Acquire a selected generation's lease before its acknowledgment; an unpinned commit retains its selected view."""
-    mut selected = view.clone()
-    if name == "":
-        if selected.pin is None:
-            selected.pin = Some(lease(selected, publishing=publishing)?)
-        return Ok(Publication(snapshot=selected))
-    if view.view != name:
-        return Err(failure(StoreFailure.Format, name, "execution pin must name the returned view"))
-    if selected.pin is None:
-        selected.pin = Some(lease(selected, publishing=publishing)?)
-    publication_boundary("pin-acquired")
-    pin = selected.pin.clone()
-    return Ok(Publication(snapshot=selected, pin=pin))
 
 
 pub def lease(view: Snapshot, publishing: bool = false) -> Result[ReaderLease, StoreError]:

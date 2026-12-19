@@ -1,11 +1,18 @@
 """Verify exact same-view publication when staged writes overlap or compare different bases."""
 
 from rust::std::mem import drop
-from loaf.error_text import store_io_result, store_result
-from loaf.store import EXPECT_ABSENT, begin, begin_compared, commit, commit_group, get, put, snapshot, stage_put
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import (
+    EXPECT_ABSENT, begin, begin_compared, commit, commit_group, commit_pinned, get, put, snapshot, stage_put,
+)
 from loaf.store.collection import collect_layouts
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.memory import root
+from loaf.store.disk import root as disk_root
+from loaf.store.files import observe_work
+from loaf.store.release_state import release_directory
+from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
 
 
 pub def test_group_checks_every_same_view_comparison() -> Result[None, str]:
@@ -102,3 +109,61 @@ pub def test_writer_staging_retires_on_failure_and_after_abandonment() -> Result
     assert not abandoned.exists()
     assert producer.joinpath("payload").is_file()
     return Ok(None)
+
+
+pub def test_durable_selection_survives_release_failure() -> Result[None, str]:
+    """A selected publication returns its accepted view while the next writer recovers its release journal."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0).managed()
+    prior = store_result(commit(put(begin(store_result(snapshot(store))?), "key", b"before")))?
+    directory = release_directory(store)
+    queue = directory.joinpath("queue")
+    backup = directory.joinpath("queue-before-failure")
+
+    observe_work(WorkObserver(start=Some(start_publication_observation), finish=Some(block_release_after_current)))
+    result = commit_pinned([put(begin(prior), "key", b"selected")], prior.view)
+    observe_work(WorkObserver())
+    assert queue.is_dir() and backup.is_file(), "the release failure was not installed at CURRENT"
+    store_io_result(queue.store_remove_tree())?
+    _ = store_io_result(backup.store_replace(queue))?
+
+    publication = store_result(result)?
+    assert publication.snapshot.generation == prior.generation + 1 and publication.pin is not None
+    if let Some(error) = publication.maintenance_error:
+        assert error.kind == StoreFailure.Io, error.message()
+    else:
+        return Err("the committed receipt omitted its maintenance failure")
+    assert store_result(get(publication.snapshot, "key"))? == Some(b"selected")
+    assert directory.joinpath("pending").is_file(), "release work must remain recoverable"
+    recovered = store_result(commit(put(begin(publication.snapshot), "next", b"write")))?
+    assert not directory.joinpath("pending").exists()
+    assert store_result(get(recovered, "key"))? == Some(b"selected")
+
+    store_io_result(directory.joinpath("pending").store_mkdir(false, false))?
+    match commit_pinned([put(begin(recovered), "key", b"unselected")], prior.view):
+        Ok(_) => return Err("a preselection write failure returned a committed receipt")
+        Err(error) => assert error.kind == StoreFailure.Io, error.message()
+    assert store_result(snapshot(store))?.digest == recovered.digest
+    return Ok(None)
+
+
+def start_publication_observation() -> Option[Clock]:
+    """Observe the real disk barrier without adding a production fault switch."""
+    return begin_span(true)
+
+
+def block_release_after_current(operation: Operation, path: str, _clock: Option[Clock], _bytes: int) -> None:
+    """Replace the queue row with a directory only after the new CURRENT has been flushed."""
+    if operation == Operation.StoreDurableSync and path.endswith("/CURRENT"):
+        _ = block_queue(path)
+
+
+def block_queue(path: str) -> Result[None, str]:
+    """Make replacing the release queue fail while preserving its prior bytes for recovery."""
+    directory = release_directory(disk_root(path).parent())
+    queue = directory.joinpath("queue")
+    backup = directory.joinpath("queue-before-failure")
+    if backup.exists():
+        return Ok(None)
+    _ = store_io_result(queue.store_replace(backup))?
+    return store_io_result(queue.store_mkdir(false, false))

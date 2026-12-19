@@ -46,6 +46,7 @@ from pub::incan_platform.store import (
     Transaction,
     begin,
     commit,
+    commit_group_receipt,
     get,
     keys,
     lookup as store_lookup,
@@ -420,8 +421,10 @@ pub def seal(
     """
     clock = begin_work()
     prepared = prepare_seal(store, identity, staged, kind, name, reaches, provenance, repairing)?
-    published = commit(prepared.transaction).map_err(store_failure)?
-    trace(f"bakery {identity[:12]}: baked {kind} {name} (generation {published.generation})")
+    published = commit_group_receipt([prepared.transaction]).map_err(store_failure)?
+    if let Some(notice) = published.maintenance_notice():
+        trace(notice)
+    trace(f"bakery {identity[:12]}: baked {kind} {name} (generation {published.snapshot.generation})")
     record_work(Operation.BakerySeal, identity, clock)
     return Ok(prepared.fact)
 

@@ -17,6 +17,7 @@ from pub::incan_platform.store.record_journal import RecordJournal
 from pub::incan_platform.store.record_rows import StoreRow
 from bakery import bakery, claim
 from error_text import json_result
+from observation import trace
 from files import json_text, parse_json, read, write
 from json_fields import array_value, required_items, required_text, string_value
 from store_path_conversion import store_path, snapshot
@@ -105,6 +106,8 @@ pub def publish_rows(graph: Path, owner: str, original: str, toolchain: Toolchai
     stage_put(transaction, ARTIFACT, original.encode("utf-8"))
     publication = store_result(commit_pinned([transaction], view))?
     published = publication.snapshot
+    if let Some(notice) = publication.maintenance_notice():
+        trace(notice)
     # 2. A later owner edit can advance the view while this request keeps reading its own generation.
     return Ok(f"{view}\t{published.generation}\t{published.digest}\t{published.index}\t{original}\n")
 

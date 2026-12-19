@@ -237,6 +237,7 @@ def selected_program(
         Some(found) => found
         None => return Ok(None)
     fault_at(FaultBoundary.Committed)
+    observe_release_maintenance(published)
     drop(warning_claim)
     selected = published.snapshot
     # The commit flushed the baked unit's payloads; only now may the executable be viewed.
@@ -309,7 +310,8 @@ def reconcile_publication(
             attempts.validations += moved.validated
             if len(moved.stale) > 0:
                 if let Some(holding) = holding_evaluations(current, transaction)?:
-                    _ = store_result(order.commit([holding]))?
+                    held = store_result(order.commit([holding]))?
+                    observe_release_maintenance(held)
                 return Ok(None)
             produced.graph_view_moves = attempts.moves
             produced.graph_view_validations = attempts.validations
@@ -319,6 +321,12 @@ def reconcile_publication(
     if proofs and produced.incomplete_provider_proof == "":
         publishing.append(prepare_report(store_result(order.home())?, run, counters, produced)?)
     return store_result(order.commit(publishing, view)).map((selected) => Some(selected))
+
+
+def observe_release_maintenance(publication: Borrowed[Publication]) -> None:
+    """Keep release failures visible without changing the engine's committed selection."""
+    if let Some(notice) = publication.maintenance_notice():
+        trace(notice)
 
 
 def settled_failure(

@@ -7,7 +7,7 @@ from rust::std::rc import Rc
 from pub::incan_platform.ipc import session_id
 from pub::incan_platform.store import (
     EXPECT_ABSENT, EXPECT_ANY, HOME_VIEW, BindingLookup, Lookup, Snapshot as StoreSnapshot,
-    begin_compared, commit_strict,
+    begin_compared, commit_strict_receipt,
     locate_value, lookup, lookup_binding, lookup_binding_metadata, read_frame, snapshot as snapshot_store,
 )
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision, tombstone_revision
@@ -22,7 +22,7 @@ from pub::incan_platform.store.memory import root as memory_root
 pub from pub::incan_platform.store.path import SpoolUsage
 from pub::incan_platform.store.path import StorePath
 from pub::incan_platform.store.public_views import ensure_view, fork_snapshot
-from pub::incan_platform.store.releases import manage_layouts, release_steps
+from pub::incan_platform.store.releases import manage_layouts
 from std.fs import Path
 from std.data import BatchLimits, RecordSet
 from std.datetime.runtime import Duration
@@ -946,15 +946,19 @@ pub model Transaction:
         pending.writes = [writes[key].clone() for key in keys]
         identity = pending.id
         self.abort()
-        published = commit_strict(pending).map_err((error) => publication_error(identity, error))?
+        published = commit_strict_receipt(pending).map_err((error) => publication_error(identity, error))?
+        maintenance_error = match published.maintenance_error:
+            Some(error) => Some(store_error("release maintenance", error))
+            None => None
         return Ok(CommitReceipt.capture(CommitReceiptState(
             transaction=identity,
             base_generation=selected.generation,
-            generation=published.generation,
-            reclaimed_steps=release_steps(),
+            generation=published.snapshot.generation,
+            reclaimed_steps=published.reclaimed_steps,
+            maintenance_error=maintenance_error,
             placement=self.placement,
             selection=Snapshot.capture(SnapshotState(
-                selection=Some(published), identity=self.identity, horizon=ExpiryHorizon.at(now),
+                selection=Some(published.snapshot), identity=self.identity, horizon=ExpiryHorizon.at(now),
             )),
         )))
 
@@ -1047,17 +1051,23 @@ model CommitReceiptState:
     pub base_generation: int
     pub generation: int
     pub reclaimed_steps: int
+    pub maintenance_error: Option[DbError]
     pub placement: Placement
     pub selection: Snapshot
 
 
 pub model CommitReceipt:
-    """The identity and prior and successor generations of one publication."""
+    """
+    The identity and prior and successor generations of a committed publication.
+
+    A release maintenance error describes pending recovery work. The snapshot still names the committed selection.
+    """
 
     pub transaction: str
     pub base_generation: int
     pub generation: int
     pub reclaimed_steps: int
+    pub maintenance_error: Option[DbError]
     pub placement: Placement
     selection: Snapshot
 
@@ -1069,6 +1079,7 @@ pub model CommitReceipt:
             base_generation=state.base_generation,
             generation=state.generation,
             reclaimed_steps=state.reclaimed_steps,
+            maintenance_error=state.maintenance_error,
             placement=state.placement,
             selection=state.selection,
         )
