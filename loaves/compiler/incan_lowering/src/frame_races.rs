@@ -16,8 +16,6 @@ use crate::races::{race_constructor_parts, race_evaluator};
 
 /// One checked race with movable whole-local futures and a positioned result and callback for each arm.
 pub(crate) struct RaceSelection<'a> {
-    /// Checked result place for executable lowering.
-    pub(crate) destination: &'a Place,
     result_slot: usize,
     /// Arms in authored order, shared by callback projection and executable lowering.
     pub(crate) arms: [RaceArmSelection<'a>; 2],
@@ -27,22 +25,19 @@ pub(crate) struct RaceSelection<'a> {
 pub(crate) struct RaceArmSelection<'a> {
     /// Checked evaluator for this future.
     pub(crate) arm: &'a RaceArm,
-    /// Whole place moved into the race.
-    pub(crate) future: &'a Place,
     future_slot: usize,
 }
 
 impl<'a> RaceSelection<'a> {
     /// Select only the source storage that has an independent native declaration in this checked frame.
     pub(crate) fn checked(destination: Option<&'a Place>, arms: &'a [RaceArm]) -> Result<Self, &'static str> {
-        let (destination, result_slot) = destination
-            .and_then(|place| whole_slot(place).map(|slot| (place, slot)))
+        let result_slot = destination
+            .and_then(whole_slot)
             .ok_or("unsupported Body IR native Race without a whole result local")?;
         let [first, second] = arms else {
             return Err("unsupported Body IR native Race arm count");
         };
         Ok(Self {
-            destination,
             result_slot,
             arms: [RaceArmSelection::checked(first)?, RaceArmSelection::checked(second)?],
         })
@@ -73,11 +68,7 @@ impl<'a> RaceArmSelection<'a> {
             && read.fact == OwnershipFact::Move
             && let Some(future_slot) = whole_slot(&read.place)
         {
-            return Ok(Self {
-                arm,
-                future: &read.place,
-                future_slot,
-            });
+            return Ok(Self { arm, future_slot });
         }
         Err("unsupported Body IR native Race without an owned future local")
     }

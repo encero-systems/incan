@@ -108,6 +108,16 @@ fn checked_session(
             .session(output, Some(&report))
             .compile_at(&roster, checked.clone(), None, fixture_placement())?;
     assert!(completed.is_none());
+    if !report.join(incan_mir_plan_native::INTERFACE_REPORT).is_file() {
+        for entry in std::fs::read_dir(&report)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|suffix| suffix == "refusal") {
+                let refusal = incan_mir_plan_native::decode_lowering_refusal(&std::fs::read(path)?)?;
+                return Err(refusal.refusal.into());
+            }
+        }
+        return Err("checked session did not publish its native interface".into());
+    }
     let mut requested = checked.requested.lock().map_err(|why| why.to_string())?.clone();
     requested.sort_unstable();
     // Whole-interface publication requests every plan body, including constructors whose MIR rustc emits itself.

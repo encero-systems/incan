@@ -73,7 +73,7 @@ impl LiftedProducts {
                 runtime_inputs: Vec::new(),
                 declaration: Some(OrdinaryRecipe::Lifted {
                     owner,
-                    declaration: Box::new(declaration),
+                    declaration: Arc::new(declaration),
                 }),
             }
             .admit(positions, pending)?;

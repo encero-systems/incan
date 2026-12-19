@@ -159,6 +159,27 @@ pub(crate) fn offset_helpers(table: &mut FrameOperationTable, offset: usize) {
     }
 }
 
+/// Move only the eager declarations referenced by the frame's closed native operations.
+pub(crate) fn lend_eager_helpers(
+    table: &FrameOperationTable,
+    declarations: Vec<crate::closure_evaluator::LiftedDeclaration>,
+    borrowed: &mut BTreeMap<usize, Arc<crate::closure_evaluator::LiftedDeclaration>>,
+) -> Result<(), String> {
+    use std::collections::btree_map::Entry;
+    let mut declarations = declarations.into_iter().enumerate();
+    for effect in &table.effects {
+        if let OperationEffect::Helper { position, .. } = effect
+            && let Entry::Vacant(slot) = borrowed.entry(*position)
+        {
+            let (_, declaration) = declarations
+                .find(|(index, _)| index == position)
+                .ok_or("eager operation helper lost its declared position")?;
+            slot.insert(Arc::new(declaration));
+        }
+    }
+    Ok(())
+}
+
 /// Apply ordered declaration insertions before the frame's helpers are placed in the unit roster.
 pub(crate) fn insert_helpers(table: &mut FrameOperationTable, inserts: impl Iterator<Item = (usize, usize)>) {
     let mut inserts = inserts.peekable();

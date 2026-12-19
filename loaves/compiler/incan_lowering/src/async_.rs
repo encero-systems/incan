@@ -150,13 +150,25 @@ pub fn construct_boxed_future(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let name = future_constructor_name(&builder.name, &builder.helper_site_suffix());
-    let constructor = boxed_future_constructor(name.clone(), callee, types, output, span.clone())?;
+    let constructor = boxed_future_constructor(name, callee, types, output, span.clone())?;
+    construct_planned_future(builder, constructor, arguments, destination, span);
+    Ok(())
+}
+
+/// Call the exact issued future constructor, moving already evaluated arguments into its boxed result.
+pub(crate) fn construct_planned_future(
+    builder: &mut Builder,
+    constructor: Function,
+    arguments: Vec<Operand>,
+    destination: Place,
+    span: &SourceSpan,
+) {
+    let name = constructor.name.clone();
     builder.synthesized.push(constructor);
     forget_moved_arguments(builder, &arguments);
     let local = destination.local;
     terminate_call(builder, CalleeKind::Planned(name), arguments, destination, span);
     builder.owned.push(local);
-    Ok(())
 }
 
 /// Identify one boxed future through its executable owner and checked lexical position.
@@ -185,6 +197,17 @@ pub(crate) struct BoxedFutureDeclaration {
 }
 
 impl BoxedFutureDeclaration {
+    /// Form the executable product of a constructor whose placed ABI is still shared by the frame roster.
+    pub(crate) fn lower_borrowed(&self) -> Function {
+        Self {
+            name: self.name.clone(),
+            parameters: self.parameters.clone(),
+            result: self.result.clone(),
+            callee: self.callee.clone(),
+        }
+        .lower()
+    }
+
     /// Declare the capture ABI and exact boxed evaluator without constructing the placeholder function.
     pub(crate) fn new(
         name: String,

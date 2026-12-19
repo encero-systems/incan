@@ -188,7 +188,7 @@ fn emit_statement(module: &BodyIrModule, builder: &mut Builder, statement: &Sour
                 return Err("unsupported Body IR invalid unsafe acknowledgment receipt".into());
             }
             let enclosing = std::mem::replace(&mut builder.in_unsafe_region, true);
-            let result = lower_block(module, builder, body);
+            let result = builder.at_helper_site(HelperSite::Block, |builder| lower_block(module, builder, body));
             builder.in_unsafe_region = enclosing;
             result
         }
@@ -460,7 +460,7 @@ fn lower_loop(
     builder.loop_scopes.push(i64::from(body.scope.0));
     builder.loop_exit_blocks.push(Vec::new());
     builder.loop_exit_owners.push(Vec::new());
-    lower_block(module, builder, body)?;
+    builder.at_helper_site(HelperSite::Block, |builder| lower_block(module, builder, body))?;
     if !builder.closed[builder.current] {
         drop_loop_owners(builder, span)?;
     }

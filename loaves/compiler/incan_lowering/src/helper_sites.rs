@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use internal_models_native::namespace_nominal_records::ClosureBranch;
-use internal_models_native::namespace_operation_sites::LexicalComponent;
+use internal_models_native::namespace_operation_sites::{LexicalComponent, OperationInput};
 
 use crate::computed_statics::static_binding_suffix;
 use crate::frame::Builder;
@@ -15,9 +15,11 @@ pub(crate) enum HelperSite {
     Statement(usize),
     Then,
     Else,
+    Block,
     MatchArm(usize),
     RaceArm(usize),
     MatchGuard,
+    ArmResult,
     Input(usize),
     CollectionElement { local: usize, entry: usize, input: usize },
     CollectionWrite(usize),
@@ -56,6 +58,7 @@ impl HelperSite {
             Self::Statement(index) => write!(name, "_s{index}"),
             Self::Then => write!(name, "_then"),
             Self::Else => write!(name, "_else"),
+            Self::Block | Self::ArmResult => Ok(()),
             Self::MatchArm(index) => write!(name, "_m{index}"),
             Self::RaceArm(index) => write!(name, "_r{index}"),
             Self::MatchGuard => write!(name, "_guard"),
@@ -68,6 +71,21 @@ impl HelperSite {
             Self::Default(index) => write!(name, "_d{index}"),
             Self::Variant(index) => write!(name, "_v{index}"),
         };
+    }
+
+    /// Select only the structural components shared with the checked operation projection.
+    fn lexical(self) -> Option<LexicalComponent> {
+        Some(match self {
+            Self::Statement(position) => LexicalComponent::Statement(position),
+            Self::Then => LexicalComponent::Then,
+            Self::Else => LexicalComponent::Else,
+            Self::Block => LexicalComponent::Block,
+            Self::MatchArm(arm) => LexicalComponent::MatchArm(arm),
+            Self::MatchGuard => LexicalComponent::Guard,
+            Self::ArmResult => LexicalComponent::ArmResult,
+            Self::RaceArm(arm) => LexicalComponent::RaceArm(arm),
+            _ => return None,
+        })
     }
 
     /// Name a checked literal closure through the same lexical path used by native emission.
@@ -106,9 +124,51 @@ impl Builder {
         emit: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
         self.helper_sites.push(site);
+        let parent = self
+            .operation_cursor
+            .as_mut()
+            .and_then(|cursor| site.lexical().map(|component| cursor.enter(component)));
         let result = emit(self);
+        if let Some(parent) = parent
+            && let Some(cursor) = &mut self.operation_cursor
+        {
+            cursor.leave(parent);
+        }
         self.helper_sites.pop();
         result
+    }
+
+    /// Require the declared native operation before emission creates any operand, effect, or temporary for it.
+    pub(crate) fn require_operation(
+        &self,
+        input: OperationInput,
+    ) -> Result<crate::operation_cursor::OperationClaim, String> {
+        self.operation_cursor
+            .as_ref()
+            .and_then(|cursor| cursor.claim(input))
+            .ok_or_else(|| {
+                let path: Vec<_> = self.helper_sites.iter().filter_map(|site| site.lexical()).collect();
+                format!(
+                    "missing native operation recipe for {} at {path:?} input {input:?}",
+                    self.name
+                )
+            })
+    }
+
+    /// Borrow the already placed helper ABI named by the selected operation, without constructing its body.
+    pub(crate) fn recipe_helper(
+        &self,
+        effects: &[incan_mir_plan_native::operation_recipe::OperationEffect],
+        effect: usize,
+    ) -> Result<std::sync::Arc<crate::closure_evaluator::LiftedDeclaration>, String> {
+        use incan_mir_plan_native::operation_recipe::OperationEffect;
+        let Some(OperationEffect::Helper { position, .. }) = effects.get(effect) else {
+            return Err("native operation recipe expected a declared helper effect".into());
+        };
+        self.operation_helpers
+            .get(position)
+            .cloned()
+            .ok_or_else(|| "native operation helper is absent from the declared owner".into())
     }
 
     /// Name a helper by its owner, role and checked position. Native block or local allocation and the order in which

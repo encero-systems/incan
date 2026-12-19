@@ -79,6 +79,37 @@ impl NativeRecipeExtent {
 }
 
 impl PreparedOrdinaryFrames {
+    /// Share the actual placed helper declarations with one executing checked owner.
+    pub(super) fn borrow_operation_helpers(
+        &self,
+        owner: usize,
+        frame: &mut crate::function_frames::FrameDeclaration,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::OperationEffect;
+        let Some(table) = &frame.operation_table else {
+            return Ok(());
+        };
+        for effect in &table.effects {
+            let OperationEffect::Helper { position, .. } = effect else {
+                continue;
+            };
+            let Some(OrdinaryRecipe::Lifted {
+                owner: expected,
+                declaration,
+            }) = self.pending.get(*position).and_then(|slot| slot.declaration.as_ref())
+            else {
+                return Err("closed operation helper has no placed declaration".into());
+            };
+            if *expected != owner {
+                return Err("closed operation helper belongs to another frame".into());
+            }
+            frame
+                .operation_helpers
+                .insert(*position, std::sync::Arc::clone(declaration));
+        }
+        Ok(())
+    }
+
     /// Write pending tables in their existing declaration order without reopening any checked executable.
     pub(super) fn write_operation_roots(
         &self,

@@ -86,6 +86,9 @@ pub(crate) struct FrameDeclaration {
     /// Native selections closed before this declaration's executable lease is opened.
     #[serde(skip)]
     pub(crate) operation_table: Option<incan_mir_plan_native::operation_recipe::FrameOperationTable>,
+    /// Borrowed native helper declarations bound by the exact pending roster.
+    #[serde(skip)]
+    pub(crate) operation_helpers: BTreeMap<usize, Arc<LiftedDeclaration>>,
 }
 
 /// The generator's checked native symbol and hidden yield input, shared by frame storage and the native signature.
@@ -146,7 +149,7 @@ pub fn lower_function(
     role: DecoratorFrame,
     callable_defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
-    if role != DecoratorFrame::Normal {
+    if role != DecoratorFrame::Normal || body.is_async {
         return FrameSelection {
             module,
             program,
@@ -156,9 +159,9 @@ pub fn lower_function(
             type_arguments,
             role,
         }
-        .prepare(source, intrinsics)
+        .prepare_eager(line_starts(source).into(), intrinsics, callable_defaults)
         .open(NamespaceBodyDemand::GenericInstance)?
-        .lower();
+        .lower_with_defaults(callable_defaults);
     }
     let declaration = prepare_frame_declaration(
         module,
@@ -217,7 +220,27 @@ impl<'a> FrameSelection<'a> {
 
     /// Prepare a checked frame using the position index shared by its source owner.
     pub(crate) fn prepare_at(self, starts: Arc<[i64]>, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
-        let declaration = self.declare(starts, intrinsics);
+        self.prepare_eager(starts, intrinsics, &[])
+    }
+
+    /// Close native operations for eager async frames before any executable lease can be opened.
+    fn prepare_eager(
+        self,
+        starts: Arc<[i64]>,
+        intrinsics: &'a [EnumDeclaration],
+        defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
+    ) -> PreparedFrame<'a> {
+        let declaration = self.declare(starts, intrinsics).and_then(|mut declaration| {
+            if self.body.is_async {
+                self.declare_selected_inputs_with_defaults(
+                    intrinsics,
+                    self.role.checked_role(),
+                    &mut declaration,
+                    defaults,
+                )?;
+            }
+            Ok(declaration)
+        });
         self.with_declaration(intrinsics, declaration)
     }
 
@@ -285,6 +308,15 @@ impl<'a> PreparedFrame<'a> {
 
     /// Open exactly the selected checked frame. Admission keeps its existing priority over an ABI refusal.
     pub(crate) fn open(self, demand: NamespaceBodyDemand) -> Result<OpenFrame<'a>, String> {
+        if self.frame.body.is_async
+            && let Ok(declaration) = &self.declaration
+            && declaration.operation_table.is_none()
+        {
+            return Err(format!(
+                "checked frame {} has no native operation table",
+                declaration.native_owner()
+            ));
+        }
         let demand = self.frame.role.executable_demand(demand);
         let executable = self.frame.program.recorded.executable(self.frame.body, demand)?;
         Ok(OpenFrame {
@@ -576,6 +608,7 @@ pub(crate) fn prepare_frame_declaration(
         required_callables: Vec::new(),
         helpers: Vec::new(),
         operation_table: None,
+        operation_helpers: BTreeMap::new(),
     })
 }
 
@@ -633,8 +666,9 @@ pub(crate) fn lower_frame_body(
         native_effects: _,
         rust_items: _,
         required_callables: _,
-        helpers: _,
+        helpers,
         operation_table,
+        mut operation_helpers,
     } = declaration;
     // ---- Executable locals and blocks ----
     record_lowering(program.observe_work, body, &selected_name, type_arguments, file);
@@ -653,7 +687,13 @@ pub(crate) fn lower_frame_body(
         text_loops,
     };
     let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, start)?;
-    builder.operation_table = operation_table.map(Arc::new);
+    if let Some(table) = operation_table.filter(|table| !table.operations.is_empty()) {
+        if !helpers.is_empty() {
+            crate::operation_recipes::lend_eager_helpers(&table, helpers, &mut operation_helpers)?;
+        }
+        builder.operation_cursor = Some(crate::operation_cursor::OperationCursor::new(table));
+        builder.operation_helpers = operation_helpers;
+    }
     builder.forwarded_callable_defaults = callable_defaults
         .iter()
         .map(|authority| (body.params[authority.slot].local, authority.source.clone()))
@@ -950,7 +990,8 @@ fn body_builder(
         name: start.selected_name,
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
-        operation_table: None,
+        operation_cursor: None,
+        operation_helpers: BTreeMap::new(),
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,

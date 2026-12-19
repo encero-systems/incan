@@ -302,7 +302,8 @@ enum OrdinaryRecipe {
     Open(incan_mir_plan_native::FunctionSlot),
     Lifted {
         owner: usize,
-        declaration: Box<LiftedDeclaration>,
+        #[serde(with = "crate::receipt_fields")]
+        declaration: Arc<LiftedDeclaration>,
     },
     RuntimeAdapter(RuntimeAdapter),
     Generated(GeneratedRoot),

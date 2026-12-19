@@ -325,4 +325,16 @@ impl ClosureEvaluator {
     pub(crate) fn finish(self, locals: Vec<Local>, blocks: Vec<BasicBlock>) -> Function {
         Function::new(self.name, self.parameters, self.result, locals, blocks, self.span)
     }
+
+    /// Move the newly emitted executable into a product with the already issued evaluator ABI.
+    pub(crate) fn finish_borrowed(&self, locals: Vec<Local>, blocks: Vec<BasicBlock>) -> Function {
+        Function::new(
+            self.name.clone(),
+            self.parameters.clone(),
+            self.result.clone(),
+            locals,
+            blocks,
+            self.span.clone(),
+        )
+    }
 }

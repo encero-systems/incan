@@ -551,15 +551,21 @@ impl ClosedInstanceFrame {
     }
 
     /// Open the exact checked template only when its admitted native instance supplies MIR.
-    pub(super) fn lower(self, prepared: &PreparedOrdinaryFrames, source: usize) -> Result<LoweredFrame, LoweringError> {
+    pub(super) fn lower(
+        self,
+        prepared: &PreparedOrdinaryFrames,
+        position: usize,
+        source: usize,
+    ) -> Result<LoweredFrame, LoweringError> {
         let Self {
             template,
             role,
             application,
             storage_arguments,
             mut body,
-            declaration,
+            mut declaration,
         } = self;
+        prepared.borrow_operation_helpers(position, &mut declaration)?;
         if !prepared
             .program
             .recorded

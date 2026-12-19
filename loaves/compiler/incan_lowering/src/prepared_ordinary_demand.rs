@@ -172,7 +172,7 @@ impl PreparedOrdinaryFrames {
         let (body, declaration) = match declaration {
             OrdinaryRecipe::Checked(address, declaration) => (address, declaration),
             OrdinaryRecipe::Instance(instance) => {
-                return instance.lower(self, source);
+                return instance.lower(self, position, source);
             }
             OrdinaryRecipe::Open(_) => return Err("open function requires its placed product".into()),
             OrdinaryRecipe::Lifted { .. } => {
@@ -216,6 +216,10 @@ impl PreparedOrdinaryFrames {
             }
         };
         let name = Arc::clone(name);
+        let mut declaration = declaration;
+        if let Ok(frame) = &mut declaration {
+            self.borrow_operation_helpers(position, frame)?;
+        }
         let frame = self.frame(body, source)?;
         let authored = frame.body.name.as_str();
         let file = frame.file;

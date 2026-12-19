@@ -55,16 +55,57 @@ fn governed_zip_layouts_are_declared_before_checked_frame_demand() -> Result<(),
     assert_eq!(tables.zip_carriers, placed.zip_carriers);
     compare_compiled_runtime_frame(directory.path())?;
     compare_checked_collection_access(directory.path())?;
+    compare_checked_race_recipes(&directory.path().join("race"))?;
     compare_runtime_declaration_continuation(directory.path())
+}
+
+/// Compile and claim an actual reached race without requiring scalar publication of its coroutine.
+fn compare_checked_race_recipes(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "async def first_ready() -> int:\n    return 1\n\n",
+        "async def second_ready() -> int:\n    return 2\n\n",
+        "pub async def race_answer(choose: bool) -> int:\n",
+        "    if choose:\n",
+        "        winner = race for value:\n",
+        "            await first_ready() => value\n",
+        "            await second_ready() => value\n",
+        "        return winner\n",
+        "    return 3\n",
+    );
+    std::fs::create_dir(directory)?;
+    let module = check_fixture_for(source, Some("proof"))?;
+    let eager = eager_fixture_plan_for(directory, source, "library", &[], module.clone())?;
+    let (checked, tables, layouts) = retain_checked_frames(directory, source, module)?;
+    verify_collection_recipe_claims(checked, tables, layouts, eager.span)
 }
 
 /// Verify that checked collection declarations match lowering after the executable moves into its lease.
 fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    use std::sync::Arc;
-
-    let mut module = check_fixture_for(COLLECTION_SOURCE, Some("proof"))?;
+    let module = check_fixture_for(COLLECTION_SOURCE, Some("proof"))?;
     verify_collection_nominal_demands(&module)?;
     let placed = eager_fixture_plan_for(directory, COLLECTION_SOURCE, "library", &[], module.clone())?;
+    let (checked, tables, layouts) = retain_checked_frames(directory, COLLECTION_SOURCE, module)?;
+    verify_collection_runtime_calls(&placed, &checked, &tables)?;
+    verify_projected_collection_reads(&placed, &tables)?;
+    verify_static_observation_effects(&placed, &checked)?;
+    verify_collection_callback_adapters(&placed, &checked)?;
+    verify_collection_recipe_claims(checked, tables, layouts, placed.span)
+}
+
+/// Prepare the checked declaration and spool authorities through the same fixture entry point for both placements.
+fn retain_checked_frames(
+    directory: &std::path::Path,
+    source: &str,
+    mut module: BodyIrModule,
+) -> Result<
+    (
+        PreparedOrdinaryFrames,
+        OrdinaryDeclarationTables,
+        std::sync::Arc<RecordedLayouts>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use std::sync::Arc;
     let file = directory.join("lease.incn");
     let mut layouts = RecordedLayouts::default();
     let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
@@ -72,17 +113,13 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     let _spool = lease.install(directory, &mut layouts)?;
     let layouts = Arc::new(layouts);
     let inputs = SourceInputs {
-        sources: vec![COLLECTION_SOURCE.into()],
+        sources: vec![source.into()],
         files: vec![file.to_str().ok_or("invalid collection fixture path")?.to_owned()],
         recorded_layouts: Arc::clone(&layouts),
         ..Default::default()
     };
     let (checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
-    verify_collection_runtime_calls(&placed, &checked, &tables)?;
-    verify_projected_collection_reads(&placed, &tables)?;
-    verify_static_observation_effects(&placed, &checked)?;
-    verify_collection_callback_adapters(&placed, &checked)?;
-    verify_collection_recipe_claims(checked, tables, layouts, placed.span)
+    Ok((checked, tables, layouts))
 }
 
 /// Demand every fixture frame from both placements against the roster built before any executable opened.
@@ -96,7 +133,8 @@ fn verify_collection_recipe_claims(
     let mut recipe_bytes = Vec::new();
     frames.write_native_receipt(&mut recipe_bytes, &tables.externals)?;
     let extent = incan_lowering::NativeRecipeExtent::read(recipe_bytes.as_slice())?;
-    let transferred = PreparedOrdinaryFrames::read_native_receipt(extent, layouts, None, &tables.externals)?;
+    let transferred =
+        PreparedOrdinaryFrames::read_native_receipt(extent, std::sync::Arc::clone(&layouts), None, &tables.externals)?;
     let transferred = CheckedBodyProvider::new(transferred, source_enums);
     let native = CheckedNativeInputs::prepare(frames, tables, span)?
         .ok_or("checked collection library has no native declarations")?;
@@ -110,12 +148,83 @@ fn verify_collection_recipe_claims(
         &indexes,
     );
     assert!(!native.callables.is_empty());
+    if let Some((bytes, owner, address)) = without_race_recipe(&recipe_bytes, &native.declarations.externals)? {
+        let extent = incan_lowering::NativeRecipeExtent::read(bytes.as_slice())?;
+        let frames =
+            PreparedOrdinaryFrames::read_native_receipt(extent, layouts, None, &native.declarations.externals)?;
+        let refused = CheckedBodyProvider::new(frames, source_enums);
+        assert!(matches!(
+            refused.claim(owner, &inputs),
+            Err(error) if error.to_string().contains(&address)
+        ));
+    }
     for (position, header) in native.callables.iter().enumerate() {
         let resident = native.bodies.claim(position, &inputs)?;
         let transferred = transferred.claim(position, &inputs)?;
         assert!(**resident == **transferred, "native body differs for {}", header.name);
     }
     Ok(())
+}
+
+/// Reissue a valid envelope with one race recipe removed and all of the original effects intact.
+fn without_race_recipe(
+    encoded: &[u8],
+    externals: &[incan_mir_plan_native::ExternalFunction],
+) -> Result<Option<(Vec<u8>, usize, String)>, String> {
+    use incan_mir_plan_native::nominal::preserving_remap;
+    use incan_mir_plan_native::operation_recipe::{
+        BorrowedOperationFrame, OperationRoute, decode_operation_recipe_root, encode_operation_recipe_root,
+    };
+    let (header, mut roots) = encoded.split_at_checked(8).ok_or("short recipe section header")?;
+    let mut changed = header.to_vec();
+    loop {
+        let (size, remaining) = roots.split_at_checked(4).ok_or("short recipe root size")?;
+        let length = usize::try_from(u32::from_be_bytes(size.try_into().map_err(|_| "invalid root size")?))
+            .map_err(|_| "root length exceeds host address")?;
+        if length == 0 {
+            return Ok(None);
+        }
+        let (root, rest) = remaining.split_at_checked(length).ok_or("short recipe root")?;
+        let mut frames = decode_operation_recipe_root(root.to_vec(), &mut preserving_remap(), externals)?;
+        for frame in &mut frames {
+            let Some(position) = frame
+                .table
+                .operations
+                .iter()
+                .position(|op| matches!(op.route, OperationRoute::Race(_)))
+            else {
+                continue;
+            };
+            let operation = frame.table.operations.remove(position);
+            assert!(!operation.effects.is_empty() && !frame.table.effects.is_empty());
+            let mut parent = Some(operation.address.site);
+            let mut path = Vec::new();
+            while let Some(site) = parent {
+                let site = &frame.table.sites[site.0];
+                path.push(site.component);
+                parent = site.parent;
+            }
+            path.reverse();
+            let owner = frame.selector.pending;
+            let input = operation.address.input;
+            let views: Vec<_> = frames
+                .iter()
+                .map(|frame| BorrowedOperationFrame {
+                    selector: frame.selector,
+                    table: &frame.table,
+                })
+                .collect();
+            let bytes = encode_operation_recipe_root(&views, &mut preserving_remap(), externals)?;
+            let length = u32::try_from(bytes.len()).map_err(|_| "test recipe root size exceeds transport limit")?;
+            changed.extend(length.to_be_bytes());
+            changed.extend(&bytes);
+            changed.extend(rest);
+            return Ok(Some((changed, owner, format!("at {path:?} input {input:?}"))));
+        }
+        changed.extend(size);
+        changed.extend(root);
+        roots = rest;
+    }
 }
 
 /// Verify the producer and consumer agree on the authored nominal demand records.

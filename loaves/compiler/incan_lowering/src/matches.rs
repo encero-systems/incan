@@ -252,7 +252,9 @@ fn lower_matched_arm(
         return Ok(ArmOutcome { guard, ended: None });
     }
     let target = destination.target;
-    let value = boundary_operand(builder, &arm.result, &place_type(&builder.locals, target), span)?;
+    let value = builder.at_helper_site(HelperSite::ArmResult, |builder| {
+        boundary_operand(builder, &arm.result, &place_type(&builder.locals, target), span)
+    })?;
     track_rvalue_moves(builder, &RvalueKind::Use(value.clone()));
     builder.emit(plan_assign(target.clone(), RvalueKind::Use(value), span));
     // Pattern-bound owners are branch locals; release them before the arm's owners meet the others at the join.
