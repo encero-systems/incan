@@ -10,6 +10,7 @@ from loaf.store.index import Entry
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, decode_text, failure
 from loaf.store.history import current_revision
+from loaf.store.history_state import default_policy
 from loaf.store.record_index import require_record_base
 from loaf.store.record_rows import StoreRow, optional_text, optional_text_cell
 
@@ -120,7 +121,7 @@ pub class RecordJournal:
             return Err(RecordReplayFailure.Store(failure(
                 StoreFailure.Conflict, self.prefix, "cursor belongs to another journal",
             )))
-        if let Some(floor) = replay_floor(self.selected).map_err((error) => RecordReplayFailure.Store(error))?:
+        if let Some(floor) = replay_floor(self.selected):
             if cursor.revision < floor:
                 return Err(RecordReplayFailure.HistoryGap(RecordHistoryGap(requested=cursor, oldest_revision=floor)))
         # 2. Follow the journal's verified chain back to the observation.
@@ -140,10 +141,13 @@ pub class RecordJournal:
         return Ok(changes)
 
     pub def observe(self, mut transaction: Transaction, keys: set[str]) -> Result[None, StoreError]:
-        """Log each committed change to these keys, using the revisions selected by the transaction itself."""
+        """Log committed changes and give a managed view its placement's default on its first observation."""
         require_record_base(self.selected, transaction)?
         if len(keys) > 0:
             transaction.observations.append(RecordObservation(collection=self.collection, keys=keys))
+            if self.selected.root.managed_layouts and transaction.history_default is None:
+                if self.selected.view not in self.selected.histories.as_ref():
+                    transaction.history_default = Some(default_policy(self.selected.root.placement != "disk"))
         return Ok(None)
 
     pub def append(self, rows: list[RecordChange], mut writes: list[Rc[Write]]) -> Result[None, StoreError]:

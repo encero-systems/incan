@@ -1,13 +1,22 @@
-"""A policy-managed journal retires expired replay keys through its next selection."""
+"""Managed journals apply declared and placement-default policies to saved positions."""
 
+from rust::std::fs import File
 from std.datetime.runtime import Duration
-from loaf.error_text import store_result
+from std.primitives.fs import Path as PrimitivePath, map_read
+from std.primitives.views import MappedFile
+from std.tempfile import NamedTemporaryFile, TemporaryDirectory
+from loaf.error_text import io_result, store_result
 from loaf.store import Snapshot, begin_compared, commit, keys, snapshot, stage_put
+from loaf.store.age_clock import AgeCheckpoint
+from loaf.store.disk import root as disk_root
 from loaf.store.files import StoreError
-from loaf.store.history import set_history
-from loaf.store.history_state import HistoryPolicy
+from loaf.store.history import selected_history, set_history
+from loaf.store.history_state import HistoryPolicy, default_policy
 from loaf.store.memory import root
-from loaf.store.record_journal import RecordJournal, RecordReplayFailure
+from loaf.store.path import SpoolPolicy, StorePath
+from loaf.store.public_views import ensure_view
+from loaf.store.record_journal import RecordCursor, RecordJournal, RecordReplayFailure
+from loaf.store.segment_data import SegmentData
 
 
 pub def test_explicit_replay_floor_retires_old_batches_and_refuses_the_saved_position() -> Result[None, str]:
@@ -18,9 +27,59 @@ pub def test_explicit_replay_floor_retires_old_batches_and_refuses_the_saved_pos
     policy = HistoryPolicy(expire_after=Some(Duration.seconds(0)), keep_last=0)
     store_result(set_history(store, first.view, policy))?
     second = store_result(append_change(store_result(snapshot(store))?, b"after"))?
+    return verify_expiration(first, second, saved)
+
+
+pub def test_memory_and_spooled_defaults_keep_only_the_selected_revision() -> Result[None, str]:
+    """The default applies to the first journal on either ephemeral placement."""
+    verify_ephemeral_floor(root().managed())?
+    spool = SpoolPolicy(threshold=0, write_bytes=spill_bytes, write_segment=spill_segment)
+    spooled = root(spool=Some(spool)).managed()
+    verify_ephemeral_floor(spooled)?
+    if let Some(usage) = spooled.spool_usage():
+        assert usage.temporary_bytes > 0, "spooled journal did not allocate temporary backing"
+        return Ok(None)
+    return Err("no spool accounted for the temporary backing")
+
+
+pub def test_disk_default_keeps_replay_for_twenty_four_hours() -> Result[None, str]:
+    """The same saved position resumes before expiry and yields a gap after a durable floor advance."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(temporary.path().0).managed()
+    policy = default_policy(false)
+    store_result(ensure_view(store_result(snapshot(store))?, Some(policy)))?
+    first = store_result(append_change(store_result(snapshot(store))?, b"before"))?
+    saved = store_result(RecordJournal.open(first, "items").cursor())?
+    second = store_result(append_change(first, b"after"))?
+    replay = RecordJournal.open(second, "items").changes_since(saved).map_err((error) => error.message())?
+    assert len(replay) == 1, "disk replay released a revision inside its default window"
+
+    clock = store.joinpath("AGE_CLOCK")
+    prior = store_result(AgeCheckpoint.load(clock))?
+    elapsed = prior.elapsed + Duration.hours(24).total_nanoseconds()
+    store_result(AgeCheckpoint(origin=prior.origin, elapsed=elapsed).save(clock))?
+    advanced, history = store_result(selected_history(store, first.view, policy))?
+    assert history.oldest() == second.generation
+    assert advanced.generation > second.generation, "the elapsed floor was never selected"
+    return verify_expiration(first, advanced, saved, second.generation)
+
+
+def verify_ephemeral_floor(store: StorePath) -> Result[None, str]:
+    """Publish two writes on a managed view with no declared history policy."""
+    first = store_result(append_change(store_result(snapshot(store))?, b"before"))?
+    saved = store_result(RecordJournal.open(first, "items").cursor())?
+    second = store_result(append_change(first, b"after"))?
+    return verify_expiration(first, second, saved)
+
+
+def verify_expiration(first: Snapshot, second: Snapshot, saved: RecordCursor, floor: int = 0) -> Result[None, str]:
+    """Observe the typed gap and test both selections' physical replay keys."""
+    expected = match floor == 0:
+        true => second.generation
+        false => floor
     match RecordJournal.open(second, "items").changes_since(saved):
         Err(RecordReplayFailure.HistoryGap(gap)) =>
-            assert gap.requested.revision == saved.revision and gap.oldest_revision == second.generation
+            assert gap.requested.revision == saved.revision and gap.oldest_revision == expected
         Err(error) => return Err(error.message())
         Ok(_) => return Err("the expired cursor replayed history")
     assert RecordJournal.open(first, "items").changes_since(saved).is_ok(), "an older live reader lost its selection"
@@ -29,6 +88,23 @@ pub def test_explicit_replay_floor_retires_old_batches_and_refuses_the_saved_pos
     assert len([key for key in prior if key.endswith(saved.head)]) > 0
     assert len([key for key in current if key.endswith(saved.head)]) == 0, "expired replay keys remain selected"
     return Ok(None)
+
+
+def spill_bytes(data: bytes) -> Result[MappedFile, str]:
+    """Use a named temporary only until the immutable spool mapping owns its backing."""
+    file = NamedTemporaryFile.try_new().map_err((error) => error.message())?
+    path = file.path()
+    path.write_bytes(data).map_err((error) => error.message())?
+    return map_read(PrimitivePath(value=path.0))
+
+
+def spill_segment(data: SegmentData) -> Result[tuple[MappedFile, str], str]:
+    """Write the ordinary segment format through a real temporary spool."""
+    file = NamedTemporaryFile.try_new().map_err((error) => error.message())?
+    path = file.path().0
+    output = File.create(path).map_err((error) => str(error))?
+    name = data.write_file(output)?
+    return Ok((map_read(PrimitivePath(value=path))?, name))
 
 
 def append_change(view: Snapshot, value: bytes) -> Result[Snapshot, StoreError]:

@@ -9,7 +9,9 @@ from loaf.store import (
     read_counts, snapshot, stage_delete, stage_put,
 )
 from loaf.store.failure_kind import StoreFailure
+from loaf.store.history_state import HistoryPolicy
 from loaf.store.memory import root
+from loaf.store.public_views import ensure_view
 from loaf.store.record_journal import RecordChangeKind, RecordJournal, RecordReplayFailure
 from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write
 
@@ -70,7 +72,9 @@ pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_obser
 
 def verify_shared_revision() -> Result[None, str]:
     """Observe the key-specific revisions of a managed store's shared physical payloads."""
-    empty = store_result(snapshot(root().managed()))?
+    store = root().managed()
+    store_result(ensure_view(store_result(snapshot(store))?, Some(HistoryPolicy(expire_after=None))))?
+    empty = store_result(snapshot(store))?
     original = RecordJournal.open(empty, "shared")
     cursor = store_result(original.cursor())?
     mut creation = begin_compared(empty)
