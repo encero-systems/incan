@@ -15,7 +15,7 @@ The typed conversion contract excludes the standard secret types `SecretStr` and
 | Signature | Result | Contract |
 | --- | --- | --- |
 | `value.crumble()` | `Result[EncodedCrumb, CrumbError]` | Encode the value's checked fields, including private stored fields. |
-| `Model.from_crumb(crumb: EncodedCrumb)` | `Result[Model, CrumbError]` | Restore the requested model with its compatible declared fields and final validation. |
+| `Model.from_crumb(value: EncodedCrumb)` | `Result[Model, CrumbError]` | Restore the requested model with its compatible declared fields and final validation. |
 | `encode[T with Walk](value: T, budget: Budget)` | `Result[EncodedCrumb, CrumbError]` | Encode a supported named value within the supplied allowance. |
 | `decode[T with Reconstruct](crumb: EncodedCrumb, budget: Budget)` | `Result[T, CrumbError]` | Restore the declared type within the supplied allowance. |
 | `EncodedCrumb.read(data: bytes, budget: Budget)` | `Result[EncodedCrumb, CrumbError]` | Retain and admit exactly one canonical envelope from the supplied bytes. |
@@ -127,7 +127,7 @@ These types and functions live in `.admission`:
 | API | Return type | Contract |
 | --- | --- | --- |
 | `check_written(fields: list[FieldShape], mut budget: Budget)` | `Result[None, AdmissionError]` | Validate the whole written table, including nested tables, exact identity widths, strict stored order, uniqueness, supported types and absence policies. |
-| `plan_adaptation(written: RecordShape, requested: RecordShape, mut budget: Budget)` | `Result[list[FieldPlan], AdmissionError]` | Check matching nominal bindings, validate both shapes, then produce requested fields in declaration order. |
+| `plan_adaptation(written: RecordShape, requested: RecordShape, mut budget: Budget, admitted_nominals: bool = false)` | `Result[list[FieldPlan], AdmissionError]` | Check matching nominal bindings, validate both shapes, then produce requested fields in declaration order. With `admitted_nominals = true`, a matching nominal from an admitted dictionary can defer its fields to a nested reader. |
 
 `RecordShape(nominal: bytes, fields: list[FieldShape])` is an explicit structural view. Its nonempty nominal bytes come from the admitted binding; this helper neither parses nor authenticates that identity. Written fields are strictly identity-ordered; requested fields retain declaration order. All written fields are validated even when the request drops them. Nested nominal fields use `Bound` so unrelated types cannot match through structural similarity.
 

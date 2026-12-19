@@ -16,7 +16,7 @@ from std.vocab import DesugarRequest, DesugarResponse, DesugarOutput, DesugarErr
 
 The field tables below give every model's public fields and Incan constructor defaults. A field without a default is required. Wire decoding also validates the response shape and can refuse omitted fields. Builder methods return the model named by their section; `Self` denotes that type. List-appending builders preserve argument order. Factory spellings must contain at least one whitespace-separated token.
 
-Registration models expose `to_json(self) -> JsonValue`, except `VocabRegistration`, which exposes `metadata(self) -> JsonValue`. `KeywordActivation`, `KeywordPlacement`, `ClausePlacement`, `ScopedSurfaceSyntax` and `TypeRef` also expose `to_json(self) -> JsonValue`. String-valued descriptor enums expose `value(self) -> str`; `EmbeddedFragmentSubmode` also exposes the syntax serialization methods below. The syntax models and syntax enums expose `to_json(self) -> str` and `from_json(source: str) -> Result[Self, str]`; decoding failure returns an error string. `Span` is a syntax model. `ScopedSurfaceReceiver` exposes these syntax serialization methods and a separate `descriptor_json(self) -> JsonValue`.
+`registration_metadata(registration: VocabRegistration) -> JsonValue` encodes the registration and its derived keyword groups. `EmbeddedFragmentSubmode`, `ScopedSurfaceReceiver`, `DesugarRequest`, `DesugarResponse`, `DesugarBatchRequest`, and `DesugarBatchResponse` provide `to_json(self) -> str` and `from_json(source: str) -> Result[Self, str]`. Invalid input returns an error string.
 
 ## Registration
 
@@ -39,7 +39,6 @@ Registration models expose `to_json(self) -> JsonValue`, except `VocabRegistrati
 | `with_keyword_registrations(self, registrations: list[KeywordRegistration])` | `Self` | Append keyword groups. |
 | `with_library_manifest(self, manifest: LibraryManifest)` | `Self` | Replace additional library metadata. |
 | `with_desugarer(self)` | `Self` | Require the entry's public typed `desugar` export. |
-| `metadata(self)` | `JsonValue` | Encode metadata, deriving keyword groups from the same surface descriptors. |
 
 ### `DslSurface`
 
@@ -191,7 +190,7 @@ All syntax alternatives below have derived JSON serialization. Unit enum alterna
 | Factory | Return | Source range |
 | --- | --- | --- |
 | `path(name: str, span: Span)` | `Self` | Explicit range; splits dotted names into path segments. |
-| `helper(reference, span: Span)` | `Self` | Explicit range. The reference must be a qualified public callable in the vocabulary's own package. |
+| `helper(declaration: bytes, span: Span)` | `Self` | Explicit range. The bytes identify a checked public callable in the vocabulary's own package. |
 | `call(callee: IncanExpr, arguments: list[IncanExpr])` | `Self` | Inherits the callee's range; retains each argument's range. |
 | `list(items: list[IncanExpr], span: Span)` | `Self` | Explicit enclosing range, including for an empty list. |
 
@@ -390,7 +389,7 @@ Builders: `with_keyword(self, keyword: KeywordSpec) -> Self`, `with_keywords(sel
 
 ## Additional library metadata
 
-These registration values encode additional published library metadata. They do not execute dependency resolution or replace `loaf.toml` dependencies. Their models and `TypeRef` expose `to_json(self) -> JsonValue`; `TypeExportKind` exposes `value(self) -> str`.
+These registration values encode additional published library metadata. They do not execute dependency resolution or replace `loaf.toml` dependencies. `TypeExportKind` exposes `value(self) -> str`.
 
 | Type | Fields or alternatives |
 | --- | --- |
