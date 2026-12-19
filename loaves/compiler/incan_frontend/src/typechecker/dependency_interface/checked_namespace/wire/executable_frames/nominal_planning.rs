@@ -7,8 +7,8 @@ use incan_semantics_core::{
 use internal_models_native::namespace_nominal_records::{
     CallableArgumentSource, CheckedSequenceRead, CheckedTextInput, CloneCallFacts, CloneReceiverStep,
     ClosureFrameFacts, CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver,
-    FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion, TextLoopFacts,
-    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameProfile, NominalFrameVersion,
+    NominalOperationDirectory, TextLoopFacts, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -53,18 +53,24 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    encode_frame_version(frames, frame_version(frames))
+    encode_frame_profile(frames, frame_profile(frames))
 }
 
-/// Project the selected checked frame profile with its fixed field schema.
+/// Exercise a predecessor with its original physical schema.
+#[cfg(test)]
 fn encode_frame_version(frames: &[NominalFrameFacts], version: NominalFrameVersion) -> Result<Vec<u8>, String> {
+    encode_frame_profile(frames, NominalFrameProfile::Historical(version))
+}
+
+/// Project the selected demand fields and operation directory in the same checked frame.
+fn encode_frame_profile(frames: &[NominalFrameFacts], profile: NominalFrameProfile) -> Result<Vec<u8>, String> {
     let rows = frames.iter().map(|frame| {
         Ok::<_, String>(Cell::Tuple(vec![
             frame.owner.project(),
             Cell::Text(encode_checked_declaration_identity(&frame.canonical)),
             frame.local_count.project(),
             Cell::List(frame.generic_calls.iter().map(project_generic_call).collect()),
-            project_demands(&frame.demands, version, &frame.owner)?,
+            project_demands(&frame.demands, profile, &frame.owner)?,
         ]))
     });
     encode_nominal_frame_atoms(
@@ -72,18 +78,27 @@ fn encode_frame_version(frames: &[NominalFrameFacts], version: NominalFrameVersi
             FRAMES,
             Cell::List(rows.collect::<Result<_, _>>()?),
         )])),
-        version,
+        profile,
     )
 }
 
-/// Choose the oldest dictionary that can carry the checked demand set, with later wire features taking precedence.
-fn frame_version(frames: &[NominalFrameFacts]) -> NominalFrameVersion {
-    additional_read_version(frames)
+/// Choose the oldest sufficient demand dictionary before adding the independent checked operation directory.
+fn frame_profile(frames: &[NominalFrameFacts]) -> NominalFrameProfile {
+    let (version, directory) = additional_read_version(frames);
+    let demands = version
         .or_else(|| late_legacy_frame_version(frames))
         .or_else(|| projected_legacy_frame_version(frames))
         .or_else(|| sequence_and_closure_frame_version(frames))
         .or_else(|| early_legacy_frame_version(frames))
-        .unwrap_or(NominalFrameVersion::Storage)
+        .unwrap_or(NominalFrameVersion::Storage);
+    if demands == NominalFrameVersion::CompactOperationSites || directory == NominalOperationDirectory::Absent {
+        NominalFrameProfile::Historical(demands)
+    } else {
+        NominalFrameProfile::Positioned {
+            demands,
+            empty: directory == NominalOperationDirectory::Empty,
+        }
+    }
 }
 
 /// Later legacy frames add specific source and native operand boundaries.
@@ -517,7 +532,7 @@ fn has_payload_steps(demands: &FrameDemandFacts) -> bool {
 
 /// Decode the exact ordered frame facts of a selected source revision.
 pub fn decode_nominal_frames(bytes: &[u8]) -> Result<Vec<NominalFrameFacts>, String> {
-    let (value, version) = decode_nominal_frame_atoms(bytes)?;
+    let (value, profile) = decode_nominal_frame_atoms(bytes)?;
     let Cell::Record(fields) = to_cell(value)? else {
         return Err("expected the namespace nominal frame record".into());
     };
@@ -527,7 +542,7 @@ pub fn decode_nominal_frames(bytes: &[u8]) -> Result<Vec<NominalFrameFacts>, Str
     };
     let frames = rows
         .into_iter()
-        .map(|row| restore_frame(row, version))
+        .map(|row| restore_frame(row, profile))
         .collect::<Result<Vec<_>, _>>()?;
     if frames.windows(2).any(|pair| pair[0].owner >= pair[1].owner) {
         return Err("invalid or duplicate namespace nominal frame order".into());
@@ -536,7 +551,7 @@ pub fn decode_nominal_frames(bytes: &[u8]) -> Result<Vec<NominalFrameFacts>, Str
 }
 
 /// Restore the checked member, carrier and generic demands for this exact frame.
-fn restore_frame(row: Cell, version: NominalFrameVersion) -> Result<NominalFrameFacts, String> {
+fn restore_frame(row: Cell, profile: NominalFrameProfile) -> Result<NominalFrameFacts, String> {
     let Cell::Tuple(fields) = row else {
         return Err("expected a namespace nominal frame tuple".into());
     };
@@ -550,7 +565,7 @@ fn restore_frame(row: Cell, version: NominalFrameVersion) -> Result<NominalFrame
     let Cell::List(calls) = calls else {
         return Err("invalid namespace nominal generic calls".into());
     };
-    let demands = restore_demands(demands, version, &owner)?;
+    let demands = restore_demands(demands, profile, &owner)?;
     validate_demand_slots(&demands, local_count)?;
     Ok(NominalFrameFacts {
         owner,

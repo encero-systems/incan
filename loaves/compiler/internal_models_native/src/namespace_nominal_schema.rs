@@ -6,7 +6,7 @@ use crate::crumb_rows::{ModelField, model_description};
 use crate::namespace_schema::executable_type_descriptions;
 use crate::plan_wire_rows::{enum_schema, variant_schema};
 
-use super::{NominalFrameVersion, ROOT};
+use super::{NominalFrameProfile, NominalFrameVersion, NominalOperationDirectory, ROOT};
 
 const FOREIGN: &str = concat!(
     ",list<tuple<string,string,string,string,string,string,boolean,string,",
@@ -15,7 +15,9 @@ const FOREIGN: &str = concat!(
 const FIELD_TABLE: &str = "list<tuple<string,string,enum@b0e0f36c4c22,u64>>";
 
 /// Keep the same checked type dictionary while admitting versioned frame-demand tuples.
-pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
+pub(super) fn descriptions(profile: NominalFrameProfile) -> Vec<Description> {
+    let selected = profile.demands();
+    let directory = profile.operation_directory();
     let mut descriptions = executable_type_descriptions(false);
     if selected.has_decorated_items() {
         descriptions.push(model_description(
@@ -27,9 +29,9 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     if selected.has_typed_callable_defaults() {
         descriptions.extend(callable_default_shapes());
     }
-    if selected == NominalFrameVersion::OperationSites {
+    if directory == NominalOperationDirectory::Expanded {
         descriptions.extend(crate::namespace_operation_sites::checked_operation_descriptions());
-    } else if selected == NominalFrameVersion::CompactOperationSites {
+    } else if directory == NominalOperationDirectory::Compact {
         descriptions.push(crate::namespace_operation_sites::compact_operation_description());
     }
     let common = common_fields(selected);
@@ -38,12 +40,15 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     } else {
         predecessor_tail(selected)
     };
-    if selected.has_operation_sites() {
+    if matches!(
+        directory,
+        NominalOperationDirectory::Expanded | NominalOperationDirectory::Compact
+    ) {
         tail.push_str(",option<record@6e6f70736974>");
     }
     descriptions.push(model_description(
         ROOT,
-        selected.model(),
+        &profile.model(),
         &[ModelField::new(b"frames", "frames", &format!("{common}{tail}>>>"))],
     ));
     descriptions

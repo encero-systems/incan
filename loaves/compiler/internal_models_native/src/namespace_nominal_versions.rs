@@ -1,5 +1,6 @@
 //! Select and authenticate the physical checked nominal-frame version.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use internal_models_bindings::Description;
@@ -14,6 +15,83 @@ use schema::descriptions;
 const ROOT: &[u8] = b"nstype\x00";
 const TAGGED_FRAME_MAGIC: &[u8; 4] = b"NSNT";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
+const POSITIONED_TAG: u8 = 86;
+
+/// One nominal demand projection and the physical placement of its checked operation directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NominalFrameProfile {
+    /// An existing unprefixed or version-tagged nominal frame format.
+    Historical(NominalFrameVersion),
+    /// Use the smallest demand profile independently of the position directory.
+    Positioned {
+        /// Demand fields encoded in the same authenticated Crumb root.
+        demands: NominalFrameVersion,
+        /// Every owner issued an empty directory, so no directory field is needed.
+        empty: bool,
+    },
+}
+
+/// How the nominal frame proves whether its checked operation directory was issued.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NominalOperationDirectory {
+    /// The frame profile predates checked operation admission.
+    Absent,
+    /// Every frame issued an empty directory without a separate stored field.
+    Empty,
+    /// The earlier directory uses a typed alternative per selector.
+    Expanded,
+    /// The directory uses the registered selector identities in its compact fields.
+    Compact,
+}
+
+impl NominalFrameProfile {
+    /// Select the version that controls the nominal demand fields.
+    pub fn demands(self) -> NominalFrameVersion {
+        match self {
+            Self::Historical(version) | Self::Positioned { demands: version, .. } => version,
+        }
+    }
+
+    /// Identify the operation directory independently of the ordinary demand layout.
+    pub fn operation_directory(self) -> NominalOperationDirectory {
+        match self {
+            Self::Historical(NominalFrameVersion::OperationSites) => NominalOperationDirectory::Expanded,
+            Self::Historical(NominalFrameVersion::CompactOperationSites) | Self::Positioned { empty: false, .. } => {
+                NominalOperationDirectory::Compact
+            }
+            Self::Historical(NominalFrameVersion::EmptyOperationSites) | Self::Positioned { empty: true, .. } => {
+                NominalOperationDirectory::Empty
+            }
+            Self::Historical(_) => NominalOperationDirectory::Absent,
+        }
+    }
+
+    /// Bind the reader to the unchanged historical name or the new positioned root.
+    pub(super) fn model(self) -> Cow<'static, str> {
+        match self {
+            Self::Historical(version) => Cow::Borrowed(version.model()),
+            Self::Positioned { demands, empty } => Cow::Owned(format!(
+                "{}/positioned-86/{}",
+                demands.model(),
+                if empty { "empty" } else { "directory" },
+            )),
+        }
+    }
+
+    /// Reuse one prepared declaration dictionary per physical profile.
+    fn schema(
+        self,
+    ) -> (
+        &'static [Description],
+        &'static LazyLock<Result<PreparedWireReader, String>>,
+    ) {
+        let positioned = match self {
+            Self::Historical(_) => None,
+            Self::Positioned { empty, .. } => Some(empty),
+        };
+        self.demands().schema(positioned)
+    }
+}
 
 /// Write the one tagged namespace frame prefix before the Crumb row.
 const fn tagged_prefix(tag: u8) -> [u8; 5] {
@@ -63,19 +141,34 @@ macro_rules! nominal_profiles {
             }
 
             /// Reuse the selected profile's prepared dictionary for the lifetime of the process.
-            fn schema(self) -> (&'static [Description], &'static LazyLock<Result<PreparedWireReader, String>>) {
+            fn schema(self, positioned: Option<bool>) -> (&'static [Description], &'static LazyLock<Result<PreparedWireReader, String>>) {
                 macro_rules! prepared_schema {
-                    ($item:ident, $description:literal) => {{
+                    ($profile:expr, $description:expr) => {{
                         static DESCRIPTIONS: LazyLock<Vec<Description>> =
-                            LazyLock::new(|| descriptions(NominalFrameVersion::$item));
+                            LazyLock::new(|| descriptions($profile));
                         static READER: LazyLock<Result<PreparedWireReader, String>> =
                             LazyLock::new(|| PreparedWireReader::create(ROOT, &DESCRIPTIONS, $description));
                         (&DESCRIPTIONS, &READER)
                     }};
                 }
+                macro_rules! schema_modes {
+                    ($item:ident, $description:literal) => {{
+                        match positioned {
+                            None => prepared_schema!(NominalFrameProfile::Historical(NominalFrameVersion::$item), $description),
+                            Some(false) => prepared_schema!(
+                                NominalFrameProfile::Positioned { demands: NominalFrameVersion::$item, empty: false },
+                                "namespace nominal frames with positioned operations"
+                            ),
+                            Some(true) => prepared_schema!(
+                                NominalFrameProfile::Positioned { demands: NominalFrameVersion::$item, empty: true },
+                                "namespace nominal frames with positioned empty directories"
+                            ),
+                        }
+                    }};
+                }
                 match self {
-                    Self::$legacy => prepared_schema!($legacy, $legacy_label),
-                    $(Self::$version => prepared_schema!($version, $label),)*
+                    Self::$legacy => schema_modes!($legacy, $legacy_label),
+                    $(Self::$version => schema_modes!($version, $label),)*
                 }
             }
         }
@@ -667,10 +760,23 @@ impl NominalFrameVersion {
 }
 
 /// Write only the typed projection needed by the selected frame demands, preserving earlier row bytes.
-pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVersion) -> Result<Vec<u8>, String> {
-    let (descriptions, _) = version.schema();
+pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, profile: NominalFrameProfile) -> Result<Vec<u8>, String> {
+    let positioned;
+    let prefix = match profile {
+        NominalFrameProfile::Historical(version) => version.prefix(),
+        NominalFrameProfile::Positioned { demands, empty } => {
+            if !(NominalFrameVersion::Storage..=NominalFrameVersion::TypedCallableDefaults).contains(&demands) {
+                return Err("unsupported nominal demand version for positioned facts".into());
+            }
+            let [a, b, c, d, tag] = demands.prefix() else {
+                return Err("positioned nominal facts require a tagged demand profile".into());
+            };
+            positioned = [*a, *b, *c, *d, POSITIONED_TAG, *tag, u8::from(!empty)];
+            &positioned
+        }
+    };
+    let (descriptions, _) = profile.schema();
     let row = encode_checked_projection(ROOT, descriptions, value)?;
-    let prefix = version.prefix();
     if prefix.is_empty() {
         return Ok(row);
     }
@@ -681,27 +787,52 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 }
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
-pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = select_nominal_frame(encoded).ok_or("unsupported namespace nominal frame version")?;
-    let (_, reader) = version.schema();
+pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameProfile), String> {
+    let (profile, row) = select_nominal_frame(encoded).ok_or("unsupported namespace nominal frame version")?;
+    let (_, reader) = profile.schema();
     Ok((
         decode_prepared_checked_projection(reader.as_ref().map_err(Clone::clone)?, row)?,
-        version,
+        profile,
     ))
 }
 
 /// Fence the unprefixed assembly row from all tagged profiles before opening any fields.
-fn select_nominal_frame(encoded: &[u8]) -> Option<(NominalFrameVersion, &[u8])> {
+fn select_nominal_frame(encoded: &[u8]) -> Option<(NominalFrameProfile, &[u8])> {
     if encoded.starts_with(LEGACY_FRAME_MAGIC) {
-        return Some((NominalFrameVersion::MemberPaths, encoded));
+        return Some((
+            NominalFrameProfile::Historical(NominalFrameVersion::MemberPaths),
+            encoded,
+        ));
     }
     let (&tag, row) = encoded.strip_prefix(TAGGED_FRAME_MAGIC)?.split_first()?;
-    Some((NominalFrameVersion::from_tag(tag)?, row))
+    if tag != POSITIONED_TAG {
+        return Some((
+            NominalFrameProfile::Historical(NominalFrameVersion::from_tag(tag)?),
+            row,
+        ));
+    }
+    let (&base, tail) = row.split_first()?;
+    let (&directory, row) = tail.split_first()?;
+    let demands = NominalFrameVersion::from_tag(base)?;
+    if !(NominalFrameVersion::Storage..=NominalFrameVersion::TypedCallableDefaults).contains(&demands) || directory > 1
+    {
+        return None;
+    }
+    Some((
+        NominalFrameProfile::Positioned {
+            demands,
+            empty: directory == 0,
+        },
+        row,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{NominalFrameVersion, decode_nominal_frame_atoms, encode_nominal_frame_atoms};
+    use super::{
+        NominalFrameProfile, NominalFrameVersion, POSITIONED_TAG, decode_nominal_frame_atoms,
+        encode_nominal_frame_atoms,
+    };
     use crate::namespace_rows::{NamespaceAtom, NamespaceField};
 
     /// Round-trip a checked row through every retained discriminator and reject an unknown one.
@@ -712,11 +843,34 @@ mod tests {
             value: NamespaceAtom::Items(Vec::new()),
         }]);
         for &version in NominalFrameVersion::RETAINED {
-            let bytes = encode_nominal_frame_atoms(&empty, version)?;
+            let profile = NominalFrameProfile::Historical(version);
+            let bytes = encode_nominal_frame_atoms(&empty, profile)?;
             let (decoded, found) = decode_nominal_frame_atoms(&bytes)?;
-            assert!(found == version);
+            assert!(found == profile);
             assert_eq!(decoded, empty);
+            if (NominalFrameVersion::Storage..=NominalFrameVersion::TypedCallableDefaults).contains(&version) {
+                for empty_directory in [false, true] {
+                    let profile = NominalFrameProfile::Positioned {
+                        demands: version,
+                        empty: empty_directory,
+                    };
+                    let mut bytes = encode_nominal_frame_atoms(&empty, profile)?;
+                    let (decoded, found) = decode_nominal_frame_atoms(&bytes)?;
+                    assert!(found == profile);
+                    assert_eq!(decoded, empty);
+                    assert_eq!(bytes[4], POSITIONED_TAG);
+                    bytes[6] ^= 1;
+                    assert!(decode_nominal_frame_atoms(&bytes).is_err());
+                }
+            }
         }
+        let profile = NominalFrameProfile::Positioned {
+            demands: NominalFrameVersion::NativeCall,
+            empty: true,
+        };
+        let mut bytes = encode_nominal_frame_atoms(&empty, profile)?;
+        bytes[5] = NominalFrameVersion::CompiledCall.prefix()[4];
+        assert!(decode_nominal_frame_atoms(&bytes).is_err());
         assert!(decode_nominal_frame_atoms(b"NSNT\xff").is_err());
         Ok(())
     }

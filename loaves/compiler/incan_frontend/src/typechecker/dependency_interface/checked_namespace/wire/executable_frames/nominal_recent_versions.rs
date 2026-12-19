@@ -4,32 +4,38 @@ use NominalFrameVersion as Version;
 use internal_models_native::namespace_nominal_records::{
     CallableArgumentFacts, CheckedLiteralEntry, CheckedOperandAccess, CheckedSequenceRead, CloneReceiverStep,
     CollectionCallKind, FrameCarrierRead, FrameDemandFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion,
-    StaticCollectionOperation,
+    NominalOperationDirectory, StaticCollectionOperation,
 };
 
-/// Choose the oldest recent wire version that admits all checked demand facts, using the model's chronological order.
-pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
+/// Find the recent demand capabilities and operation directory mode in the same pass.
+pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> (Option<Version>, NominalOperationDirectory) {
     let mut required = None;
     let mut issued = false;
     let mut absent = false;
+    let mut nonempty = false;
     for frame in frames {
         if frame.demands.static_collections.iter().any(|read| read.reversed) {
-            return Some(Version::CompactOperationSites);
+            return (Some(Version::CompactOperationSites), NominalOperationDirectory::Compact);
         }
         match &frame.demands.operation_sites {
-            Some(directory) if directory.sites.is_empty() && directory.operations.is_empty() => issued = true,
-            Some(_) => return Some(Version::CompactOperationSites),
+            Some(directory) => {
+                issued = true;
+                nonempty |= !directory.sites.is_empty() || !directory.operations.is_empty();
+            }
             None => absent = true,
         }
-        if !issued && required < Some(Version::TypedCallableDefaults) {
+        if required < Some(Version::TypedCallableDefaults) {
             required = required.max(recent_frame_version(&frame.demands));
         }
     }
-    match (issued, absent) {
-        (true, false) => Some(Version::EmptyOperationSites),
-        (true, true) => Some(Version::CompactOperationSites),
-        (false, _) => required,
-    }
+    let directory = if !issued {
+        NominalOperationDirectory::Absent
+    } else if absent || nonempty {
+        NominalOperationDirectory::Compact
+    } else {
+        NominalOperationDirectory::Empty
+    };
+    (required, directory)
 }
 
 /// Classify each checked demand family once. The version belongs to the newest feature the frame actually uses.

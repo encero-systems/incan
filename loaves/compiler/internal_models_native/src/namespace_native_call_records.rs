@@ -380,6 +380,7 @@ impl NativeCallFacts {
     pub fn uses_source_boundary(&self) -> bool {
         (!self.operands.is_empty()
             || !self.defaults.is_empty()
+            || matches!(self.target.origin, SymbolOrigin::Module(_)) && self.uses_positioned_source_abi()
             || self.target.kind == SemanticSourceTargetKind::Function
                 && (!self.arguments.is_empty() || self.future_site.is_some()))
             && self.receiver.is_none()

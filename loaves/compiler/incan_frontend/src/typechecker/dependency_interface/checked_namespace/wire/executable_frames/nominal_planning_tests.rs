@@ -12,7 +12,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
     let mut frame = base_nominal_frame();
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(matches!(
-        super::decode_nominal_frame_atoms(&encoded)?.1,
+        super::decode_nominal_frame_atoms(&encoded)?.1.demands(),
         super::NominalFrameVersion::Storage
     ));
     assert_eq!(
@@ -37,7 +37,7 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
     let empty = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(matches!(
         super::decode_nominal_frame_atoms(&empty)?.1,
-        super::NominalFrameVersion::EmptyOperationSites
+        super::NominalFrameProfile::Positioned { empty: true, .. }
     ));
     assert_eq!(decode_nominal_frames(&empty)?.as_slice(), std::slice::from_ref(&frame));
 
@@ -47,7 +47,7 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
     let mixed = encode_nominal_frames(&frames)?;
     assert!(matches!(
         super::decode_nominal_frame_atoms(&mixed)?.1,
-        super::NominalFrameVersion::CompactOperationSites
+        super::NominalFrameProfile::Positioned { empty: false, .. }
     ));
     assert_eq!(decode_nominal_frames(&mixed)?.as_slice(), &frames);
     frames[1].demands.operation_sites = Some(CheckedOperationSites::default());
@@ -103,24 +103,31 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(matches!(
         super::decode_nominal_frame_atoms(&encoded)?.1,
-        super::NominalFrameVersion::CompactOperationSites
+        super::NominalFrameProfile::Positioned {
+            demands: super::NominalFrameVersion::SourceBoundaries,
+            empty: false,
+        }
     ));
     assert_eq!(
         decode_nominal_frames(&encoded)?.as_slice(),
         std::slice::from_ref(&frame)
     );
-    let predecessor =
-        super::encode_frame_version(std::slice::from_ref(&frame), super::NominalFrameVersion::OperationSites)?;
-    assert_eq!(
-        decode_nominal_frames(&predecessor)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
-    assert!(
-        encoded.len() < predecessor.len(),
-        "compact checked format shard did not shrink: predecessor={} compact={}",
-        predecessor.len(),
-        encoded.len()
-    );
+    for version in [
+        super::NominalFrameVersion::OperationSites,
+        super::NominalFrameVersion::CompactOperationSites,
+    ] {
+        let predecessor = super::encode_frame_version(std::slice::from_ref(&frame), version)?;
+        assert_eq!(
+            decode_nominal_frames(&predecessor)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        assert!(
+            encoded.len() < predecessor.len(),
+            "positioned shard did not shrink: predecessor={} positioned={}",
+            predecessor.len(),
+            encoded.len()
+        );
+    }
 
     let sites = frame
         .demands
@@ -506,7 +513,7 @@ fn check_branch_and_collection_access(frame: &mut NominalFrameFacts) -> Result<(
     frame.demands.carriers.push(super::FrameCarrierRead::StoredWalk(0));
     let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(matches!(
-        super::decode_nominal_frame_atoms(&encoded)?.1,
+        super::decode_nominal_frame_atoms(&encoded)?.1.demands(),
         super::NominalFrameVersion::CallableDefaults
     ));
     assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
@@ -514,7 +521,7 @@ fn check_branch_and_collection_access(frame: &mut NominalFrameFacts) -> Result<(
     frame.demands.native_calls[1].defaults.push(1);
     let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(matches!(
-        super::decode_nominal_frame_atoms(&encoded)?.1,
+        super::decode_nominal_frame_atoms(&encoded)?.1.demands(),
         super::NominalFrameVersion::OrdinaryDefaults
     ));
     assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
@@ -550,15 +557,15 @@ fn check_typed_callable_defaults() -> Result<(), String> {
     );
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(matches!(
-        super::decode_nominal_frame_atoms(&encoded)?.1,
+        super::decode_nominal_frame_atoms(&encoded)?.1.demands(),
         super::NominalFrameVersion::TypedCallableDefaults
     ));
     assert_eq!(
         decode_nominal_frames(&encoded)?.as_slice(),
         std::slice::from_ref(&frame)
     );
-    let version = super::NominalFrameVersion::TypedCallableDefaults;
-    let super::Cell::Tuple(mut demands) = super::project_demands(&frame.demands, version, &frame.owner)? else {
+    let profile = super::NominalFrameProfile::Historical(super::NominalFrameVersion::TypedCallableDefaults);
+    let super::Cell::Tuple(mut demands) = super::project_demands(&frame.demands, profile, &frame.owner)? else {
         return Err("expected nominal frame demand fields".into());
     };
     let Some(super::Cell::Record(fields)) = demands.last_mut() else {
@@ -568,7 +575,7 @@ fn check_typed_callable_defaults() -> Result<(), String> {
         return Err("expected callable parameter uses".into());
     };
     *parameters = super::Cell::Boolean(false);
-    let error = super::restore_demands(super::Cell::Tuple(demands), version, &frame.owner)
+    let error = super::restore_demands(super::Cell::Tuple(demands), profile, &frame.owner)
         .err()
         .ok_or("invalid callable parameter field was admitted")?;
     assert!(error.contains(&frame.owner));
@@ -611,7 +618,7 @@ fn check_static_collection_fields(mut frame: NominalFrameFacts) -> Result<(), St
         .push(super::ExternalUseOrder::StaticCollectionRead);
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(matches!(
-        super::decode_nominal_frame_atoms(&encoded)?.1,
+        super::decode_nominal_frame_atoms(&encoded)?.1.demands(),
         super::NominalFrameVersion::StaticMatches
     ));
     assert_eq!(
@@ -640,7 +647,7 @@ fn check_static_collection_fields(mut frame: NominalFrameFacts) -> Result<(), St
         }
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(matches!(
-            super::decode_nominal_frame_atoms(&encoded)?.1,
+            super::decode_nominal_frame_atoms(&encoded)?.1.demands(),
             super::NominalFrameVersion::StaticSnapshotsAndConversions
         ));
         assert_eq!(
@@ -659,7 +666,9 @@ fn check_static_collection_fields(mut frame: NominalFrameFacts) -> Result<(), St
         write.operation = StaticCollectionOperation::SetWrite(method);
         write.arity = arity;
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(super::decode_nominal_frame_atoms(&encoded)?.1 == super::NominalFrameVersion::GuardedSetWrites);
+        assert!(
+            super::decode_nominal_frame_atoms(&encoded)?.1.demands() == super::NominalFrameVersion::GuardedSetWrites
+        );
         assert_eq!(
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
@@ -676,7 +685,10 @@ fn check_static_collection_fields(mut frame: NominalFrameFacts) -> Result<(), St
     );
     read.arity = 1;
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-    assert!(super::decode_nominal_frame_atoms(&encoded)?.1 == super::NominalFrameVersion::GuardedStructuralComparisons);
+    assert!(
+        super::decode_nominal_frame_atoms(&encoded)?.1.demands()
+            == super::NominalFrameVersion::GuardedStructuralComparisons
+    );
     assert_eq!(
         decode_nominal_frames(&encoded)?.as_slice(),
         std::slice::from_ref(&frame)
@@ -715,7 +727,7 @@ fn check_race_callbacks(frame: &mut NominalFrameFacts) -> Result<(), String> {
     frame.demands.external_order.push(super::ExternalUseOrder::Collection);
     let frame = &*frame;
     let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
-    assert!(super::decode_nominal_frame_atoms(&encoded)?.1 == super::NominalFrameVersion::RaceCallbacks);
+    assert!(super::decode_nominal_frame_atoms(&encoded)?.1.demands() == super::NominalFrameVersion::RaceCallbacks);
     assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     Ok(())
 }

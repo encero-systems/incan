@@ -32,7 +32,10 @@ pub use static_records::{
 
 #[path = "namespace_nominal_versions.rs"]
 mod versions;
-pub use versions::{NominalFrameVersion, decode_nominal_frame_atoms, encode_nominal_frame_atoms};
+pub use versions::{
+    NominalFrameProfile, NominalFrameVersion, NominalOperationDirectory, decode_nominal_frame_atoms,
+    encode_nominal_frame_atoms,
+};
 
 #[path = "namespace_callable_defaults.rs"]
 mod callable_defaults;

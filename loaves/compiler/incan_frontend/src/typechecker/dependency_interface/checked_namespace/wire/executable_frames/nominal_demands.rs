@@ -13,18 +13,19 @@ use super::static_methods::{
     restore_static_access, restore_static_collection_read, restore_static_method, restore_static_write,
 };
 use super::{
-    Cell, FrameDemandFacts, FrameStorageFacts, NominalFrameVersion, Project, closure_sites, collections,
-    operation_sites, project_carrier_read, project_field_table, project_foreign_call, project_member_read,
-    restore_carrier_read, restore_field_table, restore_foreign_call, restore_member_read, restore_text_loops,
-    runtime_facts,
+    Cell, FrameDemandFacts, FrameStorageFacts, NominalFrameProfile, NominalFrameVersion, NominalOperationDirectory,
+    Project, closure_sites, collections, operation_sites, project_carrier_read, project_field_table,
+    project_foreign_call, project_member_read, restore_carrier_read, restore_field_table, restore_foreign_call,
+    restore_member_read, restore_text_loops, runtime_facts,
 };
 
 /// Keep frame demands in source traversal order while preserving typed carrier inputs.
 pub(super) fn project_demands(
     demands: &FrameDemandFacts,
-    version: NominalFrameVersion,
+    profile: NominalFrameProfile,
     owner: &str,
 ) -> Result<Cell, String> {
+    let version = profile.demands();
     let mut storage = vec![
         i64::project_list(&demands.storage.polls),
         i64::project_list(&demands.storage.taking),
@@ -121,6 +122,23 @@ pub(super) fn project_demands(
         fields.push(collections::project_owned_clones(&demands.owned_clones, version));
     }
     project_extended_demands(demands, version, &mut fields, owner)?;
+    match profile.operation_directory() {
+        NominalOperationDirectory::Compact => {
+            fields.push(operation_sites::project_compact(demands.operation_sites.as_ref()))
+        }
+        NominalOperationDirectory::Expanded => fields.push(demands.operation_sites.project()),
+        NominalOperationDirectory::Empty
+            if !demands
+                .operation_sites
+                .as_ref()
+                .is_some_and(|sites| sites.sites.is_empty() && sites.operations.is_empty()) =>
+        {
+            return Err(format!(
+                "namespace nominal frame {owner}: empty profile requires an issued empty operation directory"
+            ));
+        }
+        NominalOperationDirectory::Empty | NominalOperationDirectory::Absent => {}
+    }
     Ok(Cell::Tuple(fields))
 }
 
@@ -183,24 +201,33 @@ fn project_extended_demands(
                 .map_err(|why| format!("namespace nominal frame {owner}: legacy callable_defaults: {why}"))?,
         ));
     }
-    if version == NominalFrameVersion::CompactOperationSites {
-        fields.push(operation_sites::project_compact(demands.operation_sites.as_ref()));
-    } else if version.has_operation_sites() {
-        fields.push(demands.operation_sites.project());
-    }
     Ok(())
 }
 
 /// Restore the checked generator flag, alias pairs and ordered carrier actions.
 pub(super) fn restore_demands(
     value: Cell,
-    version: NominalFrameVersion,
+    profile: NominalFrameProfile,
     owner: &str,
 ) -> Result<FrameDemandFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
-    let mut demands = FrameDemandFacts::default();
+    let version = profile.demands();
+    let operation_sites = match profile.operation_directory() {
+        NominalOperationDirectory::Compact => {
+            operation_sites::restore_compact(fields.pop().ok_or("missing compact checked operation site directory")?)?
+        }
+        NominalOperationDirectory::Expanded => {
+            Option::<CheckedOperationSites>::restore(fields.pop().ok_or("missing checked operation site directory")?)?
+        }
+        NominalOperationDirectory::Empty => Some(CheckedOperationSites::default()),
+        NominalOperationDirectory::Absent => None,
+    };
+    let mut demands = FrameDemandFacts {
+        operation_sites,
+        ..FrameDemandFacts::default()
+    };
     restore_extended_demands(&mut fields, version, &mut demands, owner)?;
     restore_effect_demands(&mut fields, version, &mut demands)?;
     let [
@@ -254,16 +281,6 @@ fn restore_extended_demands(
     demands: &mut FrameDemandFacts,
     owner: &str,
 ) -> Result<(), String> {
-    if version.has_operation_sites() {
-        let directory = fields.pop().ok_or("missing checked operation site directory")?;
-        demands.operation_sites = if version == NominalFrameVersion::CompactOperationSites {
-            operation_sites::restore_compact(directory)?
-        } else {
-            Option::<CheckedOperationSites>::restore(directory)?
-        };
-    } else if version == NominalFrameVersion::EmptyOperationSites {
-        demands.operation_sites = Some(CheckedOperationSites::default());
-    }
     demands.callable_defaults = if version.has_typed_callable_defaults() {
         fields
             .pop()
