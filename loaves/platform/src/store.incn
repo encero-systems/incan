@@ -936,9 +936,10 @@ pub class PublicationOrder:
         sync_pages(root)?
         record_work(Operation.StorePagesStage, pages.value, installing)
         publication_boundary("pages-installed")
-        mut views = latest.views.as_ref().clone()
-        for name in sorted([view for view in staged_roots.keys()]):
-            views = with_view(views, name, installed_reference(staged_roots[name], pack))
+        mut roots: Dict[str, str] = {}
+        for name in staged_roots.keys():
+            roots[name] = installed_reference(staged_roots[name], pack)
+        views = with_views(latest.views.as_ref(), roots)
         mut histories = latest.histories.clone()
         if len(histories.as_ref()) > 0 or len(defaults) > 0:
             changed_views = [name for name in staged_roots.keys()]
@@ -987,19 +988,21 @@ def publish_fork(root: Path, latest: Snapshot, transaction: Transaction, staged:
     published = switch(
         root,
         latest,
-        with_view(latest.views.as_ref(), transaction.fork, latest.index),
+        with_views(latest.views.as_ref(), {transaction.fork: latest.index}),
         transaction.id,
     )?
     remove_tree(staged)
     return Ok(published)
 
 
-def with_view(views: Borrowed[list[ViewRoot]], view: str, index: str) -> list[ViewRoot]:
-    """`views` with `view` set to `index`, sorted by view name."""
+def with_views(views: Borrowed[list[ViewRoot]], replacements: Dict[str, str]) -> list[ViewRoot]:
+    """Apply the exact staged roots in one pass and return the canonical manifest order."""
     mut by_name: Dict[str, str] = {}
     for entry in views:
-        by_name[entry.view] = entry.root
-    by_name[view] = index
+        if entry.view not in replacements:
+            by_name[entry.view] = entry.root
+    for name in replacements.keys():
+        by_name[name] = replacements[name]
     return [ViewRoot(view=name, root=by_name[name]) for name in sorted([name for name in by_name.keys()])]
 
 
