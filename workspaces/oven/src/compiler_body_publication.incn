@@ -395,8 +395,9 @@ def stage_compiled_body_values(
         mut position = NamespaceOrder()
         if order.contains_key(value.module):
             position = order[value.module]
-        projection = projections[value.module].clone()
+        let projection: Borrowed[SourceProjection] = projections[value.module]
         owner = compiled_owner_source(projection, value.module, value.name, value.identity)?
+        placement_read = prepared_product_request(projection.placements[owner.key.facet].key)
         declaration_key = declarations[value.identity]
         local_key = body_key("local", origin, value.identity, "checked", root(value.local)?)
         mut local_reads = [prepared_product_request(owner.key), prepared_product_request(projection.header.key)]
@@ -470,7 +471,7 @@ def stage_compiled_body_values(
         source.add(encode_record_key(final_key)?, value.final)
         body_ir_key = body_key("body-ir", origin, value.identity, "checked", final_key.context)
         body_frame = encode_body_frame(body_ir_key, scope.profile, value.body_ir)?
-        mut frame_reads = [prepared_product_request(final_key), prepared_product_request(projection.placements[owner.key.facet].key)]
+        mut frame_reads = [prepared_product_request(final_key), placement_read]
         frame_reads.extend([prepared_product_request(key) for key in offered])
         if value.identity in declaration_spans:
             frame_reads.extend([prepared_product_request(key) for key in declaration_spans[value.identity]])
