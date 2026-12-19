@@ -306,9 +306,7 @@ def resume_fixed_point(options: ReleaseOptions) -> Result[Path, str]:
         Ok(_) => "passed"
         Err(_) => "refused"
     closed = run.trace.complete(terminal)
-    result: Result[None, str] = match outcome:
-        Ok(_) => closed
-        Err(message) => Err(message)
+    result = outcome.and_then((_) => closed)
     if let Err(message) = result:
         match write_fixed_point_receipt(run, selected.build_invocation, "refused"):
             Ok(_) => return Err(message)
