@@ -166,6 +166,15 @@ pub(super) static ROUTE: Shape = Shape {
             "Collection",
             &[field(P0, "0", PLAN_TYPE), field(P1, "1", "option<u64>")],
         ),
+        variant(
+            b"hashcl",
+            "HashedCollection",
+            &[
+                field(P0, "0", PLAN_TYPE),
+                field(P1, "1", "option<u64>"),
+                field(P2, "2", "enum@6f7068617368"),
+            ],
+        ),
         variant(b"stread", "ScalarRead", SCALAR_CELL),
         variant(b"stwrit", "ScalarWrite", SCALAR_CELL),
         variant(b"decl__", "DeclaredCall", POSITION),
@@ -185,6 +194,17 @@ pub(super) static ROUTE: Shape = Shape {
         variant(b"inline", "Inline", &[]),
         variant(b"refdst", "RefuseDestination", &[]),
         variant(b"refopr", "RefuseOperand", POSITION),
+    ]),
+};
+
+pub(super) static HASH_ACTION: Shape = Shape {
+    selector: b"ophash\0",
+    path: "incan.native-plan-operation-hashed-action/1",
+    body: ShapeBody::Enum(&[
+        variant(b"read__", "Read", &[]),
+        variant(b"option", "Optional", &[]),
+        variant(b"clear_", "Clear", &[]),
+        variant(b"insert", "Insert", &[]),
     ]),
 };
 

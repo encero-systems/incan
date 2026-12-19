@@ -623,6 +623,7 @@ impl OperationClosure {
         selected: Option<(
             incan_mir_plan_native::PlanType,
             &incan_mir_plan_native::ExternalFunction,
+            Option<incan_mir_plan_native::operation_recipe::HashAction>,
         )>,
     ) -> Result<(), String> {
         use incan_mir_plan_native::operation_recipe::{CollectionOperation, OperationRefusal};
@@ -640,7 +641,7 @@ impl OperationClosure {
         } else {
             return Ok(());
         };
-        let Some((receiver, external)) = selected else {
+        let Some((receiver, external, hash_action)) = selected else {
             self.table.operations.push(OperationRecipe {
                 address,
                 route: OperationRoute::Refusal(OperationRefusal::Operand(0)),
@@ -669,6 +670,7 @@ impl OperationClosure {
             route: OperationRoute::Collection(CollectionOperation {
                 receiver,
                 effect: Some(effect),
+                hash_action,
             }),
             operands: external
                 .parameters

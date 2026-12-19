@@ -439,7 +439,8 @@ impl DemandProjection {
                             position,
                         ),
                         CollectionCallKind::Method(method)
-                            if crate::frame_collection_methods::closes_list_method(method.method) =>
+                            if crate::frame_collection_methods::closes_list_method(method.method)
+                                || crate::frame_collection_methods::local_hash_action(method).is_some() =>
                         {
                             self.record_operation(
                                 site,

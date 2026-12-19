@@ -304,21 +304,65 @@ pub fn insert_collection(
 ) -> Result<(), String> {
     let ty = place_type(&builder.locals, receiver);
     let types = collection_arguments(&ty);
+    let admitted = prepare_insert_values(builder, values, &types, span)?;
+    emit_insert(
+        builder,
+        receiver,
+        admitted,
+        || collection_insert_declaration(&ty, span),
+        span,
+    )
+}
+
+/// Prepare the replacement from its declared ABI before acquiring the receiver's exclusive loan.
+pub(crate) fn insert_declared_collection(
+    builder: &mut Builder,
+    receiver: &Place,
+    values: Vec<Operand>,
+    declaration: ExternalFunction,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let (_, types) = declaration
+        .parameters
+        .split_first()
+        .ok_or("checked collection insertion has no receiver ABI")?;
+    let admitted = prepare_insert_values(builder, values, types, span)?;
+    emit_insert(builder, receiver, admitted, || Ok(declaration), span)
+}
+
+/// Materialize inserted keys and values before the method can borrow its destination.
+fn prepare_insert_values(
+    builder: &mut Builder,
+    values: Vec<Operand>,
+    types: &[PlanType],
+    span: &SourceSpan,
+) -> Result<Vec<Operand>, String> {
     if values.len() != types.len() {
         return Err("unsupported Body IR collection insert arity".into());
     }
     let mut admitted = Vec::with_capacity(values.len());
-    for (value, parameter) in values.into_iter().zip(&types) {
+    for (value, parameter) in values.into_iter().zip(types) {
         match owned_runtime_operand(builder, value, parameter, span)? {
             Some(operand) => admitted.push(operand),
             None => return Err("unsupported Body IR collection element coercion".into()),
         }
     }
+    Ok(admitted)
+}
+
+/// Take the exclusive loan after input materialization and invoke the selected insertion.
+fn emit_insert(
+    builder: &mut Builder,
+    receiver: &Place,
+    admitted: Vec<Operand>,
+    declaration: impl FnOnce() -> Result<ExternalFunction, String>,
+    span: &SourceSpan,
+) -> Result<(), String> {
     let reference = borrow_collection(builder, receiver, true, span)?;
     let mut operands = vec![reference];
     operands.extend(admitted);
     let unit = temporary(builder, PlanType::Unit, span);
-    let declaration = collection_insert_declaration(&ty, span)?;
+    let declaration = declaration()?;
     let callee = register_collection_declaration(builder, declaration);
     terminate_call(builder, callee, operands, unit, span);
     Ok(())

@@ -593,7 +593,7 @@ fn checked_list_call(
 }
 
 /// Recover a checked collection ABI from the exact selected effect and ordered instructions.
-fn collection_signature(
+pub(crate) fn collection_signature(
     builder: &Builder,
     claim: &crate::operation_cursor::OperationClaim,
     arity: usize,

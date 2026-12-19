@@ -146,6 +146,29 @@ pub(crate) fn closes_list_method(method: CheckedCollectionMethod) -> bool {
     matches!(method, CheckedCollectionMethod::List(method) if method != ListMethodId::Contains)
 }
 
+/// Close the local hashed operation when no indexed receiver needs its own observation or mutation plan.
+pub(crate) fn local_hash_action(
+    call: &CollectionMethodFacts,
+) -> Option<incan_mir_plan_native::operation_recipe::HashAction> {
+    use incan_mir_plan_native::operation_recipe::HashAction;
+    if call.receiver_index.is_some() || call.receiver_path.is_some() {
+        return None;
+    }
+    match (call.method, call.inputs.len()) {
+        (
+            CheckedCollectionMethod::Set(SetMethodId::Clear) | CheckedCollectionMethod::Dictionary(DictMethodId::Clear),
+            0,
+        ) => Some(HashAction::Clear),
+        (
+            CheckedCollectionMethod::Set(SetMethodId::Add) | CheckedCollectionMethod::Dictionary(DictMethodId::Insert),
+            _,
+        ) => Some(HashAction::Insert),
+        (CheckedCollectionMethod::Dictionary(DictMethodId::Get), 1) => Some(HashAction::Optional),
+        (CheckedCollectionMethod::Set(_) | CheckedCollectionMethod::Dictionary(_), _) => Some(HashAction::Read),
+        _ => None,
+    }
+}
+
 /// Declare the selected method and the conversions its checked input carriers perform.
 pub(crate) fn declare_collection_method(
     frame: &FrameSelection<'_>,
@@ -155,7 +178,7 @@ pub(crate) fn declare_collection_method(
     (owner, span): (&str, &SourceSpan),
     (externals, effects): (&mut Vec<ExternalFunction>, &mut Vec<NativeCallee>),
     callable_helpers: (&mut StoredItemUses, &mut Vec<LiftedDeclaration>),
-) -> Result<Option<PlanType>, String> {
+) -> Result<Option<(PlanType, usize)>, String> {
     let mut receiver_externals = Vec::new();
     let mut receiver_effects = Vec::new();
     let Some((storage, indexed_container)) = method_receiver(
@@ -234,8 +257,9 @@ pub(crate) fn declare_collection_method(
         }
         externals.extend(receiver_externals);
         effects.extend(receiver_effects);
+        let position = externals.len();
         externals.push(declaration);
-        return Ok(Some(storage));
+        return Ok(Some((storage, position)));
     }
     Ok(None)
 }
@@ -456,6 +480,16 @@ fn declare_hashed_method(
                 return Ok(None);
             };
             let result = selected_field_type(frame, result, &[], intrinsics)?;
+            let (_, option) = crate::options::retained_carrier_layout(frame.program.enums.len(), intrinsics, &result)
+                .filter(|(_, declaration)| declaration.carrier == incan_mir_plan_native::Carrier::Option)
+                .ok_or("unsupported Body IR optional dictionary get carrier")?;
+            if option
+                .variants
+                .get(1)
+                .is_none_or(|variant| variant.fields.as_slice() != &elements[1..])
+            {
+                return Err("unsupported Body IR optional dictionary get carrier".into());
+            }
             signature("optional", false, vec![key.clone()], result).map(Some)
         }
         (

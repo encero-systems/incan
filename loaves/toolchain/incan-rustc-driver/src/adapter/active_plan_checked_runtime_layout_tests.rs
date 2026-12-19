@@ -108,6 +108,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             RecipeOmission::FormatText,
             RecipeOmission::DeferredDefault,
             RecipeOmission::HashLength,
+            RecipeOmission::HashInsert,
             RecipeOmission::ClosureBinding,
             RecipeOmission::ClosureScalar,
             RecipeOmission::GuardedNone,
@@ -154,6 +155,7 @@ enum RecipeOmission {
     FormatText,
     DeferredDefault,
     HashLength,
+    HashInsert,
     ClosureBinding,
     ClosureScalar,
     GuardedNone,
@@ -169,6 +171,7 @@ impl RecipeOmission {
             Self::FormatText => "format_diagnostic_fields",
             Self::DeferredDefault => "format_with_deferred_default",
             Self::HashLength => "hash_length",
+            Self::HashInsert => "hash_update",
             Self::ClosureBinding => "formatted_evaluator",
             Self::ClosureScalar => "",
             Self::GuardedNone => "guarded_none_check",
@@ -179,12 +182,15 @@ impl RecipeOmission {
     /// Identify the operation that has to exist before the test can remove it.
     fn selects(&self, route: &incan_mir_plan_native::operation_recipe::OperationRoute) -> bool {
         use incan_mir_plan_native::operation_recipe::{
-            CallOperation, ComparisonInstruction, FormatOperation, GuardedComparisonBody, OperationRoute,
+            CallOperation, ComparisonInstruction, FormatOperation, GuardedComparisonBody, HashAction, OperationRoute,
         };
         if matches!(self, Self::GuardedNone) {
             return matches!(route, OperationRoute::Compare(comparison)
                 if matches!(&comparison.instruction, ComparisonInstruction::Guarded(guarded)
                     if matches!(guarded.body, GuardedComparisonBody::NoneTag)));
+        }
+        if matches!(self, Self::HashInsert) {
+            return matches!(route, OperationRoute::Collection(collection) if collection.hash_action == Some(HashAction::Insert));
         }
         matches!(
             (self, route),

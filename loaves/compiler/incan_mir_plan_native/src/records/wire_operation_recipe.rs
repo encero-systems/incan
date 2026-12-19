@@ -19,7 +19,7 @@ use super::layout::{read_source_span, wire_source_span};
 use super::operation_recipe::{
     BorrowedOperationFrame, CallOperation, ClosureOperation, CollectionOperation, ComparisonInstruction,
     ComparisonOperation, DynamicReceiver, FormatOperation, GuardedArgument, GuardedComparisonBody,
-    GuardedComparisonRecipe, OperandAccess, OperandSource, OperationEffect, OperationFrameOrigin,
+    GuardedComparisonRecipe, HashAction, OperandAccess, OperandSource, OperationEffect, OperationFrameOrigin,
     OperationFrameSelector, OperationOperand, OperationRecipe, OperationRefusal, OperationResult, OperationRoute,
     RaceOperation, RecipePart, ScalarCellOperation,
 };
@@ -378,13 +378,24 @@ impl RecipePlacement<'_> {
                     self.write_comparison(&comparison.instruction)?,
                 ],
             ),
-            OperationRoute::Collection(collection) => alternative(
-                b"collct",
-                vec![
+            OperationRoute::Collection(collection) => {
+                let mut fields = vec![
                     self.write_type(&collection.receiver)?,
                     write_optional_ordinal(collection.effect)?,
-                ],
-            ),
+                ];
+                match collection.hash_action {
+                    Some(action) => {
+                        fields.push(unit(match action {
+                            HashAction::Read => b"read__",
+                            HashAction::Optional => b"option",
+                            HashAction::Clear => b"clear_",
+                            HashAction::Insert => b"insert",
+                        }));
+                        alternative(b"hashcl", fields)
+                    }
+                    None => alternative(b"collct", fields),
+                }
+            }
             OperationRoute::ScalarRead(cell) | OperationRoute::ScalarWrite(cell) => alternative(
                 if matches!(route, OperationRoute::ScalarRead(_)) {
                     b"stread"
@@ -451,6 +462,18 @@ impl RecipePlacement<'_> {
             (b"collct", [receiver, effect]) => OperationRoute::Collection(CollectionOperation {
                 receiver: self.read_type(&receiver.value)?,
                 effect: read_optional_ordinal(&effect.value)?,
+                hash_action: None,
+            }),
+            (b"hashcl", [receiver, effect, action]) => OperationRoute::Collection(CollectionOperation {
+                receiver: self.read_type(&receiver.value)?,
+                effect: read_optional_ordinal(&effect.value)?,
+                hash_action: Some(match wire_variant(&action.value)? {
+                    (b"read__", []) => HashAction::Read,
+                    (b"option", []) => HashAction::Optional,
+                    (b"clear_", []) => HashAction::Clear,
+                    (b"insert", []) => HashAction::Insert,
+                    _ => return Err("invalid closed hashed collection action".into()),
+                }),
             }),
             (tag @ (b"stread" | b"stwrit"), [helper, literal, slot, target, initialize]) => {
                 let cell = ScalarCellOperation {

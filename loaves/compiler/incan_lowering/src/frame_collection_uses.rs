@@ -295,12 +295,13 @@ fn checked_collection_poll(
     Some(selected)
 }
 
-/// Read a local holding a checked list loan through the same collection ABI as its dereference.
+/// Read a checked list or byte-vector loan through the same collection ABI as its dereference.
 fn checked_collection_loan_fields(body: &Body, source: &Place) -> Option<Vec<FrameFieldRead>> {
-    use incan_semantics_core::IncanType;
+    use incan_semantics_core::{IncanPrimitiveType, IncanType};
     if matches!(source.projection.as_slice(), [PlaceElem::Deref])
         && let IncanType::Ref(target) | IncanType::RefMut(target) = &body.locals.get(source.local_id()?.index())?.ty
-        && target.collection_arguments(CollectionTypeId::List).is_some()
+        && (target.collection_arguments(CollectionTypeId::List).is_some()
+            || **target == IncanType::Primitive(IncanPrimitiveType::Bytes))
     {
         return Some(Vec::new());
     }

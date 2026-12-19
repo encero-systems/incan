@@ -42,7 +42,7 @@ impl FrameSelection<'_> {
                         position,
                         OperationInput::Receiver,
                         lexical,
-                        Some((storage, &external)),
+                        Some((storage, &external, None)),
                     )?;
                     dependencies.externals.push(external);
                     return Ok(());
@@ -59,13 +59,14 @@ impl FrameSelection<'_> {
                     (&mut dependencies.externals, &mut dependencies.calls),
                     (&mut dependencies.stored_items, &mut dependencies.guarded_helpers),
                 )?;
-                if crate::frame_collection_methods::closes_list_method(method.method) {
+                let hashed = crate::frame_collection_methods::local_hash_action(method);
+                if crate::frame_collection_methods::closes_list_method(method.method) || hashed.is_some() {
                     let selected = storage
-                        .map(|storage| {
+                        .map(|(storage, signature)| {
                             dependencies
                                 .externals
-                                .last()
-                                .map(|external| (storage, external))
+                                .get(signature)
+                                .map(|external| (storage, external, hashed))
                                 .ok_or("checked collection method has no chosen ABI")
                         })
                         .transpose()?;

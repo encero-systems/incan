@@ -314,6 +314,21 @@ pub struct CollectionOperation {
     pub receiver: PlanType,
     /// Native effect when the selection requires a target.
     pub effect: Option<usize>,
+    /// Special operand and output preparation for a local hashed method.
+    pub hash_action: Option<HashAction>,
+}
+
+/// Checked hashed method behavior independent of its admitted parameter and result types.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HashAction {
+    /// Observe through a read-only loan and put the result directly at the destination.
+    Read,
+    /// Read a value into the selected Option and replace the old destination afterwards.
+    Optional,
+    /// Clear a table through its declared exclusive loan.
+    Clear,
+    /// Prepare all values before acquiring an exclusive loan and write the authored Unit afterwards.
+    Insert,
 }
 
 /// One scalar whose native storage has been resolved in the joined unit.
@@ -537,7 +552,10 @@ impl OperationRoute {
                         && matches!(&guarded.projection, Projection::Deref(_) | Projection::DerefFields(_))
                 }
             },
-            Self::Collection(collection) => collection.effect.is_none_or(target),
+            Self::Collection(collection) => {
+                collection.effect.is_none_or(target)
+                    && (collection.hash_action.is_none() || collection.effect.is_some())
+            }
             Self::ScalarRead(cell) | Self::ScalarWrite(cell) => {
                 let reads = matches!(self, Self::ScalarRead(_));
                 if operands != usize::from(!reads) {
