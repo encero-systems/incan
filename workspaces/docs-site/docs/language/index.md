@@ -16,7 +16,7 @@ This section owns Incan source: syntax, semantics, patterns, and the mental mode
 
 1. Complete [Getting Started](../tooling/tutorials/getting_started.md) so the compiler, project, tests, and release build all work.
 2. Use the [Book](tutorials/book/index.md) for syntax and fundamentals.
-3. Follow the [guided project spine](tutorials/guided_project.md) or choose a representative [project tutorial](../start_here/index.md#build-with-the-05-release-envelope).
+3. Follow the [guided project spine](tutorials/guided_project.md) or choose a representative [project tutorial](../start_here/index.md#build-with-the-development-toolchain).
 4. Keep [how-to guides](how-to/error_handling_recipes.md) and the [generated language reference](reference/language.md) as lookup surfaces.
 
 ## Choose the kind of answer
