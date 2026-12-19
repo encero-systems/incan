@@ -9,12 +9,14 @@ from rust::ar_archive_writer @ "0.5.3" import (
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::object::read::archive import ArchiveFile
 from rust::std::fs import OpenOptions
+from rust::std::io import Write
 from rust::std::str import from_utf8
 from rust::std::string import String as RustString
 from rust::std::vec import Vec
 from std.encoding.hex import hexlify
 from std.fs import Path
-from std.hash import sha256
+from std.primitives.views import MappedFile, MappedView
+from pub::incan_platform.store.index import view_digest
 from pub::incan_platform.error_text import io_result
 from pub::internal_models.library_fact_archive import published_runtime_positions
 from loaf.bakery import fact_member
@@ -30,6 +32,8 @@ from loaf.unit_freshness import fingerprint
 from loaf.unit_publication import record_path, record_payload, verified_payload
 
 const DEBUG_ARCHIVE_DOMAIN: str = "incan.authored-native-archive/2"
+# The four ELF header bytes read as a little-endian word.
+const ELF_OBJECT_MAGIC: u32 = 1179403647u32
 
 
 pub model AuthoredLibraryArchive:
@@ -61,8 +65,8 @@ pub model AuthoredLibraryArchive:
         3. Record the derived artifact's own payload and identity.
         """
         # 1. The source manifest and its compiler records have been materialized from this exact fact.
-        raw = io_result(native.read_bytes())?
-        if hexlify(sha256.digest(raw)) != self.archive.digest:
+        raw = archive_image(native)?
+        if hexlify(view_digest(raw)) != self.archive.digest:
             return Err("native archive differs from its selected payload digest")
         manifest_path = source.joinpath(self.manifest.path)
         rows = published_runtime_positions(manifest_path.0, self.manifest.digest, self.source_prefix)?
@@ -70,29 +74,30 @@ pub model AuthoredLibraryArchive:
         positions = line_positions(rows)?
         scratch = scratch_directory()?
         target = destination.joinpath(self.archive.path)
-        self.write_archive(raw, scratch.path().joinpath("archive-member.o"), target, positions)?
+        self.write_archive(raw, scratch.path(), target, positions)?
         # 3. The caller publishes this private directory under the same view hold as the manifest.
         return record_payload(target, self.identity, [self.archive.digest, self.manifest.digest])
 
     def write_archive(
-        self, raw: bytes, staged: Path, target: Path, positions: Dict[str, list[LineAnchor]],
+        self, raw: MappedView, staged: Path, target: Path, positions: Dict[str, list[LineAnchor]],
     ) -> Result[None, str]:
         """Index the authored members while the caller owns the temporary file's directory."""
-        archive = ArchiveFile.parse(raw.as_slice()).map_err((error) => error.to_string())?
+        archive = ArchiveFile.parse(raw.0.as_bytes()).map_err((error) => error.to_string())?
         if archive.is_thin():
             return Err("authored archive requires a bounded non-thin native archive")
         mut members = Vec.new()
         mut inputs = archive.members()
+        mut ordinal = 0
         while let Some(input) = inputs.next():
             member = input.map_err((error) => error.to_string())?
             name = str(from_utf8(member.name()).map_err((error) => str(error))?)
             offset, length = member.file_range()
-            start = int(offset)
-            stop = start + int(length)
-            if start < 0 or stop < start or stop > len(raw):
-                return Err("authored archive member extends outside its native input")
-            bytes = self.authored_member(raw[start:stop], name, staged, positions)?
-            members.push(NewArchiveMember.new(bytes, DEFAULT_OBJECT_READER, RustString.from(name)))
+            view = match raw.slice(int(offset), int(length)):
+                Some(found) => found
+                None => return Err("authored archive member extends outside its native input")
+            content = self.authored_member(view, name, staged.joinpath(f"member-{ordinal}.o"), positions)?
+            members.push(NewArchiveMember.new(content.0, DEFAULT_OBJECT_READER, RustString.from(name)))
+            ordinal += 1
         mut options = OpenOptions.new()
         options.write(true).create_new(true)
         mut output = options.open(target.0).map_err((error) => error.to_string())?
@@ -105,22 +110,42 @@ pub model AuthoredLibraryArchive:
 
 
     def authored_member(
-        self, bytes: bytes, name: str, staged: Path, positions: Dict[str, list[LineAnchor]],
-    ) -> Result[bytes, str]:
-        """Rewrite the selected object's debugger sections and the compiler's exact caller-location contribution."""
+        self, content: MappedView, name: str, staged: Path, positions: Dict[str, list[LineAnchor]],
+    ) -> Result[MappedView, str]:
+        """Keep the input extent or retain the rewritten object's exact backing."""
         caller = name.endswith(".incan-caller-locations.o")
-        elf = self.format == "elf" and bytes[:4] == b"\x7fELF"
+        elf = self.format == "elf" and content.read_u32_le(0) == Some(ELF_OBJECT_MAGIC)
         if caller or (elf and self.debug):
-            _ = io_result(staged.write_bytes(bytes))?
+            write_extent(staged, content)?
             if caller:
                 bind_caller_positions(staged, positions, true)?
             if elf and self.debug:
                 _ = write_authored_elf_positions(staged, positions)?
-            return io_result(staged.read_bytes())
+            return archive_image(staged)
         if self.format == "macho" and self.debug:
-            if let Some(authored) = authored_debug_object(bytes, positions)?:
-                return Ok(authored)
-        return Ok(bytes)
+            if let Some(authored) = authored_debug_object(content.to_bytes(), positions)?:
+                return complete_extent(MappedFile.owned(authored)?, name)
+        return Ok(content)
+
+
+def archive_image(path: Path) -> Result[MappedView, str]:
+    """Hold the complete immutable file while the writer borrows its ordered extents."""
+    return complete_extent(io_result(path.map_read())?, path.0)
+
+
+def complete_extent(mapped: MappedFile, name: str) -> Result[MappedView, str]:
+    """Retain one complete mapped or owned object for the archive writer."""
+    match mapped.view(0, mapped.len()):
+        Some(content) => return Ok(content)
+        None => return Err(f"{name}: no complete archive extent")
+
+
+def write_extent(path: Path, content: MappedView) -> Result[None, str]:
+    """Stage one native object directly from the original archive's extent."""
+    mut options = OpenOptions.new()
+    options.write(true).create_new(true)
+    mut output = options.open(path.0).map_err((error) => error.to_string())?
+    return output.write_all(content.0.as_bytes()).map_err((error) => error.to_string())
 
 
 pub def authored_library_archive(fact: Fact) -> Result[Option[AuthoredLibraryArchive], str]:
