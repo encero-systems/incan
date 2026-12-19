@@ -10,6 +10,7 @@ use incan_frontend::checker_records::{
 use incan_frontend::parsed_module::ParsedModule;
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::executable_representation::visit_executable_namespace_scopes;
 
 use crate::diagnostics::CliDiagnosticFailure;
 
@@ -115,8 +116,8 @@ impl NamespaceBody {
             Ok(declarations) => declarations.into_inner().unwrap_or_else(read),
             Err(declarations) => declarations.get_or_init(read).clone(),
         }?;
-        // Native dependency preparation moves Rust layouts out of the authored module.
-        let scope_count = incan_semantics_core::executable_representation::executable_owner_scopes(&mut body).count();
+        let mut scope_count = 0;
+        visit_executable_namespace_scopes(&mut body, |_| scope_count += 1);
         Ok(RetainedNamespace {
             body: Arc::new(body),
             call_targets: Some(call_targets),
@@ -154,7 +155,7 @@ impl DeferredNamespace {
         &self.source
     }
 
-    /// The published scope directory covers the roster before native layout placement moves any owners.
+    /// Count all published scope attachments, including embedded bodies, before native layout placement moves owners.
     pub fn scope_count(&self) -> usize {
         self.scope_count
     }
@@ -264,14 +265,17 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
     use incan_frontend::checker_records::{
         GraphBodyRecord, GraphBodyRecordSource, GraphNamespaceRecord, NamespaceDeclarationUse, NamespacePlanningError,
         NamespacePlanningSource, NamespacePreparationRecord, RecordAdapterFault,
     };
-    use incan_semantics_core::{
-        CanonicalSymbolId,
-        body_ir::{BodyIrModule, native_enum_declaration},
+    use incan_frontend::typechecker::TypeChecker;
+    use incan_frontend::typechecker::executable_frames::{
+        ExecutableScopeRecords, encode_namespace_plan_roster, open_namespace_plan_roster,
     };
+    use incan_semantics_core::CanonicalSymbolId;
+    use incan_semantics_core::body_ir::{BodyIrModule, native_enum_declaration};
 
     use super::{Arc, GraphBodyRecords, HashSet, NamespaceBodies, NamespaceBody};
 
@@ -281,7 +285,11 @@ mod tests {
 
     /// Fixture with a declaration roster and a distinct executable address.
     #[derive(Debug, Default)]
-    struct DeclarationReader(AtomicUsize, NamespacePreparationRecord);
+    struct DeclarationReader {
+        reads: AtomicUsize,
+        preparation: NamespacePreparationRecord,
+        roster: Vec<u8>,
+    }
 
     impl NamespacePlanningSource for DeclarationReader {
         /// These empty declaration modules do not import a callable.
@@ -292,19 +300,19 @@ mod tests {
         /// Count the declaration reads independently of executable address lookups.
         fn read_declarations(
             &self,
-            _demand: NamespaceDeclarationUse<'_>,
+            demand: NamespaceDeclarationUse<'_>,
         ) -> Result<BodyIrModule, NamespacePlanningError> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            let mut module = BodyIrModule::declarations_only("main".into());
-            let layout = native_enum_declaration("fixture::Choice", Vec::new(), vec![("A".into(), Vec::new())])
-                .ok_or_else(|| NamespacePlanningError::Projection("missing fixture Rust enum identity".into()))?;
-            module.enum_declarations.push(layout);
-            Ok(module)
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            open_namespace_plan_roster(&self.roster, "main.incn", demand, |_, _, _| {
+                Err(NamespacePlanningError::Projection(
+                    "the scalar fixture has no external nominal scope".into(),
+                ))
+            })
         }
 
         /// The fixture's empty namespace has no checked requirements.
         fn read_preparation(&self) -> Result<&NamespacePreparationRecord, NamespacePlanningError> {
-            Ok(&self.1)
+            Ok(&self.preparation)
         }
     }
 
@@ -345,7 +353,35 @@ mod tests {
     fn admitted_declarations_leave_the_executable_unopened() -> Result<(), String> {
         let reader = Arc::new(MissingFrames::default());
         let records = Arc::new(GraphBodyRecords::from_source(reader.clone()));
-        let declarations = Arc::new(DeclarationReader::default());
+        let source = "def seed() -> int:\n    return 17\n\npub static VALUE: int = seed()\n";
+        let tokens = incan_frontend::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let ast = incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let path = vec!["main".into()];
+        let mut checker = TypeChecker::new();
+        checker.set_current_module_path(Some(path.clone()));
+        checker.check_program(&ast).map_err(|errors| format!("{errors:?}"))?;
+        let mut checked = build_body_ir_module(
+            &ast,
+            &path,
+            checker.type_info(),
+            &BodyIrContext {
+                modules: ContextModules::default(),
+                provider_operations: &ProviderOperationCatalog::new(),
+                registry_package: None,
+                library_package: None,
+                include_inline_tests: false,
+                stored_callable_contracts: None,
+            },
+        );
+        let layout = native_enum_declaration("fixture::Choice", Vec::new(), vec![("A".into(), Vec::new())])
+            .ok_or("missing fixture Rust enum identity")?;
+        checked.enum_declarations.push(layout);
+        let scopes = ExecutableScopeRecords::pack("main.incn", &mut checked)?;
+        let roster = encode_namespace_plan_roster("main.incn", &mut checked, &scopes, &[])?;
+        let declarations = Arc::new(DeclarationReader {
+            roster,
+            ..DeclarationReader::default()
+        });
         let namespace = NamespaceBody::selected("main.incn".into(), Some(declarations.clone()));
         let module = namespace
             .declarations()
@@ -355,13 +391,16 @@ mod tests {
         let mut prepared = namespace
             .into_planning(&records, &HashSet::new())
             .map_err(|error| error.render_human())?;
-        assert_eq!(declarations.0.load(Ordering::Relaxed), 1);
+        assert_eq!(declarations.reads.load(Ordering::Relaxed), 1);
         assert_eq!(reader.0.load(Ordering::Relaxed), 0);
         let executable = prepared.executable.ok_or("selected executable address was lost")?;
         assert_eq!(executable.source(), "main.incn");
         let body = Arc::get_mut(&mut prepared.body).ok_or("planning did not transfer sole custody of the roster")?;
         assert!(body.enum_declarations.pop().is_some());
-        assert_eq!(executable.scope_count(), 1);
+        assert!(body.static_declarations.pop().is_some());
+        // The layout and the computed initializer each own a scope alongside the function.
+        assert_eq!(scopes.slots.len(), 3);
+        assert_eq!(executable.scope_count(), scopes.slots.len());
         assert_eq!(reader.0.load(Ordering::Relaxed), 0);
         Ok(())
     }
