@@ -87,8 +87,6 @@ model ReadScope:
 
     def close(mut self) -> None:
         """End the process's installation interest before exit bypasses static destruction."""
-        self.held = None
-        self.revision = ""
         self.end_command()
 
     def remember(mut self, key: str, directory: Path) -> None:
@@ -97,7 +95,9 @@ model ReadScope:
         self.directory = directory.0
 
     def forget(mut self) -> None:
-        """End a command's selection before an absent page clears its decoded input projection."""
+        """Release the selected snapshot and forget the command's validation."""
+        self.held = None
+        self.revision = ""
         self.validated = ""
         self.directory = ""
 
