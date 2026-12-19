@@ -148,9 +148,9 @@ pub def standard_profiles(generation: StandardGeneration) -> list[StandardProfil
 pub const BOOTSTRAP_OMITTED_STANDARD: FrozenList[str] = ["db", "incan_platform"]
 
 
-pub def build_support_tool(context: NativeContext, builder_home: Path) -> Result[Path, str]:
+pub def build_support_tool(context: NativeContext, builder_home: Path, package: str = "") -> Result[Path, str]:
     """Build and install the isolated Incan native-description helper before source providers exist."""
-    plan = support_build_plan(context, builder_home)?
+    plan = support_build_plan(context, builder_home, package)?
     run_build_plans(context, [plan])?
     return complete_build_plan(plan)
 
@@ -916,12 +916,15 @@ def tool_build_step(
     )
 
 
-def support_build_plan(context: NativeContext, builder_home: Path) -> Result[NativeBuildPlan, str]:
+def support_build_plan(context: NativeContext, builder_home: Path, package: str = "") -> Result[NativeBuildPlan, str]:
     """Plan the support helper in a private Oven project so it may build beside the release conductor."""
     programs = bundle_programs()
     program = programs.native_support
-    project = prepare_support_project(context, program)?
-    output = project.joinpath(f"target/incan/{program.profile}/bin/{programs.shipped.name}")
+    name = match package:
+        "" => programs.shipped.name
+        selected => selected
+    project = prepare_support_project(context, program, programs.shipped.name, name)?
+    output = project.joinpath(f"target/incan/{program.profile}/bin/{name}")
     mut environment = common_environment(context)
     environment["INCAN_HOME"] = builder_home.0
     return Ok(
@@ -943,13 +946,24 @@ def support_build_plan(context: NativeContext, builder_home: Path) -> Result[Nat
     )
 
 
-def prepare_support_project(context: NativeContext, program: ReleaseProgram) -> Result[Path, str]:
+def prepare_support_project(
+    context: NativeContext, program: ReleaseProgram, authored_name: str, selected_name: str,
+) -> Result[Path, str]:
     """Stage the support project as an isolated workspace member and return the member directory."""
     root = context.lane.joinpath("support-build")
     project = root.joinpath(program.project)
     authored = context.repo.joinpath(program.project)
     make_directory(project)?
-    _ = io_result(authored.joinpath("loaf.toml").copy(project.joinpath("loaf.toml"), true, false))?
+    manifest = authored.joinpath("loaf.toml")
+    destination = project.joinpath("loaf.toml")
+    if authored_name == selected_name:
+        _ = io_result(manifest.copy(destination, true, false))?
+    else:
+        document = read(manifest)?
+        original = f"[project]\nname = \"{authored_name}\"\n"
+        if len(document.split(original)) != 2:
+            return Err(f"{manifest.0}: expected one {authored_name} project name")
+        write(destination, document.replace(original, f"[project]\nname = \"{selected_name}\"\n"))?
     _ = io_result(authored.joinpath("src").copy(project.joinpath("src"), true, false))?
     # A lane relinks into one home many times and prepares this project again over its previous one.
     replace_symlink(context.repo.joinpath("loaves"), root.joinpath("loaves"))?

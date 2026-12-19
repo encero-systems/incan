@@ -24,9 +24,14 @@ pub def matches_seed_standard_sources(context: NativeContext, seed: str, install
     if workspace.0 != selected.0:
         return Ok(false)
     paths = ["loaves/stdlib"] + [f":(exclude)loaves/stdlib/{package}" for package in BOOTSTRAP_OMITTED_STANDARD]
-    changed = command_text("git", ["-C", context.repo.0, "diff", "--name-only", seed, "--"] + paths)?
+    return working_sources_match_seed(context.repo, seed, paths)
+
+
+pub def working_sources_match_seed(repo: Path, seed: str, paths: list[str]) -> Result[bool, str]:
+    """Compare the live selected roots with the seed, including working edits and newly authored files."""
+    changed = command_text("git", ["-C", repo.0, "diff", "--name-only", seed, "--"] + paths)?
     untracked = command_text(
-        "git", ["-C", context.repo.0, "ls-files", "--others", "--exclude-standard", "--"] + paths,
+        "git", ["-C", repo.0, "ls-files", "--others", "--exclude-standard", "--"] + paths,
     )?
     return Ok(changed.strip() == "" and untracked.strip() == "")
 
