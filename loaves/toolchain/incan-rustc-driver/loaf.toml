@@ -15,6 +15,7 @@ incan_mir_plan_native = { loaf = "incan_mir_plan_native", path = "../../compiler
 internal_models = { loaf = "internal_models", path = "../../compiler/internal_models" }
 incan_worker_host_native = { loaf = "incan_worker_host_native", path = "../../compiler/incan_worker_host_native" }
 internal_models_native = { loaf = "internal_models_native", path = "../../compiler/internal_models_native" }
+internal_models_bindings = { path = "../../compiler/internal_models_bindings" }
 incan_platform_clock = { loaf = "incan_platform", path = "../../platform" }
 incan_format = { loaf = "incan_format", path = "../../compiler/incan_format" }
 
@@ -52,9 +53,6 @@ path = "src/link_main.rs"
 # Native runtime code is linked by compiled programs rather than by the compiler binary.
 [tool.incan.codegraph]
 sources = ["../../compiler/incan_native_runtime"]
-
-[envs.test.dependencies]
-internal_models_bindings = { path = "../../compiler/internal_models_bindings" }
 
 # Driver tests start the pinned compiler to verify native records and provider artifacts.
 [tool.incan.authority.environments.test]
