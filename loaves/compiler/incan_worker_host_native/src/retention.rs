@@ -2,6 +2,7 @@
 //! worker's activation lock and the caller's slot lock protect both submitted work and clients about to submit.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -9,13 +10,18 @@ use std::time::{Duration, Instant};
 
 use incan_worker_host_bindings::{FileLock, dial, try_worker_slot};
 
+#[path = "retention_charge.rs"]
+mod charge;
+
+use charge::{IdleCharge, Ledger, PoolRevision};
+
 const POOL_LOCK: &str = "pool.lock";
 const OWNER_LOCK: &str = "owner.lock";
 const ACTIVATION_LOCK: &str = "activation.lock";
-const IDLE: &str = "idle";
 const RETIRE: &str = "retire";
 // The pool lock has no owner record and its critical sections do not run compiler work.
 const POOL_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const REGISTRATION_COLLECTION_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The launcher's selection of the physical home, admission budget, and this endpoint's caller lock.
 pub(crate) struct Selection {
@@ -29,6 +35,7 @@ pub(crate) struct Selection {
 pub(crate) struct Retention {
     root: PathBuf,
     directory: PathBuf,
+    registration: String,
     limit: u64,
     socket: String,
     slot: String,
@@ -40,7 +47,6 @@ pub(crate) struct Retention {
 /// A retained charge and its recency, assigned under the home lock. The pathname belongs to one worker lifetime.
 struct IdleWorker {
     directory: PathBuf,
-    rank: u64,
     bytes: u64,
     pid: u32,
     slot: String,
@@ -52,7 +58,7 @@ struct IdleWorker {
 enum Admission {
     Granted,
     /// At least one live charge is protected by a caller or an activation.
-    Busy,
+    Busy(PoolRevision),
     Withdrawing(Vec<Withdrawal>),
 }
 
@@ -67,7 +73,8 @@ impl Retention {
     pub(crate) fn register(selection: Selection, socket: String) -> io::Result<Self> {
         fs::create_dir_all(&selection.root)?;
         let _pool = lock(&selection.root.join(POOL_LOCK))?;
-        let directory = new_registration(&selection.root)?;
+        collect_registrations(&selection.root)?;
+        let (registration, directory) = new_registration(&selection.root)?;
         // Eviction opens this inode without creating it, even while the worker is first settling.
         lock_file(&directory.join(ACTIVATION_LOCK))?;
         let owner = lock_file(&directory.join(OWNER_LOCK))?;
@@ -79,6 +86,7 @@ impl Retention {
         Ok(Self {
             root: selection.root,
             directory,
+            registration,
             limit: selection.bytes,
             socket,
             slot: selection.slot,
@@ -117,9 +125,11 @@ impl Retention {
 
     /// The request is accepted. Its memory is now working memory, so return its previous idle charge.
     pub(crate) fn activate(&self) -> io::Result<()> {
-        let _pool = lock(&self.root.join(POOL_LOCK))?;
-        remove_if_present(&self.directory.join(IDLE))?;
-        self.charged_rank.set(None);
+        if self.charged_rank.get().is_some() {
+            let _pool = lock(&self.root.join(POOL_LOCK))?;
+            self.return_charge()?;
+            self.charged_rank.set(None);
+        }
         Ok(())
     }
 
@@ -136,21 +146,20 @@ impl Retention {
         let bytes = bytes.min(self.limit);
         let mut waiting = None;
         loop {
-            let victims = match self.account(bytes, None, true)? {
-                Admission::Granted => break,
-                Admission::Busy => None,
-                Admission::Withdrawing(victims) => Some(victims),
-            };
+            let admission = self.account(bytes, None, true)?;
+            if matches!(admission, Admission::Granted) {
+                break;
+            }
             if waiting.is_none() {
                 waiting = Some(Instant::now());
                 if let Some(path) = ready {
                     fs::write(path.with_extension("waiting"), [])?;
                 }
             }
-            match victims {
-                // Recheck the charges, so an activation can release one even while its worker stays alive.
-                None => std::thread::sleep(Duration::from_millis(2)),
-                Some(victims) => wait_for_withdrawals(&victims)?,
+            match admission {
+                Admission::Granted => break,
+                Admission::Busy(revision) => revision.wait_for_change(&self.root),
+                Admission::Withdrawing(victims) => wait_for_withdrawals(&victims)?,
             }
         }
         if let Some(started) = waiting {
@@ -178,7 +187,7 @@ impl Retention {
             loop {
                 match self.account(bytes, idle_rank, false)? {
                     Admission::Granted => return Ok(true),
-                    Admission::Busy => break,
+                    Admission::Busy(_) => break,
                     Admission::Withdrawing(victims) => wait_for_withdrawals(&victims)?,
                 }
             }
@@ -203,46 +212,40 @@ impl Retention {
         self.retain_bytes(bytes, Some(rank))
     }
 
-    /// Snapshot charged workers from this home, oldest first; reclaim dead registrations under the same lock.
-    fn idle_workers(&self) -> io::Result<Vec<IdleWorker>> {
-        let mut idle = Vec::new();
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if !entry.file_name().to_string_lossy().starts_with("worker-") || entry.path() == self.directory {
-                continue;
-            }
-            if let Some(worker) = IdleWorker::read(entry.path())? {
-                idle.push(worker);
-            }
-        }
-        idle.sort_unstable_by_key(|worker| worker.rank);
-        Ok(idle)
-    }
-
     /// Atomically grant the incoming charge, or identify the exact lifetimes whose exits can make room.
     fn account(&self, incoming: u64, idle_rank: Option<u64>, starting: bool) -> io::Result<Admission> {
         let _pool = lock(&self.root.join(POOL_LOCK))?;
-        let idle = self.idle_workers()?;
-        let mut used: u128 = idle.iter().map(|worker| u128::from(worker.bytes)).sum();
+        let (mut ledger, revision) = Ledger::read(&self.root)?;
+        let mut used: u128 = ledger
+            .charges
+            .iter()
+            .filter(|charge| charge.worker != self.registration)
+            .map(|charge| u128::from(charge.bytes))
+            .sum();
         let available = u128::from(self.limit - incoming);
-        let rank = idle_rank.unwrap_or_else(|| idle.last().map_or(0, |worker| worker.rank.saturating_add(1)));
         if used <= available {
-            // A just-started driver holds this charge until activation transfers it to working memory.
-            self.write_charge(rank, incoming)?;
+            self.write_charge(&mut ledger, idle_rank, incoming)?;
             return Ok(Admission::Granted);
         }
+
+        // ---- Oldest eligible owners ----
         let mut withdrawing = Vec::new();
         let mut claimed = Vec::new();
+        let mut departed = BTreeSet::new();
         let mut live_holders = false;
-        for worker in idle {
+        for charge in &ledger.charges {
             if used <= available {
                 break;
             }
-            if try_lock(&worker.owner)? {
-                used -= u128::from(worker.bytes);
-                discard_registration(&worker.directory)?;
+            if charge.worker == self.registration {
                 continue;
             }
+            let directory = self.root.join(charge.worker.as_ref());
+            let Some(worker) = IdleWorker::open(directory, charge)? else {
+                used -= u128::from(charge.bytes);
+                departed.insert(charge.worker.to_string());
+                continue;
+            };
             if worker.directory.join(RETIRE).exists() {
                 used -= u128::from(worker.bytes);
                 withdrawing.push(Withdrawal { worker, _claim: None });
@@ -261,6 +264,13 @@ impl Retention {
                 live_holders = true;
             }
         }
+        if !departed.is_empty() {
+            ledger
+                .charges
+                .retain(|charge| !departed.contains(charge.worker.as_ref()));
+        }
+
+        // ---- Admission or withdrawal ----
         if used > available {
             if !live_holders {
                 return Err(io::Error::other(
@@ -268,7 +278,10 @@ impl Retention {
                 ));
             }
             if !starting {
-                return Ok(Admission::Busy);
+                if !departed.is_empty() {
+                    ledger.publish(&self.root)?;
+                }
+                return Ok(Admission::Busy(revision));
             }
         }
         for (worker, slot, activity) in claimed {
@@ -280,35 +293,70 @@ impl Retention {
                 _claim: Some((slot, activity)),
             });
         }
-        if withdrawing.is_empty() {
-            if used > available {
-                return Ok(Admission::Busy);
-            }
-            self.write_charge(rank, incoming)?;
+        if withdrawing.is_empty() && used <= available {
+            self.write_charge(&mut ledger, idle_rank, incoming)?;
             return Ok(Admission::Granted);
+        }
+        if !departed.is_empty() {
+            ledger.publish(&self.root)?;
+        }
+        if withdrawing.is_empty() {
+            return Ok(Admission::Busy(revision));
         }
         Ok(Admission::Withdrawing(withdrawing))
     }
 
-    /// Install or replace this worker's one idle or readiness charge under the home lock.
-    fn write_charge(&self, rank: u64, bytes: u64) -> io::Result<()> {
-        let record = (rank, bytes, std::process::id(), &self.slot, &self.socket);
-        fs::write(self.directory.join(IDLE), serde_json::to_vec(&record)?)?;
+    /// Replace this worker's one idle or readiness charge under the generation lock.
+    fn write_charge(&self, ledger: &mut Ledger, rank: Option<u64>, bytes: u64) -> io::Result<()> {
+        if let Some(rank) = rank {
+            let at = ledger.charges.partition_point(|charge| charge.rank < rank);
+            if ledger.charges.get(at).is_some_and(|charge| {
+                charge.rank == rank && charge.worker == self.registration && charge.bytes == bytes
+            }) {
+                return Ok(());
+            }
+        }
+        let rank = ledger.charge(
+            IdleCharge {
+                worker: self.registration.clone().into(),
+                rank: 0,
+                bytes,
+                pid: std::process::id(),
+                slot: self.slot.clone().into(),
+                socket: self.socket.clone().into(),
+            },
+            rank,
+        )?;
+        ledger.publish(&self.root)?;
         self.charged_rank.set(Some(rank));
+        Ok(())
+    }
+
+    /// Withdraw this charge while the pool lock and the lifetime's owner are both held.
+    fn return_charge(&self) -> io::Result<()> {
+        let (mut ledger, _) = Ledger::read(&self.root)?;
+        if ledger.remove(&self.registration) {
+            ledger.publish(&self.root)?;
+        }
         Ok(())
     }
 }
 
 impl Drop for Retention {
-    /// Withdraw this unique control directory while its lifetime lock still belongs to this process.
+    /// Withdraw this exact charge and unique control directory while the owner lock still belongs to this process.
     fn drop(&mut self) {
+        if self.charged_rank.get().is_some()
+            && let Ok(_pool) = lock(&self.root.join(POOL_LOCK))
+        {
+            let _ = self.return_charge();
+        }
         let _ = fs::remove_dir_all(&self.directory);
     }
 }
 
 impl IdleWorker {
-    /// Read a live worker's idle charge, if it has one. Exit during this read simply returned the charge.
-    fn read(directory: PathBuf) -> io::Result<Option<Self>> {
+    /// Open a reached owner's lock only under capacity pressure, then hold it across withdrawal.
+    fn open(directory: PathBuf, charge: &IdleCharge<'_>) -> io::Result<Option<Self>> {
         let Some(owner) = open_if_present(&directory.join(OWNER_LOCK))? else {
             discard_registration(&directory)?;
             return Ok(None);
@@ -317,19 +365,12 @@ impl IdleWorker {
             discard_registration(&directory)?;
             return Ok(None);
         }
-        let record = match fs::read(directory.join(IDLE)) {
-            Ok(value) => value,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let (rank, bytes, pid, slot, socket): IdleCharge = serde_json::from_slice(&record)?;
         Ok(Some(Self {
             directory,
-            rank,
-            bytes,
-            pid,
-            slot,
-            socket,
+            bytes: charge.bytes,
+            pid: charge.pid,
+            slot: charge.slot.to_string(),
+            socket: charge.socket.to_string(),
             owner,
         }))
     }
@@ -363,9 +404,6 @@ fn wait_for_withdrawals(victims: &[Withdrawal]) -> io::Result<()> {
     Ok(())
 }
 
-/// Rank, charged bytes, diagnostic PID, caller slot path, and the worker's wake socket.
-type IdleCharge = (u64, u64, u32, String, String);
-
 /// Linux's resident reading excludes swapped pages. Charge both so swapping a driver cannot make space on paper.
 #[cfg(target_os = "linux")]
 fn retained_footprint(resident: i64) -> Option<u64> {
@@ -381,12 +419,54 @@ fn retained_footprint(footprint: i64) -> Option<u64> {
     u64::try_from(footprint).ok()
 }
 
+/// Retire abandoned registrations periodically at launch, including workers that never acquired an idle charge.
+fn collect_registrations(root: &Path) -> io::Result<()> {
+    let stamp = root.join("collected");
+    let recent = fs::metadata(&stamp)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age < REGISTRATION_COLLECTION_INTERVAL);
+    if recent {
+        return Ok(());
+    }
+    let (mut ledger, _) = Ledger::read(root)?;
+    let mut departed = BTreeSet::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(worker) = name.to_str().filter(|name| name.starts_with("worker-")) else {
+            continue;
+        };
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let directory = entry.path();
+        if let Some(owner) = open_if_present(&directory.join(OWNER_LOCK))?
+            && !try_lock(&owner)?
+        {
+            continue;
+        }
+        discard_registration(&directory)?;
+        departed.insert(worker.to_owned());
+    }
+    let before = ledger.charges.len();
+    ledger
+        .charges
+        .retain(|charge| !departed.contains(charge.worker.as_ref()));
+    if ledger.charges.len() != before {
+        ledger.publish(root)?;
+    }
+    fs::write(stamp, [])
+}
+
 /// A worker's PID is diagnostic only. A recycled PID gets its own directory even after a crash.
-fn new_registration(root: &Path) -> io::Result<PathBuf> {
+fn new_registration(root: &Path) -> io::Result<(String, PathBuf)> {
     for attempt in 0..u32::MAX {
-        let directory = root.join(format!("worker-{}-{attempt}", std::process::id()));
+        let name = format!("worker-{}-{attempt}", std::process::id());
+        let directory = root.join(&name);
         match fs::create_dir(&directory) {
-            Ok(()) => return Ok(directory),
+            Ok(()) => return Ok((name, directory)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
@@ -438,14 +518,6 @@ fn open_if_present(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// Remove a completed charge; a worker that was never idle has no record.
-fn remove_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
 /// Reclaim a registration after its process exited, including concurrent cleanup by that worker.
 fn discard_registration(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
@@ -461,7 +533,7 @@ fn retirement_reason(pid: u32, bytes: u64, limit: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Retention, Selection};
+    use super::{Ledger, Retention, Selection};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -505,13 +577,17 @@ mod tests {
         let first = worker(&scratch.0, "first")?;
         let second = worker(&scratch.0, "second")?;
         let third = worker(&scratch.0, "third")?;
+        fs::create_dir_all(first.root.join("worker-unindexed").join(super::OWNER_LOCK))?;
         assert!(first.retain_bytes(64, None)?);
         assert!(second.retain_bytes(64, None)?);
-        let idle_charge = first.directory.join(super::IDLE);
         let rank = first.charged_rank.get().ok_or("the retained worker had no rank")?;
-        fs::remove_file(&idle_charge)?;
+        let (mut ledger, _) = Ledger::read(&first.root)?;
+        assert!(ledger.remove(&first.registration));
+        ledger.publish(&first.root)?;
         assert!(first.refresh(64)?);
-        assert!(idle_charge.is_file());
+        let (ledger, _) = Ledger::read(&first.root)?;
+        assert_eq!(ledger.charges.len(), 2);
+        assert_eq!(ledger.charges[0].rank, rank);
         assert_eq!(first.charged_rank.get(), Some(rank));
 
         let receiving = first.protect_activation()?.ok_or("could not claim the first worker")?;
@@ -534,9 +610,10 @@ mod tests {
         assert!(fourth.retain_bytes(64, None)?);
         assert!(victim.join().map_err(|_| "third worker panicked")?);
         assert!(!first.withdrawing());
-        let idle = fourth.idle_workers()?;
-        assert_eq!(idle.len(), 1);
-        assert_eq!(idle[0].directory, first.directory);
+        let (ledger, _) = Ledger::read(&fourth.root)?;
+        assert_eq!(ledger.charges.len(), 2);
+        assert_eq!(ledger.charges[0].worker, first.registration);
+        assert_eq!(ledger.charges[1].worker, fourth.registration);
         let lock = first.directory.join(super::ACTIVATION_LOCK);
         fs::remove_file(&lock)?;
         fs::create_dir(&lock)?;
