@@ -526,7 +526,8 @@ pub def start_background_step(step: Step, wait_ns: Option[int] = None) -> Result
 pub def finish_background_step(step: BackgroundStep, timeout_seconds: int) -> Result[tuple[int, float], str]:
     """Reap one background step and close its span on exit, timeout, or observation failure."""
     loop:
-        if let Some(code) = poll_background_step(step, timeout_seconds)?:
+        observed = poll_background_step(step, timeout_seconds).map_err((reason) => f"{reason}; log: {step.log.0}")?
+        if let Some(code) = observed:
             return Ok((code, step.started.elapsed().as_secs_f64()))
         sleep(Duration.from_millis(20))
 
@@ -541,7 +542,7 @@ def poll_background_step(step: BackgroundStep, timeout_seconds: int) -> Result[O
             return Ok(Some(code))
         Ok(None) =>
             if timeout_seconds > 0 and step.started.elapsed().as_secs() >= timeout_seconds:
-                reason = f"{step.name} timed out after {timeout_seconds}s; log: {step.log.0}"
+                reason = f"{step.name} timed out after {timeout_seconds}s"
                 return traced_result(Err(reason), stop_background(step, "timeout"))
             return Ok(None)
         Err(error) =>

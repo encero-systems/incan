@@ -547,7 +547,7 @@ pub def planned_outcome(
         mut settled_ignored = 0
         if keep_going:
             settled_ignored = len(settled)
-        second = run_pool(oven, settled, 1, memory, settled_ignored)?
+        second = run_pool(oven, settled, 1, memory, settled_ignored, trace=trace)?
         for index in second.started:
             logs.append(settled[index].log.0)
         succeeded = succeeded and len(second.failed) == 0
@@ -816,11 +816,11 @@ def run_pool(
         if let Some(residents) = quiet:
             if len(active) > 0 and len(settled.running) == 0:
                 if not keep_residents:
-                    if let Some(selected) = trace:
-                        retirement = selected.begin("resident-retirement")?
-                        selected.finish_result(retirement, residents.retire())?
-                    else:
-                        residents.retire()?
+                    match trace:
+                        Some(selected) =>
+                            retirement = selected.begin("resident-retirement")?
+                            selected.finish_result(retirement, residents.retire())?
+                        None => residents.retire()?
                 keep_residents = false
 
         ready = [index for index in waiting if builds.ready(planned[index], index)]
