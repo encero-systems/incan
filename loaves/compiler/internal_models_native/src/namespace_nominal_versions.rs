@@ -3,9 +3,7 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use internal_models_bindings::Description;
-
-use crate::namespace_rows::{NamespaceAtom, decode_prepared_checked_projection, encode_checked_projection};
+use crate::namespace_rows::{NamespaceAtom, decode_prepared_checked_projection, encode_prepared_checked_projection};
 use crate::plan_wire_rows::PreparedWireReader;
 
 #[path = "namespace_nominal_schema.rs"]
@@ -105,12 +103,7 @@ impl NominalFrameProfile {
     }
 
     /// Reuse one prepared declaration dictionary per physical profile.
-    fn schema(
-        self,
-    ) -> (
-        &'static [Description],
-        &'static LazyLock<Result<PreparedWireReader, String>>,
-    ) {
+    fn schema(self) -> &'static LazyLock<Result<PreparedWireReader, String>> {
         let positioned = match self {
             Self::Historical(_) => None,
             Self::Positioned { directory, .. } => Some(directory),
@@ -167,14 +160,12 @@ macro_rules! nominal_profiles {
             }
 
             /// Reuse the selected profile's prepared dictionary for the lifetime of the process.
-            fn schema(self, positioned: Option<PositionedOperationDirectory>) -> (&'static [Description], &'static LazyLock<Result<PreparedWireReader, String>>) {
+            fn schema(self, positioned: Option<PositionedOperationDirectory>) -> &'static LazyLock<Result<PreparedWireReader, String>> {
                 macro_rules! prepared_schema {
                     ($profile:expr, $description:expr) => {{
-                        static DESCRIPTIONS: LazyLock<Vec<Description>> =
-                            LazyLock::new(|| descriptions($profile));
                         static READER: LazyLock<Result<PreparedWireReader, String>> =
-                            LazyLock::new(|| PreparedWireReader::create(ROOT, &DESCRIPTIONS, $description));
-                        (&DESCRIPTIONS, &READER)
+                            LazyLock::new(|| PreparedWireReader::create(ROOT, &descriptions($profile), $description));
+                        &READER
                     }};
                 }
                 macro_rules! schema_modes {
@@ -805,8 +796,8 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, profile: NominalFramePr
             &positioned
         }
     };
-    let (descriptions, _) = profile.schema();
-    let row = encode_checked_projection(ROOT, descriptions, value)?;
+    let reader = profile.schema().as_ref().map_err(Clone::clone)?;
+    let row = encode_prepared_checked_projection(reader, value)?;
     if prefix.is_empty() {
         return Ok(row);
     }
@@ -819,11 +810,8 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, profile: NominalFramePr
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameProfile), String> {
     let (profile, row) = select_nominal_frame(encoded).ok_or("unsupported namespace nominal frame version")?;
-    let (_, reader) = profile.schema();
-    Ok((
-        decode_prepared_checked_projection(reader.as_ref().map_err(Clone::clone)?, row)?,
-        profile,
-    ))
+    let reader = profile.schema().as_ref().map_err(Clone::clone)?;
+    Ok((decode_prepared_checked_projection(reader, row)?, profile))
 }
 
 /// Fence the unprefixed assembly row from all tagged profiles before opening any fields.
@@ -859,10 +847,17 @@ fn select_nominal_frame(encoded: &[u8]) -> Option<(NominalFrameProfile, &[u8])> 
 #[cfg(test)]
 mod tests {
     use super::{
-        NominalFrameProfile, NominalFrameVersion, POSITIONED_TAG, PositionedOperationDirectory,
-        decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+        NominalFrameProfile, NominalFrameVersion, POSITIONED_TAG, PositionedOperationDirectory, ROOT,
+        decode_nominal_frame_atoms, descriptions, encode_nominal_frame_atoms, select_nominal_frame,
     };
-    use crate::namespace_rows::{NamespaceAtom, NamespaceField};
+    use crate::namespace_rows::{NamespaceAtom, NamespaceField, encode_checked_projection};
+
+    /// A shared dictionary must produce the exact legacy writer's bytes for the same profile.
+    fn verify_writer_bytes(value: &NamespaceAtom, bytes: &[u8], profile: NominalFrameProfile) -> Result<(), String> {
+        let (_, row) = select_nominal_frame(bytes).ok_or("test profile lost its prefix")?;
+        assert_eq!(row, encode_checked_projection(ROOT, &descriptions(profile), value)?);
+        Ok(())
+    }
 
     /// Round-trip a checked row through every retained discriminator and reject an unknown one.
     #[test]
@@ -874,6 +869,7 @@ mod tests {
         for &version in NominalFrameVersion::RETAINED {
             let profile = NominalFrameProfile::Historical(version);
             let bytes = encode_nominal_frame_atoms(&empty, profile)?;
+            verify_writer_bytes(&empty, &bytes, profile)?;
             let (decoded, found) = decode_nominal_frame_atoms(&bytes)?;
             assert!(found == profile);
             assert_eq!(decoded, empty);
@@ -888,6 +884,7 @@ mod tests {
                         directory,
                     };
                     let mut bytes = encode_nominal_frame_atoms(&empty, profile)?;
+                    verify_writer_bytes(&empty, &bytes, profile)?;
                     let (decoded, found) = decode_nominal_frame_atoms(&bytes)?;
                     assert!(found == profile);
                     assert_eq!(decoded, empty);
