@@ -285,7 +285,9 @@ fn source_call_binding<'a>(
     let Callee::Function(CallableTarget::Named(target)) = callee else {
         return None;
     };
-    if !crate::nominal_frames::positioned_source_arguments(target, args) {
+    if !crate::nominal_frames::positioned_source_arguments(target, args)
+        && !crate::nominal_frames::positioned_generic_arguments(target, args)
+    {
         return None;
     }
     target.binding.slot_arguments()

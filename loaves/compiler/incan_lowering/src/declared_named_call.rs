@@ -132,7 +132,7 @@ fn closed_operands(
     let valid = if native {
         crate::nominal_frames::fixed_written_arguments(target, arguments)
     } else {
-        crate::nominal_frames::positioned_source_arguments(target, arguments)
+        crate::nominal_frames::positioned_free_arguments(target, arguments)
     };
     let defaults = match &target.binding {
         ArgumentBinding::Resolved { defaulted_slots, .. }

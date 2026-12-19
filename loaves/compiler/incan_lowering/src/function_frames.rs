@@ -680,7 +680,7 @@ fn lower_frame_body(
         text_loops,
         native_effects: _,
         rust_items: _,
-        required_callables: _,
+        required_callables,
         helpers,
         operation_table: _,
         mut operation_helpers,
@@ -702,6 +702,23 @@ fn lower_frame_body(
         text_loops,
     };
     let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, start)?;
+    for application in required_callables
+        .into_iter()
+        .filter(|request| request.invocation_issued)
+    {
+        let callee = module
+            .bodies
+            .get(application.position)
+            .ok_or("prepared instance lost its checked callable")?;
+        crate::type_parameters::request_instance_with_defaults(
+            &mut builder.instances,
+            callee,
+            application.arguments,
+            application.owned_callable_slots,
+            false,
+            application.callable_defaults,
+        );
+    }
     if !helpers.is_empty() {
         crate::operation_recipes::lend_eager_helpers(&operations, helpers, &mut operation_helpers)?;
     }

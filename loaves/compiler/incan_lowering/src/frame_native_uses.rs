@@ -684,6 +684,7 @@ impl FrameSelection<'_> {
         };
         let address = if input.facts().uses_positioned_rust_abi()
             || input.facts().uses_positioned_source_abi()
+            || self.body.type_parameters.is_empty() && input.facts().uses_positioned_generic_abi()
             || crate::frame_source_operands::is_declared_value_call(self.body, input.facts())
         {
             dependencies.operations.fact_address(
@@ -1206,6 +1207,7 @@ impl FrameSelection<'_> {
                             arguments: Vec::new(),
                             owned_callable_slots: Vec::new(),
                             callable_defaults: Vec::new(),
+                            invocation_issued: false,
                         });
                 }
                 dependencies

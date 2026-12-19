@@ -70,12 +70,21 @@ pub struct CheckedFutureSite {
 impl NativeCallFacts {
     /// Identify an ordinary synchronous source-call candidate before considering its selected declaration.
     pub fn uses_positioned_source_abi(&self) -> bool {
+        self.uses_positioned_free_call() && self.arguments.is_empty()
+    }
+
+    /// Identify the checked binding of a fully supplied free function applied to concrete scalar types.
+    pub fn uses_positioned_generic_abi(&self) -> bool {
+        self.uses_positioned_free_call() && self.defaults.is_empty() && fixed_scalar_arguments(&self.arguments)
+    }
+
+    /// Keep direct source invocations distinct from receivers, trait dispatch and deferred execution.
+    fn uses_positioned_free_call(&self) -> bool {
         self.target.kind == SemanticSourceTargetKind::Function
             && matches!(
                 self.target.origin,
                 SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
             )
-            && self.arguments.is_empty()
             && self.receiver.is_none()
             && self.trait_arguments.is_none()
             && self.future_site.is_none()
@@ -435,6 +444,15 @@ impl NativeCallFacts {
                 .iter()
                 .any(|operand| operand.access != CheckedOperandAccess::Direct)
     }
+}
+
+/// Whether every generic argument is a closed scalar that does not alter callable storage.
+pub fn fixed_scalar_arguments(arguments: &[IncanType]) -> bool {
+    use incan_semantics_core::IncanPrimitiveType::{Bool, Float, Int};
+    !arguments.is_empty()
+        && arguments
+            .iter()
+            .all(|ty| matches!(ty, IncanType::Primitive(Bool | Float | Int)))
 }
 
 /// Recognize the published standard method role before the consumer authenticates its exact selected trait slot.

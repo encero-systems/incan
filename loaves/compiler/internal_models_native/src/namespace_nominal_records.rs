@@ -16,7 +16,8 @@ pub use closure_records::{
 mod native_call_records;
 pub use native_call_records::{
     CheckedFutureSite, CheckedOperandAccess, CheckedPayloadStep, NativeCallFacts, NativeOperandFacts,
-    is_carrier_predicate, is_frozen_length_method, is_stored_reconstruction, is_string_conversion_method,
+    fixed_scalar_arguments, is_carrier_predicate, is_frozen_length_method, is_stored_reconstruction,
+    is_string_conversion_method,
 };
 
 #[path = "namespace_sequence_records.rs"]

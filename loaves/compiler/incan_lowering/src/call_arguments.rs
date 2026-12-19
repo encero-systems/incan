@@ -225,7 +225,7 @@ pub(crate) fn declare_call_parameter_type(
     stored_parameter_type_for_frame(body, parameter, ty, frame.is_generator(&program.recorded)?)
 }
 
-/// Settle a generic parameter from its checked binders and result without opening or copying the callee's body.
+/// Settle a generic parameter's checked spelling and native storage without opening the callee's body.
 pub(crate) fn declare_instantiated_parameter_type(
     program: &ProgramContext,
     body: &Body,
@@ -235,10 +235,11 @@ pub(crate) fn declare_instantiated_parameter_type(
     unions: &[IncanType],
     intrinsics: &[EnumDeclaration],
     file: &str,
-) -> Result<PlanType, String> {
+) -> Result<(PlanType, CallableParam), String> {
     let parameter = crate::type_parameters::instantiate_declaration_parameter(body, parameter, arguments)?;
     let ty = declared_parameter_representation(program, body, &parameter, unions, intrinsics, file)?;
-    stored_parameter_at_result(body, &parameter, ty, result, program.recorded.is_generator(body)?)
+    let stored = stored_parameter_at_result(body, &parameter, ty, result, program.recorded.is_generator(body)?)?;
+    Ok((stored, parameter))
 }
 
 /// Resolve the parameter's checked type and the representation retained for its original local.

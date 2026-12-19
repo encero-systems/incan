@@ -573,42 +573,18 @@ pub(crate) fn declare_source_operands(
         return Ok(false);
     }
     if !callee.type_parameters.is_empty() {
-        let bound =
-            default_bindings.map_or_else(|| crate::frame_call_types::close_arguments(frame, &call.arguments), Ok)?;
-        crate::frame_generic_arguments::declare_bound_operands(
+        crate::frame_generic_arguments::declare_source_application(
             frame,
-            callee,
-            call.ordinary_operands(),
-            &bound,
+            call,
+            (position, callee),
             intrinsics,
             span,
-            externals,
-            effects,
-            |input, expected, access| {
-                callable_storage.retain_bound_parameter(call.start, input, expected, access, span)
-            },
+            (externals, effects),
+            callable_storage,
+            instances,
+            (facts, forwarded, default_bindings),
+            operation,
         )?;
-        if (call.target.kind == SemanticSourceTargetKind::Function || associated)
-            && callee.type_parameters.len() == bound.len()
-            && crate::nominal_frames::closed_arguments(&bound)
-        {
-            let owned_callable_slots = crate::generic_callables::declared_owned_callable_slots(
-                frame,
-                callee,
-                &bound,
-                call.ordinary_operands(),
-                intrinsics,
-                None,
-            )?;
-            let callable_defaults =
-                crate::generic_callable_defaults::declared_defaults(frame, call, callee, facts, forwarded)?;
-            instances.push(CheckedCallableRequest {
-                position,
-                arguments: bound,
-                owned_callable_slots,
-                callable_defaults,
-            });
-        }
     } else if call.arguments.is_empty() {
         let positioned = if let Some(operation) = operation
             && call.uses_positioned_source_abi()

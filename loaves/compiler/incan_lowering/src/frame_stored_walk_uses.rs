@@ -222,10 +222,14 @@ impl FrameSelection<'_> {
             span,
             &mut dependencies.externals,
             &mut dependencies.calls,
-            |input, expected, access| {
-                dependencies
-                    .stored_items
-                    .retain_bound_parameter(call.start, input, expected, access, span)
+            |input, expected, parameter| {
+                dependencies.stored_items.retain_bound_parameter(
+                    call.start,
+                    input,
+                    &expected,
+                    parameter.input_access,
+                    span,
+                )
             },
         )?;
         if !self.program.constructors.open_callees.contains_key(&identity) {
@@ -234,6 +238,7 @@ impl FrameSelection<'_> {
                 arguments,
                 owned_callable_slots: Vec::new(),
                 callable_defaults: Vec::new(),
+                invocation_issued: false,
             });
         }
         Ok(true)
@@ -301,6 +306,7 @@ impl FrameSelection<'_> {
                         arguments: arguments.to_vec(),
                         owned_callable_slots: Vec::new(),
                         callable_defaults: Vec::new(),
+                        invocation_issued: false,
                     });
                 }
                 if arguments.is_empty() {
@@ -336,6 +342,7 @@ impl FrameSelection<'_> {
                             intrinsics,
                             self.file,
                         )
+                        .map(|(storage, _)| storage)
                     })
                     .collect();
             }

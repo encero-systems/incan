@@ -325,15 +325,20 @@ fn instantiate_frame(
         );
     }
     close_result_requirements(&mut result, names, &storage)?;
-    let mut name = body.name.clone();
+    result.name = instance_name(&body.name, arguments, owned_callable_slots);
+    Ok(result)
+}
+
+/// Spell an application exactly as its prepared callable owner names the concrete frame.
+pub(crate) fn instance_name(source: &str, arguments: &[IncanType], owned_callable_slots: &[i64]) -> String {
+    let mut name = source.to_owned();
     for argument in arguments {
         name.push_str(&type_component(argument));
     }
     for slot in owned_callable_slots {
         name.push_str(&format!("__owned_callable_{slot}"));
     }
-    result.name = name;
-    Ok(result)
+    name
 }
 
 /// Close one parameter with the same checked nominal and ownership inputs as full frame instantiation.

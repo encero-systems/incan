@@ -152,7 +152,7 @@ fn checked_bound_operands(
                 || !call.type_args.is_empty()
                 || !associated_owner_arguments(call).is_empty()
                 || call.direct_call_id.is_none();
-            if positioned_source_arguments(call, args) {
+            if positioned_source_arguments(call, args) || positioned_generic_arguments(call, args) {
                 return Some(crate::frame_native_operands::checked_positional_source_operands(
                     body,
                     &call.binding,
@@ -211,13 +211,30 @@ pub(crate) fn positioned_source_arguments(
     call: &incan_semantics_core::body_ir::NamedCallableTarget,
     args: &[ArgumentElement],
 ) -> bool {
+    call.type_args.is_empty() && positioned_free_arguments(call, args)
+}
+
+/// Identify the direct generic inputs whose concrete arguments already fix callable storage.
+pub(crate) fn positioned_generic_arguments(
+    call: &incan_semantics_core::body_ir::NamedCallableTarget,
+    args: &[ArgumentElement],
+) -> bool {
+    internal_models_native::namespace_nominal_records::fixed_scalar_arguments(&call.type_args)
+        && !crate::call_arguments::has_defaulted_slots(&call.binding)
+        && positioned_free_arguments(call, args)
+}
+
+/// Require a single checked argument for each supplied slot of an ordinary free function.
+pub(crate) fn positioned_free_arguments(
+    call: &incan_semantics_core::body_ir::NamedCallableTarget,
+    args: &[ArgumentElement],
+) -> bool {
     call.canonical.as_ref().is_some_and(|identity| {
         identity.kind == SemanticSourceTargetKind::Function
             && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
     }) && call.builtin.is_none()
         && call.receiver_type.is_none()
         && call.trait_arguments.is_none()
-        && call.type_args.is_empty()
         && call
             .binding
             .slot_arguments()

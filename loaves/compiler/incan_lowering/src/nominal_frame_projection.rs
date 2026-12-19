@@ -388,6 +388,7 @@ impl DemandProjection {
         if (!call.defaults.is_empty()
             || call.uses_positioned_rust_abi()
             || call.uses_positioned_source_abi()
+            || body.type_parameters.is_empty() && call.uses_positioned_generic_abi()
             || crate::frame_source_operands::is_declared_value_call(body, &call))
             && let Some(site) = site
         {

@@ -232,6 +232,31 @@ fn lower_type_parameter_call(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if let Some(cursor) = &builder.operation_cursor
+        && builder.type_parameters.is_empty()
+        && body.params.len() == arguments.len()
+        && body.type_parameters.len() == target.type_args.len()
+        && crate::nominal_frames::positioned_generic_arguments(target, arguments)
+    {
+        use internal_models_native::namespace_operation_sites::OperationInput;
+
+        if let Some(claim) = cursor.claim(OperationInput::Callee) {
+            validate_local_call_target(builder, target, body)?;
+            return crate::calls::declared_call::lower_source(
+                module,
+                builder,
+                &claim,
+                body.into(),
+                target,
+                arguments,
+                destination,
+                span,
+            );
+        }
+        if crate::frame_generic_arguments::supports_fixed_invocation(module, &builder.program, body)? {
+            builder.require_operation(OperationInput::Callee)?;
+        }
+    }
     static_receiver_owner(builder, module, target)?;
     let mut closed = indexed_associated_type_arguments(builder.constructors(), target.receiver_type.as_ref(), &[])?;
     closed.extend(close_type_arguments(builder, &target.type_args)?);
@@ -423,27 +448,7 @@ fn lower_local_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let body = frame.signature;
-    match &target.direct_call_id {
-        // Publication removes source-local call ids even within one package fragment. Its exact validated canonical
-        // target selected this unique body; source modules still require their local span proof.
-        None => match &body.canonical {
-            Some(identity) => match &identity.origin {
-                SymbolOrigin::Module(_) => {
-                    if canonical_module_identity(identity).as_deref() == Some(builder.module_identity.as_str()) {
-                        return Err("unsupported Body IR local NamedCallableTarget without direct identity".into());
-                    }
-                }
-                SymbolOrigin::Package { .. } => {}
-                _ => return Err("unsupported Body IR unproven NamedCallableTarget".into()),
-            },
-            None => return Err("unsupported Body IR unproven NamedCallableTarget".into()),
-        },
-        Some(call_id) => {
-            if *call_id != body.direct_call_id {
-                return Err("Body IR call identity disagrees with target body".into());
-            }
-        }
-    }
+    validate_local_call_target(builder, target, body)?;
     if builder.operation_cursor.is_some()
         && !body.is_async
         && !frame.is_generator(&builder.program.recorded)?
@@ -472,6 +477,32 @@ fn lower_local_call(
     }
     let callee = CalleeKind::Planned(function_name(module, body));
     emit_selected_body_call(module, builder, frame, callee, operands, destination, span)
+}
+
+/// Verify that the checked source identity selected this exact local or published declaration.
+fn validate_local_call_target(builder: &Builder, target: &NamedCallableTarget, body: &Body) -> Result<(), String> {
+    match &target.direct_call_id {
+        // Publication removes source-local call ids even within one package fragment. Its exact validated canonical
+        // target selected this unique body; source modules still require their local span proof.
+        None => match &body.canonical {
+            Some(identity) => match &identity.origin {
+                SymbolOrigin::Module(_) => {
+                    if canonical_module_identity(identity).as_deref() == Some(builder.module_identity.as_str()) {
+                        return Err("unsupported Body IR local NamedCallableTarget without direct identity".into());
+                    }
+                }
+                SymbolOrigin::Package { .. } => {}
+                _ => return Err("unsupported Body IR unproven NamedCallableTarget".into()),
+            },
+            None => return Err("unsupported Body IR unproven NamedCallableTarget".into()),
+        },
+        Some(call_id) => {
+            if *call_id != body.direct_call_id {
+                return Err("Body IR call identity disagrees with target body".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Preserve the selected body's result carrier and unwind cleanup for direct and guarded static calls.

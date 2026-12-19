@@ -45,6 +45,9 @@ pub(crate) struct CheckedCallableRequest {
     pub(crate) owned_callable_slots: Vec<i64>,
     /// Checked default-supplier authority, including witnesses for slots that currently omit no arguments.
     pub(crate) callable_defaults: Vec<crate::generic_callable_defaults::GenericCallableDefault>,
+    /// Eager lowering inherits this already selected application when it has no separate scheduler.
+    #[serde(skip)]
+    pub(crate) invocation_issued: bool,
 }
 
 /// A generic method receiving a checked callable temporary needs the carrier fixed by its lifted declaration.
@@ -96,6 +99,7 @@ pub(crate) fn selected_method_request(
         arguments,
         owned_callable_slots,
         callable_defaults: Vec::new(),
+        invocation_issued: false,
     }))
 }
 
