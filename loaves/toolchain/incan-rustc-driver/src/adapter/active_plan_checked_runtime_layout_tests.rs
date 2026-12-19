@@ -94,8 +94,9 @@ fn verify_collection_recipe_claims(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let source_enums = tables.source_enums;
     let mut recipe_bytes = Vec::new();
-    frames.write_native_receipt(&mut recipe_bytes)?;
-    let transferred = PreparedOrdinaryFrames::read_native_receipt(&recipe_bytes, layouts, None)?;
+    frames.write_native_receipt(&mut recipe_bytes, &tables.externals)?;
+    let extent = incan_lowering::NativeRecipeExtent::read(recipe_bytes.as_slice())?;
+    let transferred = PreparedOrdinaryFrames::read_native_receipt(extent, layouts, None, &tables.externals)?;
     let transferred = CheckedBodyProvider::new(transferred, source_enums);
     let native = CheckedNativeInputs::prepare(frames, tables, span)?
         .ok_or("checked collection library has no native declarations")?;

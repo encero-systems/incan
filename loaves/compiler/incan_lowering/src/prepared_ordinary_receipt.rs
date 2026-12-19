@@ -5,7 +5,9 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{OrdinaryRecipe, PreparedOrdinaryFrames};
+use incan_mir_plan_native::ExternalFunction;
+
+use super::{NativeRecipeExtent, OrdinaryRecipe, PreparedOrdinaryFrames};
 use crate::RecordedLayouts;
 use crate::function_frames::FrameDeclaration;
 
@@ -34,7 +36,7 @@ impl PreparedOrdinaryFrames {
     }
 
     /// Encode checked byte positions and recipes without lowering or reading any selected executable.
-    pub fn write_native_receipt(&self, writer: impl Write) -> Result<(), String> {
+    pub fn write_native_receipt(&self, mut writer: impl Write, externals: &[ExternalFunction]) -> Result<(), String> {
         if !self.lifted.is_unopened() || self.pending.iter().any(|slot| slot.declaration.is_none()) {
             return Err("cannot transfer checked recipes after executable demand".into());
         }
@@ -44,6 +46,7 @@ impl PreparedOrdinaryFrames {
                 lines.entry(slot.source).or_insert(frame.source_lines());
             }
         }
+        self.write_operation_roots(&mut writer, externals)?;
         postcard::to_io(&(&lines, self), writer)
             .map(|_| ())
             .map_err(|why| why.to_string())
@@ -51,12 +54,17 @@ impl PreparedOrdinaryFrames {
 
     /// Attach the exact authorized sources to the prepared recipes, keeping all positioning from the producer.
     pub fn read_native_receipt(
-        encoded: &[u8],
+        encoded: NativeRecipeExtent,
         recorded: Arc<RecordedLayouts>,
         products: Option<(&Path, &Path)>,
+        externals: &[ExternalFunction],
     ) -> Result<Self, String> {
-        let (lines, mut frames): (BTreeMap<usize, SourceLines>, Self) =
-            postcard::from_bytes(encoded).map_err(|why| why.to_string())?;
+        let ((lines, mut frames), trailing): ((BTreeMap<usize, SourceLines>, Self), _) =
+            postcard::take_from_bytes(&encoded.control).map_err(|why| why.to_string())?;
+        if !trailing.is_empty() {
+            return Err("trailing bytes in checked recipe control segment".into());
+        }
+        encoded.attach(&mut frames.pending, externals)?;
         frames.program.recorded = recorded;
         match (&mut frames.products, products) {
             (Some(selected), Some((directory, report))) => selected.rebind(directory, report)?,
@@ -82,7 +90,7 @@ impl PreparedOrdinaryFrames {
 
 impl OrdinaryRecipe {
     /// A source frame needs its line index. Compiler-issued wrappers already hold their spans.
-    fn recipe_frame(&self) -> Option<&FrameDeclaration> {
+    pub(super) fn recipe_frame(&self) -> Option<&FrameDeclaration> {
         match self {
             Self::Checked(_, Ok(frame)) => Some(frame),
             Self::Instance(instance) => Some(&instance.declaration),

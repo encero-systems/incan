@@ -14,6 +14,9 @@ use super::schema_operation_recipe::ROOT;
 use super::wire_operation_recipe::RecipePlacement;
 use super::wire_schema::OPERATION_RECIPE_SCHEMA;
 
+/// Largest operation root admitted by the same budget as other typed native Plan roots.
+pub const MAX_OPERATION_RECIPE_BYTES: u32 = crate::wire::MAX_RECORD_BYTES as u32;
+
 /// Encode one bounded root of frame tables in pending order, using the declarations' pre-fold placement.
 pub fn encode_operation_recipe_root(
     frames: &[BorrowedOperationFrame<'_>],

@@ -71,6 +71,10 @@ mod demand;
 #[path = "prepared_ordinary_receipt.rs"]
 mod receipt;
 
+#[path = "prepared_operation_extent.rs"]
+mod operation_extent;
+pub use operation_extent::NativeRecipeExtent;
+
 /// A checked frame's declaration inputs, lent without granting executable reads.
 pub struct OrdinaryFrameSignature<'a> {
     /// Symbol of the evaluator or generator producer.

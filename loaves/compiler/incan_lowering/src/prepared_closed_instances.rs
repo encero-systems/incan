@@ -504,6 +504,11 @@ impl PreparedOrdinaryFrames {
 }
 
 impl ClosedInstanceFrame {
+    /// Identify the selected template position paired with this exact pending closed instance.
+    pub(super) fn operation_origin(&self) -> incan_mir_plan_native::operation_recipe::OperationFrameOrigin {
+        incan_mir_plan_native::operation_recipe::OperationFrameOrigin::ClosedInstance(self.template)
+    }
+
     /// Bind one instance to the template's executable and the exact arguments that close its declared storage.
     pub(super) fn input(&self, prepared: &PreparedOrdinaryFrames, source: usize) -> Result<Option<String>, String> {
         let template = self.role.body(&prepared.context, self.template)?;

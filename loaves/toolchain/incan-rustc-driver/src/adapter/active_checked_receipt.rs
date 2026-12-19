@@ -2,14 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use incan_lowering::{PreparedOrdinaryFrames, RecordedLayouts};
+use incan_lowering::{NativeRecipeExtent, PreparedOrdinaryFrames, RecordedLayouts};
 use incan_mir_plan_native::Plan;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::{CheckedBodyProvider, CheckedNativeCompilation, CheckedNativeRoster};
 use crate::native_declarations::{CallableHeader, DeclarationIndexes};
@@ -66,7 +65,7 @@ impl CheckedNativeCompilation {
         let pending = bodies.pending.lock().map_err(|why| why.to_string())?;
         let recipes = Extent::write(&directory.join(RECIPES), |writer| {
             pending
-                .write_native_receipt(writer)
+                .write_native_receipt(writer, &self.roster().declarations.externals)
                 .map_err(|why| format!("encode checked native recipes: {why}"))?;
             Ok(())
         })?;
@@ -85,12 +84,12 @@ impl CheckedNativeReceipt {
     ) -> Result<CheckedNativeCompilation, Box<dyn std::error::Error>> {
         let roster: RosterReceipt = postcard::from_bytes(&self.roster.open(&directory.join(ROSTER))?)
             .map_err(|why| format!("decode checked native roster: {why}"))?;
-        let frames = PreparedOrdinaryFrames::read_native_receipt(
-            &self.recipes.open(&directory.join(RECIPES))?,
-            recorded,
-            products,
-        )
-        .map_err(|why| format!("decode checked native recipes: {why}"))?;
+        let recipes = self.recipes.open_with(&directory.join(RECIPES), |reader| {
+            NativeRecipeExtent::read(reader).map_err(Into::into)
+        })?;
+        let frames =
+            PreparedOrdinaryFrames::read_native_receipt(recipes, recorded, products, &roster.declarations.externals)
+                .map_err(|why| format!("decode checked native recipes: {why}"))?;
         if !roster.declarations.functions.is_empty()
             || !frames
                 .owners()
@@ -127,6 +126,19 @@ impl Extent {
 
     /// Admit only bytes named by the packet and bound the read to the issued extent length.
     fn open(&self, path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        self.open_with(path, |reader| {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    /// Read each extent once, admitting owned section buffers only after the promised byte identity matches.
+    fn open_with<T>(
+        &self,
+        path: &Path,
+        read: impl FnOnce(&mut dyn Read) -> Result<T, Box<dyn std::error::Error>>,
+    ) -> Result<T, Box<dyn std::error::Error>> {
         let file = File::open(path)?;
         let meta = file.metadata()?;
         let size = u64::try_from(self.size)?;
@@ -136,11 +148,32 @@ impl Extent {
         let bound = size
             .checked_add(1)
             .ok_or("checked native extent exceeds its wire address")?;
-        let mut bytes = Vec::new();
-        file.take(bound).read_to_end(&mut bytes)?;
-        if bytes.len() != self.size || <[u8; 32]>::from(Sha256::digest(&bytes)) != self.digest {
+        let mut reader = ExtentReader {
+            input: file.take(bound),
+            proof: PlanDigest::new(io::sink()),
+        };
+        let result = read(&mut reader);
+        if result.is_err() {
+            io::copy(&mut reader, &mut io::sink())?;
+        }
+        if reader.proof.finish() != (self.size, self.digest) {
             return Err("checked native extent differs from its issued bytes".into());
         }
-        Ok(bytes)
+        result
+    }
+}
+
+/// Fingerprint exactly the owned bytes read by the native receipt or its framing reader.
+struct ExtentReader<R> {
+    input: R,
+    proof: PlanDigest<io::Sink>,
+}
+
+impl<R: Read> Read for ExtentReader<R> {
+    /// Update the extent's byte count and hash without keeping a second copy of the input.
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let count = self.input.read(output)?;
+        self.proof.write_all(&output[..count])?;
+        Ok(count)
     }
 }
