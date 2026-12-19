@@ -14,13 +14,18 @@ pub(crate) enum OperationPosition {
     Unissued,
 }
 
-/// Sparse sorted child and operation intervals into the frame's immutable recipe table.
+/// Cursor for an issued frame. An empty table needs no executable index or retained payload.
 pub(crate) struct OperationCursor {
+    directory: Option<Directory>,
+    current: OperationPosition,
+}
+
+/// Sparse sorted child and operation intervals into the frame's immutable recipe table.
+struct Directory {
     table: Arc<FrameOperationTable>,
     children: Vec<usize>,
     operations: Vec<usize>,
     intervals: Vec<Intervals>,
-    current: OperationPosition,
 }
 
 /// Local lookup ranges under one shared lexical prefix.
@@ -39,6 +44,42 @@ pub(crate) struct OperationClaim {
 impl OperationCursor {
     /// Index the admitted table once, preserving its original declaration order.
     pub(crate) fn new(table: FrameOperationTable) -> Result<Self, String> {
+        let directory = if table.operations.is_empty() {
+            None
+        } else {
+            Some(Directory::index(table)?)
+        };
+        Ok(Self {
+            directory,
+            current: OperationPosition::Root,
+        })
+    }
+
+    /// Enter one original checked component, preserving the enclosing site for the caller to restore.
+    pub(crate) fn enter(&mut self, component: LexicalComponent) -> OperationPosition {
+        let previous = self.current;
+        self.current = self
+            .directory
+            .as_ref()
+            .and_then(|directory| directory.child(previous, component))
+            .map_or(OperationPosition::Unissued, OperationPosition::Site);
+        previous
+    }
+
+    /// Restore the enclosing position after an emitted operation, including on refusal.
+    pub(crate) fn leave(&mut self, previous: OperationPosition) {
+        self.current = previous;
+    }
+
+    /// Lend the one recipe selected by this checked input at the active lexical position.
+    pub(crate) fn claim(&self, input: OperationInput) -> Option<OperationClaim> {
+        self.directory.as_ref()?.claim(self.current, input)
+    }
+}
+
+impl Directory {
+    /// Index the admitted table once, preserving its original declaration order.
+    fn index(table: FrameOperationTable) -> Result<Self, String> {
         let mut children = (0..table.sites.len()).collect::<Vec<_>>();
         children.sort_unstable_by_key(|&position| table.sites[position]);
         let mut operations = (0..table.operations.len()).collect::<Vec<_>>();
@@ -70,34 +111,22 @@ impl OperationCursor {
             children,
             operations,
             intervals,
-            current: OperationPosition::Root,
         })
     }
 
-    /// Enter one original checked component, preserving the enclosing site for the caller to restore.
-    pub(crate) fn enter(&mut self, component: LexicalComponent) -> OperationPosition {
-        let previous = self.current;
-        self.current = self
-            .interval()
-            .and_then(|interval| {
-                let children = &self.children[interval.children.clone()];
-                children
-                    .binary_search_by_key(&component, |&position| self.table.sites[position].component)
-                    .ok()
-                    .map(|found| OperationPosition::Site(SiteOrdinal(children[found])))
-            })
-            .unwrap_or(OperationPosition::Unissued);
-        previous
+    /// Resolve a checked child by its parent-local original position.
+    fn child(&self, parent: OperationPosition, component: LexicalComponent) -> Option<SiteOrdinal> {
+        let interval = self.interval(parent)?;
+        let children = &self.children[interval.children.clone()];
+        let found = children
+            .binary_search_by_key(&component, |&position| self.table.sites[position].component)
+            .ok()?;
+        Some(SiteOrdinal(children[found]))
     }
 
-    /// Restore the enclosing position after an emitted operation, including on refusal.
-    pub(crate) fn leave(&mut self, previous: OperationPosition) {
-        self.current = previous;
-    }
-
-    /// Lend the one recipe selected by this checked input at the active lexical position.
-    pub(crate) fn claim(&self, input: OperationInput) -> Option<OperationClaim> {
-        let interval = self.interval()?;
+    /// Lend one recipe at its admitted address without copying the operation or effect tables.
+    fn claim(&self, parent: OperationPosition, input: OperationInput) -> Option<OperationClaim> {
+        let interval = self.interval(parent)?;
         let operations = &self.operations[interval.operations.clone()];
         let found = operations
             .binary_search_by_key(&input, |&position| self.table.operations[position].address.input)
@@ -109,8 +138,8 @@ impl OperationCursor {
     }
 
     /// Locate the indexed intervals for the exact reached prefix.
-    fn interval(&self) -> Option<&Intervals> {
-        match self.current {
+    fn interval(&self, position: OperationPosition) -> Option<&Intervals> {
+        match position {
             OperationPosition::Root => self.intervals.first(),
             OperationPosition::Site(site) => self.intervals.get(site.0 + 1),
             OperationPosition::Unissued => None,
