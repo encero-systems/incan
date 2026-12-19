@@ -26,7 +26,6 @@ pub(super) fn expects_recipe(
     callable.canonical.kind == SemanticSourceTargetKind::RustItem
         && matches!(callable.canonical.origin, SymbolOrigin::RustCrate(_))
         && callable.type_parameters.is_empty()
-        && callable.native_callable_parameters.is_empty()
         && callable.declaration_frame().is_none()
         && !crate::nominal_frames::future_result_type(&callable.return_type)
         && callable.parameters.len() == arguments.len()

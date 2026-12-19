@@ -8,7 +8,7 @@ use incan_semantics_core::body_ir::NativeCallableParameter;
 use internal_models_native::namespace_nominal_records::{
     FrameDemandFacts, FrameFieldRead, FrameMemberRead, FrameMemberReceiver, NativeCallFacts,
 };
-use internal_models_native::namespace_operation_sites::SiteOrdinal;
+use internal_models_native::namespace_operation_sites::{OperationAddress, SiteOrdinal};
 
 use super::{FrameDeclaration, FrameDependencies, FrameSelection};
 use crate::native_callables::{CheckedNativeCallbacks, declare_native_callbacks};
@@ -49,6 +49,7 @@ pub(super) struct DeferredNativeCall {
     target: DeferredNativeTarget,
     order: MethodOrder,
     default_parent: Option<SiteOrdinal>,
+    address: Option<OperationAddress>,
 }
 
 /// Native declarations resumed after the enclosing frame selects its concrete callable carriers.
@@ -64,7 +65,12 @@ pub(super) enum DeferredNativeTarget {
 
 impl FrameDependencies<'_> {
     /// Record the call's original dependency positions for single-pass publication in source order.
-    pub(super) fn defer_call(&mut self, input: NativeCallInput<'_>, target: DeferredNativeTarget) {
+    pub(super) fn defer_call(
+        &mut self,
+        input: NativeCallInput<'_>,
+        address: Option<OperationAddress>,
+        target: DeferredNativeTarget,
+    ) {
         let call = match input {
             NativeCallInput::Authored(facts) => DeferredCall::Authored(facts),
             NativeCallInput::Retained(position, _) => DeferredCall::Retained(position),
@@ -80,6 +86,7 @@ impl FrameDependencies<'_> {
                     helpers: self.guarded_helpers.len(),
                 },
                 default_parent: self.default_parent,
+                address,
             });
         }
     }
@@ -204,6 +211,7 @@ impl FrameSelection<'_> {
                     callbacks,
                 } => {
                     let signature = declare_native_callbacks(self, call, &callbacks, signature, checked, intrinsics)?;
+                    operations.external_call(deferred.address, call, &signature)?;
                     self.declare_external_operands(
                         call,
                         intrinsics,

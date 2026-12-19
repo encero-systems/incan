@@ -524,11 +524,18 @@ impl OperationClosure {
     /// Close ordinary Rust linkage and written-to-bound operands from the same metadata signature.
     pub(crate) fn external_call(
         &mut self,
-        address: OperationAddress,
+        address: Option<OperationAddress>,
         call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
         external: &incan_mir_plan_native::ExternalFunction,
     ) -> Result<(), String> {
         use incan_mir_plan_native::operation_recipe::CallOperation;
+        let Some(address) = address.filter(|_| {
+            call.uses_positioned_rust_abi()
+                && !matches!(external.return_type, incan_mir_plan_native::PlanType::Future(_))
+                && call.operands.len() == external.parameters.len()
+        }) else {
+            return Ok(());
+        };
         let arguments = call.operands.iter().enumerate().map(|(written, input)| {
             (
                 input.parameter,

@@ -15,8 +15,11 @@ use crate::native_declarations::{CallableDeclarations, DeclarationIndexes, Decla
 
 #[path = "active_plan_checked_collection_source.rs"]
 mod collection_source;
+#[path = "active_plan_checked_recipe_omissions.rs"]
+mod recipe_omissions;
 
 use collection_source::COLLECTION_SOURCE;
+use recipe_omissions::RecipeOmission;
 
 /// Select runtime carrier layouts and a compiled facade's forwarding ABI before opening checked bodies.
 #[test]
@@ -124,6 +127,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             RecipeOmission::GuardedNone,
             RecipeOmission::ValueCall,
             RecipeOmission::RustCall,
+            RecipeOmission::RustCallbackCall,
             RecipeOmission::SourceCall,
             RecipeOmission::GenericSourceCall,
             RecipeOmission::SourceDefaultCall,
@@ -225,128 +229,6 @@ fn retain_checked_frames(
     Ok((checked, tables, layouts))
 }
 
-/// A required missing-row check for the reached code in this fixture.
-enum RecipeOmission {
-    Race,
-    RaceArmFormat,
-    RaceArmScalar,
-    FormatText,
-    PrintScalar,
-    PrintText,
-    AssertMessage,
-    StringScalar,
-    DebugScalar,
-    DebugList,
-    DeferredDefault,
-    HashLength,
-    HashInsert,
-    VectorMembership,
-    VectorIndex,
-    SliceIndex,
-    HashMembership,
-    ClosureBinding,
-    ClosureScalar,
-    GuardedNone,
-    ValueCall,
-    RustCall,
-    SourceCall,
-    GenericSourceCall,
-    SourceDefaultCall,
-    GenericCallback,
-}
-
-impl RecipeOmission {
-    /// Name the exact fixture owner of the mutation.
-    fn owner_suffix(&self) -> &'static str {
-        match self {
-            Self::Race => "race_answer",
-            Self::RaceArmFormat | Self::RaceArmScalar => "_r0",
-            Self::FormatText => "format_diagnostic_fields",
-            Self::PrintScalar => "print_selected_scalar",
-            Self::PrintText => "print_selected_text",
-            Self::AssertMessage => "require_condition",
-            Self::StringScalar => "stringify_selected_scalar",
-            Self::DebugScalar => "debug_selected_scalar",
-            Self::DebugList => "debug_selected_list",
-            Self::DeferredDefault => "format_with_deferred_default",
-            Self::HashLength => "hash_length",
-            Self::HashInsert => "hash_update",
-            Self::VectorMembership => "local_vector_membership",
-            Self::VectorIndex => "copied_vector_index",
-            Self::SliceIndex => "borrowed_slice_index",
-            Self::HashMembership => "local_hash_membership",
-            Self::ClosureBinding => "formatted_evaluator",
-            Self::ClosureScalar => "",
-            Self::GuardedNone => "guarded_none_check",
-            Self::ValueCall => "invoke_bound_callable",
-            Self::RustCall => "call_declared_rust",
-            Self::SourceCall => "sum_nested",
-            Self::GenericSourceCall => "call_declared_generic",
-            Self::SourceDefaultCall => "format_with_omitted_input",
-            Self::GenericCallback => "invoke_layout_check",
-        }
-    }
-
-    /// Identify the operation that has to exist before the test can remove it.
-    fn selects(&self, route: &incan_mir_plan_native::operation_recipe::OperationRoute) -> bool {
-        use incan_mir_plan_native::operation_recipe::{
-            CallOperation, ComparisonInstruction, FormatOperation, GuardedComparisonBody, HashAction, OperationRoute,
-        };
-        if matches!(self, Self::GuardedNone) {
-            return matches!(route, OperationRoute::Compare(comparison)
-                if matches!(&comparison.instruction, ComparisonInstruction::Guarded(guarded)
-                    if matches!(guarded.body, GuardedComparisonBody::NoneTag)));
-        }
-        if matches!(self, Self::HashInsert) {
-            return matches!(route, OperationRoute::Collection(collection) if collection.hash_action == Some(HashAction::Insert));
-        }
-        matches!(
-            (self, route),
-            (Self::Race, OperationRoute::Race(_))
-                | (Self::RaceArmScalar, OperationRoute::Format(FormatOperation::Native(_)))
-                | (
-                    Self::PrintScalar
-                        | Self::PrintText
-                        | Self::AssertMessage
-                        | Self::StringScalar
-                        | Self::DebugScalar
-                        | Self::DebugList,
-                    OperationRoute::Format(FormatOperation::Native(_))
-                )
-                | (Self::HashLength, OperationRoute::Collection(_))
-                | (Self::VectorIndex | Self::SliceIndex, OperationRoute::Collection(_))
-                | (
-                    Self::VectorMembership | Self::HashMembership,
-                    OperationRoute::Membership(_)
-                )
-                | (Self::ValueCall, OperationRoute::Call(CallOperation::Dynamic { .. }))
-                | (
-                    Self::GenericCallback,
-                    OperationRoute::Call(CallOperation::Dynamic { .. })
-                )
-                | (
-                    Self::RustCall | Self::SourceCall | Self::GenericSourceCall | Self::SourceDefaultCall,
-                    OperationRoute::Call(CallOperation::Declared(_))
-                )
-                | (Self::ClosureBinding, OperationRoute::Closure(_))
-                | (Self::ClosureScalar, OperationRoute::Format(FormatOperation::Native(_)))
-                | (
-                    Self::FormatText | Self::DeferredDefault | Self::RaceArmFormat,
-                    OperationRoute::Format(FormatOperation::Text)
-                )
-        )
-    }
-
-    /// Resolve the fixture's lifted owner by its published helper identity.
-    fn matches_owner(&self, name: &str) -> bool {
-        match self {
-            Self::ClosureScalar => name.starts_with("__incan_closure_") && name.contains("formatted_evaluator_s"),
-            Self::GenericCallback => name.contains("invoke_layout_check_named_"),
-            _ => name.ends_with(self.owner_suffix()),
-        }
-    }
-}
-
 /// Demand every fixture frame from both placements against the roster built before any executable opened.
 fn verify_collection_recipe_claims(
     frames: PreparedOrdinaryFrames,
@@ -413,7 +295,7 @@ fn without_recipe(
     encoded: &[u8],
     externals: &[incan_mir_plan_native::ExternalFunction],
     owner: usize,
-    select: impl Fn(&incan_mir_plan_native::operation_recipe::OperationRoute) -> bool,
+    select: impl Fn(&incan_mir_plan_native::operation_recipe::OperationRecipe) -> bool,
 ) -> Result<Option<(Vec<u8>, String)>, String> {
     use incan_mir_plan_native::nominal::preserving_remap;
     use incan_mir_plan_native::operation_recipe::{
@@ -431,7 +313,7 @@ fn without_recipe(
         let (root, rest) = remaining.split_at_checked(length).ok_or("short recipe root")?;
         let mut frames = decode_operation_recipe_root(root.to_vec(), &mut preserving_remap(), externals)?;
         for frame in frames.iter_mut().filter(|frame| frame.selector.pending == owner) {
-            let Some(position) = frame.table.operations.iter().position(|op| select(&op.route)) else {
+            let Some(position) = frame.table.operations.iter().position(&select) else {
                 continue;
             };
             let operation = frame.table.operations.remove(position);
@@ -979,8 +861,8 @@ fn verify_collection_callback_adapters(
         .collect::<Vec<_>>();
     assert_eq!(
         helpers.len(),
-        15,
-        "expected seven checked evaluator and constructor pairs and one capture-free evaluator"
+        17,
+        "expected eight checked evaluator and constructor pairs and one capture-free evaluator"
     );
     for helper in helpers {
         assert!(

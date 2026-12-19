@@ -3,6 +3,8 @@
 /// A single Loaf exercises projected reads, copies, generic instances, and static guards together.
 pub(super) const COLLECTION_SOURCE: &str = concat!(
     "from rust::std::convert import identity\n\n",
+    "from rust::std::array import from_fn as fixed_callback_array\n",
+    "from rust::std::primitive import u128 as NativeU128\n\n",
     "@derive(Clone, PartialEq)\npub model Snapshot:\n    pub values: List[int]\n\n",
     "@derive(Clone)\npub model SnapshotOwner:\n    pub entries: Dict[int, bool]\n\n",
     "pub def copy_projected(owner: SnapshotOwner) -> Dict[int, bool]:\n    return owner.entries.clone()\n\n",
@@ -11,6 +13,7 @@ pub(super) const COLLECTION_SOURCE: &str = concat!(
     "pub def local_vector_membership(values: List[int], item: int) -> bool:\n    return values.contains(item)\n",
     "def fixed_recipe_identity[T](value: T) -> T:\n    return value\n",
     "pub def call_declared_generic(value: int) -> int:\n    return fixed_recipe_identity[int](value)\n",
+    "pub def apply_native_callback(value: u8) -> u128:\n    return NativeU128.from_be_bytes(fixed_callback_array((_index) => value))\n",
     "pub def copied_vector_index(index: int) -> int:\n    values = [5, 17]\n    return values[index]\n",
     "pub def borrowed_slice_index(values: List[int], index: int) -> int:\n    item = values[index]\n    return item\n",
     "pub def local_hash_membership(values: Set[int], item: int) -> bool:\n    return item not in values\n",

@@ -719,7 +719,7 @@ impl FrameSelection<'_> {
             && dependencies.deferred_calls.is_some()
             && crate::frame_method_arguments::uses_lifted_argument(self, call)
         {
-            dependencies.defer_call(input, DeferredNativeTarget::Method { receiver, span });
+            dependencies.defer_call(input, address, DeferredNativeTarget::Method { receiver, span });
             return Ok(());
         }
         let default_bindings = self.declare_ordinary_defaults(call, intrinsics, &span, native_owner, dependencies)?;
@@ -809,16 +809,13 @@ impl FrameSelection<'_> {
             return Ok(());
         };
         let declaration = if callbacks.is_empty() {
-            if let Some(address) = address
-                && call.uses_positioned_rust_abi()
-                && !matches!(declaration.return_type, PlanType::Future(_))
-                && call.operands.len() == declaration.parameters.len()
-            {
-                dependencies.operations.external_call(address, call, &declaration)?;
-            }
             declaration
         } else if dependencies.deferred_calls.is_some() {
-            dependencies.defer_call(input, DeferredNativeTarget::Metadata { declaration, callbacks });
+            dependencies.defer_call(
+                input,
+                address,
+                DeferredNativeTarget::Metadata { declaration, callbacks },
+            );
             return Ok(());
         } else {
             let facts = facts.ok_or("native evaluator callback has no checked declaration facts")?;
@@ -829,6 +826,7 @@ impl FrameSelection<'_> {
             };
             declare_native_callbacks(self, call, &callbacks, declaration, &checked, intrinsics)?
         };
+        dependencies.operations.external_call(address, call, &declaration)?;
         self.declare_external_operands(call, intrinsics, declaration, native_owner, dependencies)
     }
 
