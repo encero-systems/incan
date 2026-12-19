@@ -17,6 +17,7 @@ pub(super) const COLLECTION_SOURCE: &str = concat!(
     "pub def copied_vector_index(index: int) -> int:\n    values = [5, 17]\n    return values[index]\n",
     "pub def borrowed_slice_index(values: List[int], index: int) -> int:\n    item = values[index]\n    return item\n",
     "pub def local_hash_membership(values: Set[int], item: int) -> bool:\n    return item not in values\n",
+    "pub def hash_borrowed_key(values: Dict[str, int], key: Borrowed[str]) -> bool:\n    return key in values\n",
     "pub def reserve_snapshot_values(mut snapshot: Snapshot, count: int) -> None:\n",
     "    snapshot.values.reserve(count)\n    snapshot.values.reserve_exact(count)\n",
     "pub def reserve_nested_snapshot_values(mut snapshots: Dict[int, Snapshot], key: int, count: int) -> None:\n",

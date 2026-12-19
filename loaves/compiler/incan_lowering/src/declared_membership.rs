@@ -46,7 +46,8 @@ pub(crate) fn lower(
     let receiver;
     let argument;
     let reference;
-    if is_collection(&membership.receiver) {
+    let hashed = is_collection(&membership.receiver);
+    if hashed {
         receiver = shared_receiver_place(builder, arguments, 0, span)?;
         argument = argument_value(builder, arguments, 1, span)?;
         reference = borrow_collection(builder, &receiver, false, span)?;
@@ -62,7 +63,12 @@ pub(crate) fn lower(
         reference = member_view(builder, &claim, &receiver, container, membership.view.as_ref(), span)?;
     }
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
-    emit_instantiated_external(builder, declaration, vec![reference, argument], output.clone())?;
+    let operands = vec![reference, argument];
+    if hashed {
+        crate::collections::emit_collection_declaration(builder, declaration, operands, output.clone(), span)?;
+    } else {
+        emit_instantiated_external(builder, declaration, operands, output.clone())?;
+    }
     if negated {
         let value = read_place(output.clone(), false, span);
         builder.emit(assign(output, RvalueKind::Unary(UnaryOp::Not, value), span));

@@ -196,18 +196,15 @@ fn checked_collection_builtin(
             let [haystack, needle] = args else {
                 return None;
             };
-            let literal = matches!(
-                needle.as_one()?,
-                Operand::Constant(Constant::Str(_) | Constant::FrozenStr(_))
-            );
             let Operand::Place(read) = haystack.as_one()? else {
                 return None;
             };
-            (
-                read.place.local_id()?.index(),
-                CollectionCallKind::Contains(checked_collection_loan_fields(body, &read.place)?),
-                literal.then_some(1),
-            )
+            let fields = checked_collection_loan_fields(body, &read.place)?;
+            let kind = match crate::frame_native_operands::checked_body_operand(body, 0, needle.as_one()?) {
+                Some(needle) => CollectionCallKind::ContainsOperand { fields, needle },
+                None => CollectionCallKind::Contains(fields),
+            };
+            (read.place.local_id()?.index(), kind, None)
         }
         Callee::Helper(HelperOp::ListRepeat | HelperOp::RangeListFill) => {
             let [value, count] = args else { return None };

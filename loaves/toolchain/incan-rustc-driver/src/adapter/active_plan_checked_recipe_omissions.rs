@@ -19,6 +19,7 @@ pub(super) enum RecipeOmission {
     VectorIndex,
     SliceIndex,
     HashMembership,
+    BorrowedHashMembership,
     ClosureBinding,
     ClosureScalar,
     GuardedNone,
@@ -51,6 +52,7 @@ impl RecipeOmission {
             Self::VectorIndex => "copied_vector_index",
             Self::SliceIndex => "borrowed_slice_index",
             Self::HashMembership => "local_hash_membership",
+            Self::BorrowedHashMembership => "hash_borrowed_key",
             Self::ClosureBinding => "formatted_evaluator",
             Self::ClosureScalar => "",
             Self::GuardedNone => "guarded_none_check",
@@ -104,7 +106,7 @@ impl RecipeOmission {
                 | (Self::HashLength, OperationRoute::Collection(_))
                 | (Self::VectorIndex | Self::SliceIndex, OperationRoute::Collection(_))
                 | (
-                    Self::VectorMembership | Self::HashMembership,
+                    Self::VectorMembership | Self::HashMembership | Self::BorrowedHashMembership,
                     OperationRoute::Membership(_)
                 )
                 | (Self::ValueCall, OperationRoute::Call(CallOperation::Dynamic { .. }))

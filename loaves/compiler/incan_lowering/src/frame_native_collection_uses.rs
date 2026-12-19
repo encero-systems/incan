@@ -65,7 +65,7 @@ impl FrameSelection<'_> {
                     );
                 }
             }
-            CollectionCallKind::Contains(fields) => {
+            CollectionCallKind::Contains(fields) | CollectionCallKind::ContainsOperand { fields, .. } => {
                 let receiver = crate::frame_collection_uses::selected_field_type(self, call.local, fields, intrinsics)?;
                 if let Some(selected) = crate::frame_membership::declare(
                     &receiver,
@@ -73,6 +73,20 @@ impl FrameSelection<'_> {
                     span,
                     &mut dependencies.externals,
                 )? {
+                    if let CollectionCallKind::ContainsOperand { needle, .. } = &call.kind {
+                        let [_, expected] = selected.contains.parameters.as_slice() else {
+                            return Err("checked membership lost its declared needle carrier".into());
+                        };
+                        crate::frame_native_operands::declare_retained_operand(
+                            self,
+                            needle,
+                            expected,
+                            intrinsics,
+                            span,
+                            &mut dependencies.externals,
+                            &mut dependencies.calls,
+                        )?;
+                    }
                     dependencies.operations.membership(
                         position,
                         lexical,

@@ -135,6 +135,7 @@ fn collection_tag(kind: &CollectionCallKind) -> usize {
         CollectionCallKind::GeneratorExpression(_) => 72,
         CollectionCallKind::GeneratorZip(_) => 73,
         CollectionCallKind::Race(_) => 74,
+        CollectionCallKind::ContainsOperand { .. } => 75,
         CollectionCallKind::Read {
             operation: CheckedSequenceRead::BorrowElement { mutable, .. },
             ..
@@ -153,6 +154,7 @@ fn project_collection_fields(call: &CollectionCallFacts, version: NominalFrameVe
         let fields = match &call.kind {
             CollectionCallKind::Length(fields)
             | CollectionCallKind::Contains(fields)
+            | CollectionCallKind::ContainsOperand { fields, .. }
             | CollectionCallKind::DictionaryDefault(fields)
             | CollectionCallKind::ClonePlace(fields)
             | CollectionCallKind::HashLiteral { fields, .. }
@@ -244,6 +246,7 @@ fn project_collection_operands(call: &CollectionCallFacts, version: NominalFrame
             | CollectionCallKind::ProjectedCursor { source: payload, .. }
             | CollectionCallKind::IndexedFieldValue { source: payload, .. }
             | CollectionCallKind::Enumerate { source: payload }
+            | CollectionCallKind::ContainsOperand { needle: payload, .. }
             | CollectionCallKind::CarrierWrite { payload, .. } => {
                 Cell::Some(Box::new(native_calls::project_native_operand(payload, version)))
             }

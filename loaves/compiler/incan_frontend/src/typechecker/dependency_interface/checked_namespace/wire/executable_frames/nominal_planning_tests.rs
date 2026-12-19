@@ -24,7 +24,58 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
     check_native_operands(&mut frame)?;
     check_collection_and_clone_fields(&mut frame)?;
     check_branch_and_collection_access(&mut frame)?;
+    check_membership_needle()?;
     check_static_collection_fields(frame)
+}
+
+/// Preserve an independently prepared needle and refuse a slot other than the written needle.
+fn check_membership_needle() -> Result<(), String> {
+    use internal_models_native::namespace_nominal_records::{
+        CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind, NativeOperandFacts,
+    };
+
+    let mut frame = base_nominal_frame();
+    frame.demands.collection_calls.push(CollectionCallFacts {
+        kind: CollectionCallKind::Contains(Vec::new()),
+        local: 0,
+        text_literal: Some(1),
+        start: 17,
+    });
+    frame.demands.collection_calls.push(CollectionCallFacts {
+        kind: CollectionCallKind::ContainsOperand {
+            fields: Vec::new(),
+            needle: NativeOperandFacts {
+                parameter: 0,
+                value: CheckedTextInput::Local { slot: 1, clone: false },
+                fields: Vec::new(),
+                access: CheckedOperandAccess::Direct,
+                indexed_field: Vec::new(),
+                payload_steps: Vec::new(),
+            },
+        },
+        local: 0,
+        text_literal: None,
+        start: 18,
+    });
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(matches!(
+        super::decode_nominal_frame_atoms(&encoded)?.1.demands(),
+        super::NominalFrameVersion::CarrierWrite
+    ));
+    assert_eq!(
+        decode_nominal_frames(&encoded)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+    let CollectionCallKind::ContainsOperand { needle, .. } = &mut frame.demands.collection_calls[1].kind else {
+        return Err("test lost its membership needle".into());
+    };
+    needle.parameter = 1;
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert_eq!(
+        decode_nominal_frames(&encoded).err().as_deref(),
+        Some("invalid checked membership needle slot")
+    );
+    Ok(())
 }
 
 /// Distinguish same-byte operations by their original checked input slots and refuse unbound positions.

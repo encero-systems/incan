@@ -150,7 +150,11 @@ fn collection_version(operation: &CollectionCallKind) -> Option<Version> {
         }
         CollectionCallKind::ProjectedCursor { .. } => Some(Version::ProjectedCursors),
         CollectionCallKind::IndexedAssignment(_) => Some(Version::NestedAssignments),
-        CollectionCallKind::Contains(fields) if !fields.is_empty() => Some(Version::SequenceObservations),
+        CollectionCallKind::Contains(fields) | CollectionCallKind::ContainsOperand { fields, .. }
+            if !fields.is_empty() =>
+        {
+            Some(Version::SequenceObservations)
+        }
         CollectionCallKind::IndexedMatch(_) => Some(Version::IndexedMatches),
         CollectionCallKind::IndexedOperand(_) => Some(Version::IndexedOperands),
         CollectionCallKind::CarrierRead(read) if read.fallback_operand.is_some() => {

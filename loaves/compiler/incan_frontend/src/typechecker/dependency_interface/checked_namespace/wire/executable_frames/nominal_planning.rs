@@ -251,11 +251,12 @@ fn projected_legacy_frame_version(frames: &[NominalFrameFacts]) -> Option<Nomina
     {
         Some(NominalFrameVersion::ProjectedClone)
     } else if frames.iter().any(|frame| {
-        frame
-            .demands
-            .collection_calls
-            .iter()
-            .any(|call| matches!(call.kind, CollectionCallKind::CarrierWrite { .. }))
+        frame.demands.collection_calls.iter().any(|call| {
+            matches!(
+                call.kind,
+                CollectionCallKind::CarrierWrite { .. } | CollectionCallKind::ContainsOperand { .. }
+            )
+        })
     }) {
         Some(NominalFrameVersion::CarrierWrite)
     } else if frames
@@ -492,7 +493,8 @@ fn has_indexed_fields(demands: &FrameDemandFacts) -> bool {
                 .iter()
                 .flat_map(|entry| entry.operands())
                 .any(|operand| !operand.indexed_field.is_empty()),
-            CollectionCallKind::CarrierWrite { payload, .. } => !payload.indexed_field.is_empty(),
+            CollectionCallKind::CarrierWrite { payload, .. }
+            | CollectionCallKind::ContainsOperand { needle: payload, .. } => !payload.indexed_field.is_empty(),
             _ => false,
         })
 }
@@ -525,6 +527,7 @@ fn has_payload_steps(demands: &FrameDemandFacts) -> bool {
             .any(uses_steps)
         || demands.collection_calls.iter().any(|call| match &call.kind {
             CollectionCallKind::CarrierWrite { payload, .. }
+            | CollectionCallKind::ContainsOperand { needle: payload, .. }
             | CollectionCallKind::Enumerate { source: payload }
             | CollectionCallKind::Repeat(Some(payload))
             | CollectionCallKind::IndexedFieldValue { source: payload, .. } => uses_steps(payload),

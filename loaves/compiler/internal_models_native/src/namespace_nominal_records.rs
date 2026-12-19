@@ -433,6 +433,13 @@ pub enum CollectionCallKind {
     GeneratorZip([NativeOperandFacts; 2]),
     /// A source-ordered race with a checked native callback for each arm.
     Race(CheckedRace),
+    /// Test membership after preparing the checked needle for the collection's stored element or key ABI.
+    ContainsOperand {
+        /// Checked field path to the observed collection.
+        fields: Vec<FrameFieldRead>,
+        /// Written needle's typed storage or literal selection.
+        needle: NativeOperandFacts,
+    },
 }
 
 /// Checked storage and lexical address of a native two-arm race.
@@ -551,7 +558,8 @@ impl CollectionCallKind {
             | Self::Enumerate { source: payload }
             | Self::TupleOperand(payload)
             | Self::BytesAsSlice(payload)
-            | Self::ProjectedReturn(payload) => std::slice::from_ref(payload),
+            | Self::ProjectedReturn(payload)
+            | Self::ContainsOperand { needle: payload, .. } => std::slice::from_ref(payload),
             _ => &[],
         };
         let entries = if let Self::SpreadLiteral { entries, .. } = self {

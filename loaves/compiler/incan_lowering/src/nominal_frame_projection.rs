@@ -451,7 +451,9 @@ impl DemandProjection {
                     let position = self.facts.collection_calls.len();
                     match &call.kind {
                         CollectionCallKind::Race(_) => self.record_race(site, position),
-                        CollectionCallKind::Length(_) | CollectionCallKind::Contains(_) => self.record_operation(
+                        CollectionCallKind::Length(_)
+                        | CollectionCallKind::Contains(_)
+                        | CollectionCallKind::ContainsOperand { .. } => self.record_operation(
                             site,
                             OperationInput::Receiver,
                             OperationFactKind::Collection,

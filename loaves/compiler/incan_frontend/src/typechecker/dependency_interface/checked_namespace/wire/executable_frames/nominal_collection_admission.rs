@@ -156,6 +156,16 @@ impl CollectionPayload {
                 .take()
                 .map(CollectionCallKind::Race)
                 .ok_or("missing checked race selection".into()),
+            75 if version.has_carrier_write() && (self.selectors.is_empty() || version.has_sequence_observations()) => {
+                let needle = self.payload.take().ok_or("missing checked membership needle")?;
+                if needle.parameter != 0 {
+                    return Err("invalid checked membership needle slot".into());
+                }
+                Ok(CollectionCallKind::ContainsOperand {
+                    fields: std::mem::take(&mut self.selectors),
+                    needle,
+                })
+            }
             _ => Err("unknown namespace list operation".into()),
         }
     }
@@ -727,6 +737,7 @@ fn validate_text_literal(kind: &CollectionCallKind, text_literal: Option<usize>)
     if matches!(
         kind,
         CollectionCallKind::Method(_)
+            | CollectionCallKind::ContainsOperand { .. }
             | CollectionCallKind::Read { .. }
             | CollectionCallKind::Concatenate { .. }
             | CollectionCallKind::Repeat(_)
