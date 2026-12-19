@@ -150,7 +150,7 @@ fn project_frame<'body>(
         }
         Ok::<_, Infallible>(())
     };
-    let _ = visit_frame_statements(statements, &mut project_statement);
+    let _ = visit_frame_statements(statements, false, &mut project_statement);
     let storage = storage.finish();
     let mut visit_statement = |position, statement: &'body Statement, branches: &[ClosureBranch]| {
         let mut selection = StatementSelection::default();
@@ -163,8 +163,26 @@ fn project_frame<'body>(
                     ..
                 } = &statement.kind
             {
-                scopes.push((evaluator_owner(&owner, site), closure.as_ref(), site.start));
+                scopes.push((
+                    evaluator_owner(&owner, site),
+                    &closure.stmts[..],
+                    &closure.result,
+                    site.start,
+                ));
                 selection.scoped_evaluator = true;
+            }
+        }
+        if let StatementKind::Race { arms, .. } = &statement.kind
+            && let [first, second] = arms.as_slice()
+        {
+            let suffix = HelperSite::closure_suffix(branches, position);
+            for (index, arm) in [first, second].into_iter().enumerate() {
+                scopes.push((
+                    crate::frame_races::race_arm_owner(&owner, &suffix, index),
+                    &arm.body.stmts,
+                    &arm.result,
+                    statement.span.start,
+                ));
             }
         }
         selection
@@ -178,16 +196,16 @@ fn project_frame<'body>(
         |input, start| projection.observe(body, input, start),
         Some(&mut visit_statement),
     );
-    for (address, closure, start) in scopes {
+    for (address, statements, result, start) in scopes {
         if let Some(mut evaluator) = project_frame(
             module,
             declaration,
             body,
-            &closure.stmts,
+            statements,
             address,
             false,
             evaluators,
-            Some((&closure.result, start)),
+            Some((result, start)),
         ) {
             generic_calls.append(&mut evaluator.generic_calls);
             projection.facts.members.append(&mut evaluator.demands.members);

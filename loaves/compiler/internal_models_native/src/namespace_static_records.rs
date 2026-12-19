@@ -78,12 +78,16 @@ pub enum StaticCollectionOperation {
     DictionaryEntry,
     /// Comparison of guarded text against an already evaluated text operand.
     TextComparison(CheckedComparison),
+    /// Compare a guarded structural carrier with the selected, evaluated argument.
+    StructuralComparison(CheckedComparison),
     /// A selected field copied under the guard for an owned boundary.
     FieldCopy,
     /// A selected value rendered under the guard through its checked formatter.
     Format(incan_semantics_core::body_ir::FormatStyle),
     /// A mutation forwarding inputs through a dictionary cell's exclusive guard.
     DictionaryWrite(incan_lang::lang::surface::dict_methods::DictMethodId),
+    /// A mutation forwarding inputs through a set cell's exclusive guard.
+    SetWrite(incan_lang::lang::surface::set_methods::SetMethodId),
     /// Select a match arm and copy its bindings before releasing the cell.
     PatternMatch,
     /// Mutate a whole vector snapshot and commit it to the same static cell.
@@ -124,8 +128,15 @@ impl StaticCollectionOperation {
     pub fn accepts_arity(self, arity: usize) -> bool {
         use incan_lang::lang::surface::dict_methods::DictMethodId;
         use incan_lang::lang::surface::list_methods::ListMethodId;
+        use incan_lang::lang::surface::set_methods::SetMethodId;
         match self {
-            Self::Membership | Self::TextComparison(_) | Self::DictionaryEntry | Self::ListSnapshotIndex => arity == 1,
+            Self::SetWrite(SetMethodId::Add) => arity == 1,
+            Self::SetWrite(SetMethodId::Clear) => arity == 0,
+            Self::Membership
+            | Self::TextComparison(_)
+            | Self::StructuralComparison(_)
+            | Self::DictionaryEntry
+            | Self::ListSnapshotIndex => arity == 1,
             Self::Dictionary(DictMethodId::Get) => (1..=2).contains(&arity),
             Self::DictionaryWrite(DictMethodId::Insert) => arity == 2,
             Self::DictionaryWrite(DictMethodId::Clear) => arity == 0,

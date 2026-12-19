@@ -60,23 +60,31 @@ pub(crate) fn checked_body_operand(body: &Body, parameter: usize, input: &Operan
 
 /// Keep a copied callable when its selected field can require an owning view.
 pub(crate) fn checked_callable_operand(body: &Body, parameter: usize, input: &Operand) -> Option<NativeOperandFacts> {
-    checked_copied_callable_operand(body, parameter, input).or_else(|| checked_operand(parameter, input))
+    if matches!(input, Operand::Place(read) if read.fact == OwnershipFact::Copy)
+        && let Some(facts) = checked_whole_callable_operand(body, parameter, input)
+    {
+        return Some(facts);
+    }
+    checked_operand(parameter, input)
 }
 
-/// Retain a whole callable copy even when ordinary operand preparation would discard it.
-pub(crate) fn checked_copied_callable_operand(
+/// Retain a whole callable source when owned storage can require an adapter for its checked carrier.
+pub(crate) fn checked_whole_callable_operand(
     body: &Body,
     parameter: usize,
     input: &Operand,
 ) -> Option<NativeOperandFacts> {
     if let Operand::Place(read) = input
-        && read.fact == OwnershipFact::Copy
         && let Some(slot) = crate::nominal_frames::whole_slot(&read.place)
         && let Some(local) = body.locals.get(slot)
         && (matches!(local.ty.callable_view_signature(), IncanType::Function { .. })
             || crate::nominal_frames::closure_frames::contains_callable_carrier(&local.ty))
     {
-        return Some(copied_local(parameter, slot));
+        return if read.fact == OwnershipFact::Copy {
+            Some(copied_local(parameter, slot))
+        } else {
+            checked_operand(parameter, input)
+        };
     }
     None
 }

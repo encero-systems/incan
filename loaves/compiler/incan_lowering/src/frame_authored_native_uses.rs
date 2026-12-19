@@ -94,14 +94,9 @@ impl FrameSelection<'_> {
                 &location(start),
                 &mut dependencies.externals,
             ),
-            DeclaredFrameInput::Collection(call) => self.declare_collection_input(
-                &call,
-                &storage.pairs,
-                intrinsics,
-                native_owner,
-                &location(start),
-                dependencies,
-            ),
+            DeclaredFrameInput::Collection(call) => {
+                self.declare_collection_input(&call, &storage.pairs, intrinsics, native_owner, location, dependencies)
+            }
             DeclaredFrameInput::Clone(call) => self.retain_native_use(
                 FrameNativeUse::Clone(&call),
                 intrinsics,

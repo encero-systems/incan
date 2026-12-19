@@ -33,7 +33,9 @@ pub(crate) fn checked_sequence_call(
 ) -> Option<NativeCallFacts> {
     let [argument] = arguments else { return None };
     if let Some(target) = match callee {
-        Callee::Function(CallableTarget::Named(target)) if target.builtin == Some(BuiltinFnId::Len) => {
+        Callee::Function(CallableTarget::Named(target))
+            if target.builtin.is_some_and(|builtin| builtin == BuiltinFnId::Len || sequence_builtin(builtin).is_some()) =>
+        {
             target.canonical.as_ref()
         }
         Callee::Method(target) if target.builtin_operation().is_some_and(is_carrier_predicate) => {
@@ -43,8 +45,8 @@ pub(crate) fn checked_sequence_call(
     }
         && let Some(place) = indexed_observation_source(argument)
         // The existing one-index length route owns a plain nested list's element.
-        && (!matches!(callee, Callee::Function(_))
-            || !matches!(place.projection.as_slice(), [PlaceElem::Index(_)]))
+        && !(matches!(callee, Callee::Function(CallableTarget::Named(target)) if target.builtin == Some(BuiltinFnId::Len))
+            && matches!(place.projection.as_slice(), [PlaceElem::Index(_)]))
         && let Some(input) = crate::frame_indexed_fields::checked_indexed_method_receiver(argument.as_one()?)
     {
         let facts = sequence_fact(target, destination, Vec::new(), vec![input], start);
@@ -133,19 +135,23 @@ fn sequence_fact(
 /// Declare the receiver access and the exact operation selected on the resulting storage.
 pub(crate) fn declare_indexed_observation(
     frame: &FrameSelection<'_>,
-    (slot, operand, length): (usize, &NativeOperandFacts, bool),
+    (slot, operand, builtin): (usize, &NativeOperandFacts, Option<BuiltinFnId>),
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
-    if let Some(storage) = crate::frame_indexed_fields::declare_indexed_shared_collection_receiver(
+    let Some(storage) = crate::frame_indexed_fields::declare_indexed_shared_collection_receiver(
         frame, slot, operand, intrinsics, span, externals, effects,
-    )? && length
-    {
-        declare_length(&storage, span, externals)?;
+    )?
+    else {
+        return Ok(());
+    };
+    match builtin {
+        Some(BuiltinFnId::Len) => declare_length(&storage, span, externals),
+        Some(builtin) => declare_sequence_operation(storage, builtin, span, externals),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Declare a length observation at the same native ABI that executable lowering uses.

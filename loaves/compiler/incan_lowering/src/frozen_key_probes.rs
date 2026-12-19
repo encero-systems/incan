@@ -24,7 +24,7 @@ use crate::generator_expressions::step_pointer;
 use crate::layout_types::shared_receiver_type;
 use crate::list_methods::{argument_value, call_destination};
 use crate::list_values::collection_read_storage;
-use crate::operand_borrows::{borrow_str_operand, borrow_text_operand};
+use crate::operand_borrows::borrow_text_operand;
 use crate::sequence_builtins::argument_type;
 use crate::statements::finish_return;
 use crate::static_observations::borrow_observed_place;
@@ -70,21 +70,7 @@ pub(crate) fn checked_frozen_probe(
         _ => return None,
     }
     let [container, needle] = args else { return None };
-    let carrier = match container.as_one()? {
-        SourceOperand::Constant(SourceConstant::FrozenAggregate(ty, ..)) => ty,
-        SourceOperand::Place(read) if read.place.projection.is_empty() => {
-            if let Some(global) = read.place.global() {
-                &global.ty
-            } else {
-                &body.locals.get(read.place.local_id()?.index())?.ty
-            }
-        }
-        _ => return None,
-    };
-    let source = match carrier {
-        IncanType::Ref(inner) => inner.as_ref(),
-        carrier => carrier,
-    };
+    let (source, receiver) = checked_probe_source(body, container.as_one()?)?;
     let IncanType::Generic { base, .. } = source else {
         return None;
     };
@@ -97,13 +83,51 @@ pub(crate) fn checked_frozen_probe(
         trait_arguments: None,
         future_site: None,
         result: None,
-        operands: crate::frame_native_operands::checked_operand(1, needle.as_one()?)
+        operands: receiver
             .into_iter()
+            .chain(crate::frame_native_operands::checked_operand(1, needle.as_one()?))
             .collect(),
         defaults: Vec::new(),
         native_constructor: false,
         start,
     })
+}
+
+/// Retain the checked index of a frozen list receiver along with the nested collection it produces.
+fn checked_probe_source<'a>(
+    body: &'a Body,
+    container: &'a SourceOperand,
+) -> Option<(
+    &'a IncanType,
+    Option<internal_models_native::namespace_nominal_records::NativeOperandFacts>,
+)> {
+    let (carrier, projection) = match container {
+        SourceOperand::Constant(SourceConstant::FrozenAggregate(ty, ..)) => (ty, &[][..]),
+        SourceOperand::Place(read) => {
+            let carrier = match read.place.global() {
+                Some(global) => &global.ty,
+                None => &body.locals.get(read.place.local_id()?.index())?.ty,
+            };
+            (carrier, read.place.projection.as_slice())
+        }
+        _ => return None,
+    };
+    let carrier = match carrier {
+        IncanType::Ref(inner) => inner.as_ref(),
+        other => other,
+    };
+    match projection {
+        [] => Some((carrier, None)),
+        [incan_semantics_core::body_ir::PlaceElem::Index(_)] => {
+            let [element] = carrier.collection_arguments(CollectionTypeId::FrozenList)? else {
+                return None;
+            };
+            let receiver = crate::frame_native_operands::checked_operand(0, container)
+                .or_else(|| crate::frame_indexed_fields::checked_indexed_method_receiver(container))?;
+            Some((element, Some(receiver)))
+        }
+        _ => None,
+    }
 }
 
 /// Close the retained baked carrier before declaring the same native search used by emission.

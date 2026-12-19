@@ -20,6 +20,11 @@ pub(super) fn visit_statement_storage<'a>(
     visit: &mut impl FnMut(DeclaredFrameInput<'a>, usize),
 ) {
     let start = statement.span.start;
+    if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site
+        && let Some((race, _)) = crate::frame_races::checked_race(statement, position, branches)
+    {
+        visit(DeclaredFrameInput::Collection(race), start);
+    }
     let guarded_match = if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site
         && let Some(statics) = statics
     {
@@ -69,11 +74,9 @@ pub(super) fn visit_statement_storage<'a>(
                 visit(DeclaredFrameInput::StaticCollectionRead(read), start);
             });
             if let Some(read) =
-                crate::frame_static_collections::checked_text_comparison(statement, statics, position, branches)
+                crate::frame_static_collections::checked_static_comparison(statement, statics, position, branches)
                     .or_else(|| {
-                        crate::frame_static_collections::checked_dictionary_write(
-                            statement, statics, position, branches,
-                        )
+                        crate::frame_static_collections::checked_hashed_write(statement, statics, position, branches)
                     })
                     .or_else(|| {
                         crate::frame_static_collections::checked_list_write(statement, statics, position, branches)

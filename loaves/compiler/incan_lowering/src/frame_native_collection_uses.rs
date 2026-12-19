@@ -6,6 +6,7 @@ use internal_models_native::namespace_nominal_records::{CollectionCallFacts, Col
 use super::FrameDependencies;
 use crate::frame_collection_uses::declare_collection_call;
 use crate::function_frames::FrameSelection;
+use crate::helper_sites::HelperSite;
 
 impl FrameSelection<'_> {
     /// Declare each selected collection operation and any lifted helper the checked source requires.
@@ -15,9 +16,10 @@ impl FrameSelection<'_> {
         pairs: &[i64],
         intrinsics: &[EnumDeclaration],
         native_owner: &str,
-        span: &SourceSpan,
+        location: &dyn Fn(usize) -> SourceSpan,
         dependencies: &mut FrameDependencies<'_>,
     ) -> Result<(), String> {
+        let span = &location(call.start);
         match &call.kind {
             CollectionCallKind::TupleOperand(input) => {
                 return crate::frame_source_operands::declare_tuple_operand(
@@ -53,6 +55,16 @@ impl FrameSelection<'_> {
                     &mut dependencies.externals,
                     &mut dependencies.calls,
                     (&mut dependencies.stored_items, &mut dependencies.guarded_helpers),
+                );
+            }
+            CollectionCallKind::Race(race) => {
+                return self.declare_race_input(
+                    race,
+                    call.local,
+                    intrinsics,
+                    native_owner,
+                    (span, location),
+                    dependencies,
                 );
             }
             CollectionCallKind::FrozenGenerator(facts) => {
@@ -120,5 +132,51 @@ impl FrameSelection<'_> {
             &mut dependencies.calls,
             (&mut dependencies.stored_items, &mut dependencies.guarded_helpers),
         )
+    }
+
+    /// Close both declared race callbacks and their independent checked effects in source order.
+    fn declare_race_input(
+        &self,
+        race: &internal_models_native::namespace_nominal_records::CheckedRace,
+        result: usize,
+        intrinsics: &[EnumDeclaration],
+        native_owner: &str,
+        (span, location): (&SourceSpan, &dyn Fn(usize) -> SourceSpan),
+        dependencies: &mut FrameDependencies<'_>,
+    ) -> Result<(), String> {
+        use crate::closure_evaluator::LiftedDeclaration;
+
+        let mut helpers = crate::frame_races::declare_race(self, result, race, intrinsics, native_owner, span)?;
+        let parent = self.role.checked_role().record_owner(&self.body.direct_call_id);
+        let suffix = HelperSite::closure_suffix(&race.branches, race.statement);
+        for (index, helper) in helpers.iter_mut().take(race.arms.len()).enumerate() {
+            let LiftedDeclaration::Evaluator(evaluator) = helper else {
+                return Err("checked race lost its evaluator declaration".into());
+            };
+            let address = crate::frame_races::race_arm_owner(&parent, &suffix, index);
+            if let Some(record) = self.program.recorded.namespace_evaluator(self.body, &address)? {
+                let mut scope = FrameDependencies::default();
+                let owner = evaluator.signature().name;
+                self.declare_retained_native_inputs(&record.facts.demands, intrinsics, location, owner, &mut scope)?;
+                crate::dictionary_key_text::declare_key_formatters(
+                    owner,
+                    &self.program.nominals,
+                    &self.program.enums,
+                    &mut scope.externals,
+                    &mut scope.guarded_helpers,
+                )?;
+                crate::frozen_key_probes::declare_key_predicates(
+                    owner,
+                    &mut scope.externals,
+                    &mut scope.guarded_helpers,
+                )?;
+                dependencies.externals.extend(scope.externals);
+                dependencies.required_callables.extend(scope.required_callables);
+                dependencies.guarded_helpers.extend(scope.guarded_helpers);
+                evaluator.retain_effects(scope.calls, scope.rust_items);
+            }
+        }
+        dependencies.guarded_helpers.extend(helpers);
+        Ok(())
     }
 }

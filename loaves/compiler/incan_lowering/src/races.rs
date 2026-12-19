@@ -1,13 +1,14 @@
 //! The native Race statement: two owned futures raced through the SDK's source-order race with planned winner
 //! callbacks. These are the Race steps of the Incan `statements` module.
 
-use incan_mir_plan_native::{CalleeKind, Function, Operand, Parameter, Place, PlanType, SourceSpan};
+use incan_mir_plan_native::{CalleeKind, Operand, Place, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
     Block, BodyIrModule, Place as SourcePlace, RaceArm, Rvalue, StatementKind as SourceStatementKind,
 };
 
 use crate::async_::{await_future, construct_boxed_future};
 use crate::checked_values::scalar_place;
+use crate::closure_evaluator::ClosureEvaluator;
 use crate::closure_lifting::{adopt_lifted, bind_closure_input, lifted_frame, synthesize};
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::generator_expressions::step_pointer;
@@ -44,40 +45,61 @@ pub fn lower_native_race(
             race_callback(module, builder, arm, input, &ty, span)
         })?);
     }
-    let types = vec![
-        inputs[0].clone(),
-        inputs[1].clone(),
-        ty.clone(),
-        place_type(&builder.locals, &futures[0]),
-        place_type(&builder.locals, &futures[1]),
-    ];
-    let parameters = vec![
-        types[3].clone(),
-        PlanType::FunctionPointer(vec![inputs[0].clone(), ty.clone()]),
-        types[4].clone(),
-        PlanType::FunctionPointer(vec![inputs[1].clone(), ty.clone()]),
-    ];
+    let inputs: [PlanType; 2] = inputs.try_into().map_err(|_| "invalid native race binding count")?;
+    let [first_future, second_future]: [Place; 2] =
+        futures.try_into().map_err(|_| "invalid native race future count")?;
+    let future_types = [&first_future, &second_future].map(|future| place_type(&builder.locals, future));
+    let (callee, parameters) = race_constructor_parts(&inputs, future_types, &ty);
     let future = temporary(builder, PlanType::Future(vec![ty.clone()]), span);
     let mut callbacks = callbacks.into_iter();
     let (Some(first), Some(second)) = (callbacks.next(), callbacks.next()) else {
         return Err("unsupported Body IR native Race arm count".into());
     };
     let operands = vec![
-        read_place(futures[0].clone(), true, span),
+        read_place(first_future, true, span),
         first,
-        read_place(futures[1].clone(), true, span),
+        read_place(second_future, true, span),
         second,
     ];
-    construct_boxed_future(
-        builder,
+    construct_boxed_future(builder, callee, parameters, ty, operands, future.clone(), span)?;
+    await_future(builder, future, target, span)
+}
+
+/// Select the race shim's exact ABI from the checked futures, callback arguments and result.
+pub(crate) fn race_constructor_parts(
+    [first, second]: &[PlanType; 2],
+    [first_future, second_future]: [PlanType; 2],
+    result: &PlanType,
+) -> (CalleeKind, Vec<PlanType>) {
+    let types = vec![
+        first.clone(),
+        second.clone(),
+        result.clone(),
+        first_future.clone(),
+        second_future.clone(),
+    ];
+    let parameters = vec![
+        first_future,
+        PlanType::FunctionPointer(vec![first.clone(), result.clone()]),
+        second_future,
+        PlanType::FunctionPointer(vec![second.clone(), result.clone()]),
+    ];
+    (
         CalleeKind::Instantiated("incan_native_runtime::race_pair".into(), types),
         parameters,
-        ty,
-        operands,
-        future.clone(),
-        span,
-    )?;
-    await_future(builder, future, target, span)
+    )
+}
+
+/// Declare the callback ABI with the same lexical suffix used by its race's native frame.
+pub(crate) fn race_evaluator(
+    owner: &str,
+    suffix: &str,
+    input: &PlanType,
+    result: &PlanType,
+    span: &SourceSpan,
+) -> Result<ClosureEvaluator, String> {
+    let name = format!("__incan_race_callback_{owner}{suffix}");
+    ClosureEvaluator::checked(&name, &[], &[input.clone(), result.clone()], &[false], span)
 }
 
 /// Lift the explicit Body IR arm under its checked local binding. Enclosing lexical values need checked captures.
@@ -89,7 +111,8 @@ fn race_callback(
     result: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let name = format!("__incan_race_callback_{}{}", builder.name, builder.helper_site_suffix());
+    let evaluator = race_evaluator(&builder.name, &builder.helper_site_suffix(), &input, result, span)?;
+    let name = evaluator.signature().name.to_owned();
     let mut lifted = lifted_frame(builder, &name, std::iter::once(&input), result.clone(), span);
     let binding = i64::from(arm.binding.0) + 2;
     let root = i64::from(arm.body.scope.0);
@@ -108,19 +131,7 @@ fn race_callback(
         synthesize(builder, nested);
     }
     adopt_lifted(builder, &mut lifted);
-    let function = Function::new(
-        name.clone(),
-        vec![Parameter {
-            name: "value".into(),
-            ty: input.clone(),
-            span: span.clone(),
-        }],
-        result.clone(),
-        lifted.locals,
-        lifted.blocks,
-        span.clone(),
-    );
-    synthesize(builder, function);
+    synthesize(builder, evaluator.finish(lifted.locals, lifted.blocks));
     Ok(step_pointer(builder, &name, vec![input, result.clone()], span))
 }
 

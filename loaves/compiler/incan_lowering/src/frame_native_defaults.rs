@@ -179,7 +179,7 @@ impl FrameSelection<'_> {
         let result = default.declare_retained_native_inputs(
             &facts.demands,
             intrinsics,
-            |_| span.clone(),
+            &|_| span.clone(),
             native_owner,
             dependencies,
         );

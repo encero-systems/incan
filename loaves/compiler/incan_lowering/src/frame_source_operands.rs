@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, tuple_element_type};
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentBinding, ArgumentElement, Body, LocalCallableTarget, LocalDecl, LocalOrigin, Operand, Place,
-    Rvalue, Statement, StatementKind,
+    AggregateKind, ArgumentBinding, ArgumentElement, Body, LocalCallableTarget, LocalDecl, LocalOrigin, Place, Rvalue,
+    Statement, StatementKind,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::{
@@ -565,6 +565,9 @@ pub(crate) fn declare_source_operands(
                 frame.file,
             )?;
             callable_storage.retain_parameter(input, &ty, parameter.input_access, span);
+            if matches!(ty, PlanType::Enum(..) | PlanType::EnumRef(..)) {
+                callable_storage.retain_observed_item(input);
+            }
             declare_parameter_operand(
                 frame,
                 input,

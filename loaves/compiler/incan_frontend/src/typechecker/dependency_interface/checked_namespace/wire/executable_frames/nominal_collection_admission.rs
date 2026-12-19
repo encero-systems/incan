@@ -19,6 +19,15 @@ pub(super) fn restore_collection_call(
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace list operation".into());
     };
+    let race = if version >= NominalFrameVersion::RaceCallbacks {
+        match fields.pop().ok_or("missing namespace race operation")? {
+            Cell::None => None,
+            Cell::Some(race) => Some(restore_race(*race, version)?),
+            _ => return Err("invalid namespace race operation".into()),
+        }
+    } else {
+        None
+    };
     let generator = if version.has_generator_operations() {
         Some(fields.pop().ok_or("missing namespace generator operation field")?)
     } else {
@@ -88,6 +97,7 @@ pub(super) fn restore_collection_call(
     let tag = usize::restore(tag)?;
     let local = usize::restore(local)?;
     let mut payload = CollectionPayload {
+        race,
         generator,
         frozen_generator,
         projected,
@@ -114,6 +124,7 @@ pub(super) fn restore_collection_call(
 /// Versioned optional fields borrowed or consumed by the selected operation. Admission must account for each
 /// populated field before accepting the core operation.
 struct CollectionPayload {
+    race: Option<internal_models_native::namespace_nominal_records::CheckedRace>,
     generator: Option<Cell>,
     frozen_generator: Option<FrozenGeneratorFacts>,
     projected: Vec<NativeOperandFacts>,
@@ -140,6 +151,11 @@ impl CollectionPayload {
             35..=53 => self.aggregate_call(tag, local, version),
             56..=66 => self.indexed_call(tag, local, version),
             54 | 68..=73 => self.generator_call(tag, version),
+            74 if version >= NominalFrameVersion::RaceCallbacks => self
+                .race
+                .take()
+                .map(CollectionCallKind::Race)
+                .ok_or("missing checked race selection".into()),
             _ => Err("unknown namespace list operation".into()),
         }
     }
@@ -600,6 +616,9 @@ impl CollectionPayload {
 
     /// Refuse a populated input that the selected operation did not consume.
     fn require_consumed(self) -> Result<(), String> {
+        if self.race.is_some() {
+            return Err("unexpected namespace race selection".into());
+        }
         if self.frozen_generator.is_some() {
             return Err("unexpected namespace frozen generator source".into());
         }
@@ -632,6 +651,45 @@ impl CollectionPayload {
         }
         Ok(())
     }
+}
+
+/// Retain the two ordered callback inputs and the race's checked lexical position.
+fn restore_race(
+    value: Cell,
+    version: NominalFrameVersion,
+) -> Result<internal_models_native::namespace_nominal_records::CheckedRace, String> {
+    use internal_models_native::namespace_nominal_records::{CheckedRace, CheckedRaceArm};
+
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace race fields".into());
+    };
+    let [left, right, statement, Cell::List(branches)]: [_; 4] =
+        fields.try_into().map_err(|_| "invalid namespace race field count")?
+    else {
+        return Err("invalid namespace race branches".into());
+    };
+    let arm = |value| {
+        let Cell::Tuple(fields) = value else {
+            return Err("invalid namespace race arm".into());
+        };
+        let [future, binding]: [_; 2] = fields.try_into().map_err(|_| "invalid namespace race arm fields")?;
+        Ok::<_, String>(CheckedRaceArm {
+            future: usize::restore(future)?,
+            binding: usize::restore(binding)?,
+        })
+    };
+    let arms = [arm(left)?, arm(right)?];
+    if arms[0].future == arms[1].future || arms[0].binding == arms[1].binding {
+        return Err("namespace race requires independent arm storage".into());
+    }
+    Ok(CheckedRace {
+        arms,
+        statement: usize::restore(statement)?,
+        branches: branches
+            .into_iter()
+            .map(|row| super::super::closure_sites::restore_closure_branch(row, version))
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 /// Check the legacy text slot only after admitting the operation's versioned payload.

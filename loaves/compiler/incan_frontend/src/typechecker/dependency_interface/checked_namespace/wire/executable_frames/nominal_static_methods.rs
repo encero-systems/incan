@@ -201,10 +201,17 @@ pub(super) fn project_static_collection_read(read: &StaticCollectionReadFacts, v
         StaticCollectionOperation::TextComparison(comparison) => {
             (None, Some(super::collections::comparison_tag(comparison)))
         }
+        StaticCollectionOperation::StructuralComparison(comparison) => {
+            (None, Some(19 + super::collections::comparison_tag(comparison)))
+        }
         StaticCollectionOperation::FieldCopy => (None, Some(6)),
         StaticCollectionOperation::DictionaryWrite(method) => (
             Some(incan_lang::lang::surface::dict_methods::as_str(method).to_owned()),
             Some(10),
+        ),
+        StaticCollectionOperation::SetWrite(method) => (
+            Some(incan_lang::lang::surface::set_methods::as_str(method).to_owned()),
+            Some(18),
         ),
         StaticCollectionOperation::ListSnapshotWrite(method) => (
             Some(incan_lang::lang::surface::list_methods::as_str(method).to_owned()),
@@ -296,6 +303,9 @@ pub(super) fn restore_static_collection_read(
         (None, Some(9)) => {
             StaticCollectionOperation::Format(incan_semantics_core::body_ir::FormatStyle::TypeParameterDisplay)
         }
+        (None, Some(comparison @ 19..=24)) if version >= NominalFrameVersion::GuardedStructuralComparisons => {
+            StaticCollectionOperation::StructuralComparison(super::collections::restore_comparison(comparison - 19)?)
+        }
         (None, Some(comparison)) => {
             StaticCollectionOperation::TextComparison(super::collections::restore_comparison(comparison)?)
         }
@@ -303,6 +313,12 @@ pub(super) fn restore_static_collection_read(
             incan_lang::lang::surface::dict_methods::from_str(&method)
                 .ok_or("invalid namespace guarded dictionary write")?,
         ),
+        (Some(method), Some(18)) if version >= NominalFrameVersion::GuardedSetWrites => {
+            StaticCollectionOperation::SetWrite(
+                incan_lang::lang::surface::set_methods::from_str(&method)
+                    .ok_or("invalid namespace guarded set write")?,
+            )
+        }
         (Some(method), Some(13)) if version.has_static_snapshots() => StaticCollectionOperation::ListSnapshotWrite(
             incan_lang::lang::surface::list_methods::from_str(&method)
                 .ok_or("invalid namespace static vector method")?,
@@ -329,9 +345,12 @@ pub(super) fn restore_static_collection_read(
             StaticCollectionOperation::FieldCopy
                 | StaticCollectionOperation::Format(_)
                 | StaticCollectionOperation::DictionaryWrite(_)
+                | StaticCollectionOperation::SetWrite(_)
+                | StaticCollectionOperation::StructuralComparison(_)
                 | StaticCollectionOperation::DictionaryEntry
                 | StaticCollectionOperation::PatternMatch
         ) && result.is_some()
+        || matches!(operation, StaticCollectionOperation::SetWrite(_)) && !receiver.fields.is_empty()
         || operation.uses_whole_cell_selection() && result.is_some()
         || operation == StaticCollectionOperation::PatternMatch && !receiver.fields.is_empty()
         || operation.uses_whole_cell_selection() && !receiver.fields.is_empty()

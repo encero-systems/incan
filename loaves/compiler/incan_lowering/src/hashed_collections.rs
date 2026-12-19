@@ -20,7 +20,7 @@ use crate::collections::{
     collection_owned, collection_reference, dictionary_method_signature, extend_collection, finish_collection,
     insert_collection, is_collection, is_owned_collection, require_mutable_receiver, transfer_collection,
 };
-use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary, terminate_call};
+use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary};
 use crate::list_iteration::{frozen_dictionary_contains, list_root_place, set_constructor_source};
 use crate::list_methods::{
     argument_value, call_destination, exclusive_receiver_place, lower_list_helper, shared_receiver_place,
@@ -34,8 +34,8 @@ use crate::plan_indices::{plan_index, table_position};
 use crate::sequence_builtins::argument_type;
 use crate::statements::is_nominal_type;
 use crate::static_guards::{
-    GuardedCollection, GuardedOperation, guarded_collection, guarded_collection_call, guarded_hashed_receiver,
-    guarded_hashed_write, guarded_insert,
+    GuardedCollection, GuardedHashMutation, GuardedOperation, guarded_collection, guarded_collection_call,
+    guarded_hashed_receiver,
 };
 use crate::static_projections;
 use crate::static_storage::persist_static_value;
@@ -548,7 +548,7 @@ fn clear_collection(
         );
     }
     if let Some((slot, ty)) = guarded_hashed_receiver(builder, arguments)? {
-        guarded_hashed_write(builder, slot, &ty, CLEAR, &[], Vec::new(), span)?;
+        GuardedHashMutation::Clear.emit(builder, slot, &ty, Vec::new(), span)?;
         builder.emit(plan_assign(
             output,
             RvalueKind::Use(literal(Constant::Unit, span)),
@@ -626,7 +626,7 @@ fn collection_insert_method(
         );
     }
     if let Some((slot, ty)) = guarded_hashed_receiver(builder, arguments)? {
-        guarded_insert(builder, slot, &ty, operands, span)?;
+        GuardedHashMutation::Insert.emit(builder, slot, &ty, operands, span)?;
         builder.emit(plan_assign(
             output,
             RvalueKind::Use(literal(Constant::Unit, span)),

@@ -297,7 +297,13 @@ impl FrameSelection<'_> {
         if let Some(record) = self.program.recorded.namespace_evaluator(self.body, &address)? {
             let suffix = HelperSite::closure_suffix(&site.branches, site.statement);
             let name = crate::closure_lifting::lifted_closure_name(declaration.native_owner(), &suffix);
-            self.declare_retained_native_inputs(&record.facts.demands, intrinsics, location, &name, &mut dependencies)?;
+            self.declare_retained_native_inputs(
+                &record.facts.demands,
+                intrinsics,
+                &location,
+                &name,
+                &mut dependencies,
+            )?;
             dependencies.stored_items.declare_pointer_uses(
                 &name,
                 &BTreeMap::new(),
@@ -351,7 +357,7 @@ impl FrameSelection<'_> {
         };
         let location = |start| indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
         if let Some(facts) = facts {
-            self.declare_retained_native_inputs(facts, intrinsics, location, native_owner, &mut dependencies)?;
+            self.declare_retained_native_inputs(facts, intrinsics, &location, native_owner, &mut dependencies)?;
         } else {
             self.declare_authored_native_inputs(
                 storage,
@@ -382,7 +388,7 @@ impl FrameSelection<'_> {
         &self,
         facts: &FrameDemandFacts,
         intrinsics: &[EnumDeclaration],
-        location: impl Fn(usize) -> SourceSpan + Copy,
+        location: &dyn Fn(usize) -> SourceSpan,
         native_owner: &str,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
@@ -451,7 +457,7 @@ impl FrameSelection<'_> {
         &self,
         facts: &FrameDemandFacts,
         intrinsics: &[EnumDeclaration],
-        location: impl Fn(usize) -> SourceSpan,
+        location: &dyn Fn(usize) -> SourceSpan,
         native_owner: &str,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
@@ -505,7 +511,7 @@ impl FrameSelection<'_> {
                         &facts.storage.pairs,
                         intrinsics,
                         native_owner,
-                        &location(call.start),
+                        location,
                         dependencies,
                     )?;
                 }

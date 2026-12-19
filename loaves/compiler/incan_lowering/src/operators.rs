@@ -394,22 +394,42 @@ fn comparison_argument(
         return Ok(None);
     }
     let other_type = comparison_operand_type(builder, other, span)?;
-    if equality_shape(&other_type).as_ref() == Some(ty) {
+    let Some(reference) = structural_observation_parameter(ty, &other_type)? else {
+        return Ok(None);
+    };
+    let lent = if equality_shape(&other_type).as_ref() == Some(ty) {
         let place = comparison_collection_place(builder, other, span)?;
-        if matches!(other_type, PlanType::SliceRef(_)) {
-            return Ok(Some((other_type, read_place(place, false, span))));
+        if matches!(reference, PlanType::SliceRef(_)) {
+            read_place(place, false, span)
+        } else {
+            list_borrow(builder, place, false, span)?
         }
-        let reference = crate::layout_types::shared_receiver_type(ty.clone())?;
-        return Ok(Some((reference, list_borrow(builder, place, false, span)?)));
-    }
-    if other_type != *ty
-        && !matches!(ty, PlanType::Tuple(_) if tuple_comparison_layout(&other_type) == tuple_comparison_layout(ty))
+    } else {
+        shared_nominal_argument(builder, other, &reference, span)?
+    };
+    Ok(Some((reference, lent)))
+}
+
+/// Select the common guarded comparison ABI from both closed carriers before either operand is evaluated.
+pub(crate) fn structural_observation_parameter(
+    selected: &PlanType,
+    other: &PlanType,
+) -> Result<Option<PlanType>, String> {
+    if !matches!(selected, PlanType::Enum(..) | PlanType::Tuple(_))
+        && equality_shape(selected).as_ref() != Some(selected)
     {
         return Ok(None);
     }
-    let reference = crate::layout_types::shared_receiver_type(ty.clone())?;
-    let lent = shared_nominal_argument(builder, other, &reference, span)?;
-    Ok(Some((reference, lent)))
+    let same_collection = equality_shape(other).as_ref() == Some(selected);
+    let same_tuple =
+        matches!(selected, PlanType::Tuple(_)) && tuple_comparison_layout(other) == tuple_comparison_layout(selected);
+    if !same_collection && !same_tuple && other != selected {
+        return Ok(None);
+    }
+    if same_collection && matches!(other, PlanType::SliceRef(_)) {
+        return Ok(Some(other.clone()));
+    }
+    crate::layout_types::shared_receiver_type(selected.clone()).map(Some)
 }
 
 /// Keep the same native comparison for the selected type, borrowing both operands through the observation.

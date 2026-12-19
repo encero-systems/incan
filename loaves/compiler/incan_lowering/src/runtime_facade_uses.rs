@@ -290,18 +290,21 @@ fn directly_stored_frozen_text(body: &Body, place: &incan_semantics_core::body_i
 /// Lend the fixed display ABI when the checked operand proves it without reading projected storage.
 fn visit_display_facades(body: &Body, value: &Operand, retain: &mut impl FnMut(&'static str)) {
     use incan_semantics_core::body_ir::OwnershipFact;
-    if matches!(value, Operand::Constant(Constant::Str(_))) {
+    if let Operand::Constant(constant) = value
+        && crate::formatting::literal_text(constant).is_some()
+    {
         retain(FrameRuntimeCall::ConcatText.path());
         return;
     }
-    let Some(ty) = checked_scalar_type(body, value) else {
+    let Some(ty) = scalar_builtin_input_type(body, value) else {
         return;
     };
-    if ty == PlanType::String
-        && matches!(value, Operand::Place(read) if matches!(
-            read.fact,
-            OwnershipFact::Copy | OwnershipFact::Clone | OwnershipFact::Borrow
-        ))
+    if ty == PlanType::StringRef
+        || ty == PlanType::String
+            && matches!(value, Operand::Place(read) if matches!(
+                read.fact,
+                OwnershipFact::Copy | OwnershipFact::Clone | OwnershipFact::Borrow
+            ))
     {
         retain(FrameRuntimeCall::CloneText.path());
     } else if let Some(formatter) = ScalarFormatter::for_type(&ty) {

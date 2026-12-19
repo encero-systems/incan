@@ -18,20 +18,22 @@ impl FrameStorageProjection {
     /// Project the same storage for a directly available checked frame.
     pub(crate) fn for_body(body: &Body) -> FrameStorageFacts {
         let mut storage = Self::default();
-        let _: Result<(), std::convert::Infallible> = visit_frame_statements(&body.block.stmts, &mut |statement| {
-            storage.observe(body, statement);
-            Ok(())
-        });
+        let _: Result<(), std::convert::Infallible> =
+            visit_frame_statements(&body.block.stmts, true, &mut |statement| {
+                storage.observe(body, statement);
+                Ok(())
+            });
         storage.finish()
     }
 
     /// Lend only consuming cursor slots when carrier discovery has no need for native pair storage.
     pub(crate) fn taking_slots(body: &Body) -> Vec<i64> {
         let mut storage = Self::default();
-        let _: Result<(), std::convert::Infallible> = visit_frame_statements(&body.block.stmts, &mut |statement| {
-            storage.observe_cursor(&statement.kind);
-            Ok(())
-        });
+        let _: Result<(), std::convert::Infallible> =
+            visit_frame_statements(&body.block.stmts, true, &mut |statement| {
+                storage.observe_cursor(&statement.kind);
+                Ok(())
+            });
         storage.finish().taking
     }
 
@@ -86,10 +88,11 @@ impl FrameStorageProjection {
     }
 }
 
-/// Visit declarations in the same frame's source order. The bodies of closures, generators and defaults have
-/// separate lexical storage. No statement in those scopes can select a local of the enclosing frame.
+/// Visit declarations in source order. Namespace projection collects scoped race arms separately, while callers
+/// inspecting an authored body can include their statements in the same traversal.
 pub(crate) fn visit_frame_statements<E>(
     statements: &[Statement],
+    include_race_arms: bool,
     visit: &mut impl FnMut(&Statement) -> Result<(), E>,
 ) -> Result<(), E> {
     for statement in statements {
@@ -100,24 +103,24 @@ pub(crate) fn visit_frame_statements<E>(
                 ..
             } => {
                 for arm in arms {
-                    visit_frame_statements(&arm.guard_stmts, visit)?;
-                    visit_frame_statements(&arm.body_stmts, visit)?;
+                    visit_frame_statements(&arm.guard_stmts, include_race_arms, visit)?;
+                    visit_frame_statements(&arm.body_stmts, include_race_arms, visit)?;
                 }
             }
-            StatementKind::Race { arms, .. } => {
+            StatementKind::Race { arms, .. } if include_race_arms => {
                 for arm in arms {
-                    visit_frame_statements(&arm.body.stmts, visit)?;
+                    visit_frame_statements(&arm.body.stmts, include_race_arms, visit)?;
                 }
             }
             StatementKind::Loop { body } | StatementKind::UnsafeRegion { body, .. } => {
-                visit_frame_statements(&body.stmts, visit)?;
+                visit_frame_statements(&body.stmts, include_race_arms, visit)?;
             }
             StatementKind::If {
                 then_block, else_block, ..
             } => {
-                visit_frame_statements(&then_block.stmts, visit)?;
+                visit_frame_statements(&then_block.stmts, include_race_arms, visit)?;
                 if let Some(nested) = else_block {
-                    visit_frame_statements(&nested.stmts, visit)?;
+                    visit_frame_statements(&nested.stmts, include_race_arms, visit)?;
                 }
             }
             _ => {}

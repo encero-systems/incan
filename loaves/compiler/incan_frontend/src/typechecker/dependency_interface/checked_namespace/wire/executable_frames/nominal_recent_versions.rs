@@ -12,7 +12,7 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
     let mut required = None;
     for frame in frames {
         required = required.max(recent_frame_version(&frame.demands));
-        if required == Some(Version::DecoratedItems) {
+        if required == Some(Version::RaceCallbacks) {
             break;
         }
     }
@@ -23,10 +23,12 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
 fn recent_frame_version(demands: &FrameDemandFacts) -> Option<Version> {
     let mut required = None;
     for item in &demands.callable_items {
-        if item.original {
-            return Some(Version::DecoratedItems);
-        }
-        required = required.max(Some(Version::CallableItems));
+        let version = if item.original {
+            Version::DecoratedItems
+        } else {
+            Version::CallableItems
+        };
+        required = required.max(Some(version));
     }
     for call in &demands.collection_calls {
         required = required.max(collection_version(&call.kind));
@@ -83,6 +85,7 @@ fn recent_frame_version(demands: &FrameDemandFacts) -> Option<Version> {
 /// Match the minimum recent version for the checked collection operation, including its selected operands.
 fn collection_version(operation: &CollectionCallKind) -> Option<Version> {
     match operation {
+        CollectionCallKind::Race(_) => Some(Version::RaceCallbacks),
         CollectionCallKind::GeneratorMember(_)
         | CollectionCallKind::GeneratorExpression(_)
         | CollectionCallKind::GeneratorZip(_) => Some(Version::GeneratorOperations),
@@ -141,7 +144,9 @@ fn collection_version(operation: &CollectionCallKind) -> Option<Version> {
 
 /// Keep native selector, receiver and default requirements in model version order.
 fn native_call_version(call: &NativeCallFacts) -> Option<Version> {
-    if call.string_conversion_receiver().is_some() {
+    if call.uses_indexed_sequence_operation() {
+        Some(Version::IndexedSequenceOperations)
+    } else if call.string_conversion_receiver().is_some() {
         Some(Version::StaticSnapshotsAndConversions)
     } else if call.uses_ordinary_defaults() {
         Some(Version::OrdinaryDefaults)
@@ -176,6 +181,8 @@ fn static_collection_version(operation: StaticCollectionOperation) -> Option<Ver
         return Some(Version::StaticSnapshotsAndConversions);
     }
     match operation {
+        StaticCollectionOperation::StructuralComparison(_) => Some(Version::GuardedStructuralComparisons),
+        StaticCollectionOperation::SetWrite(_) => Some(Version::GuardedSetWrites),
         StaticCollectionOperation::PatternMatch => Some(Version::StaticMatches),
         StaticCollectionOperation::DictionaryEntry => Some(Version::GuardedEntries),
         StaticCollectionOperation::TextComparison(_)

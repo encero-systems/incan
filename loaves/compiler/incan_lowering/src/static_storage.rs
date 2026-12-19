@@ -54,7 +54,7 @@ use crate::runtime_calls::module_original_positions;
 use crate::statements::is_nominal_type;
 use crate::static_field_writer::StaticFieldWriter;
 use crate::static_guards::{
-    FieldCopy, field_copier, field_copy, field_copy_name, guarded_dictionary_static, guarded_insert,
+    FieldCopy, GuardedHashMutation, field_copier, field_copy, field_copy_name, guarded_dictionary_static,
 };
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::type_parameters::merge_instance_requests;
@@ -1123,7 +1123,7 @@ fn write_static_entry(
     let key = element_operand(builder, index, &types[0], span)?;
     // A dictionary static's own cell takes the one entry under its exclusive guard, so nothing else is copied.
     if let Some((slot, ty)) = guarded_dictionary_static(builder, global)? {
-        return guarded_insert(builder, slot, &ty, vec![key, argument], span);
+        return GuardedHashMutation::Insert.emit(builder, slot, &ty, vec![key, argument], span);
     }
     let receiver = list_base_place(builder, destination, span)?;
     insert_collection(builder, &receiver, vec![key, argument], span)?;

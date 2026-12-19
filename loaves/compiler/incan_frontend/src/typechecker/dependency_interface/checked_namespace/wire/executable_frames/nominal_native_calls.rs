@@ -202,6 +202,9 @@ fn validate_native_call(call: NativeCallFacts, version: NominalFrameVersion) -> 
     if version.has_indexed_list_lengths()
         && (call.indexed_list_length().is_some() || call.indexed_observation().is_some())
     {
+        if call.uses_indexed_sequence_operation() && version < NominalFrameVersion::IndexedSequenceOperations {
+            return Err("indexed sequence operation requires its checked record version".into());
+        }
         return Ok(call);
     }
     if call.uses_method_arguments() {

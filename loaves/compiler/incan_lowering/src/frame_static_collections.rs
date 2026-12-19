@@ -11,8 +11,8 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{
-    CheckedComparison, ClosureBranch, OwnedCloneKind, StaticAccessFacts, StaticCollectionOperation,
-    StaticCollectionReadFacts, StaticReceiverProjection,
+    CheckedComparison, CheckedOperandAccess, CheckedTextInput, ClosureBranch, NativeOperandFacts, OwnedCloneKind,
+    StaticAccessFacts, StaticCollectionOperation, StaticCollectionReadFacts, StaticReceiverProjection,
 };
 
 use crate::collections::{collection_arguments, collection_reference, dictionary_method_signature};
@@ -24,20 +24,26 @@ use crate::helper_sites::HelperSite;
 use crate::layout_types::{native_source_type, shared_receiver_type};
 use crate::nominal_frames::whole_slot;
 use crate::options::retained_carrier_layout;
-use crate::static_guards::{GuardedReadSignature, guarded_collection_declaration};
+use crate::static_guards::{
+    GuardedHashMutation, GuardedReadSignature, guarded_collection_declaration, has_guarded_hash_storage,
+};
 
 /// Keep the same static operand and lexical site as the guarded comparison emitter.
-pub(crate) fn checked_text_comparison(
+pub(crate) fn checked_static_comparison(
     source: &Statement,
     statics: &[StaticDeclaration],
     statement: usize,
     branches: &[ClosureBranch],
 ) -> Option<StaticCollectionReadFacts> {
-    let (comparison, left, right) = match &source.kind {
+    let (operation, left, right) = match &source.kind {
         StatementKind::Assign {
             rvalue: Rvalue::BinaryOp(operator, left, right),
             ..
-        } => (CheckedComparison::from_operator(*operator)?, left, right),
+        } => (
+            StaticCollectionOperation::StructuralComparison(CheckedComparison::from_operator(*operator)?),
+            left,
+            right,
+        ),
         StatementKind::Call {
             callee: Callee::Helper(helper),
             args,
@@ -45,7 +51,7 @@ pub(crate) fn checked_text_comparison(
         } => {
             let [left, right] = args.as_slice() else { return None };
             (
-                CheckedComparison::from_text_helper(*helper)?,
+                StaticCollectionOperation::TextComparison(CheckedComparison::from_text_helper(*helper)?),
                 left.as_one()?,
                 right.as_one()?,
             )
@@ -54,6 +60,9 @@ pub(crate) fn checked_text_comparison(
     };
     for (selected, other) in [(left, right), (right, left)] {
         let Operand::Place(read) = selected else { continue };
+        if !crate::static_observations::StaticObservation::selects_place(&read.place) {
+            continue;
+        }
         let Some(global) = read.place.global() else { continue };
         if global.identity.kind != SemanticSourceTargetKind::Static
             || matches!(other, Operand::Place(read) if read.place.global().is_some())
@@ -75,14 +84,33 @@ pub(crate) fn checked_text_comparison(
                 statement,
                 branches: branches.to_vec(),
             },
-            operation: StaticCollectionOperation::TextComparison(comparison),
+            operation,
             arity: 1,
             result: None,
-            operands: checked_operand(0, other).into_iter().collect(),
+            operands: checked_comparison_input(other).into_iter().collect(),
             match_bindings: Vec::new(),
         });
     }
     None
+}
+
+/// Retain the checked comparison place even when a Copy read needs no ordinary operand preparation.
+fn checked_comparison_input(other: &Operand) -> Option<NativeOperandFacts> {
+    checked_operand(0, other).or_else(|| {
+        let Operand::Place(read) = other else { return None };
+        if read.fact != OwnershipFact::Copy {
+            return None;
+        }
+        let slot = read.place.local_id()?.index();
+        Some(NativeOperandFacts {
+            parameter: 0,
+            value: CheckedTextInput::Local { slot, clone: false },
+            fields: checked_collection_fields(&read.place)?,
+            access: CheckedOperandAccess::Direct,
+            indexed_field: Vec::new(),
+            payload_steps: Vec::new(),
+        })
+    })
 }
 
 /// Retain a selected static value when the native boundary observes or copies it under a guard.
@@ -268,8 +296,8 @@ pub(crate) fn checked_match(
     })
 }
 
-/// Retain the checked dictionary's direct indexed store or exclusive mutation.
-pub(crate) fn checked_dictionary_write(
+/// Retain a guarded hash collection's exact mutation and checked operands.
+pub(crate) fn checked_hashed_write(
     source: &Statement,
     statics: &[StaticDeclaration],
     statement: usize,
@@ -283,7 +311,11 @@ pub(crate) fn checked_dictionary_write(
             let [PlaceElem::Index(key)] = place.projection.as_slice() else {
                 return None;
             };
-            (place, DictMethodId::Insert, [Some(key.as_ref()), Some(value)])
+            (
+                place,
+                StaticCollectionOperation::DictionaryWrite(DictMethodId::Insert),
+                [Some(key.as_ref()), Some(value)],
+            )
         }
         StatementKind::Call {
             callee: Callee::Method(target),
@@ -296,11 +328,22 @@ pub(crate) fn checked_dictionary_write(
             if !read.place.projection.is_empty() || read.fact != OwnershipFact::MutBorrow {
                 return None;
             }
-            let (operation, inputs) = match (target.builtin_dict()?, args.as_slice()) {
-                (DictMethodId::Insert, [_, key, value]) => {
-                    (DictMethodId::Insert, [Some(key.as_one()?), Some(value.as_one()?)])
+            let (operation, inputs) = match (target.builtin_dict(), target.builtin_set(), args.as_slice()) {
+                (Some(DictMethodId::Insert), _, [_, key, value]) => (
+                    StaticCollectionOperation::DictionaryWrite(DictMethodId::Insert),
+                    [Some(key.as_one()?), Some(value.as_one()?)],
+                ),
+                (Some(DictMethodId::Clear), _, [_]) => (
+                    StaticCollectionOperation::DictionaryWrite(DictMethodId::Clear),
+                    [None, None],
+                ),
+                (_, Some(SetMethodId::Add), [_, value]) => (
+                    StaticCollectionOperation::SetWrite(SetMethodId::Add),
+                    [Some(value.as_one()?), None],
+                ),
+                (_, Some(SetMethodId::Clear), [_]) => {
+                    (StaticCollectionOperation::SetWrite(SetMethodId::Clear), [None, None])
                 }
-                (DictMethodId::Clear, [_]) => (DictMethodId::Clear, [None, None]),
                 _ => return None,
             };
             (&read.place, operation, inputs)
@@ -326,7 +369,7 @@ pub(crate) fn checked_dictionary_write(
             statement,
             branches: branches.to_vec(),
         },
-        operation: StaticCollectionOperation::DictionaryWrite(operation),
+        operation,
         arity: inputs.iter().flatten().count(),
         result: None,
         operands: inputs
@@ -628,34 +671,21 @@ fn declare_guarded_receiver(
         let guard = declared_static_guard(storage, slot, signature.name.clone(), false)?;
         return Ok(Some((signature, guard)));
     }
-    if let StaticCollectionOperation::DictionaryWrite(operation) = read.operation {
-        if !matches!(root, PlanType::Dict(..)) || !fields.is_empty() {
+    if let Some(mutation) = GuardedHashMutation::for_operation(read.operation, &root) {
+        if !fields.is_empty() {
             return Ok(None);
         }
-        let parameters = match operation {
-            DictMethodId::Insert => collection_arguments(&root),
-            DictMethodId::Clear => Vec::new(),
-            _ => return Err("unsupported checked guarded dictionary mutation".into()),
-        };
-        declare_native_operands(frame, &read.operands, &parameters, intrinsics, span, externals, effects)?;
-        let operation = incan_lang::lang::surface::dict_methods::as_str(operation);
-        let reference = collection_reference(&root, true);
-        let abi = std::iter::once(reference.clone())
-            .chain(parameters.iter().cloned())
-            .collect();
-        externals.push(crate::collections::collection_declaration(
-            &root,
-            operation,
-            abi,
-            PlanType::Unit,
-            span,
-        )?);
-        let name = crate::static_guards::dictionary_write_name(native_owner, &suffix, operation);
+        let declaration = mutation.declare(&root, span)?;
+        let (reference, parameters) = declaration
+            .parameters
+            .split_first()
+            .ok_or("checked guarded mutation has no receiver")?;
+        declare_native_operands(frame, &read.operands, parameters, intrinsics, span, externals, effects)?;
+        let name = mutation.name(native_owner, &suffix);
         let guard = declared_static_guard(storage, slot, name.clone(), true)?;
-        return Ok(Some((
-            GuardedReadSignature::new(name, reference, &parameters, PlanType::Unit, span),
-            guard,
-        )));
+        let signature = GuardedReadSignature::new(name, reference.clone(), parameters, PlanType::Unit, span);
+        externals.push(declaration);
+        return Ok(Some((signature, guard)));
     }
     declare_guarded_observation(
         frame,
@@ -683,8 +713,27 @@ fn declare_guarded_observation(
     effects: &mut Vec<NativeCallee>,
 ) -> Result<Option<(GuardedReadSignature, CalleeKind)>, String> {
     let fields = &read.receiver.fields;
-    if let StaticCollectionOperation::TextComparison(comparison) = read.operation {
-        if close_field_path(frame, root.clone(), fields, intrinsics)? != PlanType::String {
+    if let StaticCollectionOperation::TextComparison(comparison)
+    | StaticCollectionOperation::StructuralComparison(comparison) = read.operation
+    {
+        let selected = close_field_path(frame, root.clone(), fields, intrinsics)?;
+        if selected != PlanType::String {
+            return declare_structural_observation(
+                frame,
+                read,
+                selected,
+                (storage, slot, root),
+                (native_owner, suffix),
+                comparison,
+                intrinsics,
+                span,
+                externals,
+                effects,
+            );
+        }
+        if read.operation == StaticCollectionOperation::StructuralComparison(comparison) && read.operands.is_empty() {
+            // An untyped scalar literal cannot supply the shared text argument.
+            // Text helper rows select their own ABI even when the argument is a literal.
             return Ok(None);
         }
         let parameter = PlanType::StringRef;
@@ -735,7 +784,7 @@ fn declare_guarded_observation(
             })
             .transpose();
     }
-    let (root_reference, collection) = if fields.is_empty() && matches!(root, PlanType::Dict(..)) {
+    let (root_reference, collection) = if fields.is_empty() && has_guarded_hash_storage(&root) {
         (collection_reference(&root, false), root)
     } else if let PlanType::Model(index, ref label) = root
         && !fields.is_empty()
@@ -745,7 +794,7 @@ fn declare_guarded_observation(
     } else {
         return Ok(None);
     };
-    if !matches!(collection, PlanType::Dict(..) | PlanType::Set(..)) {
+    if !has_guarded_hash_storage(&collection) {
         return Ok(None);
     }
     let (operation, parameters, result) = read_signature(frame, read, &collection, intrinsics)?;
@@ -767,6 +816,67 @@ fn declare_guarded_observation(
         span,
     );
     externals.push(declaration);
+    let guard = declared_static_guard(storage, slot, signature.name.clone(), false)?;
+    Ok(Some((signature, guard)))
+}
+
+/// Close the non-text operand and declare the exact comparison the guarded helper calls.
+fn declare_structural_observation(
+    frame: &FrameSelection<'_>,
+    read: &StaticCollectionReadFacts,
+    selected: PlanType,
+    (storage, slot, root): (&StaticDeclaration, usize, PlanType),
+    (native_owner, suffix): (&str, &str),
+    comparison: CheckedComparison,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<Option<(GuardedReadSignature, CalleeKind)>, String> {
+    let [input] = read.operands.as_slice() else {
+        return Ok(None);
+    };
+    let CheckedTextInput::Local { slot: other_slot, .. } = input.value else {
+        return Ok(None);
+    };
+    let other = match input.access {
+        CheckedOperandAccess::Direct => selected_field_type(frame, other_slot, &input.fields, intrinsics)?,
+        CheckedOperandAccess::IndexedField { .. } => {
+            let Some(other) = crate::frame_indexed_fields::declare_indexed_shared_collection_receiver(
+                frame, other_slot, input, intrinsics, span, externals, effects,
+            )?
+            else {
+                return Ok(None);
+            };
+            other
+        }
+        _ => return Ok(None),
+    };
+    let Some(parameter) = crate::operators::structural_observation_parameter(&selected, &other)? else {
+        return Ok(None);
+    };
+    let (referent, _) = crate::explicit_arguments::reference_contract(&parameter)?;
+    let other = if matches!(referent, PlanType::NativeSlice(_)) {
+        parameter.clone()
+    } else {
+        referent
+    };
+    crate::frame_comparisons::declare_closed_comparison(
+        frame,
+        [selected, other],
+        comparison.operator(),
+        intrinsics,
+        span,
+        externals,
+    )?;
+    let signature = GuardedReadSignature::observation(
+        native_owner,
+        suffix,
+        shared_receiver_type(root)?,
+        [parameter],
+        PlanType::Bool,
+        span,
+    );
     let guard = declared_static_guard(storage, slot, signature.name.clone(), false)?;
     Ok(Some((signature, guard)))
 }
@@ -912,10 +1022,12 @@ fn read_signature(
             dictionary_method_signature(collection, method, crate::plan_indices::plan_index(read.arity + 1))
         }
         StaticCollectionOperation::TextComparison(_)
+        | StaticCollectionOperation::StructuralComparison(_)
         | StaticCollectionOperation::DictionaryEntry
         | StaticCollectionOperation::FieldCopy
         | StaticCollectionOperation::Format(_)
         | StaticCollectionOperation::DictionaryWrite(_)
+        | StaticCollectionOperation::SetWrite(_)
         | StaticCollectionOperation::ListSnapshotWrite(_)
         | StaticCollectionOperation::ListSnapshotSlice
         | StaticCollectionOperation::ListSnapshotIndex

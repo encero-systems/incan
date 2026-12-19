@@ -75,7 +75,7 @@ pub(crate) fn checked_collection_method(body: &Body, statement: &Statement) -> O
         .filter_map(|(slot, input)| {
             let operand = input.as_one()?;
             if stores_arguments(method)
-                && let Some(facts) = crate::frame_native_operands::checked_copied_callable_operand(body, slot, operand)
+                && let Some(facts) = crate::frame_native_operands::checked_whole_callable_operand(body, slot, operand)
             {
                 return Some(facts);
             }

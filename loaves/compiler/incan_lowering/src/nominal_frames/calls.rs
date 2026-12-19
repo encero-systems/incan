@@ -67,7 +67,7 @@ pub(super) fn visit_nominal_calls<E>(
     statements: &[Statement],
     visit: &mut impl FnMut(&Callee, &[ArgumentElement], usize) -> Result<(), E>,
 ) -> Result<(), E> {
-    crate::frame_storage_inputs::visit_frame_statements(statements, &mut |statement| {
+    crate::frame_storage_inputs::visit_frame_statements(statements, true, &mut |statement| {
         if let StatementKind::Call { callee, args, .. } = &statement.kind {
             visit(callee, args, statement.span.start)?;
         }

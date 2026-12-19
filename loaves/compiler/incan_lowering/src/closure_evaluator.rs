@@ -67,8 +67,7 @@ impl LiftedDeclaration {
         let name = lifted_closure_name(owner, &HelperSite::closure_suffix(&site.branches, site.statement));
         let span = indexed_location(line_starts, &HirSourceSpan::new(site.start, site.start), file);
         let mut evaluator = ClosureEvaluator::checked(&name, captures, &signature, &site.defaults, &span)?;
-        evaluator.native_effects = native_effects;
-        evaluator.rust_items = rust_items;
+        evaluator.retain_effects(native_effects, rust_items);
         let mut declarations = vec![Self::Evaluator(evaluator)];
         let carrier = if !captures.is_empty() || is_owned_callable(target) {
             closure_arguments(&signature)?;
@@ -294,6 +293,12 @@ impl ClosureEvaluator {
             native_effects: Vec::new(),
             rust_items: Vec::new(),
         })
+    }
+
+    /// Attach the exact effects retained by this evaluator's checked scope.
+    pub(crate) fn retain_effects(&mut self, calls: Vec<Callee>, rust_items: Vec<String>) {
+        self.native_effects = calls;
+        self.rust_items = rust_items;
     }
 
     /// Lend the evaluator's native declaration independently of its checked executable.

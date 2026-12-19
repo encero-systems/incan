@@ -248,7 +248,7 @@ pub(crate) fn declare_text_dunder(
 }
 
 /// Close the shared structural operator contract after its operand storage is settled.
-fn declare_closed_comparison(
+pub(crate) fn declare_closed_comparison(
     frame: &FrameSelection<'_>,
     inputs: [PlanType; 2],
     operator: BinOp,

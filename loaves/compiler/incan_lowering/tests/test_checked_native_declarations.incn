@@ -1,0 +1,80 @@
+"""Exercise checked native declarations for race callbacks and collection projections."""
+
+const NESTED = [{7}]
+
+static seen: set[int] = Set()
+
+
+model Observation:
+    """Hold guarded values that use vector, tuple, and enum ordering."""
+
+    values: list[int] = [1, 2]
+    entry: tuple[int, str] = (1, "b")
+    option: Option[int] = Some(2)
+
+
+static observation: Observation = Observation()
+
+
+async def test_race_selects_the_first_ready_arm() -> None:
+    """Return the value delivered by the first ready arm's checked callback."""
+    winner = race for value:
+        await first() => value
+        await second() => value
+    assert winner == 1
+
+
+async def first() -> int:
+    """Complete immediately with the first arm's value."""
+    return 1
+
+
+async def second() -> int:
+    """Complete immediately with a distinct value for the second arm."""
+    return 2
+
+
+def test_guarded_set_mutation_and_membership() -> None:
+    """Observe the same guarded set after insertion and after clearing it."""
+    seen.add(7)
+    assert seen.contains(7)
+    seen.clear()
+    assert not seen.contains(7)
+
+
+def test_guarded_structural_comparisons() -> None:
+    """Compare the guarded vector, tuple, and option with their ordinary carriers."""
+    assert ordered_before([1, 3])
+    entry = (1, "c")
+    assert observation.entry < entry
+    assert entry > observation.entry
+    option: Option[int] = Some(3)
+    assert observation.option < option
+
+
+def ordered_before(values: list[int]) -> bool:
+    """Compare a guarded vector with a lent list in both operand positions."""
+    return observation.values < values and values > observation.values
+
+
+def test_baked_frozen_list_index() -> None:
+    """Read the selected nested frozen set before probing its membership."""
+    assert NESTED[0].contains(7)
+
+
+def test_owned_callable_mutation() -> None:
+    """Keep the caller's selected result when an insertion prepares owned callable storage."""
+    mut callbacks: list[Callable[(int) -> int]] = []
+    callbacks.append(multiplier())
+    from_list = callbacks[0]
+    assert from_list(3) == 6
+
+    mut by_index: dict[int, Callable[(int) -> int]] = {}
+    by_index.insert(1, multiplier())
+    from_dict = by_index[1]
+    assert from_dict(4) == 8
+
+
+def multiplier() -> Callable[(int) -> int]:
+    """Return a noncapturing callable with a result observable after insertion."""
+    return (value) => value * 2

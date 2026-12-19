@@ -424,6 +424,28 @@ pub enum CollectionCallKind {
     GeneratorExpression(GeneratorExpressionFacts),
     /// The checked result and ordered sources of a builtin zip.
     GeneratorZip([NativeOperandFacts; 2]),
+    /// A source-ordered race with a checked native callback for each arm.
+    Race(CheckedRace),
+}
+
+/// Checked storage and lexical address of a native two-arm race.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CheckedRace {
+    /// The future and binding slots in source order.
+    pub arms: [CheckedRaceArm; 2],
+    /// The race's position in its enclosing checked block.
+    pub statement: usize,
+    /// The checked regions from the enclosing frame to the race.
+    pub branches: Vec<ClosureBranch>,
+}
+
+/// The frame-local selections supplying one race arm's native callback.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CheckedRaceArm {
+    /// The already constructed future consumed by the race.
+    pub future: usize,
+    /// The checked local initialized with the winning future's value.
+    pub binding: usize,
 }
 
 /// Checked source operands and lexical identity of one generator method.

@@ -233,6 +233,14 @@ nominal_profiles! {
     GeneratorOperations = 76, "namespace nominal frames with generator operations";
     /// Checked named callable reads distinguish the decorated binding from its original value.
     DecoratedItems = 77, "namespace nominal frames with original decorator items";
+    /// Retains registry-selected mutations of guarded sets.
+    GuardedSetWrites = 78, "namespace nominal frames with guarded set writes";
+    /// Retains sort, reduction and extrema on indexed sequence inputs.
+    IndexedSequenceOperations = 79, "namespace nominal frames with indexed sequence operations";
+    /// Retains guarded comparison operands for concrete structural carriers.
+    GuardedStructuralComparisons = 80, "namespace nominal frames with guarded structural comparisons";
+    /// Retains the exact native storage and ordered callback address of races.
+    RaceCallbacks = 81, "namespace nominal frames with checked race callbacks";
 }
 
 impl NominalFrameVersion {

@@ -336,6 +336,9 @@ fn method_access_fields(selected: NominalFrameVersion, projected_operand: &str, 
             ",option<tuple<option<tuple<string,list<{operand}>,option<u64>,u64,{branches}>>,option<tuple<{operand},boolean,u64,u64,{branches}>>,option<tuple<{operand},{operand}>>>>"
         ));
     }
+    if selected >= NominalFrameVersion::RaceCallbacks {
+        method_tail.push_str(",option<tuple<tuple<u64,u64>,tuple<u64,u64>,u64,list<tuple<u64,u64,option<u64>>>>>");
+    }
     format!(
         concat!(
             "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",

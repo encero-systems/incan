@@ -151,9 +151,15 @@ impl NativeCallFacts {
         (fields.is_empty() && indexed_field.is_empty() && payload_steps.is_empty()).then_some((*slot, *key))
     }
 
-    /// Lend the complete indexed path of a length or carrier tag observation.
-    pub fn indexed_observation(&self) -> Option<(usize, &NativeOperandFacts, bool)> {
-        use incan_lang::lang::builtins::{BuiltinFnId, method_from_parts};
+    /// Lend the complete indexed path of a sequence operation or carrier tag observation.
+    pub fn indexed_observation(
+        &self,
+    ) -> Option<(
+        usize,
+        &NativeOperandFacts,
+        Option<incan_lang::lang::builtins::BuiltinFnId>,
+    )> {
+        use incan_lang::lang::builtins::method_from_parts;
         use incan_semantics_core::{HirSourceSpan, SymbolNamespace};
 
         if self.target.origin != SymbolOrigin::Builtin
@@ -168,8 +174,8 @@ impl NativeCallFacts {
         {
             return None;
         }
-        let length = self.sequence_builtin() == Some(BuiltinFnId::Len);
-        if !length {
+        let builtin = self.sequence_builtin();
+        if builtin.is_none() {
             if self.target.namespace != SymbolNamespace::Member || self.target.kind != SemanticSourceTargetKind::Method
             {
                 return None;
@@ -191,7 +197,14 @@ impl NativeCallFacts {
             && operand.fields.is_empty()
             && operand.payload_steps.is_empty()
             && operand.indexed_field.iter().any(|step| step.index_input().is_some()))
-        .then_some((slot, operand, length))
+        .then_some((slot, operand, builtin))
+    }
+
+    /// Identify an indexed sequence operation added after the length and tag observation profile.
+    pub fn uses_indexed_sequence_operation(&self) -> bool {
+        self.indexed_observation().is_some_and(|(_, _, builtin)| {
+            builtin.is_some_and(|builtin| builtin != incan_lang::lang::builtins::BuiltinFnId::Len)
+        })
     }
 
     /// Recognize a canonical compiler-owned sequence function independently of its retained operand.

@@ -458,10 +458,73 @@ fn check_static_collection_fields(mut frame: NominalFrameFacts) -> Result<(), St
         );
     }
 
+    use incan_lang::lang::surface::set_methods::SetMethodId;
+    for (method, arity) in [(SetMethodId::Add, 1), (SetMethodId::Clear, 0)] {
+        let write = frame
+            .demands
+            .static_collections
+            .last_mut()
+            .ok_or("the fixture needs a selected static receiver")?;
+        write.operation = StaticCollectionOperation::SetWrite(method);
+        write.arity = arity;
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(super::decode_nominal_frame_atoms(&encoded)?.1 == super::NominalFrameVersion::GuardedSetWrites);
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+    }
+
+    let read = frame
+        .demands
+        .static_collections
+        .last_mut()
+        .ok_or("missing guarded comparison")?;
+    read.operation = StaticCollectionOperation::StructuralComparison(
+        internal_models_native::namespace_nominal_records::CheckedComparison::Less,
+    );
+    read.arity = 1;
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(super::decode_nominal_frame_atoms(&encoded)?.1 == super::NominalFrameVersion::GuardedStructuralComparisons);
+    assert_eq!(
+        decode_nominal_frames(&encoded)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+    check_race_callbacks(&mut frame)?;
     frame.demands.field_tables[0].0.operation = super::TypeMetadataOperation::FieldCount;
     assert_eq!(
         encode_nominal_frames(&[frame]).err().as_deref(),
         Some("namespace field-table declaration requires the checked fields operation")
     );
+    Ok(())
+}
+
+/// Preserve the selected future/binding pairs and lexical address without storing either callback body.
+fn check_race_callbacks(frame: &mut NominalFrameFacts) -> Result<(), String> {
+    use internal_models_native::namespace_nominal_records::{
+        CheckedRace, CheckedRaceArm, CollectionCallFacts, CollectionCallKind,
+    };
+    frame.local_count = frame.local_count.max(5);
+    frame.demands.collection_calls.push(CollectionCallFacts {
+        local: 4,
+        start: 22,
+        text_literal: None,
+        kind: CollectionCallKind::Race(CheckedRace {
+            arms: [
+                CheckedRaceArm { future: 0, binding: 1 },
+                CheckedRaceArm { future: 2, binding: 3 },
+            ],
+            statement: 6,
+            branches: vec![ClosureBranch {
+                statement: 2,
+                region: ClosureRegion::Else,
+            }],
+        }),
+    });
+    frame.demands.external_order.push(super::ExternalUseOrder::Collection);
+    let frame = &*frame;
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
+    assert!(super::decode_nominal_frame_atoms(&encoded)?.1 == super::NominalFrameVersion::RaceCallbacks);
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
     Ok(())
 }

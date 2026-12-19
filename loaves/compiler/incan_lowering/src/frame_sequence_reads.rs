@@ -5,7 +5,7 @@ use incan_mir_plan_native::{
     Callee as NativeCallee, EnumDeclaration, ExternalFunction, ListLeaf, PlanType, SourceSpan,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, AssertionKind, Body, CallableTarget, Callee, FormatPart, FormatStyle, HelperOp, Operand,
+    AggregateKind, AssertionKind, Body, CallableTarget, Callee, Constant, FormatPart, FormatStyle, HelperOp, Operand,
     OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
@@ -67,11 +67,20 @@ pub(crate) fn visit_sequence_reads(
             ..
         }
         | StatementKind::TryPropagate { operand: value, .. }
-        | StatementKind::If { cond: value, .. }
-        | StatementKind::Assert {
-            kind: AssertionKind::Condition { cond: value },
+        | StatementKind::If { cond: value, .. } => visit(value, false),
+        StatementKind::Assert {
+            kind: AssertionKind::Condition { cond },
+            message,
             ..
-        } => visit(value, false),
+        } => {
+            visit(cond, false);
+            if let Some(message) = message
+                && !matches!(cond, Operand::Constant(Constant::Bool(true)))
+                && crate::frame_format_uses::checked_frozen_format_path(body, message).is_none()
+            {
+                visit(message, false);
+            }
+        }
         StatementKind::Assign {
             rvalue: Rvalue::ResultVariant(variant),
             ..

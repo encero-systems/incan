@@ -18,7 +18,7 @@ use crate::checked_values::scalar_place;
 use crate::decls::{has_derive, library_item};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::formatting::native_format_text;
-use crate::frame::{Builder, external_call, place_type, read_place, temporary, terminate_call};
+use crate::frame::{Builder, emit_declared_external, place_type, read_place, temporary, terminate_call};
 use crate::layout_types::native_source_type;
 use crate::list_methods::materialized_receiver;
 use crate::options::carrier_layout;
@@ -185,12 +185,7 @@ pub fn display_model_place(builder: &mut Builder, place: Place, span: &SourceSpa
 /// Call the exact validated source body or SDK item; a crate call keeps its metadata-checked shared signature.
 fn display_checked_model(builder: &mut Builder, owner: i64, place: Place, span: &SourceSpan) -> Result<Place, String> {
     // The call consumes its selected callee, while the program mapping remains shared.
-    let callee = builder
-        .program
-        .display_functions
-        .iter()
-        .find(|mapping| mapping.owner == owner)
-        .map(|mapping| mapping.callee.clone());
+    let callee = checked_model_display_callee(&builder.program, owner).cloned();
     let Some(callee) = callee else {
         let name = &builder.nominals()[table_position(owner)].name;
         return Err(format!(
@@ -211,21 +206,34 @@ fn display_checked_model(builder: &mut Builder, owner: i64, place: Place, span: 
             );
         }
         CalleeKind::External(path) => {
-            let reference = PlanType::ModelRef(owner, builder.nominals()[table_position(owner)].name.to_string());
-            external_call(
-                builder,
-                &path,
-                vec![reference],
-                PlanType::String,
-                vec![argument],
-                result.clone(),
-                span,
-            );
+            let name = &builder.nominals()[table_position(owner)].name;
+            let declaration = model_display_declaration(path, owner, name, span);
+            emit_declared_external(builder, declaration, vec![argument], result.clone(), span);
         }
         _ => return Err("unsupported Body IR checked display callee kind".into()),
     }
     builder.owned.push(result.local);
     Ok(result)
+}
+
+/// Lend the validated display method selected for the exact closed nominal owner.
+pub(crate) fn checked_model_display_callee(program: &ProgramContext, owner: i64) -> Option<&CalleeKind> {
+    program
+        .display_functions
+        .iter()
+        .find(|display| display.owner == owner)
+        .map(|display| &display.callee)
+}
+
+/// Declare the compiled display method that lends the original model and returns owned text.
+pub(crate) fn model_display_declaration(path: String, owner: i64, name: &str, span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path,
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::ModelRef(owner, name.to_owned())],
+        return_type: PlanType::String,
+        span: span.clone(),
+    }
 }
 
 /// Serialize a retained model with checked serde capability, borrowing its original storage.

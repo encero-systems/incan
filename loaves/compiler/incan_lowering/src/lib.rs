@@ -106,6 +106,7 @@ mod frame_model_deserialize;
 mod frame_native_operands;
 mod frame_payload_reads;
 mod frame_projected_aliases;
+mod frame_races;
 mod frame_resize;
 mod frame_runtime;
 mod frame_rust_items;

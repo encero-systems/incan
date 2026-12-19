@@ -134,6 +134,7 @@ fn collection_tag(kind: &CollectionCallKind) -> usize {
         CollectionCallKind::GeneratorMember(_) => 71,
         CollectionCallKind::GeneratorExpression(_) => 72,
         CollectionCallKind::GeneratorZip(_) => 73,
+        CollectionCallKind::Race(_) => 74,
         CollectionCallKind::Read {
             operation: CheckedSequenceRead::BorrowElement { mutable, .. },
             ..
@@ -314,6 +315,28 @@ fn project_collection_operands(call: &CollectionCallFacts, version: NominalFrame
     }
     if version.has_generator_operations() {
         row.push(generator_operations::project(&call.kind, version));
+    }
+    if version >= NominalFrameVersion::RaceCallbacks {
+        row.push(match &call.kind {
+            CollectionCallKind::Race(race) => {
+                let [left, right] = &race.arms;
+                let arm = |arm: &internal_models_native::namespace_nominal_records::CheckedRaceArm| {
+                    Cell::Tuple(vec![arm.future.project(), arm.binding.project()])
+                };
+                Cell::Some(Box::new(Cell::Tuple(vec![
+                    arm(left),
+                    arm(right),
+                    race.statement.project(),
+                    Cell::List(
+                        race.branches
+                            .iter()
+                            .map(|branch| super::closure_sites::project_closure_branch(branch, version))
+                            .collect(),
+                    ),
+                ])))
+            }
+            _ => Cell::None,
+        });
     }
 }
 

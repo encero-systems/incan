@@ -200,9 +200,21 @@ pub(crate) fn declare_format_carrier(
                 .ok()
                 .and_then(|owner| frame.module.nominal_declarations.get(owner))
                 .ok_or("format declaration lost its checked model")?;
-            if debug
-                || declaration.display_method.is_none()
-                    && (!library_item(declaration).is_empty() || has_derive(&declaration.derives, DeriveId::Display))
+            if !debug && declaration.display_method.is_some() {
+                if let Some(CalleeKind::External(path)) =
+                    crate::model_values::checked_model_display_callee(frame.program, *owner)
+                {
+                    externals.push(crate::model_values::model_display_declaration(
+                        path.clone(),
+                        *owner,
+                        name,
+                        span,
+                    ));
+                }
+                None
+            } else if debug
+                || !library_item(declaration).is_empty()
+                || has_derive(&declaration.derives, DeriveId::Display)
             {
                 Some(PlanType::ModelRef(*owner, name.clone()))
             } else {

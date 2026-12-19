@@ -671,6 +671,8 @@ fn invalid_collection_slots(
             || matches!(&call.kind, CollectionCallKind::GeneratorExpression(facts)
                 if invalid(facts.item) || invalid_operand(&facts.source))
             || matches!(&call.kind, CollectionCallKind::GeneratorZip(inputs) if inputs.iter().any(invalid_operand))
+            || matches!(&call.kind, CollectionCallKind::Race(race)
+                if race.arms.iter().any(|arm| invalid(arm.future) || invalid(arm.binding)))
             || call.kind.uses_iterator()
                 && i64::try_from(call.local)
                     .ok()

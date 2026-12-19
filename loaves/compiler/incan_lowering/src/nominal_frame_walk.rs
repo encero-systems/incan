@@ -279,6 +279,7 @@ fn visit_leaf<'a>(
         }
         StatementKind::Call { .. }
         | StatementKind::Assign { .. }
+        | StatementKind::Race { .. }
         | StatementKind::Await { .. }
         | StatementKind::Drop { .. }
         | StatementKind::Expr { .. } => visit(statement, Some(reached_statement(position, inside_unsafe, reached))),

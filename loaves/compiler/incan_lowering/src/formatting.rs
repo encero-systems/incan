@@ -429,7 +429,7 @@ fn display_enum_storage(
 }
 
 /// Read literal bytes for text observation without discarding the constant's retained storage identity.
-fn literal_text(value: &SourceConstant) -> Option<&str> {
+pub(crate) fn literal_text(value: &SourceConstant) -> Option<&str> {
     match value {
         SourceConstant::Str(text) | SourceConstant::FrozenStr(text) => Some(text),
         _ => None,
