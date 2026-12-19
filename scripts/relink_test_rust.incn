@@ -20,6 +20,7 @@ pub model FixtureRustRecords with RustRecordExtractor:
     """Extract the record inventory from the test sysroot's metadata file."""
 
     def extract(self, _driver: Path, sysroot: str, directory: Path) -> Result[None, str]:
+        """Write synthetic records for the fixture's canonical sysroot so tests exercise the real publisher."""
         return fixture_standard_abi(sysroot, directory)
 
 

@@ -1110,6 +1110,7 @@ model DriverRustRecords with RustRecordExtractor:
     """Read standard Rust records from the installed driver."""
 
     def extract(self, driver: Path, sysroot: str, directory: Path) -> Result[None, str]:
+        """Authenticate the installed driver against this sysroot before writing its standard Rust records."""
         return standard_rust_records(driver, sysroot, directory)
 
 

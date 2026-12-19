@@ -1,0 +1,62 @@
+"""Retain ordered ready positions while other tests wait for their Loaf's initial build."""
+
+from rust::std::collections import BTreeSet, HashMap
+
+
+pub class OvenTestQueue:
+    """A run's remaining admission ranks and the Loaf completions that can release them."""
+
+    order: list[int]
+    rank: list[int]
+    ready: BTreeSet[int]
+    blocked: Dict[str, list[int]]
+    pending: int
+
+    @staticmethod
+    pub def build(loaves: list[str], order: list[int]) -> OvenTestQueue:
+        """Admit each Loaf's first position immediately and index its followers once."""
+        mut ready: BTreeSet[int] = BTreeSet.new()
+        mut rank = [0 for _ in range(len(loaves))]
+        mut blocked: Dict[str, list[int]] = {}
+        for priority in range(len(order)):
+            position = order[priority]
+            rank[position] = priority
+            loaf = loaves[position]
+            if loaf != "" and loaf in blocked:
+                blocked[loaf].append(priority)
+            else:
+                ready.insert(priority)
+                if loaf != "":
+                    blocked[loaf] = []
+        return OvenTestQueue(order=order, rank=rank, ready=ready, blocked=blocked, pending=len(order))
+
+    pub def remaining(self) -> int:
+        """Return the number of ordered positions that have not started."""
+        return self.pending
+
+    pub def eligible(self) -> list[int]:
+        """Read the currently ready positions in the original admission order."""
+        return [self.order[priority] for priority in self.ready.iter().copied()]
+
+    pub def admit(mut self, started: list[int]) -> None:
+        """Clear exactly the positions this admission started."""
+        for position in started:
+            priority = self.rank[position]
+            _ = self.ready.remove(priority)
+            self.pending -= 1
+
+    pub def finished(mut self, loaf: str) -> None:
+        """Move this Loaf's followers to the ready queue at its first completion."""
+        if let Some(followers) = HashMap.remove(self.blocked, loaf):
+            for priority in followers:
+                self.ready.insert(priority)
+
+    pub def admitted(self, count: int) -> list[int]:
+        """Report started positions in result order, preserving the caller's order selection."""
+        mut remaining: set[int] = set()
+        for priority in self.ready.iter().copied():
+            remaining.add(self.order[priority])
+        for followers in self.blocked.values():
+            for priority in followers:
+                remaining.add(self.order[priority])
+        return [position for position in range(count) if position not in remaining]

@@ -79,6 +79,8 @@ from release_processes import (
     stop_child_process_tree,
 )
 
+from oven_test_queue import OvenTestQueue
+
 const GIB: int = 1073741824
 # What one invocation reserves. Peaks measured one invocation at a time, as the summed RSS of its processes and the
 # resident owner: Oven units 3.0 to 3.8 GiB and compiler Loaf tests up to 5.7 GiB. Compiler-Loaf work reserves lowering
@@ -225,41 +227,9 @@ model Admission:
     """The active and waiting invocations after one bounded admission step, plus any fully-drained start error."""
 
     active: list[Running]
-    waiting: list[int]
+    started: list[int]
     errors: list[str]
 
-
-pub model LoafBuilds:
-    """
-    Which Loaf test invocations may start. Each invocation of a Loaf builds it in its own `target` folder, so the
-    first one in admission order leads, and the Loaf's others wait until it has finished and only read what it built.
-    """
-
-    # The leading invocation's position for each Loaf.
-    leads: Dict[str, int]
-    # The Loaves whose leading invocation has finished, passed or not.
-    built: set[str] = set()
-
-    @staticmethod
-    pub def of(planned: list[Invocation], order: list[int]) -> LoafBuilds:
-        """The first invocation of each Loaf in `order` leads that Loaf's build."""
-        mut leads: Dict[str, int] = {}
-        for index in order:
-            if planned[index].loaf != "" and planned[index].loaf not in leads:
-                leads[planned[index].loaf] = index
-        return LoafBuilds(leads=leads)
-
-    pub def ready(self, planned: Invocation, index: int) -> bool:
-        """Whether `planned`, at `index`, may start: a Loaf test once its Loaf is built, any other at once."""
-        if planned.loaf == "":
-            return true
-        root = planned.loaf
-        return root in self.built or (root in self.leads and self.leads[root] == index)
-
-    pub def finish(mut self, planned: Invocation) -> None:
-        """Record that `planned` finished, so the rest of its Loaf may start."""
-        if planned.loaf != "":
-            self.built.add(planned.loaf)
 
 
 def main() -> None:
@@ -786,20 +756,20 @@ def run_pool(
 ) -> Result[PoolOutcome, str]:
     """
     Keep the positions this run admitted so earlier logs cannot stand in for unscheduled work. `order` is the order
-    positions are admitted in; empty admits them in position order. A Loaf's tests wait for its first one to finish
-    (`LoafBuilds`).
+    positions are admitted in. An empty order uses position order. A Loaf's tests wait for its first one to finish.
     """
     reservations = [item.reservation for item in planned]
-    mut waiting = order.clone()
-    if len(waiting) == 0:
-        waiting = [index for index in range(len(planned))]
-    mut builds = LoafBuilds.of(planned, waiting)
+    admission_order = match len(order) == 0:
+        true => [index for index in range(len(planned))]
+        false => order
+    mut waiting = OvenTestQueue.build([item.loaf for item in planned], admission_order)
     mut active: list[Running] = []
     mut failed: list[int] = []
     pool_started = Instant.now()
     guarded_memory = guarded_release_memory(host_memory())
     mut keep_residents = false
-    while len(waiting) > 0 or len(active) > 0:
+    mut capacity_changed = true
+    while waiting.remaining() > 0 or len(active) > 0:
         settled = settle_active(oven, active, ignored_prefix, trace)
         for position in settled.failed:
             failed.append(position)
@@ -807,10 +777,11 @@ def run_pool(
             return Err("; ".join(settled.errors))
         if settled.stopped:
             break
-        still = [item.position for item in settled.running]
+        completed = len(active) != len(settled.running)
+        still = set([item.position for item in settled.running])
         for item in active:
             if item.position not in still:
-                builds.finish(planned[item.position])
+                waiting.finished(planned[item.position].loaf)
                 keep_residents = keep_residents or planned[item.position].serves_next
         # Nothing the pool started is running, so only an invocation still waiting could use what they left in the home.
         if let Some(residents) = quiet:
@@ -823,20 +794,20 @@ def run_pool(
                         None => residents.retire()?
                 keep_residents = false
 
-        ready = [index for index in waiting if builds.ready(planned[index], index)]
-        if guarded_memory > 0 and len(ready) > 0 and len(settled.running) == 0:
-            await_release_headroom(guarded_memory)?
-        admission = start_waiting(
-            oven, planned, reservations, ready, settled.running, jobs, memory, trace, pool_started,
-        )
-        if len(admission.errors) > 0:
-            return Err("; ".join(admission.errors))
-        started = [index for index in ready if index not in admission.waiting]
-        waiting = [index for index in waiting if index not in started]
-        active = admission.active
+        active = settled.running
+        if (capacity_changed or completed) and len(active) < jobs:
+            ready = waiting.eligible()
+            if guarded_memory > 0 and len(ready) > 0 and len(active) == 0:
+                await_release_headroom(guarded_memory)?
+            admission = start_waiting(oven, planned, reservations, ready, active, jobs, memory, trace, pool_started)
+            if len(admission.errors) > 0:
+                return Err("; ".join(admission.errors))
+            waiting.admit(admission.started)
+            active = admission.active
+        capacity_changed = false
         if len(active) > 0:
             sleep(Duration.from_millis(20))
-    return Ok(PoolOutcome(started=[index for index in range(len(planned)) if index not in waiting], failed=sorted(failed)))
+    return Ok(PoolOutcome(started=waiting.admitted(len(planned)), failed=sorted(failed)))
 
 
 def settle_active(
@@ -1016,8 +987,7 @@ def start_waiting(
         write_stderr("\n".join(errors) + "\n")
         errors += stop_owned_children(oven, running, trace)
         running = []
-    remaining = [index for index in waiting if index not in started]
-    return Admission(active=running, waiting=remaining, errors=errors)
+    return Admission(active=running, started=started, errors=errors)
 
 
 pub def custody_due(probed_ms: Option[int], elapsed_ms: int) -> bool:
