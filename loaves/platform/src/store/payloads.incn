@@ -85,17 +85,25 @@ def register_payloads(root: Path, digests: list[str]) -> Result[list[PreparedPay
     """Pin one batch in order while opening at most one lease per distinct digest."""
     directory = payload_lease_directory(root)
     ensure_directory(directory)?
+    mut prepared: list[PreparedPayload] = []
+    register_payload_batch(directory, digests, prepared)?
+    return Ok(prepared)
+
+
+def register_payload_batch(
+    directory: Path, digests: list[str], mut prepared: list[PreparedPayload],
+) -> Result[None, StoreError]:
+    """Keep earlier pins in caller-owned storage so an error releases the gate before dropping them."""
     gate = payload_registration_gate(directory)
     held = lock_payload_registrations(directory)?
     mut pins: dict[str, PreparedPayload] = {}
-    mut prepared: list[PreparedPayload] = []
     for digest in digests:
         if digest not in pins:
             path = directory.joinpath(digest)
             pin = acquire_reader(path, gate).map_err((error) => io_failure(path, error))?
             pins[digest] = PreparedPayload(digest=digest, pin=Rc.new(pin))
         prepared.append(pins[digest])
-    return Ok(prepared)
+    return Ok(None)
 
 
 pub def put_payload(root: Path, source: Path) -> Result[PreparedPayload, StoreError]:

@@ -250,12 +250,14 @@ def reclaim_one(root: Path, mut graph: ReleaseState, key: str, previous: Option[
     mut physical_file = not key.startswith("p:")
     if key.startswith("v:"):
         lease = release_reader_path(root, key[2:], item)
-        if let ReaderStatus.Live = probe_reader(lease).map_err((error) => io_failure(lease, error))?:
-            graph.enqueue(key)
-            return Ok(None)
-        entry = lock_entry(lease)
-        if entry.is_file():
-            entry.store_unlink().map_err((error) => io_failure(entry, error))?
+        match probe_reader(lease).map_err((error) => io_failure(lease, error))?:
+            ReaderStatus.Live =>
+                graph.enqueue(key)
+                return Ok(None)
+            ReaderStatus.Ended(held) =>
+                entry = lock_entry(lease)
+                entry.store_unlink().map_err((error) => io_failure(entry, error))?
+            ReaderStatus.Absent => pass
         physical_file = false
     elif key.startswith("r:"):
         directory = backing_reader_directory(root, key[2:])

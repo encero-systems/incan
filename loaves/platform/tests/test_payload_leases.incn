@@ -1,6 +1,7 @@
 """A payload preparation survives concurrent adoption and leaves reclaimable registrations on interruption."""
 
 from rust::std::env import current_exe
+from rust::std::mem import drop
 from rust::std::process import Command, exit
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
@@ -11,11 +12,80 @@ from loaf.store.collection import collect_records
 from loaf.store.disk import root as disk_root
 from loaf.store.memory import root as memory_root
 from loaf.store.path import StorePath
-from loaf.store.payloads import PayloadGeneration, PayloadInput, payload_path, pin_payload, prepare_payloads
-from loaf.store.reader_leases import lock_entry
+from loaf.store.payloads import (
+    PayloadGeneration, PayloadInput, lock_payload_registrations, payload_lease_directory, payload_path,
+    payload_registration_gate, pin_payload, prepare_payloads,
+)
+from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
 
 const CHILD_ROOT: str = "INCAN_TEST_PAYLOAD_PREPARATION_ROOT"
+const RETIRE_ROOT: str = "INCAN_TEST_PAYLOAD_RETIREMENT_ROOT"
 const UNINSTALLED: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+
+pub def test_payload_preparation_retires_after_registration_contention() -> Result[None, str]:
+    """Finish a preparation while another process owns the registration gate, then check memory cleanup."""
+    child = read(RETIRE_ROOT).unwrap_or("")
+    if child != "":
+        return finish_preparation(disk_root(child))
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(directory.path().0)
+    retire_with_peer(root)?
+    no_payload_registrations(root)?
+    memory = memory_root()
+    prepared = store_result(pin_payload(memory, UNINSTALLED))?
+    drop(prepared)
+    no_payload_registrations(memory)?
+    return Ok(None)
+
+
+def retire_with_peer(root: StorePath) -> Result[None, str]:
+    """Let a child end its shared interest while the parent briefly excludes registrations."""
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    mut command = Command.new(executable)
+    command.args(["--exact", "test_payload_preparation_retires_after_registration_contention", "--test-threads=1"])
+    command.env(RETIRE_ROOT, root.value)
+    mut writer = command.spawn().map_err((error) => str(error))?
+    synchronized = hold_gate_during_retirement(root)
+    status = writer.wait().map_err((error) => str(error))?
+    synchronized?
+    assert status.success(), "the preparation holder failed"
+    return Ok(None)
+
+
+def hold_gate_during_retirement(root: StorePath) -> Result[None, str]:
+    """Keep admission excluded until the child's shared interest has actually ended."""
+    await_file(root.joinpath("ready"))?
+    gate = store_result(lock_payload_registrations(payload_lease_directory(root)))?
+    store_io_result(root.joinpath("continue").store_write_bytes(b""))?
+    logical = payload_lease_directory(root).joinpath(UNINSTALLED)
+    start = Instant.now()
+    while start.elapsed() < Duration.from_secs(10u64):
+        if let ReaderStatus.Ended(held) = store_io_result(probe_reader(logical))?:
+            drop(held)
+            drop(gate)
+            return Ok(None)
+        sleep(Duration.from_millis(10u64))
+    drop(gate)
+    return Err("the child did not end its shared interest while the gate was owned")
+
+
+def finish_preparation(root: StorePath) -> Result[None, str]:
+    """Drop the last independent preparation only after the parent has acquired the gate."""
+    prepared = store_result(pin_payload(root, UNINSTALLED))?
+    store_io_result(root.joinpath("ready").store_write_bytes(b""))?
+    await_file(root.joinpath("continue"))?
+    drop(prepared)
+    return Ok(None)
+
+
+def no_payload_registrations(root: StorePath) -> Result[None, str]:
+    """Count only leases. The directory also holds the stable registration gate."""
+    directory = payload_lease_directory(root)
+    gate_entry = lock_entry(payload_registration_gate(directory)).value
+    entries = [entry for entry in store_io_result(directory.store_children())? if entry.value != gate_entry]
+    assert len(entries) == 0, "ended preparation stayed registered"
+    return Ok(None)
 
 
 pub def test_payload_preparation_retires_after_concurrent_adoption() -> Result[None, str]:

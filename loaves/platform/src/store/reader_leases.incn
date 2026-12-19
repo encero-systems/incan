@@ -1,11 +1,15 @@
 """Scoped snapshot reader leases share a stable name while registration is serialized by the lifecycle gate."""
 
-from rust::std::fs import File, OpenOptions
+from rust::std::fs import File, OpenOptions, remove_file, symlink_metadata
 from rust::std::io import ErrorKind
+from rust::std::mem import drop, replace
+from rust::std::ops import Drop
 from rust::std::os::fd import AsFd
+from rust::std::os::unix::fs import MetadataExt
 from rust::std::path import absolute
+from rust::std::rc import Rc
+from rust::std::sync import Arc
 from rust::rustix::fs import FlockOperation, flock
-from rust::incan_platform_clock import RetiringReader
 from rust::incan_std_primitives::locking import LockGuard as NativeLockGuard
 from std.primitives.locking import LockGuard
 from loaf.store.path import StoreIoError, StorePath as Path
@@ -15,8 +19,63 @@ from loaf.store.path import StoreIoError, StorePath as Path
 pub enum ReaderLease:
     """An owned registration for an exact snapshot and view."""
 
-    Disk(RetiringReader)
-    Memory(LockGuard)
+    Disk(Arc[DiskReader])
+    Memory(Rc[MemoryReader])
+
+
+pub class DiskReader with Drop:
+    """One independently locked descriptor. Clones share its lifetime through the owning lease."""
+
+    file: Option[Arc[File]]
+    entry: str
+    gate: str
+
+    @staticmethod
+    pub def open(entry: str, gate: str) -> Result[DiskReader, StoreIoError]:
+        """Admit this shared holder while its registration gate excludes removal."""
+        file = shared_reader(entry).map_err((error) => StoreIoError(path=entry, detail=error))?
+        return Ok(DiskReader(file=Some(Arc.new(file)), entry=entry, gate=gate))
+
+    def drop(mut self) for Drop -> None:
+        """Only the last owner of this descriptor can end its shared interest."""
+        if let Some(shared) = replace[Option[Arc[File]]](self.file, None):
+            if let Some(file) = Arc.into_inner[File](shared):
+                self.retire(file)
+
+    def retire(self, file: Borrowed[File]) -> None:
+        """Retire the verified entry while the registration gate excludes all openers."""
+        # End shared interest first. The last departing reader can then retire the registration.
+        if flock(file.as_fd(), FlockOperation.Unlock).is_err():
+            return
+        mut options = OpenOptions.new()
+        options.read(true).write(true)
+        if let Ok(gate) = options.open(self.gate):
+            if flock(gate.as_fd(), FlockOperation.LockExclusive).is_err():
+                return
+            if flock(file.as_fd(), FlockOperation.NonBlockingLockExclusive).is_err():
+                return
+            if still_named(file, self.entry).unwrap_or(false):
+                _ = remove_file(self.entry)
+
+
+pub class MemoryReader with Drop:
+    """One independent shared holder of a lease in a single-threaded memory placement."""
+
+    path: Path
+    guard: Option[LockGuard]
+
+    @staticmethod
+    pub def open(path: Path) -> Result[MemoryReader, StoreIoError]:
+        """Keep the placement's anchor with the name needed for its retirement."""
+        guard = path.store_lock_shared()?
+        return Ok(MemoryReader(path=path, guard=Some(guard)))
+
+    def drop(mut self) for Drop -> None:
+        """End this hold before trying to remove the registration shared by all holders."""
+        self.guard = None
+        if let Ok(ReaderStatus.Ended(held)) = probe_reader(self.path):
+            _ = lock_entry(self.path).store_unlink()
+            drop(held)
 
 
 pub enum ReaderStatus:
@@ -28,14 +87,12 @@ pub enum ReaderStatus:
 
 
 pub def acquire_reader(path: Path, gate: Path) -> Result[ReaderLease, StoreIoError]:
-    """Take a snapshot lease while the caller owns the lifecycle gate."""
+    """Take a lease while the caller owns its registration gate and release that gate before dropping the lease."""
     if path.placement != "disk":
-        return Ok(ReaderLease.Memory(path.store_lock_shared()?))
+        return Ok(ReaderLease.Memory(Rc.new(MemoryReader.open(path)?)))
     entry = absolute_entry(lock_entry(path))?
     lifecycle = absolute_entry(lock_entry(gate))?
-    name = entry.value
-    file = shared_reader(entry).map_err((error) => StoreIoError(path=name, detail=error))?
-    return Ok(ReaderLease.Disk(RetiringReader.new(file, name, lifecycle.value)))
+    return Ok(ReaderLease.Disk(Arc.new(DiskReader.open(entry.value, lifecycle.value)?)))
 
 
 pub def probe_reader(path: Path) -> Result[ReaderStatus, StoreIoError]:
@@ -65,13 +122,24 @@ def absolute_entry(path: Path) -> Result[Path, StoreIoError]:
     return Ok(path.at(name.to_string_lossy().into_owned()))
 
 
-def shared_reader(entry: Path) -> Result[File, str]:
-    """Open or reuse the registered name while the lifecycle gate serializes creators and removal."""
+def shared_reader(entry: str) -> Result[File, str]:
+    """Open or reuse the registered name while the caller's gate serializes creators and removal."""
     mut options = OpenOptions.new()
     options.read(true).write(true).create(true).truncate(false)
-    file = options.open(entry.value).map_err((error) => str(error))?
+    file = options.open(entry).map_err((error) => str(error))?
     flock(file.as_fd(), FlockOperation.LockShared).map_err((error) => str(error))?
     return Ok(file)
+
+
+def still_named(file: Borrowed[File], entry: str) -> Result[bool, str]:
+    """Verify the pathname still selects this locked descriptor before unlinking it."""
+    opened = file.metadata().map_err((error) => str(error))?
+    match symlink_metadata(entry):
+        Ok(named) => return Ok(opened.dev() == named.dev() and opened.ino() == named.ino())
+        Err(error) =>
+            if error.kind() == ErrorKind.NotFound:
+                return Ok(false)
+            return Err(str(error))
 
 
 def disk_probe(entry: Path) -> Result[ReaderStatus, str]:
@@ -85,7 +153,8 @@ def disk_probe(entry: Path) -> Result[ReaderStatus, str]:
             return Err(str(error))
         Ok(file) =>
             match flock(file.as_fd(), FlockOperation.NonBlockingLockExclusive):
-                Ok(_) => return Ok(ReaderStatus.Ended(LockGuard(NativeLockGuard.file(file))))
+                Ok(_) =>
+                    return Ok(ReaderStatus.Ended(LockGuard(NativeLockGuard.file(file))))
                 Err(error) =>
                     if error.kind() == ErrorKind.WouldBlock:
                         return Ok(ReaderStatus.Live)

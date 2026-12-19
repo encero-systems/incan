@@ -3,6 +3,7 @@
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.directory_retention import RetainedRuntimeReceipt
 from store_selection_records import encode_binding, read_binding
+from rust::std::sync import Arc
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.encoding.hex import hexlify
@@ -24,6 +25,7 @@ from unit_publication import published_identity
 from rust_target import compiler_version, deployment_target
 from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value, selected_value
 from pub::incan_platform.store import ReaderLease, Snapshot, begin, commit, delete, get, lease, put
+from pub::incan_platform.store.reader_leases import DiskReader
 from store_path_conversion import claim, snapshot
 from toolchain_types import InstalledCompiler, NativeCrate, Toolchain
 from installation_capability import (
@@ -53,18 +55,21 @@ model ReadScope:
     """One pinned bakery revision and, for a short CLI command, its selected installation page."""
 
     revision: str = ""
-    held: Option[ReaderLease] = None
+    held: Option[Arc[DiskReader]] = None
     command: bool = false
     validated: str = ""
     directory: str = ""
 
-    def pin(mut self, view: Snapshot) -> Result[ReaderLease, str]:
-        """Share one lease across readers of the same immutable view; a different view replaces its guard."""
+    def pin(mut self, view: Snapshot) -> Result[Arc[DiskReader], str]:
+        """Share the installation's disk lease across readers of its immutable view."""
         revision = f"{view.root.value}\n{view.generation}\n{view.digest}\n{view.view}"
         if self.revision != revision:
-            self.held = match view.pin.clone():
-                Some(pin) => Some(pin)
-                None => Some(store_result(lease(view))?)
+            pin = match view.pin.clone():
+                Some(held) => held
+                None => store_result(lease(view))?
+            match pin:
+                ReaderLease.Disk(held) => self.held = Some(held)
+                ReaderLease.Memory(_) => return Err("the installation catalog requires a disk lease")
             self.revision = revision
         match self.held:
             None => return Err("installation read scope has no lease")

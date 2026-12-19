@@ -1,6 +1,9 @@
 """A collection shares an old manifest across independent live view registrations."""
 
 from rust::std::mem import drop
+from rust::std::env import current_exe
+from rust::std::process import Command, exit
+from std.primitives.environ import read
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store import Snapshot, begin, check_retained, claim, commit_group, get, lease, put, snapshot, view_snapshot
@@ -8,9 +11,128 @@ from loaf.store.collection import collect_layouts
 from loaf.store.disk import root as disk_root
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import observe_work
+from loaf.store.memory import root as memory_root
+from loaf.store.path import StorePath
+from loaf.store.reader_leases import DiskReader, lock_entry
+from loaf.store.release_readers import exact_reader_path
 from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
 
 static reads: dict[str, int] = {}
+const CRASH_ROOT: str = "INCAN_TEST_INTERRUPTED_SNAPSHOT_ROOT"
+
+
+pub def test_snapshot_registrations_end_with_the_last_reader() -> Result[None, str]:
+    """Release every snapshot kind's last reader on disk and in memory."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    release_snapshots(disk_root(scratch.path().0))?
+    release_snapshots(memory_root())?
+    return Ok(None)
+
+
+def release_snapshots(root: StorePath) -> Result[None, str]:
+    """Cover both layout protocols and an empty view of a committed managed manifest."""
+    legacy = root.joinpath("legacy")
+    managed = root.joinpath("managed").managed()
+    write_reader_view(legacy)?
+    write_reader_view(managed)?
+    release_snapshot(legacy, "populated", "leases")?
+    release_snapshot(managed, "populated", "root-readers")?
+    release_snapshot(managed, "empty", "manifest-readers")?
+    return Ok(None)
+
+
+def release_snapshot(root: StorePath, name: str, kind: str) -> Result[None, str]:
+    """A second independent lease and its clones retain the file until the final drop."""
+    mut view = store_result(snapshot(root, name))?
+    held = store_result(lease(view))?
+    another = store_result(lease(view))?
+    cloned = another.clone()
+    view.pin = None
+    logical = exact_reader_path(view)
+    entry = lock_entry(logical)
+    directory = entry.parent()
+    assert directory.name() == kind or directory.parent().name() == kind
+    drop(held)
+    drop(another)
+    assert entry.is_file(), f"{kind} lost its live registration"
+    drop(cloned)
+    assert len(store_io_result(directory.store_children())?) == 0, f"{kind} kept its ended lease"
+    # A subsequent holder must register again after normal cleanup.
+    reopened = store_result(lease(view))?
+    assert entry.is_file()
+    drop(reopened)
+    assert not entry.exists()
+    if root.placement == "disk":
+        release_disk_clones(entry, root.joinpath("locks/lifecycle"))?
+    return Ok(None)
+
+
+def release_disk_clones(entry: StorePath, gate: StorePath) -> Result[None, str]:
+    """Direct copies of a descriptor owner keep its lock until the last copy ends."""
+    lifecycle = store_io_result(gate.store_lock_exclusive())?
+    reader = store_io_result(DiskReader.open(entry.value, lock_entry(gate).value))?
+    drop(lifecycle)
+    duplicate = reader.clone()
+    drop(duplicate)
+    assert entry.is_file(), "dropping a descriptor copy retired its live registration"
+    drop(reader)
+    assert not entry.exists(), "the last descriptor owner left its registration behind"
+    return Ok(None)
+
+
+pub def test_collection_removes_registrations_left_by_a_process_exit() -> Result[None, str]:
+    """Reap real abandoned snapshot locks from the existing collection walk."""
+    child = read(CRASH_ROOT).unwrap_or("")
+    if child != "":
+        return abandon_snapshot_registrations(disk_root(child))
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(scratch.path().0)
+    legacy = root.joinpath("legacy")
+    managed = root.joinpath("managed").managed()
+    write_reader_view(legacy)?
+    write_reader_view(managed)?
+    entries = [
+        snapshot_registration(legacy, "populated")?,
+        snapshot_registration(managed, "populated")?,
+        snapshot_registration(managed, "empty")?,
+    ]
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    mut command = Command.new(executable)
+    command.args(["--exact", "test_collection_removes_registrations_left_by_a_process_exit", "--test-threads=1"])
+    command.env(CRASH_ROOT, root.value)
+    status = command.status().map_err((error) => str(error))?
+    assert status.code() == Some(86i32), "the child did not exit while holding its leases"
+    for entry in entries:
+        assert entry.is_file(), f"interrupted holder left no registration at {entry.value}"
+    _ = store_result(collect_layouts(legacy))?
+    _ = store_result(collect_layouts(managed))?
+    for entry in entries:
+        assert not entry.exists(), f"collection kept {entry.value}"
+    return Ok(None)
+
+
+def abandon_snapshot_registrations(root: StorePath) -> Result[None, str]:
+    """Exit without running scope cleanup while each registration is open."""
+    legacy = store_result(snapshot(root.joinpath("legacy"), "populated"))?
+    managed = root.joinpath("managed").managed()
+    populated = store_result(snapshot(managed, "populated"))?
+    empty = store_result(snapshot(managed, "empty"))?
+    unbound = store_result(lease(empty))?
+    assert legacy.pin is not None and populated.pin is not None
+    exit(86)
+
+
+def snapshot_registration(root: StorePath, name: str) -> Result[StorePath, str]:
+    """Find the registration path owned by this exact snapshot."""
+    view = store_result(snapshot(root, name))?
+    return Ok(lock_entry(exact_reader_path(view)))
+
+
+def write_reader_view(root: StorePath) -> Result[None, str]:
+    """Publish a view so its legacy and grouped registrations have real manifests."""
+    view = store_result(snapshot(root, "populated"))?
+    _ = store_result(commit_group([put(begin(view), "key", b"reader value")]))?
+    return Ok(None)
 
 
 pub def test_collection_reads_one_manifest_for_its_live_views() -> Result[None, str]:
