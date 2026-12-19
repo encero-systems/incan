@@ -176,12 +176,14 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
             })
         },
     );
-    incan_frontend::loaf_index::install_directory_reader(|path, top, seal, prefix, maximum| {
+    incan_frontend::loaf_index::install_directory_reader(|path, top, seal, prefixes, member, ordinary, maximum| {
         let answer = incan_worker_host_native::read_directory(
             path,
             top,
             seal,
-            prefix,
+            prefixes,
+            member,
+            ordinary,
             i64::try_from(maximum).map_err(|error| {
                 format!("directory read limit {maximum} does not fit a signed 64-bit count: {error}")
             })?,

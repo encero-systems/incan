@@ -35,6 +35,7 @@ pub from pub::incan_platform.store.index import (
     Entry,
     IndexError,
     Location,
+    entries_with_prefixes,
     find,
     limited_entries_with_prefix,
     page_checked_bytes,

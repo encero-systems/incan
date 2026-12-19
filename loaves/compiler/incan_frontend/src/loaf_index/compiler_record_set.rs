@@ -541,23 +541,19 @@ fn read_group(
         tracing::trace!(target: "incan::invocation", phase = "reuse", loaf = name);
         return Ok(Some(group));
     }
-    let entries = {
-        let _selection = tracing::trace_span!(
-            target: "incan::invocation",
-            "incan_frontend::select_compiler_record_group",
-            loaf = name
-        )
-        .entered();
-        set.members(&prefix, None, 0)
-            .map_err(|reason| unreadable(dir, name, reason))?
-    };
+    let prefixes = RecordFamily::ALL
+        .into_iter()
+        .map(RecordFamily::as_str)
+        .filter(|family| projection.admits(family))
+        .map(|family| format!("{prefix}{family}/"))
+        .collect();
+    let entries = set
+        .ordinary_members(prefixes)
+        .map_err(|reason| unreadable(dir, name, reason))?;
     if entries.is_empty() {
         return Ok(None);
     }
-    let selected = select_records(entries.iter().collect(), &prefix, dir, name)?
-        .into_iter()
-        .filter(|(family, ordinal, _)| projection.admits(family) && *ordinal < REACHABLE_DECLARATION_ORDINAL)
-        .collect::<Vec<_>>();
+    let selected = select_records(entries.iter().collect(), &prefix, dir, name)?;
     let records = selected.len();
     let _invocation = tracing::trace_span!(
         target: "incan::invocation",

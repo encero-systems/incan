@@ -442,14 +442,14 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
         check: |root| {
             let (set, _, facts_read) = documented_set(root.path())?;
             let dir = root.path().join("debug");
-            for projection in [Projection::Complete, Projection::Execution] {
-                read_group(&set, &dir, "probe_loaf", projection)?.ok_or("the group is installed")?;
+            for _ in 0..2 {
+                read_group(&set, &dir, "probe_loaf", Projection::Execution)?.ok_or("the group is installed")?;
+                assert_eq!(
+                    set.reads(),
+                    facts_read,
+                    "the compile opens only the metadata and contract facts"
+                );
             }
-            assert_eq!(
-                set.reads(),
-                facts_read,
-                "the compile opens only the metadata and contract facts"
-            );
             Ok(())
         },
     },
