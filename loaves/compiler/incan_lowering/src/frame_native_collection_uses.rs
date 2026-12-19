@@ -12,7 +12,14 @@ impl FrameSelection<'_> {
     /// Declare each selected collection operation and any lifted helper the checked source requires.
     pub(super) fn declare_collection_input(
         &self,
-        (call, position): (&CollectionCallFacts, Option<usize>),
+        (call, position, lexical): (
+            &CollectionCallFacts,
+            Option<usize>,
+            Option<(
+                &[internal_models_native::namespace_nominal_records::ClosureBranch],
+                usize,
+            )>,
+        ),
         pairs: &[i64],
         intrinsics: &[EnumDeclaration],
         native_owner: &str,
@@ -21,6 +28,30 @@ impl FrameSelection<'_> {
     ) -> Result<(), String> {
         let span = &location(call.start);
         match &call.kind {
+            CollectionCallKind::Method(method) => {
+                let storage = crate::frame_collection_methods::declare_collection_method(
+                    self,
+                    call.local,
+                    method,
+                    intrinsics,
+                    (native_owner, span),
+                    (&mut dependencies.externals, &mut dependencies.calls),
+                    (&mut dependencies.stored_items, &mut dependencies.guarded_helpers),
+                )?;
+                if crate::frame_collection_methods::closes_list_method(method.method) {
+                    let selected = storage
+                        .map(|storage| {
+                            dependencies
+                                .externals
+                                .last()
+                                .map(|external| (storage, external))
+                                .ok_or("checked collection method has no chosen ABI")
+                        })
+                        .transpose()?;
+                    dependencies.operations.list_method(position, lexical, selected)?;
+                }
+                return Ok(());
+            }
             CollectionCallKind::TupleOperand(input) => {
                 return crate::frame_source_operands::declare_tuple_operand(
                     self,

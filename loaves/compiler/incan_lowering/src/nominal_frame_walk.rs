@@ -33,6 +33,13 @@ pub(crate) struct ReachedStatement<'a> {
     pub(super) generator_expression: Option<crate::frame_generator_expressions::GeneratorExpressionSite<'a>>,
 }
 
+impl<'a> ReachedStatement<'a> {
+    /// Lend the same source position used to build the checked lexical directory.
+    pub(crate) fn lexical_address(self) -> (&'a [ClosureBranch], usize) {
+        (self.branches, self.position)
+    }
+}
+
 /// A declaration input and the original statement's position within its active executable.
 pub(super) type DeclarationVisit<'body, 'visit> = dyn FnMut(&'body Statement, Option<ReachedStatement<'_>>) + 'visit;
 

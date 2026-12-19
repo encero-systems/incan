@@ -536,7 +536,7 @@ impl FrameSelection<'_> {
                 ExternalUseOrder::Collection => {
                     let (position, call) = list.next().ok_or(mismatch)?;
                     self.declare_collection_input(
-                        (call, Some(position)),
+                        (call, Some(position), None),
                         &facts.storage.pairs,
                         intrinsics,
                         native_owner,

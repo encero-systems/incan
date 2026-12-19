@@ -103,6 +103,82 @@ impl OperationClosure {
         Ok(())
     }
 
+    /// Close a vector method from the exact declared target, callable arguments and native result.
+    pub(crate) fn list_method(
+        &mut self,
+        fact: Option<usize>,
+        lexical: Option<(
+            &[internal_models_native::namespace_nominal_records::ClosureBranch],
+            usize,
+        )>,
+        selected: Option<(
+            incan_mir_plan_native::PlanType,
+            &incan_mir_plan_native::ExternalFunction,
+        )>,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::{CollectionOperation, OperationRefusal};
+
+        let address = if let Some(position) = fact {
+            let Some(retained) = &self.retained else { return Ok(()) };
+            *retained
+                .facts
+                .get(&(OperationFactKind::Collection, position))
+                .ok_or("checked vector method has no operation site")?
+        } else if let Some((branches, statement)) = lexical {
+            OperationAddress {
+                site: self.authored.statement(branches, statement),
+                input: OperationInput::Primary,
+            }
+        } else {
+            return Ok(());
+        };
+        let Some((receiver, external)) = selected else {
+            self.table.operations.push(OperationRecipe {
+                address,
+                route: OperationRoute::Refusal(OperationRefusal::Operand(0)),
+                operands: Vec::new(),
+                result: OperationResult::None,
+                effects: Vec::new(),
+            });
+            return Ok(());
+        };
+        let effect = self.table.effects.len();
+        let kind = if external.type_arguments.is_empty() {
+            incan_mir_plan_native::CalleeKind::External(external.path.clone())
+        } else {
+            incan_mir_plan_native::CalleeKind::Instantiated(external.path.clone(), external.type_arguments.clone())
+        };
+        self.table.effects.push(OperationEffect::Target {
+            callee: incan_mir_plan_native::Callee {
+                kind,
+                span: external.span.clone(),
+            },
+            external: None,
+        });
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Collection(CollectionOperation {
+                receiver,
+                effect: Some(effect),
+            }),
+            operands: external
+                .parameters
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| OperationOperand {
+                    source: index
+                        .checked_sub(1)
+                        .map_or(OperandSource::Receiver, OperandSource::Written),
+                    access: OperandAccess::Materialize,
+                    ty: Some(ty.clone()),
+                })
+                .collect(),
+            result: OperationResult::Temporary(external.return_type.clone()),
+            effects: vec![effect],
+        });
+        Ok(())
+    }
+
     /// Record the one owning pointer adapter prepared for a written call argument.
     pub(crate) fn forward_pointer(
         &mut self,

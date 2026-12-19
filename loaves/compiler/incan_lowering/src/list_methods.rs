@@ -475,23 +475,53 @@ pub fn lower_list_method(
         builder.emit(plan_assign(output, RvalueKind::Use(value), span));
         return Ok(());
     }
-    if matches!(method, ListMethodId::Reserve | ListMethodId::ReserveExact) {
-        return lower_list_reservation(builder, method, arguments, destination, span);
-    }
     if method == ListMethodId::Contains {
         return lower_list_helper(builder, false, arguments, destination, span);
     }
-    if let Some(receiver) = slice_argument(builder, arguments, 0, span)? {
-        return lower_slice_method(builder, method, receiver, arguments, destination, span);
+    let local = matches!(arguments.first().and_then(ArgumentElement::as_one),
+        Some(SourceOperand::Place(read)) if read.place.local_id().is_some());
+    let closed = if local {
+        Some(checked_list_call(builder, arguments.len(), span)?)
+    } else {
+        None
+    };
+    if matches!(method, ListMethodId::Reserve | ListMethodId::ReserveExact) {
+        let declaration = if let Some((_, declaration)) = closed {
+            declaration
+        } else {
+            let ty = argument_type(builder, arguments, 0, span)?;
+            let (leaf, depth) = require_list_shape(&ty, "invalid Body IR list reservation receiver")?;
+            declare_list_method(method, &leaf, depth, arguments.len(), span)?
+        };
+        return lower_list_reservation(builder, declaration, arguments, destination, span);
     }
-    let receiver_type = argument_type(builder, arguments, 0, span)?;
-    let description = format!(
-        "unsupported Body IR list Method {method:?} on non-list in {}",
-        builder.name
-    );
-    let source_location = format!("{}:{}:{}", span.file, span.line, span.column);
-    let (leaf, depth) = require_list_shape(&receiver_type, &format!("{description} at {source_location}"))?;
-    let declaration = declare_list_method(method, &leaf, depth, arguments.len(), span)?;
+    let declaration = if let Some((lent, declaration)) = closed {
+        if lent {
+            let receiver = slice_argument(builder, arguments, 0, span)?
+                .ok_or("checked list recipe expects a lent slice receiver")?;
+            return crate::slice_inputs::lower_declared_slice_method(
+                builder,
+                method,
+                receiver,
+                arguments,
+                destination,
+                span,
+                declaration,
+            );
+        }
+        declaration
+    } else {
+        if let Some(receiver) = slice_argument(builder, arguments, 0, span)? {
+            return lower_slice_method(builder, method, receiver, arguments, destination, span);
+        }
+        let receiver_type = argument_type(builder, arguments, 0, span)?;
+        let description = format!(
+            "unsupported Body IR list Method {method:?} on non-list in {} at {}:{}:{}",
+            builder.name, span.file, span.line, span.column,
+        );
+        let (leaf, depth) = require_list_shape(&receiver_type, &description)?;
+        declare_list_method(method, &leaf, depth, arguments.len(), span)?
+    };
     let [receiver, parameters @ ..] = declaration.parameters.as_slice() else {
         return Err("unsupported Body IR list method receiver".into());
     };
@@ -545,10 +575,62 @@ pub fn lower_list_method(
     Ok(())
 }
 
+/// Lend the chosen vector ABI before opening its receiver or evaluating any written operand.
+fn checked_list_call(builder: &Builder, arity: usize, span: &SourceSpan) -> Result<(bool, ExternalFunction), String> {
+    use incan_mir_plan_native::operation_recipe::{OperationEffect, OperationResult, OperationRoute};
+    use internal_models_native::namespace_operation_sites::OperationInput;
+
+    let claim = builder.require_operation(OperationInput::Primary)?;
+    let recipe = claim.recipe();
+    let OperationRoute::Collection(selection) = &recipe.route else {
+        return Err(format!(
+            "invalid Body IR checked vector method receiver in {} at {}:{}:{}",
+            builder.name, span.file, span.line, span.column
+        ));
+    };
+    let OperationResult::Temporary(result) = &recipe.result else {
+        return Err("checked vector recipe has no result carrier".into());
+    };
+    let Some(OperationEffect::Target { callee, .. }) = selection.effect.and_then(|effect| claim.effects().get(effect))
+    else {
+        return Err("checked vector recipe has no native target".into());
+    };
+    if recipe.operands.len() != arity {
+        return Err("checked vector recipe changed the method arity".into());
+    }
+    let parameters = recipe
+        .operands
+        .iter()
+        .map(|operand| {
+            operand
+                .ty
+                .as_ref()
+                .cloned()
+                .ok_or("checked vector recipe has no operand carrier".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (path, type_arguments) = match &callee.kind {
+        CalleeKind::External(path) => (path.clone(), Vec::new()),
+        CalleeKind::Instantiated(path, types) => (path.clone(), types.clone()),
+        _ => return Err("checked vector method lost its native signature".into()),
+    };
+    let lent = matches!(selection.receiver, PlanType::SliceRef(_));
+    Ok((
+        lent,
+        ExternalFunction {
+            path,
+            type_arguments,
+            parameters,
+            return_type: result.clone(),
+            span: callee.span.clone(),
+        },
+    ))
+}
+
 /// Reserve additional capacity on the actual checked list receiver, preserving the existing int-to-usize contract.
 fn lower_list_reservation(
     builder: &mut Builder,
-    method: ListMethodId,
+    declaration: ExternalFunction,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
@@ -556,9 +638,6 @@ fn lower_list_reservation(
     if arguments.len() != 2 {
         return Err("invalid Body IR list reservation arity".into());
     }
-    let ty = argument_type(builder, arguments, 0, span)?;
-    let (leaf, depth) = require_list_shape(&ty, "invalid Body IR list reservation receiver")?;
-    let declaration = declare_list_method(method, &leaf, depth, arguments.len(), span)?;
     let count = argument_value(builder, arguments, 1, span)?;
     if value_type(builder, &count)? != PlanType::Int {
         return Err("invalid Body IR list reservation count".into());

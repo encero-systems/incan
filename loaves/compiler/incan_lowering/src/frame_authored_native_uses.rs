@@ -50,7 +50,7 @@ impl FrameSelection<'_> {
             Some(generator),
             storage,
             Some(&self.program.statics),
-            |input, start, _| {
+            |input, start, site| {
                 if selected.is_err() {
                     return;
                 }
@@ -62,6 +62,7 @@ impl FrameSelection<'_> {
                     &location,
                     native_owner,
                     dependencies,
+                    site.map(|site| site.lexical_address()),
                 );
             },
             Some(&mut helper_site),
@@ -81,6 +82,10 @@ impl FrameSelection<'_> {
         location: &impl Fn(usize) -> SourceSpan,
         native_owner: &str,
         dependencies: &mut FrameDependencies,
+        lexical: Option<(
+            &[internal_models_native::namespace_nominal_records::ClosureBranch],
+            usize,
+        )>,
     ) -> Result<(), String> {
         match input {
             DeclaredFrameInput::Runtime(path) => {
@@ -95,7 +100,7 @@ impl FrameSelection<'_> {
                 &mut dependencies.externals,
             ),
             DeclaredFrameInput::Collection(call) => self.declare_collection_input(
-                (&call, None),
+                (&call, None, lexical),
                 &storage.pairs,
                 intrinsics,
                 native_owner,

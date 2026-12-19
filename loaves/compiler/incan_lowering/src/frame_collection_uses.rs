@@ -718,7 +718,8 @@ fn declare_collection_value(
             (owner, span),
             (externals, effects),
             callable_helpers,
-        );
+        )
+        .map(|_| ());
     }
     if let CollectionCallKind::Read { fields, operation } = &call.kind {
         return crate::frame_sequence_reads::declare_sequence_read(

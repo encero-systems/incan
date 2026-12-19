@@ -260,24 +260,51 @@ pub fn lower_slice_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let Some((view, element)) = slice_view(builder, &receiver, span) else {
+    let Some((_, element)) = slice_view(builder, &receiver, span) else {
+        return Err("invalid Body IR slice method receiver".into());
+    };
+    let declaration = declare_slice_method(method, arguments.len(), &element, span)?.ok_or_else(|| {
+        format!(
+            "unsupported Body IR list Method {method:?} on a shared list parameter in {}",
+            builder.name
+        )
+    })?;
+    lower_declared_slice_method(builder, method, receiver, arguments, destination, span, declaration)
+}
+
+/// Emit a lent-vector operation using the already declared ABI shared with native preparation.
+pub(crate) fn lower_declared_slice_method(
+    builder: &mut Builder,
+    method: ListMethodId,
+    receiver: Place,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+    declaration: ExternalFunction,
+) -> Result<(), String> {
+    let Some((view, _)) = slice_view(builder, &receiver, span) else {
         return Err("invalid Body IR slice method receiver".into());
     };
     match (method, arguments.len()) {
         (ListMethodId::Clone, 1) => {
-            let output = call_destination(builder, destination, list_type_for_element(&element)?, span)?;
-            copy_slice(builder, view, &element, output, span)
+            let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+            emit_instantiated_external(builder, declaration, vec![view], output)
         }
         (ListMethodId::Count, 1) => {
             let output = call_destination(builder, destination, PlanType::Int, span)?;
-            slice_length(builder, view, &element, output, span)
+            let count = temporary(builder, declaration.return_type.clone(), span);
+            emit_instantiated_external(builder, declaration, vec![view], count.clone())?;
+            builder.emit(assign(
+                output,
+                RvalueKind::NumericCast(read_place(count, false, span), PlanType::USize, PlanType::Int),
+                span,
+            ));
+            Ok(())
         }
         (ListMethodId::Count | ListMethodId::Index, 2) => {
             let Some(value) = arguments[1].as_one() else {
                 return Err("unsupported Body IR list method spread argument".into());
             };
-            let declaration = declare_slice_method(method, arguments.len(), &element, span)?
-                .ok_or("unsupported Body IR slice method")?;
             let needle = call_argument_operand(
                 builder,
                 value,
@@ -286,7 +313,7 @@ pub fn lower_slice_method(
                 false,
                 IncanInputAccess::Inferred,
             )?;
-            let output = call_destination(builder, destination, PlanType::Int, span)?;
+            let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
             emit_instantiated_external(builder, declaration, vec![view, needle], output)
         }
         _ => Err(format!(

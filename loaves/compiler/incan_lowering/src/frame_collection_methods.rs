@@ -141,6 +141,11 @@ pub(crate) fn stores_arguments(method: CheckedCollectionMethod) -> bool {
     )
 }
 
+/// Vector and lent-vector methods share one typed operation and result. Membership owns its separate predicate.
+pub(crate) fn closes_list_method(method: CheckedCollectionMethod) -> bool {
+    matches!(method, CheckedCollectionMethod::List(method) if method != ListMethodId::Contains)
+}
+
 /// Declare the selected method and the conversions its checked input carriers perform.
 pub(crate) fn declare_collection_method(
     frame: &FrameSelection<'_>,
@@ -150,7 +155,7 @@ pub(crate) fn declare_collection_method(
     (owner, span): (&str, &SourceSpan),
     (externals, effects): (&mut Vec<ExternalFunction>, &mut Vec<NativeCallee>),
     callable_helpers: (&mut StoredItemUses, &mut Vec<LiftedDeclaration>),
-) -> Result<(), String> {
+) -> Result<Option<PlanType>, String> {
     let mut receiver_externals = Vec::new();
     let mut receiver_effects = Vec::new();
     let Some((storage, indexed_container)) = method_receiver(
@@ -162,12 +167,12 @@ pub(crate) fn declare_collection_method(
         (&mut receiver_externals, &mut receiver_effects),
     )?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let (declaration, lent_receiver) = match call.method {
         CheckedCollectionMethod::List(ListMethodId::Contains) => {
             let Some((leaf, depth)) = crate::slice_inputs::viewed_list_shape(&storage) else {
-                return Ok(());
+                return Ok(None);
             };
             let element = crate::lists::list_element(&leaf, depth);
             if crate::slice_inputs::slice_element(&storage).is_none() {
@@ -192,7 +197,7 @@ pub(crate) fn declare_collection_method(
                 )
             } else {
                 let Some((leaf, depth)) = list_shape(&storage) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 (
                     Some(crate::list_methods::declare_list_method(
@@ -230,8 +235,9 @@ pub(crate) fn declare_collection_method(
         externals.extend(receiver_externals);
         effects.extend(receiver_effects);
         externals.push(declaration);
+        return Ok(Some(storage));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Select the concrete receiver and remember any exclusive projection needed after its inputs are prepared.

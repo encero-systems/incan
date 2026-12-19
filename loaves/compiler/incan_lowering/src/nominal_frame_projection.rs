@@ -337,10 +337,22 @@ impl DemandProjection {
                 self.ordered(ExternalUseOrder::Runtime, start);
             }
             DeclaredFrameInput::Collection(call) => {
-                if matches!(&call.kind, CollectionCallKind::Race(_))
-                    && let Some(site) = site
-                {
-                    self.record_race(site, self.facts.collection_calls.len());
+                if let Some(site) = site {
+                    let position = self.facts.collection_calls.len();
+                    match &call.kind {
+                        CollectionCallKind::Race(_) => self.record_race(site, position),
+                        CollectionCallKind::Method(method)
+                            if crate::frame_collection_methods::closes_list_method(method.method) =>
+                        {
+                            self.record_operation(
+                                site,
+                                OperationInput::Primary,
+                                OperationFactKind::Collection,
+                                position,
+                            )
+                        }
+                        _ => {}
+                    }
                 }
                 self.facts.collection_calls.push(call);
                 self.ordered(ExternalUseOrder::Collection, start);
