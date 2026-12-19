@@ -3,12 +3,12 @@
 from std.fs import Path
 from loaf_local_graph import LocalFacet
 from observation import ObservationClock, file_metadata
+from pub::incan_platform.trace import Operation
+from jec import begin, record
 
 # Native sources this process found free of raw bidirectional controls, by path, with the settled metadata they were
 # scanned at: a resident engine scans a source again only after it changes.
 static admitted_sources: Dict[str, str] = {}
-# How many times this process read each native source to scan it.
-static source_reads: Dict[str, int] = {}
 
 
 pub class NativeSourceScanner:
@@ -60,8 +60,9 @@ pub class NativeSourceScanner:
                 return Ok(None)
             if not self.clock.proves(path, info):
                 stamp = ""
+        reading = begin()
         data = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
-        source_reads[path.0] = source_reads.get(path.0, 0) + 1
+        record(Operation.FileRead, path.0, reading, len(data))
         mut index = 0
         while index < len(data):
             # Every refused control's UTF-8 encoding starts with byte 0xD8 or 0xE2.
@@ -145,8 +146,3 @@ def triple(data: Borrowed[bytes], index: int, first: int, second: int, third: in
 def hex_digit(value: int) -> str:
     """Spell the one hexadecimal digit used by the U+202A through U+202E controls."""
     return "0123456789abcdef"[value:value + 1]
-
-
-pub def source_reads_of(path: str) -> int:
-    """How many times this process read the native source at `path` to scan it."""
-    return source_reads.get(path, 0)
