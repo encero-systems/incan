@@ -12,7 +12,7 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
     let mut required = None;
     for frame in frames {
         required = required.max(recent_frame_version(&frame.demands));
-        if required == Some(Version::RaceCallbacks) {
+        if required == Some(Version::TypedCallableDefaults) {
             break;
         }
     }
@@ -21,6 +21,9 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
 
 /// Classify each checked demand family once. The version belongs to the newest feature the frame actually uses.
 fn recent_frame_version(demands: &FrameDemandFacts) -> Option<Version> {
+    if !demands.callable_defaults.parameters.is_empty() || !demands.callable_defaults.supplies.is_empty() {
+        return Some(Version::TypedCallableDefaults);
+    }
     let mut required = None;
     for item in &demands.callable_items {
         let version = if item.original {
@@ -53,12 +56,10 @@ fn recent_frame_version(demands: &FrameDemandFacts) -> Option<Version> {
     if demands.static_accesses.iter().any(|read| read.is_callable_cell()) {
         required = required.max(Some(Version::StaticSnapshotsAndConversions));
     }
-    if !demands.callable_defaults.parameters.is_empty()
-        || !demands.callable_defaults.supplies.is_empty()
-        || demands
-            .carriers
-            .iter()
-            .any(|read| matches!(read, FrameCarrierRead::StoredWalk(_)))
+    if demands
+        .carriers
+        .iter()
+        .any(|read| matches!(read, FrameCarrierRead::StoredWalk(_)))
     {
         required = required.max(Some(Version::CallableDefaults));
     }

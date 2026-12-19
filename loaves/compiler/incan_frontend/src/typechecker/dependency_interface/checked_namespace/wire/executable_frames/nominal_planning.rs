@@ -32,6 +32,9 @@ mod static_methods;
 #[path = "nominal_clone_calls.rs"]
 mod clone_calls;
 
+#[path = "nominal_callable_defaults.rs"]
+mod callable_defaults;
+
 #[path = "nominal_demands.rs"]
 mod demands;
 use demands::{project_demands, restore_demands};
@@ -54,7 +57,7 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
             Cell::Text(encode_checked_declaration_identity(&frame.canonical)),
             frame.local_count.project(),
             Cell::List(frame.generic_calls.iter().map(project_generic_call).collect()),
-            project_demands(&frame.demands, version)?,
+            project_demands(&frame.demands, version, &frame.owner)?,
         ]))
     });
     encode_nominal_frame_atoms(
@@ -540,7 +543,7 @@ fn restore_frame(row: Cell, version: NominalFrameVersion) -> Result<NominalFrame
     let Cell::List(calls) = calls else {
         return Err("invalid namespace nominal generic calls".into());
     };
-    let demands = restore_demands(demands, version)?;
+    let demands = restore_demands(demands, version, &owner)?;
     validate_demand_slots(&demands, local_count)?;
     Ok(NominalFrameFacts {
         owner,

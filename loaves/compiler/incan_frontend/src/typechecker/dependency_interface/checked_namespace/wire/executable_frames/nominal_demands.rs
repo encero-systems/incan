@@ -17,7 +17,11 @@ use super::{
 };
 
 /// Keep frame demands in source traversal order while preserving typed carrier inputs.
-pub(super) fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> Result<Cell, String> {
+pub(super) fn project_demands(
+    demands: &FrameDemandFacts,
+    version: NominalFrameVersion,
+    owner: &str,
+) -> Result<Cell, String> {
     let mut storage = vec![
         i64::project_list(&demands.storage.polls),
         i64::project_list(&demands.storage.taking),
@@ -113,7 +117,7 @@ pub(super) fn project_demands(demands: &FrameDemandFacts, version: NominalFrameV
     if version.has_sequence_reads() {
         fields.push(collections::project_owned_clones(&demands.owned_clones, version));
     }
-    project_extended_demands(demands, version, &mut fields)?;
+    project_extended_demands(demands, version, &mut fields, owner)?;
     Ok(Cell::Tuple(fields))
 }
 
@@ -122,6 +126,7 @@ fn project_extended_demands(
     demands: &FrameDemandFacts,
     version: NominalFrameVersion,
     fields: &mut Vec<Cell>,
+    owner: &str,
 ) -> Result<(), String> {
     if version.has_static_methods() {
         fields.push(Cell::List(
@@ -167,21 +172,28 @@ fn project_extended_demands(
                 .collect(),
         ));
     }
-    if version.has_callable_defaults() {
+    if version.has_typed_callable_defaults() {
+        fields.push(demands.callable_defaults.project());
+    } else if version.has_callable_defaults() {
         fields.push(Cell::Binary(
-            postcard::to_allocvec(&demands.callable_defaults).map_err(|why| why.to_string())?,
+            postcard::to_allocvec(&demands.callable_defaults)
+                .map_err(|why| format!("namespace nominal frame {owner}: legacy callable_defaults: {why}"))?,
         ));
     }
     Ok(())
 }
 
 /// Restore the checked generator flag, alias pairs and ordered carrier actions.
-pub(super) fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDemandFacts, String> {
+pub(super) fn restore_demands(
+    value: Cell,
+    version: NominalFrameVersion,
+    owner: &str,
+) -> Result<FrameDemandFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
     let mut demands = FrameDemandFacts::default();
-    restore_extended_demands(&mut fields, version, &mut demands)?;
+    restore_extended_demands(&mut fields, version, &mut demands, owner)?;
     restore_effect_demands(&mut fields, version, &mut demands)?;
     let [
         generator,
@@ -226,12 +238,22 @@ fn restore_extended_demands(
     fields: &mut Vec<Cell>,
     version: NominalFrameVersion,
     demands: &mut FrameDemandFacts,
+    owner: &str,
 ) -> Result<(), String> {
-    demands.callable_defaults = if version.has_callable_defaults() {
+    demands.callable_defaults = if version.has_typed_callable_defaults() {
+        fields
+            .pop()
+            .ok_or("missing callable_defaults field".to_owned())
+            .and_then(internal_models_native::namespace_nominal_records::CallableDefaultInputs::restore)
+            .map_err(|why| format!("namespace nominal frame {owner}: {why}"))?
+    } else if version.has_callable_defaults() {
         let Some(Cell::Binary(encoded)) = fields.pop() else {
-            return Err("invalid checked callable default inputs".into());
+            return Err(format!(
+                "namespace nominal frame {owner}: invalid legacy callable_defaults field"
+            ));
         };
-        postcard::from_bytes(&encoded).map_err(|why| why.to_string())?
+        postcard::from_bytes(&encoded)
+            .map_err(|why| format!("namespace nominal frame {owner}: legacy callable_defaults: {why}"))?
     } else {
         Default::default()
     };

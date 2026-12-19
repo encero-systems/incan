@@ -4,6 +4,7 @@ use internal_models_bindings::Description;
 
 use crate::crumb_rows::{ModelField, model_description};
 use crate::namespace_schema::executable_type_descriptions;
+use crate::plan_wire_rows::{enum_schema, variant_schema};
 
 use super::{NominalFrameVersion, ROOT};
 
@@ -22,6 +23,9 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
             "incan.compiler.namespace-callable-item-role/1",
             &[ModelField::new(b"origin", "original", "boolean")],
         ));
+    }
+    if selected.has_typed_callable_defaults() {
+        descriptions.extend(callable_default_shapes());
     }
     let common = common_fields(selected);
     let tail = if selected >= NominalFrameVersion::SelectedEffects {
@@ -223,12 +227,60 @@ fn checked_access_tail(selected: NominalFrameVersion) -> String {
         } else {
             ""
         },
-        if selected.has_callable_defaults() {
+        if selected.has_typed_callable_defaults() {
+            ",record@6e6364656673"
+        } else if selected.has_callable_defaults() {
             ",binary"
         } else {
             ""
         },
     )
+}
+
+/// Frame-local callable parameter uses and supplier facts, under their own field and alternative identities.
+fn callable_default_shapes() -> [Description; 3] {
+    [
+        model_description(
+            b"ncdefs\0",
+            "incan.compiler.namespace-callable-defaults/1",
+            &[
+                ModelField::new(b"params", "parameters", "list<tuple<u64,record@6e6364706172>>"),
+                ModelField::new(
+                    b"supply",
+                    "supplies",
+                    "list<tuple<u64,list<tuple<u64,enum@6e6364737263>>>>",
+                ),
+            ],
+        ),
+        model_description(
+            b"ncdpar\0",
+            "incan.compiler.namespace-callable-parameter-uses/1",
+            &[
+                ModelField::new(b"invoks", "invokes", "list<tuple<u64,list<u64>>>"),
+                ModelField::new(b"forwds", "forwards", "list<tuple<record@28cdd429f7ec,u64>>"),
+                ModelField::new(b"mutabl", "mutable", "boolean"),
+            ],
+        ),
+        enum_schema(
+            b"ncdsrc\0",
+            "incan.compiler.namespace-callable-supplier/1",
+            vec![
+                variant_schema(
+                    b"named_",
+                    "Named",
+                    &[
+                        ModelField::new(b"target", "target", "record@28cdd429f7ec"),
+                        ModelField::new(b"tyargs", "type_arguments", "list<enum@b0e0f36c4c22>"),
+                    ],
+                ),
+                variant_schema(
+                    b"frwdrd",
+                    "Forwarded",
+                    &[ModelField::new(b"slot__", "parameter", "u64")],
+                ),
+            ],
+        ),
+    ]
 }
 
 /// The callback shape with the profile's authored argument bindings.

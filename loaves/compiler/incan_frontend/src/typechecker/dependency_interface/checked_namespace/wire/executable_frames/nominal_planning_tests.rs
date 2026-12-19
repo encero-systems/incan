@@ -383,6 +383,61 @@ fn check_branch_and_collection_access(frame: &mut NominalFrameFacts) -> Result<(
         super::NominalFrameVersion::OrdinaryDefaults
     ));
     assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
+
+    check_typed_callable_defaults()
+}
+
+/// Round-trip independently typed suppliers and report a rejected parameter field at its selected owner.
+fn check_typed_callable_defaults() -> Result<(), String> {
+    let mut frame = base_nominal_frame();
+    let checked = &mut frame.demands.callable_defaults;
+    use internal_models_native::namespace_nominal_records::{CallableParameterUses, CallableSupplier, CallableSupply};
+    checked.parameters.insert(
+        0,
+        CallableParameterUses {
+            invokes: vec![(2, vec![1])],
+            forwards: vec![(frame.canonical.clone(), 1)],
+            mutable: true,
+        },
+    );
+    checked.supplies.insert(
+        17,
+        vec![
+            CallableSupply {
+                parameter: 0,
+                source: CallableSupplier::Named(frame.canonical.clone(), vec![IncanType::TypeVar("T".into())]),
+            },
+            CallableSupply {
+                parameter: 1,
+                source: CallableSupplier::Forwarded(0),
+            },
+        ],
+    );
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(matches!(
+        super::decode_nominal_frame_atoms(&encoded)?.1,
+        super::NominalFrameVersion::TypedCallableDefaults
+    ));
+    assert_eq!(
+        decode_nominal_frames(&encoded)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+    let version = super::NominalFrameVersion::TypedCallableDefaults;
+    let super::Cell::Tuple(mut demands) = super::project_demands(&frame.demands, version, &frame.owner)? else {
+        return Err("expected nominal frame demand fields".into());
+    };
+    let Some(super::Cell::Record(fields)) = demands.last_mut() else {
+        return Err("expected typed callable default fields".into());
+    };
+    let Some((_, parameters)) = fields.iter_mut().find(|(key, _)| *key == super::field(b"params")) else {
+        return Err("expected callable parameter uses".into());
+    };
+    *parameters = super::Cell::Boolean(false);
+    let error = super::restore_demands(super::Cell::Tuple(demands), version, &frame.owner)
+        .err()
+        .ok_or("invalid callable parameter field was admitted")?;
+    assert!(error.contains(&frame.owner));
+    assert!(error.contains("callable_defaults.parameters"));
     Ok(())
 }
 

@@ -241,6 +241,8 @@ nominal_profiles! {
     GuardedStructuralComparisons = 80, "namespace nominal frames with guarded structural comparisons";
     /// Retains the exact native storage and ordered callback address of races.
     RaceCallbacks = 81, "namespace nominal frames with checked race callbacks";
+    /// Callable default facts have field-addressed parameter uses and supplier alternatives.
+    TypedCallableDefaults = 82, "namespace nominal frames with typed callable defaults";
 }
 
 impl NominalFrameVersion {
@@ -610,6 +612,11 @@ impl NominalFrameVersion {
     /// Whether the frame carries selected callable suppliers and the parameter omission tape.
     pub fn has_callable_defaults(self) -> bool {
         self >= Self::CallableDefaults
+    }
+
+    /// Whether callable default evidence uses the typed field dictionary.
+    pub fn has_typed_callable_defaults(self) -> bool {
+        self >= Self::TypedCallableDefaults
     }
 
     /// Whether the existing omission field grants default computation selections for named calls.
