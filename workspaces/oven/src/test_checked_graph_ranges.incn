@@ -1,0 +1,114 @@
+"""Typed checked graph range selection and reuse across a source edit."""
+
+from std.fs import Path
+from std.environ import get_or
+from rust::std::process import Command
+from rust::incan_stdlib::testing import TestEnv
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import finish_frame_reads, keys_with_prefix, measure_frame_reads, read_counts
+from files import write
+from graph_bindings import graph_directory
+from graph_cache import GraphUnit
+from graph_exports import portable_artifact
+from graph_incan import inspect_incan
+from graph_store import ROWS_ENTRY, open_rows, project_rows
+from graph_store_ranges import ROW_PREFIX
+from home_paths import BAKERY_OVERRIDE
+from scratch import scratch_directory
+from toolchain import Toolchain, load_toolchain
+from unit_freshness import fingerprint
+
+
+const DEVELOPMENT_DRIVER: str = "OVEN_TEST_CHECKED_GRAPH_DRIVER"
+const BASELINE_OVEN: str = "OVEN_TEST_CHECKED_GRAPH_BASELINE"
+
+
+pub def test_checked_graph_kind_selection_reads_only_its_range(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Publish a checked graph with many declarations and compare its full and filtered projections.
+    2. Add a declaration and require every retained declaration to keep its data key.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    env.set(BAKERY_OVERRIDE, root.joinpath("bakery").0)
+    mut toolchain = load_toolchain()?
+    driver = get_or(DEVELOPMENT_DRIVER, "")
+    if driver != "":
+        toolchain.driver = driver
+    source = root.joinpath("main.incn")
+    salt = fingerprint([root.0])?
+    mut text = f"def main() -> None:\n    println(\"{salt}\")\n    println(helper_0())\n"
+    for index in range(270):
+        text += f"\ndef helper_{index}() -> int:\n    return {index}\n"
+    write(source, text)?
+    historical = compare_historical_selection(get_or(BASELINE_OVEN, ""), source, root, toolchain)?
+    # 1. The source and portable carrier come from the normal checked graph producer.
+    entry = inspect_incan(source, "release", toolchain)?
+    assert entry.name() == ROWS_ENTRY
+    graph = GraphUnit(path=portable_artifact(entry)?, root=root)
+    whole = graph.read_graph(toolchain, "")?
+    assert len(whole.split("\n")) > 270
+    assert project_rows(entry, root, "", "", toolchain)? == whole
+    if let Some(previous) = historical:
+        assert whole == previous, "the baseline and typed store exported different ordered records"
+    assert project_rows(entry, root, "origins", "", toolchain)? == graph.read_graph(toolchain, "origins")?.strip()
+    for group in ["module", "nodes,call"]:
+        before = read_counts()
+        measure_frame_reads(true)
+        filtered = project_rows(entry, root, group, "", toolchain)
+        frames = finish_frame_reads()
+        after = read_counts()
+        assert filtered? == graph.read_graph(toolchain, group)?, f"{group} projection differs from portable order"
+        if group == "module":
+            keys = [frame.key for frame in frames if frame.key.startswith(ROW_PREFIX)]
+            assert len(keys) == 2, f"module selection opened unexpected data rows {keys}"
+            for frame in frames:
+                if frame.key.startswith(ROW_PREFIX):
+                    assert frame.reads == 1
+            records = after.records - before.records
+            pages = after.pages - before.pages
+            println(f"module read: {len(keys)} data rows, {records} frames, {pages} pages")
+    # 2. Declaration identities are span-free. Body-fact occurrence IDs belong to one compiler export.
+    earlier = open_rows(entry)?
+    prefix = ROW_PREFIX + "declaration/"
+    declarations = store_result(keys_with_prefix(earlier, prefix))?
+    assert len(declarations) == 271
+    write(source, text + "\ndef inserted() -> int:\n    return 17\n")?
+    edited = inspect_incan(source, "release", toolchain)?
+    assert edited != entry
+    current: set[str] = set(store_result(keys_with_prefix(open_rows(edited)?, prefix))?)
+    assert len(current) == len(declarations) + 1
+    for key in declarations:
+        assert key in current, f"an existing declaration changed its data key {key}"
+    assert project_rows(entry, root, "", "", toolchain)? == whole
+    return Ok(None)
+
+
+def compare_historical_selection(
+    baseline: str, source: Path, root: Path, toolchain: Toolchain,
+) -> Result[Option[str], str]:
+    """Measure the retained directory reader on the same source through the base Oven's publication."""
+    if baseline == "":
+        return Ok(None)
+    result = Command.new(baseline).args([
+        "inspect", "codegraph", source.0, "--profile", "release", "--strict", "--format", "jsonl",
+    ]).output().map_err((error) => str(error))?
+    if not result.status.success():
+        return Err(result.stderr.decode("utf-8", "strict").map_err((error) => str(error))?)
+    owner = graph_directory(root.joinpath("bakery"))
+    entries = io_result(owner.iterdir())?
+    handles = [directory.joinpath(ROWS_ENTRY) for directory in entries if directory.joinpath(ROWS_ENTRY).is_file()]
+    assert len(handles) == 1, f"expected one historical graph publication, found {len(handles)}"
+    entry = handles[0]
+    before = read_counts()
+    filtered = project_rows(entry, root, "module", "", toolchain)?
+    after = read_counts()
+    graph = GraphUnit(path=portable_artifact(entry)?, root=root)
+    assert filtered == graph.read_graph(toolchain, "module")?
+    whole = project_rows(entry, root, "", "", toolchain)?
+    assert whole == graph.read_graph(toolchain, "")?
+    addresses = len(whole.strip().split("\n"))
+    records = after.records - before.records
+    pages = after.pages - before.pages
+    println(f"historical module read: {addresses} directory addresses, 2 data rows, {records} frames, {pages} pages")
+    return Ok(Some(whole))

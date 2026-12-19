@@ -5,15 +5,16 @@ from std.environ import get_or
 from rust::std::env import current_exe
 from rust::std::process import Command
 from rust::incan_stdlib::testing import TestEnv
-from pub::incan_platform.error_text import io_result
-from bakery import claim
+from pub::incan_platform.error_text import io_result, store_result
+from bakery import claim, find
 from files import read, read_bytes, write
 from graph_exports import exported, pending_export, portable_artifact, publish_checked_rows
-from graph_inspection import GraphOptions, prepare_inspection
-from graph_store import ROWS_ENTRY, claim_owner, open_rows
+from graph_incan import inspect_incan
+from graph_store import ROWS_ENTRY, claim_owner, open_rows, owner_view, selected_export
 from home_paths import BAKERY_OVERRIDE
 from scratch import scratch_directory
-from toolchain import load_toolchain
+from store_path_conversion import snapshot
+from toolchain import Toolchain, load_toolchain
 from unit_freshness import fingerprint
 
 
@@ -21,6 +22,7 @@ const CUT_ROOT: str = "INCAN_CHECKED_GRAPH_CUT_ROOT"
 const CUT_GRAPH: str = "INCAN_CHECKED_GRAPH_CUT_ARTIFACT"
 const CUT_IDENTITY: str = "INCAN_CHECKED_GRAPH_CUT_IDENTITY"
 const EXPORT_OWNER: str = "atomic fixture owner"
+const DEVELOPMENT_DRIVER: str = "OVEN_TEST_CHECKED_GRAPH_DRIVER"
 
 
 pub def test_checked_graph_rows_follow_the_sealed_export(mut env: TestEnv) -> Result[None, str]:
@@ -38,6 +40,7 @@ pub def test_checked_graph_rows_follow_the_sealed_export(mut env: TestEnv) -> Re
     # 1. The child exits at the first durable store switch, before it can materialize its location file.
     graph = prepared_graph_payload(source)?
     identity = fingerprint([source.0, EXPORT_OWNER])?
+    before = store_result(snapshot(root.joinpath("bakery"), owner_view(EXPORT_OWNER)?))?
     executable = current_exe().map_err((error) => str(error))?
     terminal = Command.new(executable).env(CUT_ROOT, root.0).env(CUT_GRAPH, graph.0).env(CUT_IDENTITY, identity)
         .output().map_err((error) => str(error))?
@@ -45,7 +48,14 @@ pub def test_checked_graph_rows_follow_the_sealed_export(mut env: TestEnv) -> Re
     # 2. The new view and sealed fact must agree even after the publisher has gone.
     entry = match exported(identity)?:
         Some(found) => found
-        None => return Err("a durable checked row selection has no recoverable sealed export")
+        None =>
+            after = store_result(snapshot(root.joinpath("bakery"), owner_view(EXPORT_OWNER)?))?
+            seal = find(root.joinpath("bakery"), identity)? is not None
+            selected = selected_export(after)?
+            return Err(
+                f"durable graph cut advanced generation {before.generation} to {after.generation}"
+                + f" with sealed fact {seal} and selected export {selected}",
+            )
     assert read_bytes(portable_artifact(entry)?)? == read_bytes(graph)?, "recovery selected a different artifact"
     original = read(entry)?
     _ = io_result(entry.rename(entry.parent().joinpath("saved-location")))?
@@ -62,7 +72,7 @@ def verify_same_payload_selection(entry: Path, root: Path, graph: Path, identity
     held = claim_owner(EXPORT_OWNER)?
     export = claim(root.joinpath("bakery"), second_identity)?
     staged = stage_graph_fixture(root, graph, second_identity)?
-    later = publish_checked_rows(second_identity, staged, EXPORT_OWNER, load_toolchain()?)?
+    later = publish_checked_rows(second_identity, staged, EXPORT_OWNER, fixture_toolchain()?)?
     assert open_rows(later)?.index != first.index
     assert open_rows(entry)?.index == first.index, "the older handle selected the newer graph view"
     return Ok(None)
@@ -75,7 +85,7 @@ def publish_until_durable(mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
     identity = get_or(CUT_IDENTITY, "")
     held = claim_owner(EXPORT_OWNER)?
     export = claim(store, identity)?
-    toolchain = load_toolchain()?
+    toolchain = fixture_toolchain()?
     staged = stage_graph_fixture(root, Path(get_or(CUT_GRAPH, "")), identity)?
     env.set("INCAN_STORE_CRASH_AFTER", "current-durable")
     _ = publish_checked_rows(identity, staged, EXPORT_OWNER, toolchain)?
@@ -84,11 +94,19 @@ def publish_until_durable(mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
 
 def prepared_graph_payload(source: Path) -> Result[Path, str]:
     """Use a genuine checked graph while keeping the fixture's owner independent of this request's owner."""
-    selected = prepare_inspection(GraphOptions(path=source.0, strict=true, profile="release"))?
-    for unit in selected.paths:
-        if unit.path.name() == ROWS_ENTRY:
-            return portable_artifact(unit.path)
+    entry = inspect_incan(source, "release", fixture_toolchain()?)?
+    if entry.name() == ROWS_ENTRY:
+        return portable_artifact(entry)
     return Err("checked inspection did not bind portable graph rows")
+
+
+def fixture_toolchain() -> Result[Toolchain, str]:
+    """Keep installed support providers while selecting the checkout driver for development verification."""
+    mut toolchain = load_toolchain()?
+    driver = get_or(DEVELOPMENT_DRIVER, "")
+    if driver != "":
+        toolchain.driver = driver
+    return Ok(toolchain)
 
 
 def stage_graph_fixture(root: Path, graph: Path, identity: str) -> Result[Path, str]:
