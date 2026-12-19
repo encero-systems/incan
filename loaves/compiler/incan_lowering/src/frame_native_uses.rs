@@ -681,7 +681,9 @@ impl FrameSelection<'_> {
         } else {
             dependencies.operations.default_parent(position, lexical)
         };
-        let dynamic = if crate::frame_source_operands::is_declared_value_call(self.body, input.facts()) {
+        let address = if input.facts().uses_positioned_rust_abi()
+            || crate::frame_source_operands::is_declared_value_call(self.body, input.facts())
+        {
             dependencies.operations.fact_address(
                 position.map(|position| (OperationFactKind::NativeCall, position)),
                 lexical.map(|(branches, statement)| (branches, statement, OperationInput::Callee)),
@@ -690,7 +692,7 @@ impl FrameSelection<'_> {
             None
         };
         let outer = std::mem::replace(&mut dependencies.default_parent, parent);
-        let result = self.close_native_call(input, dynamic, intrinsics, span, native_owner, facts, dependencies);
+        let result = self.close_native_call(input, address, intrinsics, span, native_owner, facts, dependencies);
         dependencies.default_parent = outer;
         result
     }
@@ -699,7 +701,7 @@ impl FrameSelection<'_> {
     fn close_native_call(
         &self,
         input: NativeCallInput<'_>,
-        dynamic: Option<internal_models_native::namespace_operation_sites::OperationAddress>,
+        address: Option<internal_models_native::namespace_operation_sites::OperationAddress>,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
         native_owner: &str,
@@ -728,7 +730,7 @@ impl FrameSelection<'_> {
                 &mut dependencies.calls,
                 &mut dependencies.stored_items,
             )?;
-            if let (Some(address), Some((receiver, signature))) = (dynamic, signature) {
+            if let (Some(address), Some((receiver, signature))) = (address, signature) {
                 dependencies
                     .operations
                     .dynamic_call(address, call, receiver, signature)?;
@@ -802,6 +804,13 @@ impl FrameSelection<'_> {
             return Ok(());
         };
         let declaration = if callbacks.is_empty() {
+            if let Some(address) = address
+                && call.uses_positioned_rust_abi()
+                && !matches!(declaration.return_type, PlanType::Future(_))
+                && call.operands.len() == declaration.parameters.len()
+            {
+                dependencies.operations.external_call(address, call, &declaration)?;
+            }
             declaration
         } else if dependencies.deferred_calls.is_some() {
             dependencies.defer_call(input, DeferredNativeTarget::Metadata { declaration, callbacks });

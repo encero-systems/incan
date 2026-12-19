@@ -2,6 +2,7 @@
 
 /// A single Loaf exercises projected reads, copies, generic instances, and static guards together.
 pub(super) const COLLECTION_SOURCE: &str = concat!(
+    "from rust::std::convert import identity\n\n",
     "@derive(Clone, PartialEq)\npub model Snapshot:\n    pub values: List[int]\n\n",
     "@derive(Clone)\npub model SnapshotOwner:\n    pub entries: Dict[int, bool]\n\n",
     "pub def copy_projected(owner: SnapshotOwner) -> Dict[int, bool]:\n    return owner.entries.clone()\n\n",
@@ -96,6 +97,7 @@ pub(super) const COLLECTION_SOURCE: &str = concat!(
     "pub def print_selected_scalar(value: int, enabled: bool) -> None:\n",
     "    if enabled:\n        print(value, value)\n",
     "pub def stringify_selected_scalar(value: int) -> str:\n    return str(value)\n",
+    "pub def call_declared_rust(value: int) -> int:\n    return identity(value)\n",
     "pub def debug_selected_scalar(value: int) -> str:\n    return f\"{value:?} {value:?}\"\n",
     "pub def debug_selected_list(values: List[int]) -> str:\n    return f\"{values:?}\"\n",
     "pub def clamp_numeric(value: u16) -> u8:\n    return value.saturating_resize[u8]()\n",

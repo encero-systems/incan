@@ -68,6 +68,16 @@ pub struct CheckedFutureSite {
 }
 
 impl NativeCallFacts {
+    /// Identify an exact named Rust call rather than a method receiver, constructor or future recipe.
+    pub fn uses_positioned_rust_abi(&self) -> bool {
+        self.target.kind == SemanticSourceTargetKind::RustItem
+            && matches!(self.target.origin, SymbolOrigin::RustCrate(_))
+            && self.receiver.is_none()
+            && self.future_site.is_none()
+            && !self.native_constructor
+            && self.defaults.is_empty()
+    }
+
     /// Lend the receiver type retained for the standard string conversion trait's associated method.
     pub fn string_conversion_receiver(&self) -> Option<&IncanType> {
         let [receiver] = self.arguments.as_slice() else {

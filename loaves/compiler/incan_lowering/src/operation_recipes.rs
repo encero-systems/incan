@@ -495,9 +495,6 @@ impl OperationClosure {
     ) -> Result<(), String> {
         use incan_mir_plan_native::operation_recipe::{CallOperation, DynamicReceiver};
         let (_, inputs) = signature.split_last().ok_or("checked callable has no result carrier")?;
-        if inputs.len() != call.operands.len() {
-            return Err("checked callable has an incomplete written parameter binding".into());
-        }
         let local = call.receiver.ok_or("checked callable has no callee slot")?;
         let callee = OperationOperand {
             source: OperandSource::Local(local),
@@ -508,26 +505,7 @@ impl OperationClosure {
             },
             ty: None,
         };
-        let mut arguments = std::iter::repeat_with(|| None).take(inputs.len()).collect::<Vec<_>>();
-        for (written, bound) in call.operands.iter().enumerate() {
-            let argument = arguments
-                .get_mut(bound.parameter)
-                .ok_or("checked callable has an invalid bound slot")?;
-            if argument
-                .replace(OperationOperand {
-                    source: OperandSource::Written(written),
-                    access: OperandAccess::Materialize,
-                    ty: None,
-                })
-                .is_some()
-            {
-                return Err("checked callable binds a parameter twice".into());
-            }
-        }
-        let operands = std::iter::once(Some(callee))
-            .chain(arguments)
-            .collect::<Option<Vec<_>>>()
-            .ok_or("checked callable left a parameter unbound")?;
+        let operands = written_call_operands(call, inputs.len(), Some(callee), |_| None)?;
         self.table.operations.push(OperationRecipe {
             address,
             route: OperationRoute::Call(CallOperation::Dynamic {
@@ -537,6 +515,41 @@ impl OperationClosure {
             }),
             operands,
             result: call.result.map_or(OperationResult::None, OperationResult::Local),
+        });
+        Ok(())
+    }
+
+    /// Close ordinary Rust linkage and written-to-bound operands from the same metadata signature.
+    pub(crate) fn external_call(
+        &mut self,
+        address: OperationAddress,
+        call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
+        external: &incan_mir_plan_native::ExternalFunction,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::CallOperation;
+        use incan_mir_plan_native::{Callee, CalleeKind};
+        let operands = written_call_operands(call, external.parameters.len(), None, |position| {
+            external.parameters.get(position).cloned()
+        })?;
+        let effect = self.table.effects.len();
+        let kind = if external.type_arguments.is_empty() {
+            CalleeKind::External(external.path.clone())
+        } else {
+            CalleeKind::Instantiated(external.path.clone(), external.type_arguments.clone())
+        };
+        self.table.effects.push(OperationEffect::Target {
+            callee: Callee {
+                kind,
+                span: external.span.clone(),
+            },
+            external: None,
+            declaration: None,
+        });
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Call(CallOperation::Declared(effect)),
+            operands,
+            result: OperationResult::Temporary(external.return_type.clone()),
         });
         Ok(())
     }
@@ -866,6 +879,43 @@ fn format_text(address: OperationAddress) -> OperationRecipe {
         operands: Vec::new(),
         result: OperationResult::None,
     }
+}
+
+/// Place checked written positions in the ABI slots without changing the order of the source operands.
+fn written_call_operands(
+    call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
+    count: usize,
+    receiver: Option<OperationOperand>,
+    carrier: impl Fn(usize) -> Option<incan_mir_plan_native::PlanType>,
+) -> Result<Vec<OperationOperand>, String> {
+    if call.operands.len() != count {
+        return Err("checked callable has an incomplete written parameter binding".into());
+    }
+    let offset = usize::from(receiver.is_some());
+    let mut arguments = receiver
+        .map(Some)
+        .into_iter()
+        .chain(std::iter::repeat_with(|| None).take(count))
+        .collect::<Vec<_>>();
+    for (written, bound) in call.operands.iter().enumerate() {
+        let argument = arguments
+            .get_mut(bound.parameter + offset)
+            .ok_or("checked callable has an invalid bound slot")?;
+        if argument
+            .replace(OperationOperand {
+                source: OperandSource::Written(written),
+                access: OperandAccess::Materialize,
+                ty: carrier(bound.parameter),
+            })
+            .is_some()
+        {
+            return Err("checked callable binds a parameter twice".into());
+        }
+    }
+    arguments
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or("checked callable left a parameter unbound".into())
 }
 
 /// Keep each placed checked declaration occurrence in the typed effect pool or the independent header list.

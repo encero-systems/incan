@@ -6,6 +6,7 @@ use incan_semantics_core::body_ir::{
     Place as SourcePlace, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin};
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::async_::construct_boxed_future;
 use crate::builtin_calls::lower_runtime_helper;
@@ -28,6 +29,9 @@ use crate::tuples::type_name;
 use crate::type_metadata::lower_type_metadata;
 use crate::type_parameters::substitute;
 use crate::unions::require_native_union_signature;
+
+#[path = "declared_named_call.rs"]
+mod declared_call;
 
 /// Normalize checked primitive adapters before the existing dispatcher consumes the complete call record.
 pub fn lower_call(
@@ -94,6 +98,13 @@ pub fn lower_loaf_call(
     if target.direct_call_id.is_some() {
         return Err("Body IR Loaf call has a local call identity".into());
     }
+    if let Some(claim) = builder
+        .operation_cursor
+        .as_ref()
+        .and_then(|cursor| cursor.claim(OperationInput::Callee))
+    {
+        return declared_call::lower(builder, &claim, target, arguments, destination, span);
+    }
     let mut mismatch = "no retained callable with the selected identity".to_string();
     for callable in &module.loaf_callables {
         let Some(identity) = &target.canonical else {
@@ -125,6 +136,9 @@ pub fn lower_loaf_call(
                 mismatch = format!("retained native signatures disagree with the checked result slot: {reason}");
                 continue;
             }
+        }
+        if builder.operation_cursor.is_some() && declared_call::expects_recipe(callable, target, arguments) {
+            builder.require_operation(OperationInput::Callee)?;
         }
         return lower_delegated_call(module, builder, callable, target, arguments, destination, span);
     }

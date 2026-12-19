@@ -139,7 +139,11 @@ fn checked_bound_operands(
 ) -> Option<Vec<internal_models_native::namespace_nominal_records::NativeOperandFacts>> {
     let mut operands = match callee {
         Callee::Function(CallableTarget::Named(call)) if matches!(target.origin, SymbolOrigin::RustCrate(_)) => {
-            crate::frame_native_operands::checked_native_operands(body, &call.binding, args)
+            if fixed_written_arguments(call, args) {
+                crate::frame_native_operands::checked_positional_native_operands(body, &call.binding, args)
+            } else {
+                crate::frame_native_operands::checked_native_operands(body, &call.binding, args)
+            }
         }
         Callee::Function(CallableTarget::Named(call)) if direct_source_operands(call) => {
             let needs_literal_selection = crate::call_arguments::has_defaulted_slots(&call.binding)
@@ -181,6 +185,20 @@ fn checked_bound_operands(
         operands.insert(0, input);
     }
     Some(operands)
+}
+
+/// Authenticate the fixed written sequence used by one checked metadata call.
+pub(crate) fn fixed_written_arguments(
+    call: &incan_semantics_core::body_ir::NamedCallableTarget,
+    args: &[ArgumentElement],
+) -> bool {
+    args.iter().all(|argument| argument.as_one().is_some())
+        && (matches!(call.binding, ArgumentBinding::UnresolvedPositional)
+            || !crate::call_arguments::has_defaulted_slots(&call.binding)
+                && call
+                    .binding
+                    .slot_arguments()
+                    .is_some_and(|slots| slots.len() == args.len()))
 }
 
 /// Retain source omissions in declaration parameter order, including a method's separate receiver slot.
@@ -240,7 +258,7 @@ fn future_call_result(body: &Body, destination: Option<&Place>) -> bool {
 }
 
 /// Check whether this result represents deferred native execution, using the language's trait registry.
-pub(super) fn future_result_type(ty: &IncanType) -> bool {
+pub(crate) fn future_result_type(ty: &IncanType) -> bool {
     let awaitable = incan_lang::lang::traits::as_str(incan_lang::lang::traits::TraitId::Awaitable);
     matches!(ty, IncanType::Generic { base, args } if base == awaitable && args.len() == 1)
 }

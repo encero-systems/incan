@@ -29,6 +29,25 @@ pub(crate) fn checked_native_operands(
     binding: &ArgumentBinding,
     arguments: &[ArgumentElement],
 ) -> Vec<NativeOperandFacts> {
+    collect_native_operands(body, binding, arguments, false)
+}
+
+/// Keep every written argument position for a direct, fixed metadata call.
+pub(crate) fn checked_positional_native_operands(
+    body: &Body,
+    binding: &ArgumentBinding,
+    arguments: &[ArgumentElement],
+) -> Vec<NativeOperandFacts> {
+    collect_native_operands(body, binding, arguments, true)
+}
+
+/// Project the checked operand facts and, when needed, the binding of an input that has no separate boundary work.
+fn collect_native_operands(
+    body: &Body,
+    binding: &ArgumentBinding,
+    arguments: &[ArgumentElement],
+    retain_inert: bool,
+) -> Vec<NativeOperandFacts> {
     let bindings = binding.slot_arguments();
     arguments
         .iter()
@@ -38,7 +57,16 @@ pub(crate) fn checked_native_operands(
                 Some(slots) => slots.get(index)?.slot,
                 None => index,
             };
-            checked_body_operand(body, parameter, argument.as_one()?)
+            checked_body_operand(body, parameter, argument.as_one()?).or_else(|| {
+                retain_inert.then(|| NativeOperandFacts {
+                    parameter,
+                    value: CheckedTextInput::Other,
+                    fields: Vec::new(),
+                    access: CheckedOperandAccess::Direct,
+                    indexed_field: Vec::new(),
+                    payload_steps: Vec::new(),
+                })
+            })
         })
         .collect()
 }

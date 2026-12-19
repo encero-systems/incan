@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use incan_driver::unit::UnitDescription;
 use incan_frontend::loaf_index::LoafIndex;
 
-/// Bind Oven's standard provider closure so checked fixtures can use its compiled public types.
+/// Bind Oven's standard providers and the installed Rust headers supplied to ordinary checking.
 pub(super) fn selected() -> Result<Arc<LoafIndex>, String> {
     static PRELUDE: OnceLock<Result<Arc<LoafIndex>, String>> = OnceLock::new();
     PRELUDE
@@ -28,7 +28,17 @@ pub(super) fn selected() -> Result<Arc<LoafIndex>, String> {
                 .filter(|loaf| loaf.standard)
                 .map(|loaf| LoafIndex::standard(&loaf.name, &loaf.dir).map_err(|why| why.to_string()))
                 .collect::<Result<Vec<_>, _>>()?;
-            LoafIndex::new(entries).map(Arc::new).map_err(|why| why.to_string())
+            let mut index = LoafIndex::new(entries).map_err(|why| why.to_string())?;
+            for path in &unit.rust_abi {
+                index.admit_rust_abi_cache(path).map_err(|why| why.to_string())?;
+            }
+            index.declare_rust_crates(unit.rust_crates.iter().cloned());
+            index.bind_rust_crates(
+                unit.externs
+                    .iter()
+                    .map(|native| (native.name.as_str(), native.path.as_path())),
+            );
+            Ok(Arc::new(index))
         })
         .clone()
 }

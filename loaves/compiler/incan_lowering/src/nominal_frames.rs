@@ -26,8 +26,8 @@ mod calls;
 mod native_calls;
 use calls::{GenericCall, visit_nominal_calls};
 use internal_models_native::namespace_operation_sites::OperationInput;
-pub(crate) use native_calls::native_call;
-use native_calls::{future_result_type, selected_native_call};
+use native_calls::selected_native_call;
+pub(crate) use native_calls::{fixed_written_arguments, future_result_type, native_call};
 
 #[path = "nominal_frame_walk.rs"]
 mod frame_walk;

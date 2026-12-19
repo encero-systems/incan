@@ -382,7 +382,9 @@ impl DemandProjection {
         start: usize,
         site: Option<ReachedStatement<'_>>,
     ) {
-        if (!call.defaults.is_empty() || crate::frame_source_operands::is_declared_value_call(body, &call))
+        if (!call.defaults.is_empty()
+            || call.uses_positioned_rust_abi()
+            || crate::frame_source_operands::is_declared_value_call(body, &call))
             && let Some(site) = site
         {
             self.record_operation(
