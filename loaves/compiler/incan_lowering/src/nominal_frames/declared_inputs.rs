@@ -215,6 +215,13 @@ pub(super) fn visit_call_inputs<'a>(
         && let Some(method) =
             crate::frame_static_methods::checked_static_method(callee, args, start, position, branches)
     {
+        for clone in args
+            .iter()
+            .skip(1)
+            .filter_map(|argument| crate::frame_clone_uses::guarded_argument_clone(body, argument, start))
+        {
+            visit(DeclaredFrameInput::OwnedClone(clone), start);
+        }
         visit(DeclaredFrameInput::StaticMethod(method), start);
     }
     if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site

@@ -117,6 +117,17 @@ pub(crate) fn closure_result_copy(body: &Body, result: &Operand, start: usize) -
     retain_owned_clone(body, result, OwnedCloneKind::Value, start, false)
 }
 
+/// Retain a written argument's checked clone before a guarded call acquires its receiver.
+pub(crate) fn guarded_argument_clone(body: &Body, argument: &ArgumentElement, start: usize) -> Option<OwnedCloneFacts> {
+    let operand @ Operand::Place(read) = argument.as_one()? else {
+        return None;
+    };
+    if read.fact != OwnershipFact::Clone {
+        return None;
+    }
+    retain_owned_clone(body, operand, OwnedCloneKind::Value, start, false)
+}
+
 /// Identify the exact source slot and canonical field path copied at a checked value boundary.
 fn retain_owned_clone(
     body: &Body,
