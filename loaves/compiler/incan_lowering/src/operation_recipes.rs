@@ -712,6 +712,42 @@ fn format_text(address: OperationAddress) -> OperationRecipe {
     }
 }
 
+/// Keep each placed checked declaration occurrence in the typed effect pool or the independent header list.
+pub(crate) fn compact_native_effects(
+    table: &FrameOperationTable,
+    declarations: &mut Vec<incan_mir_plan_native::Callee>,
+) -> Result<(), String> {
+    let mut positioned = table.declaration_effects().peekable();
+    if positioned.peek().is_none() {
+        return Ok(());
+    }
+    let mut position = 0;
+    let mut valid = true;
+    declarations.retain(|effect| {
+        let shared = positioned.peek().is_some_and(|(next, _)| *next == position);
+        if shared && let Some((_, typed)) = positioned.next() {
+            valid &= effect == typed;
+        }
+        position += 1;
+        !shared
+    });
+    if !valid || positioned.next().is_some() {
+        return Err("native operation target disagrees with its declaration occurrence".into());
+    }
+    Ok(())
+}
+
+/// Check that typed declaration positions can be merged with the paired independent header effects.
+pub(crate) fn verify_native_effects(table: &FrameOperationTable, independent_count: usize) -> Result<(), String> {
+    let (shared, last) = table
+        .declaration_effects()
+        .fold((0, None), |(count, _), (position, _)| (count + 1, Some(position)));
+    if last.is_some_and(|position| position >= independent_count + shared) {
+        return Err("native operation effects disagree with the paired declaration extent".into());
+    }
+    Ok(())
+}
+
 /// Rebase helper references on the placed roster without copying any helper declaration or ABI.
 pub(crate) fn offset_helpers(table: &mut FrameOperationTable, offset: usize) {
     for effect in &mut table.effects {
@@ -753,9 +789,13 @@ pub(crate) fn lend_eager_helpers(
     declarations: Vec<crate::closure_evaluator::LiftedDeclaration>,
     borrowed: &mut BTreeMap<usize, Arc<crate::closure_evaluator::LiftedDeclaration>>,
 ) -> Result<(), String> {
-    let mut positions: Vec<_> = table
-        .effects
-        .iter()
+    let scopes = declarations.iter().filter_map(|declaration| match declaration {
+        crate::closure_evaluator::LiftedDeclaration::Evaluator(evaluator) => evaluator.operations.as_deref(),
+        _ => None,
+    });
+    let mut positions: Vec<_> = std::iter::once(table)
+        .chain(scopes)
+        .flat_map(|table| &table.effects)
         .filter_map(|effect| match effect {
             OperationEffect::Helper { position, .. } if !borrowed.contains_key(position) => Some(*position),
             _ => None,

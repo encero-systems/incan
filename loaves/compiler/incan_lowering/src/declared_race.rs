@@ -5,7 +5,7 @@ use incan_mir_plan_native::operation_recipe::{
 };
 use incan_mir_plan_native::{Operand, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{BodyIrModule, OwnershipFact, Place as SourcePlace, RaceArm};
-use internal_models_native::namespace_operation_sites::OperationInput;
+use internal_models_native::namespace_operation_sites::{LexicalComponent, OperationInput};
 
 use crate::async_::{await_future, construct_planned_future};
 use crate::checked_values::scalar_place;
@@ -47,6 +47,8 @@ pub(super) fn lower(
     }
 
     let [first, second] = race.callbacks;
+    claim.verify_evaluator(first, LexicalComponent::RaceArm(0))?;
+    claim.verify_evaluator(second, LexicalComponent::RaceArm(1))?;
     let callbacks = [
         builder.recipe_helper(claim.effects(), first)?,
         builder.recipe_helper(claim.effects(), second)?,
@@ -116,6 +118,11 @@ fn emit_callback(
     evaluator: &ClosureEvaluator,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
+    let scope = match &evaluator.operations {
+        Some(table) => Some(crate::operation_cursor::OperationCursor::for_evaluator(table)?),
+        None if evaluator.scope_issued => return Err("checked race evaluator has no admitted operation scope".into()),
+        None => None,
+    };
     let signature = evaluator.signature();
     let [parameter] = signature.parameters else {
         return Err("native race evaluator has an invalid input count".into());
@@ -123,6 +130,16 @@ fn emit_callback(
     let input = &parameter.ty;
     let output = signature.return_type;
     let mut lifted = lifted_frame(builder, signature.name, std::iter::once(input), output.clone(), span);
+    lifted.operation_cursor = scope;
+    if let Some(table) = &evaluator.operations {
+        for (index, effect) in table.effects.iter().enumerate() {
+            if let incan_mir_plan_native::operation_recipe::OperationEffect::Helper { position, .. } = effect {
+                lifted
+                    .operation_helpers
+                    .insert(*position, builder.recipe_helper(&table.effects, index)?);
+            }
+        }
+    }
     let binding = i64::from(arm.binding.0) + 2;
     let root = i64::from(arm.body.scope.0);
     let mut forbidden = Vec::new();

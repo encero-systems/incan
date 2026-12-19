@@ -17,12 +17,14 @@ struct SourceLines(#[serde(with = "crate::receipt_fields")] Arc<[i64]>);
 impl PreparedOrdinaryFrames {
     /// Borrow the authority behind the checked header at the same pending position.
     pub fn checked_header_effects(&self, position: usize) -> Option<crate::NativeFrameEffects<'_>> {
-        self.pending
-            .get(position)?
-            .declaration
-            .as_ref()?
-            .recipe_frame()?
-            .checked_header_effects()
+        let declaration = self.pending.get(position)?.declaration.as_ref()?;
+        if let Some(evaluator) = declaration.evaluator() {
+            return evaluator
+                .operations
+                .as_ref()
+                .map(|_| evaluator.signature().native_effects);
+        }
+        declaration.recipe_frame()?.checked_header_effects()
     }
 
     /// Write the exact selected page filenames and digests for transfer before native code generation.
@@ -86,6 +88,12 @@ impl PreparedOrdinaryFrames {
                 return Err("checked recipe has no selected source position".into());
             }
             let recipe = slot.declaration.as_mut().ok_or("checked recipe was already consumed")?;
+            if recipe
+                .evaluator()
+                .is_some_and(|evaluator| evaluator.scope_issued && evaluator.operations.is_none())
+            {
+                return Err("checked native receipt omitted an issued evaluator scope".into());
+            }
             if let Some(frame) = recipe.recipe_frame_mut() {
                 let lines = lines
                     .get(&slot.source)
@@ -99,6 +107,17 @@ impl PreparedOrdinaryFrames {
 }
 
 impl OrdinaryRecipe {
+    /// Locate an independently checked evaluator whose body is supplied by its enclosing frame.
+    pub(super) fn evaluator(&self) -> Option<&crate::closure_evaluator::ClosureEvaluator> {
+        let Self::Lifted { declaration, .. } = self else {
+            return None;
+        };
+        let crate::closure_evaluator::LiftedDeclaration::Evaluator(evaluator) = declaration.as_ref() else {
+            return None;
+        };
+        Some(evaluator)
+    }
+
     /// A source frame needs its line index. Compiler-issued wrappers already hold their spans.
     pub(super) fn recipe_frame(&self) -> Option<&FrameDeclaration> {
         match self {

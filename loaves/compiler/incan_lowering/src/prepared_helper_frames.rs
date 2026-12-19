@@ -64,7 +64,10 @@ impl LiftedProducts {
             crate::operation_recipes::offset_helpers(table, helper_start);
         }
         let group = self.groups.entry(owner).or_default();
-        for declaration in helpers {
+        for mut declaration in helpers {
+            if let Some(scope) = declaration.scoped_operations_mut()? {
+                crate::operation_recipes::offset_helpers(scope, helper_start);
+            }
             let name: Arc<str> = Arc::from(declaration.signature().name);
             group.insert(Arc::clone(&name), pending.len());
             PendingFrame {

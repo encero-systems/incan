@@ -81,6 +81,8 @@ pub enum OperationFrameOrigin {
     DecoratorInitializer(usize),
     /// Closed specialization whose full identity is paired with the pending roster position.
     ClosedInstance(usize),
+    /// Lifted checked evaluator whose body is supplied by the named enclosing frame position.
+    Evaluator(usize),
 }
 
 /// An admitted frame's exact roster position and closed operation table.

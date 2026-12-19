@@ -24,8 +24,9 @@ pub(super) fn visit_statement_storage<'a>(
         && let StatementKind::Race { destination, arms } = &statement.kind
         && let Ok(race) = crate::frame_races::RaceSelection::checked(destination.as_ref(), arms)
     {
+        let arms = [race.arms[0].arm, race.arms[1].arm];
         visit(
-            DeclaredFrameInput::Collection(race.into_facts(start, position, branches)),
+            DeclaredFrameInput::Race(race.into_facts(start, position, branches), arms),
             start,
         );
     }

@@ -67,7 +67,7 @@ fn compare_checked_race_recipes(directory: &std::path::Path) -> Result<(), Box<d
         "pub async def race_answer(choose: bool) -> int:\n",
         "    if choose:\n",
         "        winner = race for value:\n",
-        "            await first_ready() => value\n",
+        "            await first_ready() => len(f\"first {value}\")\n",
         "            await second_ready() => value\n",
         "        return winner\n",
         "    return 3\n",
@@ -76,7 +76,13 @@ fn compare_checked_race_recipes(directory: &std::path::Path) -> Result<(), Box<d
     let module = check_fixture_for(source, Some("proof"))?;
     let eager = eager_fixture_plan_for(directory, source, "library", &[], module.clone())?;
     let (checked, tables, layouts) = retain_checked_frames(directory, source, module)?;
-    verify_collection_recipe_claims(checked, tables, layouts, eager.span, &[RecipeOmission::Race])
+    verify_collection_recipe_claims(
+        checked,
+        tables,
+        layouts,
+        eager.span,
+        &[RecipeOmission::Race, RecipeOmission::RaceArmFormat],
+    )
 }
 
 /// Verify that checked collection declarations match lowering after the executable moves into its lease.
@@ -131,6 +137,7 @@ fn retain_checked_frames(
 /// A required missing-row check for the reached code in this fixture.
 enum RecipeOmission {
     Race,
+    RaceArmFormat,
     FormatText,
     DeferredDefault,
 }
@@ -140,6 +147,7 @@ impl RecipeOmission {
     fn owner_suffix(&self) -> &'static str {
         match self {
             Self::Race => "race_answer",
+            Self::RaceArmFormat => "_r0",
             Self::FormatText => "format_diagnostic_fields",
             Self::DeferredDefault => "format_with_deferred_default",
         }
@@ -152,7 +160,7 @@ impl RecipeOmission {
             (self, route),
             (Self::Race, OperationRoute::Race(_))
                 | (
-                    Self::FormatText | Self::DeferredDefault,
+                    Self::FormatText | Self::DeferredDefault | Self::RaceArmFormat,
                     OperationRoute::Format(FormatOperation::Text)
                 )
         )

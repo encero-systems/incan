@@ -10,8 +10,9 @@ use incan_mir_plan_native::operation_recipe::{
 };
 
 use super::{FrameAddress, OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames};
+use crate::closure_evaluator::LiftedDeclaration;
 
-const SECTION: &[u8; 8] = b"INCOPR05";
+const SECTION: &[u8; 8] = b"INCOPR06";
 
 /// Keep each staged root in its own owned backing so Plan admission can take it without a copy.
 pub struct NativeRecipeExtent {
@@ -61,13 +62,26 @@ impl NativeRecipeExtent {
                 if slot.operation_selector(position) != Some(frame.selector) {
                     return Err("checked operation receipt disagrees with its pending owner or source role".into());
                 }
-                slot.verify_recipe_helpers(position, &frame.table, pending)?;
-                let declaration = pending[position]
+                let owner = match frame.selector.origin {
+                    OperationFrameOrigin::Evaluator(owner) => owner,
+                    _ => position,
+                };
+                slot.verify_recipe_helpers(owner, &frame.table, pending)?;
+                let recipe = pending[position]
                     .declaration
                     .as_mut()
-                    .and_then(OrdinaryRecipe::recipe_frame_mut)
                     .ok_or("checked operation receipt has no checked declaration for its owner")?;
-                declaration.attach_operations(frame.table)?;
+                if let OrdinaryRecipe::Lifted { declaration, .. } = recipe {
+                    let Some(LiftedDeclaration::Evaluator(evaluator)) = std::sync::Arc::get_mut(declaration) else {
+                        return Err("checked evaluator scope has no unique declaration owner".into());
+                    };
+                    evaluator.restore_scope(frame.table)?;
+                } else {
+                    recipe
+                        .recipe_frame_mut()
+                        .ok_or("checked operation receipt lost its frame declaration")?
+                        .attach_operations(frame.table)?;
+                }
                 Ok(())
             })?;
         }
@@ -82,14 +96,27 @@ impl PreparedOrdinaryFrames {
         owner: usize,
         frame: &mut crate::function_frames::FrameDeclaration,
     ) -> Result<(), String> {
-        use incan_mir_plan_native::operation_recipe::OperationEffect;
         let Some(table) = &frame.operation_table else {
             return Ok(());
         };
+        self.lend_operation_helpers(owner, table, &mut frame.operation_helpers)
+    }
+
+    /// Lend the helper declarations reached by this table and the checked evaluators it invokes.
+    fn lend_operation_helpers(
+        &self,
+        owner: usize,
+        table: &incan_mir_plan_native::operation_recipe::FrameOperationTable,
+        borrowed: &mut std::collections::BTreeMap<usize, std::sync::Arc<LiftedDeclaration>>,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::OperationEffect;
         for effect in &table.effects {
             let OperationEffect::Helper { position, .. } = effect else {
                 continue;
             };
+            if borrowed.contains_key(position) {
+                continue;
+            }
             let Some(OrdinaryRecipe::Lifted {
                 owner: expected,
                 declaration,
@@ -100,9 +127,12 @@ impl PreparedOrdinaryFrames {
             if *expected != owner {
                 return Err("closed operation helper belongs to another frame".into());
             }
-            frame
-                .operation_helpers
-                .insert(*position, std::sync::Arc::clone(declaration));
+            borrowed.insert(*position, std::sync::Arc::clone(declaration));
+            if let LiftedDeclaration::Evaluator(evaluator) = declaration.as_ref()
+                && let Some(scope) = &evaluator.operations
+            {
+                self.lend_operation_helpers(owner, scope, borrowed)?;
+            }
         }
         Ok(())
     }
@@ -116,7 +146,12 @@ impl PreparedOrdinaryFrames {
         writer.write_all(SECTION).map_err(|why| why.to_string())?;
         let frames = self.pending.iter().enumerate().filter_map(|(position, slot)| {
             let selector = slot.operation_selector(position)?;
-            let table = slot.declaration.as_ref()?.recipe_frame()?.operation_table.as_ref()?;
+            let recipe = slot.declaration.as_ref()?;
+            let table = if let Some(evaluator) = recipe.evaluator() {
+                evaluator.operations.as_deref()?
+            } else {
+                recipe.recipe_frame()?.operation_table.as_ref()?
+            };
             Some(BorrowedOperationFrame { selector, table })
         });
         write_operation_recipe_roots(frames, &mut preserving_remap(), externals, |bytes| {
@@ -142,6 +177,9 @@ impl PendingFrame {
                 OperationFrameOrigin::DecoratedOriginal(*position)
             }
             OrdinaryRecipe::Instance(instance) => instance.operation_origin(),
+            OrdinaryRecipe::Lifted { owner, declaration } if matches!(declaration.as_ref(), LiftedDeclaration::Evaluator(evaluator) if evaluator.scope_issued) => {
+                OperationFrameOrigin::Evaluator(*owner)
+            }
             _ => return None,
         };
         Some(OperationFrameSelector {

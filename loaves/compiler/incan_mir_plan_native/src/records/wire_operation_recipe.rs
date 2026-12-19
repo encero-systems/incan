@@ -636,6 +636,7 @@ fn write_origin(value: OperationFrameOrigin) -> Wire {
         OperationFrameOrigin::DecoratedOriginal(position) => (b"decorg", position),
         OperationFrameOrigin::DecoratorInitializer(position) => (b"decini", position),
         OperationFrameOrigin::ClosedInstance(position) => (b"instnc", position),
+        OperationFrameOrigin::Evaluator(position) => (b"eval__", position),
     };
     indexed(tag, position)
 }
@@ -652,6 +653,7 @@ fn read_origin(value: &Wire) -> Result<OperationFrameOrigin, String> {
         b"decorg" => OperationFrameOrigin::DecoratedOriginal(position),
         b"decini" => OperationFrameOrigin::DecoratorInitializer(position),
         b"instnc" => OperationFrameOrigin::ClosedInstance(position),
+        b"eval__" => OperationFrameOrigin::Evaluator(position),
         _ => return Err("invalid native recipe frame role".into()),
     })
 }

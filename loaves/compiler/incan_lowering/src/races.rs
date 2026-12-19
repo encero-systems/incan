@@ -93,6 +93,7 @@ fn lower_race_callback(module: &BodyIrModule, builder: &mut Builder, body: &Bloc
 mod tests {
     use std::sync::Arc;
 
+    use incan_mir_plan_native::operation_recipe::OperationRoute;
     use incan_mir_plan_native::{Local, PlanType, TupleElement, source_span};
     use incan_semantics_core::body_ir::{
         Block, BodyIrModule, Constant, LocalId, Operand, OwnershipFact, Place, PlaceElem, PlaceOperand, RaceArm,
@@ -110,7 +111,7 @@ mod tests {
     use crate::program_context::synthetic_program_context;
     use crate::string_input::{SyntheticFrame, synthetic_builder};
 
-    /// An executable that can address a tuple field must still require the whole result slot of the race declaration.
+    /// Require the declared race position, arm owners, and whole result before lowering either future input.
     #[test]
     fn projected_race_result_cannot_emit_an_undeclared_constructor() -> Result<(), String> {
         let module = BodyIrModule::declarations_only("race".into());
@@ -223,6 +224,30 @@ mod tests {
             )
         );
 
+        let valid = builder.operation_cursor.take();
+        let mut closure = OperationClosure::default();
+        closure.race(None, &race, selected.local, 0)?;
+        let mut swapped = closure.finish(0);
+        let OperationRoute::Race(row) = &mut swapped.operations[0].route else {
+            return Err("fixture lost its declared race".into());
+        };
+        row.callbacks.swap(0, 1);
+        builder.operation_cursor = Some(OperationCursor::new(swapped)?);
+        let wrong_arm = builder.at_helper_site(HelperSite::Statement(0), |builder| {
+            lower_native_race(&module, builder, &whole, &arms, &span)
+        });
+        assert!(matches!(wrong_arm, Err(reason) if reason.contains("wrong checked position for RaceArm(0)")));
+        assert_eq!(
+            before,
+            (
+                builder.locals.len(),
+                builder.blocks.len(),
+                builder.synthesized.len(),
+                builder.externals.len()
+            )
+        );
+
+        builder.operation_cursor = valid;
         builder.at_helper_site(HelperSite::Statement(0), |builder| {
             lower_native_race(&module, builder, &whole, &arms, &span)
         })?;

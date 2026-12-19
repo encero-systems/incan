@@ -1,5 +1,8 @@
 //! The native declaration of a lifted checked closure evaluator.
 
+use std::sync::Arc;
+
+use incan_mir_plan_native::operation_recipe::FrameOperationTable;
 use incan_mir_plan_native::{BasicBlock, Callee, EnumDeclaration, Function, Local, Parameter, PlanType, SourceSpan};
 use incan_semantics_core::HirSourceSpan;
 use internal_models_native::namespace_nominal_records::ClosureFrameFacts;
@@ -40,6 +43,18 @@ pub(crate) enum LiftedDeclaration {
 }
 
 impl LiftedDeclaration {
+    /// Place the evaluator's helper references while the declaration still owns its typed table exclusively.
+    pub(crate) fn scoped_operations_mut(&mut self) -> Result<Option<&mut FrameOperationTable>, String> {
+        let Self::Evaluator(evaluator) = self else {
+            return Ok(None);
+        };
+        evaluator
+            .operations
+            .as_mut()
+            .map(|table| Arc::get_mut(table).ok_or("checked evaluator scope was shared before placement".into()))
+            .transpose()
+    }
+
     /// Declare the evaluator and any boxed constructor in emission order, together with the binding's final carrier.
     pub(crate) fn for_site(
         owner: &str,
@@ -257,6 +272,11 @@ pub(crate) struct ClosureEvaluator {
     span: SourceSpan,
     native_effects: Vec<Callee>,
     rust_items: Vec<String>,
+    /// The independently addressed checked scope must be attached before this evaluator opens.
+    pub(crate) scope_issued: bool,
+    /// The typed extent carries this table under the evaluator's own roster position.
+    #[serde(skip)]
+    pub(crate) operations: Option<Arc<FrameOperationTable>>,
 }
 
 impl ClosureEvaluator {
@@ -292,6 +312,8 @@ impl ClosureEvaluator {
             span: span.clone(),
             native_effects: Vec::new(),
             rust_items: Vec::new(),
+            scope_issued: false,
+            operations: None,
         })
     }
 
@@ -299,6 +321,24 @@ impl ClosureEvaluator {
     pub(crate) fn retain_effects(&mut self, calls: Vec<Callee>, rust_items: Vec<String>) {
         self.native_effects = calls;
         self.rust_items = rust_items;
+    }
+
+    /// Close an independently reached evaluator before its root can grant access to the lifted body.
+    pub(crate) fn issue_scope(&mut self, table: FrameOperationTable) -> Result<(), String> {
+        crate::operation_recipes::compact_native_effects(&table, &mut self.native_effects)?;
+        self.scope_issued = true;
+        self.operations = Some(Arc::new(table));
+        Ok(())
+    }
+
+    /// Attach the typed scope after the worker authenticates its paired header and ownership.
+    pub(crate) fn restore_scope(&mut self, table: FrameOperationTable) -> Result<(), String> {
+        if !self.scope_issued || self.operations.is_some() {
+            return Err("unissued or duplicate checked evaluator scope".into());
+        }
+        crate::operation_recipes::verify_native_effects(&table, self.native_effects.len())?;
+        self.operations = Some(Arc::new(table));
+        Ok(())
     }
 
     /// Lend the evaluator's native declaration independently of its checked executable.
@@ -315,7 +355,10 @@ impl ClosureEvaluator {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            native_effects: crate::NativeFrameEffects::independent(&self.native_effects),
+            native_effects: crate::NativeFrameEffects {
+                legacy: &self.native_effects,
+                operations: self.operations.as_deref(),
+            },
             rust_items: &self.rust_items,
             future_callee: None,
         }

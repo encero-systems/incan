@@ -117,6 +117,31 @@ pub(crate) fn project_default(
     )
 }
 
+/// Project the authored winner scope using the already selected race arm's checked statements and result.
+pub(crate) fn project_race_arm(
+    frame: &crate::function_frames::FrameSelection<'_>,
+    arm: &incan_semantics_core::body_ir::RaceArm,
+    owner: String,
+    start: usize,
+) -> Option<NominalFrameFacts> {
+    project_frame(
+        frame.module,
+        |identity| {
+            frame
+                .program
+                .body_indices
+                .unique(identity)
+                .and_then(|position| frame.module.bodies.get(position))
+        },
+        frame.body,
+        &arm.body.stmts,
+        owner,
+        false,
+        &mut Vec::new(),
+        Some((&arm.result, start)),
+    )
+}
+
 /// Identify one evaluator declaration inside the authored frame's checked lexical tree.
 pub(crate) fn evaluator_owner(parent: &str, site: &ClosureFrameFacts) -> String {
     format!(
@@ -139,7 +164,7 @@ fn project_frame<'body>(
     let mut generic_calls = Vec::new();
     let mut projection = DemandProjection::default();
     let mut callables = closure_frames::Projection::for_namespace(body);
-    let mut scopes = Vec::new();
+    let scopes = std::cell::RefCell::new(Vec::new());
     let mut storage = FrameStorageProjection::default();
     let mut defaults = crate::callable_default_projection::CallableDefaultProjection::new(body);
     let mut project_statement = |statement: &incan_semantics_core::body_ir::Statement| {
@@ -168,27 +193,13 @@ fn project_frame<'body>(
                     ..
                 } = &statement.kind
             {
-                scopes.push((
+                scopes.borrow_mut().push((
                     evaluator_owner(&owner, site),
                     &closure.stmts[..],
                     &closure.result,
                     site.start,
                 ));
                 selection.scoped_evaluator = true;
-            }
-        }
-        if let StatementKind::Race { destination, arms } = &statement.kind
-            && let Ok(race) = crate::frame_races::RaceSelection::checked(destination.as_ref(), arms)
-        {
-            let suffix = HelperSite::closure_suffix(branches, position);
-            for (index, selected) in race.arms.into_iter().enumerate() {
-                let arm = selected.arm;
-                scopes.push((
-                    crate::frame_races::race_arm_owner(&owner, &suffix, index),
-                    &arm.body.stmts,
-                    &arm.result,
-                    statement.span.start,
-                ));
             }
         }
         selection
@@ -199,10 +210,26 @@ fn project_frame<'body>(
         Some(generator),
         &storage,
         Some(&module.static_declarations),
-        |input, start, site| projection.observe(body, input, start, site),
+        |input, start, site| {
+            if let DeclaredFrameInput::Race(call, arms) = &input
+                && let CollectionCallKind::Race(race) = &call.kind
+            {
+                let suffix = HelperSite::closure_suffix(&race.branches, race.statement);
+                let mut scopes = scopes.borrow_mut();
+                for (index, arm) in arms.iter().enumerate() {
+                    scopes.push((
+                        crate::frame_races::race_arm_owner(&owner, &suffix, index),
+                        &arm.body.stmts,
+                        &arm.result,
+                        start,
+                    ));
+                }
+            }
+            projection.observe(body, input, start, site);
+        },
         Some(&mut visit_statement),
     );
-    for (address, statements, result, start) in scopes {
+    for (address, statements, result, start) in scopes.into_inner() {
         if let Some(mut evaluator) = project_frame(
             module,
             declaration,
@@ -352,7 +379,7 @@ impl DemandProjection {
                 });
                 self.ordered(ExternalUseOrder::Runtime, start);
             }
-            DeclaredFrameInput::Collection(call) => {
+            DeclaredFrameInput::Collection(call) | DeclaredFrameInput::Race(call, _) => {
                 if let Some(site) = site {
                     let position = self.facts.collection_calls.len();
                     match &call.kind {

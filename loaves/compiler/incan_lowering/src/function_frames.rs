@@ -366,24 +366,7 @@ impl FrameDeclaration {
         let Some(table) = self.operation_table.as_ref() else {
             return Ok(());
         };
-        let mut positioned = table.declaration_effects().peekable();
-        if positioned.peek().is_none() {
-            return Ok(());
-        }
-        let mut position = 0;
-        let mut valid = true;
-        self.native_effects.retain(|effect| {
-            let shared = positioned.peek().is_some_and(|(next, _)| *next == position);
-            if shared && let Some((_, typed)) = positioned.next() {
-                valid &= effect == typed;
-            }
-            position += 1;
-            !shared
-        });
-        if !valid || positioned.next().is_some() {
-            return Err("native operation target disagrees with its declaration occurrence".into());
-        }
-        Ok(())
+        crate::operation_recipes::compact_native_effects(table, &mut self.native_effects)
     }
 
     /// Restore the checked table only when its shared declarations fit the paired control segment.
@@ -391,12 +374,7 @@ impl FrameDeclaration {
         &mut self,
         table: incan_mir_plan_native::operation_recipe::FrameOperationTable,
     ) -> Result<(), String> {
-        let (shared, last) = table
-            .declaration_effects()
-            .fold((0, None), |(count, _), (position, _)| (count + 1, Some(position)));
-        if last.is_some_and(|position| position >= self.native_effects.len() + shared) {
-            return Err("native operation effects disagree with the paired declaration extent".into());
-        }
+        crate::operation_recipes::verify_native_effects(&table, self.native_effects.len())?;
         self.operation_table = Some(table);
         Ok(())
     }

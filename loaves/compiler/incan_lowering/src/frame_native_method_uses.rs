@@ -235,6 +235,14 @@ impl FrameSelection<'_> {
             calls.iter().map(|(position, values)| (*position, values.len())),
             helpers.iter().map(|(position, values)| (*position, values.len())),
         );
+        for declaration in &mut declaration.helpers {
+            if let Some(scope) = declaration.scoped_operations_mut()? {
+                crate::operation_recipes::insert_helpers(
+                    scope,
+                    helpers.iter().map(|(position, values)| (*position, values.len())),
+                );
+            }
+        }
         for (parent, call_start, helper_start, recipes) in defaults {
             for (slot, recipe) in recipes {
                 operations.attach_deferred_default(parent, slot, recipe, call_start, helper_start);

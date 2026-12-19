@@ -1,7 +1,7 @@
 //! Collect and close native input facts from an authored checked executable.
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, SourceSpan};
-use internal_models_native::namespace_nominal_records::FrameStorageFacts;
+use internal_models_native::namespace_nominal_records::{CollectionCallKind, FrameStorageFacts};
 
 use crate::nominal_frames::{
     DeclaredFrameInput, FrameNativeUse, StatementSelection, checked_native_use, closure_frames, native_call,
@@ -107,6 +107,19 @@ impl FrameSelection<'_> {
                 location,
                 dependencies,
             ),
+            DeclaredFrameInput::Race(call, arms) => {
+                let CollectionCallKind::Race(race) = &call.kind else {
+                    return Err("authored race lost its checked selection".into());
+                };
+                self.declare_race_input(
+                    (race, None, Some(arms)),
+                    call.local,
+                    intrinsics,
+                    native_owner,
+                    (start, &location(start), location),
+                    dependencies,
+                )
+            }
             DeclaredFrameInput::Clone(call) => self.retain_native_use(
                 FrameNativeUse::Clone(&call),
                 intrinsics,

@@ -109,11 +109,11 @@ impl FrameSelection<'_> {
             }
             CollectionCallKind::Race(race) => {
                 return self.declare_race_input(
-                    (race, position),
+                    (race, position, None),
                     call.local,
                     intrinsics,
                     native_owner,
-                    (span, location),
+                    (call.start, span, location),
                     dependencies,
                 );
             }
@@ -185,16 +185,17 @@ impl FrameSelection<'_> {
     }
 
     /// Close both declared race callbacks and their independent checked effects in source order.
-    fn declare_race_input(
+    pub(super) fn declare_race_input(
         &self,
-        (race, position): (
+        (race, position, authored): (
             &internal_models_native::namespace_nominal_records::CheckedRace,
             Option<usize>,
+            Option<[&incan_semantics_core::body_ir::RaceArm; 2]>,
         ),
         result: usize,
         intrinsics: &[EnumDeclaration],
         native_owner: &str,
-        (span, location): (&SourceSpan, &dyn Fn(usize) -> SourceSpan),
+        (start, span, location): (usize, &SourceSpan, &dyn Fn(usize) -> SourceSpan),
         dependencies: &mut FrameDependencies<'_>,
     ) -> Result<(), String> {
         use crate::closure_evaluator::LiftedDeclaration;
@@ -207,27 +208,43 @@ impl FrameSelection<'_> {
                 return Err("checked race lost its evaluator declaration".into());
             };
             let address = crate::frame_races::race_arm_owner(&parent, &suffix, index);
-            if let Some(record) = self.program.recorded.namespace_evaluator(self.body, &address)? {
-                let mut scope = FrameDependencies::default();
-                let owner = evaluator.signature().name;
-                self.declare_retained_native_inputs(&record.facts.demands, intrinsics, location, owner, &mut scope)?;
-                crate::dictionary_key_text::declare_key_formatters(
-                    owner,
-                    &self.program.nominals,
-                    &self.program.enums,
-                    &mut scope.externals,
-                    &mut scope.guarded_helpers,
-                )?;
-                crate::frozen_key_probes::declare_key_predicates(
-                    owner,
-                    &mut scope.externals,
-                    &mut scope.guarded_helpers,
-                )?;
-                dependencies.externals.extend(scope.externals);
-                dependencies.required_callables.extend(scope.required_callables);
-                dependencies.guarded_helpers.extend(scope.guarded_helpers);
-                evaluator.retain_effects(scope.calls, scope.rust_items);
+            let record = self.program.recorded.namespace_evaluator(self.body, &address)?;
+            let fallback = if record.is_none() {
+                authored.and_then(|arms| crate::nominal_frames::project_race_arm(self, arms[index], address, start))
+            } else {
+                None
+            };
+            let facts = record
+                .as_ref()
+                .map(|record| record.facts)
+                .or(fallback.as_ref())
+                .ok_or("checked race lost its independently selected evaluator demands")?;
+            if facts.demands.operation_sites.is_none() {
+                return Err("checked race evaluator has no positioned operation site directory".into());
             }
+            let mut scope = FrameDependencies::default();
+            let owner = evaluator.signature().name;
+            self.declare_retained_native_inputs(&facts.demands, intrinsics, location, owner, &mut scope)?;
+            crate::dictionary_key_text::declare_key_formatters(
+                owner,
+                &self.program.nominals,
+                &self.program.enums,
+                &mut scope.externals,
+                &mut scope.guarded_helpers,
+            )?;
+            crate::frozen_key_probes::declare_key_predicates(owner, &mut scope.externals, &mut scope.guarded_helpers)?;
+            let first_helper = dependencies.guarded_helpers.len();
+            let operations = scope.operations.finish(first_helper);
+            for helper in &mut scope.guarded_helpers {
+                if let Some(table) = helper.scoped_operations_mut()? {
+                    crate::operation_recipes::offset_helpers(table, first_helper);
+                }
+            }
+            dependencies.externals.extend(scope.externals);
+            dependencies.required_callables.extend(scope.required_callables);
+            dependencies.guarded_helpers.extend(scope.guarded_helpers);
+            evaluator.retain_effects(scope.calls, scope.rust_items);
+            evaluator.issue_scope(operations)?;
         }
         dependencies
             .operations

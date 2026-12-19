@@ -40,7 +40,7 @@ pub(crate) mod closure_frames;
 #[path = "nominal_frame_projection.rs"]
 mod projection;
 pub use projection::namespace_nominal_frames;
-pub(crate) use projection::{evaluator_owner, model_default_owner, project_default};
+pub(crate) use projection::{evaluator_owner, model_default_owner, project_default, project_race_arm};
 
 /// The storage and selected-member inputs of a nominal frame. Closing a generic's types does not copy its statements.
 pub enum NominalFrame<'a> {
@@ -256,6 +256,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     SelectedCall(NativeCallFacts),
     /// Checked collection operation and the slot that determines its native declaration.
     Collection(CollectionCallFacts),
+    /// A selected race also lends the exact authored evaluator inputs during declaration preparation.
+    Race(CollectionCallFacts, [&'a incan_semantics_core::body_ir::RaceArm; 2]),
     /// Checked plain-local clone whose native carrier is selected after closing its receiver.
     Clone(CloneCallFacts),
     /// A formatting site belonging to this executable.

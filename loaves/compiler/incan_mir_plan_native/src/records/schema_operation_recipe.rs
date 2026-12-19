@@ -48,6 +48,7 @@ pub(super) static ROLE: Shape = Shape {
         variant(b"decorg", "DecoratedOriginal", POSITION),
         variant(b"decini", "DecoratorInitializer", POSITION),
         variant(b"instnc", "ClosedInstance", POSITION),
+        variant(b"eval__", "Evaluator", POSITION),
     ]),
 };
 

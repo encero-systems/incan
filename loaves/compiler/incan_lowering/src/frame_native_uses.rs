@@ -99,7 +99,7 @@ impl FrameSelection<'_> {
             .ok_or("checked frame has no storage declaration")?;
         declaration.text_loops = storage.text_loops.clone();
         let generator = !matches!(&declaration.producer, Ok(None));
-        let native = self
+        let mut native = self
             .declared_native_inputs(
                 intrinsics,
                 &declaration.line_starts,
@@ -115,6 +115,11 @@ impl FrameSelection<'_> {
         let recipes_issued = demands.is_none_or(|facts| facts.operation_sites.is_some());
         let mut operations = native.operations;
         operations.rebase(method_helper_start);
+        for helper in &mut native.guarded_helpers {
+            if let Some(scope) = helper.scoped_operations_mut()? {
+                crate::operation_recipes::offset_helpers(scope, method_helper_start);
+            }
+        }
         let sort_externals = native.defer_external_sort.then_some(native.externals.len());
         declaration.native_effects = native.calls;
         declaration.rust_items = native.rust_items;

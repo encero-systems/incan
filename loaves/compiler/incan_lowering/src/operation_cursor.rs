@@ -46,7 +46,20 @@ impl OperationCursor {
         let directory = if table.operations.is_empty() {
             None
         } else {
-            Some(Directory::index(table)?)
+            Some(Directory::index(Arc::new(table))?)
+        };
+        Ok(Self {
+            directory,
+            current: OperationPosition::Root,
+        })
+    }
+
+    /// Borrow the declaration-owned table while building this evaluator's execution index.
+    pub(crate) fn for_evaluator(table: &Arc<FrameOperationTable>) -> Result<Self, String> {
+        let directory = if table.operations.is_empty() {
+            None
+        } else {
+            Some(Directory::index(Arc::clone(table))?)
         };
         Ok(Self {
             directory,
@@ -78,7 +91,7 @@ impl OperationCursor {
 
 impl Directory {
     /// Index the admitted table once, preserving its original declaration order.
-    fn index(table: FrameOperationTable) -> Result<Self, String> {
+    fn index(table: Arc<FrameOperationTable>) -> Result<Self, String> {
         let mut children = (0..table.sites.len()).collect::<Vec<_>>();
         children.sort_unstable_by_key(|&position| table.sites[position]);
         let mut operations = (0..table.operations.len()).collect::<Vec<_>>();
@@ -113,7 +126,7 @@ impl Directory {
             ));
         }
         Ok(Self {
-            table: Arc::new(table),
+            table,
             children,
             operations,
             scopes,
@@ -158,6 +171,28 @@ impl Directory {
 }
 
 impl OperationClaim {
+    /// Require the declared evaluator effect to belong to the original child position of this operation.
+    pub(crate) fn verify_evaluator(&self, effect: usize, component: LexicalComponent) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::OperationEffect;
+        let Some(OperationEffect::Helper {
+            evaluator: Some(site), ..
+        }) = self.table.effects.get(effect)
+        else {
+            return Err("native operation has no declared evaluator position".into());
+        };
+        if self
+            .table
+            .sites
+            .get(site.0)
+            .is_some_and(|site| site.parent == Some(self.recipe().address.site) && site.component == component)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "native operation has an evaluator at the wrong checked position for {component:?}"
+            ))
+        }
+    }
     /// Lend the selected closed instructions for the duration of this operation's emission.
     pub(crate) fn recipe(&self) -> &OperationRecipe {
         &self.table.operations[self.position]
