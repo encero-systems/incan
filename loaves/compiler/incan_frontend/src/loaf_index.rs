@@ -31,6 +31,7 @@ mod lazy_entry;
 mod manifest_input;
 mod namespace_members;
 pub(crate) use namespace_members::NamespaceMemberSelection;
+pub use namespace_members::PublicNamespaceRecord;
 mod native_reference;
 mod published_artifact;
 pub(crate) use published_artifact::read_fact_manifest;
@@ -560,7 +561,11 @@ impl LoafIndex {
 
     /// One public namespace of the Loaf indexed as `key`, by its path, from its own record without demanding the
     /// Loaf's manifest. `None` when the installed set holds no such record; the caller then reads the manifest.
-    pub fn public_namespace(&self, key: &str, path: &[String]) -> Result<Option<serde_json::Value>, LoafIndexError> {
+    pub fn public_namespace(
+        &self,
+        key: &str,
+        path: &[String],
+    ) -> Result<Option<Arc<PublicNamespaceRecord>>, LoafIndexError> {
         let Some(indexed) = self.entries.get(key) else {
             return Ok(None);
         };
@@ -595,12 +600,9 @@ impl LoafIndex {
         let Some(indexed) = self.entries.get(key) else {
             return Ok(None);
         };
-        indexed.with_public_namespace(path, |namespace| {
-            namespace
-                .get("parent_members")
-                .and_then(serde_json::Value::as_array)
-                .map(|members| !members.is_empty())
-        })
+        Ok(indexed
+            .public_namespace(path)?
+            .map(|namespace| namespace.parent_members.as_ref().map(|members| !members.is_empty())))
     }
 
     /// The type scope of the module `module` of the Loaf indexed as `key`, from its own record; `None` when only its
@@ -609,7 +611,7 @@ impl LoafIndex {
         &self,
         key: &str,
         module: &[String],
-    ) -> Result<Option<crate::library_manifest::type_scope::ModuleTypeScope>, LoafIndexError> {
+    ) -> Result<Option<Arc<crate::library_manifest::type_scope::ModuleTypeScope>>, LoafIndexError> {
         let Some(indexed) = self.entries.get(key) else {
             return Ok(None);
         };

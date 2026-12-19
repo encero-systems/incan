@@ -255,11 +255,11 @@ impl PathInstallFacts {
     }
 
     /// Decode only the named values requested by this checker.
-    pub(crate) fn lookup(
+    pub(crate) fn lookup<T: serde::de::DeserializeOwned>(
         &self,
         family: &str,
         name: &str,
-    ) -> Result<Option<Vec<serde_json::Value>>, LibraryManifestError> {
+    ) -> Result<Option<Vec<T>>, LibraryManifestError> {
         let Some(values) = self.named_values(family, name) else {
             return Ok(None);
         };

@@ -56,7 +56,12 @@ fn a_consumer_reads_one_public_namespace_record_alone() -> Result<(), Box<dyn st
     assert!(cold.was_demanded(), "the first admission establishes the inventory");
     let warm = open()?;
     let selected = warm.public_namespace(&["money".into()])?;
-    assert_eq!(selected.as_ref(), namespaces.first());
+    let cached = warm
+        .public_namespace(&["money".into()])?
+        .ok_or("missing retained namespace")?;
+    let selected = selected.ok_or("missing selected namespace")?;
+    assert!(std::sync::Arc::ptr_eq(&selected, &cached));
+    assert_eq!(Some(&serde_json::to_value(selected.as_ref())?), namespaces.first());
     assert!(
         !warm.was_demanded(),
         "namespace selection reread the whole path manifest"

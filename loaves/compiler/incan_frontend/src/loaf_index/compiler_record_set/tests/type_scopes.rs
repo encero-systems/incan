@@ -256,6 +256,24 @@ const TYPE_SCOPES_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error:
                 records, 1,
                 "the consumer read {records} records, {bytes} bytes; it needs the type scope record alone"
             );
+            {
+                let _selected =
+                    thread_selection::select(super::RecordSet::new(root.path().to_owned(), set.entries.clone()));
+                let indexed = super::super::super::lazy_entry::IndexedLoaf::open(
+                    "prices".into(),
+                    crate::loaf_index::LoafNamespace::Dependency { key: "prices".into() },
+                    dir.clone(),
+                    "prices",
+                )?;
+                let path = ["money".into()];
+                let first = indexed.type_scope(&path)?.ok_or("missing selected type scope")?;
+                let second = indexed.type_scope(&path)?.ok_or("missing retained type scope")?;
+                assert!(std::sync::Arc::ptr_eq(&first, &second));
+                assert_eq!(
+                    first.names.get("Receipt").map(|entry| entry.name.as_str()),
+                    Some("Receipt")
+                );
+            }
             let mut entries = set.entries;
             let digest = content_name(b"money");
             let mut duplicate = entries

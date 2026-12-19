@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::demand_journal::{DemandJournal, DemandKind};
 use super::manifest_input::compiler_generation;
 use super::manifest_input::{self, Generation, generation};
-use super::namespace_members::{NamespaceDirectory, NamespaceMemberSelection};
+use super::namespace_members::{NamespaceDirectory, NamespaceMemberSelection, PublicNamespaceRecord};
 use super::{LIBRARY_MANIFEST_EXTENSION, LoafArtifact, LoafEntry, LoafIdentity, LoafIndexError, LoafNamespace};
 use crate::api_metadata::ApiDeclaration;
 use crate::library_manifest::capabilities::Contributions;
@@ -116,7 +116,10 @@ pub(super) struct IndexedLoaf {
     rust_abi: Arc<OnceLock<Result<Option<Arc<RustAbiCache>>, LoafIndexError>>>,
     /// The records read by family and name, kept for the rest of the compilation so each is read once; `None` where
     /// the installed set holds no such record.
-    named: Arc<Mutex<NamedRecords>>,
+    named: Arc<Mutex<NamedRecords<serde_json::Value>>>,
+    /// Shared namespace and type-scope rows, selected under their own fact models.
+    namespaces: Arc<Mutex<SingletonRecords<PublicNamespaceRecord>>>,
+    type_scopes: Arc<Mutex<SingletonRecords<ModuleTypeScope>>>,
     namespace_directories: Arc<Mutex<HashMap<Vec<String>, Arc<NamespaceDirectory>>>>,
     scoped: Arc<Mutex<ScopedRecords>>,
     demands: Option<DemandJournal>,
@@ -127,7 +130,8 @@ pub(super) struct IndexedLoaf {
 }
 
 /// Records read by name, keyed by family and name.
-type NamedRecords = HashMap<(&'static str, String), Option<Arc<Vec<serde_json::Value>>>>;
+type NamedRecords<T> = HashMap<(&'static str, String), Option<Arc<Vec<T>>>>;
+type SingletonRecords<T> = HashMap<String, Option<Arc<T>>>;
 type ScopedRecords = BTreeMap<LibraryDeclarationKey, Option<Arc<ApiDeclaration>>>;
 
 impl IndexedLoaf {
@@ -170,6 +174,8 @@ impl IndexedLoaf {
             vocabulary: Arc::default(),
             rust_abi: Arc::default(),
             named: Arc::default(),
+            namespaces: Arc::default(),
+            type_scopes: Arc::default(),
             namespace_directories: Arc::default(),
             scoped: Arc::default(),
             demands: None,
@@ -540,21 +546,14 @@ impl IndexedLoaf {
         Ok(value)
     }
 
-    /// One public namespace by its path in the selected Loaf's authenticated directory.
-    pub fn public_namespace(&self, path: &[String]) -> Result<Option<serde_json::Value>, LoafIndexError> {
-        self.with_public_namespace(path, Clone::clone)
-    }
-
-    /// Borrow the admitted row for a namespace-only reader while its shared payload remains live.
-    pub(super) fn with_public_namespace<T>(
-        &self,
-        path: &[String],
-        select: impl FnOnce(&serde_json::Value) -> T,
-    ) -> Result<Option<T>, LoafIndexError> {
-        let Some(values) = self.public_namespace_rows(path)? else {
-            return Ok(None);
-        };
-        Ok(values.first().map(select))
+    /// Share the single typed public namespace admitted at this path.
+    pub fn public_namespace(&self, path: &[String]) -> Result<Option<Arc<PublicNamespaceRecord>>, LoafIndexError> {
+        self.singleton_named(
+            &self.namespaces,
+            RecordFamily::PublicNamespace,
+            &path.join("::"),
+            "a public namespace record differs from its admitted inventory",
+        )
     }
 
     /// Choose membership and identities through one directory over the admitted row.
@@ -573,18 +572,15 @@ impl IndexedLoaf {
             // A child row can prove absence without opening the wider parent namespace.
             let mut child = path.to_vec();
             child.push(member.to_owned());
-            if let Ok(Some(true)) = self.with_public_namespace(&child, |namespace| {
-                namespace
-                    .get("parent_members")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(Vec::is_empty)
-            }) {
+            if let Ok(Some(record)) = self.public_namespace(&child)
+                && record.parent_members.as_ref().is_some_and(Vec::is_empty)
+            {
                 return Ok(NamespaceMemberSelection::Absent);
             }
-            let Some(values) = self.public_namespace_rows(path)? else {
+            let Some(record) = self.public_namespace(path)? else {
                 return Ok(NamespaceMemberSelection::Unresolved);
             };
-            let directory = Arc::new(NamespaceDirectory::new(values));
+            let directory = Arc::new(NamespaceDirectory::new(record));
             directories.insert(path.to_vec(), Arc::clone(&directory));
             directory
         };
@@ -592,26 +588,14 @@ impl IndexedLoaf {
         Ok(directory.select(&self.name, path, member))
     }
 
-    /// Require exactly one admitted record at a public namespace address.
-    fn public_namespace_rows(&self, path: &[String]) -> Result<Option<Arc<Vec<serde_json::Value>>>, LoafIndexError> {
-        let values = self.named_records(RecordFamily::PublicNamespace.as_str(), &path.join("::"))?;
-        if values.as_ref().is_some_and(|values| values.len() != 1) {
-            return Err(self.inventory_mismatch("a public namespace record differs from its admitted inventory"));
-        }
-        Ok(values)
-    }
-
-    /// The authenticated type scope of a module. Only an absent row yields `None`; invalid contents refuse admission.
-    pub fn type_scope(&self, module: &[String]) -> Result<Option<ModuleTypeScope>, LoafIndexError> {
-        let Some(values) = self.named_records(RecordFamily::TypeScope.as_str(), &module.join("::"))? else {
-            return Ok(None);
-        };
-        let [scope] = values.as_slice() else {
-            return Err(self.inventory_mismatch("a type scope must select exactly one record"));
-        };
-        ModuleTypeScope::deserialize(scope)
-            .map(Some)
-            .map_err(|error| self.inventory_mismatch(&format!("invalid type scope: {error}")))
+    /// The authenticated type scope of a module. Only an absent row yields `None`.
+    pub fn type_scope(&self, module: &[String]) -> Result<Option<Arc<ModuleTypeScope>>, LoafIndexError> {
+        self.singleton_named(
+            &self.type_scopes,
+            RecordFamily::TypeScope,
+            &module.join("::"),
+            "a type scope must select exactly one record",
+        )
     }
 
     /// Share the checked declaration under its attributed key, and retain an invalid publication's refusal.
@@ -659,22 +643,54 @@ impl IndexedLoaf {
         if let Some(found) = kept.get(&(family, name.to_owned())) {
             return Ok(found.clone());
         }
+        let values = self.read_named(family, name)?.map(Arc::new);
+        kept.insert((family, name.to_owned()), values.clone());
+        Ok(values)
+    }
+
+    /// Retain the single decoded typed record so consumers borrow its fields from the same admission.
+    fn singleton_named<T: serde::de::DeserializeOwned>(
+        &self,
+        cache: &Mutex<SingletonRecords<T>>,
+        family: RecordFamily,
+        name: &str,
+        cardinality: &str,
+    ) -> Result<Option<Arc<T>>, LoafIndexError> {
+        let mut kept = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = kept.get(name) {
+            return Ok(found.clone());
+        }
+        let value = match self.read_named(family.as_str(), name)? {
+            Some(values) => {
+                let [value] = <[T; 1]>::try_from(values).map_err(|_| self.inventory_mismatch(cardinality))?;
+                Some(Arc::new(value))
+            }
+            None => None,
+        };
+        kept.insert(name.to_owned(), value.clone());
+        Ok(value)
+    }
+
+    /// Read the exact installed or path address under the consumer's fact model.
+    fn read_named<T: serde::de::DeserializeOwned>(
+        &self,
+        family: &'static str,
+        name: &str,
+    ) -> Result<Option<Vec<T>>, LoafIndexError> {
         let read = super::compiler_record_set::read_declaration(&self.dir, &self.name, family, name)?;
         let values = match read {
             Some((_, digest)) if digest != self.summary()?.identity.digest => {
                 return Err(self.inventory_mismatch("records read by name differ from their admitted inventory"));
             }
-            Some((values, _)) => Some(Arc::new(values)),
+            Some((values, _)) => Some(values),
             None if self.path_generation.is_some() && PathInstallFacts::supports(family) => self
                 .path_install_facts()?
                 .map(|facts| facts.lookup(family, name))
                 .transpose()
                 .map_err(|error| self.inventory_mismatch(&error.to_string()))?
-                .flatten()
-                .map(Arc::new),
+                .flatten(),
             None => None,
         };
-        kept.insert((family, name.to_owned()), values.clone());
         Ok(values)
     }
 

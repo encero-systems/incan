@@ -188,11 +188,11 @@ impl TypeChecker {
         Some(
             scope
                 .names
-                .into_iter()
+                .iter()
                 .filter(|(_, declared)| declared.scoped)
                 .map(|(spelling, declared)| {
                     let key = Self::declaration_type_key(library, &declared.module, &declared.name);
-                    (spelling, key)
+                    (spelling.clone(), key)
                 })
                 .collect(),
         )

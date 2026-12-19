@@ -18,7 +18,7 @@ use crate::api_metadata::{
 };
 use crate::library_manifest::LibraryManifest;
 use crate::library_manifest::compiler_records::RecordFamily;
-use crate::library_manifest::{ExportIdentity, FunctionExport, declaration_key};
+use crate::library_manifest::{FunctionExport, declaration_key};
 use crate::loaf_index::{LoafEntry, LoafIndex, LoafIndexError, LoafNamespace};
 
 /// The identity of a program's Loaf closure: each Loaf's key and stable identity, in key order, read from the admitted
@@ -73,16 +73,13 @@ pub fn callable_signature(
     let Some(namespace) = index.public_namespace(library, module)? else {
         return Ok(None);
     };
-    let Some(identities) = namespace.get("identities") else {
-        return Ok(None);
-    };
-    let Ok(exports) = <Vec<ExportIdentity> as serde::Deserialize>::deserialize(identities) else {
+    let Some(exports) = &namespace.identities else {
         return Ok(None);
     };
     let mut keys = exports
-        .into_iter()
+        .iter()
         .filter(|export| export.public_name == name)
-        .filter_map(|export| declaration_key(&export.canonical?.hydrate()?, export.source_signature));
+        .filter_map(|export| declaration_key(&export.canonical.as_ref()?.hydrate()?, export.source_signature.clone()));
     let Some(key) = keys.next().filter(|_| keys.next().is_none()) else {
         return Ok(None);
     };
