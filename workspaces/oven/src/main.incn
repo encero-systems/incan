@@ -59,7 +59,7 @@ from testing import (
     tests_binary,
 )
 from runner_options import RUNNER_VALUE_OPTIONS, RunnerOptions, split_runner_options
-from testing_batches import batch_groups, batch_of, module_of
+from testing_batches import BatchModules, batch_groups
 from project_library import planned_program, with_testing_features
 from inline_source import inline, inline_arguments
 from resident_stop import stop_residents
@@ -993,12 +993,17 @@ def module_cases(options: Options, runner: RunnerOptions, sources: list[Path], r
     mut batches: list[list[int]] = []
     if runner.jobs == 1 and not runner.list:
         batches = batch_groups(found)
+    mut batch_index: Dict[int, int] = {}
+    for index in range(len(batches)):
+        for member in batches[index]:
+            batch_index[member] = index
     for position in range(len(sources)):
-        match batch_of(batches, position):
+        match batch_index.get(position):
             None =>
                 for test_case in found[position]:
                     collected.cases.append(test_case)
-            Some(batch) =>
+            Some(index) =>
+                let batch: Borrowed[list[int]] = batches[index]
                 if batch[0] == position:
                     members = [sources[member] for member in batch]
                     code, cases = batch_cases(options, runner, members, root, here)?
@@ -1030,8 +1035,12 @@ def batch_cases(
         return Ok((made.code, []))
     mut cases: list[TestCase] = []
     policy = program_policy(options, members[0], "test")?
-    for test_case in selected_cases(made, binary, "", "", "", policy)?:
-        match module_of(test_case, members, Path(unit.project_root)):
+    selected = selected_cases(made, binary, "", "", "", policy)?
+    if len(selected) == 0:
+        return Ok((0, cases))
+    mut modules = BatchModules.index(Path(unit.project_root), members)
+    for test_case in selected:
+        match modules.module_of(test_case.module):
             None => return Err(f"batch unit {binary.0} reports a case of an unknown module {test_case.module}")
             Some(module) =>
                 mut named = test_case.clone()

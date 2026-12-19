@@ -9,91 +9,81 @@ from testing import TestCase
 
 pub def batch_groups(found: list[list[TestCase]]) -> list[list[int]]:
     """
-    The modules, by position, that share a plain session conftest fixture, in module order, two or more to a batch.
-
-    1. A module's fixtures are the ones its cases report sharing.
-    2. A module joins every batch it shares a fixture with; batches it joins become one.
+    1. Index the distinct shared fixtures each module's selected cases report.
+    2. Visit every connected component from its first module.
+    3. Emit the shared components with their modules in source order.
     """
-    mut groups: list[list[int]] = []
-    mut keys: list[list[str]] = []
+    # 1. Record each module's association with a fixture once, even when many cases use it.
+    mut fixtures: list[set[str]] = []
+    mut members: Dict[str, list[int]] = {}
     for position in range(len(found)):
-        # 1. The module's shared fixtures.
-        mut mine: list[str] = []
+        mut shared: set[str] = set()
         for test_case in found[position]:
-            for key in test_case.sessions:
-                if key not in mine:
-                    mine.append(key)
-        if len(mine) == 0:
-            continue
-        # 2. Every batch it shares a fixture with, joined.
-        mut members: list[int] = [position]
-        mut shared = mine.clone()
-        mut kept_groups: list[list[int]] = []
-        mut kept_keys: list[list[str]] = []
-        for index in range(len(groups)):
-            if overlaps(keys[index], mine):
-                members = in_order(groups[index], members)
-                for key in keys[index]:
-                    if key not in shared:
-                        shared.append(key)
-            else:
-                kept_groups.append(groups[index])
-                kept_keys.append(keys[index])
-        kept_groups.append(members)
-        kept_keys.append(shared)
-        groups = kept_groups
-        keys = kept_keys
-    mut batches: list[list[int]] = []
-    for position in range(len(found)):
-        for group in groups:
-            if len(group) > 1 and group[0] == position:
-                batches.append(group)
-    return batches
+            for fixture in test_case.sessions:
+                shared.add(fixture)
+        fixtures.append(shared)
+        for fixture in shared:
+            if fixture not in members:
+                members[fixture] = []
+            members[fixture].append(position)
+    # 2. A fixture and its reverse membership list are consumed only by their component.
+    mut seen: set[str] = set()
+    mut owners = [-1 for _ in found]
+    mut groups: list[list[int]] = []
+    for position in range(len(fixtures)):
+        if owners[position] < 0 and len(fixtures[position]) > 0:
+            index = len(groups)
+            groups.append([])
+            visit_batch(position, index, fixtures, members, owners, seen)
+    # 3. Traversal order does not change module order inside a batch.
+    for position in range(len(owners)):
+        if owners[position] >= 0:
+            groups[owners[position]].append(position)
+    return [group for group in groups if len(group) > 1]
 
 
-def in_order(left: list[int], right: list[int]) -> list[int]:
-    """Two ascending position lists merged into one, ascending."""
-    mut merged: list[int] = []
-    mut at_left = 0
-    mut at_right = 0
-    while at_left < len(left) or at_right < len(right):
-        if at_right >= len(right) or (at_left < len(left) and left[at_left] < right[at_right]):
-            merged.append(left[at_left])
-            at_left += 1
-        else:
-            merged.append(right[at_right])
-            at_right += 1
-    return merged
+def visit_batch(
+    start: int, owner: int, fixtures: Borrowed[list[set[str]]], members: Borrowed[Dict[str, list[int]]],
+    mut owners: list[int], mut seen: set[str],
+) -> None:
+    """Assign a connected component through the modules and shared fixtures it reaches."""
+    owners[start] = owner
+    mut pending = [start]
+    while len(pending) > 0:
+        position = pending.pop()
+        for fixture in fixtures[position]:
+            if fixture in seen:
+                continue
+            seen.add(fixture)
+            for member in members[fixture]:
+                if owners[member] < 0:
+                    owners[member] = owner
+                    pending.append(member)
 
 
-def overlaps(left: list[str], right: list[str]) -> bool:
-    """Whether two lists share an item."""
-    for item in left:
-        if item in right:
-            return true
-    return false
+pub model BatchModules:
+    """Resolve each member and each distinct reported module name once per batch."""
 
+    root: Path
+    members: Dict[str, Path]
+    names: Dict[str, Option[Path]] = {}
 
-pub def batch_of(batches: list[list[int]], position: int) -> Option[list[int]]:
-    """The batch a module's position belongs to, if any."""
-    for batch in batches:
-        if position in batch:
-            return Some(batch)
-    return None
+    @staticmethod
+    pub def index(root: Path, members: list[Path]) -> BatchModules:
+        """Index physical paths, retaining the first selected spelling for each member."""
+        mut by_path: Dict[str, Path] = {}
+        for member in members:
+            if let Ok(resolved) = member.resolve():
+                if resolved.0 not in by_path:
+                    by_path[resolved.0] = member
+        return BatchModules(root=root, members=by_path)
 
-
-pub def module_of(test_case: TestCase, members: list[Path], project_root: Path) -> Option[Path]:
-    """
-    The batch member a batch case's module names, below the project root, by its resolved path. A path that does not
-    resolve names no file, so it is no member; the caller refuses a case of an unknown module by its name.
-    """
-    match project_root.joinpath(test_case.module).resolve():
-        Err(_) => return None
-        Ok(reported) =>
-            for member in members:
-                match member.resolve():
-                    Ok(resolved) =>
-                        if resolved.0 == reported.0:
-                            return Some(member)
-                    Err(_) => pass
-    return None
+    pub def module_of(mut self, name: str) -> Option[Path]:
+        """Find the exact reported member, remembering missing or out-of-batch names as misses."""
+        if let Some(assigned) = self.names.get(name):
+            return assigned
+        found = match self.root.joinpath(name).resolve():
+            Err(_) => None
+            Ok(reported) => self.members.get(reported.0)
+        self.names[name] = found
+        return found
