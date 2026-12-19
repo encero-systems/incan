@@ -11,6 +11,24 @@ from loaf.primitives.crumb.description_dictionary import Dictionary
 from loaf.primitives.crumb.types import TypeNode
 from loaf.primitives.crumb.values import Value
 from loaf.primitives.crumb.value_admission import validate
+from loaf.primitives.views import MappedView
+
+
+pub def admitted_run_cell(
+    block: Borrowed[BlockData], position: int, mut budget: Budget,
+) -> Result[tuple[MappedView, int], ColumnError]:
+    """Select the raw cell from an admitted typed run block without decoding adjacent values."""
+    mut cursor = EncodingCursor.create(block.payload, block.origin).map_err(shared)?
+    count = cursor.length(budget).map_err(shared)?
+    mut remaining = position + 0
+    for _ in range(count):
+        length = cursor.length(budget).map_err(shared)?
+        raw = cursor.frame(budget).map_err(shared)?
+        if remaining < length:
+            origin = cursor.absolute() - raw.len()
+            return Ok((raw, origin))
+        remaining -= length
+    return Err(failure(ColumnFailure.RunLength, cursor.absolute()))
 
 
 pub def read_runs(
