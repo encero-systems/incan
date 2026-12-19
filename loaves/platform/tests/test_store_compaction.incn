@@ -1,0 +1,30 @@
+"""Compaction keeps the input path and pending output within one working limit."""
+
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_result
+from loaf.store import begin, commit, delete, get, put, snapshot
+from loaf.store.compaction import COMPACTION_BYTES, compact_bounded
+from loaf.store.disk import root as disk_root
+
+
+pub def test_compaction_accounts_for_live_input_pages() -> Result[None, str]:
+    """Rewrite matching canonical roots at the narrow and ordinary budgets without adding segments."""
+    for limit, segments in [(15000, 3), (COMPACTION_BYTES, 1)]:
+        scratch = io_result(TemporaryDirectory.try_new())?
+        store = disk_root(scratch.path().0)
+        _ = store_result(commit(put(begin(store_result(snapshot(store))?), "a", b"x")))?
+        _ = store_result(commit(put(begin(store_result(snapshot(store))?), "b", b"y")))?
+        _ = store_result(commit(put(begin(store_result(snapshot(store))?), "c", b"z")))?
+        _ = store_result(commit(delete(begin(store_result(snapshot(store))?), "c")))?
+        _ = store_result(compact_bounded(store, COMPACTION_BYTES))?
+
+        report = store_result(compact_bounded(store, limit))?
+        println(f"budget={limit} frames={report.frames} segments={report.segments} peak={report.peak_working_bytes}")
+        assert report.frames == 3 and report.segments == segments
+        assert report.peak_working_bytes <= report.working_bytes
+        assert store_result(get(report.snapshot, "a"))? == Some(b"x")
+        assert store_result(get(report.snapshot, "b"))? == Some(b"y")
+        assert store_result(get(report.snapshot, "c"))? == None
+        if limit == 15000:
+            assert report.peak_working_bytes > 7185, "the peak omits the live input page"
+    return Ok(None)
