@@ -134,9 +134,9 @@ pub use static_collections::{
     write_static_text_int_dict_in_unit,
 };
 pub use statics::{
-    begin_unit_module_initialization, end_unit_module_initialization, read_static_bool_in_unit,
-    read_static_float_in_unit, read_static_int_in_unit, read_static_text_in_unit, write_static_bool_in_unit,
-    write_static_float_in_unit, write_static_int_in_unit, write_static_text_in_unit,
+    begin_unit_module_initialization, end_unit_module_initialization, fail_unit_module_initialization,
+    read_static_bool_in_unit, read_static_float_in_unit, read_static_int_in_unit, read_static_text_in_unit,
+    write_static_bool_in_unit, write_static_float_in_unit, write_static_int_in_unit, write_static_text_in_unit,
 };
 pub use strings::{
     concat_text, contains_text, ends_text, equal_text, greater_equal_text, greater_text, index_text_cached, join_text,

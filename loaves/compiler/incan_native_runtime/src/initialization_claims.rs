@@ -15,6 +15,8 @@ use std::thread::{self, ThreadId};
 pub(crate) enum ClaimKey {
     /// A decorated binding instance, in the storage its compiled publisher's address selects.
     Binding { publisher: usize, instance: String },
+    /// One module's computed statics, by compiled unit and local module key.
+    Module { unit: u64, module: i64 },
 }
 
 /// What claiming an initialization decided for the calling thread.
@@ -142,6 +144,7 @@ impl fmt::Display for ClaimKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Binding { instance, .. } => formatter.write_str(instance),
+            Self::Module { unit, module } => write!(formatter, "module {module} of unit {unit:#018x}"),
         }
     }
 }

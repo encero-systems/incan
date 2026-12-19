@@ -401,7 +401,7 @@ impl OrdinaryRecipe {
             }
             Self::AsyncRunner(entry) => semantic_digest(&("incan.checked-async-entry/1", entry, overflow_checks)),
             Self::ModuleInitializer(entry) => {
-                semantic_digest(&("incan.checked-module-initializer/1", entry, overflow_checks))
+                semantic_digest(&("incan.checked-module-initializer/2", entry, overflow_checks))
             }
             Self::LiteralStatic(entry) => return entry.input(module, overflow_checks).map(Some),
             Self::ScalarAccessor(accessor) => return accessor.input(program).map(Some),

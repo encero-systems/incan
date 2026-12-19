@@ -20,6 +20,7 @@ use crate::plan_indices::plan_index;
 
 const BEGIN_MODULE_INITIALIZATION: &str = "incan_native_runtime::begin_unit_module_initialization";
 const END_MODULE_INITIALIZATION: &str = "incan_native_runtime::end_unit_module_initialization";
+const FAIL_MODULE_INITIALIZATION: &str = "incan_native_runtime::fail_unit_module_initialization";
 
 /// Report whether a static participates in its declaring module's computed initialization.
 pub fn is_computed_static(declaration: &StaticDeclaration) -> bool {
@@ -110,6 +111,7 @@ pub fn is_unit_keyed_runtime_call(path: &str) -> bool {
         path,
         BEGIN_MODULE_INITIALIZATION
             | END_MODULE_INITIALIZATION
+            | FAIL_MODULE_INITIALIZATION
             | "incan_native_runtime::read_static_bool_in_unit"
             | "incan_native_runtime::write_static_bool_in_unit"
             | "incan_native_runtime::read_static_float_in_unit"
@@ -144,12 +146,49 @@ mod unit_key_tests {
         assert!(is_unit_keyed_runtime_call(
             "incan_native_runtime::end_unit_module_initialization"
         ));
+        assert!(is_unit_keyed_runtime_call(super::FAIL_MODULE_INITIALIZATION));
         assert!(!is_unit_keyed_runtime_call("incan_native_runtime::read_static_int"));
         assert!(!is_unit_keyed_runtime_call(
             "incan_native_runtime::begin_module_initialization"
         ));
         assert!(!is_unit_keyed_runtime_call("incan_native_runtime::read_line"));
         assert!(!is_unit_keyed_runtime_call("caselib::read_static_int_in_unit"));
+    }
+}
+
+#[cfg(test)]
+mod initializer_tests {
+    use incan_mir_plan_native::{CalleeKind, TerminatorKind, Unwind, source_span};
+
+    use super::{BEGIN_MODULE_INITIALIZATION, FAIL_MODULE_INITIALIZATION, ModuleInitializer};
+
+    /// Each forced static of the claimed frame unwinds into one cleanup block that releases the claim and resumes.
+    #[test]
+    fn a_claimed_initializer_releases_its_claim_when_a_static_unwinds() {
+        let function = ModuleInitializer::checked("beta", 7, &[3, 4], &source_span("beta.incn", 1, 1)).lower();
+        let call = |index: usize| match &function.blocks[index].terminator.kind {
+            TerminatorKind::Call(callee, _, _, target, unwind) => Some((callee.kind.clone(), *target, unwind.clone())),
+            _ => None,
+        };
+        let release = function.blocks.len() - 2;
+        let release_at = i64::try_from(release).unwrap_or(i64::MAX);
+        for index in [4, 5] {
+            assert!(matches!(
+                call(index),
+                Some((CalleeKind::StaticForce(_), _, Unwind::Cleanup(cleanup))) if cleanup == release_at
+            ));
+        }
+        assert!(matches!(
+            call(2),
+            Some((CalleeKind::External(path), 3, Unwind::Continue)) if path == BEGIN_MODULE_INITIALIZATION
+        ));
+        assert!(matches!(
+            call(release),
+            Some((CalleeKind::External(path), resume, Unwind::Terminate))
+                if path == FAIL_MODULE_INITIALIZATION && resume == release_at + 1
+        ));
+        assert!(function.blocks[release].cleanup && function.blocks[release + 1].cleanup);
+        assert!(function.blocks[release + 1].terminator.kind == TerminatorKind::UnwindResume);
     }
 }
 
@@ -234,32 +273,31 @@ pub(crate) fn static_initializer_name(declaration: &StaticDeclaration, decorated
     format!("__incan_static_init{}", static_binding_suffix(declaration, decorated))
 }
 
-/// The runtime's module initialization claim and completion, which every module initializer calls.
+/// The native claims that guard ordered initialization and settle its success or unwind.
 pub fn module_initialization_externals(span: &SourceSpan) -> Vec<ExternalFunction> {
-    vec![
-        ExternalFunction {
-            path: BEGIN_MODULE_INITIALIZATION.into(),
-            type_arguments: Vec::new(),
-            parameters: vec![PlanType::U64, PlanType::Int],
-            return_type: PlanType::Bool,
-            span: span.clone(),
-        },
-        ExternalFunction {
-            path: END_MODULE_INITIALIZATION.into(),
-            type_arguments: Vec::new(),
-            parameters: vec![PlanType::U64, PlanType::Int],
-            return_type: PlanType::Unit,
-            span: span.clone(),
-        },
+    [
+        (BEGIN_MODULE_INITIALIZATION, PlanType::Bool),
+        (END_MODULE_INITIALIZATION, PlanType::Unit),
+        (FAIL_MODULE_INITIALIZATION, PlanType::Unit),
     ]
+    .into_iter()
+    .map(|(path, return_type)| ExternalFunction {
+        path: path.into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::U64, PlanType::Int],
+        return_type,
+        span: span.clone(),
+    })
+    .collect()
 }
 
-/// One call terminator of a module initializer, continuing at `target` and writing `destination`.
+/// One initializer call, with the unwind edge determined by whether this frame holds the module claim.
 fn initializer_call(
     kind: CalleeKind,
     operands: Vec<Operand>,
     destination: i64,
     target: i64,
+    unwind: Unwind,
     span: &SourceSpan,
 ) -> TerminatorKind {
     TerminatorKind::Call(
@@ -270,7 +308,7 @@ fn initializer_call(
         operands,
         plan_place(destination, span),
         target,
-        Unwind::Continue,
+        unwind,
     )
 }
 
@@ -316,9 +354,9 @@ impl ModuleInitializer {
 
     /// Emit the module initializer from its checked cell order and reentrant claim protocol.
     ///
-    /// 1. Return immediately when the module has completed initialization or is being initialized.
+    /// 1. Fast-path completed modules and wait for an owner from another thread.
     /// 2. Use the runtime claim to force computed statics once in declaration order.
-    /// 3. Publish completion only after initialization succeeds.
+    /// 3. Publish completion after the last cell, or release waiters before resuming the original panic.
     pub(crate) fn lower(self) -> Function {
         let Self {
             name,
@@ -329,12 +367,22 @@ impl ModuleInitializer {
         let span = &span;
         // 1. Completed modules return after a single native atomic load.
         let done = 4 + plan_index(forced.len()) + 2;
-        let probe = initializer_call(CalleeKind::ModuleInitialized(key), Vec::new(), 1, 1, span);
+        let failed = done + 1;
+        let runtime_operands = || vec![unit_operand(span), literal(Constant::Int(key), span)];
+        let probe = initializer_call(
+            CalleeKind::ModuleInitialized(key),
+            Vec::new(),
+            1,
+            1,
+            Unwind::Continue,
+            span,
+        );
         let claim = initializer_call(
             CalleeKind::External(BEGIN_MODULE_INITIALIZATION.into()),
-            vec![unit_operand(span), literal(Constant::Int(key), span)],
+            runtime_operands(),
             1,
             3,
+            Unwind::Continue,
             span,
         );
         let claimed = || Operand {
@@ -347,27 +395,36 @@ impl ModuleInitializer {
             plan_block(Vec::new(), claim, span),
             plan_block(Vec::new(), TerminatorKind::SwitchBool(claimed(), done, 4), span),
         ];
-        // 2. The original claim still controls first entry and reentrancy, in declaration order.
+        // 2. The claimed frame forces each cell in declaration order.
         for (index, slot) in forced.iter().enumerate() {
             let force = initializer_call(
                 CalleeKind::StaticForce(*slot),
                 Vec::new(),
                 2,
                 5 + plan_index(index),
+                Unwind::Cleanup(failed),
                 span,
             );
             blocks.push(plan_block(Vec::new(), force, span));
         }
         let complete = initializer_call(
             CalleeKind::External(END_MODULE_INITIALIZATION.into()),
-            vec![unit_operand(span), literal(Constant::Int(key), span)],
+            runtime_operands(),
             2,
             done - 1,
+            Unwind::Continue,
             span,
         );
         blocks.push(plan_block(Vec::new(), complete, span));
         // 3. Publish completion only after every static and the runtime completion record succeed.
-        let publish = initializer_call(CalleeKind::ModuleComplete(key), Vec::new(), 2, done, span);
+        let publish = initializer_call(
+            CalleeKind::ModuleComplete(key),
+            Vec::new(),
+            2,
+            done,
+            Unwind::Continue,
+            span,
+        );
         blocks.push(plan_block(Vec::new(), publish, span));
         let unit = plan_assign(
             plan_place(0, span),
@@ -375,6 +432,20 @@ impl ModuleInitializer {
             span,
         );
         blocks.push(plan_block(vec![unit], TerminatorKind::Return, span));
+        let failure = initializer_call(
+            CalleeKind::External(FAIL_MODULE_INITIALIZATION.into()),
+            runtime_operands(),
+            2,
+            failed + 1,
+            Unwind::Terminate,
+            span,
+        );
+        let mut failure = plan_block(Vec::new(), failure, span);
+        failure.cleanup = true;
+        blocks.push(failure);
+        let mut resume = plan_block(Vec::new(), TerminatorKind::UnwindResume, span);
+        resume.cleanup = true;
+        blocks.push(resume);
         let local = |ty: PlanType| Local { ty, span: span.clone() };
         Function::new(
             name,
