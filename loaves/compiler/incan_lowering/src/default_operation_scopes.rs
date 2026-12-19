@@ -7,24 +7,30 @@ use incan_mir_plan_native::operation_recipe::{
 
 /// Place the default's targets and preceding results while preserving local checked operand positions.
 pub(crate) fn offset_operation(recipe: &mut OperationRecipe, effects: usize, results: usize) {
-    for effect in &mut recipe.effects {
-        *effect += effects;
-    }
     for operand in &mut recipe.operands {
         if let OperandSource::PriorResult(position) = &mut operand.source {
             *position += results;
         }
     }
+    place_effects(recipe, |position| position + effects);
+}
+
+/// Keep every reference to an effect on the same occurrence through placement of its owner's table.
+pub(crate) fn place_effects(recipe: &mut OperationRecipe, place: impl Fn(usize) -> usize) {
+    let update = |effect: &mut usize| *effect = place(*effect);
+    for effect in &mut recipe.effects {
+        update(effect);
+    }
     match &mut recipe.route {
         OperationRoute::Compare(comparison) => match &mut comparison.instruction {
             ComparisonInstruction::Inline => {}
-            ComparisonInstruction::Native(effect) => *effect += effects,
+            ComparisonInstruction::Native(effect) => update(effect),
             ComparisonInstruction::Guarded(guarded) => {
-                guarded.effect += effects;
-                guarded.helper += effects;
+                update(&mut guarded.effect);
+                update(&mut guarded.helper);
                 match &mut guarded.body {
                     GuardedComparisonBody::Borrowed { target, .. } | GuardedComparisonBody::Sliced { target, .. } => {
-                        *target += effects;
+                        update(target);
                     }
                     GuardedComparisonBody::Tags => {}
                 }
@@ -32,22 +38,22 @@ pub(crate) fn offset_operation(recipe: &mut OperationRecipe, effects: usize, res
         },
         OperationRoute::Collection(collection) => {
             if let Some(effect) = &mut collection.effect {
-                *effect += effects;
+                update(effect);
             }
         }
         OperationRoute::Race(race) => {
             for callback in &mut race.callbacks {
-                *callback += effects;
+                update(callback);
             }
-            race.constructor += effects;
+            update(&mut race.constructor);
         }
         OperationRoute::Call(CallOperation::ForwardPointer { evaluator, constructor }) => {
-            *evaluator += effects;
-            *constructor += effects;
+            update(evaluator);
+            update(constructor);
         }
         OperationRoute::Call(CallOperation::Declared(effect))
         | OperationRoute::Format(FormatOperation::Native(effect)) => {
-            *effect += effects;
+            update(effect);
         }
         _ => {}
     }

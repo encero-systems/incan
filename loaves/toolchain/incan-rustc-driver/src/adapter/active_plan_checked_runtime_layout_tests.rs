@@ -76,7 +76,7 @@ fn compare_checked_race_recipes(directory: &std::path::Path) -> Result<(), Box<d
     let module = check_fixture_for(source, Some("proof"))?;
     let eager = eager_fixture_plan_for(directory, source, "library", &[], module.clone())?;
     let (checked, tables, layouts) = retain_checked_frames(directory, source, module)?;
-    verify_collection_recipe_claims(checked, tables, layouts, eager.span, RecipeOmission::Race)
+    verify_collection_recipe_claims(checked, tables, layouts, eager.span, &[RecipeOmission::Race])
 }
 
 /// Verify that checked collection declarations match lowering after the executable moves into its lease.
@@ -89,7 +89,13 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     verify_projected_collection_reads(&placed, &tables)?;
     verify_static_observation_effects(&placed, &checked)?;
     verify_collection_callback_adapters(&placed, &checked)?;
-    verify_collection_recipe_claims(checked, tables, layouts, placed.span, RecipeOmission::FormatText)
+    verify_collection_recipe_claims(
+        checked,
+        tables,
+        layouts,
+        placed.span,
+        &[RecipeOmission::FormatText, RecipeOmission::DeferredDefault],
+    )
 }
 
 /// Prepare the checked declaration and spool authorities through the same fixture entry point for both placements.
@@ -126,6 +132,7 @@ fn retain_checked_frames(
 enum RecipeOmission {
     Race,
     FormatText,
+    DeferredDefault,
 }
 
 impl RecipeOmission {
@@ -134,6 +141,7 @@ impl RecipeOmission {
         match self {
             Self::Race => "race_answer",
             Self::FormatText => "format_diagnostic_fields",
+            Self::DeferredDefault => "format_with_deferred_default",
         }
     }
 
@@ -142,7 +150,11 @@ impl RecipeOmission {
         use incan_mir_plan_native::operation_recipe::{FormatOperation, OperationRoute};
         matches!(
             (self, route),
-            (Self::Race, OperationRoute::Race(_)) | (Self::FormatText, OperationRoute::Format(FormatOperation::Text))
+            (Self::Race, OperationRoute::Race(_))
+                | (
+                    Self::FormatText | Self::DeferredDefault,
+                    OperationRoute::Format(FormatOperation::Text)
+                )
         )
     }
 }
@@ -153,7 +165,7 @@ fn verify_collection_recipe_claims(
     tables: OrdinaryDeclarationTables,
     layouts: std::sync::Arc<RecordedLayouts>,
     span: incan_mir_plan_native::SourceSpan,
-    omission: RecipeOmission,
+    omissions: &[RecipeOmission],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let source_enums = tables.source_enums;
     let mut recipe_bytes = Vec::new();
@@ -173,22 +185,29 @@ fn verify_collection_recipe_claims(
         CallableDeclarations::Headers(&native.callables),
         &indexes,
     );
-    let owner = native
-        .callables
-        .iter()
-        .position(|header| header.name.ends_with(omission.owner_suffix()))
-        .ok_or("fixture has no callable for its required recipe mutation")?;
-    let (bytes, address) = without_recipe(&recipe_bytes, &native.declarations.externals, owner, |route| {
-        omission.selects(route)
-    })?
-    .ok_or("reached checked frame has no selected fixture recipe")?;
-    let extent = incan_lowering::NativeRecipeExtent::read(bytes.as_slice())?;
-    let frames = PreparedOrdinaryFrames::read_native_receipt(extent, layouts, None, &native.declarations.externals)?;
-    let refused = CheckedBodyProvider::new(frames, source_enums);
-    assert!(matches!(
-        refused.claim(owner, &inputs),
-        Err(error) if error.to_string().contains(&address)
-    ));
+    for omission in omissions {
+        let owner = native
+            .callables
+            .iter()
+            .position(|header| header.name.ends_with(omission.owner_suffix()))
+            .ok_or("fixture has no callable for its required recipe mutation")?;
+        let (bytes, address) = without_recipe(&recipe_bytes, &native.declarations.externals, owner, |route| {
+            omission.selects(route)
+        })?
+        .ok_or("reached checked frame has no selected fixture recipe")?;
+        let extent = incan_lowering::NativeRecipeExtent::read(bytes.as_slice())?;
+        let frames = PreparedOrdinaryFrames::read_native_receipt(
+            extent,
+            std::sync::Arc::clone(&layouts),
+            None,
+            &native.declarations.externals,
+        )?;
+        let refused = CheckedBodyProvider::new(frames, source_enums);
+        assert!(matches!(
+            refused.claim(owner, &inputs),
+            Err(error) if error.to_string().contains(&address)
+        ));
+    }
     for (position, header) in native.callables.iter().enumerate() {
         let resident = native.bodies.claim(position, &inputs)?;
         let transferred = transferred.claim(position, &inputs)?;
@@ -735,8 +754,8 @@ fn verify_collection_callback_adapters(
         .collect::<Vec<_>>();
     assert_eq!(
         helpers.len(),
-        11,
-        "expected five checked evaluator and constructor pairs and one capture-free evaluator"
+        13,
+        "expected six checked evaluator and constructor pairs and one capture-free evaluator"
     );
     for helper in helpers {
         assert!(

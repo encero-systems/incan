@@ -20,6 +20,7 @@ pub(crate) struct OperationClosure {
     retained: Option<RetainedSites>,
     table: FrameOperationTable,
     nested_sites: Vec<internal_models_native::namespace_operation_sites::LexicalSite>,
+    reorder_declarations: bool,
 }
 
 /// Index the already admitted fact positions without reopening the checked executable.
@@ -109,6 +110,39 @@ impl OperationClosure {
         }
         self.table.effects.extend(child.effects);
         self.table.operations.extend(child.operations);
+    }
+
+    /// Attach a resumed default using the enclosing call's final effect and helper placement.
+    pub(crate) fn attach_deferred_default(
+        &mut self,
+        parent: SiteOrdinal,
+        slot: usize,
+        mut child: FrameOperationTable,
+        calls: usize,
+        helpers: usize,
+    ) {
+        offset_helpers(&mut child, helpers);
+        for effect in &mut child.effects {
+            if let OperationEffect::Target {
+                declaration: Some(position),
+                ..
+            } = effect
+            {
+                *position += calls;
+                self.reorder_declarations = true;
+            }
+        }
+        self.attach_default(parent, slot, child);
+    }
+
+    /// Shift previously closed operations past the newly selected declarations in source order.
+    pub(crate) fn insert_deferred_positions(
+        &mut self,
+        calls: impl Iterator<Item = (usize, usize)>,
+        helpers: impl Iterator<Item = (usize, usize)>,
+    ) {
+        Self::insert_declaration_effects(&mut self.table, calls);
+        insert_helpers(&mut self.table, helpers);
     }
 
     /// Add one child prefix without copying the retained directory for each omitted slot.
@@ -287,10 +321,7 @@ impl OperationClosure {
     }
 
     /// Rebase shared declaration occurrences through the existing deferred effect insertion order.
-    pub(crate) fn insert_declaration_effects(
-        table: &mut FrameOperationTable,
-        insertions: impl Iterator<Item = (usize, usize)>,
-    ) {
+    fn insert_declaration_effects(table: &mut FrameOperationTable, insertions: impl Iterator<Item = (usize, usize)>) {
         let mut insertions = insertions.peekable();
         let mut offset = 0;
         for effect in &mut table.effects {
@@ -570,6 +601,9 @@ impl OperationClosure {
             self.table.sites = sites.into();
         }
         offset_helpers(&mut self.table, preceding_helpers);
+        if self.reorder_declarations {
+            order_declaration_occurrences(&mut self.table);
+        }
         self.table
     }
 }
@@ -594,37 +628,76 @@ pub(crate) fn offset_helpers(table: &mut FrameOperationTable, offset: usize) {
     }
 }
 
+/// Place resumed targets among the already closed occurrences, preserving every shared effect reference.
+fn order_declaration_occurrences(table: &mut FrameOperationTable) {
+    let slots: Vec<_> = table
+        .effects
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, effect)| effect.declared_target().map(|(position, _)| (slot, position)))
+        .collect();
+    let mut ordered = slots.clone();
+    ordered.sort_unstable_by_key(|(_, position)| *position);
+    let mut placement: Vec<_> = (0..table.effects.len()).collect();
+    for ((slot, _), (before, _)) in slots.into_iter().zip(ordered) {
+        placement[before] = slot;
+    }
+    for operation in &mut table.operations {
+        crate::default_operation_scopes::place_effects(operation, |effect| placement[effect]);
+    }
+    for slot in 0..placement.len() {
+        while placement[slot] != slot {
+            let destination = placement[slot];
+            table.effects.swap(slot, destination);
+            placement.swap(slot, destination);
+        }
+    }
+}
+
 /// Move only the eager declarations referenced by the frame's closed native operations.
 pub(crate) fn lend_eager_helpers(
     table: &FrameOperationTable,
     declarations: Vec<crate::closure_evaluator::LiftedDeclaration>,
     borrowed: &mut BTreeMap<usize, Arc<crate::closure_evaluator::LiftedDeclaration>>,
 ) -> Result<(), String> {
-    use std::collections::btree_map::Entry;
+    let mut positions: Vec<_> = table
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            OperationEffect::Helper { position, .. } if !borrowed.contains_key(position) => Some(*position),
+            _ => None,
+        })
+        .collect();
+    positions.sort_unstable();
+    positions.dedup();
     let mut declarations = declarations.into_iter().enumerate();
-    for effect in &table.effects {
-        if let OperationEffect::Helper { position, .. } = effect
-            && let Entry::Vacant(slot) = borrowed.entry(*position)
-        {
-            let (_, declaration) = declarations
-                .find(|(index, _)| index == position)
-                .ok_or("eager operation helper lost its declared position")?;
-            slot.insert(Arc::new(declaration));
-        }
+    for position in positions {
+        let (_, declaration) = declarations
+            .find(|(index, _)| *index == position)
+            .ok_or("eager operation helper lost its declared position")?;
+        borrowed.insert(position, Arc::new(declaration));
     }
     Ok(())
 }
 
 /// Apply ordered declaration insertions before the frame's helpers are placed in the unit roster.
 pub(crate) fn insert_helpers(table: &mut FrameOperationTable, inserts: impl Iterator<Item = (usize, usize)>) {
-    let mut inserts = inserts.peekable();
-    let mut offset = 0;
+    let boundaries: Vec<_> = inserts
+        .filter(|&(_, count)| count != 0)
+        .scan(0, |offset, (position, count)| {
+            *offset += count;
+            Some((position, *offset))
+        })
+        .collect();
+    if boundaries.is_empty() {
+        return;
+    }
     for effect in &mut table.effects {
         if let OperationEffect::Helper { position, .. } = effect {
-            while let Some((_, count)) = inserts.next_if(|(at, _)| *at <= *position) {
-                offset += count;
+            let end = boundaries.partition_point(|(at, _)| *at <= *position);
+            if let Some((_, count)) = boundaries[..end].last() {
+                *position += count;
             }
-            *position += offset;
         }
     }
 }

@@ -63,6 +63,7 @@ struct FrameDependencies<'a> {
     authored_callables: closure_frames::Projection,
     active_defaults: Vec<(incan_semantics_core::CompilerNodeId, usize)>,
     default_parent: Option<internal_models_native::namespace_operation_sites::SiteOrdinal>,
+    deferred_default_recipes: Option<Vec<(usize, incan_mir_plan_native::operation_recipe::FrameOperationTable)>>,
     forwarded_defaults: &'a [crate::generic_callable_defaults::GenericCallableDefault],
 }
 
@@ -168,7 +169,6 @@ impl FrameSelection<'_> {
                 demands.is_some(),
             )?;
         }
-        declaration.operation_table = recipes_issued.then(|| operations.finish(0));
         self.finish_deferred_calls(
             deferred_calls,
             demands,
@@ -179,10 +179,12 @@ impl FrameSelection<'_> {
                 carriers: &final_carriers,
             },
             declaration,
+            &mut operations,
             method_helper_start,
             sort_externals,
             &mut externals,
         )?;
+        declaration.operation_table = recipes_issued.then(|| operations.finish(0));
         declaration.compact_native_effects()?;
         if let Some(types) = local_types {
             declaration.locals = Some(CheckedFrameLocals {

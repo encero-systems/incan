@@ -8,9 +8,11 @@ use incan_semantics_core::body_ir::NativeCallableParameter;
 use internal_models_native::namespace_nominal_records::{
     FrameDemandFacts, FrameFieldRead, FrameMemberRead, FrameMemberReceiver, NativeCallFacts,
 };
+use internal_models_native::namespace_operation_sites::SiteOrdinal;
 
 use super::{FrameDeclaration, FrameDependencies, FrameSelection};
 use crate::native_callables::{CheckedNativeCallbacks, declare_native_callbacks};
+use crate::operation_recipes::OperationClosure;
 
 /// A call already present in an authenticated demand list or projected by an authored frame.
 pub(super) enum NativeCallInput<'a> {
@@ -46,6 +48,7 @@ pub(super) struct DeferredNativeCall {
     call: DeferredCall,
     target: DeferredNativeTarget,
     order: MethodOrder,
+    default_parent: Option<SiteOrdinal>,
 }
 
 /// Native declarations resumed after the enclosing frame selects its concrete callable carriers.
@@ -76,6 +79,7 @@ impl FrameDependencies<'_> {
                     instances: self.required_callables.len(),
                     helpers: self.guarded_helpers.len(),
                 },
+                default_parent: self.default_parent,
             });
         }
     }
@@ -158,6 +162,7 @@ impl FrameSelection<'_> {
         intrinsics: &[EnumDeclaration],
         checked: &CheckedNativeCallbacks<'_>,
         declaration: &mut FrameDeclaration,
+        operations: &mut OperationClosure,
         helper_start: usize,
         sort_externals: Option<usize>,
         externals: &mut Vec<ExternalFunction>,
@@ -169,6 +174,9 @@ impl FrameSelection<'_> {
         let mut linked = Vec::new();
         let mut instances = Vec::new();
         let mut helpers = Vec::new();
+        let mut defaults = Vec::new();
+        let mut inserted_calls = 0;
+        let mut inserted_helpers = 0;
         for deferred in pending {
             let call = match &deferred.call {
                 DeferredCall::Authored(call) => call,
@@ -176,7 +184,11 @@ impl FrameSelection<'_> {
                     .and_then(|demands| demands.native_calls.get(*position))
                     .ok_or("checked call lost its native call selection")?,
             };
-            let mut selected = FrameDependencies::default();
+            let mut selected = FrameDependencies {
+                default_parent: deferred.default_parent,
+                deferred_default_recipes: deferred.default_parent.map(|_| Vec::new()),
+                ..FrameDependencies::default()
+            };
             match deferred.target {
                 DeferredNativeTarget::Method { receiver, span } => self.declare_method_call(
                     call,
@@ -201,16 +213,32 @@ impl FrameSelection<'_> {
                     )?;
                 }
             }
+            if let Some(parent) = deferred.default_parent
+                && let Some(recipes) = selected.deferred_default_recipes
+                && !recipes.is_empty()
+            {
+                defaults.push((
+                    parent,
+                    deferred.order.calls + inserted_calls,
+                    helper_start + deferred.order.helpers + inserted_helpers,
+                    recipes,
+                ));
+            }
+            inserted_calls += selected.calls.len();
+            inserted_helpers += selected.guarded_helpers.len();
             calls.push((deferred.order.calls, selected.calls));
             linked.push((deferred.order.externals, selected.externals));
             instances.push((deferred.order.instances, selected.required_callables));
             helpers.push((helper_start + deferred.order.helpers, selected.guarded_helpers));
         }
-        if let Some(table) = declaration.operation_table.as_mut() {
-            crate::operation_recipes::OperationClosure::insert_declaration_effects(
-                table,
-                calls.iter().map(|(position, values)| (*position, values.len())),
-            );
+        operations.insert_deferred_positions(
+            calls.iter().map(|(position, values)| (*position, values.len())),
+            helpers.iter().map(|(position, values)| (*position, values.len())),
+        );
+        for (parent, call_start, helper_start, recipes) in defaults {
+            for (slot, recipe) in recipes {
+                operations.attach_deferred_default(parent, slot, recipe, call_start, helper_start);
+            }
         }
         insert_in_order(&mut declaration.native_effects, calls);
         let prefix = sort_externals.map(|length| length + linked.iter().map(|(_, rows)| rows.len()).sum::<usize>());
@@ -219,12 +247,6 @@ impl FrameSelection<'_> {
             externals[..prefix].sort_by_key(|external| (external.span.line, external.span.column));
         }
         insert_in_order(&mut declaration.required_callables, instances);
-        if let Some(table) = declaration.operation_table.as_mut() {
-            crate::operation_recipes::insert_helpers(
-                table,
-                helpers.iter().map(|(position, values)| (*position, values.len())),
-            );
-        }
         insert_in_order(&mut declaration.helpers, helpers);
         Ok(())
     }

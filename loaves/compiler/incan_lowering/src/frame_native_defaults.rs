@@ -178,6 +178,7 @@ impl FrameSelection<'_> {
         dependencies.active_defaults.push(key);
         // The supplier's lexical ordinal zero is independent of the enclosing call's checked directory.
         let caller_operations = std::mem::take(&mut dependencies.operations);
+        let deferred_defaults = dependencies.deferred_default_recipes.take();
         let result = default.declare_retained_native_inputs(
             &facts.demands,
             intrinsics,
@@ -186,10 +187,18 @@ impl FrameSelection<'_> {
             dependencies,
         );
         let selected = std::mem::replace(&mut dependencies.operations, caller_operations);
+        dependencies.deferred_default_recipes = deferred_defaults;
         dependencies.active_defaults.pop();
         result?;
         if let Some(parent) = dependencies.default_parent {
-            dependencies.operations.attach_default(parent, slot, selected.finish(0));
+            let selected = selected.finish(0);
+            if let Some(deferred) = &mut dependencies.deferred_default_recipes {
+                if !selected.operations.is_empty() {
+                    deferred.push((slot, selected));
+                }
+            } else {
+                dependencies.operations.attach_default(parent, slot, selected);
+            }
         }
         default.declare_default_literal(parameter, &computation.result, intrinsics, span, dependencies)
     }
