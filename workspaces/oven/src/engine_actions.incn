@@ -269,7 +269,7 @@ def selected_program(
 
 
 def published_program(
-    admission: SnapshotAdmission, group: list[Transaction], graph: int, view: str, proofs: bool,
+    admission: SnapshotAdmission, mut group: list[Transaction], graph: int, view: str, proofs: bool,
     run: str, counters: CaptureCounters,
     mut produced: BorrowedMut[ProgramOutcome], mut attempts: BorrowedMut[GraphAttempts],
 ) -> Result[Option[Publication], str]:
@@ -284,20 +284,19 @@ def published_program(
 
 
 def reconcile_publication(
-    mut order: BorrowedMut[PublicationOrder], group: list[Transaction], graph: int, view: str, proofs: bool,
+    mut order: BorrowedMut[PublicationOrder], mut group: list[Transaction], graph: int, view: str, proofs: bool,
     run: str, counters: CaptureCounters, mut produced: BorrowedMut[ProgramOutcome],
     mut attempts: BorrowedMut[GraphAttempts],
 ) -> Result[Option[Publication], str]:
     """Reconcile the staged record group and publish while the store's writer lock owns its revision."""
-    mut publishing = group.clone()
     if let Some(base) = produced.graph_base:
         if graph < 0:
             return Err(f"home graph publication for request {run} has no staged transaction. Report this error.")
         current = store_result(order.home())?
         # Move the graph transaction out for reconciliation, then restore its place in the group.
-        last = len(publishing) - 1
-        publishing.swap(graph, last)
-        mut transaction = publishing.pop()
+        last = len(group) - 1
+        group.swap(graph, last)
+        mut transaction = group.pop()
         kept = set(produced.kept_bodies)
         if current.index == base.index:
             unchanged_sources: set[str] = set()
@@ -317,11 +316,11 @@ def reconcile_publication(
             produced.graph_view_moves = attempts.moves
             produced.graph_view_validations = attempts.validations
             produced.stale_readers_retired = moved.retired
-        publishing.append(transaction)
-        publishing.swap(graph, last)
+        group.append(transaction)
+        group.swap(graph, last)
     if proofs and produced.incomplete_provider_proof == "":
-        publishing.append(prepare_report(store_result(order.home())?, run, counters, produced)?)
-    return store_result(order.commit(publishing, view)).map((selected) => Some(selected))
+        group.append(prepare_report(store_result(order.home())?, run, counters, produced)?)
+    return store_result(order.commit(take(group), view)).map((selected) => Some(selected))
 
 
 def observe_release_maintenance(publication: Borrowed[Publication]) -> None:
