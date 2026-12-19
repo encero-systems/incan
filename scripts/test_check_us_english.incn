@@ -84,16 +84,21 @@ def test_check_reports_path_line_word_and_replacement() -> Result[None, str]:
 
 
 def test_fix_rewrites_in_place_and_keeps_line_endings() -> Result[None, str]:
-    """Fix mode keeps CRLF bytes and leaves a clean follow-up check."""
+    """Fix mode decodes across the binary probe, keeps CRLF, and leaves binary input untouched."""
     temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
     initialize(root)?
-    tracked(root, "doc.md", "The colour.\r\nThe Catalogue.\r\n")?
+    prefix = "".join([" " for index in range(8191)]) + "é\r\n"
+    binary = "The colour.\u{0}\r\n"
+    tracked(root, "doc.md", prefix + "The colour.\r\nThe Catalogue.\r\n")?
+    tracked(root, "binary.dat", binary)?
     result = run_check("check_us_english", root, ["--fix"])?
-    assert result.code == 0
+    assert result.code == 0, result.stderr
     assert "doc.md: 2" in result.stdout
     actual = root.joinpath("doc.md").read_bytes().map_err(filesystem_error)?
-    assert actual == b"The color.\r\nThe Catalog.\r\n"
+    assert actual == (prefix + "The color.\r\nThe Catalog.\r\n").encode("utf-8")
+    actual_binary = root.joinpath("binary.dat").read_bytes().map_err(filesystem_error)?
+    assert actual_binary == binary.encode("utf-8")
     assert run_check("check_us_english", root)?.code == 0
     return Ok(None)
 
