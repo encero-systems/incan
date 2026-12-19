@@ -27,7 +27,9 @@ from loaf.store import (
 from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural
 from loaf.store.files import read_text
 from std.primitives.hex import hexlify
-from loaf.store.files import place_barriered, publication_boundary, remove_tree, sync_directory, unreadable_failure
+from loaf.store.files import (
+    place_barriered, publication_boundary, publication_staging, remove_tree, sync_directory, unreadable_failure,
+)
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.history import HistorySelection, current_revision, settle_all, settle_history
 from loaf.store.history_state import HistoryPolicy
@@ -243,6 +245,9 @@ def collect_scoped(
     reserve_current_manifest(root, work)?
     initial = snapshot(root)?
     recover_releases(initial)?
+    abandoned = publication_staging(root)
+    if abandoned.is_dir():
+        abandoned.store_remove_tree().map_err((error) => io_failure(abandoned, error))?
     mut latest = settle_all(initial)?
     compacted = compacted_packs(root, latest, work.remaining())?
     if compacted.generation != latest.generation:
@@ -291,7 +296,7 @@ def compacted_packs(root: Path, latest: Snapshot, working_bytes: int) -> Result[
     before the switch, the store's one visibility boundary: a process stopped before `CURRENT` names the compacted
     generation leaves the previous one, whose packs are all still present. The caller holds publication's lock.
     """
-    staged = root.joinpath("staging").joinpath(f"repack-{id()}")
+    staged = publication_staging(root).joinpath(f"repack-{id()}")
     remove_tree(staged)
     ensure_directory(staged)?
     result = repack_views(root, latest, staged, working_bytes)

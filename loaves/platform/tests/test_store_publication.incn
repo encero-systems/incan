@@ -3,6 +3,7 @@
 from rust::std::mem import drop
 from loaf.error_text import store_io_result, store_result
 from loaf.store import EXPECT_ABSENT, begin, begin_compared, commit, commit_group, get, put, snapshot, stage_put
+from loaf.store.collection import collect_layouts
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.memory import root
 
@@ -76,4 +77,28 @@ pub def test_memory_store_retires_only_the_selected_subtree() -> Result[None, st
     store_io_result(nested.store_mkdir(true, false))?
     assert store_io_result(lock.store_try_lock_exclusive())?.is_some()
     drop(held)
+    return Ok(None)
+
+pub def test_writer_staging_retires_on_failure_and_after_abandonment() -> Result[None, str]:
+    """A refused commit or an abandoned writer can retire only publication-owned scratch."""
+    damaged = root()
+    selected = store_result(snapshot(damaged))?
+    transaction = put(begin(selected), "key", b"unpublished")
+    name = transaction.id
+    store_io_result(damaged.joinpath("indexes").store_write_bytes(b"blocks index installation"))?
+    match commit(transaction):
+        Ok(_) => return Err("a file in place of the index directory allowed publication")
+        Err(_) => pass
+    assert not damaged.joinpath("staging").joinpath(name).exists(), "refused publication left its staging tree"
+    assert not damaged.joinpath("publication-staging").joinpath(name).exists()
+
+    recovered = root()
+    abandoned = recovered.joinpath("publication-staging/abandoned")
+    producer = recovered.joinpath("staging/live")
+    for directory in [abandoned, producer]:
+        store_io_result(directory.store_mkdir(true, false))?
+        store_io_result(directory.joinpath("payload").store_write_bytes(b"scratch"))?
+    _ = store_result(collect_layouts(recovered))?
+    assert not abandoned.exists()
+    assert producer.joinpath("payload").is_file()
     return Ok(None)
