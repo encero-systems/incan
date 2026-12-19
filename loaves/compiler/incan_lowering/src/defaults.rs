@@ -371,45 +371,46 @@ pub fn evaluate_default(
     span: &SourceSpan,
     owned: bool,
 ) -> Result<Operand, String> {
-    builder.at_helper_site(HelperSite::Default(index), |builder| {
-        emit_default(module, builder, body, index, ty, span, owned)
-    })
+    let parameter = body.params.get(index).ok_or("invalid Body IR default parameter slot")?;
+    evaluate_default_input(module, builder, body, index, (ty, parameter.input_access), span, owned)
 }
 
-/// Open the parameter's checked default while keeping its helper site stable.
-fn emit_default(
+/// Open the issued default computation using its already selected parameter ABI and access.
+pub(crate) fn evaluate_default_input(
     module: &BodyIrModule,
     builder: &mut Builder,
     body: &Body,
     index: usize,
-    ty: &PlanType,
+    (ty, access): (&PlanType, IncanInputAccess),
     span: &SourceSpan,
     owned: bool,
 ) -> Result<Operand, String> {
-    let parameter = &body.params[index];
-    let recorded = builder.program.recorded.clone();
-    let computation = recorded.source_default(body, index, checked_computation(&parameter.default)?)?;
-    evaluate_computation(
-        module,
-        builder,
-        &computation,
-        body.locals.iter().map(|local| &local.ty),
-        |builder, ty| {
-            native_source_type(
-                builder.constructors(),
-                builder.nominals(),
-                builder.enums(),
-                &builder.unions,
-                ty,
-                &builder.intrinsics,
-                "",
-            )
-        },
-        parameter.input_access,
-        ty,
-        span,
-        owned,
-    )
+    let parameter = body.params.get(index).ok_or("invalid Body IR default parameter slot")?;
+    builder.at_helper_site(HelperSite::Default(index), |builder| {
+        let recorded = builder.program.recorded.clone();
+        let computation = recorded.source_default(body, index, checked_computation(&parameter.default)?)?;
+        evaluate_computation(
+            module,
+            builder,
+            &computation,
+            body.locals.iter().map(|local| &local.ty),
+            |builder, ty| {
+                native_source_type(
+                    builder.constructors(),
+                    builder.nominals(),
+                    builder.enums(),
+                    &builder.unions,
+                    ty,
+                    &builder.intrinsics,
+                    "",
+                )
+            },
+            access,
+            ty,
+            span,
+            owned,
+        )
+    })
 }
 
 /// Evaluate one checked default using fresh caller-local storage and the declaration's slot passing policy.

@@ -615,14 +615,14 @@ pub(crate) fn declare_source_operands(
             && !callee.is_async
             && !frame.program.constructors.open_callees.contains_key(&call.target)
             && !frame.program.recorded.is_generator(callee)?
-            && call.operands.len() == callee.params.len()
+            && call.operands.len() + call.defaults.len() == callee.params.len()
         {
             Some(operation)
         } else {
             None
         };
         let mut parameters = if positioned.is_some() {
-            Vec::with_capacity(callee.params.len())
+            Vec::with_capacity(call.operands.len())
         } else {
             Vec::new()
         };
@@ -657,6 +657,25 @@ pub(crate) fn declare_source_operands(
             }
         }
         if let Some((operations, address)) = positioned {
+            let omitted = call
+                .defaults
+                .iter()
+                .map(|&slot| {
+                    let parameter = callee
+                        .params
+                        .get(slot)
+                        .ok_or("checked source default lost its declared slot")?;
+                    let ty = declare_call_parameter_type(
+                        frame.program,
+                        callee.into(),
+                        parameter,
+                        frame.unions,
+                        intrinsics,
+                        frame.file,
+                    )?;
+                    Ok::<_, String>((ty, parameter.input_access))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let result = native_source_type(
                 &frame.program.constructors,
                 &frame.program.nominals,
@@ -671,7 +690,7 @@ pub(crate) fn declare_source_operands(
                 address,
                 call,
                 crate::classes::function_name(frame.module, callee),
-                parameters,
+                (parameters, omitted),
                 result,
                 span,
             )?;

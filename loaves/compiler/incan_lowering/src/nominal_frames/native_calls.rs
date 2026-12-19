@@ -105,7 +105,7 @@ pub(crate) fn native_call(
     let defaults = selected_ordinary_defaults(callee, target);
     if matches!(target.origin, SymbolOrigin::Module(_))
         && !matches!(callee, Callee::Function(CallableTarget::Named(call))
-            if fixed_source_arguments(call, args))
+            if positioned_source_arguments(call, args))
         && operands.is_empty()
         && arguments.is_empty()
         && defaults.is_empty()
@@ -152,7 +152,7 @@ fn checked_bound_operands(
                 || !call.type_args.is_empty()
                 || !associated_owner_arguments(call).is_empty()
                 || call.direct_call_id.is_none();
-            if fixed_source_arguments(call, args) {
+            if positioned_source_arguments(call, args) {
                 return Some(crate::frame_native_operands::checked_positional_source_operands(
                     body,
                     &call.binding,
@@ -206,8 +206,8 @@ pub(crate) fn fixed_written_arguments(
                     .is_some_and(|slots| slots.len() == args.len()))
 }
 
-/// Authenticate the fixed free-function binding represented by the checked source call projection.
-pub(crate) fn fixed_source_arguments(
+/// Identify the checked free-function binding with one position per supplied or omitted argument.
+pub(crate) fn positioned_source_arguments(
     call: &incan_semantics_core::body_ir::NamedCallableTarget,
     args: &[ArgumentElement],
 ) -> bool {
@@ -218,8 +218,11 @@ pub(crate) fn fixed_source_arguments(
         && call.receiver_type.is_none()
         && call.trait_arguments.is_none()
         && call.type_args.is_empty()
-        && call.binding.slot_arguments().is_some()
-        && fixed_written_arguments(call, args)
+        && call
+            .binding
+            .slot_arguments()
+            .is_some_and(|slots| slots.len() == args.len())
+        && args.iter().all(|argument| argument.as_one().is_some())
 }
 
 /// Retain source omissions in declaration parameter order, including a method's separate receiver slot.

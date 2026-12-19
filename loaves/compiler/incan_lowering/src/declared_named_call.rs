@@ -5,7 +5,7 @@ use incan_mir_plan_native::operation_recipe::{
 };
 use incan_mir_plan_native::{CalleeKind, ExternalFunction, Operand, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, BodyIrModule, LoafCallable, NamedCallableTarget, Place,
+    ArgumentBinding, ArgumentElement, Body, BodyIrModule, LoafCallable, NamedCallableTarget, Place,
 };
 use incan_semantics_core::{IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -59,7 +59,7 @@ pub(crate) fn lower(
                 .ok_or("native metadata call lost a parameter ABI")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let operands = closed_operands(builder, claim.recipe(), target, arguments, span, true)?;
+    let operands = closed_operands(builder, claim.recipe(), target, arguments, span, None)?;
     let output = call_destination(builder, destination, result.clone(), span)?;
     emit_instantiated_external(
         builder,
@@ -90,7 +90,14 @@ pub(crate) fn lower_source(
     if !matches!(callee, CalleeKind::Planned(_)) {
         return Err("native source call has an incompatible target".into());
     }
-    let operands = closed_operands(builder, claim.recipe(), target, arguments, span, false)?;
+    let operands = closed_operands(
+        builder,
+        claim.recipe(),
+        target,
+        arguments,
+        span,
+        Some((module, frame.signature)),
+    )?;
     crate::explicit_arguments::validate_source_input_call(module, builder, frame)?;
     let output = call_destination(builder, destination, result.clone(), span)?;
     crate::callable_calls::lower_callable_result(builder, callee.clone(), operands, output, result.clone(), span)
@@ -118,9 +125,20 @@ fn closed_operands(
     target: &NamedCallableTarget,
     arguments: &[ArgumentElement],
     span: &SourceSpan,
-    native: bool,
+    source: Option<(&BodyIrModule, &Body)>,
 ) -> Result<Vec<Operand>, String> {
-    if !crate::nominal_frames::fixed_written_arguments(target, arguments) || recipe.operands.len() != arguments.len() {
+    let native = source.is_none();
+    let valid = if native {
+        crate::nominal_frames::fixed_written_arguments(target, arguments)
+    } else {
+        crate::nominal_frames::positioned_source_arguments(target, arguments)
+    };
+    let defaults = match &target.binding {
+        ArgumentBinding::Resolved { defaulted_slots, .. }
+        | ArgumentBinding::ResolvedDeclarationOrder { defaulted_slots, .. } => defaulted_slots.as_slice(),
+        ArgumentBinding::UnresolvedPositional => &[],
+    };
+    if !valid || recipe.operands.len() != arguments.len() + defaults.len() {
         return Err("native named call has an incompatible binding".into());
     }
     let binding = target.binding.slot_arguments();
@@ -139,6 +157,15 @@ fn closed_operands(
             return Err("native named call changed a written operand position or ABI".into());
         }
     }
+    let issued_defaults = recipe.operands.iter().enumerate().filter_map(|(slot, operand)| {
+        (operand.source == OperandSource::Default(slot)
+            && operand.ty.is_some()
+            && input_access(&operand.access, native).is_some())
+        .then_some(slot)
+    });
+    if !issued_defaults.eq(defaults.iter().copied()) {
+        return Err("native source call changed its omitted operand positions".into());
+    }
     let mut operands = std::iter::repeat_with(|| None)
         .take(recipe.operands.len())
         .collect::<Vec<_>>();
@@ -155,6 +182,23 @@ fn closed_operands(
         operands[slot] = Some(builder.at_helper_site(HelperSite::CallInput(slot), |builder| {
             call_argument_operand(builder, value, ty, span, native, access)
         })?);
+    }
+    if let Some((module, body)) = source {
+        for &slot in defaults {
+            let instruction = &recipe.operands[slot];
+            let (Some(ty), Some(access)) = (instruction.ty.as_ref(), input_access(&instruction.access, false)) else {
+                return Err("native source call lost its prepared default ABI".into());
+            };
+            operands[slot] = Some(crate::defaults::evaluate_default_input(
+                module,
+                builder,
+                body,
+                slot,
+                (ty, access),
+                span,
+                false,
+            )?);
+        }
     }
     operands
         .into_iter()

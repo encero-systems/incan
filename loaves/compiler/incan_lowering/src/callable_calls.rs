@@ -447,7 +447,7 @@ fn lower_local_call(
     if builder.operation_cursor.is_some()
         && !body.is_async
         && !frame.is_generator(&builder.program.recorded)?
-        && crate::nominal_frames::fixed_source_arguments(target, arguments)
+        && crate::nominal_frames::positioned_source_arguments(target, arguments)
     {
         let claim =
             builder.require_operation(internal_models_native::namespace_operation_sites::OperationInput::Callee)?;

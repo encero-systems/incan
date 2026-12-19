@@ -80,7 +80,6 @@ impl NativeCallFacts {
             && self.trait_arguments.is_none()
             && self.future_site.is_none()
             && !self.native_constructor
-            && self.defaults.is_empty()
     }
 
     /// Identify an exact named Rust call rather than a method receiver, constructor or future recipe.

@@ -382,7 +382,7 @@ impl DemandProjection {
         start: usize,
         site: Option<ReachedStatement<'_>>,
     ) {
-        if site.is_none() && call.uses_positioned_source_abi() && call.operands.is_empty() {
+        if site.is_none() && call.uses_positioned_source_abi() && call.operands.is_empty() && call.defaults.is_empty() {
             return;
         }
         if (!call.defaults.is_empty()
