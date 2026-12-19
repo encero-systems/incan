@@ -449,23 +449,27 @@ fn lower_local_call(
 ) -> Result<(), String> {
     let body = frame.signature;
     validate_local_call_target(builder, target, body)?;
-    if builder.operation_cursor.is_some()
+    if let Some(cursor) = &builder.operation_cursor
         && !body.is_async
-        && !frame.is_generator(&builder.program.recorded)?
         && crate::nominal_frames::positioned_source_arguments(target, arguments)
     {
-        let claim =
-            builder.require_operation(internal_models_native::namespace_operation_sites::OperationInput::Callee)?;
-        return crate::calls::declared_call::lower_source(
-            module,
-            builder,
-            &claim,
-            frame,
-            target,
-            arguments,
-            destination,
-            span,
-        );
+        use internal_models_native::namespace_operation_sites::OperationInput;
+
+        if let Some(claim) = cursor.claim(OperationInput::Callee) {
+            return crate::calls::declared_call::lower_source(
+                module,
+                builder,
+                &claim,
+                frame,
+                target,
+                arguments,
+                destination,
+                span,
+            );
+        }
+        if !frame.is_generator(&builder.program.recorded)? {
+            builder.require_operation(OperationInput::Callee)?;
+        }
     }
     let operands = ordered_arguments(module, builder, &target.binding, arguments, frame, span)?;
     if body.is_async {
