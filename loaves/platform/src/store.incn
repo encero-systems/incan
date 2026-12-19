@@ -78,7 +78,7 @@ from loaf.store.manifest import MANAGED_MANIFEST_SCHEMA, MANIFEST_SCHEMA, check_
 pub from loaf.store.manifest import manifest_path
 from loaf.store.path import StorePath as Path
 from loaf.store.payloads import store_ordered_payloads
-from loaf.store.pending import PendingWrites, pending_writes
+from loaf.store.pending import PendingWrites, ViewComparison, pending_writes
 from loaf.store.record_journal import RecordObservation, RecordObservations
 from loaf.store.repair import readmit_ordered_payload
 from loaf.store.relocated_frames import open_frame
@@ -875,9 +875,8 @@ pub class PublicationOrder:
             return publish_fork(root, latest, transactions[0], staged).map((view) => Publication(snapshot=view))
         # 1. Duplicate views are combined before their preconditions are checked.
         mut writes: Dict[str, list[Rc[Write]]] = {}
-        mut compared: Dict[str, str] = {}
+        mut compared: Dict[str, ViewComparison] = {}
         mut defaults: dict[str, HistoryPolicy] = {}
-        mut logical_bases: dict[str, int] = {}
         mut observations: Dict[str, RecordObservations] = {}
         for transaction in transactions:
             if (
@@ -891,10 +890,10 @@ pub class PublicationOrder:
                 writes[transaction.view] = []
                 observations[transaction.view] = RecordObservations()
             writes[transaction.view].extend(transaction.writes)
-            if let Some(revision) = transaction.compared:
-                compared[transaction.view] = revision
-            if let Some(logical) = transaction.logical_base:
-                logical_bases[transaction.view] = logical
+            if transaction.compared is not None or transaction.logical_base is not None:
+                mut comparison = compared.get(transaction.view, ViewComparison())
+                comparison.include(transaction.compared, transaction.logical_base)
+                compared[transaction.view] = comparison
             if let Some(policy) = transaction.history_default:
                 defaults[transaction.view] = policy
             if len(transaction.observations) > 0:
@@ -904,9 +903,7 @@ pub class PublicationOrder:
             current = match view == selected_view:
                 true => latest
                 false => self.open(view)?
-            base_moved = match logical_bases.get(view):
-                Some(logical) => logical != current_revision(current)
-                None => view in compared and compared[view] != current.index
+            base_moved = view in compared and compared[view].moved(current)
             if require_unchanged and base_moved:
                 return Err(revision_conflict(view))
             validate_layer_writes(current, writes[view])?

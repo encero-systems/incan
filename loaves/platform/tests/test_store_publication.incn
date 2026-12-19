@@ -1,0 +1,56 @@
+"""Verify exact same-view publication when staged writes overlap or compare different bases."""
+
+from loaf.error_text import store_result
+from loaf.store import EXPECT_ABSENT, begin, begin_compared, commit, commit_group, get, put, snapshot, stage_put
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.memory import root
+
+
+pub def test_group_checks_every_same_view_comparison() -> Result[None, str]:
+    """A fresh compared write cannot authorize a disjoint write staged against an older root."""
+    store = root()
+    initial = store_result(snapshot(store))?
+    older = store_result(commit(put(begin(initial), "key", b"before")))?
+    latest = store_result(commit(put(begin(older), "key", b"after")))?
+    stale = put(begin_compared(older), "stale", b"staged")
+    fresh = put(begin_compared(latest), "fresh", b"staged")
+    match commit_group([stale, fresh]):
+        Ok(_) => return Err("a fresh comparison hid a stale group member")
+        Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
+    assert store_result(snapshot(store))?.digest == latest.digest
+    mut logical = fresh.clone()
+    logical.logical_base = Some(latest.generation)
+    match commit_group([stale, logical]):
+        Ok(_) => return Err("a logical comparison hid a stale physical comparison from another member")
+        Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
+    assert store_result(snapshot(store))?.digest == latest.digest
+
+    together = store_result(commit_group([put(begin_compared(latest), "one", b"1"), fresh]))?
+    assert store_result(get(together, "one"))? == Some(b"1")
+    assert store_result(get(together, "fresh"))? == Some(b"staged")
+    return Ok(None)
+
+
+pub def test_group_resolves_the_last_write_before_dropping_equal_frames() -> Result[None, str]:
+    """Last-write order precedes equality, and an overwritten conditional write is still checked."""
+    store = root()
+    initial = store_result(snapshot(store))?
+    selected = store_result(commit(put(begin(initial), "key", b"A")))?
+    restored = store_result(commit_group([
+        put(begin(selected), "key", b"B"), put(begin(selected), "key", b"A"),
+    ]))?
+    assert restored.digest == selected.digest, "B then A changed the stored value A"
+
+    mut last = begin(selected)
+    stage_put(last, "key", b"B")
+    stage_put(last, "key", b"C")
+    committed = store_result(commit(last))?
+    assert store_result(get(committed, "key"))? == Some(b"C")
+
+    guarded = put(begin(committed), "key", b"would overwrite", EXPECT_ABSENT)
+    unconditional = put(begin(committed), "key", b"C")
+    match commit_group([guarded, unconditional]):
+        Ok(_) => return Err("an overwritten conditional write skipped its comparison")
+        Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
+    assert store_result(snapshot(store))?.digest == committed.digest
+    return Ok(None)
