@@ -596,6 +596,9 @@ def test_baseline_requires_complete_unique_results_and_preserves_every_pass() ->
     assert check_baseline("behavior/a/a\n", skipped)?.counts == Counts(passed=8, failed=0, pending=0), "skipped"
     unreadable = refused_baseline("behavior/a/a\n", skipped.replace("1 skipped", "one skipped"))
     assert unreadable == "invalid count: one", unreadable
+    early_total = total + "\n" + COMPLETE_LOG.replace(total + "\n", "")
+    out_of_order = refused_baseline("behavior/a/a\n", early_total)
+    assert out_of_order == "case result follows the final total: behavior/a/a", out_of_order
     return Ok(None)
 
 
