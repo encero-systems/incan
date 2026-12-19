@@ -11,8 +11,8 @@ from engine_overlay import (
     report_diagnostics,
     report_document,
 )
-from files import json_text
-from overlay_request import parse_serve, parse_served
+from files import json_text, parse_json
+from overlay_request import OverlayDocuments, parse_document_changes, parse_serve, parse_served
 from scratch import scratch_directory, wait_past_ticks
 from pub::incan_platform.error_text import io_result
 
@@ -180,15 +180,16 @@ pub def test_a_manifest_free_module_is_answered_through_its_programs_main() -> R
 pub def test_a_served_request_is_one_line_naming_document_buffer_and_version() -> Result[None, str]:
     """A persistent overlay server takes at most a profile, then reads one JSON line per request."""
     line = "{\"source\": \"/program/main.incn\", \"buffer\": \"/tmp/buffer\", \"version\": 7}"
-    request = parse_served(line, "release")?
+    request = parse_served(parse_json(line)?, "release")?
     assert request.source == "/program/main.incn" and request.buffer == "/tmp/buffer"
     assert request.version == 7 and request.profile == "release"
     negative = "{\"source\": \"/program/main.incn\", \"buffer\": \"/tmp/buffer\", \"version\": -1}"
-    assert parse_served(negative, "debug").is_err(), "a negative document version was accepted"
-    assert parse_served("{\"source\": \"/program/main.incn\"}", "debug").is_err(), "a request without a buffer was read"
+    assert parse_served(parse_json(negative)?, "debug").is_err(), "a negative document version was accepted"
+    incomplete = parse_json('{"source":"/program/main.incn","version":7}')?
+    assert parse_served(incomplete, "debug").is_err(), "a request without a buffer was read"
     asks = "{\"source\": \"/program/main.incn\", \"buffer\": \"/tmp/buffer\", \"version\": 8, \"loaves\": true, "
     graph = "\"graph\": {\"query\": \"incoming\", \"item\": \"d.main\"}}"
-    asked = parse_served(asks + graph, "debug")?
+    asked = parse_served(parse_json(asks + graph)?, "debug")?
     assert asked.loaves and not request.loaves
     if let Some(ask) = asked.graph:
         assert ask.query == "incoming" and ask.item == "d.main"
@@ -196,6 +197,34 @@ pub def test_a_served_request_is_one_line_naming_document_buffer_and_version() -
     assert parse_serve(["--overlay-serve"])? == "debug"
     assert parse_serve(["--overlay-serve", "--profile", "release"])? == "release"
     assert parse_serve(["--overlay-serve", "main.incn"]).is_err(), "a served session accepted a source"
+    return Ok(None)
+
+
+pub def test_a_served_connection_keeps_only_its_acknowledged_open_documents() -> Result[None, str]:
+    """Unchanged siblings survive an update, while removals and a new connection release the previous text."""
+    mut first = OverlayDocuments()
+    initial = parse_json(
+        '{"documents_base":0,"updates":{"/main.incn":"main","/helper.incn":"helper"},"removals":[]}',
+    )?
+    edited = parse_json('{"documents_base":1,"updates":{"/main.incn":"edit"},"removals":[]}')?
+    closed = parse_json('{"documents_base":2,"updates":{},"removals":["/helper.incn"]}')?
+    assert first.publish(parse_document_changes(initial)?)
+    assert first.generation == 1
+    assert first.publish(parse_document_changes(edited)?)
+    assert first.generation == 2 and first.sources.contains_key("/helper.incn")
+    assert not first.publish(parse_document_changes(edited)?)
+    assert first.publish(parse_document_changes(closed)?)
+    assert first.generation == 3 and not first.sources.contains_key("/helper.incn")
+
+    mut reconnected = OverlayDocuments()
+    assert not reconnected.publish(parse_document_changes(closed)?)
+    assert reconnected.generation == 0
+    assert reconnected.publish(parse_document_changes(initial)?)
+    assert reconnected.generation == 1 and reconnected.sources.contains_key("/helper.incn")
+    query = parse_json('{"source":"/main.incn","documents_generation":1,"version":7}')?
+    assert parse_served(query, "debug")?.documents_generation == Some(1)
+    snapshot = parse_json('{"source":"/main.incn","buffer":"/tmp/buffer","version":7,"open_buffers":{}}')?
+    assert parse_served(snapshot, "debug").is_err(), "a query accepted an unacknowledged document snapshot"
     return Ok(None)
 
 
