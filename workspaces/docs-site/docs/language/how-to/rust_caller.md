@@ -45,6 +45,6 @@ Run `oven build app` from the workspace. Oven infers the workspace dependency fr
 
 Run `incan inspect caller policy` before writing an import to see the library's checked eligible exports and any ineligible signatures. For a build that uses the library, the caller metadata is available through `policy::caller::METADATA`. Its receipt identity and source map link a runtime failure to the build and export.
 
-Run `oven inspect caller-plan app` after a successful debug bake to see the selected caller assets, callee units, and source maps. For a release bake, add `--profile release`. The installed toolchain also provides `incan::std` in Rust facets that import it, with its published source map under `incan::caller::METADATA`.
+Run `oven inspect caller-plan app` after a successful `oven build app` to see the selected caller assets, callee units, and source maps. For a release build, add `--profile release`. The installed toolchain also provides `incan::std` in Rust facets that import it, with its published source map under `incan::caller::METADATA`.
 
 Move application imports of checked Incan exports from the library's crate root into `policy::caller::incan`. Retain direct native crate access for compiler tests and artifact inspection while that lower-level path is available. If inspection refuses an export's signature, publish a Rust-representable Incan function at the library boundary and import it through the caller namespace.
