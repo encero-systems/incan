@@ -117,8 +117,9 @@ pub struct Builder {
     /// Prepared native selections borrowed by this frame while it emits checked operations.
     pub(crate) operation_cursor: Option<crate::operation_cursor::OperationCursor>,
     /// Exact declaration-issued helpers referenced by this frame's closed recipes.
-    pub(crate) operation_helpers:
-        std::collections::BTreeMap<usize, std::sync::Arc<crate::closure_evaluator::LiftedDeclaration>>,
+    pub(crate) operation_helpers: Option<
+        std::sync::Arc<std::collections::BTreeMap<usize, std::sync::Arc<crate::closure_evaluator::LiftedDeclaration>>>,
+    >,
     /// Methods selected from checked static storage and its guard policy in this frame and lifted children.
     pub(crate) guarded_methods: BTreeSet<String>,
     pub materialized_closures: Vec<i64>,

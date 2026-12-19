@@ -17,10 +17,10 @@ use super::body::{restore_projection, restore_type, restore_types, store_project
 use super::function::{restore_target, store_binding, store_target};
 use super::layout::{read_source_span, wire_source_span};
 use super::operation_recipe::{
-    BorrowedOperationFrame, CallOperation, CollectionOperation, ComparisonInstruction, ComparisonOperation,
-    FormatOperation, GuardedArgument, GuardedComparisonBody, GuardedComparisonRecipe, OperandAccess, OperandSource,
-    OperationEffect, OperationFrameOrigin, OperationFrameSelector, OperationOperand, OperationRecipe, OperationRefusal,
-    OperationResult, OperationRoute, RaceOperation, RecipePart, ScalarCellOperation,
+    BorrowedOperationFrame, CallOperation, ClosureOperation, CollectionOperation, ComparisonInstruction,
+    ComparisonOperation, FormatOperation, GuardedArgument, GuardedComparisonBody, GuardedComparisonRecipe,
+    OperandAccess, OperandSource, OperationEffect, OperationFrameOrigin, OperationFrameSelector, OperationOperand,
+    OperationRecipe, OperationRefusal, OperationResult, OperationRoute, RaceOperation, RecipePart, ScalarCellOperation,
 };
 use super::wire_body_records::{read_stored_projection, read_stored_type, wire_stored_projection, wire_stored_type};
 use super::wire_function_records::{StoredTarget, read_stored_target, wire_stored_target};
@@ -362,6 +362,14 @@ impl RecipePlacement<'_> {
                     ordinal(race.constructor),
                 ],
             ),
+            OperationRoute::Closure(closure) => alternative(
+                b"bindcl",
+                vec![
+                    ordinal(closure.evaluator),
+                    write_optional_ordinal(closure.constructor)?,
+                    Wire::Boolean(closure.pointer),
+                ],
+            ),
             OperationRoute::Compare(comparison) => alternative(
                 b"compar",
                 vec![
@@ -416,6 +424,11 @@ impl RecipePlacement<'_> {
                 bindings: read_ordinal_pair(&bindings.value)?,
                 callbacks: read_ordinal_pair(&callbacks.value)?,
                 constructor: read_ordinal(&constructor.value)?,
+            }),
+            (b"bindcl", [evaluator, constructor, pointer]) => OperationRoute::Closure(ClosureOperation {
+                evaluator: read_ordinal(&evaluator.value)?,
+                constructor: read_optional_ordinal(&constructor.value)?,
+                pointer: boolean_value(&pointer.value)?,
             }),
             (b"compar", [operator, instruction]) => OperationRoute::Compare(ComparisonOperation {
                 operator: read_comparison_code(&operator.value)?,

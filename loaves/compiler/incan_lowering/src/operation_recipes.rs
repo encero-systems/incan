@@ -26,7 +26,7 @@ pub(crate) struct OperationClosure {
 /// Index the already admitted fact positions without reopening the checked executable.
 struct RetainedSites {
     facts: Vec<((OperationFactKind, usize), OperationAddress)>,
-    race_arms: BTreeMap<(SiteOrdinal, usize), SiteOrdinal>,
+    evaluators: BTreeMap<(SiteOrdinal, LexicalComponent), SiteOrdinal>,
 }
 
 impl RetainedSites {
@@ -71,17 +71,19 @@ impl OperationClosure {
         if facts.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return Err("multiple native operation addresses select the same checked fact".into());
         }
-        let race_arms = sites
+        let evaluators = sites
             .sites
             .iter()
             .enumerate()
             .filter_map(|(position, site)| match (site.parent, site.component) {
-                (Some(parent), LexicalComponent::RaceArm(arm)) => Some(((parent, arm), SiteOrdinal(position))),
+                (Some(parent), component @ (LexicalComponent::RaceArm(_) | LexicalComponent::Evaluator)) => {
+                    Some(((parent, component), SiteOrdinal(position)))
+                }
                 _ => None,
             })
             .collect();
         self.table.sites = Arc::clone(&sites.sites);
-        self.retained = Some(RetainedSites { facts, race_arms });
+        self.retained = Some(RetainedSites { facts, evaluators });
         Ok(())
     }
 
@@ -301,6 +303,69 @@ impl OperationClosure {
                 .collect(),
             result: OperationResult::Local(result),
             effects: vec![callbacks[0], callbacks[1], constructor],
+        });
+        Ok(())
+    }
+
+    /// Close a callable binding over the evaluator and constructor already issued for that child.
+    pub(crate) fn closure_binding(
+        &mut self,
+        fact: Option<usize>,
+        site: &internal_models_native::namespace_nominal_records::ClosureFrameFacts,
+        first_helper: usize,
+        count: usize,
+        pointer: bool,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::ClosureOperation;
+        let (address, child) = if let Some(position) = fact {
+            let Some(retained) = &self.retained else { return Ok(()) };
+            let address = retained
+                .fact((OperationFactKind::Closure, position))
+                .ok_or("checked closure binding has no operation site")?;
+            let child = retained
+                .evaluators
+                .get(&(address.site, LexicalComponent::Evaluator))
+                .copied()
+                .ok_or("checked closure binding has no evaluator site")?;
+            (address, child)
+        } else {
+            let site = self.authored.statement(&site.branches, site.statement);
+            let child = self.authored.intern(Some(site), LexicalComponent::Evaluator);
+            (
+                OperationAddress {
+                    site,
+                    input: OperationInput::Primary,
+                },
+                child,
+            )
+        };
+        let evaluator = self.table.effects.len();
+        self.table.effects.push(OperationEffect::Helper {
+            position: first_helper,
+            evaluator: Some(child),
+        });
+        let mut effects = vec![evaluator];
+        let constructor = if count == 2 {
+            let effect = self.table.effects.len();
+            self.table.effects.push(OperationEffect::Helper {
+                position: first_helper + 1,
+                evaluator: None,
+            });
+            effects.push(effect);
+            Some(effect)
+        } else {
+            None
+        };
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Closure(ClosureOperation {
+                evaluator,
+                constructor,
+                pointer,
+            }),
+            operands: Vec::new(),
+            result: OperationResult::Local(site.destination),
+            effects,
         });
         Ok(())
     }
@@ -697,8 +762,8 @@ impl OperationClosure {
                 .ok_or("checked race has no operation site")?;
             let arm = |position| {
                 retained
-                    .race_arms
-                    .get(&(address.site, position))
+                    .evaluators
+                    .get(&(address.site, LexicalComponent::RaceArm(position)))
                     .copied()
                     .ok_or("checked race has no evaluator site")
             };

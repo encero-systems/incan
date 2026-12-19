@@ -153,6 +153,15 @@ pub(super) static ROUTE: Shape = Shape {
             &[field(P0, "0", "u64"), field(P1, "1", "enum@6f70636f6d70")],
         ),
         variant(
+            b"bindcl",
+            "Closure",
+            &[
+                field(P0, "0", "u64"),
+                field(P1, "1", "option<u64>"),
+                field(P2, "2", "boolean"),
+            ],
+        ),
+        variant(
             b"collct",
             "Collection",
             &[field(P0, "0", PLAN_TYPE), field(P1, "1", "option<u64>")],

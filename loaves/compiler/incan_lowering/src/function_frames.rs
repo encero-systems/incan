@@ -708,7 +708,7 @@ fn lower_frame_body(
     builder.operation_cursor = Some(
         crate::operation_cursor::OperationCursor::new(operations).map_err(|why| format!("{}: {why}", builder.name))?,
     );
-    builder.operation_helpers = operation_helpers;
+    builder.operation_helpers = (!operation_helpers.is_empty()).then(|| Arc::new(operation_helpers));
     builder.forwarded_callable_defaults = callable_defaults
         .iter()
         .map(|authority| (body.params[authority.slot].local, authority.source.clone()))
@@ -1006,7 +1006,7 @@ fn body_builder(
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
         operation_cursor: None,
-        operation_helpers: BTreeMap::new(),
+        operation_helpers: None,
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,

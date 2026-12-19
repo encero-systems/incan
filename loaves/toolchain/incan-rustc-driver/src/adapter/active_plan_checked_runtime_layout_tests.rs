@@ -108,6 +108,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             RecipeOmission::FormatText,
             RecipeOmission::DeferredDefault,
             RecipeOmission::HashLength,
+            RecipeOmission::ClosureBinding,
+            RecipeOmission::ClosureScalar,
         ],
     )
 }
@@ -150,6 +152,8 @@ enum RecipeOmission {
     FormatText,
     DeferredDefault,
     HashLength,
+    ClosureBinding,
+    ClosureScalar,
 }
 
 impl RecipeOmission {
@@ -161,6 +165,8 @@ impl RecipeOmission {
             Self::FormatText => "format_diagnostic_fields",
             Self::DeferredDefault => "format_with_deferred_default",
             Self::HashLength => "hash_length",
+            Self::ClosureBinding => "formatted_evaluator",
+            Self::ClosureScalar => "",
         }
     }
 
@@ -172,11 +178,21 @@ impl RecipeOmission {
             (Self::Race, OperationRoute::Race(_))
                 | (Self::RaceArmScalar, OperationRoute::Format(FormatOperation::Native(_)))
                 | (Self::HashLength, OperationRoute::Collection(_))
+                | (Self::ClosureBinding, OperationRoute::Closure(_))
+                | (Self::ClosureScalar, OperationRoute::Format(FormatOperation::Native(_)))
                 | (
                     Self::FormatText | Self::DeferredDefault | Self::RaceArmFormat,
                     OperationRoute::Format(FormatOperation::Text)
                 )
         )
+    }
+
+    /// Resolve the fixture's lifted owner by its published helper identity.
+    fn matches_owner(&self, name: &str) -> bool {
+        match self {
+            Self::ClosureScalar => name.starts_with("__incan_closure_") && name.contains("formatted_evaluator_s"),
+            _ => name.ends_with(self.owner_suffix()),
+        }
     }
 }
 
@@ -210,7 +226,7 @@ fn verify_collection_recipe_claims(
         let owner = native
             .callables
             .iter()
-            .position(|header| header.name.ends_with(omission.owner_suffix()))
+            .position(|header| omission.matches_owner(&header.name))
             .ok_or("fixture has no callable for its required recipe mutation")?;
         let (bytes, address) = without_recipe(&recipe_bytes, &native.declarations.externals, owner, |route| {
             omission.selects(route)
@@ -775,8 +791,8 @@ fn verify_collection_callback_adapters(
         .collect::<Vec<_>>();
     assert_eq!(
         helpers.len(),
-        13,
-        "expected six checked evaluator and constructor pairs and one capture-free evaluator"
+        14,
+        "expected six checked evaluator and constructor pairs and two capture-free evaluators"
     );
     for helper in helpers {
         assert!(

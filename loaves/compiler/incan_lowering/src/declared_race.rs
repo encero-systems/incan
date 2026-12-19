@@ -118,11 +118,7 @@ fn emit_callback(
     evaluator: &ClosureEvaluator,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let scope = match &evaluator.operations {
-        Some(table) => Some(crate::operation_cursor::OperationCursor::for_evaluator(table)?),
-        None if evaluator.scope_issued => return Err("checked race evaluator has no admitted operation scope".into()),
-        None => None,
-    };
+    let scope = evaluator.operation_cursor()?;
     let signature = evaluator.signature();
     let [parameter] = signature.parameters else {
         return Err("native race evaluator has an invalid input count".into());
@@ -130,16 +126,10 @@ fn emit_callback(
     let input = &parameter.ty;
     let output = signature.return_type;
     let mut lifted = lifted_frame(builder, signature.name, std::iter::once(input), output.clone(), span);
-    lifted.operation_cursor = scope;
-    if let Some(table) = &evaluator.operations {
-        for (index, effect) in table.effects.iter().enumerate() {
-            if let incan_mir_plan_native::operation_recipe::OperationEffect::Helper { position, .. } = effect {
-                lifted
-                    .operation_helpers
-                    .insert(*position, builder.recipe_helper(&table.effects, index)?);
-            }
-        }
+    if scope.is_some() {
+        lifted.operation_helpers = builder.operation_helpers.clone();
     }
+    lifted.operation_cursor = scope;
     let binding = i64::from(arm.binding.0) + 2;
     let root = i64::from(arm.body.scope.0);
     let mut forbidden = Vec::new();

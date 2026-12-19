@@ -40,7 +40,9 @@ pub(crate) mod closure_frames;
 #[path = "nominal_frame_projection.rs"]
 mod projection;
 pub use projection::namespace_nominal_frames;
-pub(crate) use projection::{evaluator_owner, model_default_owner, project_default, project_race_arm};
+pub(crate) use projection::{
+    evaluator_owner, model_default_owner, project_default, project_lifted_scope, project_race_arm,
+};
 
 /// The storage and selected-member inputs of a nominal frame. Closing a generic's types does not copy its statements.
 pub enum NominalFrame<'a> {

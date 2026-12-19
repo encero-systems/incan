@@ -24,7 +24,11 @@ impl FrameSelection<'_> {
     ) -> Result<(), String> {
         let mut selected = Ok(());
         let mut callables = closure_frames::Projection::for_body(self.body);
+        let mut scopes = std::collections::BTreeMap::new();
+        let parent = self.role.checked_role().record_owner(&self.body.direct_call_id);
         let mut helper_site = |position, statement: &incan_semantics_core::body_ir::Statement, branches: &[_]| {
+            use incan_semantics_core::body_ir::{Rvalue, StatementKind};
+            let previous = callables.closures.len();
             let named_return_source = if !generator {
                 callables.observe(self.body, statement, position, branches, |identity| {
                     self.program
@@ -35,8 +39,26 @@ impl FrameSelection<'_> {
             } else {
                 None
             };
+            let scoped_evaluator = if let Some(site) = callables.closures.get(previous)
+                && closure_frames::has_uncaptured_scope(site)
+                && let StatementKind::Assign {
+                    rvalue: Rvalue::Closure { body, .. },
+                    ..
+                } = &statement.kind
+                && let Some(scope) = crate::nominal_frames::project_lifted_scope(
+                    self,
+                    &body.stmts,
+                    &body.result,
+                    crate::nominal_frames::evaluator_owner(&parent, site),
+                    site.start,
+                ) {
+                scopes.insert(previous, scope);
+                true
+            } else {
+                false
+            };
             StatementSelection {
-                scoped_evaluator: false,
+                scoped_evaluator,
                 named_return_source,
             }
         };
@@ -70,6 +92,7 @@ impl FrameSelection<'_> {
         );
         selected?;
         dependencies.authored_callables = callables;
+        dependencies.authored_evaluators = scopes;
         Ok(())
     }
 

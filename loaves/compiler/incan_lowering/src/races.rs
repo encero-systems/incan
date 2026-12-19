@@ -167,11 +167,10 @@ mod tests {
         closure.race(None, &race, selected.local, 0)?;
         builder.operation_cursor = Some(OperationCursor::new(closure.finish(0))?);
 
+        let mut helpers = std::collections::BTreeMap::new();
         for arm in 0..2 {
             let callback = race_evaluator("probe", &format!("_s0_r{arm}"), &PlanType::Int, &PlanType::Int, &span)?;
-            builder
-                .operation_helpers
-                .insert(arm, Arc::new(LiftedDeclaration::Evaluator(callback)));
+            helpers.insert(arm, Arc::new(LiftedDeclaration::Evaluator(callback)));
         }
         let future_types = [
             PlanType::Future(vec![PlanType::Int]),
@@ -179,7 +178,7 @@ mod tests {
         ];
         let (callee, parameters) =
             race_constructor_parts(&[PlanType::Int, PlanType::Int], future_types, &PlanType::Int);
-        builder.operation_helpers.insert(
+        helpers.insert(
             2,
             Arc::new(LiftedDeclaration::BoxFuture(BoxedFutureDeclaration::new(
                 "__incan_future_ctor_probe_s0".into(),
@@ -189,6 +188,7 @@ mod tests {
                 span.clone(),
             ))),
         );
+        builder.operation_helpers = Some(Arc::new(helpers));
 
         let before = (
             builder.locals.len(),

@@ -121,6 +121,12 @@ impl HelperSite {
 }
 
 impl Builder {
+    /// Determine whether this expression is bound directly in the authored frame's statement list.
+    pub(crate) fn at_direct_checked_statement(&self) -> bool {
+        let mut sites = self.helper_sites.iter().filter_map(|site| site.lexical());
+        matches!(sites.next(), Some(LexicalComponent::Statement(_))) && sites.next().is_none()
+    }
+
     /// Lend the written scalar input position while its checked source place is materialized.
     pub(crate) fn at_scalar_input<T>(
         &mut self,
@@ -214,7 +220,8 @@ impl Builder {
             return Err("native operation recipe expected a declared helper effect".into());
         };
         self.operation_helpers
-            .get(position)
+            .as_ref()
+            .and_then(|helpers| helpers.get(position))
             .cloned()
             .ok_or_else(|| "native operation helper is absent from the declared owner".into())
     }

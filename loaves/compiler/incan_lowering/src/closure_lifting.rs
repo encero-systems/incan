@@ -1,8 +1,8 @@
 //! Lift closure expressions and generator expressions into planned functions with their captured environments.
 
 use incan_mir_plan_native::{
-    Callee, CalleeKind, Function, Local, Operand, OperandKind, Parameter, Place, PlanType, Projection, RvalueKind,
-    SourceSpan, assign as plan_assign, place as plan_place,
+    BasicBlock, Callee, CalleeKind, Function, Local, Operand, OperandKind, Parameter, Place, PlanType, Projection,
+    RvalueKind, SourceSpan, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     Block, BodyIrModule, CallableParam, CallableParamDefault, Callee as SourceCallee, GeneratorBody, LocalId,
@@ -270,6 +270,27 @@ pub fn lower_closure(
     if closure.captures.len() != closure.capture_locals.len() {
         return Err("invalid Body IR closure capture layout".into());
     }
+    use internal_models_native::namespace_operation_sites::OperationInput;
+    if let Some(cursor) = &builder.operation_cursor {
+        let operation = cursor.claim(OperationInput::Primary);
+        if let Some(operation) = operation {
+            return lower_declared_closure(module, builder, target, closure, &operation, span);
+        }
+        if closure.captures.is_empty()
+            && builder.generator_handle < 0
+            && builder.at_direct_checked_statement()
+            && closure
+                .parameters
+                .iter()
+                .all(|parameter| matches!(parameter.default, CallableParamDefault::Required))
+            && closure
+                .native_storage
+                .as_ref()
+                .is_none_or(|storage| storage.move_capture)
+        {
+            builder.require_operation(OperationInput::Primary)?;
+        }
+    }
     let flags = default_flags(closure.parameters);
     let target_type = place_type(&builder.locals, &target);
     let mut signature = callable_signature(&target_type)?;
@@ -321,34 +342,107 @@ pub fn lower_closure(
         .as_ref()
         .map_or(capture_types.as_slice(), std::slice::from_ref);
     let evaluator = ClosureEvaluator::checked(&name, evaluator_captures, &signature, &flags, span)?;
-    let lifted = lift_closure(module, builder, evaluator, capture_types.len(), closure)?;
-    synthesize(builder, lifted);
+    let (locals, blocks) = lift_closure(module, builder, &evaluator, capture_types.len(), closure)?;
+    synthesize(builder, evaluator.finish(locals, blocks));
     let Some(constructor) = constructor else {
-        let item = RvalueKind::FunctionItem(Callee {
-            kind: CalleeKind::Planned(name.clone()),
-            span: span.clone(),
-        });
-        let item_type = PlanType::FunctionItem(name, signature);
-        if builder.function_pointer_locals.contains(&target.local) {
-            let held = temporary(builder, item_type, span);
-            builder.emit(plan_assign(held.clone(), item, span));
-            return assign_callable(builder, target, read_place(held, false, span), true, span);
-        }
-        builder.locals[table_position(target.local)].ty = item_type;
-        record_partial(builder, target.local, Vec::new());
-        builder.emit(plan_assign(target, item, span));
-        return Ok(());
+        let pointer = builder.function_pointer_locals.contains(&target.local);
+        return bind_closure_item(builder, target, name, signature, pointer, span);
     };
     construct_environment(
         builder,
         target,
-        constructor?,
+        constructor?.lower(),
         capture_types,
         operands,
         signature,
         flags,
         span,
     )
+}
+
+/// Bind the exact placed evaluator before generating its closure object or pointer.
+fn lower_declared_closure(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: Place,
+    closure: &ClosureExpression<'_>,
+    claim: &crate::operation_cursor::OperationClaim,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    use crate::closure_evaluator::LiftedDeclaration;
+    use incan_mir_plan_native::operation_recipe::{OperationResult, OperationRoute};
+    use internal_models_native::namespace_operation_sites::LexicalComponent;
+
+    let recipe = claim.recipe();
+    let (OperationRoute::Closure(binding), OperationResult::Local(result)) = (&recipe.route, &recipe.result) else {
+        return Err("closure binding has another native operation recipe".into());
+    };
+    if target.local != plan_index(*result) + 1 || !closure.captures.is_empty() {
+        return Err("checked closure binding disagrees with its result or capture layout".into());
+    }
+    claim.verify_evaluator(binding.evaluator, LexicalComponent::Evaluator)?;
+    let evaluator = builder.recipe_helper(claim.effects(), binding.evaluator)?;
+    let LiftedDeclaration::Evaluator(evaluator) = evaluator.as_ref() else {
+        return Err("checked closure binding has a mismatched evaluator declaration".into());
+    };
+    let abi = evaluator.signature();
+    let constructor = binding
+        .constructor
+        .map(|effect| builder.recipe_helper(claim.effects(), effect))
+        .transpose()?;
+    let constructor = match constructor.as_deref() {
+        Some(LiftedDeclaration::Constructor(constructor)) if constructor.signature().parameters.is_empty() => {
+            Some(constructor)
+        }
+        Some(_) => return Err("checked closure binding has a mismatched environment declaration".into()),
+        None => None,
+    };
+    let (locals, blocks) = lift_closure(module, builder, evaluator, 0, closure)?;
+    synthesize(builder, evaluator.finish_borrowed(locals, blocks));
+    let signature = abi
+        .parameters
+        .iter()
+        .map(|parameter| parameter.ty.clone())
+        .chain(std::iter::once(abi.return_type.clone()))
+        .collect();
+    if let Some(constructor) = constructor {
+        return construct_environment(
+            builder,
+            target,
+            constructor.lower_borrowed(),
+            Vec::new(),
+            Vec::new(),
+            signature,
+            default_flags(closure.parameters),
+            span,
+        );
+    }
+    bind_closure_item(builder, target, abi.name.to_owned(), signature, binding.pointer, span)
+}
+
+/// Bind the already emitted evaluator as a named function item or a concrete function pointer.
+fn bind_closure_item(
+    builder: &mut Builder,
+    target: Place,
+    name: String,
+    signature: Vec<PlanType>,
+    pointer: bool,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let item = RvalueKind::FunctionItem(Callee {
+        kind: CalleeKind::Planned(name.clone()),
+        span: span.clone(),
+    });
+    let item_type = PlanType::FunctionItem(name, signature);
+    if pointer {
+        let held = temporary(builder, item_type, span);
+        builder.emit(plan_assign(held.clone(), item, span));
+        return assign_callable(builder, target, read_place(held, false, span), true, span);
+    }
+    builder.locals[table_position(target.local)].ty = item_type;
+    record_partial(builder, target.local, Vec::new());
+    builder.emit(plan_assign(target, item, span));
+    Ok(())
 }
 
 /// A bound method over a temporary moves its single capture in, then lends that capture as the method receiver.
@@ -419,14 +513,13 @@ fn prepare_environment_storage(
 fn construct_environment(
     builder: &mut Builder,
     target: Place,
-    constructor: ClosureConstructor,
+    constructor: Function,
     capture_types: Vec<PlanType>,
     operands: Vec<Operand>,
     signature: Vec<PlanType>,
     flags: Vec<bool>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let constructor = constructor.lower();
     let constructor_name = constructor.name.clone();
     let object_type = constructor.return_type.clone();
     synthesize(builder, constructor);
@@ -521,10 +614,11 @@ fn captured_value_carrier(builder: &Builder, capture: &SourceOperand, binding: L
 fn lift_closure(
     module: &BodyIrModule,
     builder: &mut Builder,
-    evaluator: ClosureEvaluator,
+    evaluator: &ClosureEvaluator,
     capture_count: usize,
     closure: &ClosureExpression<'_>,
-) -> Result<Function, String> {
+) -> Result<(Vec<Local>, Vec<BasicBlock>), String> {
+    let scope = evaluator.operation_cursor()?;
     let abi = evaluator.signature();
     let arguments = abi.parameters;
     let count = plan_index(arguments.len());
@@ -536,6 +630,10 @@ fn lift_closure(
         abi.return_type.clone(),
         span,
     );
+    if scope.is_some() {
+        lifted.operation_helpers = builder.operation_helpers.clone();
+    }
+    lifted.operation_cursor = scope;
     if let Some(owner) = &builder.callable_identity
         && let Some(index) = builder.program.body_indices.unique(owner)
         && module.bodies[index].has_checked_nested_callables()
@@ -590,7 +688,7 @@ fn lift_closure(
         synthesize(builder, function);
     }
     adopt_lifted(builder, &mut lifted);
-    Ok(evaluator.finish(lifted.locals, lifted.blocks))
+    Ok((lifted.locals, lifted.blocks))
 }
 
 /// Bind closure parameters after captures, preserving rest packs and reading supplied flags before defaulted inputs.
@@ -742,7 +840,7 @@ pub fn lifted_frame<'a>(
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
         operation_cursor: None,
-        operation_helpers: std::collections::BTreeMap::new(),
+        operation_helpers: None,
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,

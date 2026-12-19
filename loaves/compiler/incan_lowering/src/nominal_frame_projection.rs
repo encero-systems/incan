@@ -124,6 +124,17 @@ pub(crate) fn project_race_arm(
     owner: String,
     start: usize,
 ) -> Option<NominalFrameFacts> {
+    project_lifted_scope(frame, &arm.body.stmts, &arm.result, owner, start)
+}
+
+/// Project the authored statements and result of an independently declared evaluator.
+pub(crate) fn project_lifted_scope(
+    frame: &crate::function_frames::FrameSelection<'_>,
+    statements: &[Statement],
+    result: &Operand,
+    owner: String,
+    start: usize,
+) -> Option<NominalFrameFacts> {
     project_frame(
         frame.module,
         |identity| {
@@ -134,11 +145,11 @@ pub(crate) fn project_race_arm(
                 .and_then(|position| frame.module.bodies.get(position))
         },
         frame.body,
-        &arm.body.stmts,
+        statements,
         owner,
         false,
         &mut Vec::new(),
-        Some((&arm.result, start)),
+        Some((result, start)),
     )
 }
 
@@ -251,6 +262,7 @@ fn project_frame<'body>(
         projection.observe(body, DeclaredFrameInput::OwnedClone(copy), start, None);
     }
     projection.record_callable_arguments(&callables.arguments);
+    projection.record_closure_bindings(&callables.closures);
     let mut demands = projection.finish();
     demands.generator = generator;
     if evaluator_result.is_none() {
@@ -282,6 +294,26 @@ struct DemandProjection {
 }
 
 impl DemandProjection {
+    /// Record the independently declared evaluator at the original closure binding and child address.
+    fn record_closure_bindings(&mut self, closures: &[ClosureFrameFacts]) {
+        for (position, closure) in closures.iter().enumerate() {
+            if closure_frames::has_uncaptured_scope(closure) {
+                let parent = self.sites.statement(&closure.branches, closure.statement);
+                self.sites.intern(Some(parent), LexicalComponent::Evaluator);
+                self.operations.push(CheckedOperation {
+                    address: OperationAddress {
+                        site: parent,
+                        input: OperationInput::Primary,
+                    },
+                    facts: vec![OperationFact {
+                        kind: OperationFactKind::Closure,
+                        position,
+                    }],
+                });
+            }
+        }
+    }
+
     /// Reuse the reached statement's lexical prefix and keep the original input position.
     fn record_operation(
         &mut self,

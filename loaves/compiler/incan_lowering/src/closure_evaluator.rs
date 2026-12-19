@@ -341,6 +341,15 @@ impl ClosureEvaluator {
         Ok(())
     }
 
+    /// Borrow the already placed evaluator scope before allocating any lifted executable storage.
+    pub(crate) fn operation_cursor(&self) -> Result<Option<crate::operation_cursor::OperationCursor>, String> {
+        match &self.operations {
+            Some(table) => crate::operation_cursor::OperationCursor::for_evaluator(table).map(Some),
+            None if self.scope_issued => Err("checked evaluator has no admitted operation scope".into()),
+            None => Ok(None),
+        }
+    }
+
     /// Lend the evaluator's native declaration independently of its checked executable.
     pub(crate) fn signature(&self) -> OrdinaryFrameSignature<'_> {
         OrdinaryFrameSignature {

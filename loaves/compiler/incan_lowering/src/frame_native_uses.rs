@@ -38,6 +38,8 @@ mod callable_arguments;
 mod collections;
 #[path = "frame_native_defaults.rs"]
 mod defaults;
+#[path = "frame_native_evaluator.rs"]
+mod evaluator;
 #[path = "guarded_comparison_recipe.rs"]
 mod guarded_comparison;
 #[path = "frame_native_method_uses.rs"]
@@ -63,6 +65,7 @@ struct FrameDependencies<'a> {
     operations: crate::operation_recipes::OperationClosure,
     stored_items: StoredItemUses,
     authored_callables: closure_frames::Projection,
+    authored_evaluators: BTreeMap<usize, internal_models_native::namespace_nominal_records::NominalFrameFacts>,
     active_defaults: Vec<(incan_semantics_core::CompilerNodeId, usize)>,
     default_parent: Option<internal_models_native::namespace_operation_sites::SiteOrdinal>,
     deferred_default_recipes: Option<Vec<(usize, incan_mir_plan_native::operation_recipe::FrameOperationTable)>>,
@@ -174,6 +177,7 @@ impl FrameSelection<'_> {
                 &mut final_carriers,
                 &mut operations,
                 demands.is_some(),
+                &native.authored_evaluators,
             )?;
         }
         self.finish_deferred_calls(
@@ -217,6 +221,7 @@ impl FrameSelection<'_> {
         final_carriers: &mut BTreeMap<usize, PlanType>,
         operations: &mut crate::operation_recipes::OperationClosure,
         recorded: bool,
+        authored_evaluators: &BTreeMap<usize, internal_models_native::namespace_nominal_records::NominalFrameFacts>,
     ) -> Result<(), String> {
         let helper_owner = declaration.native_owner().to_owned();
         let item_helpers = stored_items.declare(
@@ -237,13 +242,20 @@ impl FrameSelection<'_> {
         };
         for (position, site) in sites.iter().enumerate() {
             let slot = site.destination + 1;
-            let evaluator = self.declare_evaluator_inputs(
+            let (mut evaluator, scoped) = self.declare_evaluator_inputs(
                 &role.record_owner(&self.body.direct_call_id),
                 site,
                 types,
                 intrinsics,
                 declaration,
+                authored_evaluators.get(&position),
             )?;
+            let first_helper = declaration.helpers.len();
+            for helper in &mut evaluator.guarded_helpers {
+                if let Some(scope) = helper.scoped_operations_mut()? {
+                    crate::operation_recipes::offset_helpers(scope, first_helper);
+                }
+            }
             externals.extend(evaluator.externals);
             declaration.required_callables.extend(evaluator.required_callables);
             declaration.helpers.extend(evaluator.guarded_helpers);
@@ -263,7 +275,7 @@ impl FrameSelection<'_> {
                 &mut declaration.native_effects,
             )?;
             let target = types.get(slot).ok_or("checked closure destination has no carrier")?;
-            let (helpers, carrier) = LiftedDeclaration::for_site(
+            let (mut helpers, carrier) = LiftedDeclaration::for_site(
                 &helper_owner,
                 target,
                 &captures,
@@ -275,6 +287,19 @@ impl FrameSelection<'_> {
                 evaluator.calls,
                 evaluator.rust_items,
             )?;
+            if scoped {
+                let Some(LiftedDeclaration::Evaluator(body)) = helpers.first_mut() else {
+                    return Err("checked closure binding has no evaluator declaration".into());
+                };
+                body.issue_scope(evaluator.operations.finish(first_helper))?;
+                operations.closure_binding(
+                    recorded.then_some(position),
+                    site,
+                    declaration.helpers.len(),
+                    helpers.len(),
+                    matches!(&carrier, PlanType::FunctionPointer(_)),
+                )?;
+            }
             declaration.helpers.extend(helpers);
             stored_items.declare_literal(site.destination, &carrier, &helper_owner, &mut declaration.helpers);
             final_carriers.insert(slot, carrier);
@@ -310,71 +335,6 @@ impl FrameSelection<'_> {
         }
         stored_items.declare_pointer_uses(&helper_owner, final_carriers, &mut declaration.helpers)?;
         Ok(())
-    }
-
-    /// Close the evaluator's own checked runtime and native uses at its stable lifted identity.
-    fn declare_evaluator_inputs(
-        &self,
-        parent: &str,
-        site: &internal_models_native::namespace_nominal_records::ClosureFrameFacts,
-        types: &[PlanType],
-        intrinsics: &[EnumDeclaration],
-        declaration: &FrameDeclaration,
-    ) -> Result<FrameDependencies, String> {
-        let location = |start| indexed_location(&declaration.line_starts, &HirSourceSpan::new(start, start), self.file);
-        let mut dependencies = FrameDependencies::default();
-        let address = crate::nominal_frames::evaluator_owner(parent, site);
-        if let Some(record) = self.program.recorded.namespace_evaluator(self.body, &address)? {
-            let suffix = HelperSite::closure_suffix(&site.branches, site.statement);
-            let name = crate::closure_lifting::lifted_closure_name(declaration.native_owner(), &suffix);
-            self.declare_retained_native_inputs(
-                &record.facts.demands,
-                intrinsics,
-                &location,
-                &name,
-                &mut dependencies,
-            )?;
-            let mut item_carriers = BTreeMap::new();
-            dependencies.guarded_helpers.extend(dependencies.stored_items.declare(
-                self,
-                &record.facts.demands.callable_items,
-                types,
-                intrinsics,
-                (&name, &declaration.line_starts),
-                &mut dependencies.externals,
-                &mut item_carriers,
-            )?);
-            dependencies
-                .stored_items
-                .declare_pointer_uses(&name, &item_carriers, &mut dependencies.guarded_helpers)?;
-            crate::dictionary_key_text::declare_key_formatters(
-                &name,
-                &self.program.nominals,
-                &self.program.enums,
-                &mut dependencies.externals,
-                &mut dependencies.guarded_helpers,
-            )?;
-            crate::frozen_key_probes::declare_key_predicates(
-                &name,
-                &mut dependencies.externals,
-                &mut dependencies.guarded_helpers,
-            )?;
-        } else {
-            for format in &site.formats {
-                let span = location(format.start);
-                if let Some(kind) = crate::frame_format_uses::declare_format_use(
-                    self,
-                    format,
-                    intrinsics,
-                    &span,
-                    &mut dependencies.externals,
-                    &mut dependencies.calls,
-                )? {
-                    dependencies.calls.push(Callee { kind, span });
-                }
-            }
-        }
-        Ok(dependencies)
     }
 
     /// Resolve native effects and fixed runtime signatures from the selected role's call facts.

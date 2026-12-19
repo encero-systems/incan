@@ -415,6 +415,14 @@ fn project(
             fields,
         });
     }
+    let defaults = default_flags(params);
+    let formats = if separate_evaluator_demands
+        || scoped_uncaptured_evaluator(branches, body.capture_locals.is_empty(), &defaults)
+    {
+        Vec::new()
+    } else {
+        crate::nominal_frames::closure_format_uses(owner, &body.stmts)
+    };
     let closure = ClosureFrameFacts {
         branches: branches.to_vec(),
         statement: position,
@@ -423,17 +431,23 @@ fn project(
         captures: body.capture_locals.iter().map(|local| local.index()).collect(),
         shared_text: Vec::new(),
         capture_sources,
-        defaults: default_flags(params),
+        defaults,
         consumes: body.consumes_environment,
         send: body.native_storage.as_ref().is_some_and(|storage| storage.send),
         sync: body.native_storage.as_ref().is_some_and(|storage| storage.sync),
-        formats: if separate_evaluator_demands {
-            Vec::new()
-        } else {
-            crate::nominal_frames::closure_format_uses(owner, &body.stmts)
-        },
+        formats,
     };
     Some(closure)
+}
+
+/// This evaluator has a direct binding and no environment or default computation to prepare.
+fn scoped_uncaptured_evaluator(branches: &[ClosureBranch], uncaptured: bool, defaults: &[bool]) -> bool {
+    branches.is_empty() && uncaptured && !defaults.contains(&true)
+}
+
+/// Identify the checked scope whose binding can use its issued evaluator and constructor directly.
+pub(crate) fn has_uncaptured_scope(site: &ClosureFrameFacts) -> bool {
+    scoped_uncaptured_evaluator(&site.branches, site.captures.is_empty(), &site.defaults)
 }
 
 #[cfg(test)]

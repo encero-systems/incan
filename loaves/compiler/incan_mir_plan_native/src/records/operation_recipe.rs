@@ -156,6 +156,8 @@ pub struct OperationRecipe {
 pub enum OperationRoute {
     /// Two callbacks in authored order and the constructor that consumes their futures.
     Race(RaceOperation),
+    /// Bind an already declared checked evaluator and its optional environment constructor.
+    Closure(ClosureOperation),
     /// Compare in the original operand order using a selected comparison family.
     Compare(ComparisonOperation),
     /// Collection storage is set by the selected external or inline instruction.
@@ -183,6 +185,17 @@ pub struct RaceOperation {
     pub callbacks: [usize; 2],
     /// Closed constructor target in the same frame's effect inventory.
     pub constructor: usize,
+}
+
+/// Lift a callable at its checked binding position using its already placed native implementation.
+#[derive(PartialEq)]
+pub struct ClosureOperation {
+    /// Evaluator effect referring to the original child scope.
+    pub evaluator: usize,
+    /// Native environment constructor for an owned binding.
+    pub constructor: Option<usize>,
+    /// Reify the declared evaluator item into a pointer in this binding.
+    pub pointer: bool,
 }
 
 /// Comparison operator and the closed family that implements it.
@@ -473,6 +486,11 @@ impl OperationRoute {
         let helper = |position| matches!(effects.get(position), Some(OperationEffect::Helper { .. }));
         let valid = match self {
             Self::Race(race) => helper(race.constructor) && race.callbacks.into_iter().all(helper),
+            Self::Closure(closure) => {
+                helper(closure.evaluator)
+                    && closure.constructor.is_none_or(helper)
+                    && !(closure.pointer && closure.constructor.is_some())
+            }
             Self::Compare(comparison) => match &comparison.instruction {
                 ComparisonInstruction::Inline => true,
                 ComparisonInstruction::Native(effect) => target(*effect),

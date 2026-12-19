@@ -126,7 +126,7 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
         operation_cursor: None,
-        operation_helpers: std::collections::BTreeMap::new(),
+        operation_helpers: None,
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,
