@@ -95,10 +95,12 @@ mod nominal_scope;
 mod nominal_type_param_bounds;
 mod open_native_owners;
 mod ownership_contracts;
+pub(crate) use helpers::is_trivial_body;
 pub use ownership_contracts::CallableInputCheck;
 pub(crate) use ownership_contracts::lending::{LendingPlaces, LendingSlot};
 pub(crate) use ownership_contracts::{CallInputOverlaps, OverlapRepair, settled_call_access};
 pub use stored_callable_contracts::{StoredCallableContracts, StoredCallableEvidence};
+mod overload_candidate;
 mod program_check;
 mod rust_metadata;
 mod rust_record_reads;
@@ -683,6 +685,10 @@ pub struct TypeChecker {
     current_immutable_self_method: Option<String>,
     /// Iterator bindings consumed by terminal RFC 088 methods in the current local checking flow.
     pub consumed_iterator_bindings: HashMap<String, Span>,
+    /// Reversible writes into the live checker inputs while a contextual overload candidate is running.
+    candidate_edits: Option<overload_candidate::CandidateEdits>,
+    /// Earlier body writers whose exact lexical reads may need refinement by a selected native call.
+    candidate_inputs: Vec<body_check::BodyLocal>,
     /// Checked source adapter calls which supplied immutable iterator locals during this program's check.
     source_iterator_initializers: HashMap<Span, Span>,
     /// `dict.get(key)` calls whose value type cannot be copied, with that type's name; refused at the end of checking
@@ -1261,25 +1267,6 @@ pub fn numeric_type_id_for_compat(ty: &ResolvedType) -> Option<NumericTypeId> {
         ResolvedType::Numeric(id) => Some(*id),
         _ => None,
     }
-}
-
-/// Return whether a function body contains only an optional docstring followed by `pass` placeholders.
-///
-/// Rusttype declaration validation uses this source-level predicate independently of RFC 171's retired extern
-/// surface, so it remains part of the typechecker's shared declaration vocabulary.
-pub(crate) fn is_trivial_body(body: &[Spanned<Statement>]) -> bool {
-    let first_non_docstring = body
-        .iter()
-        .position(|statement| {
-            !matches!(
-                &statement.node,
-                Statement::Expr(expression) if matches!(&expression.node, Expr::Literal(Literal::String(_)))
-            )
-        })
-        .unwrap_or(body.len());
-    body[first_non_docstring..]
-        .iter()
-        .all(|statement| matches!(statement.node, Statement::Pass))
 }
 
 /// Convenience function to type-check an AST

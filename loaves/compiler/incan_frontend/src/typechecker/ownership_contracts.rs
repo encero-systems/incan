@@ -260,6 +260,7 @@ impl TypeChecker {
     /// value outside the whole-body proof, so its loan conflicts are still reported.
     pub(in crate::typechecker) fn note_native_borrow_body(&mut self) {
         if let Some(identity) = self.current_body_identity().cloned() {
+            self.candidate_set_write(|checker| &mut checker.native_borrow_bodies, &identity);
             self.native_borrow_bodies.insert(identity);
         }
     }
@@ -268,6 +269,7 @@ impl TypeChecker {
     /// proportional to bodies that can retain a lazy source instead of rescanning every checked callable.
     pub(in crate::typechecker) fn note_lazy_result_body(&mut self) {
         if let Some(identity) = self.current_body_identity().cloned() {
+            self.candidate_set_write(|checker| &mut checker.lazy_result_bodies, &identity);
             self.lazy_result_bodies.insert(identity);
         }
     }
@@ -329,6 +331,7 @@ impl TypeChecker {
                 .is_some_and(|borrowed| target.contains(borrowed))
         });
         if overlaps && let Some(identity) = self.current_body_identity().cloned() {
+            self.candidate_set_write(|checker| &mut checker.iteration_replacement_bodies, &identity);
             self.iteration_replacement_bodies.insert(identity);
         }
     }
@@ -489,11 +492,13 @@ impl TypeChecker {
         if let Some(InputFlow::Unavailable(unavailable)) = self.type_info.protocols.explicit_input_flow.get(&identity)
             && unavailable.reason == source::BORROWED_VALUE_IN_OWNED_FIELD
         {
+            let unavailable_span = unavailable.span;
+            self.candidate_set_write(|checker| &mut checker.refused_ownership_authorities, &identity);
             self.refused_ownership_authorities.insert(identity.clone());
             self.errors.push(
                 CompileError::type_error(
                     "A plain owned field cannot store a borrowed value".to_string(),
-                    unavailable.span,
+                    unavailable_span,
                 )
                     .with_stable_code("INCAN-T0123")
                     .with_note("The field's declared type owns its value; the borrowed source is not copied or cloned into it")

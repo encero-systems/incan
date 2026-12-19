@@ -612,10 +612,12 @@ impl TypeChecker {
         let (resolved, memo) = crate::typechecker::rust_record_reads::RustReadMemo::capture(self, || {
             self.resolve_native_rust_signature_type(display, owner)
         });
-        self.native_queries
-            .native_signature_types
-            .borrow_mut()
-            .insert(key, memo);
+        if memo.admitted() {
+            self.native_queries
+                .native_signature_types
+                .borrow_mut()
+                .insert(key, memo);
+        }
         resolved
     }
 

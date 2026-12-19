@@ -208,6 +208,7 @@ impl TypeChecker {
             let native_item = self
                 .rust_result_item_path(&render_resolved_type_as_rust_arg(&native), path)
                 .or_else(|| self.rust_result_item_path(&method.signature.return_type, path));
+            self.candidate_map_write(|checker| &mut checker.open_rust_generic_calls, &span);
             if let Some(call) = self.open_rust_generic_calls.get_mut(&span) {
                 call.native = Some(native);
                 call.native_item = native_item;
@@ -220,6 +221,7 @@ impl TypeChecker {
                 .iter()
                 .all(|parameter| method.signature.type_params.contains(parameter))
         {
+            self.candidate_map_write(|checker| &mut checker.open_rust_generic_calls, &span);
             self.open_rust_generic_calls.insert(
                 span,
                 crate::typechecker::OpenRustGenericCall {

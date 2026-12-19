@@ -354,18 +354,27 @@ impl TypeChecker {
             .collect();
         let reads_self = any_expr_in_expr(&body.node, |expr| matches!(expr, Expr::SelfExpr));
         if reads_self || !captures.is_empty() {
+            self.candidate_set_write(|checker| &mut checker.capturing_callables.capturing_closures, &span);
             self.capturing_callables.capturing_closures.insert(span);
         }
+        self.candidate_map_write(|checker| &mut checker.capturing_callables.captures, &span);
         self.capturing_callables.captures.insert(span, captures);
         self.capturing_callables.frames.push(span);
     }
 
+    /// Record a checked callable storage boundary under the candidate that actually established it.
+    pub(super) fn note_checked_callable_storage(&mut self, span: Span) {
+        self.candidate_set_write(|checker| &mut checker.capturing_callables.checked_storage_inputs, &span);
+        self.capturing_callables.checked_storage_inputs.insert(span);
+    }
+
     /// Mark a write through the exact borrowed local captured by the active closure.
     pub(super) fn note_place_capture_write(&mut self, binding: &CanonicalSymbolId) -> bool {
-        let Some(span) = self.capturing_callables.frames.last() else {
+        let Some(span) = self.capturing_callables.frames.last().copied() else {
             return false;
         };
-        let Some(capture) = self.capturing_callables.captures.get_mut(span).and_then(|captures| {
+        self.candidate_map_write(|checker| &mut checker.capturing_callables.captures, &span);
+        let Some(capture) = self.capturing_callables.captures.get_mut(&span).and_then(|captures| {
             captures
                 .iter_mut()
                 .find(|capture| capture.identity.as_ref() == Some(binding))

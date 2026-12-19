@@ -51,11 +51,36 @@ impl SharedInputTables<'_> {
     }
 }
 
+/// Move only the expression tables that carry facts used across distinct lexical expressions.
+fn swap_expression_inputs(left: &mut super::ExpressionArtifacts, right: &mut super::ExpressionArtifacts) {
+    std::mem::swap(&mut left.body_ir_binding_types, &mut right.body_ir_binding_types);
+    std::mem::swap(&mut left.body_ir_open_calls, &mut right.body_ir_open_calls);
+    std::mem::swap(&mut left.body_ir_open_values, &mut right.body_ir_open_values);
+    std::mem::swap(&mut left.body_ir_open_bindings, &mut right.body_ir_open_bindings);
+    std::mem::swap(
+        &mut left.body_ir_parameter_requirements,
+        &mut right.body_ir_parameter_requirements,
+    );
+    std::mem::swap(
+        &mut left.body_ir_empty_collection_requirements,
+        &mut right.body_ir_empty_collection_requirements,
+    );
+}
+
+/// Keep established lexical callable storage available when a candidate invokes a local or uses its read view.
+fn swap_callable_inputs(left: &mut CallArtifacts, right: &mut CallArtifacts) {
+    std::mem::swap(&mut left.stored_callable_places, &mut right.stored_callable_places);
+    std::mem::swap(
+        &mut left.stored_callable_result_bindings,
+        &mut right.stored_callable_result_bindings,
+    );
+}
+
 impl BodyLocal {
     /// Detach only body-owned artifact families and pending decisions; declaration, imported metadata and signature
     /// inputs are moved back into the active writer by the scope before any semantic operation runs. The exhaustive
     /// root inventory requires every added artifact to choose local, declaration or final-settlement ownership.
-    pub(super) fn take(checker: &mut TypeChecker) -> Self {
+    pub(in crate::typechecker) fn take(checker: &mut TypeChecker) -> Self {
         let TypeCheckInfo {
             body_ir_baseline_inputs: _,
             reused_callable_bodies: _,
@@ -100,7 +125,7 @@ impl BodyLocal {
     }
 
     /// Restore an enclosing writer without merging or changing its local group indices.
-    pub(super) fn install(self, checker: &mut TypeChecker) {
+    pub(in crate::typechecker) fn install(self, checker: &mut TypeChecker) {
         checker.type_info.expressions = self.expressions;
         checker.type_info.references = self.references;
         checker.type_info.calls = self.calls;
@@ -116,7 +141,7 @@ impl BodyLocal {
 
     /// Keep declaration and interprocedural inputs in the active compatibility writer; local checking never
     /// receives an empty replacement for a known signature or declaration-time native facts.
-    pub(super) fn install_shared_inputs(&mut self, checker: &mut TypeChecker) {
+    pub(in crate::typechecker) fn install_shared_inputs(&mut self, checker: &mut TypeChecker) {
         let source = self.shared_input_tables();
         let target = &mut checker.type_info;
         source.move_into(SharedInputTables {
@@ -128,7 +153,7 @@ impl BodyLocal {
     }
 
     /// Return shared inputs, including newly observed requirements, to their original authority before joining locals.
-    pub(super) fn restore_shared_inputs(&mut self, enclosing: &mut Self) {
+    pub(in crate::typechecker) fn restore_shared_inputs(&mut self, enclosing: &mut Self) {
         self.shared_input_tables().move_into(enclosing.shared_input_tables());
     }
 
@@ -140,6 +165,57 @@ impl BodyLocal {
             rust: &mut self.rust,
             traits: &mut self.traits,
         }
+    }
+
+    /// Let candidate arguments read the caller's exact bindings and groups while keeping new expression facts local.
+    pub(in crate::typechecker) fn swap_candidate_expression_inputs(&mut self, checker: &mut TypeChecker) {
+        swap_expression_inputs(&mut self.expressions, &mut checker.type_info.expressions);
+        swap_callable_inputs(&mut self.calls, &mut checker.type_info.calls);
+    }
+
+    /// Return the caller's lexical input tables from the candidate output to its enclosing writer.
+    pub(in crate::typechecker) fn swap_expression_inputs(&mut self, enclosing: &mut Self) {
+        swap_expression_inputs(&mut self.expressions, &mut enclosing.expressions);
+        swap_callable_inputs(&mut self.calls, &mut enclosing.calls);
+    }
+
+    /// Lend the already checked reads of a native binding that this candidate can refine.
+    pub(in crate::typechecker) fn binding_reads<'a>(
+        &'a self,
+        identity: &'a incan_semantics_core::CanonicalSymbolId,
+    ) -> impl Iterator<Item = (Span, bool, bool)> + 'a {
+        self.references
+            .resolved_identities
+            .iter()
+            .filter_map(move |(span, recorded)| {
+                (recorded == identity).then(|| {
+                    (
+                        *span,
+                        self.expressions.expr_types.contains_key(span),
+                        self.expressions.body_ir_expr_types.contains_key(span),
+                    )
+                })
+            })
+    }
+
+    /// Append a candidate's checked output through the ordinary body writer and preserve its native observations.
+    pub(in crate::typechecker) fn append_candidate(mut self, checker: &mut TypeChecker) {
+        checker
+            .native_queries
+            .rust_record_reads
+            .get_mut()
+            .extend(std::mem::take(&mut self.rust_record_reads));
+        self.append(checker);
+    }
+
+    /// The enclosing mutable-parameter frame is a live input to an argument expression.
+    pub(in crate::typechecker) fn lend_candidate_mutation(&mut self, checker: &mut TypeChecker) {
+        self.mutation.lend_candidate_inputs(&mut checker.mutation);
+    }
+
+    /// Restore the enclosing mutable-parameter inputs before retaining the candidate's output.
+    pub(in crate::typechecker) fn restore_candidate_mutation(&mut self, enclosing: &mut Self) {
+        self.mutation.return_candidate_inputs(&mut enclosing.mutation);
     }
 
     /// Append one checked body's facts exactly once. Relocate only the local open-value indices; every map value and

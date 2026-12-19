@@ -1,6 +1,7 @@
 //! Function overload selection and overload call validation.
 
 use crate::diagnostics::CONSTRAINED_SCALAR_VALUE_CODE;
+use crate::typechecker::overload_candidate::{CandidateFrame, CandidateOutput};
 
 use super::{
     CallArg, CompileError, FunctionInfo, FunctionOverloadInfo, HashMap, ParamKind, ResolvedType, Span, Spanned, Type,
@@ -11,9 +12,7 @@ use super::{
 struct SelectedFunctionOverload {
     identity: Option<incan_semantics_core::CanonicalSymbolId>,
     result: ResolvedType,
-    warnings: Vec<CompileError>,
-    type_info: crate::typechecker::TypeCheckInfo,
-    consumed_iterators: HashMap<String, Span>,
+    output: CandidateOutput,
 }
 
 /// A recovery result with the diagnostics of the trial that checked its arguments.
@@ -123,17 +122,13 @@ impl TypeChecker {
     ) -> ResolvedType {
         let error_start = self.errors.len();
         let warning_start = self.warnings.len();
-        let baseline_type_info = self.type_info.clone();
-        let baseline_consumed_iterators = self.consumed_iterator_bindings.clone();
 
         let mut selected = None;
         let mut match_count = 0;
         let mut best_needs_scalar_conversion = true;
         let mut refusals = FunctionOverloadRefusals::default();
         for overload in overloads {
-            self.type_info = baseline_type_info.clone();
-            self.consumed_iterator_bindings = baseline_consumed_iterators.clone();
-
+            let frame = CandidateFrame::enter(self);
             let identity = self.checked_overload_identity(overload);
             let (result, needs_scalar_conversion) = self.check_function_candidate(
                 func_name,
@@ -145,13 +140,14 @@ impl TypeChecker {
                 identity.clone(),
             );
             let warnings = self.warnings.split_off(warning_start);
+            let mut output = frame.finish(self, warnings);
             if let Some(first_error) = self.errors.get(error_start).map(|error| error.message.clone()) {
                 let signature = self.overload_candidate_signature(func_name, &overload.info);
                 refusals.retain(
                     RejectedFunctionOverload {
                         result,
                         errors: self.errors.split_off(error_start),
-                        warnings,
+                        warnings: std::mem::take(&mut output.warnings),
                     },
                     signature,
                     first_error,
@@ -171,23 +167,17 @@ impl TypeChecker {
             selected = (match_count == 1).then(|| SelectedFunctionOverload {
                 identity,
                 result,
-                warnings,
-                type_info: self.type_info.clone(),
-                consumed_iterators: self.consumed_iterator_bindings.clone(),
+                output,
             });
         }
 
         if let Some(candidate) = selected {
-            self.type_info = candidate.type_info;
-            self.consumed_iterator_bindings = candidate.consumed_iterators;
-            self.warnings.extend(candidate.warnings);
+            candidate.output.publish(self);
             if let (Some(callee_span), Some(identity)) = (callee_span, candidate.identity) {
                 self.type_info.record_resolved_identity(callee_span, identity);
             }
             return candidate.result;
         }
-        self.type_info = baseline_type_info;
-        self.consumed_iterator_bindings = baseline_consumed_iterators;
         if match_count == 0 {
             return refusals.publish(self, func_name, span);
         }

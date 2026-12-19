@@ -271,6 +271,7 @@ impl TypeChecker {
         let Expr::Ident(name) = &base.node else {
             return;
         };
+        self.candidate_map_write(|checker| &mut checker.consumed_iterator_bindings, name);
         self.consumed_iterator_bindings.insert(name.clone(), span);
     }
 

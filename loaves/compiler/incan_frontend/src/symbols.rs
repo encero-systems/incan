@@ -27,7 +27,9 @@ use incan_semantics_core::{
 };
 
 mod callable_projection;
+mod candidate_allocations;
 pub(crate) use callable_projection::{callable_slot_projection, projection_changes_layout};
+pub(crate) use candidate_allocations::{CandidateAllocationMark, CandidateAllocations};
 mod definitions;
 mod lookup;
 mod record_identities;
@@ -347,6 +349,7 @@ pub struct SymbolTable {
     scopes: Vec<Scope>,
     current_scope: usize,
     current_scope_binding_transaction: Option<BindingTransaction>,
+    candidate_symbol_writes: Option<candidate_allocations::CandidateSymbolWrites>,
     /// RFC 120 canonical identities, minted once per definition and keyed by [`SymbolId`].
     ///
     /// This side map is the compiler's single declaration-site assignment point: every named definition that the

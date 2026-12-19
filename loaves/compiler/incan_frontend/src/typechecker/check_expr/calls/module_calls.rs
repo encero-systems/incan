@@ -70,6 +70,10 @@ impl TypeChecker {
         };
         if let Some(mut projection) = resolved.partial_projection {
             projection.name.clone_from(&callable);
+            self.candidate_map_write(
+                |checker| &mut checker.type_info.declarations.partial_projections,
+                &projection.name,
+            );
             self.type_info.record_partial_projection(projection);
         }
         if let Some(source) = resolved.source_module_path.as_ref()

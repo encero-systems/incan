@@ -144,6 +144,7 @@ impl TypeChecker {
         };
         self.loop_item_candidates.insert(loop_.iter.span, candidate);
         if let Some(owner) = self.current_body_identity().cloned() {
+            self.candidate_set_write(|checker| &mut checker.loop_item_bodies, &owner);
             self.loop_item_bodies.insert(owner);
         }
         for item in &items {

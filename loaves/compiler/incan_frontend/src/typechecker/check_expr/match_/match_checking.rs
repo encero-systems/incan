@@ -183,6 +183,7 @@ impl TypeChecker {
                     scope: 0,
                 });
                 if info.is_mutable {
+                    self.candidate_set_write(|checker| &mut checker.mutable_bindings, name);
                     self.mutable_bindings.insert(name.clone());
                 }
             }
@@ -243,6 +244,7 @@ impl TypeChecker {
                 self.record_settled_branch_values(value, result);
             }
             if !matches!(result, ResolvedType::Unknown) && result.has_inference_hole() {
+                self.candidate_set_write(|checker| &mut checker.open_match_values, &span);
                 self.open_match_values.insert(span);
             }
         }

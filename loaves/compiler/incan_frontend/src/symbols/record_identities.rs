@@ -55,13 +55,18 @@ impl RecordIdentities {
 impl SymbolTable {
     /// Assign or clear an identity at its existing arena slot and keep stable checker record lookups in sync.
     pub(super) fn set_identity(&mut self, id: SymbolId, identity: Option<CanonicalSymbolId>) {
-        if let Some(previous) = self.identities.remove(&id) {
-            self.record_identities.update(&previous, id, false);
-        }
+        self.remove_identity(id);
         if let Some(identity) = identity {
             self.record_identities.update(&identity, id, true);
             self.identities.insert(id, identity);
         }
+    }
+
+    /// Move the identity out of its arena slot and remove every directory handle for that assignment.
+    pub(super) fn remove_identity(&mut self, id: SymbolId) -> Option<CanonicalSymbolId> {
+        let identity = self.identities.remove(&id)?;
+        self.record_identities.update(&identity, id, false);
+        Some(identity)
     }
 
     /// Find a parameter's earliest checked activation at this exact declaration site and origin.

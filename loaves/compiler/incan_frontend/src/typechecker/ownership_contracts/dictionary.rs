@@ -49,6 +49,7 @@ impl TypeChecker {
                 == Some(BuiltinMethodId::Dict(DictMethodId::Get))
             && let Some(identity) = self.current_body_identity().cloned()
         {
+            self.candidate_set_write(|checker| &mut checker.dictionary_lookup_bodies, &identity);
             self.dictionary_lookup_bodies.insert(identity);
         }
     }

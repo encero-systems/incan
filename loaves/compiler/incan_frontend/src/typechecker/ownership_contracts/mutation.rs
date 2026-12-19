@@ -692,6 +692,20 @@ impl MutationLocal {
         }
     }
 
+    /// Candidate argument checks read the enclosing callable and loop binding authorities.
+    pub(in crate::typechecker) fn lend_candidate_inputs(&mut self, writer: &mut MutationFacts) {
+        writer.current = self.current.take();
+        writer.loop_variables = std::mem::take(&mut self.loop_variables);
+        writer.function_values = std::mem::take(&mut self.function_values);
+    }
+
+    /// Return lexical mutation inputs after an argument trial. The trial's pending effects remain separate.
+    pub(in crate::typechecker) fn return_candidate_inputs(&mut self, enclosing: &mut Self) {
+        enclosing.current = self.current.take();
+        enclosing.loop_variables = std::mem::take(&mut self.loop_variables);
+        enclosing.function_values = std::mem::take(&mut self.function_values);
+    }
+
     /// Return only the active frame to the declaration operation that will restore its enclosing callable.
     pub(in crate::typechecker) fn return_statement_frame(&mut self, enclosing: &mut Self) {
         enclosing.current = self.current.take();

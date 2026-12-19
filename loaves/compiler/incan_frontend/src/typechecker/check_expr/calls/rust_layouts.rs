@@ -132,6 +132,7 @@ impl TypeChecker {
                 return;
             };
             self.type_info.record_resolved_identity(span, identity);
+            self.candidate_map_write(|checker| &mut checker.type_info.rust.checked_enums, &public_path);
             self.type_info.rust.checked_enums.insert(public_path, layout);
         }
 
@@ -303,6 +304,7 @@ impl TypeChecker {
             if !self.type_info.rust.checked_enums.contains_key(&owner)
                 && let Some(layout) = self.checked_rust_enum_layout(path, info)
             {
+                self.candidate_map_write(|checker| &mut checker.type_info.rust.checked_enums, &owner);
                 self.type_info.rust.checked_enums.insert(owner, layout);
             }
             return;
@@ -335,6 +337,7 @@ impl TypeChecker {
         let path = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
         let existing = self.type_info.rust.checked_layouts.get(path);
         if let Some(layout) = self.rust_layout_from_metadata(path, info, existing) {
+            self.candidate_map_write(|checker| &mut checker.type_info.rust.checked_layouts, path);
             self.type_info.rust.checked_layouts.insert(path.to_owned(), layout);
         }
     }

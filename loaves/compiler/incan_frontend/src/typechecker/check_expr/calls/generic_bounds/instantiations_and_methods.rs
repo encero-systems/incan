@@ -54,6 +54,10 @@ impl TypeChecker {
                     .unwrap_or_else(|| ResolvedType::TypeVar(parameter.clone()))
             })
             .collect();
+        self.candidate_map_write(
+            |checker| &mut checker.type_info.declarations.body_ir_decorator_applications,
+            &call_span,
+        );
         self.type_info.declarations.body_ir_decorator_applications.insert(
             call_span,
             BodyIrDecoratorApplication {

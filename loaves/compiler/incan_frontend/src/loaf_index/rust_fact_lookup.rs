@@ -62,7 +62,7 @@ impl LoafIndex {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = self.rust_abi_failure.set(error);
+                    self.demands.rust(error);
                     continue;
                 }
             }
@@ -86,7 +86,7 @@ impl LoafIndex {
                 Ok(Some(cache)) => cache,
                 Ok(None) => continue,
                 Err(error) => {
-                    let _ = self.rust_abi_failure.set(error);
+                    self.demands.rust(error);
                     continue;
                 }
             };
@@ -133,7 +133,7 @@ impl LoafIndex {
         match result {
             Ok(item) => item,
             Err(failure) => {
-                let _ = self.rust_abi_failure.set(LoafIndexError::Unreadable {
+                self.demands.rust(LoafIndexError::Unreadable {
                     path: origin(),
                     reason: failure.to_string(),
                 });

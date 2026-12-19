@@ -528,10 +528,12 @@ impl TypeChecker {
         let (selected, memo) = crate::typechecker::rust_record_reads::RustReadMemo::capture(self, || {
             self.select_rust_iteration_call(expression, owner, trait_path, method)
         });
-        self.native_queries
-            .native_iteration_calls
-            .borrow_mut()
-            .insert(key, memo);
+        if memo.admitted() {
+            self.native_queries
+                .native_iteration_calls
+                .borrow_mut()
+                .insert(key, memo);
+        }
         selected
     }
 

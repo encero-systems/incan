@@ -24,6 +24,9 @@ pub use artifact::{LIBRARY_MANIFEST_EXTENSION, LoafArtifact, LoafIdentity};
 mod compiler_record_set;
 pub use compiler_record_set::InstalledRecordReads;
 pub use compiler_record_set::install_directory_reader;
+mod demand_journal;
+use demand_journal::DemandJournal;
+pub(crate) use demand_journal::{DemandTrial, TrialDemands};
 mod lazy_entry;
 mod manifest_input;
 mod namespace_members;
@@ -255,20 +258,17 @@ pub struct LoafIndex {
     resolved_rust_items: Arc<Mutex<rust_facts::ResolvedRustItems>>,
     /// Witnesses belong to one explicitly requested checking or validation activation.
     rust_witnesses: Option<RustLookupCapture>,
-    /// The first Rust ABI cache read that failed during a lookup, which `validate_demands` reports: a cache that
-    /// cannot answer refuses the compilation instead of looking like a missing item.
-    rust_abi_failure: Arc<OnceLock<LoafIndexError>>,
+    /// Ordered provider and ABI refusals observed by this activation.
+    demands: DemandJournal,
 }
 
 impl LoafIndex {
     /// Share settled readings while isolating failures from unused runtime prefetches in this request.
     pub fn runtime_prefetch(&self) -> Self {
         let mut index = self.clone();
+        index.demands = self.demands.prefetch();
         for entry in index.entries.values_mut() {
-            entry.isolate_pending_demands();
-        }
-        if index.rust_abi_failure.get().is_none() {
-            index.rust_abi_failure = Arc::default();
+            entry.isolate_pending_demands(&index.demands);
         }
         index
     }
@@ -287,9 +287,13 @@ impl LoafIndex {
     /// Index `entries`, refusing two entries under one key.
     pub fn new(entries: impl IntoIterator<Item = LoafEntry>) -> Result<Self, LoafIndexError> {
         let mut indexed = BTreeMap::new();
+        let demands = DemandJournal::default();
         for entry in entries {
             let key = entry.key.clone();
-            if indexed.insert(key.clone(), IndexedLoaf::admitted(entry)).is_some() {
+            if indexed
+                .insert(key.clone(), IndexedLoaf::admitted(entry).with_demands(&demands))
+                .is_some()
+            {
                 return Err(LoafIndexError::DuplicateKey { key });
             }
         }
@@ -307,7 +311,7 @@ impl LoafIndex {
             unadmitted_rust: BTreeMap::new(),
             resolved_rust_items: Arc::default(),
             rust_witnesses: None,
-            rust_abi_failure: Arc::default(),
+            demands,
         })
     }
 
@@ -379,7 +383,11 @@ impl LoafIndex {
                 Some(flags) => IndexedLoaf::contributor(key.clone(), namespace, dir, name, flags),
                 None => IndexedLoaf::open(key.clone(), namespace, dir, &name)?,
             };
-            if index.entries.insert(key.clone(), entry).is_some() {
+            if index
+                .entries
+                .insert(key.clone(), entry.with_demands(&index.demands))
+                .is_some()
+            {
                 return Err(LoafIndexError::DuplicateKey { key });
             }
         }
@@ -688,15 +696,17 @@ impl LoafIndex {
     /// Refuse any failed demand, or a Rust ABI cache read that failed, before an analysis or executable closure can be
     /// accepted. Untouched entries stay lazy.
     pub fn validate_demands(&self) -> Result<(), LoafIndexError> {
-        for entry in self.entries.values() {
-            if let Some(error) = entry.failure() {
-                return Err(error.clone());
-            }
-        }
-        if let Some(error) = self.rust_abi_failure.get() {
-            return Err(error.clone());
-        }
-        Ok(())
+        self.demands.check()
+    }
+
+    /// Give an overload trial private demand and Rust witness publication.
+    pub(crate) fn begin_candidate_demands(&self) -> DemandTrial {
+        self.demands.trial(self.rust_witnesses.is_some())
+    }
+
+    /// Attach only the selected overload's proof to the containing check.
+    pub(crate) fn publish_candidate_demands(&self, demands: TrialDemands) {
+        demands.publish(self.rust_witnesses.as_ref());
     }
 
     /// Declared keys without reading manifests or recording a semantic lookup.
@@ -874,7 +884,8 @@ impl LoafIndex {
                 entry.namespace.clone(),
                 entry.dir.clone(),
                 entry.summary()?.clone(),
-            );
+            )
+            .with_demands(&self.demands);
         }
         Ok(self)
     }

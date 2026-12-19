@@ -98,7 +98,7 @@ impl LoafIndex {
         let cache = match entry.indexed_rust_reexports() {
             Ok(cache) => cache?,
             Err(error) => {
-                let _ = self.rust_abi_failure.set(error);
+                self.demands.rust(error);
                 return None;
             }
         };
@@ -110,11 +110,13 @@ impl LoafIndex {
             public_type: lookup.public_type,
             projected_signature: lookup.defining_kind.is_some(),
         };
-        items
-            .reexports
-            .entry(key.to_owned())
-            .or_default()
-            .insert(path.to_owned(), fact);
+        if !self.demands.trial_refused() {
+            items
+                .reexports
+                .entry(key.to_owned())
+                .or_default()
+                .insert(path.to_owned(), fact);
+        }
         Some(item)
     }
 
@@ -284,20 +286,42 @@ impl LoafIndex {
 
     /// Borrow the evidence already collected by checking. Restored owner rows may refer to a prior graph witness.
     pub fn observed_rust_lookup(&self, selector: &str) -> Result<Option<Arc<RustLookupWitness>>, RustLookupError> {
-        let Some(witnesses) = &self.rust_witnesses else {
-            return Ok(None);
-        };
-        let witnesses = witnesses.0.lock().map_err(|_| RustLookupError::Unavailable {
-            selector: selector.to_owned(),
-        })?;
-        witnesses
-            .get(selector)
-            .cloned()
-            .transpose()
-            .map_err(|source| RustLookupError::Witness {
-                selector: selector.to_owned(),
-                source,
+        self.demands
+            .observe(self.rust_witnesses.as_ref(), |capture| {
+                let witnesses = capture.0.lock().map_err(|_| RustLookupError::Unavailable {
+                    selector: selector.to_owned(),
+                })?;
+                witnesses
+                    .get(selector)
+                    .cloned()
+                    .transpose()
+                    .map_err(|source| RustLookupError::Witness {
+                        selector: selector.to_owned(),
+                        source,
+                    })
             })
+            .unwrap_or(Ok(None))
+    }
+
+    /// Capture the proof of a candidate-produced memo so a later consumer can witness its exact shared answer.
+    pub(crate) fn retain_candidate_witnesses<'a>(
+        &self,
+        selectors: impl Iterator<Item = &'a str>,
+    ) -> Option<RustLookupCapture> {
+        self.demands
+            .observe(self.rust_witnesses.as_ref(), |capture| capture.select(selectors))
+            .flatten()
+    }
+
+    /// Publish memo witnesses through the active demand sink, without re-reading the Rust declarations.
+    pub(crate) fn replay_candidate_witnesses(&self, witnesses: &RustLookupCapture) {
+        self.demands
+            .observe(self.rust_witnesses.as_ref(), |capture| capture.replay(witnesses));
+    }
+
+    /// A memo reached after a candidate refusal has no reusable proof of lookup precedence.
+    pub(crate) fn candidate_rust_read_refused(&self) -> bool {
+        self.demands.trial_refused()
     }
 
     /// Revalidate exact graph selectors, sharing the bound root inventory for one preparation.
@@ -436,14 +460,18 @@ impl LoafIndex {
         if rust_lookup_is_frozen(selector) {
             return None;
         }
-        let mut witnesses = self.rust_witnesses.as_ref()?.0.lock().ok()?;
-        if let Some(retained) = witnesses.get(selector) {
-            return retained.as_ref().ok().cloned();
-        }
-        let retained = witness().map(Arc::new);
-        let observed = retained.as_ref().ok().cloned();
-        witnesses.insert(selector.to_owned(), retained);
-        observed
+        self.demands
+            .observe(self.rust_witnesses.as_ref(), |capture| {
+                let mut witnesses = capture.0.lock().ok()?;
+                if let Some(retained) = witnesses.get(selector) {
+                    return retained.as_ref().ok().cloned();
+                }
+                let retained = witness().map(Arc::new);
+                let observed = retained.as_ref().ok().cloned();
+                witnesses.insert(selector.to_owned(), retained);
+                observed
+            })
+            .flatten()
     }
 
     /// Read the already witnessed carrier of a selected native type without another ABI lookup.
@@ -497,7 +525,9 @@ impl LoafIndex {
             projected_signature: lookup.defining_kind.is_some(),
         };
         let result = project(&resolved);
-        items.projected.insert(path.to_owned(), resolved);
+        if !self.demands.trial_refused() {
+            items.projected.insert(path.to_owned(), resolved);
+        }
         Some(result)
     }
 

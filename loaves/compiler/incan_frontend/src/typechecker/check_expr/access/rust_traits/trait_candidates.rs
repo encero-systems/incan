@@ -451,6 +451,7 @@ impl TypeChecker {
             ));
             return Some(ResolvedType::Unknown);
         }
+        self.candidate_map_write(|checker| &mut checker.open_rust_generic_calls, &call.span);
         self.open_rust_generic_calls.insert(
             call.span,
             crate::typechecker::OpenRustGenericCall {
@@ -495,6 +496,7 @@ impl TypeChecker {
                 tied.push(display);
             }
         }
+        self.candidate_map_write(|checker| &mut checker.tied_rust_trait_callees, &span);
         self.tied_rust_trait_callees.entry(span).or_insert(tied);
     }
 

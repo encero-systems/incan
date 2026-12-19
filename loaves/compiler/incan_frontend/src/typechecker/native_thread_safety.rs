@@ -126,7 +126,7 @@ impl<'a> ThreadSafety<'a> {
             (result, reusable)
         });
         let missing = report_missing && result.is_none() && memo.lacks_thread_safety_record();
-        if reusable {
+        if reusable && memo.admitted() {
             self.checker
                 .native_queries
                 .thread_safety

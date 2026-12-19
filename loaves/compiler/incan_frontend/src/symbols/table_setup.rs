@@ -18,6 +18,7 @@ impl SymbolTable {
             scopes: vec![Scope::new(None, ScopeKind::Module)],
             current_scope: 0,
             current_scope_binding_transaction: None,
+            candidate_symbol_writes: None,
             identities: HashMap::new(),
             record_identities: Default::default(),
             refinement_origins: HashMap::new(),

@@ -333,9 +333,16 @@ impl TypeChecker {
             slot_arguments: Vec::new(),
             type_arguments: Vec::new(),
         };
-        let retained = &mut self.type_info.declarations.checked_standard_implementations;
-        if !retained.contains(&implementation) {
-            retained.push(implementation);
+        if !self
+            .type_info
+            .declarations
+            .checked_standard_implementations
+            .contains(&implementation)
+        {
+            self.push_candidate_value(
+                |checker| &mut checker.type_info.declarations.checked_standard_implementations,
+                implementation,
+            );
         }
     }
 

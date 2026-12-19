@@ -97,6 +97,7 @@ impl TypeChecker {
         let Some((index, _)) = self.open_rust_binding_read(name, receiver.span) else {
             return false;
         };
+        self.candidate_index_write(|checker| &mut checker.open_rust_generic_bindings, index);
         let binding = &mut self.open_rust_generic_bindings[index];
         binding.active_reads.retain(|span| *span != receiver.span);
         if binding.active_reads.is_empty() {
@@ -114,13 +115,15 @@ impl TypeChecker {
         let Some(identity) = self.type_info.resolved_identity(receiver.span) else {
             return;
         };
-        let Some(binding) = self
+        let Some(index) = self
             .open_rust_generic_bindings
-            .iter_mut()
-            .find(|binding| binding.identity.as_ref() == Some(identity))
+            .iter()
+            .position(|binding| binding.identity.as_ref() == Some(identity))
         else {
             return;
         };
+        self.candidate_index_write(|checker| &mut checker.open_rust_generic_bindings, index);
+        let binding = &mut self.open_rust_generic_bindings[index];
         for operation in &mut binding.passive_uses {
             if matches!(operation, OpenRustPassiveUse::Expression(expression) if expression.span == span) {
                 *operation = OpenRustPassiveUse::Length {
@@ -263,7 +266,7 @@ impl TypeChecker {
             return None;
         }
         let fixed = substitute_resolved_type(template, arguments);
-        let binding = self.open_rust_generic_bindings.remove(index);
+        let binding = self.remove_candidate_value(|checker| &mut checker.open_rust_generic_bindings, index);
         if crate::trace_flags::trace_rust_facts() {
             crate::trace_line!(
                 crate::trace_flags::Category::RustFacts,
@@ -310,6 +313,7 @@ impl TypeChecker {
         let value = &binding.assignment.value;
         let errors_before = self.errors.len();
         let value_ty = self.check_expr_with_expected(value, Some(fixed));
+        self.candidate_map_write(|checker| &mut checker.open_rust_generic_calls, &binding.span);
         self.open_rust_generic_calls.remove(&binding.span);
         if self.errors.len() != errors_before || !self.type_info.rust.checked_calls.contains_key(&binding.span) {
             return None;
@@ -327,24 +331,40 @@ impl TypeChecker {
             .body_ir_checked_value_type(value.span)
             .cloned()
             .unwrap_or_else(|| value_ty.clone());
+        self.candidate_map_write(
+            |checker| &mut checker.type_info.expressions.body_ir_binding_types,
+            &identity,
+        );
         self.type_info
             .expressions
             .body_ir_binding_types
             .insert(identity.clone(), carrier.clone());
         // ---- Reads checked before the binding was fixed ----
         let reads = self
-            .type_info
-            .references
-            .resolved_identities
+            .candidate_inputs
             .iter()
-            .filter(|(_, selected)| **selected == identity)
-            .map(|(span, _)| *span)
+            .flat_map(|enclosing| enclosing.binding_reads(&identity))
+            .chain(
+                self.type_info
+                    .references
+                    .resolved_identities
+                    .iter()
+                    .filter_map(|(span, selected)| {
+                        (*selected == identity).then(|| {
+                            (
+                                *span,
+                                self.type_info.expressions.expr_types.contains_key(span),
+                                self.type_info.expressions.body_ir_expr_types.contains_key(span),
+                            )
+                        })
+                    }),
+            )
             .collect::<Vec<_>>();
-        for read in reads {
-            if self.type_info.expressions.expr_types.contains_key(&read) {
+        for (read, has_checked_type, has_executable_type) in reads {
+            if has_checked_type {
                 self.record_expr_type(read, value_ty.clone());
             }
-            if self.type_info.expressions.body_ir_expr_types.contains_key(&read) {
+            if has_executable_type {
                 self.type_info
                     .expressions
                     .body_ir_expr_types

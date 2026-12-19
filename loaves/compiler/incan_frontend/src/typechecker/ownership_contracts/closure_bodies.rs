@@ -50,6 +50,10 @@ impl TypeChecker {
             })
             .collect::<Vec<_>>();
         if !modes.is_empty() {
+            self.candidate_map_write(
+                |checker| &mut checker.type_info.declarations.ownership_contracts,
+                &identity,
+            );
             self.type_info.declarations.ownership_contracts.insert(
                 identity.clone(),
                 OwnershipContract {
@@ -59,6 +63,10 @@ impl TypeChecker {
                 },
             );
         }
+        self.candidate_map_write(
+            |checker| &mut checker.type_info.declarations.function_bindings_by_span,
+            &span,
+        );
         self.type_info.declarations.function_bindings_by_span.insert(
             span,
             FunctionBindingInfo {
@@ -99,16 +107,19 @@ impl TypeChecker {
                 }
             }
             for bodies in [
-                &mut self.native_borrow_bodies,
-                &mut self.lazy_result_bodies,
-                &mut self.iteration_replacement_bodies,
-                &mut self.dictionary_lookup_bodies,
-                &mut self.loop_item_bodies,
+                (|checker: &mut TypeChecker| &mut checker.native_borrow_bodies) as fn(&mut TypeChecker) -> &mut _,
+                |checker| &mut checker.lazy_result_bodies,
+                |checker| &mut checker.iteration_replacement_bodies,
+                |checker| &mut checker.dictionary_lookup_bodies,
+                |checker| &mut checker.loop_item_bodies,
             ] {
-                if bodies.remove(identity)
-                    && let Some(parent) = &parent
-                {
-                    bodies.insert(parent.clone());
+                if bodies(self).contains(identity) {
+                    self.candidate_set_write(bodies, identity);
+                    bodies(self).remove(identity);
+                    if let Some(parent) = &parent {
+                        self.candidate_set_write(bodies, parent);
+                        bodies(self).insert(parent.clone());
+                    }
                 }
             }
             self.type_info.declarations.function_bindings_by_span.remove(&span);

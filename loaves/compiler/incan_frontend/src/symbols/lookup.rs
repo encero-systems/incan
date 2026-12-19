@@ -397,6 +397,7 @@ impl SymbolTable {
 
     /// Get a mutable symbol by ID, invalidating nominal facts before root metadata can change.
     pub fn get_mut(&mut self, id: SymbolId) -> Option<&mut Symbol> {
+        self.note_candidate_symbol_write(id);
         self.invalidate_nominal_symbol(id);
         self.symbols.get_mut(id)
     }

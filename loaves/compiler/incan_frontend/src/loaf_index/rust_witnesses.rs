@@ -71,6 +71,46 @@ impl From<RustLookupError> for String {
 #[derive(Clone, Debug, Default)]
 pub struct RustLookupCapture(pub(super) Arc<Mutex<RustLookupWitnesses>>);
 
+impl RustLookupCapture {
+    /// Retain the exact selected witnesses of a memoized query without decoding its metadata again.
+    pub(super) fn select<'a>(&self, selectors: impl Iterator<Item = &'a str>) -> Option<Self> {
+        let captured = self.0.lock().ok()?;
+        let selected = selectors
+            .filter_map(|path| captured.get_key_value(path))
+            .map(|(path, witness)| (path.clone(), witness.clone()))
+            .collect::<RustLookupWitnesses>();
+        (!selected.is_empty()).then(|| Self(Arc::new(Mutex::new(selected))))
+    }
+
+    /// Reattach memoized witness handles to the active read sink.
+    pub(super) fn replay(&self, selected: &Self) {
+        let Ok(found) = selected.0.lock() else {
+            return;
+        };
+        let Ok(mut retained) = self.0.lock() else {
+            return;
+        };
+        for (selector, witness) in found.iter() {
+            if !retained.contains_key(selector) {
+                retained.insert(selector.clone(), witness.clone());
+            }
+        }
+    }
+
+    /// Publish a selected trial's witnesses while preserving the first observation of each selector.
+    pub(super) fn append(&self, selected: Self) {
+        let Ok(mut selected) = selected.0.lock() else {
+            return;
+        };
+        let Ok(mut retained) = self.0.lock() else {
+            return;
+        };
+        for (selector, witness) in std::mem::take(&mut *selected) {
+            retained.entry(selector).or_insert(witness);
+        }
+    }
+}
+
 /// One lookup's semantic value and the independently addressed declaration and alias that supply it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct RustLookupWitness {

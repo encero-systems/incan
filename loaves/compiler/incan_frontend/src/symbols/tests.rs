@@ -584,3 +584,41 @@ const TESTS_FRESH_SYMBOLS_CASES: &[MutRow<SymbolTable, String>] = &[
         },
     },
 ];
+
+/// Only the selected overload may retain its inferred callback parameter in the lexical arena.
+#[test]
+fn rejected_overload_trials_discard_callback_parameters() -> Result<(), Box<dyn std::error::Error>> {
+    /// Count physical parameter identities retained for the checked callback.
+    fn parameter_count(
+        source: &str,
+        prelude: &std::sync::Arc<crate::loaf_index::LoafIndex>,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = crate::typechecker::TypeChecker::new();
+        checker.set_loaves(std::sync::Arc::clone(prelude));
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        Ok(checker
+            .symbols
+            .nested_declaration_identities()
+            .filter(|(_, identity)| {
+                identity.kind == SemanticSourceTargetKind::Parameter && identity.declaration_name == "value"
+            })
+            .count())
+    }
+
+    let selected = "def choose(callback: Callable[(int) -> int]) -> int:\n    return callback(3)\n\n\ndef caller() -> int:\n    return choose((value) => value - 1)\n\n\ndef main() -> None:\n    println(caller())\n";
+    let mixed = "def choose(callback: Callable[(int) -> int]) -> int:\n    return callback(3)\n\n\ndef choose(callback: Callable[(str) -> int]) -> int:\n    return callback(\"three\")\n\n\ndef caller() -> int:\n    return choose((value) => value - 1)\n\n\ndef main() -> None:\n    println(caller())\n";
+    let directory = tempfile::tempdir()?;
+    let prelude = crate::typechecker::diagnostic_test_support::callable_prelude(directory.path())?;
+    let expected = parameter_count(selected, &prelude)?;
+    assert_eq!(expected, 1, "the direct call retains one callback parameter");
+    assert_eq!(
+        parameter_count(mixed, &prelude)?,
+        expected,
+        "the rejected closure parameter survives"
+    );
+    Ok(())
+}

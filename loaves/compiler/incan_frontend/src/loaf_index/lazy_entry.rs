@@ -11,6 +11,7 @@ use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::demand_journal::{DemandJournal, DemandKind};
 use super::manifest_input::compiler_generation;
 use super::manifest_input::{self, Generation, generation};
 use super::namespace_members::{NamespaceDirectory, NamespaceMemberSelection};
@@ -118,7 +119,7 @@ pub(super) struct IndexedLoaf {
     named: Arc<Mutex<NamedRecords>>,
     namespace_directories: Arc<Mutex<HashMap<Vec<String>, Arc<NamespaceDirectory>>>>,
     scoped: Arc<Mutex<ScopedRecords>>,
-    scoped_failure: Arc<OnceLock<LoafIndexError>>,
+    demands: Option<DemandJournal>,
     /// The one admitted install record, including any authentication failure, for this indexed owner.
     install: Arc<OnceLock<Result<Option<Arc<LoafInstallRecord>>, LoafIndexError>>>,
     /// The admitted install and named API values of a path Loaf, including its refusal.
@@ -131,7 +132,8 @@ type ScopedRecords = BTreeMap<LibraryDeclarationKey, Option<Arc<ApiDeclaration>>
 
 impl IndexedLoaf {
     /// Each pending lazy read keeps its outcome in the prefetch until the caller selects that context.
-    pub(super) fn isolate_pending_demands(&mut self) {
+    pub(super) fn isolate_pending_demands(&mut self, demands: &DemandJournal) {
+        self.demands = Some(demands.clone());
         isolate_pending(&mut self.selected_summary);
         isolate_pending(&mut self.entry);
         isolate_pending(&mut self.execution);
@@ -141,7 +143,6 @@ impl IndexedLoaf {
         isolate_pending(&mut self.rust_abi);
         isolate_pending(&mut self.install);
         isolate_pending(&mut self.path_install);
-        isolate_pending(&mut self.scoped_failure);
     }
 
     /// Start with the admitted owner and keep each later demand local to that exact indexed artifact.
@@ -171,7 +172,7 @@ impl IndexedLoaf {
             named: Arc::default(),
             namespace_directories: Arc::default(),
             scoped: Arc::default(),
-            scoped_failure: Arc::default(),
+            demands: None,
             install: Arc::default(),
             path_install: Arc::default(),
         }
@@ -222,6 +223,7 @@ impl IndexedLoaf {
             })
             .as_ref()
             .map_err(Clone::clone)
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::Summary, error))
     }
 
     /// An indexed installed package has an already verified ABI cache by construction. Only a legacy artifact
@@ -331,6 +333,7 @@ impl IndexedLoaf {
             })
             .as_ref()
             .map_err(Clone::clone)
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::Manifest, error))
     }
 
     /// The Loaf's shipped native ABI cache. A demanded manifest already holds it; otherwise it is read and
@@ -338,10 +341,13 @@ impl IndexedLoaf {
     /// the manifest, which names the cache.
     pub fn rust_abi_cache(&self) -> Result<Option<Arc<RustAbiCache>>, LoafIndexError> {
         if let Some(entry) = self.entry.get() {
-            return entry
-                .as_ref()
-                .map(|entry| entry.artifact.rust_abi_cache.clone())
-                .map_err(Clone::clone);
+            return self.observe_demand(
+                DemandKind::Manifest,
+                entry
+                    .as_ref()
+                    .map(|entry| entry.artifact.rust_abi_cache.clone())
+                    .map_err(Clone::clone),
+            );
         }
         let Some(expected) = self.summary()?.rust_abi_cache_digest.as_deref() else {
             return Ok(self.demand()?.artifact.rust_abi_cache.clone());
@@ -481,6 +487,7 @@ impl IndexedLoaf {
             .as_ref()
             .map(Arc::clone)
             .map_err(Clone::clone)
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::Surface, error))
     }
 
     /// The runtime callables native lowering binds in this Loaf, from its installed or authenticated path records.
@@ -617,11 +624,7 @@ impl IndexedLoaf {
             return Ok(selected.clone());
         }
         let value = self
-            .read_scoped_declaration(key)
-            .map_err(|error| {
-                let _ = self.scoped_failure.set(error.clone());
-                error
-            })?
+            .observe_demand(DemandKind::Scoped, self.read_scoped_declaration(key))?
             .map(Arc::new);
         kept.insert(key.clone(), value.clone());
         Ok(value)
@@ -698,11 +701,15 @@ impl IndexedLoaf {
                 Ok(Some(Arc::new(record)))
             })
             .clone()
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::Install, error))
     }
 
     /// Retain the checked path directory across named reads in this compilation.
     fn path_install_facts(&self) -> Result<Option<Arc<PathInstallFacts>>, LoafIndexError> {
-        self.path_install.get_or_init(|| self.read_path_install_facts()).clone()
+        self.path_install
+            .get_or_init(|| self.read_path_install_facts())
+            .clone()
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::PathInstall, error))
     }
 
     /// Fetch one checked anchor from the archive that belongs to this indexed path generation.
@@ -846,19 +853,25 @@ impl IndexedLoaf {
                 Ok(self.demand()?.artifact.manifest.vocab.clone().map(Arc::new))
             })
             .clone()
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::Vocabulary, error))
     }
 
-    /// Report a failed demand without opening an untouched manifest.
-    pub fn failure(&self) -> Option<&LoafIndexError> {
-        self.entry
-            .get()
-            .and_then(|result| result.as_ref().err())
-            .or_else(|| self.selected_summary.get().and_then(|result| result.as_ref().err()))
-            .or_else(|| self.vocabulary.get().and_then(|result| result.as_ref().err()))
-            .or_else(|| self.surface.get().and_then(|result| result.as_ref().err()))
-            .or_else(|| self.install.get().and_then(|result| result.as_ref().err()))
-            .or_else(|| self.path_install.get().and_then(|result| result.as_ref().err()))
-            .or_else(|| self.scoped_failure.get())
+    /// Bind this provider's observations to the catalog that issued its selection.
+    pub(super) fn with_demands(mut self, demands: &DemandJournal) -> Self {
+        self.demands = Some(demands.clone());
+        self
+    }
+
+    /// Publish once the admitting catalog has attached this entry to its request journal.
+    fn note_demand_refusal(&self, category: DemandKind, error: &LoafIndexError) {
+        if let Some(demands) = &self.demands {
+            demands.provider(&self.key, category, error);
+        }
+    }
+
+    /// Pass a failed demand to its owner in stable provider and category order.
+    fn observe_demand<T>(&self, category: DemandKind, result: Result<T, LoafIndexError>) -> Result<T, LoafIndexError> {
+        result.inspect_err(|error| self.note_demand_refusal(category, error))
     }
 
     /// Resolve namespace ownership from the index's declared binding, before reading manifest contents.

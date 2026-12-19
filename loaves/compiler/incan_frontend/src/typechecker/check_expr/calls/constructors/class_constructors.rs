@@ -287,7 +287,7 @@ impl TypeChecker {
             self.infer_type_param_bindings(&field_ty, &value_ty, &mut type_bindings);
 
             if callable.is_some() && matches!(value_ty, ResolvedType::Function(..)) {
-                self.capturing_callables.checked_storage_inputs.insert(expr.span);
+                self.note_checked_callable_storage(expr.span);
             }
 
             self.check_constructor_field_compatibility(

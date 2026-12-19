@@ -27,10 +27,11 @@ enum StoredBoundary<'a> {
 pub(super) struct StoredCollection {
     span: Span,
     entries: Vec<Span>,
-    supplies: Vec<CollectionSupply>,
+    pub(super) supplies: Vec<CollectionSupply>,
 }
 
-struct CollectionSupply {
+/// One element source checked for a collection's stored-callable boundary.
+pub(super) struct CollectionSupply {
     label: String,
     signature: String,
     carrier: String,
@@ -126,6 +127,10 @@ impl TypeChecker {
             }
             return;
         };
+        self.candidate_map_write(
+            |checker| &mut checker.type_info.calls.stored_callable_places,
+            &collection.span,
+        );
         self.type_info
             .calls
             .stored_callable_places
@@ -426,14 +431,14 @@ impl TypeChecker {
                 format!("Cannot return a callable that borrows '{}'", capture.name),
                 expression.span,
             ));
-            self.capturing_callables.checked_storage_inputs.insert(expression.span);
+            self.note_checked_callable_storage(expression.span);
             return true;
         }
         if matches!(boundary, StoredBoundary::InvocationLoan)
             && receiver != CallableReceiver::Consuming
             && (receiver == CallableReceiver::Shared || self.native_closure_origin(expression).is_some())
         {
-            self.capturing_callables.checked_storage_inputs.insert(expression.span);
+            self.note_checked_callable_storage(expression.span);
             return true;
         }
         self.refuse_unshareable_stored_callable(expression, actual, receiver);
@@ -486,7 +491,7 @@ impl TypeChecker {
                 )),
             );
         }
-        self.capturing_callables.checked_storage_inputs.insert(expression.span);
+        self.note_checked_callable_storage(expression.span);
         true
     }
 
