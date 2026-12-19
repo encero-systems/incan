@@ -23,6 +23,8 @@ pub model PreparedUnitCompletion:
     pub provider_body_count: ProviderBodyCount = ProviderBodyCount()
     # The exact library selected by preparation, independent of the project's editable view.
     pub library_fact: Option[Fact] = None
+    # Absolute authored paths of the selected shared provider.
+    pub shared_provider_paths: Option[set[str]] = None
 
 
 pub model ProviderBodyTotal:

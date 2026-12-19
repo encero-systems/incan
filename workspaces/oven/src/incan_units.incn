@@ -240,6 +240,8 @@ pub model Made:
     pub warnings: str = ""
     # A deferred warning receipt keeps its own producer claim and payload until the request publishes.
     pub prepared_warnings: Option[PreparedWarnings] = None
+    # Authored reach of a successful shared project library.
+    pub shared_provider_paths: Option[set[str]] = None
 
 
 pub def compile_unit(
@@ -280,6 +282,7 @@ pub def make_unit(
         built = obtain_library_unit(ready, toolchain, output)?
         return Ok(Made(
             code=built.code, launch=output, fact=built.library_fact, rejection=built.rejection,
+            shared_provider_paths=built.shared_provider_paths,
         ))
     return obtain_executable(
         ready, toolchain, output, unit_key(ready, toolchain)?, development, for_execution=for_execution,
@@ -308,6 +311,9 @@ pub def prepare_project_library(
             if let Some(fact) = built.fact:
                 loaf.dir = bind_library_fact(bakery()?, fact)?.0
             described.loaves.append(loaf)
+            if let Some(paths) = built.shared_provider_paths:
+                described.shared_provider_paths = Some(paths)
+                described.excluded_sources = [path for path in unit.excluded_sources if path not in paths]
         elif program:
             described.project_library = None
             described.excluded_sources = []

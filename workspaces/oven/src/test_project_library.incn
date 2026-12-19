@@ -183,15 +183,21 @@ pub def test_a_change_inside_a_nested_project_leaves_the_enclosing_observation_u
 
 pub def test_a_test_reuses_its_native_unit_in_a_new_execution_root() -> Result[None, str]:
     """
-    Compile and run one project's test with its shared library. Run it in another execution root using the same
-    Bakery and require zero native compilations and zero linker starts.
+    Compile production code that imports a test-named source through its shared library. Edit an unrelated test and
+    run in another execution root using the same Bakery. Neither the provider nor the runnable needs native work.
     """
     scratch = scratch_directory()?
     root = scratch.path()
     make_directory(root.joinpath("src"))?
     write(root.joinpath("loaf.toml"), "[project]\nname = \"view_fixture\"\nversion = \"0.1.0\"\n")?
     write(root.joinpath("src/lib.incn"), "\"\"\"The fixture Loaf.\"\"\"\n")?
-    write(root.joinpath("src/answer.incn"), "pub def answer() -> int:\n    return 17\n")?
+    write(root.joinpath("src/test_support.incn"), "pub def value() -> int:\n    return 17\n")?
+    unrelated = root.joinpath("src/test_unrelated.incn")
+    write(unrelated, "def test_unused() -> None:\n    assert 8 > 7\n")?
+    write(
+        root.joinpath("src/answer.incn"),
+        "from test_support import value\n\npub def answer() -> int:\n    return value()\n",
+    )?
     write(
         root.joinpath("src/test_view.incn"),
         "from answer import answer\n\ndef test_shared_value() -> None:\n    assert answer() == 17\n",
@@ -199,6 +205,7 @@ pub def test_a_test_reuses_its_native_unit_in_a_new_execution_root() -> Result[N
 
     cold_compilations, _ = run_project_test(root, "first")?
     assert cold_compilations > 0, "the fresh fixture produced no native compilation evidence"
+    write(unrelated, "def test_unused() -> None:\n    assert 10 > 9\n")?
     compilations, links = run_project_test(root, "second")?
     assert (compilations, links) == (0, 0), f"the unchanged test repeated {compilations} compilations and {links} links"
     return Ok(None)

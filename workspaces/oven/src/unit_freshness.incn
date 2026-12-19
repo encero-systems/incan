@@ -231,7 +231,7 @@ pub def unit_key_and_reach(
 ) -> Result[tuple[Key, Option[SourceGraph]], str]:
     """Return the native key and the exact scoped graph used to derive it from the same source ledger."""
     if unit.native_refusal != "":
-        return Ok((local_unit_key(unit, unit.native_refusal)?, None))
+        return Ok((local_unit_key(unit, toolchain, unit.native_refusal)?, None))
     match identified_unit(unit, toolchain, compiler):
         Ok((key, graph)) =>
             if unit.open_native_callables:
@@ -239,17 +239,19 @@ pub def unit_key_and_reach(
             return Ok((key, graph))
         Err(reason) =>
             if "unit identity refused:" in reason:
-                return Ok((local_unit_key(unit, reason)?, None))
+                return Ok((local_unit_key(unit, toolchain, reason)?, None))
             return Err(reason)
 
 
-def local_unit_key(unit: UnitDescription, refusal: str) -> Result[Key, str]:
+def local_unit_key(unit: UnitDescription, toolchain: Toolchain, refusal: str) -> Result[Key, str]:
     """An unbaked library still binds the exact authored sources of its local publication."""
     mut authored: Dict[str, str] = {}
     if unit.kind == "library":
         mut project = source_ledger(unit)
         project.retain_authored_sources = true
-        _ = source_contents(unit, project, None, false)?
+        scope = compiler_fingerprint(toolchain)? + " " + description_digest(unit)?
+        graph = source_graph(unit, toolchain, scope, project)?
+        _ = source_contents(unit, project, graph, false)?
         project.save()?
         authored = project.authored_sources
     return Ok(Key(
@@ -284,7 +286,7 @@ def identified_unit(
     refuse_stale_standard(unit, toolchain)?
     selected_compiler = selected_unit_compiler(unit, toolchain, base_compiler)?
     described = description_digest(unit)?
-    # A program or test unit is keyed by what its collection read and probed, as the compiler reports it.
+    # The compiler reports exactly what source collection read and probed for graph-keyed units.
     collecting = begin()
     graph = source_graph(unit, toolchain, f"{selected_compiler} {described}", project)?
     record_work(Operation.EngineGraphStaging, "unit-source-graph", collecting)
@@ -769,7 +771,7 @@ def source_contents(
             contents.extend(source_inputs(modules, physical, project, code, Some(physical_project))?)
             contents.extend(["absent"] + absent_inputs(collected.absent, physical, physical_project))
         None =>
-            # A project's shared library reads no test module, so editing a test never rebuilds it.
+            # Keep the inventory for units without a complete source graph.
             modules = [path for path in unit_files(unit, project)? if path != unit.source and path not in unit.excluded_sources]
             contents.extend(source_inputs(modules, root, project, code)?)
     for entry in unit.program_entries:

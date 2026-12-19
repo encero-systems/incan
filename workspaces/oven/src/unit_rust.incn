@@ -343,6 +343,17 @@ def compile_keyed_library(
     project_view: bool,
 ) -> Result[PreparedUnitCompletion, str]:
     """Claim the selected identity and publish a single native artifact under that identity."""
+    mut completed = keyed_library_result(library, toolchain, output, key, provider_counts, project_view)?
+    if completed.code == 0 and library.program_checks:
+        completed.shared_provider_paths = Some(set([name for name in key.authored_sources.keys()]))
+    return Ok(completed)
+
+
+def keyed_library_result(
+    library: UnitDescription, toolchain: Toolchain, output: Path, key: Key,
+    provider_counts: Option[bool], project_view: bool,
+) -> Result[PreparedUnitCompletion, str]:
+    """Select and place the unit while its registration holds the pending payloads."""
     directory = output.parent()
     if key.refusal != "":
         return compile_unbaked(library, toolchain, output, key, provider_counts)

@@ -670,7 +670,7 @@ def captured_source_identity(
     for dependency in roots.ordered:
         if let Some(relative) = captured_relative_path(normalized, dependency[1])?:
             if unit.project_library == Some(dependency[0]):
-                if not project_member or not provides_source(relative):
+                if not project_member or not provides_captured_source(unit, normalized, relative):
                     continue
             return Ok(Some((dependency[0], logical_module(relative))))
     if let Some(relative) = relative_to_root(path, unit.project_root):
@@ -678,6 +678,13 @@ def captured_source_identity(
     if let Some(relative) = captured_relative_path(normalized, unit.project_root)?:
         return Ok(Some((source_origin(unit), relative)))
     return Ok(None)
+
+
+def provides_captured_source(unit: UnitDescription, project_path: str, relative: str) -> bool:
+    """Use the selected provider's exact input paths when capture assigns ownership."""
+    if let Some(paths) = unit.shared_provider_paths:
+        return project_path in paths
+    return provides_source(relative)
 
 
 def captured_relative_path(path: str, root: str) -> Result[Option[str], str]:
