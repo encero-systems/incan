@@ -30,10 +30,6 @@ pub model ProgramGraph:
     pub read: list[str]
     pub absent: list[str]
 
-    pub def places(self, path: str) -> bool:
-        """Whether a path was read by the collection or probed by an import."""
-        return path in self.read or path in self.absent
-
 
 pub model ProgramCollection:
     """A release program's source graph or the reason its project must count whole."""
@@ -97,28 +93,30 @@ pub def place_changes(changed: list[str], candidates: list[str], collections: li
     read and path it probed agree with that commit. An edited import changes a file the collection read, and a
     removed source still demanded by an import changes a probed path.
     """
-    outside = [path for path in candidates if outside_graphs(path, collections)]
+    mut observed: set[str] = set()
+    for collection in collections:
+        if let Ok(graph) = collection.graph:
+            for path in graph.read:
+                observed.add(path)
+            for path in graph.absent:
+                observed.add(path)
+    outside = [path for path in candidates if path not in observed and fully_covered(path, collections)]
+    excluded = set(outside)
     return Placement(
-        sources=[path for path in changed if path not in outside],
+        sources=[path for path in changed if path not in excluded],
         outside_graph=outside,
         collections=collections,
     )
 
 
-def outside_graphs(path: str, collections: list[ProgramCollection]) -> bool:
-    """Require a complete graph for every covering program and no read or probe of the path."""
+def fully_covered(path: str, collections: list[ProgramCollection]) -> bool:
+    """Require a complete graph for every covering program and at least one covering program."""
     mut placed = false
     for collection in collections:
-        covers = collection.program.contains(path)
-        match collection.graph:
-            Err(_) =>
-                if covers:
-                    return false
-            Ok(graph) =>
-                if graph.places(path):
-                    return false
-                if covers:
-                    placed = true
+        if collection.program.contains(path):
+            if let Err(_) = collection.graph:
+                return false
+            placed = true
     return placed
 
 
