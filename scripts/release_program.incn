@@ -788,6 +788,13 @@ pub model PreparedInstallation:
     pub inputs: CensusInputs
 
 
+model InstalledArchive:
+    """The installed home and the environment that selects its relocated runtime."""
+
+    home: Path
+    environment: Dict[str, str]
+
+
 def prepare_installation(
     run: ReleaseRun, candidate: Candidate, reuse: str, carried: list[str],
 ) -> Result[PreparedInstallation, str]:
@@ -819,8 +826,9 @@ def prepare_installation(
             {},
         ),
     )?
-    home, installed_environment = install_release_archive(run, candidate, verification)?
-    mut environment = installed_environment
+    mut installed = install_release_archive(run, candidate, verification)?
+    home = installed.home
+    mut environment = installed.environment
     toolchain = verification_toolchain(home)?
     if native_generations(toolchain)? != carried:
         return Err("installed native generations differ from the packed inventory")
@@ -852,16 +860,17 @@ def prepare_installation(
 def install_stage(run: ReleaseRun, candidate: Candidate) -> Result[Path, str]:
     """Install the stage archive and retain its seed identity without opening any qualification gate."""
     phase(run, "stage-install")?
-    home, _ = install_release_archive(run, candidate, run.paths.source)?
-    identity = stage_installation(home, run.options.source_sha)?
-    evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, Some(verification_toolchain(home)?))?
+    installed = install_release_archive(run, candidate, run.paths.source)?
+    identity = stage_installation(installed.home, run.options.source_sha)?
+    toolchain = verification_toolchain(installed.home)?
+    evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, Some(toolchain))?
     complete_receipt(run, None, identity, evidence)?
     return Ok(run.paths.output.joinpath(RELEASE_RECEIPT))
 
 
 def install_release_archive(
     run: ReleaseRun, candidate: Candidate, source: Path,
-) -> Result[tuple[Path, Dict[str, str]], str]:
+) -> Result[InstalledArchive, str]:
     """Install the actual archive beside the supplied source, with the relocated runtime and both shipped tools."""
     rust_started = Instant.now()
     relocation = run.trace.begin("relocated-rust")?
@@ -903,7 +912,7 @@ def install_release_archive(
             return Err(f"{reason}\nCannot clear the retained runtime receipt: {cleanup}")
         return Err(reason)
     cleared?
-    return Ok((home, environment))
+    return Ok(InstalledArchive(home=home, environment=environment))
 
 
 pub def installed_verification(run: ReleaseRun, installation: PreparedInstallation) -> Result[Path, str]:
