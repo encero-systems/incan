@@ -126,9 +126,10 @@ def inventory(scripts: Path) -> Result[ScriptInventory, str]:
     """Check that the inventory covers exactly the test files present, with no duplicates or empty prerequisites."""
     manifest = scripts.joinpath(INVENTORY)
     declared = inventory_requirements(manifest)?
-    sources = listed_tests(scripts)?
-    present = [source.name() for source in sources if source.is_file()]
-    missing = [source for source in present if source not in declared]
+    files = [source for source in listed_tests(scripts)? if source.is_file()]
+    names = [source.name() for source in files]
+    present = set(names)
+    missing = [name for name in names if name not in declared]
     stale = sorted([source for source in declared.keys() if source not in present])
     mut errors: list[str] = []
     if len(missing) > 0:
@@ -139,7 +140,6 @@ def inventory(scripts: Path) -> Result[ScriptInventory, str]:
         return Err(f"{manifest.0}: {"; ".join(errors)}")
     if len(present) == 0:
         return Err(f"{manifest.0}: no release-script test files")
-    files = [source for source in sources if source.name() in present]
     return Ok(ScriptInventory(sources=files, requirements=declared))
 
 
