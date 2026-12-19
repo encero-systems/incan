@@ -43,7 +43,7 @@ pub fn encode_namespace_plan_roster(
     if source.is_empty() {
         return Err("planning scope directory differs from its checked module".into());
     }
-    // The planning roster retains embedded executables inline. Its directory addresses the visible owners only.
+    // Transfer needs the graph digests for visible owners and computed statics. Keep the scope bytes in the graph.
     let slots = scopes
         .slots
         .get(..owner_count)
@@ -54,6 +54,22 @@ pub fn encode_namespace_plan_roster(
         .get(..count)
         .ok_or("planning scope slots do not name retained digests")?;
     validate_scope_slots(digests, slots)?;
+    let static_range = super::static_initializer_scope_range(module, scopes.slots.len())?;
+    let mut complete_slots = slots.to_vec();
+    let mut complete_digests = digests.to_vec();
+    let mut static_slots = BTreeMap::new();
+    for &slot in &scopes.slots[static_range] {
+        let compact_slot = if slot < count {
+            slot
+        } else {
+            *static_slots.entry(slot).or_insert_with(|| {
+                let position = complete_digests.len();
+                complete_digests.push(scopes.digests[slot].clone());
+                position
+            })
+        };
+        complete_slots.push(compact_slot);
+    }
     let defaults = encode_defaults(module)?;
     let bodies: Vec<_> = module.bodies.iter_mut().map(take_body_execution).collect();
     let statics: Vec<_> = computed_static_bodies(module).map(take_body_execution).collect();
@@ -67,7 +83,7 @@ pub fn encode_namespace_plan_roster(
         .zip(projected_scopes)
         .map(|(scope, projection)| std::mem::replace(scope, projection))
         .collect();
-    let encoded = encode_roster(source, module, digests, slots, defaults);
+    let encoded = encode_roster(source, module, &complete_digests, &complete_slots, defaults);
     for (default, statements) in ordinary_defaults_mut(module).zip(default_statements) {
         default.stmts = statements;
     }
@@ -658,7 +674,13 @@ fn restore_roster(
     } else {
         0
     };
-    if executable_owner_scopes(&mut module).count() != slots.len() + inline_originals
+    let owner_count = executable_owner_scopes(&mut module)
+        .count()
+        .checked_sub(inline_originals)
+        .ok_or_else(|| NamespacePlanningError::Projection("invalid planning scope owners".into()))?;
+    let complete_count = owner_count + computed_static_bodies(&mut module).count();
+    let valid_count = slots.len() == owner_count || (version == TYPED_ROSTER_VERSION && slots.len() == complete_count);
+    if !valid_count
         || executable_owner_scopes(&mut module)
             .take(separate_scopes)
             .any(|scope| !scope.is_empty())
@@ -682,7 +704,7 @@ fn restore_roster(
         opened[slot] = Some(Arc::clone(&bindings));
         Ok::<_, NamespacePlanningError>(bindings)
     };
-    let (body_slots, layout_slots) = slots.split_at(module.bodies.len());
+    let (body_slots, layout_slots) = slots[..owner_count].split_at(module.bodies.len());
     for (body, &slot) in module.bodies.iter_mut().zip(body_slots) {
         let reason = match demand {
             NamespaceDeclarationUse::ReceiverInheritance => Some("receiver inheritance"),

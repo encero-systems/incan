@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use incan_frontend::typechecker::executable_frames::GraphExecutableBodyRows;
+use incan_frontend::typechecker::executable_frames::{GraphExecutableBodyRows, static_initializer_scope_range};
 use incan_lowering::{BodyExecution, NamespaceBodyDemand};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, StaticInitializer};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
@@ -19,6 +19,7 @@ use super::namespace_pages::EXECUTABLE_NAMESPACE;
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct BodySlot {
     position: usize,
+    static_scope: Option<usize>,
     canonical: Option<CanonicalSymbolId>,
     witness: Option<usize>,
     #[serde(skip)]
@@ -68,16 +69,18 @@ impl NamespaceExecutableFrames {
     ) -> Result<Self, String> {
         let mut owners = BTreeMap::<_, Vec<BodySlot>>::new();
         for (position, body) in roster.bodies.iter().enumerate() {
-            add_slot(&mut owners, body, position);
+            add_slot(&mut owners, body, position, None);
         }
         let mut specialized: BTreeMap<CheckedBodyRole, BTreeMap<CompilerNodeId, Vec<BodySlot>>> = BTreeMap::new();
+        let mut static_scopes = static_initializer_scope_range(roster, scope_count)?;
         for (position, storage) in roster.static_declarations.iter().enumerate() {
             if let StaticInitializer::Computed(initializer) = &storage.initial {
                 let owners = specialized.entry(CheckedBodyRole::StaticInitializer).or_default();
                 if owners.contains_key(&initializer.direct_call_id) {
                     return Err("graph namespace repeats a selected static initializer".into());
                 }
-                add_slot(owners, initializer, position);
+                let scope = static_scopes.next().ok_or("missing selected initializer scope")?;
+                add_slot(owners, initializer, position, Some(scope));
             }
         }
         for (position, binding) in roster.decorated_bindings.iter().enumerate() {
@@ -85,12 +88,14 @@ impl NamespaceExecutableFrames {
                 specialized.entry(CheckedBodyRole::OriginalCallable).or_default(),
                 &binding.original_body,
                 position,
+                None,
             );
             if let Some(initializer) = &binding.initializer {
                 add_slot(
                     specialized.entry(CheckedBodyRole::DecoratorInitializer).or_default(),
                     initializer,
                     position,
+                    None,
                 );
             }
         }
@@ -180,7 +185,7 @@ impl NamespaceExecutableFrames {
     /// Read one exact source frame, keeping only templates that can have multiple independent instance consumers.
     pub(super) fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Cow<'_, BodyExecution>, String> {
         let slot = self.slot(frame, demand.role())?;
-        let read = || self.read_body(slot.position, frame, demand);
+        let read = || self.read_body(slot, frame, demand);
         if demand.shares_template(frame) {
             slot.template
                 .get_or_init(read)
@@ -193,7 +198,7 @@ impl NamespaceExecutableFrames {
     }
 
     /// Admit the namespace directory once and resolve only the demanded row and its selected declaration scope.
-    fn read_body(&self, position: usize, frame: &Body, demand: NamespaceBodyDemand) -> Result<BodyExecution, String> {
+    fn read_body(&self, slot: &BodySlot, frame: &Body, demand: NamespaceBodyDemand) -> Result<BodyExecution, String> {
         let reason = demand.reason();
         let source = &self.reference.key.identity;
         let _demand = tracing::trace_span!(
@@ -207,13 +212,18 @@ impl NamespaceExecutableFrames {
             module = source.as_str(), owner = frame.direct_call_id.path(),
         )
         .entered();
+        let position = slot.position;
+        let resolve = |digest: &str| self.scopes.resolve(source, digest, reason).map_err(String::from);
         match demand {
-            NamespaceBodyDemand::StaticInitializer => rows.static_initializer(position, frame),
+            NamespaceBodyDemand::StaticInitializer => rows.static_initializer(
+                position,
+                frame,
+                slot.static_scope.ok_or("missing selected initializer scope")?,
+                resolve,
+            ),
             NamespaceBodyDemand::DecoratorOriginal => rows.decorator_original(position, frame),
             NamespaceBodyDemand::DecoratorInitializer => rows.decorator_initializer(position, frame),
-            _ => rows.body(position, frame, |digest| {
-                self.scopes.resolve(source, digest, reason).map_err(String::from)
-            }),
+            _ => rows.body(position, frame, resolve),
         }
         .map(BodyExecution::from)
     }
@@ -265,9 +275,15 @@ fn admit_witnesses(
 }
 
 /// Retain a selected owner and its checked address without opening the executable row.
-fn add_slot(owners: &mut BTreeMap<CompilerNodeId, Vec<BodySlot>>, body: &Body, position: usize) {
+fn add_slot(
+    owners: &mut BTreeMap<CompilerNodeId, Vec<BodySlot>>,
+    body: &Body,
+    position: usize,
+    static_scope: Option<usize>,
+) {
     owners.entry(body.direct_call_id.clone()).or_default().push(BodySlot {
         position,
+        static_scope,
         canonical: body.canonical.clone(),
         witness: None,
         template: OnceLock::new(),
@@ -290,6 +306,7 @@ mod tests {
                 owner.clone(),
                 vec![BodySlot {
                     position: 0,
+                    static_scope: None,
                     canonical: None,
                     witness: None,
                     template: Default::default(),

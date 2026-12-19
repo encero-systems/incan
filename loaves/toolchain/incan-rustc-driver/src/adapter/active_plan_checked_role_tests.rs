@@ -79,13 +79,25 @@ fn graph_fixture_body_view(
 #[test]
 fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<dyn std::error::Error>> {
     use incan_frontend::typechecker::executable_frames::{
-        GraphExecutableBodyRows, encode_namespace_plan_roster, open_namespace_plan_roster,
+        GraphExecutableBodyRows, NamespacePlanRoster, encode_namespace_plan_roster, open_graph_executable_scope,
+        open_namespace_plan_roster, static_initializer_scope_range,
     };
-    use incan_semantics_core::body_ir::StaticInitializer;
+    use incan_semantics_core::body_ir::{IdentityScope, StaticInitializer};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     let source = "class Counter:\n    pub value: int\n\nstatic FIRST: Counter = Counter(value=2)\n\nstatic SECOND: Counter = Counter(value=3)\n\ndef total() -> int:\n    return FIRST.value + SECOND.value\n";
     let file = "lease.incn";
     let mut module = check_fixture(source)?;
+    let StaticInitializer::Computed(second) = &mut module.static_declarations[1].initial else {
+        return Err("missing second static initializer".into());
+    };
+    let counter = second
+        .named_type_identities
+        .get("Counter")
+        .ok_or("missing checked Counter binding")?;
+    let distinct = BTreeMap::from([("SecondInitializerCounter".to_owned(), counter.clone())]);
+    second.named_type_identities = IdentityScope::with_native(&second.named_type_identities, Arc::new(distinct));
     let (body_view, scopes) = graph_fixture_body_view(file, &mut module)?;
     let facts = namespace_nominal_frames(&module);
     let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
@@ -112,6 +124,26 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
         scopes.slots.len(),
     )?;
     assert_eq!(declarations.static_declarations.len(), 2);
+    let static_scopes = static_initializer_scope_range(&declarations, scopes.slots.len())?;
+    let transport = internal_models::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        module: file.into(),
+        interface: vec![1],
+        body_ir: planning,
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+        stored_callable_evidence: Vec::new(),
+    })
+    .map_err(|why| format!("{why:?}"))?;
+    let companion = internal_models::decode_owned_namespace_view(&transport).map_err(|why| format!("{why:?}"))?;
+    let roster = NamespacePlanRoster::open(companion.body_ir, file)?;
+    let transported: std::collections::BTreeSet<_> = roster.scope_digests()?.collect();
+    let [first_scope, second_scope] = &scopes.slots[static_scopes.clone()] else {
+        return Err("missing the two graph static positions".into());
+    };
+    assert_ne!(first_scope, second_scope);
     for position in [1, 0] {
         let StaticInitializer::Computed(declaration) = &declarations.static_declarations[position].initial else {
             return Err("missing computed initializer declaration".into());
@@ -121,7 +153,18 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
         };
         assert!(declaration.block.stmts.is_empty() && declaration.scopes.is_empty());
         assert!(!executable.block.stmts.is_empty());
-        assert_eq!(rows.static_initializer(position, declaration)?, **executable);
+        let mut demands = 0;
+        let restored = rows.static_initializer(position, declaration, static_scopes.start + position, |digest| {
+            demands += 1;
+            assert!(transported.iter().any(|selected| selected.as_str() == digest));
+            let bytes = scopes
+                .values
+                .get(digest)
+                .ok_or("static scope digest is outside the graph")?;
+            open_graph_executable_scope(bytes, file, digest).map_err(String::from)
+        })?;
+        assert_eq!(demands, 1);
+        assert_eq!(restored, **executable);
         assert_eq!(
             incan_lowering::NamespaceExecutableSource::demand(
                 &*spool,
@@ -130,7 +173,12 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
             )?,
             **executable
         );
-        assert!(rows.static_initializer(1 - position, declaration).is_err());
+        assert!(matches!(
+            rows.static_initializer(1 - position, declaration, static_scopes.start + position, |_| {
+                Err("wrong initializer requested a scope".into())
+            }),
+            Err(reason) if reason.contains("omits its selected frame")
+        ));
     }
     Ok(())
 }

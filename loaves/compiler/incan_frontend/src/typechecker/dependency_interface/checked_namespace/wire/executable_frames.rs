@@ -497,6 +497,33 @@ pub fn restore_graph_executable_namespace<E: From<CheckedNamespaceError>>(
     Ok(module)
 }
 
+/// Select the computed static range in the existing graph order. Decorator initializers
+/// follow this range, while ordinary scopes and model defaults precede it.
+pub fn static_initializer_scope_range(
+    module: &BodyIrModule,
+    scope_count: usize,
+) -> Result<std::ops::Range<usize>, String> {
+    use incan_semantics_core::body_ir::StaticInitializer;
+    let computed_statics = module
+        .static_declarations
+        .iter()
+        .filter(|declaration| matches!(declaration.initial, StaticInitializer::Computed(_)))
+        .count();
+    let decorator_initializers = module
+        .decorated_bindings
+        .iter()
+        .filter(|binding| binding.initializer.is_some())
+        .count();
+    let end = scope_count
+        .checked_sub(decorator_initializers)
+        .ok_or("missing decorator scope owners")?;
+    let start = end
+        .checked_sub(computed_statics)
+        .filter(|start| *start >= module.bodies.len())
+        .ok_or("missing static initializer scope owners")?;
+    Ok(start..end)
+}
+
 /// One selected namespace's original body rows and their exact nominal scopes.
 pub struct GraphExecutableBodyRows {
     rows: internal_models_native::namespace_rows::ExecutableBodyRows,
@@ -538,20 +565,24 @@ impl GraphExecutableBodyRows {
         resolve: impl FnOnce(&str) -> Result<SharedIdentities, String>,
     ) -> Result<Body, String> {
         let body = Body::restore(to_cell(self.rows.body(position)?)?)?;
-        Self::restore_body_scope(body, frame, || {
-            self.scopes[self.slots[position]].as_deref().map(resolve).transpose()
-        })
+        self.restore_selected_scope(body, frame, position, resolve)
     }
 
     /// Restore the selected static's computed body with its admitted nominal scope.
-    pub fn static_initializer(&self, position: usize, frame: &Body) -> Result<Body, String> {
+    pub fn static_initializer(
+        &self,
+        position: usize,
+        frame: &Body,
+        scope_position: usize,
+        resolve: impl FnOnce(&str) -> Result<SharedIdentities, String>,
+    ) -> Result<Body, String> {
         use incan_semantics_core::body_ir::StaticInitializer;
 
         let row = self.rows.static_initializer(position)?;
         let StaticInitializer::Computed(body) = StaticInitializer::restore(to_cell(row)?)? else {
             return Err("selected namespace storage has no computed initializer".into());
         };
-        Self::restore_embedded_scope(*body, frame)
+        self.restore_selected_scope(*body, frame, scope_position, resolve)
     }
 
     /// Restore the exact decorated original and its scope through the selected declaration.
@@ -566,6 +597,23 @@ impl GraphExecutableBodyRows {
         let body = Option::<Box<Body>>::restore(to_cell(row)?)?
             .ok_or("selected checked decorator has no per-instance initializer")?;
         Self::restore_embedded_scope(*body, frame)
+    }
+
+    /// Attach the exact owner-positioned scope, admitting the executable owner before reading any scope.
+    fn restore_selected_scope(
+        &self,
+        body: Body,
+        frame: &Body,
+        position: usize,
+        resolve: impl FnOnce(&str) -> Result<SharedIdentities, String>,
+    ) -> Result<Body, String> {
+        Self::restore_body_scope(body, frame, || {
+            let slot = *self
+                .slots
+                .get(position)
+                .ok_or("executable namespace omits its selected scope owner")?;
+            self.scopes[slot].as_deref().map(resolve).transpose()
+        })
     }
 
     /// The admitted planning roster retains the full nominal map on embedded frames.
@@ -865,8 +913,19 @@ fn verify_indexed_embedded_scopes(
     assert!(!expected.block.stmts.is_empty());
     assert!(expected.named_type_identities.contains_key("Order"));
     assert_eq!(frame.named_type_identities, expected.named_type_identities);
-    let restored = rows.static_initializer(1, frame)?;
-    assert!(rows.static_initializer(0, frame).is_err());
+    let mut scope_positions = static_initializer_scope_range(native, scope_owners)?;
+    let position = scope_positions.next().ok_or("missing selected static scope position")?;
+    let expected_scope = &expected.named_type_identities;
+    let mut demand_count = 0;
+    let restored = rows.static_initializer(1, frame, position, |_| {
+        demand_count += 1;
+        Ok(Arc::clone(expected_scope))
+    })?;
+    assert_eq!(demand_count, 1);
+    assert!(
+        rows.static_initializer(0, frame, position, |_| panic!("scope read for the wrong static"))
+            .is_err()
+    );
 
     let [binding] = native.decorated_bindings.as_slice() else {
         return Err("missing the planned decorator binding".into());
