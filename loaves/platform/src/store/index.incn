@@ -213,8 +213,10 @@ class CheckedPages:
             return Some(entry.layout)
         return None
 
-    pub def keep(mut self, binding: str, page: Layout, usage: PageCacheUsage) -> Result[None, IndexError]:
-        """Retire the minimum oldest prefix that makes this admitted page fit."""
+    pub def keep(mut self, binding: str, page: Layout, usage: PageCacheUsage) -> Result[Layout, IndexError]:
+        """Admit this binding or reuse the page another reader kept while checking ran outside the cache lock."""
+        if let Some(resident) = self.checked(binding):
+            return Ok(resident)
         while usage.bytes() > CHECKED_PAGE_BYTES - self.usage.bytes():
             if let Some((_, oldest)) = self.recency.pop_first():
                 if let Some(retired) = HashMap.remove(self.pages, oldest):
@@ -227,7 +229,7 @@ class CheckedPages:
         self.usage.span_bytes += usage.span_bytes
         self.usage.metadata_bytes += usage.metadata_bytes
         self.keep_recent(binding, page, usage)
-        return Ok(None)
+        return Ok(page)
 
     def keep_recent(mut self, binding: str, page: Layout, usage: PageCacheUsage) -> None:
         """Record one ordered position per retained binding."""
@@ -784,8 +786,7 @@ def mapped_page_at(
             decoded = layout(checked_copy(path, view)?, location.pack, count).map_err(
                 (detail) => malformed(path, detail),
             )?
-            CHECKED.keep(binding, decoded, usage)?
-            return Ok(decoded)
+            return CHECKED.keep(binding, decoded, usage)
 
 
 def cursor_page_bytes(length: int, count: int) -> int:

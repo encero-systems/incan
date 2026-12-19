@@ -1,9 +1,13 @@
 """Checked index layouts stay within a byte budget while recent paths remain reusable."""
 
-from loaf.error_text import store_result
+from rust::std::sync import Arc, Barrier
+from rust::std::thread import spawn
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store.disk import root as disk_root
 from loaf.store.files import index_failure
 from loaf.store.index import (
-    CHECKED_PAGE_BYTES, Entry, Location, page_cache_usage, pages_checked, read_page, write_index,
+    CHECKED_PAGE_BYTES, Entry, Location, page_cache_usage, page_directory, pages_checked, read_page, write_index,
 )
 from loaf.store.memory import root
 from loaf.store.path import StorePath
@@ -38,10 +42,45 @@ def wide_key(prefix: str) -> str:
 
 def store_page(store: StorePath, key: str) -> Result[str, str]:
     """Install and admit one valid index page while measuring only index storage."""
+    page = write_page(store, key)?
+    _ = store_result(read_page(store, page).map_err(index_failure))?
+    return Ok(page)
+
+
+pub def test_simultaneous_admission_charges_one_layout_per_binding() -> Result[None, str]:
+    """Two readers can finish checking the same cold extent before either admits it."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    path = scratch.path().0
+    store = disk_root(path)
+    store_io_result(page_directory(store).store_mkdir(true, true))?
+    for index in range(5):
+        let before = page_cache_usage()
+        key = wide_key(f"shared-{index}")
+        page = write_page(store, key)?
+        gate = Arc.new(Barrier.new(2))
+        peer = gate.clone()
+        source = path.clone()
+        reference = page.clone()
+        reader = spawn(() => read_together(source, reference, peer))
+        local = read_together(path, page, gate)
+        reader.join().map_err((_) => "page reader failed to join")??
+        local?
+        let after = page_cache_usage()
+        assert after.mapping_bytes - before.mapping_bytes <= len(key.encode()) + 256, "page charged twice"
+    return Ok(None)
+
+
+def read_together(path: str, page: str, gate: Arc[Barrier]) -> Result[None, str]:
+    """Start independent requests against the same immutable disk binding."""
+    _ = gate.as_ref().wait()
+    _ = store_result(read_page(disk_root(path), page).map_err(index_failure))?
+    return Ok(None)
+
+
+def write_page(store: StorePath, key: str) -> Result[str, str]:
+    """Place one valid page without opening it for a read."""
     segment = "".join(list.repeat("0", 64))
     digest: bytes = list.repeat(0u8, 32)
     location = Location(segment=segment, offset=0, length=1, digest=digest, tombstone=false)
     leaf = Entry(key=key, location=Some(location), child="")
-    page = store_result(write_index(store, store.joinpath("stage"), [leaf]).map_err(index_failure))?
-    _ = store_result(read_page(store, page).map_err(index_failure))?
-    return Ok(page)
+    return store_result(write_index(store, store.joinpath("stage"), [leaf]).map_err(index_failure))
