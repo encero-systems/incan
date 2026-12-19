@@ -454,7 +454,7 @@ impl CheckedNamespaceInterface {
             compiled_libraries: self.compiled_libraries.iter().cloned().collect(),
             public_library_type_identities: Arc::new(self.restore_compiled_types()?),
             symbol_rows: Arc::from(symbol_rows),
-            snapshot: std::sync::OnceLock::new(),
+            state: Default::default(),
         };
         Ok(Arc::new(interface))
     }

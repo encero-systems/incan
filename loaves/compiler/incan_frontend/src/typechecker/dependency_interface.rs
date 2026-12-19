@@ -15,6 +15,9 @@ use super::{
 use super::{CompileError, ResolvedType};
 
 mod checked_namespace;
+mod interface_releases;
+pub use interface_releases::DependencyInterfaceRelease;
+use interface_releases::InterfaceState;
 mod provider_instances;
 mod provider_partitions;
 mod reexports;
@@ -279,15 +282,15 @@ pub struct ModuleDependencyInterface {
     public_library_type_identities: Arc<HashMap<String, PublicLibraryTypeIdentity>>,
     /// Historical provider symbols retained in declaration order for checker-wide semantic scans.
     symbol_rows: Arc<[(Symbol, Option<CanonicalSymbolId>)]>,
-    /// Deterministic semantic receipt for all provider-owned tables.
-    snapshot: std::sync::OnceLock<ModuleDependencyInterfaceSnapshot>,
+    /// Deferred receipt and external registrations for this installed interface.
+    state: InterfaceState,
 }
 
 impl ModuleDependencyInterface {
     /// Render the shadow-comparison receipt only when a caller requests it.
     /// Both fresh and restored providers already have the immutable lookup tables used by ordinary checking.
     pub fn snapshot(&self) -> &ModuleDependencyInterfaceSnapshot {
-        self.snapshot.get_or_init(|| {
+        self.state.snapshot.get_or_init(|| {
             let mut installed = TypeChecker::new();
             installed.install_dependency_interface(self);
             installed.dependency_interface_snapshot_for(
@@ -654,7 +657,7 @@ impl TypeChecker {
             compiled_libraries: Arc::from(compiled_libraries),
             public_library_type_identities: Arc::new(public_library_type_identities),
             symbol_rows: Arc::from(facts.symbol_rows),
-            snapshot: std::sync::OnceLock::new(),
+            state: Default::default(),
         })
     }
 
