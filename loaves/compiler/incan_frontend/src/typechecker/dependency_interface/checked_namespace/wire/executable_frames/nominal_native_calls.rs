@@ -236,7 +236,9 @@ fn validate_native_call(call: NativeCallFacts, version: NominalFrameVersion) -> 
         }
         return Ok(call);
     }
-    if version.has_source_boundaries() && call.uses_source_boundary() {
+    if version.has_source_boundaries()
+        && (call.uses_source_boundary() || version.has_operation_sites() && call.uses_positioned_source_abi())
+    {
         return Ok(call);
     }
     if !(matches!(call.target.origin, incan_semantics_core::SymbolOrigin::RustCrate(_))

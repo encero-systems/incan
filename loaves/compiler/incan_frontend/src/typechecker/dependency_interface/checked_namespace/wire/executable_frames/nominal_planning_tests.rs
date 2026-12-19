@@ -71,9 +71,34 @@ fn nominal_frame_operation_sites_preserve_prefixes_and_require_exact_facts() -> 
             position: 0,
         }],
     };
+    frame.demands.native_calls.push(super::NativeCallFacts {
+        target: frame.canonical.clone(),
+        arguments: Vec::new(),
+        receiver: None,
+        trait_arguments: None,
+        future_site: None,
+        result: Some(0),
+        operands: Vec::new(),
+        defaults: Vec::new(),
+        native_constructor: false,
+        start: 10,
+    });
     frame.demands.operation_sites = Some(CheckedOperationSites {
         sites: prefixes.finish().into(),
-        operations: vec![operation(1), operation(4)],
+        operations: vec![
+            operation(1),
+            operation(4),
+            CheckedOperation {
+                address: OperationAddress {
+                    site: statement,
+                    input: OperationInput::Callee,
+                },
+                facts: vec![OperationFact {
+                    kind: OperationFactKind::NativeCall,
+                    position: 0,
+                }],
+            },
+        ],
     });
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(matches!(
