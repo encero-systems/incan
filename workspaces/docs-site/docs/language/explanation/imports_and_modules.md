@@ -40,7 +40,7 @@ In Rust, you typically need explicit module declarations before importing. In In
 
 In Python, packages are driven by directory structure and `__init__.py`. In Incan, directories are recognized as modules without `__init__.py`; use `mod.incn` when you need a directory entrypoint.
 
-A `rust::` import and a project module import are different kinds of dependency. `rust::serde_json` declares a dependency on a Rust crate, which `incan lock` resolves and records; `from db.schema import Database` names a module of the same package, so it adds no dependency.
+A `rust::` import and a project module import are different kinds of dependency. `rust::serde_json` declares a dependency on a Rust crate, which `oven lock` resolves and records; `from db.schema import Database` names a module of the same package, so it adds no dependency.
 
 In the compiled unit, an import of a project module names the module that source resolution loaded by its path from the crate root, such as `crate::db::schema::Database` for `from db.schema import Database`, whichever module of the project writes the import.
 
