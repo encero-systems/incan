@@ -1226,7 +1226,7 @@ pub model PreparedPayload:
     """An immutable digest with a placement lease spanning preparation through commit or abandonment."""
 
     pub digest: str
-    pub pin: Rc[LockGuard]
+    pub pin: Rc[ReaderLease]
 
 
 pub def quarantine_path(root: Path, object: str) -> Result[Path, StoreError]:

@@ -1,0 +1,86 @@
+"""A payload preparation survives concurrent adoption and leaves reclaimable registrations on interruption."""
+
+from rust::std::env import current_exe
+from rust::std::process import Command, exit
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.primitives.environ import read
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store.collection import collect_records
+from loaf.store.disk import root as disk_root
+from loaf.store.path import StorePath
+from loaf.store.payloads import payload_path, pin_payload, prepare_payloads
+from loaf.store.reader_leases import lock_entry
+
+const CHILD_ROOT: str = "INCAN_TEST_PAYLOAD_PREPARATION_ROOT"
+const UNINSTALLED: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+
+pub def test_payload_preparation_retires_after_concurrent_adoption() -> Result[None, str]:
+    """Collect a shared preparation while both processes hold it, after worker exit, and after the last drop."""
+    child = read(CHILD_ROOT).unwrap_or("")
+    if child != "":
+        return interrupted_writer(disk_root(child))
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(directory.path().joinpath("store").0)
+    digest = stage_with_peer(root)?
+    leases = root.joinpath("payload-leases")
+    entry = lock_entry(leases.joinpath(digest))
+    assert not entry.exists(), "the last live reader left its registration behind"
+    assert not lock_entry(leases.joinpath(UNINSTALLED)).exists(), "an interrupted registration survived collection"
+    assert store_result(collect_records(root, (_key, _value) => Ok([])))?.payloads == 1
+    assert not payload_path(root, digest).exists()
+    assert not entry.exists(), "collection recreated a retired registration"
+    return Ok(None)
+
+
+def stage_with_peer(root: StorePath) -> Result[str, str]:
+    """Retain the same payload from two owners, then collect only the worker's abandoned content."""
+    source = root.joinpath("input")
+    store_io_result(root.store_mkdir(true, true))?
+    store_io_result(source.store_write_bytes(b"shared staged artifact"))?
+    prepared = store_result(prepare_payloads(root, [source, source]))?
+    digest = prepared[0].digest
+    entry = lock_entry(root.joinpath("payload-leases").joinpath(digest))
+    assert prepared[1].digest == digest and entry.is_file()
+
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    mut command = Command.new(executable)
+    command.args(["--exact", "test_payload_preparation_retires_after_concurrent_adoption", "--test-threads=1"])
+    command.env(CHILD_ROOT, root.value)
+    mut writer = command.spawn().map_err((error) => str(error))?
+    waiting = await_file(root.joinpath("ready"))
+    if waiting.is_ok():
+        assert store_result(collect_records(root, (_key, _value) => Ok([])))?.payloads == 0
+    store_io_result(root.joinpath("continue").store_write_bytes(b""))?
+    status = writer.wait().map_err((error) => str(error))?
+    waiting?
+    assert status.code() == Some(86i32), "writer did not exit during preparation"
+    assert payload_path(root, digest).is_file()
+    assert store_result(collect_records(root, (_key, _value) => Ok([])))?.payloads == 1
+    assert entry.is_file(), "the parent still holds its preparation"
+    assert prepared[0].digest == digest
+    return Ok(digest)
+
+
+def interrupted_writer(root: StorePath) -> Result[None, str]:
+    """Hold the parent's payload and an otherwise unowned payload until forced process exit."""
+    orphan = root.joinpath("orphan")
+    store_io_result(orphan.store_write_bytes(b"interrupted preparation"))?
+    prepared = store_result(prepare_payloads(root, [root.joinpath("input"), orphan]))?
+    pending = store_result(pin_payload(root, UNINSTALLED))?
+    store_io_result(root.joinpath("ready").store_write_bytes(b""))?
+    await_file(root.joinpath("continue"))?
+    assert len(prepared) == 2 and pending.digest == UNINSTALLED
+    exit(86)
+
+
+def await_file(path: StorePath) -> Result[None, str]:
+    """Bound the two processes' rendezvous even when one side fails early."""
+    started = Instant.now()
+    while not path.is_file():
+        if started.elapsed() > Duration.from_secs(10):
+            return Err(f"writer rendezvous timed out at {path.name()}")
+        sleep(Duration.from_millis(10))
+    return Ok(None)

@@ -3,11 +3,15 @@
 from rust::std::process import id
 from rust::std::rc import Rc
 from std.primitives.hex import hexlify
+from std.primitives.locking import LockGuard
 from loaf.store import PreparedPayload, sync_durable
 from loaf.store.files import StoreError, ensure_directory, failure, file_digest, io_failure, sync_directory, sync_file
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import view_digest
 from loaf.store.path import StorePath as Path
+from loaf.store.reader_leases import acquire_reader
+
+const REGISTRATION_BATCH: int = 64
 
 
 pub def payload_path(root: Path, digest: str) -> Path:
@@ -22,10 +26,41 @@ pub def pin_payload(root: Path, digest: str) -> Result[PreparedPayload, StoreErr
     for character in digest:
         if character not in "0123456789abcdef":
             return Err(failure(StoreFailure.Format, digest, "payload digest is not canonical hexadecimal"))
-    leases = root.joinpath("payload-leases")
-    ensure_directory(leases)?
-    pin = leases.joinpath(digest).store_lock_shared().map_err((error) => io_failure(leases, error))?
-    return Ok(PreparedPayload(digest=digest, pin=Rc.new(pin)))
+    prepared = register_payloads(root, [digest])?
+    return Ok(prepared[0])
+
+
+pub def payload_lease_directory(root: Path) -> Path:
+    """Name the registry shared by payload preparation and collection."""
+    return root.joinpath("payload-leases")
+
+
+pub def payload_registration_gate(directory: Path) -> Path:
+    """Name the stable gate that protects payload lease creation and retirement."""
+    return directory.joinpath("registration")
+
+
+pub def lock_payload_registrations(directory: Path) -> Result[LockGuard, StoreError]:
+    """Serialize a bounded change to the set of named preparation leases."""
+    gate = payload_registration_gate(directory)
+    return gate.store_lock_exclusive().map_err((error) => io_failure(gate, error))
+
+
+def register_payloads(root: Path, digests: list[str]) -> Result[list[PreparedPayload], StoreError]:
+    """Pin one batch in order while opening at most one lease per distinct digest."""
+    directory = payload_lease_directory(root)
+    ensure_directory(directory)?
+    gate = payload_registration_gate(directory)
+    held = lock_payload_registrations(directory)?
+    mut pins: dict[str, PreparedPayload] = {}
+    mut prepared: list[PreparedPayload] = []
+    for digest in digests:
+        if digest not in pins:
+            path = directory.joinpath(digest)
+            pin = acquire_reader(path, gate).map_err((error) => io_failure(path, error))?
+            pins[digest] = PreparedPayload(digest=digest, pin=Rc.new(pin))
+        prepared.append(pins[digest])
+    return Ok(prepared)
 
 
 pub def put_payload(root: Path, source: Path) -> Result[PreparedPayload, StoreError]:
@@ -65,20 +100,23 @@ def store_payloads(
     mut digests: list[str] = []
     mut prepared: list[PreparedPayload] = []
     mut touched: set[str] = set()
-    for source in sources:
-        digest = hexlify(file_digest(source, "sha256").map_err((error) => io_failure(source, error))?)
+    for start in range(0, len(sources), REGISTRATION_BATCH):
+        chunk = sources[start:min([start + REGISTRATION_BATCH, len(sources)])]
+        names = [hexlify(file_digest(source, "sha256").map_err((error) => io_failure(source, error))?) for source in chunk]
         if pin:
-            prepared.append(pin_payload(root, digest)?)
-        target = payload_path(root, digest)
-        if target.is_file():
-            if not checked_payload(root, digest)?:
-                return Err(failure(StoreFailure.Integrity, target.value, "a stored payload does not match its name"))
+            prepared.extend(register_payloads(root, names)?)
         else:
-            install_payload(source, target)?
-        # An intact existing name may belong to a writer that died before ordering its directory entry.
-        touched.add(target.parent().value)
-        if not pin:
-            digests.append(digest)
+            digests.extend(names)
+        for position in range(len(chunk)):
+            digest = names[position]
+            target = payload_path(root, digest)
+            if target.is_file():
+                if not checked_payload(root, digest)?:
+                    return Err(failure(StoreFailure.Integrity, target.value, "a stored payload does not match its name"))
+            else:
+                install_payload(chunk[position], target)?
+            # An intact existing name may belong to a writer that died before ordering its directory entry.
+            touched.add(target.parent().value)
     for directory in sorted([name for name in touched]):
         sync_directory(root.at(directory))?
     if len(touched) > 0:
