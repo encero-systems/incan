@@ -14,6 +14,7 @@ from pub::incan_platform.store.index import (
     pack_path, page_file, read_page,
 )
 from pub::incan_platform.store.index import write_index, entries as index_entries, pages_written, copied_index_bytes
+from compiler_plan_frames import CHECKED_RANGE_LIST, stage_checked_ranges
 from store_path_conversion import collect_layouts, store_path
 from pub::incan_platform.store.compaction import compact_bounded
 from std.fs import Path
@@ -349,7 +350,7 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
     assert text(lookup(branched, "c")) == "<deleted>"
     match store_result(lookup(store_result(view_snapshot(branched, "empty"))?, "c"))?:
         Lookup.Found(value) => assert value.view.len() == 0
-        _ => return Err("compaction lost an empty value with the same digest as a tombstone")
+        _ => return Err("compaction lost an empty value beside another view's tombstone")
     source = scratch.path().joinpath("artifact")
     io_result(source.write_bytes(b"program"))?
     digest = store_result(put_payload(two, source))?
@@ -362,6 +363,37 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
             assert false, "a damaged payload was accepted as stored"
         Err(error) =>
             assert error.kind == StoreFailure.Integrity, error.message()
+    return verify_checked_range_digest_kinds(scratch.path())
+
+
+def verify_checked_range_digest_kinds(root: Path) -> Result[None, str]:
+    """Stage old and new ranges, preserving the full extent of equal values under different keys."""
+    source = root.joinpath("checked-original.seg")
+    cache = root.joinpath("checked-exchange")
+    io_result(cache.mkdir(false, false))?
+    legacy = b"\x01\x00\x00\x00\x00\x00\x00\x00aold"
+    left = b"\x01\x00\x00\x00\x00\x00\x00\x00bsame"
+    right = b"\x01\x00\x00\x00\x00\x00\x00\x00csame"
+    buffer = BytesIO(b"")
+    for frame in [legacy, left, right]:
+        io_result(buffer.write_bytes(frame))?
+    io_result(source.write_bytes(buffer.getvalue()))?
+    legacy_digest = hexlify(sha256.digest(legacy))
+    value_digest = hexlify(sha256.digest(b"same"))
+    left_name = hexlify(sha256.digest(b"left checked range"))
+    right_name = hexlify(sha256.digest(b"right checked range"))
+    left_offset = len(legacy)
+    right_offset = left_offset + len(left)
+    inventory = (
+        f"{source.0}\t0\t{len(legacy)}\t{legacy_digest}\t{legacy_digest}\tframe\t-\n"
+        + f"{source.0}\t{left_offset}\t{len(left)}\t{value_digest}\t{left_name}\tinline-value\t62\n"
+        + f"{source.0}\t{right_offset}\t{len(right)}\t{value_digest}\t{right_name}\tinline-value\t63\n"
+    )
+    io_result(root.joinpath(CHECKED_RANGE_LIST).write_bytes(inventory.encode("utf-8")))?
+    stage_checked_ranges(root, cache)?
+    assert read_bytes(cache.joinpath(legacy_digest + ".seg"))? == legacy
+    assert read_bytes(cache.joinpath(left_name + ".seg"))? == left
+    assert read_bytes(cache.joinpath(right_name + ".seg"))? == right
     return Ok(None)
 
 

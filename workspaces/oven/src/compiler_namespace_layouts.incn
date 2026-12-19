@@ -108,6 +108,7 @@ def prior_references(
                     offset=location.offset,
                     length=location.length,
                     frame_digest=location.digest,
+                    inline_value=location.inline_value,
                     value_digest=record.value_digest,
                 ),
             )

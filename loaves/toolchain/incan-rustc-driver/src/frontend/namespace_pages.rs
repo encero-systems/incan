@@ -36,7 +36,7 @@ struct ProgramScope {
 /// The graph selected these exact immutable producer bytes. Both values survive a fresh request's staging directory.
 #[derive(Debug, PartialEq, Eq)]
 struct NamespaceDigest {
-    frame: Option<Vec<u8>>,
+    frame: Option<(Vec<u8>, bool)>,
     value: String,
 }
 
@@ -44,7 +44,7 @@ impl NamespaceDigest {
     /// Take the frame and value digests a selected store reference seals.
     fn from_reference(reference: &NamespaceReference) -> Self {
         Self {
-            frame: Some(reference.frame_digest.clone()),
+            frame: Some((reference.frame_digest.clone(), reference.inline_value)),
             value: reference.value_digest.clone(),
         }
     }
@@ -52,7 +52,10 @@ impl NamespaceDigest {
     /// Whether `reference` names the same value and, when a frame sealed this digest, the same frame. A value the
     /// compiler just published has no frame yet, so it matches any frame.
     fn matches(&self, reference: &NamespaceReference) -> bool {
-        self.value == reference.value_digest && self.frame.as_ref().is_none_or(|frame| frame == &reference.frame_digest)
+        self.value == reference.value_digest
+            && self.frame.as_ref().is_none_or(|(digest, inline_value)| {
+                digest == &reference.frame_digest && *inline_value == reference.inline_value
+            })
     }
 }
 
@@ -248,7 +251,7 @@ impl NamespacePages {
         let admitted = self.read_header(source)?;
         if let Some(mut retained) = self.take(source, reference) {
             if retained.selected.digest.frame.is_none() {
-                retained.selected.digest.frame = Some(reference.frame_digest.clone());
+                retained.selected.digest.frame = Some((reference.frame_digest.clone(), reference.inline_value));
             }
             for scope in &mut retained.selected.executable_scopes {
                 self.scope_access
@@ -954,6 +957,7 @@ pub(super) fn frame_reference(
         offset: reference.offset,
         length: reference.length,
         frame_digest: reference.frame_digest.clone(),
+        inline_value: reference.inline_value,
         value_digest: reference.value_digest.clone(),
     }
 }

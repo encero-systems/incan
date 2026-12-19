@@ -18,8 +18,8 @@ use crate::native_plan_report::PlanDigest;
 use crate::native_shared::InstalledNative;
 use crate::rustc_process::{PlanRecordProducts, place_governed_link};
 
-/// Version 5 carries checked Loaf implementation roles with their staged publication ranges.
-pub(crate) const MAGIC: &[u8] = b"incan.positioned-native-handoff/5\n";
+/// Version 6 carries the selected digest kind and exchange address of a staged namespace scope.
+pub(crate) const MAGIC: &[u8] = b"incan.positioned-native-handoff/6\n";
 
 /// The worker's already verified sysroot and fixed exchange for one authenticated request.
 pub(crate) struct CheckedWorker<'a> {

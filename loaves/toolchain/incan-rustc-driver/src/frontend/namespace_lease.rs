@@ -37,8 +37,44 @@ pub(super) struct NamespaceLeases {
 #[derive(Serialize, Deserialize)]
 struct StagedScope {
     origin: String,
+    segment: String,
     frame_digest: [u8; 32],
     length: i64,
+    inline_value: bool,
+}
+
+impl StagedScope {
+    /// Retain the exchange file and the digest kind selected for its full inline extent.
+    fn select(reference: internal_models::NamespaceReference) -> Result<((String, String), Self), String> {
+        let frame_digest = reference
+            .frame_digest
+            .try_into()
+            .map_err(|_| "checked executable scope has no complete frame digest")?;
+        Ok((
+            (reference.key.identity, reference.value_digest),
+            Self {
+                origin: reference.key.origin,
+                segment: reference.segment,
+                frame_digest,
+                length: reference.length,
+                inline_value: reference.inline_value,
+            },
+        ))
+    }
+
+    /// Reopen the exchanged file at offset zero with its original digest rule.
+    fn reference(self, address: &(String, String)) -> Result<internal_models::NamespaceReference, String> {
+        let key = internal_models::executable_scope_key(&self.origin, &address.0, &address.1)?;
+        Ok(internal_models::NamespaceReference {
+            key,
+            segment: self.segment,
+            offset: 0,
+            length: self.length,
+            frame_digest: self.frame_digest.to_vec(),
+            value_digest: address.1.clone(),
+            inline_value: self.inline_value,
+        })
+    }
 }
 
 impl NamespaceLeases {
@@ -123,16 +159,8 @@ impl NamespaceLeases {
                         .as_deref()
                         .ok_or("checked namespace frame has no Bakery locator")?;
                     for reference in lease.stage(bakery, ranges)? {
-                        let address = (reference.key.identity, reference.value_digest);
-                        let frame_digest = reference
-                            .frame_digest
-                            .try_into()
-                            .map_err(|_| "checked executable scope has no complete frame digest")?;
-                        self.scopes.entry(address).or_insert(StagedScope {
-                            origin: reference.key.origin,
-                            frame_digest,
-                            length: reference.length,
-                        });
+                        let (address, scope) = StagedScope::select(reference)?;
+                        self.scopes.entry(address).or_insert(scope);
                     }
                 }
             }
@@ -153,15 +181,7 @@ impl NamespaceLeases {
             let scopes = std::mem::take(&mut self.scopes)
                 .into_iter()
                 .map(|(address, scope)| {
-                    let key = internal_models::executable_scope_key(&scope.origin, &address.0, &address.1)?;
-                    let reference = internal_models::NamespaceReference {
-                        key,
-                        segment: hex::encode(scope.frame_digest),
-                        offset: 0,
-                        length: scope.length,
-                        frame_digest: scope.frame_digest.to_vec(),
-                        value_digest: address.1.clone(),
-                    };
+                    let reference = scope.reference(&address)?;
                     Ok((address, reference))
                 })
                 .collect::<Result<_, String>>()?;
@@ -405,4 +425,137 @@ fn only_address(encoded: &[u8]) -> Result<NamespaceReference, String> {
     let [address] =
         <[NamespaceReference; 1]>::try_from(rows).map_err(|_| "namespace lease requires one pinned address")?;
     Ok(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CheckedRanges, NamespaceReference, StagedScope, encode_namespace_references};
+    use crate::frontend::namespace_pages::frame_reference;
+    use incan_worker_host_native::{namespace_frame_reader, read_namespace_frame};
+    use internal_models_bindings::Value;
+    use internal_models_native::{
+        KEY_TYPE, ModelField, encode_graph_row, integer, key_value, model_description, required_value,
+    };
+    use sha2::{Digest, Sha256};
+
+    /// Write the released six-field page without going through the current writer.
+    fn legacy_page(reference: &NamespaceReference) -> Result<Vec<u8>, String> {
+        let row = b"nsrefs\x00";
+        let storage = format!("list<tuple<{KEY_TYPE},string,i64,i64,binary,string>>");
+        let description = model_description(
+            row,
+            "incan.compiler.namespace-references/1",
+            &[ModelField::new(b"frames", "frames", &storage)],
+        );
+        let frame = Value::Tuple(vec![
+            key_value(&reference.key),
+            Value::Text(reference.segment.clone()),
+            integer(reference.offset),
+            integer(reference.length),
+            Value::Binary(reference.frame_digest.clone()),
+            Value::Text(reference.value_digest.clone()),
+        ]);
+        encode_graph_row(
+            row,
+            &description,
+            vec![required_value(b"frames", Value::List(vec![frame]))],
+        )
+    }
+
+    /// The ordinary adapter and the serialized governed lease must authenticate the same digest extent for each wire
+    /// version.
+    #[test]
+    fn namespace_digest_kind_survives_the_governed_range() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let root_name = root.path().to_str().ok_or("test range root is not UTF-8")?;
+        let segments = root.path().join("segments");
+        std::fs::create_dir(&segments)?;
+        let payload = b"selected namespace bytes";
+        let value_digest = hex::encode(Sha256::digest(payload));
+        for inline_value in [false, true] {
+            let module = if inline_value {
+                "src/value.incn"
+            } else {
+                "src/frame.incn"
+            };
+            let key = internal_models_native::namespace_key("project", module);
+            let reference = NamespaceReference {
+                key,
+                segment: "ab".repeat(32),
+                offset: 0,
+                length: 4096,
+                frame_digest: Sha256::digest(payload).to_vec(),
+                value_digest: value_digest.clone(),
+                inline_value,
+            };
+            let wire = if inline_value {
+                encode_namespace_references(std::slice::from_ref(&reference))?
+            } else {
+                legacy_page(&reference)?
+            };
+            let mut offered = internal_models::decode_namespace_references(&wire)?;
+            let mut offered = offered.pop().ok_or("missing selected fixture frame")?;
+            assert_eq!(frame_reference(&offered).inline_value, inline_value);
+
+            // A selected scope uses the same range carrier and a key that includes the owning source.
+            offered.key =
+                internal_models::executable_scope_key(&reference.key.origin, &reference.key.identity, &value_digest)?;
+            let encoded_key = internal_models::encode_record_key(&offered.key)?;
+            let mut frame = u64::try_from(encoded_key.len())?.to_le_bytes().to_vec();
+            frame.extend_from_slice(encoded_key.as_bytes());
+            frame.extend_from_slice(payload);
+            offered.length = i64::try_from(frame.len())?;
+            if !inline_value {
+                offered.frame_digest = Sha256::digest(&frame).to_vec();
+            }
+            let mut ranges = CheckedRanges::default();
+            if inline_value {
+                let mut other = offered.clone();
+                other.key = internal_models::executable_scope_key(
+                    &reference.key.origin,
+                    &"src/other.incn".to_owned(),
+                    &value_digest,
+                )?;
+                let other = CheckedRanges::default().namespace(root.path(), other)?;
+                let same = CheckedRanges::default().namespace(root.path(), offered.clone())?;
+                assert_ne!(
+                    same.segment, other.segment,
+                    "equal values still have different frame keys"
+                );
+            }
+            let relocated = ranges.namespace(root.path(), offered)?;
+            let range_dir = root.path().join(if inline_value { "value" } else { "frame" });
+            std::fs::create_dir(&range_dir)?;
+            ranges.write(&range_dir)?;
+            let inventory = std::fs::read_to_string(range_dir.join("checked-ranges.list"))?;
+            let fields: Vec<_> = inventory.trim_end().split('\t').collect();
+            assert_eq!(fields[3], hex::encode(&relocated.frame_digest));
+            assert_eq!(fields[4], relocated.segment);
+            assert_eq!(fields[5], if inline_value { "inline-value" } else { "frame" });
+            if inline_value {
+                assert_ne!(
+                    fields[3], fields[4],
+                    "a value digest alone cannot name a complete keyed frame"
+                );
+                assert_eq!(fields[6], hex::encode(encoded_key));
+            }
+            std::fs::write(segments.join(format!("{}.seg", relocated.segment)), frame)?;
+            let (address, scope) = StagedScope::select(relocated)?;
+            let serialized = postcard::to_allocvec(&scope)?;
+            let reopened: StagedScope = postcard::from_bytes(&serialized)?;
+            let reopened = frame_reference(&reopened.reference(&address)?);
+            assert_eq!(reopened.inline_value, inline_value);
+            let view = read_namespace_frame(&mut namespace_frame_reader(root_name), &reopened)?;
+            assert_eq!(view.0.as_bytes(), payload);
+            if inline_value {
+                let lost_kind = NamespaceReference {
+                    inline_value: false,
+                    ..reopened
+                };
+                let refusal = read_namespace_frame(&mut namespace_frame_reader(root_name), &lost_kind).err();
+                assert!(refusal.is_some_and(|reason| reason.contains("frame does not match its digest")));
+            }
+        }
+        Ok(())
+    }
 }

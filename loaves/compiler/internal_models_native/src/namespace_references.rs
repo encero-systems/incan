@@ -8,7 +8,7 @@ use crate::graph_crumb_fields::{
 use crate::record_lengths::record_length;
 use crate::record_scope::{MAX_CHECKER_ROW_BYTES, RecordKey};
 use crate::store_record_source::encode_record_key;
-use internal_models_bindings::{Description, Value};
+use internal_models_bindings::{Description, Value, ValueField, single_row_reference_prefix};
 use std::collections::HashSet;
 
 const NAMESPACE_REFERENCE_PAGE: &str = "namespace-references.crumb";
@@ -17,7 +17,10 @@ const NAMESPACE_HEADER_REFERENCE_PAGE: &str = "namespace-header-references.crumb
 pub const NAMESPACE_IDENTITY_PROFILE: &str = "incan.editable-namespace-crumb/10";
 /// Record family for the namespace interface used by checking and lowering.
 pub const NAMESPACE_INTERFACE_FAMILY: &str = "namespace-checked-interface";
-const ROW: &[u8] = b"nsrefs\x00";
+const LEGACY_ROW: &[u8] = b"nsrefs\x00";
+const ROW: &[u8] = b"nsref2\x00";
+const FRAMES: &[u8; 6] = b"frames";
+const INLINE_VALUES: &[u8; 6] = b"inline";
 
 /// An evaluated namespace in an immutable segment under the request's bakery anchor.
 #[derive(Clone, PartialEq, Eq)]
@@ -28,6 +31,8 @@ pub struct NamespaceReference {
     pub length: i64,
     pub frame_digest: Vec<u8>,
     pub value_digest: String,
+    /// Whether the store digest covers just the value within the full inline extent.
+    pub inline_value: bool,
 }
 crate::incan_debug::incan_debug!(NamespaceReference {
     key,
@@ -35,7 +40,8 @@ crate::incan_debug::incan_debug!(NamespaceReference {
     offset,
     length,
     frame_digest,
-    value_digest
+    value_digest,
+    inline_value
 });
 
 /// Name the one frame inventory in the compiler request directory.
@@ -116,14 +122,16 @@ pub fn namespace_key(origin: &str, module: &str) -> RecordKey {
     }
 }
 
-/// One bounded inventory of frame addresses, with both the store and evaluation digests.
-fn description() -> Description {
+/// The released page stores the same frame coordinates. Only the marked page also carries a digest-kind column.
+fn description(legacy: bool) -> Description {
     let storage = format!("list<tuple<{KEY_TYPE},string,i64,i64,binary,string>>");
-    model_description(
-        ROW,
-        "incan.compiler.namespace-references/1",
-        &[ModelField::new(b"frames", "frames", &storage)],
-    )
+    let mut fields = vec![ModelField::new(FRAMES, "frames", &storage)];
+    if legacy {
+        model_description(LEGACY_ROW, "incan.compiler.namespace-references/1", &fields)
+    } else {
+        fields.push(ModelField::new(INLINE_VALUES, "inline_values", "list<boolean>"));
+        model_description(ROW, "incan.compiler.namespace-references/2", &fields)
+    }
 }
 
 /// Admit only a canonical namespace record key and a bounded frame in a content-named segment.
@@ -153,6 +161,7 @@ fn validate(reference: &NamespaceReference) -> Result<(), String> {
 /// Stage one compact Crumb page. Frame payloads remain leased in their bakery segments.
 pub fn encode_namespace_references(references: &[NamespaceReference]) -> Result<Vec<u8>, String> {
     let mut rows = Vec::with_capacity(references.len());
+    let mut kinds = Vec::with_capacity(references.len());
     for reference in references {
         validate(reference)?;
         rows.push(Value::Tuple(vec![
@@ -163,28 +172,48 @@ pub fn encode_namespace_references(references: &[NamespaceReference]) -> Result<
             Value::Binary(reference.frame_digest.clone()),
             Value::Text(reference.value_digest.clone()),
         ]));
+        kinds.push(Value::Boolean(reference.inline_value));
     }
-    encode_graph_row(ROW, &description(), vec![required_value(b"frames", Value::List(rows))])
+    encode_graph_row(
+        ROW,
+        &description(false),
+        vec![
+            required_value(FRAMES, Value::List(rows)),
+            required_value(INLINE_VALUES, Value::List(kinds)),
+        ],
+    )
 }
 
 /// Recover unique module addresses before any requested frame can be read.
 pub fn decode_namespace_references(encoded: &[u8]) -> Result<Vec<NamespaceReference>, String> {
-    let row = decode_graph_row(encoded, ROW, &description(), 1)?;
+    let prefix = &encoded[..encoded.len().min(32)];
+    let legacy = single_row_reference_prefix(&prefix.to_vec(), &LEGACY_ROW.to_vec());
+    let selector = if legacy { LEGACY_ROW } else { ROW };
+    let row = decode_graph_row(encoded, selector, &description(legacy), if legacy { 1 } else { 2 })?;
+    let frames = items(reference_field(&row, FRAMES)?)?;
+    let kinds = if legacy {
+        None
+    } else {
+        let kinds = items(reference_field(&row, INLINE_VALUES)?)?;
+        if frames.len() != kinds.len() {
+            return Err("namespace reference page has the wrong number of digest kinds".into());
+        }
+        Some(kinds)
+    };
+
     let mut seen = HashSet::new();
-    let mut references = Vec::new();
-    for encoded_reference in items(&row[0].value)? {
-        let fields = tuple_items(encoded_reference, 6)?;
-        let Value::Binary(digest) = &fields[4] else {
-            return Err("namespace frame has no binary digest".into());
+    let mut references = Vec::with_capacity(frames.len());
+    for (index, frame) in frames.iter().enumerate() {
+        let inline_value = match kinds {
+            // Every v1 row selects an inline full-frame digest, including after relocation.
+            None => false,
+            Some(kinds) => match kinds.get(index) {
+                Some(Value::Boolean(inline_value)) => *inline_value,
+                _ => return Err("namespace frame has no digest kind".into()),
+            },
         };
-        let reference = NamespaceReference {
-            key: read_key(&fields[0])?,
-            segment: text(&fields[1])?,
-            offset: number(&fields[2])?,
-            length: number(&fields[3])?,
-            frame_digest: digest.clone(),
-            value_digest: text(&fields[5])?,
-        };
+        let fields = tuple_items(frame, 6)?;
+        let reference = decode_reference(fields, inline_value)?;
         validate(&reference)?;
         if !seen.insert(reference.key.identity.clone()) {
             return Err("duplicate selected namespace frame".into());
@@ -192,4 +221,29 @@ pub fn decode_namespace_references(encoded: &[u8]) -> Result<Vec<NamespaceRefere
         references.push(reference);
     }
     Ok(references)
+}
+
+/// Select a field by its admitted identity, independent of record declaration order.
+fn reference_field<'a>(fields: &'a [ValueField], identity: &[u8]) -> Result<&'a Value, String> {
+    fields
+        .iter()
+        .find(|field| field.identity == identity)
+        .map(|field| &field.value)
+        .ok_or_else(|| "missing namespace reference field".into())
+}
+
+/// Convert the six admitted coordinate fields and their selected digest kind into an inline frame address.
+fn decode_reference(fields: &[Value], inline_value: bool) -> Result<NamespaceReference, String> {
+    let [key, segment, offset, length, Value::Binary(digest), value_digest] = fields else {
+        return Err("namespace frame has no binary digest".into());
+    };
+    Ok(NamespaceReference {
+        key: read_key(key)?,
+        segment: text(segment)?,
+        offset: number(offset)?,
+        length: number(length)?,
+        frame_digest: digest.clone(),
+        value_digest: text(value_digest)?,
+        inline_value,
+    })
 }

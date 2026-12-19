@@ -558,7 +558,7 @@ pub def lookup_binding(view: Snapshot, key: str) -> Result[BindingLookup, StoreE
 
 
 pub def lookup_binding_metadata(view: Snapshot, key: str) -> Result[BindingLookup, StoreError]:
-    """Authenticate one exact binding and hash the complete value in place, returning an empty payload."""
+    """Authenticate one exact binding in place and return its semantic digest with an empty payload."""
     return select_binding(view, key, false)
 
 
@@ -701,6 +701,8 @@ def semantic_value_digest(location: Location, value: SegmentValue) -> str:
     """Reuse the already authenticated digest when the complete stored frame is the value."""
     if location.is_shared():
         return location.segment
+    if location.inline_value:
+        return hexlify(location.digest)
     return hexlify(view_digest(value.view))
 
 
@@ -710,7 +712,7 @@ def read_placed_frame(
     """Verify an indexed frame from its established immutable backing and retain only the bounded value view."""
     counted["records"] = counted.get("records", 0) + 1
     counted["bytes"] = counted.get("bytes", 0) + location.length
-    if view_digest(frame) != location.digest:
+    if (location.is_shared() or not location.inline_value) and view_digest(frame) != location.digest:
         return Err(failure(StoreFailure.Integrity, path.value, "frame does not match its digest"))
     if location.is_shared():
         if frame.len() != mapped.as_ref().len() or hexlify(location.digest) != location.segment:
@@ -728,9 +730,13 @@ def read_placed_frame(
             if found != key:
                 return Err(failure(StoreFailure.Integrity, path.value, "frame holds another key"))
     if location.tombstone:
+        if location.inline_value:
+            return Err(failure(StoreFailure.Integrity, path.value, "a tombstone has no value digest"))
         observed_frame(key, location, 0)
         return Ok(Lookup.Deleted)
     value = part(path, frame.slice(8 + size, frame.len() - 8 - size), "frame key runs past the frame")?
+    if location.inline_value and view_digest(value) != location.digest:
+        return Err(failure(StoreFailure.Integrity, path.value, "value does not match its digest"))
     observed_frame(key, location, value.len())
     return Ok(Lookup.Found(SegmentValue.anchored(value, mapped)))
 

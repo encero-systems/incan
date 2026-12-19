@@ -6,8 +6,8 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from loaf.error_text import store_io_result, store_result
 from loaf.store import (
-    BindingLookup, Snapshot, begin_compared, commit, durable_commits, lookup_binding_metadata,
-    read_counts, snapshot, stage_delete, stage_put,
+    BindingLookup, Snapshot, ViewRoot, begin_compared, commit, durable_commits, install_segment, locate_value,
+    lookup_binding_metadata, read_counts, snapshot, stage_delete, stage_put, switch,
 )
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.history_state import HistoryPolicy
@@ -16,7 +16,11 @@ from loaf.store.public_views import ensure_view
 from loaf.store.record_journal import RecordChangeKind, RecordJournal, RecordReplayFailure
 from loaf.store.record_rows import StoreRow
 from loaf.store.replay_control import JOURNAL_PREFIX
-from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write
+from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write, encoded_frames, leaf_entries
+from loaf.store.compaction import compact
+from loaf.store.files import index_failure
+from loaf.store.index import Entry, write_index
+from loaf.store.path import StorePath
 
 
 pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_observation() -> Result[None, str]:
@@ -71,6 +75,7 @@ pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_obser
     println("unchanged observation: 0 frames read, 0 commits, 0 bytes written")
     verify_shared_revision()?
     verify_pre_index_batch_is_refused()?
+    verify_inline_value_digest()?
     return verify_recreated_store()
 
 
@@ -151,3 +156,53 @@ def revision(selected: Snapshot, key: str) -> Result[Option[str], str]:
     match store_result(lookup_binding_metadata(selected, key))?:
         BindingLookup.Present(binding) => return Ok(Some(binding.revision))
         _ => return Ok(None)
+
+
+def verify_inline_value_digest() -> Result[None, str]:
+    """The selected frame and returned binding use the same value digest for a new inline write."""
+    store = root().managed()
+    mut writes = begin_compared(store_result(snapshot(store))?)
+    value = b"inline value"
+    stage_put(writes, "inline", value)
+    selected = store_result(commit(writes))?
+    match store_result(locate_value(selected, "inline"))?:
+        None => return Err("inline write did not publish its frame")
+        Some(location) =>
+            assert location.inline_value
+            assert hexlify(location.digest) == hexlify(sha256.digest(value)), "inline frame stores a second digest"
+    match store_result(lookup_binding_metadata(selected, "inline"))?:
+        BindingLookup.Present(binding) =>
+            assert binding.semantic_digest == hexlify(sha256.digest(value))
+        _ => return Err("inline binding did not authenticate")
+    return verify_legacy_inline(store, selected)
+
+
+def verify_legacy_inline(store: StorePath, latest: Snapshot) -> Result[None, str]:
+    """Admit a legacy-format producer and preserve its binding through an explicit compaction."""
+    original = b"legacy value"
+    producer = Rc.new(Write(key="legacy", kind=KIND_VALUE, value=original, expect=EXPECT_ANY, legacy_digest=true))
+    data, frames = store_result(encoded_frames([producer]))?
+    legacy = store_result(install_segment(store, store.joinpath("legacy-stage.seg"), data))?
+    inline = store_result(locate_value(latest, "inline"))?
+    mut entries = [Entry(key="inline", location=inline, child="")]
+    entries.extend(leaf_entries(frames, legacy))
+    index = store_result(write_index(store, store.joinpath("legacy-stage.pack"), entries).map_err(index_failure))?
+    seen = legacy_view(store, latest, index)?
+    expected_revision = hexlify(sha256.digest(b"\x06\x00\x00\x00\x00\x00\x00\x00legacylegacy value"))
+    assert revision(seen, "legacy")? == Some(expected_revision)
+    rewritten = store_result(compact(store))?
+    assert revision(rewritten, "legacy")? == Some(expected_revision)
+    assert revision(rewritten, "inline")? == revision(latest, "inline")?
+    match store_result(locate_value(rewritten, "legacy"))?:
+        Some(location) => assert not location.inline_value
+        None => return Err("compaction lost the legacy frame")
+    match store_result(lookup_binding_metadata(rewritten, "legacy"))?:
+        BindingLookup.Present(binding) => assert binding.semantic_digest == hexlify(sha256.digest(original))
+        _ => return Err("legacy inline binding did not authenticate")
+    return Ok(None)
+
+
+def legacy_view(store: StorePath, latest: Snapshot, index: str) -> Result[Snapshot, str]:
+    """Select the supplied legacy index using the normal locked publication boundary."""
+    _ = store_io_result(store.joinpath("locks/publication").store_lock_exclusive())?
+    return store_result(switch(store, latest, [ViewRoot(view=latest.view, root=index)], "legacy-fixture"))

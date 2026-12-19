@@ -50,6 +50,7 @@ fn stored_namespace(name: &str, payload: &[u8]) -> Result<(Scratch, NamespaceRef
         offset: location.offset,
         length: location.length,
         frame_digest: location.digest.clone(),
+        inline_value: location.inline_value,
         value_digest: hex(&Sha256::digest(payload)),
     };
     Ok((scratch, reference))
@@ -66,6 +67,11 @@ fn hex(bytes: &[u8]) -> String {
 fn a_namespace_frame_whose_payload_changed_is_refused() -> Result<(), String> {
     let payload = b"namespace interface and body".to_vec();
     let (scratch, reference) = stored_namespace("tampered", &payload)?;
+    assert!(
+        reference.inline_value,
+        "a newly stored inline namespace selects its value digest"
+    );
+    assert_eq!(hex(&reference.frame_digest), reference.value_digest);
     let root = scratch.0.to_string_lossy().into_owned();
     let view = read_namespace_frame(&mut namespace_frame_reader(&root), &reference)?;
     assert_eq!(view.0.as_bytes(), payload);
@@ -84,7 +90,7 @@ fn a_namespace_frame_whose_payload_changed_is_refused() -> Result<(), String> {
     assert!(
         refused
             .as_deref()
-            .is_some_and(|error| error.contains("frame does not match its digest")),
+            .is_some_and(|error| error.contains("value does not match its digest")),
         "{refused:?}"
     );
     Ok(())

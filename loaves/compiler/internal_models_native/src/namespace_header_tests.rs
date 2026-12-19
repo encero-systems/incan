@@ -115,12 +115,16 @@ fn a_namespace_header_has_its_own_key_and_reference_page() -> Result<(), String>
         offset: 0,
         length: 4096,
         frame_digest: vec![7; 32],
+        inline_value: true,
         value_digest: "cd".repeat(32),
     };
-    let page = encode_namespace_references(std::slice::from_ref(&reference))?;
-    assert_eq!(decode_namespace_references(&page)?, vec![reference.clone()]);
+    let page = encode_namespace_references(std::slice::from_ref(&reference))
+        .map_err(|detail| format!("write marked header page: {detail}"))?;
+    let marked = decode_namespace_references(&page).map_err(|detail| format!("read marked header page: {detail}"))?;
+    assert_eq!(marked, vec![reference.clone()]);
     let interface = NamespaceReference {
         key: namespace_interface_key("app", "src/domain.incn"),
+        inline_value: false,
         ..reference
     };
     assert_ne!(
@@ -128,6 +132,46 @@ fn a_namespace_header_has_its_own_key_and_reference_page() -> Result<(), String>
         namespace_header_reference_filename()
     );
     let page = encode_namespace_references(std::slice::from_ref(&interface))?;
-    assert_eq!(decode_namespace_references(&page)?, vec![interface]);
+    assert_eq!(decode_namespace_references(&page)?, vec![interface.clone()]);
+    let legacy = released_reference_page(&interface).map_err(|detail| format!("write released page: {detail}"))?;
+    let legacy = decode_namespace_references(&legacy).map_err(|detail| format!("read released page: {detail}"))?;
+    assert_eq!(legacy, vec![interface.clone()]);
+    let mixed = [
+        interface.clone(),
+        NamespaceReference {
+            key: namespace_interface_key("app", "src/other.incn"),
+            inline_value: true,
+            ..interface
+        },
+    ];
+    let page = encode_namespace_references(&mixed)?;
+    assert_eq!(decode_namespace_references(&page)?, mixed);
     Ok(())
+}
+
+/// Encode the released page independently of the current writer to pin the six-field compatibility contract.
+fn released_reference_page(reference: &crate::NamespaceReference) -> Result<Vec<u8>, String> {
+    use crate::{KEY_TYPE, ModelField, encode_graph_row, integer, key_value, model_description, required_value};
+    use internal_models_bindings::Value;
+
+    let selector = b"nsrefs\x00";
+    let storage = format!("list<tuple<{KEY_TYPE},string,i64,i64,binary,string>>");
+    let description = model_description(
+        selector,
+        "incan.compiler.namespace-references/1",
+        &[ModelField::new(b"frames", "frames", &storage)],
+    );
+    let frame = Value::Tuple(vec![
+        key_value(&reference.key),
+        Value::Text(reference.segment.clone()),
+        integer(reference.offset),
+        integer(reference.length),
+        Value::Binary(reference.frame_digest.clone()),
+        Value::Text(reference.value_digest.clone()),
+    ]);
+    encode_graph_row(
+        selector,
+        &description,
+        vec![required_value(b"frames", Value::List(vec![frame]))],
+    )
 }

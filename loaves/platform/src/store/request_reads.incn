@@ -135,8 +135,9 @@ pub def frame_address(path: Path, key: str, location: Location) -> Option[FrameA
     if not request_frames.active:
         return None
     digest = hexlify(location.digest)
-    physical = f"{location.offset}:{location.length}:{digest}:{location.tombstone}:{location.is_shared()}"
-    binding = match location.is_shared():
+    shared = location.is_shared()
+    physical = f"{location.offset}:{location.length}:{digest}:{location.tombstone}:{shared}:{location.inline_value}"
+    binding = match shared:
         true => ""
         false => key
     return Some(f"{len(path.placement)}:{path.placement}{len(path.value)}:{path.value}{physical}:{binding}")
