@@ -290,6 +290,9 @@ pub fn value_operand(builder: &mut Builder, value: &SourceOperand, span: &Source
 /// the caller's ordinary value path. Sequence operations on a text reference start at its referent, and field reads
 /// through an index borrow their intermediate elements.
 pub fn element_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSpan) -> Result<Option<Operand>, String> {
+    if let Some(read) = crate::declared_index_read::copy(builder, source, span)? {
+        return Ok(Some(read));
+    }
     if matches!(source.projection.as_slice(), [PlaceElem::Deref]) {
         return Ok(None);
     }

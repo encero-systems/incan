@@ -23,13 +23,27 @@ pub(crate) enum HelperSite {
     Input(usize),
     CallInput(usize),
     FormatPart(usize),
-    CollectionElement { local: usize, entry: usize, input: usize },
+    CollectionElement {
+        local: usize,
+        entry: usize,
+        input: usize,
+    },
     CollectionWrite(usize),
     Store(usize),
-    Mutation { line: i64, column: i64, input: usize },
+    Mutation {
+        line: i64,
+        column: i64,
+        input: usize,
+    },
     ReturnValue(usize),
     BinaryScalarInputs,
     ScalarInput(OperationInput),
+    /// An admitted scalar index and the exact checked receiver and access it supplies.
+    IndexInput(
+        OperationInput,
+        incan_semantics_core::body_ir::LocalId,
+        incan_semantics_core::body_ir::OwnershipFact,
+    ),
     Default(usize),
     Variant(usize),
 }
@@ -62,9 +76,12 @@ impl HelperSite {
             Self::Statement(index) => write!(name, "_s{index}"),
             Self::Then => write!(name, "_then"),
             Self::Else => write!(name, "_else"),
-            Self::Block | Self::ArmResult | Self::FormatPart(_) | Self::BinaryScalarInputs | Self::ScalarInput(_) => {
-                Ok(())
-            }
+            Self::Block
+            | Self::ArmResult
+            | Self::FormatPart(_)
+            | Self::BinaryScalarInputs
+            | Self::ScalarInput(_)
+            | Self::IndexInput(..) => Ok(()),
             Self::MatchArm(index) => write!(name, "_m{index}"),
             Self::RaceArm(index) => write!(name, "_r{index}"),
             Self::MatchGuard => write!(name, "_guard"),
@@ -124,6 +141,39 @@ impl HelperSite {
 }
 
 impl Builder {
+    /// Lend the position of a copied static or indexed value while the original assignment or return materializes it.
+    pub(crate) fn at_value_input<T>(
+        &mut self,
+        input: OperationInput,
+        operand: &incan_semantics_core::body_ir::Operand,
+        emit: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.operation_cursor.is_some()
+            && let Some((local, fact)) = crate::frame_sequence_reads::checked_scalar_list_index(operand, |local| {
+                self.checked_local_types.get(local.index())
+            })
+        {
+            return self.at_helper_site(HelperSite::IndexInput(input, local, fact), emit);
+        }
+        self.at_scalar_input(input, operand, emit)
+    }
+
+    /// Read the current index position without projecting into a key evaluation or a nested source scope.
+    pub(crate) fn index_input(
+        &self,
+        receiver: incan_semantics_core::body_ir::LocalId,
+        access: incan_semantics_core::body_ir::OwnershipFact,
+    ) -> Option<OperationInput> {
+        self.helper_sites
+            .iter()
+            .rev()
+            .take_while(|site| site.lexical().is_none() && !matches!(site, HelperSite::Input(_)))
+            .find_map(|site| match site {
+                HelperSite::IndexInput(input, local, fact) if *local == receiver && *fact == access => Some(*input),
+                _ => None,
+            })
+    }
+
     /// Identify an original binary statement with positioned scalar reads.
     pub(crate) fn has_binary_scalar_inputs(&self) -> bool {
         self.helper_sites

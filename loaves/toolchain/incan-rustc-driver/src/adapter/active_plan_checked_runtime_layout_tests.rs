@@ -114,6 +114,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             RecipeOmission::HashLength,
             RecipeOmission::HashInsert,
             RecipeOmission::VectorMembership,
+            RecipeOmission::VectorIndex,
+            RecipeOmission::SliceIndex,
             RecipeOmission::HashMembership,
             RecipeOmission::ClosureBinding,
             RecipeOmission::ClosureScalar,
@@ -234,6 +236,8 @@ enum RecipeOmission {
     HashLength,
     HashInsert,
     VectorMembership,
+    VectorIndex,
+    SliceIndex,
     HashMembership,
     ClosureBinding,
     ClosureScalar,
@@ -260,6 +264,8 @@ impl RecipeOmission {
             Self::HashLength => "hash_length",
             Self::HashInsert => "hash_update",
             Self::VectorMembership => "local_vector_membership",
+            Self::VectorIndex => "copied_vector_index",
+            Self::SliceIndex => "borrowed_slice_index",
             Self::HashMembership => "local_hash_membership",
             Self::ClosureBinding => "formatted_evaluator",
             Self::ClosureScalar => "",
@@ -294,6 +300,7 @@ impl RecipeOmission {
                     OperationRoute::Format(FormatOperation::Native(_))
                 )
                 | (Self::HashLength, OperationRoute::Collection(_))
+                | (Self::VectorIndex | Self::SliceIndex, OperationRoute::Collection(_))
                 | (
                     Self::VectorMembership | Self::HashMembership,
                     OperationRoute::Membership(_)
@@ -370,10 +377,11 @@ fn verify_collection_recipe_claims(
             &native.declarations.externals,
         )?;
         let refused = CheckedBodyProvider::new(frames, source_enums);
-        assert!(matches!(
-            refused.claim(owner, &inputs),
-            Err(error) if error.to_string().contains(&address)
-        ));
+        let name = &native.callables[owner].name;
+        let Err(error) = refused.claim(owner, &inputs) else {
+            return Err(format!("{name} emitted without its recipe at {address}").into());
+        };
+        assert!(error.to_string().contains(&address), "{name} at {address}: {error}");
     }
     for (position, header) in native.callables.iter().enumerate() {
         let resident = native.bodies.claim(position, &inputs)?;

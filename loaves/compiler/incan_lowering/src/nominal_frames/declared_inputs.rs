@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use incan_semantics_core::body_ir::{ArgumentElement, Body, Callee, Place, Statement, StatementKind};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::{CollectionCallKind, FrameStorageFacts};
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::frame_typed_runtime::TypedRuntimeCall;
@@ -164,7 +165,20 @@ pub(super) fn visit_collection_inputs<'a>(
         visit(DeclaredFrameInput::Collection(write), start);
     }
     if let Some(alias) = crate::frame_projected_aliases::checked_index_alias(body, statement) {
-        visit(DeclaredFrameInput::Collection(alias), start);
+        use internal_models_native::namespace_nominal_records::CheckedSequenceRead;
+        if matches!(&alias.kind, CollectionCallKind::Read { fields, operation: CheckedSequenceRead::BorrowElement { mutable: false, .. } } if fields.is_empty())
+            && body
+                .locals
+                .get(alias.local)
+                .is_some_and(|local| crate::frame_sequence_reads::scalar_list_type(&local.ty))
+        {
+            visit(
+                DeclaredFrameInput::IndexedValue(alias, OperationInput::WrittenArgument(0)),
+                start,
+            );
+        } else {
+            visit(DeclaredFrameInput::Collection(alias), start);
+        }
     } else {
         crate::frame_sequence_reads::visit_sequence_reads(body, statement, |input| {
             let DeclaredFrameInput::Collection(read) = input else {

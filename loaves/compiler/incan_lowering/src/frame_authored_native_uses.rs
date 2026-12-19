@@ -132,6 +132,16 @@ impl FrameSelection<'_> {
             ),
             DeclaredFrameInput::Collection(call) => self.declare_collection_input(
                 (&call, None, lexical),
+                None,
+                &storage.pairs,
+                intrinsics,
+                native_owner,
+                location,
+                dependencies,
+            ),
+            DeclaredFrameInput::IndexedValue(call, input) => self.declare_collection_input(
+                (&call, None, lexical),
+                Some(input),
                 &storage.pairs,
                 intrinsics,
                 native_owner,

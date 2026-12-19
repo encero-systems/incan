@@ -686,8 +686,6 @@ impl OperationClosure {
             Option<incan_mir_plan_native::operation_recipe::HashAction>,
         )>,
     ) -> Result<(), String> {
-        use incan_mir_plan_native::operation_recipe::{CollectionOperation, OperationRefusal};
-
         let address = if let Some(position) = fact {
             let Some(retained) = &self.retained else { return Ok(()) };
             retained
@@ -701,6 +699,39 @@ impl OperationClosure {
         } else {
             return Ok(());
         };
+        self.collection_at(address, selected, |_| OperandAccess::Materialize);
+        Ok(())
+    }
+
+    /// Close the shared receiver and copied signed key of a checked indexed value.
+    pub(crate) fn indexed_value(
+        &mut self,
+        address: OperationAddress,
+        receiver: incan_mir_plan_native::PlanType,
+        external: &incan_mir_plan_native::ExternalFunction,
+    ) {
+        self.collection_at(address, Some((receiver, external, None)), |index| {
+            if index == 0 {
+                OperandAccess::Shared
+            } else {
+                OperandAccess::Copy
+            }
+        });
+    }
+
+    /// Bind one already positioned collection read or method to its selected receiver and native ABI.
+    fn collection_at(
+        &mut self,
+        address: OperationAddress,
+        selected: Option<(
+            incan_mir_plan_native::PlanType,
+            &incan_mir_plan_native::ExternalFunction,
+            Option<incan_mir_plan_native::operation_recipe::HashAction>,
+        )>,
+        access: impl Fn(usize) -> OperandAccess,
+    ) {
+        use incan_mir_plan_native::operation_recipe::{CollectionOperation, OperationRefusal};
+
         let Some((receiver, external, hash_action)) = selected else {
             self.table.operations.push(OperationRecipe {
                 address,
@@ -708,7 +739,7 @@ impl OperationClosure {
                 operands: Vec::new(),
                 result: OperationResult::None,
             });
-            return Ok(());
+            return;
         };
         let effect = self.external_effect(external);
         self.table.operations.push(OperationRecipe {
@@ -726,13 +757,12 @@ impl OperationClosure {
                     source: index
                         .checked_sub(1)
                         .map_or(OperandSource::Receiver, OperandSource::Written),
-                    access: OperandAccess::Materialize,
+                    access: access(index),
                     ty: Some(ty.clone()),
                 })
                 .collect(),
             result: OperationResult::Temporary(external.return_type.clone()),
         });
-        Ok(())
     }
 
     /// Close the receiver's optional view and membership through the one checked selector.

@@ -261,6 +261,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     SelectedCall(NativeCallFacts),
     /// Checked collection operation and the slot that determines its native declaration.
     Collection(CollectionCallFacts),
+    /// An indexed value whose checked operand position must supply its read ABI.
+    IndexedValue(CollectionCallFacts, OperationInput),
     /// A selected race also lends the exact authored evaluator inputs during declaration preparation.
     Race(CollectionCallFacts, [&'a incan_semantics_core::body_ir::RaceArm; 2]),
     /// Checked plain-local clone whose native carrier is selected after closing its receiver.

@@ -5,13 +5,14 @@ use incan_mir_plan_native::{
     Callee as NativeCallee, EnumDeclaration, ExternalFunction, ListLeaf, PlanType, SourceSpan,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, AssertionKind, Body, CallableTarget, Callee, Constant, FormatPart, FormatStyle, HelperOp, Operand,
-    OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
+    AggregateKind, AssertionKind, Body, CallableTarget, Callee, Constant, FormatPart, FormatStyle, HelperOp, LocalId,
+    Operand, OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
     CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead,
 };
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::collections::{collection_arguments, collection_declaration, collection_reference};
 use crate::frame_collection_uses::{
@@ -53,9 +54,19 @@ pub(crate) fn visit_sequence_reads(
     {
         retain(DeclaredFrameInput::Collection(selected));
     }
-    let mut visit = |operand, text_input| {
+    let mut visit = |operand, text_input, input: Option<OperationInput>| {
         if let Some(read) = selected_read(body, operand, statement.span.start, text_input) {
-            retain(DeclaredFrameInput::Collection(read));
+            let input = input.filter(|_| {
+                matches!(
+                    checked_scalar_list_index(operand, |local| body.locals.get(local.index()).map(|local| &local.ty)),
+                    Some((_, OwnershipFact::Copy))
+                )
+            });
+            if let Some(input) = input {
+                retain(DeclaredFrameInput::IndexedValue(read, input));
+            } else {
+                retain(DeclaredFrameInput::Collection(read));
+            }
         } else if let Some(index) = indexed_text_slice(body, operand, start) {
             retain(DeclaredFrameInput::Collection(index));
             retain(DeclaredFrameInput::Runtime(crate::frame_text_reads::STRING_SLICE));
@@ -63,42 +74,50 @@ pub(crate) fn visit_sequence_reads(
     };
     match &statement.kind {
         StatementKind::Assign {
-            rvalue: Rvalue::Use(value) | Rvalue::UnaryOp(_, value),
+            place,
+            rvalue: Rvalue::Use(value),
+        } => visit(
+            value,
+            false,
+            crate::nominal_frames::whole_slot(place).map(|_| OperationInput::WrittenArgument(0)),
+        ),
+        StatementKind::Assign {
+            rvalue: Rvalue::UnaryOp(_, value),
             ..
         }
         | StatementKind::TryPropagate { operand: value, .. }
-        | StatementKind::If { cond: value, .. } => visit(value, false),
+        | StatementKind::If { cond: value, .. } => visit(value, false, None),
         StatementKind::Assert {
             kind: AssertionKind::Condition { cond },
             message,
             ..
         } => {
-            visit(cond, false);
+            visit(cond, false, None);
             if let Some(message) = message
                 && !matches!(cond, Operand::Constant(Constant::Bool(true)))
                 && crate::frame_format_uses::checked_frozen_format_path(body, message).is_none()
             {
-                visit(message, false);
+                visit(message, false, None);
             }
         }
         StatementKind::Assign {
             rvalue: Rvalue::ResultVariant(variant),
             ..
-        } => visit(&variant.payload, false),
+        } => visit(&variant.payload, false, None),
         StatementKind::Assign {
             rvalue: Rvalue::Aggregate(AggregateKind::List | AggregateKind::OptionSome, elements),
             ..
         } => {
             for value in elements.iter().filter_map(|element| element.as_one()) {
-                visit(value, false);
+                visit(value, false, None);
             }
         }
         StatementKind::Assign {
             rvalue: Rvalue::BinaryOp(_, left, right),
             ..
         } => {
-            visit(left, false);
-            visit(right, false);
+            visit(left, false, None);
+            visit(right, false, None);
         }
         StatementKind::Assign {
             rvalue: Rvalue::Format(parts),
@@ -111,12 +130,14 @@ pub(crate) fn visit_sequence_reads(
                 } = part
                 {
                     if crate::frame_format_uses::checked_frozen_format_path(body, operand).is_none() {
-                        visit(operand, false);
+                        visit(operand, false, None);
                     }
                 }
             }
         }
-        StatementKind::Return { value: Some(value) } if body.returned_view.is_none() => visit(value, false),
+        StatementKind::Return { value: Some(value) } if body.returned_view.is_none() => {
+            visit(value, false, Some(OperationInput::Result))
+        }
         StatementKind::Call {
             callee: Callee::Helper(HelperOp::ListConcat),
             args,
@@ -124,7 +145,7 @@ pub(crate) fn visit_sequence_reads(
         } => {
             for value in args.iter().filter_map(|argument| argument.as_one()) {
                 // Concatenation borrows a temporary when a selected list must first be materialized.
-                visit(value, false);
+                visit(value, false, None);
             }
         }
         StatementKind::Call {
@@ -134,22 +155,22 @@ pub(crate) fn visit_sequence_reads(
         } => {
             if let [separator, values] = args.as_slice() {
                 if let Some(separator) = separator.as_one() {
-                    visit(separator, true);
+                    visit(separator, true, None);
                 }
                 if let Some(values) = values.as_one() {
-                    visit(values, false);
+                    visit(values, false, None);
                 }
             }
         }
         StatementKind::Call { callee, args, .. } => {
             if let Some(helper) = crate::strings::CheckedTextHelper::for_call(callee, args) {
                 for value in args.iter().take(helper.arity()).filter_map(|arg| arg.as_one()) {
-                    visit(value, true);
+                    visit(value, true, None);
                 }
             } else if crate::frame_text_reads::is_checked_slice(callee, args)
                 && let Some(value) = args[0].as_one()
             {
-                visit(value, true);
+                visit(value, true, None);
             } else {
                 let numeric = crate::frame_resize::checked_numeric_operands(callee, args);
                 if numeric.is_empty() {
@@ -161,13 +182,38 @@ pub(crate) fn visit_sequence_reads(
                     }
                 } else {
                     for value in numeric.iter().filter_map(|argument| argument.as_one()) {
-                        visit(value, false);
+                        visit(value, false, None);
                     }
                 }
             }
         }
         _ => {}
     }
+}
+
+/// Recognize a copied or shared scalar at one checked index of a directly bound vector.
+pub(crate) fn checked_scalar_list_index<'a>(
+    operand: &Operand,
+    checked_type: impl FnOnce(LocalId) -> Option<&'a IncanType>,
+) -> Option<(LocalId, OwnershipFact)> {
+    let Operand::Place(read) = operand else { return None };
+    if !matches!(read.fact, OwnershipFact::Copy | OwnershipFact::Borrow)
+        || !matches!(read.place.projection.as_slice(), [PlaceElem::Index(_)])
+    {
+        return None;
+    }
+    let local = read.place.local_id()?;
+    scalar_list_type(checked_type(local)?).then_some((local, read.fact))
+}
+
+/// Whether one whole list index has a scalar carrier that does not need an element clone.
+pub(crate) fn scalar_list_type(ty: &IncanType) -> bool {
+    matches!(
+        ty.collection_arguments(CollectionTypeId::List),
+        Some([IncanType::Primitive(
+            IncanPrimitiveType::Bool | IncanPrimitiveType::Int | IncanPrimitiveType::Float
+        )])
+    )
 }
 
 /// A checked `list[str]` entry is copied before a slice borrows the resulting owned text.
@@ -306,6 +352,42 @@ pub(crate) fn declare_sequence_read(
     effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
     let storage = selected_field_type(frame, local, fields, intrinsics)?;
+    declare_sequence_storage(frame, storage, operation, intrinsics, span, externals, effects)
+}
+
+/// Prepare the ABI for a copied vector item or a slice loan from the selected storage.
+pub(crate) fn scalar_list_index_declaration(
+    storage: &PlanType,
+    borrows_element: bool,
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    if let Some(element) = slice_element(storage).filter(scalar_index_result) {
+        return slice_element_declaration(&element, span).map(Some);
+    }
+    if !borrows_element && let Some((leaf, depth)) = list_shape(storage) {
+        let element = list_element(&leaf, depth);
+        if scalar_index_result(&element) {
+            return CollectionPoll::Item(element).declare(storage, span).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Whether closing this index can copy the element without selecting a clone, conversion or owned drop.
+pub(crate) fn scalar_index_result(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::Bool | PlanType::Float | PlanType::Int)
+}
+
+/// Declare the selected sequence operation after resolving its field and root storage.
+pub(crate) fn declare_sequence_storage(
+    frame: &FrameSelection<'_>,
+    storage: PlanType,
+    operation: CheckedSequenceRead,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<(), String> {
     let storage = if matches!(operation, CheckedSequenceRead::BorrowElement { .. }) {
         storage
     } else {

@@ -20,16 +20,51 @@ impl FrameSelection<'_> {
                 usize,
             )>,
         ),
+        authored_index: Option<internal_models_native::namespace_operation_sites::OperationInput>,
         pairs: &[i64],
         intrinsics: &[EnumDeclaration],
         native_owner: &str,
         location: &dyn Fn(usize) -> SourceSpan,
         dependencies: &mut FrameDependencies<'_>,
     ) -> Result<(), String> {
-        use internal_models_native::namespace_operation_sites::OperationInput;
+        use internal_models_native::namespace_nominal_records::CheckedSequenceRead;
+        use internal_models_native::namespace_operation_sites::{OperationFactKind, OperationInput};
 
         let span = &location(call.start);
         match &call.kind {
+            CollectionCallKind::Read { fields, operation }
+                if fields.is_empty()
+                    && matches!(
+                        operation,
+                        CheckedSequenceRead::Index(_) | CheckedSequenceRead::BorrowElement { mutable: false, .. }
+                    ) =>
+            {
+                let address = dependencies.operations.fact_address(
+                    position.map(|position| (OperationFactKind::Collection, position)),
+                    lexical.and_then(|(branches, statement)| authored_index.map(|input| (branches, statement, input))),
+                );
+                if let Some(address) = address {
+                    let storage =
+                        crate::frame_collection_uses::selected_field_type(self, call.local, fields, intrinsics)?;
+                    let borrows_element = matches!(operation, CheckedSequenceRead::BorrowElement { .. });
+                    if let Some(signature) =
+                        crate::frame_sequence_reads::scalar_list_index_declaration(&storage, borrows_element, span)?
+                    {
+                        dependencies.operations.indexed_value(address, storage, &signature);
+                        dependencies.externals.push(signature);
+                        return Ok(());
+                    }
+                    return crate::frame_sequence_reads::declare_sequence_storage(
+                        self,
+                        storage,
+                        *operation,
+                        intrinsics,
+                        span,
+                        &mut dependencies.externals,
+                        &mut dependencies.calls,
+                    );
+                }
+            }
             CollectionCallKind::Contains(fields) => {
                 let receiver = crate::frame_collection_uses::selected_field_type(self, call.local, fields, intrinsics)?;
                 if let Some(selected) = crate::frame_membership::declare(

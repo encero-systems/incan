@@ -57,6 +57,7 @@ mod compiler_record_adapters;
 mod computed_statics;
 mod continuation_context;
 mod decimal_plan;
+mod declared_index_read;
 mod declared_membership;
 mod decls;
 mod decorator_caches;

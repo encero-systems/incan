@@ -9,6 +9,8 @@ pub(super) const COLLECTION_SOURCE: &str = concat!(
     "pub def copy_whole_map(values: Dict[int, bool]) -> Dict[int, bool]:\n    return values.clone()\n",
     "pub def has_snapshot_value(value: Snapshot, item: int) -> bool:\n    return item in value.values\n",
     "pub def local_vector_membership(values: List[int], item: int) -> bool:\n    return values.contains(item)\n",
+    "pub def copied_vector_index(index: int) -> int:\n    values = [5, 17]\n    return values[index]\n",
+    "pub def borrowed_slice_index(values: List[int], index: int) -> int:\n    item = values[index]\n    return item\n",
     "pub def local_hash_membership(values: Set[int], item: int) -> bool:\n    return item not in values\n",
     "pub def reserve_snapshot_values(mut snapshot: Snapshot, count: int) -> None:\n",
     "    snapshot.values.reserve(count)\n    snapshot.values.reserve_exact(count)\n",

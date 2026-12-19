@@ -433,6 +433,18 @@ impl DemandProjection {
                 });
                 self.ordered(ExternalUseOrder::Runtime, start);
             }
+            DeclaredFrameInput::IndexedValue(call, input) => {
+                if let Some(site) = site {
+                    self.record_operation(
+                        site,
+                        input,
+                        OperationFactKind::Collection,
+                        self.facts.collection_calls.len(),
+                    );
+                }
+                self.facts.collection_calls.push(call);
+                self.ordered(ExternalUseOrder::Collection, start);
+            }
             DeclaredFrameInput::Collection(call) | DeclaredFrameInput::Race(call, _) => {
                 if let Some(site) = site {
                     let position = self.facts.collection_calls.len();

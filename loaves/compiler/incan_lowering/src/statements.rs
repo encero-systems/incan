@@ -184,6 +184,9 @@ fn emit_statement(module: &BodyIrModule, builder: &mut Builder, statement: &Sour
             }
             let assignment = |builder: &mut Builder| lower_assignment(module, builder, place, rvalue, &span);
             match rvalue {
+                Rvalue::Use(operand) if crate::nominal_frames::whole_slot(place).is_some() => {
+                    builder.at_value_input(OperationInput::WrittenArgument(0), operand, assignment)
+                }
                 Rvalue::Use(operand) | Rvalue::UnaryOp(_, operand) => {
                     builder.at_scalar_input(OperationInput::WrittenArgument(0), operand, assignment)
                 }
@@ -269,9 +272,14 @@ fn emit_statement(module: &BodyIrModule, builder: &mut Builder, statement: &Sour
 /// Store the result in the return slot, drop every live owner, and return.
 fn lower_return(builder: &mut Builder, value: Option<&SourceOperand>, span: &SourceSpan) -> Result<(), String> {
     let result = match value {
-        Some(operand) => builder.at_scalar_input(OperationInput::Result, operand, |builder| {
-            return_operand(builder, operand, span)
-        })?,
+        Some(operand) => {
+            let emit = |builder: &mut Builder| return_operand(builder, operand, span);
+            if builder.returned_view == IncanInputAccess::Inferred {
+                builder.at_value_input(OperationInput::Result, operand, emit)?
+            } else {
+                builder.at_scalar_input(OperationInput::Result, operand, emit)?
+            }
+        }
         None => literal(Constant::Unit, span),
     };
     finish_return(builder, result, span)

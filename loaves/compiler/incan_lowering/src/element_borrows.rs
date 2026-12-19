@@ -64,6 +64,8 @@ pub(crate) fn indexed_reference_operand(
             return Ok(read_place(selected, true, span));
         }
         selected
+    } else if let Some(selected) = crate::declared_index_read::lend(builder, &read.place, span)? {
+        selected
     } else {
         shared_element_place(builder, &read.place, span)?
             .ok_or("unsupported Body IR shared reference without retained indexed storage")?
