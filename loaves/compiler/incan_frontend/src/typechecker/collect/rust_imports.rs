@@ -136,10 +136,10 @@ impl TypeChecker {
     /// Validate and register a Rust import symbol for codegen and RFC 041 provenance.
     pub(super) fn define_rust_import_binding(&mut self, name: Ident, info: RustItemInfo, span: Span) {
         self.validate_root_namespace(&name, span);
-        let info = self.rust_type_import_at_definition(info);
         if info.binding != RustImportBindingKind::CrateRoot && !self.admit_source_rust_item(&name, &info.path, span) {
             return;
         }
+        let info = self.rust_type_import_at_definition(info);
         // rustc read the crate and found no public item at the path, so the import names nothing. The binding still
         // stands, so its uses are not also refused as unknown names, but it grants no callable, value or trait
         // authority.
@@ -207,31 +207,26 @@ impl TypeChecker {
         );
     }
 
-    /// Bind a Rust type import at its native definition when its metadata names a public one of the same name in the
-    /// same crate: a public module path and a crate-root reexport of one type then bind one path, so every module and
-    /// library that imports the type by either spelling names one owner and publishes one signature type. The
-    /// definition is the path rustc shows for the type. A renamed reexport (`pub use Semaphore as RawSemaphore`), a
-    /// definition that is not public or one in another crate keeps the source spelling.
+    /// Bind an admitted Rust type to the public carrier witnessed for its native definition. Renamed and
+    /// cross-crate reexports use the same path selection as native signatures. An ABI without that projection can
+    /// use its public same-crate definition. Keep the attached metadata of the original spelling as its witness.
     fn rust_type_import_at_definition(&self, mut info: RustItemInfo) -> RustItemInfo {
         let Some(metadata) = &info.metadata else {
             return info;
         };
-        let (RustItemKind::Type(_), Some(definition)) = (&metadata.kind, &metadata.definition_path) else {
-            return info;
-        };
-        let spelled = Self::normalize_rust_namespace_path(&info.path);
-        let same_crate = definition.split("::").next() == spelled.split("::").next();
-        let same_name = definition.rsplit("::").next() == spelled.rsplit("::").next();
-        if definition == spelled || !same_crate || !same_name {
+        if !matches!(&metadata.kind, RustItemKind::Type(_)) {
             return info;
         }
-        if self
-            .lookup_rust_item_metadata_for_path(definition)
-            .is_some_and(|owner| {
-                matches!(owner.kind, RustItemKind::Type(_)) && owner.visibility == RustVisibility::Public
-            })
-        {
-            info.path = definition.clone();
+        let spelled = Self::normalize_rust_namespace_path(&info.path);
+        let selected = self.loaves.projected_rust_type_name(spelled).or_else(|| {
+            let definition = metadata.definition_path.as_deref()?;
+            if definition == spelled {
+                return None;
+            }
+            self.rust_public_definition_path(spelled, metadata).map(str::to_owned)
+        });
+        if let Some(selected) = selected {
+            info.path = selected;
         }
         info
     }
@@ -280,5 +275,50 @@ impl TypeChecker {
             span,
             scope: 0, // Will be set by define()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use super::{RustImportBindingKind, RustItemInfo, RustItemKind, RustVisibility, TypeChecker};
+    use crate::loaf_index::LoafIndex;
+    use incan_lang::interop::{RustItemMetadata, RustTypeInfo};
+
+    /// A renamed Rust export binds the same native carrier used by the producer's signatures.
+    #[test]
+    fn a_renamed_rust_export_binds_the_defining_type() {
+        let definition = "native::sync::Gate";
+        let alias = "native::sync::RawGate";
+        let item = |path: &str, target: Option<&str>| RustItemMetadata {
+            canonical_path: path.into(),
+            definition_path: target.map(str::to_owned),
+            kind: RustItemKind::Type(RustTypeInfo::default()),
+            visibility: RustVisibility::Public,
+        };
+        let mut loaves = LoafIndex::default();
+        loaves.add_rust_facts(
+            &BTreeSet::new(),
+            BTreeMap::from([
+                (definition.into(), item(definition, None)),
+                (alias.into(), item(alias, Some(definition))),
+            ]),
+        );
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::new(loaves));
+        let imported = RustItemInfo {
+            crate_name: "native".into(),
+            path: alias.into(),
+            binding: RustImportBindingKind::FromImport,
+            metadata: checker.rust_item_metadata_for_path(alias),
+        };
+        let selected = checker.rust_type_import_at_definition(imported);
+        assert_eq!(selected.path, definition);
+        assert_eq!(
+            selected.metadata.as_ref().map(|item| item.canonical_path.as_str()),
+            Some(alias)
+        );
     }
 }
