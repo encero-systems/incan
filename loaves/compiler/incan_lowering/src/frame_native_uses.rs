@@ -671,17 +671,27 @@ impl FrameSelection<'_> {
         facts: Option<&FrameDemandFacts>,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
+        use internal_models_native::namespace_operation_sites::{OperationFactKind, OperationInput};
+
+        let position = match &input {
+            NativeCallInput::Retained(position, _) => Some(*position),
+            NativeCallInput::Authored(_) => None,
+        };
         let parent = if input.facts().defaults.is_empty() {
             None
         } else {
-            let position = match &input {
-                NativeCallInput::Retained(position, _) => Some(*position),
-                NativeCallInput::Authored(_) => None,
-            };
             dependencies.operations.default_parent(position, lexical)
         };
+        let dynamic = if crate::frame_source_operands::is_declared_value_call(self.body, input.facts()) {
+            dependencies.operations.fact_address(
+                position.map(|position| (OperationFactKind::NativeCall, position)),
+                lexical.map(|(branches, statement)| (branches, statement, OperationInput::Callee)),
+            )
+        } else {
+            None
+        };
         let outer = std::mem::replace(&mut dependencies.default_parent, parent);
-        let result = self.close_native_call(input, intrinsics, span, native_owner, facts, dependencies);
+        let result = self.close_native_call(input, dynamic, intrinsics, span, native_owner, facts, dependencies);
         dependencies.default_parent = outer;
         result
     }
@@ -690,6 +700,7 @@ impl FrameSelection<'_> {
     fn close_native_call(
         &self,
         input: NativeCallInput<'_>,
+        dynamic: Option<internal_models_native::namespace_operation_sites::OperationAddress>,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
         native_owner: &str,
@@ -709,7 +720,7 @@ impl FrameSelection<'_> {
         }
         let default_bindings = self.declare_ordinary_defaults(call, intrinsics, &span, native_owner, dependencies)?;
         if call.uses_callable_parameter() {
-            return crate::frame_source_operands::declare_callable_input(
+            let signature = crate::frame_source_operands::declare_callable_input(
                 self,
                 call,
                 intrinsics,
@@ -717,7 +728,13 @@ impl FrameSelection<'_> {
                 &mut dependencies.externals,
                 &mut dependencies.calls,
                 &mut dependencies.stored_items,
-            );
+            )?;
+            if let (Some(address), Some((receiver, signature))) = (dynamic, signature) {
+                dependencies
+                    .operations
+                    .dynamic_call(address, call, receiver, signature)?;
+            }
+            return Ok(());
         }
         if call.uses_variant_operands() {
             return crate::frame_source_operands::declare_variant_operands(

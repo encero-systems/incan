@@ -111,6 +111,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             RecipeOmission::ClosureBinding,
             RecipeOmission::ClosureScalar,
             RecipeOmission::GuardedNone,
+            RecipeOmission::ValueCall,
         ],
     )
 }
@@ -156,6 +157,7 @@ enum RecipeOmission {
     ClosureBinding,
     ClosureScalar,
     GuardedNone,
+    ValueCall,
 }
 
 impl RecipeOmission {
@@ -170,13 +172,14 @@ impl RecipeOmission {
             Self::ClosureBinding => "formatted_evaluator",
             Self::ClosureScalar => "",
             Self::GuardedNone => "guarded_none_check",
+            Self::ValueCall => "invoke_bound_callable",
         }
     }
 
     /// Identify the operation that has to exist before the test can remove it.
     fn selects(&self, route: &incan_mir_plan_native::operation_recipe::OperationRoute) -> bool {
         use incan_mir_plan_native::operation_recipe::{
-            ComparisonInstruction, FormatOperation, GuardedComparisonBody, OperationRoute,
+            CallOperation, ComparisonInstruction, FormatOperation, GuardedComparisonBody, OperationRoute,
         };
         if matches!(self, Self::GuardedNone) {
             return matches!(route, OperationRoute::Compare(comparison)
@@ -188,6 +191,7 @@ impl RecipeOmission {
             (Self::Race, OperationRoute::Race(_))
                 | (Self::RaceArmScalar, OperationRoute::Format(FormatOperation::Native(_)))
                 | (Self::HashLength, OperationRoute::Collection(_))
+                | (Self::ValueCall, OperationRoute::Call(CallOperation::Dynamic { .. }))
                 | (Self::ClosureBinding, OperationRoute::Closure(_))
                 | (Self::ClosureScalar, OperationRoute::Format(FormatOperation::Native(_)))
                 | (
@@ -241,7 +245,7 @@ fn verify_collection_recipe_claims(
         let (bytes, address) = without_recipe(&recipe_bytes, &native.declarations.externals, owner, |route| {
             omission.selects(route)
         })?
-        .ok_or("reached checked frame has no selected fixture recipe")?;
+        .ok_or_else(|| format!("{} has no required fixture recipe", native.callables[owner].name))?;
         let extent = incan_lowering::NativeRecipeExtent::read(bytes.as_slice())?;
         let frames = PreparedOrdinaryFrames::read_native_receipt(
             extent,
@@ -322,6 +326,27 @@ fn without_recipe(
 /// Verify the producer and consumer agree on the authored nominal demand records.
 fn verify_collection_nominal_demands(module: &BodyIrModule) -> Result<(), Box<dyn std::error::Error>> {
     let projected = incan_lowering::namespace_nominal_frames(module);
+    let value_caller = module
+        .bodies
+        .iter()
+        .find(|frame| frame.name == "invoke_bound_callable")
+        .ok_or("missing checked value call fixture")?;
+    let value_facts = projected
+        .iter()
+        .find(|frame| frame.owner == value_caller.direct_call_id.path())
+        .ok_or("missing checked value call demands")?;
+    assert!(
+        value_facts
+            .demands
+            .operation_sites
+            .as_ref()
+            .is_some_and(|sites| sites.operations.iter().any(
+                |op| op.address.input == internal_models_native::namespace_operation_sites::OperationInput::Callee
+            )),
+        "value call fixture did not publish its call position: {:?}\n{}",
+        value_caller.callable_representation,
+        value_caller.render_snapshot()
+    );
     let defaulted = projected
         .iter()
         .find(|frame| frame.canonical.declaration_name == "forward_defaulted_pointer")

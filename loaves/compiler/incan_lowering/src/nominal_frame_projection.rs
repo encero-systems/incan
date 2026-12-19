@@ -375,8 +375,14 @@ impl DemandProjection {
     }
 
     /// Keep a default-bearing call's owner in the same lexical directory as the caller's other operations.
-    fn observe_native_call(&mut self, call: NativeCallFacts, start: usize, site: Option<ReachedStatement<'_>>) {
-        if !call.defaults.is_empty()
+    fn observe_native_call(
+        &mut self,
+        body: &Body,
+        call: NativeCallFacts,
+        start: usize,
+        site: Option<ReachedStatement<'_>>,
+    ) {
+        if (!call.defaults.is_empty() || crate::frame_source_operands::is_declared_value_call(body, &call))
             && let Some(site) = site
         {
             self.record_operation(
@@ -520,7 +526,7 @@ impl DemandProjection {
                     self.facts.rust_items.push(path.to_owned());
                 }
             }
-            DeclaredFrameInput::SelectedCall(call) => self.observe_native_call(call, start, site),
+            DeclaredFrameInput::SelectedCall(call) => self.observe_native_call(body, call, start, site),
             DeclaredFrameInput::Call(callee, args, destination) => {
                 match checked_native_use(callee, args) {
                     Some(FrameNativeUse::Foreign(target)) => {
@@ -544,7 +550,7 @@ impl DemandProjection {
                     | None => {}
                 }
                 if let Some(call) = native_call(body, callee, args, destination, start) {
-                    self.observe_native_call(call, start, site);
+                    self.observe_native_call(body, call, start, site);
                 }
             }
         }

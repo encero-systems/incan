@@ -18,9 +18,10 @@ use super::function::{restore_target, store_binding, store_target};
 use super::layout::{read_source_span, wire_source_span};
 use super::operation_recipe::{
     BorrowedOperationFrame, CallOperation, ClosureOperation, CollectionOperation, ComparisonInstruction,
-    ComparisonOperation, FormatOperation, GuardedArgument, GuardedComparisonBody, GuardedComparisonRecipe,
-    OperandAccess, OperandSource, OperationEffect, OperationFrameOrigin, OperationFrameSelector, OperationOperand,
-    OperationRecipe, OperationRefusal, OperationResult, OperationRoute, RaceOperation, RecipePart, ScalarCellOperation,
+    ComparisonOperation, DynamicReceiver, FormatOperation, GuardedArgument, GuardedComparisonBody,
+    GuardedComparisonRecipe, OperandAccess, OperandSource, OperationEffect, OperationFrameOrigin,
+    OperationFrameSelector, OperationOperand, OperationRecipe, OperationRefusal, OperationResult, OperationRoute,
+    RaceOperation, RecipePart, ScalarCellOperation,
 };
 use super::wire_body_records::{read_stored_projection, read_stored_type, wire_stored_projection, wire_stored_type};
 use super::wire_function_records::{StoredTarget, read_stored_target, wire_stored_target};
@@ -402,9 +403,22 @@ impl RecipePlacement<'_> {
             OperationRoute::Call(CallOperation::ForwardPointer { evaluator, constructor }) => {
                 alternative(b"argptr", vec![ordinal_pair([*evaluator, *constructor])])
             }
-            OperationRoute::Call(CallOperation::Dynamic { callee, signature }) => alternative(
+            OperationRoute::Call(CallOperation::Dynamic {
+                callee,
+                signature,
+                receiver,
+            }) => alternative(
                 b"dyn___",
-                vec![ordinal(*callee), list(signature, |ty| self.write_type(ty))?],
+                vec![
+                    ordinal(*callee),
+                    list(signature, |ty| self.write_type(ty))?,
+                    unit(match receiver {
+                        DynamicReceiver::Value => b"value_",
+                        DynamicReceiver::OwnedClosure => b"owned_",
+                        DynamicReceiver::BorrowingClosure => b"borrow",
+                        DynamicReceiver::ExclusiveClosure => b"exclus",
+                    }),
+                ],
             ),
             OperationRoute::Format(FormatOperation::Text) => unit(b"fmtlit"),
             OperationRoute::Format(FormatOperation::Scalar { debug }) => {
@@ -457,9 +471,16 @@ impl RecipePlacement<'_> {
                 let [evaluator, constructor] = read_ordinal_pair(&helpers.value)?;
                 OperationRoute::Call(CallOperation::ForwardPointer { evaluator, constructor })
             }
-            (b"dyn___", [callee, signature]) => OperationRoute::Call(CallOperation::Dynamic {
+            (b"dyn___", [callee, signature, receiver]) => OperationRoute::Call(CallOperation::Dynamic {
                 callee: read_ordinal(&callee.value)?,
                 signature: read_list(&signature.value, |ty| self.read_type(ty))?,
+                receiver: match wire_variant(&receiver.value)? {
+                    (b"value_", []) => DynamicReceiver::Value,
+                    (b"owned_", []) => DynamicReceiver::OwnedClosure,
+                    (b"borrow", []) => DynamicReceiver::BorrowingClosure,
+                    (b"exclus", []) => DynamicReceiver::ExclusiveClosure,
+                    _ => return Err("invalid closed callable receiver route".into()),
+                },
             }),
             (b"fmtlit", []) => OperationRoute::Format(FormatOperation::Text),
             (b"fmtscl", [debug]) => OperationRoute::Format(FormatOperation::Scalar {

@@ -489,6 +489,63 @@ impl OperationClosure {
         Ok(())
     }
 
+    /// Close the value ABI and both positions of every ordinary written argument.
+    pub(crate) fn dynamic_call(
+        &mut self,
+        address: OperationAddress,
+        call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
+        receiver: incan_mir_plan_native::operation_recipe::DynamicReceiver,
+        signature: Vec<incan_mir_plan_native::PlanType>,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::{CallOperation, DynamicReceiver};
+        let (_, inputs) = signature.split_last().ok_or("checked callable has no result carrier")?;
+        if inputs.len() != call.operands.len() {
+            return Err("checked callable has an incomplete written parameter binding".into());
+        }
+        let local = call.receiver.ok_or("checked callable has no callee slot")?;
+        let callee = OperationOperand {
+            source: OperandSource::Local(local),
+            access: match receiver {
+                DynamicReceiver::Value => OperandAccess::Copy,
+                DynamicReceiver::OwnedClosure | DynamicReceiver::BorrowingClosure => OperandAccess::Shared,
+                DynamicReceiver::ExclusiveClosure => OperandAccess::Exclusive,
+            },
+            ty: None,
+        };
+        let mut arguments = std::iter::repeat_with(|| None).take(inputs.len()).collect::<Vec<_>>();
+        for (written, bound) in call.operands.iter().enumerate() {
+            let argument = arguments
+                .get_mut(bound.parameter)
+                .ok_or("checked callable has an invalid bound slot")?;
+            if argument
+                .replace(OperationOperand {
+                    source: OperandSource::Written(written),
+                    access: OperandAccess::Materialize,
+                    ty: None,
+                })
+                .is_some()
+            {
+                return Err("checked callable binds a parameter twice".into());
+            }
+        }
+        let operands = std::iter::once(Some(callee))
+            .chain(arguments)
+            .collect::<Option<Vec<_>>>()
+            .ok_or("checked callable left a parameter unbound")?;
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Call(CallOperation::Dynamic {
+                callee: 0,
+                signature,
+                receiver,
+            }),
+            operands,
+            result: call.result.map_or(OperationResult::None, OperationResult::Local),
+            effects: Vec::new(),
+        });
+        Ok(())
+    }
+
     /// Retain the verified foreign descriptor as both an executable target and a declaration occurrence.
     pub(crate) fn foreign_call(
         &mut self,

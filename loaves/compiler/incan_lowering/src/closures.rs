@@ -196,6 +196,30 @@ pub fn function_pointer_storage(body: &Body) -> Vec<i64> {
     locals
 }
 
+/// Whether checked storage fixes a callable local's pointer ABI before any specialized result can change it.
+pub(crate) fn declared_pointer_slot(body: &Body, slot: usize) -> bool {
+    let representation = body.callable_representation.as_ref();
+    representation.is_some_and(|checked| {
+        checked
+            .function_pointer_locals
+            .iter()
+            .any(|local| local.index() == slot)
+    }) || body.params.iter().any(|parameter| {
+        parameter.local.index() == slot
+            && matches!(parameter.ty, IncanType::Function { .. })
+            && representation.is_none_or(|checked| !checked.closure_holding_locals.contains(&parameter.local))
+    })
+}
+
+/// Whether the checker stored an explicit callable object rather than an inferred callable result.
+pub(crate) fn checked_callable_object(ty: &IncanType) -> bool {
+    matches!(ty, IncanType::Generic { base, .. }
+        if matches!(base.as_str(),
+            incan_semantics_core::OWNED_CALLABLE_STORAGE
+                | incan_semantics_core::BORROWING_CALLABLE_STORAGE
+                | incan_semantics_core::MUTABLE_CALLABLE_STORAGE))
+}
+
 /// Refuse callable signatures whose closure-holding contract the checker did not record.
 pub fn validate_callable_representation(body: &Body) -> Result<(), String> {
     if body.callable_representation.is_some() {

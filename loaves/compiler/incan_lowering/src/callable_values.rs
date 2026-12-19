@@ -27,6 +27,9 @@ use crate::list_values::value_operand;
 use crate::method_calls::{is_std_primitives_method, nominal_owner};
 use crate::partial_callables::partial_call_operands;
 use crate::plan_indices::table_position;
+
+#[path = "declared_callable.rs"]
+mod declared_callable;
 use crate::text_plan::owned_literal;
 use sha2::{Digest, Sha256};
 
@@ -85,6 +88,15 @@ pub fn lower_callable_value(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    use internal_models_native::namespace_operation_sites::OperationInput;
+    if let Some(cursor) = &builder.operation_cursor {
+        if let Some(claim) = cursor.claim(OperationInput::Callee) {
+            return declared_callable::lower(builder, target, arguments, destination, &claim, span);
+        }
+        if declared_callable::expects_recipe(recipe_source(builder, &target.operand), &target.binding, arguments) {
+            builder.require_operation(OperationInput::Callee)?;
+        }
+    }
     if target.operand.place.projection.is_empty()
         && let Some(local) = target.operand.place.local_id()
         && let PlanType::Model(owner, _) = builder.locals[table_position(builder.plan_local(local))].ty
@@ -101,6 +113,21 @@ pub fn lower_callable_value(
         destination,
         span,
     )
+}
+
+/// Lend stable callable storage for diagnosing a missing declared value recipe.
+fn recipe_source<'a>(builder: &'a Builder, source: &PlaceOperand) -> Option<&'a PlanType> {
+    let local = source.place.local_id().filter(|_| source.place.projection.is_empty())?;
+    let slot = builder.plan_local(local);
+    if !builder.function_pointer_locals.contains(&slot)
+        && !builder
+            .checked_local_types
+            .get(local.index())
+            .is_some_and(crate::closures::checked_callable_object)
+    {
+        return None;
+    }
+    builder.locals.get(table_position(slot)).map(|local| &local.ty)
 }
 
 /// Invoke a statically retained adopter through the exact method selected by its checked adoption.

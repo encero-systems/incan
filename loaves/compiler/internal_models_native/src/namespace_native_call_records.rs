@@ -349,7 +349,6 @@ impl NativeCallFacts {
             SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
         ) && self.arguments.is_empty()
             && self.receiver.is_some()
-            && !self.operands.is_empty()
             && self.defaults.is_empty()
     }
 

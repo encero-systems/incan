@@ -173,7 +173,11 @@ pub(super) static ROUTE: Shape = Shape {
         variant(
             b"dyn___",
             "DynamicCall",
-            &[field(P0, "0", "u64"), field(P1, "1", "list<enum@234b6c9b62c7>")],
+            &[
+                field(P0, "0", "u64"),
+                field(P1, "1", "list<enum@234b6c9b62c7>"),
+                field(P2, "2", "enum@6f7064766965"),
+            ],
         ),
         variant(b"fmtlit", "FormatText", &[]),
         variant(b"fmtscl", "FormatScalar", &[field(P0, "0", "boolean")]),
@@ -181,6 +185,17 @@ pub(super) static ROUTE: Shape = Shape {
         variant(b"inline", "Inline", &[]),
         variant(b"refdst", "RefuseDestination", &[]),
         variant(b"refopr", "RefuseOperand", POSITION),
+    ]),
+};
+
+pub(super) static DYNAMIC_RECEIVER: Shape = Shape {
+    selector: b"opdvie\0",
+    path: "incan.native-plan-operation-dynamic-receiver/1",
+    body: ShapeBody::Enum(&[
+        variant(b"value_", "Value", &[]),
+        variant(b"owned_", "OwnedClosure", &[]),
+        variant(b"borrow", "BorrowingClosure", &[]),
+        variant(b"exclus", "ExclusiveClosure", &[]),
     ]),
 };
 

@@ -294,6 +294,7 @@ pub(crate) static OPERATION_RECIPE_SCHEMA: Schema = Schema::new(&[
     &super::schema_operation_recipe::EFFECT,
     &super::schema_operation_recipe::OPERATION,
     &super::schema_operation_recipe::ROUTE,
+    &super::schema_operation_recipe::DYNAMIC_RECEIVER,
     &super::schema_operation_recipe::COMPARISON,
     &super::schema_operation_recipe::GUARDED_ARGUMENT,
     &super::schema_operation_recipe::GUARDED_BODY,

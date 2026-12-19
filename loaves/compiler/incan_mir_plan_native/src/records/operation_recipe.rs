@@ -349,7 +349,22 @@ pub enum CallOperation {
         callee: usize,
         /// Ordered parameter types followed by the result type.
         signature: Vec<PlanType>,
+        /// Checked invocation and environment access.
+        receiver: DynamicReceiver,
     },
+}
+
+/// Native invocation of a value whose ABI is known before the executable supplies its operand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DynamicReceiver {
+    /// Read a stateless item or pointer.
+    Value,
+    /// Lend an owned read-only closure for one call.
+    OwnedClosure,
+    /// Lend a borrowing environment for one call.
+    BorrowingClosure,
+    /// Lend a mutable environment exclusively for one call.
+    ExclusiveClosure,
 }
 
 /// Closed formatter instruction for one reached input.
@@ -551,7 +566,9 @@ impl OperationRoute {
             Self::Call(CallOperation::ForwardPointer { evaluator, constructor }) => {
                 helper(*evaluator) && helper(*constructor)
             }
-            Self::Call(CallOperation::Dynamic { callee, signature }) => *callee < operands && !signature.is_empty(),
+            Self::Call(CallOperation::Dynamic { callee, signature, .. }) => {
+                *callee < operands && signature.len() == operands
+            }
             Self::Format(FormatOperation::Native(effect)) => target(*effect),
             Self::Format(_) | Self::Inline | Self::Refusal(_) => true,
         };

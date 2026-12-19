@@ -395,10 +395,15 @@ pub(crate) fn checked_callable_input(
     ) {
         return None;
     }
-    let operands = crate::frame_native_operands::checked_native_operands(body, &call.binding, elements);
-    if operands.is_empty() {
-        return None;
-    }
+    let operands = if has_declared_callable_slot(body, receiver) {
+        checked_dynamic_arguments(body, &call.binding, elements)?
+    } else {
+        let operands = crate::frame_native_operands::checked_native_operands(body, &call.binding, elements);
+        if operands.is_empty() {
+            return None;
+        }
+        operands
+    };
     Some(NativeCallFacts {
         target: identity.into_owned(),
         arguments: Vec::new(),
@@ -413,6 +418,37 @@ pub(crate) fn checked_callable_input(
     })
 }
 
+/// Keep every written argument's bound slot. A direct scalar needs no additional checked payload.
+fn checked_dynamic_arguments(
+    body: &Body,
+    binding: &incan_semantics_core::body_ir::ArgumentBinding,
+    elements: &[ArgumentElement],
+) -> Option<Vec<NativeOperandFacts>> {
+    let arguments = binding.slot_arguments()?;
+    if elements.len() != arguments.len() {
+        return None;
+    }
+    arguments
+        .iter()
+        .zip(elements)
+        .map(|(bound, written)| {
+            let value = written.as_one()?;
+            Some(
+                crate::frame_native_operands::checked_body_operand(body, bound.slot, value).unwrap_or_else(|| {
+                    NativeOperandFacts {
+                        parameter: bound.slot,
+                        value: CheckedTextInput::Other,
+                        fields: Vec::new(),
+                        access: CheckedOperandAccess::Direct,
+                        indexed_field: Vec::new(),
+                        payload_steps: Vec::new(),
+                    }
+                }),
+            )
+        })
+        .collect()
+}
+
 /// Authenticate an owning higher-order call through a compiler temporary by its enclosing declaration and slot.
 /// Named bindings keep their own identity. A temporary carries the checked signature and the recorded receiver slot.
 fn callable_input_identity<'a>(body: &'a Body, local: &'a LocalDecl) -> Option<Cow<'a, CanonicalSymbolId>> {
@@ -423,9 +459,10 @@ fn callable_input_identity<'a>(body: &'a Body, local: &'a LocalDecl) -> Option<C
         return None;
     };
     if local.origin != LocalOrigin::Temporary
-        || !params
-            .iter()
-            .any(|input| matches!(input.ty.callable_view_signature(), IncanType::Function { .. }))
+        || !(crate::closures::checked_callable_object(&local.ty)
+            || params
+                .iter()
+                .any(|input| matches!(input.ty.callable_view_signature(), IncanType::Function { .. })))
     {
         return None;
     }
@@ -434,6 +471,20 @@ fn callable_input_identity<'a>(body: &'a Body, local: &'a LocalDecl) -> Option<C
         owner.declaration_name.clone(),
         SemanticSourceTargetKind::Local,
     )))
+}
+
+/// Select the stable value binding that can close before the checked body opens.
+pub(crate) fn is_declared_value_call(body: &Body, call: &NativeCallFacts) -> bool {
+    call.uses_callable_parameter() && call.receiver.is_some_and(|slot| has_declared_callable_slot(body, slot))
+}
+
+/// Keep annotations that fix the receiver before a specialized result can change it.
+fn has_declared_callable_slot(body: &Body, slot: usize) -> bool {
+    crate::closures::declared_pointer_slot(body, slot)
+        || body
+            .locals
+            .get(slot)
+            .is_some_and(|local| crate::closures::checked_callable_object(&local.ty))
 }
 
 /// Settle materialization for the written arguments under the held function's checked input signature.
@@ -445,7 +496,8 @@ pub(crate) fn declare_callable_input(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
     stored_items: &mut crate::callable_item_declarations::StoredItemUses,
-) -> Result<(), String> {
+) -> Result<Option<(incan_mir_plan_native::operation_recipe::DynamicReceiver, Vec<PlanType>)>, String> {
+    use incan_mir_plan_native::operation_recipe::DynamicReceiver;
     let slot = call.receiver.ok_or("checked callable input lost its binding")?;
     let local = frame
         .body
@@ -475,7 +527,18 @@ pub(crate) fn declare_callable_input(
         span,
         externals,
         effects,
-    )
+    )?;
+    if !is_declared_value_call(frame.body, call) {
+        return Ok(None);
+    }
+    let receiver = match value {
+        PlanType::FunctionPointer(_) => DynamicReceiver::Value,
+        PlanType::Closure(_) => DynamicReceiver::OwnedClosure,
+        PlanType::BorrowingClosure(_) => DynamicReceiver::BorrowingClosure,
+        PlanType::ExclusiveClosure(_) => DynamicReceiver::ExclusiveClosure,
+        _ => return Ok(None),
+    };
+    Ok(Some((receiver, signature)))
 }
 
 /// Whether the selector denotes source constructor fields rather than callable parameters.
