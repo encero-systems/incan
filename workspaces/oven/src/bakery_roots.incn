@@ -6,7 +6,9 @@ from std.fs import Path
 from bakery_records import (
     Fact, UnitVariant, claim_file, decode_unit_variants, name_key, record_key, staging_root, store_failure,
 )
-from bakery_selection_roots import native_selection_roots
+from bakery_selection_roots import (
+    missing_project_views, native_selection_roots, retire_missing_projects, stale_standalone_selectors,
+)
 from bakery_views import layout_identity
 from editor_view_owners import retire_unowned_editors
 from files import make_directory, read
@@ -15,13 +17,14 @@ from observation import trace
 from sealed_set import payload_record_prefixes, payload_references as sealed_payload_references
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.store import (
-    Lookup, PublicationOrder, Snapshot, SnapshotAdmission, begin, delete, get, keys_with_prefix,
-    owned, read_frame,
+    Lookup, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, delete, get, keys_with_prefix,
+    owned, read_frame, stage_delete,
 )
 from pub::incan_platform.store.collection import (
     PayloadMarking, PayloadWitnesses, StoredPayload, collect_selected_records, inspect_payloads, payload_frame,
 )
 from pub::incan_platform.store.index import IndexCursor
+from pub::incan_platform.store.pending import stage_remove_binding
 from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure, index_failure
@@ -59,7 +62,8 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     unpublished content. Unit staging is removed only under its free claim. Nothing expires by age: `keep_days`
     remains accepted for CLI compatibility and does not expire a registration.
     """
-    # 1. Expiry removes records from the current snapshot before marking their payloads.
+    # 1. Retire vanished projects before tracing the surviving selections that keep units.
+    _ = retire_missing_projects(snapshot(store).map_err(store_failure)?)?
     expired, ownership = expire_unregistered(store, installed)?
     trace(
         f"bakery {store.0}: registration collection (keep-days {keep_days} unused), expired {expired.records}/{expired.roots}",
@@ -116,7 +120,9 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     facts = units.facts
     expired = expiring(store, current, facts, registrations, installed)?
     retire_graph_bindings(store, facts, expired)?
-    remove_expired_records(order, current, expired)?
+    live = set([identity for identity in facts.keys() if identity not in expired])
+    stale = stale_standalone_selectors(current, live)?
+    remove_expired_records(order, current, expired, stale)?
     for project in registrations.orphaned:
         remove_dir_all(project.0).map_err((error) => str(error))?
     # Older stores logged superseded identities. Collection now derives eligibility from reachability.
@@ -127,24 +133,35 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     return Ok((counts, units.ownership))
 
 def remove_expired_records(
-    mut order: PublicationOrder, current: Snapshot, expired: dict[str, bool],
+    mut order: PublicationOrder, current: Snapshot, expired: dict[str, bool], stale: list[str],
 ) -> Result[None, str]:
     """Tombstone records and their name bindings in the publication that selected the expiry candidates."""
-    if len(expired) == 0:
+    if len(expired) == 0 and len(stale) == 0:
         order.release()
         return Ok(None)
     mut transaction = begin(current)
+    for key in stale:
+        stage_remove_binding(transaction, key).map_err(store_failure)?
     for identity in expired.keys():
         transaction = delete(transaction, record_key(identity))
+    if len(expired) > 0:
+        remove_expired_names(current, transaction, expired)?
+    published = order.commit([transaction]).map_err(store_failure)?
+    if let Some(notice) = published.maintenance_notice():
+        trace(notice)
+    return Ok(None)
+
+
+def remove_expired_names(
+    current: Snapshot, mut transaction: Transaction, expired: Borrowed[dict[str, bool]],
+) -> Result[None, str]:
+    """Remove only aliases whose selected units are disappearing in this collection."""
     for key in keys_with_prefix(current, name_key("")).map_err(store_failure)?:
         if let Some(value) = get(current, key).map_err(store_failure)?:
             # A damaged name binding cannot authorize expiry of any unit.
             if let Ok(identity) = read_binding(key, value):
                 if identity in expired:
-                    transaction = delete(transaction, key)
-    published = order.commit([transaction]).map_err(store_failure)?
-    if let Some(notice) = published.maintenance_notice():
-        trace(notice)
+                    stage_delete(transaction, key)
     return Ok(None)
 
 
@@ -171,12 +188,13 @@ def installed_units(store: Path, installed: list[Path], facts: dict[str, list[Fa
 
 def expiring(
     store: Path, current: Snapshot, facts: dict[str, list[Fact]], registrations: Registrations, installed: list[Path],
+    excluded_views: set[str] = set(),
 ) -> Result[dict[str, bool], str]:
     """Compute one transitive live closure, including any unit its producer still claims."""
     reaches = {identity: fact_reaches(facts[identity]) for identity in facts.keys()}
     mut roots = registrations.live + registrations.leased
     roots.extend(installed_units(store, installed, facts)?)
-    roots.extend(native_selection_roots(current)?)
+    roots.extend(native_selection_roots(current, excluded_views)?)
     registered = set(roots)
     for identity in reaches.keys():
         if identity not in registered and claim_is_held(claim_file(store, identity))?:
@@ -216,7 +234,9 @@ pub def collection_preview(store: Path, installed: list[Path] = []) -> Result[Co
     # 1. The same registrations and snapshot rule as `expire_unregistered`.
     registrations = read_registrations(store, false)?
     current = snapshot(store).map_err(store_failure)?
-    expired = expiring(store, current, snapshot_facts(current)?, registrations, installed)?
+    missing = missing_project_views(current)?
+    excluded = set([view for view in missing.keys()])
+    expired = expiring(store, current, snapshot_facts(current)?, registrations, installed, excluded)?
     # 2. A payload remains if any current record, live old snapshot or active preparation owns its digest.
     payloads = inspect_payloads(
         store_path(store),
