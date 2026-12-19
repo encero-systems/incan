@@ -210,6 +210,7 @@ pub(super) static GUARDED_ARGUMENT: Shape = Shape {
         variant(b"slice_", "Slice", &[]),
         variant(b"collct", "Collection", &[]),
         variant(b"nomnal", "Nominal", &[]),
+        variant(b"omit__", "Omitted", &[]),
     ]),
 };
 
@@ -218,6 +219,7 @@ pub(super) static GUARDED_BODY: Shape = Shape {
     path: "incan.native-plan-operation-guarded-body/1",
     body: ShapeBody::Enum(&[
         variant(b"tags__", "Tags", &[]),
+        variant(b"nonetg", "NoneTag", &[]),
         variant(
             b"borrow",
             "Borrowed",

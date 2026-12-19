@@ -32,7 +32,7 @@ pub(crate) fn place_effects(recipe: &mut OperationRecipe, place: impl Fn(usize) 
                     GuardedComparisonBody::Borrowed { target, .. } | GuardedComparisonBody::Sliced { target, .. } => {
                         update(target);
                     }
-                    GuardedComparisonBody::Tags => {}
+                    GuardedComparisonBody::Tags | GuardedComparisonBody::NoneTag => {}
                 }
             }
         },

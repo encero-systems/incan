@@ -132,6 +132,7 @@ impl StaticCollectionOperation {
         match self {
             Self::SetWrite(SetMethodId::Add) => arity == 1,
             Self::SetWrite(SetMethodId::Clear) => arity == 0,
+            Self::StructuralComparison(CheckedComparison::Equal | CheckedComparison::Unequal) => arity <= 1,
             Self::Membership
             | Self::TextComparison(_)
             | Self::StructuralComparison(_)

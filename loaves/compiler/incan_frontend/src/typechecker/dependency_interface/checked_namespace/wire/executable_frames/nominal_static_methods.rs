@@ -352,6 +352,9 @@ pub(super) fn restore_static_collection_read(
                 StaticCollectionOperation::TextComparison(_) | StaticCollectionOperation::StructuralComparison(_)
             )
         || !operation.accepts_arity(arity)
+        || matches!(operation, StaticCollectionOperation::StructuralComparison(_))
+            && arity == 0
+            && !version.has_operation_sites()
         || matches!(operation, StaticCollectionOperation::TextComparison(_)) && result.is_some()
         || matches!(
             operation,

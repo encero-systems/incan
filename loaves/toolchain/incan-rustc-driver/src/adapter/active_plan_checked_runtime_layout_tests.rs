@@ -110,6 +110,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             RecipeOmission::HashLength,
             RecipeOmission::ClosureBinding,
             RecipeOmission::ClosureScalar,
+            RecipeOmission::GuardedNone,
         ],
     )
 }
@@ -154,6 +155,7 @@ enum RecipeOmission {
     HashLength,
     ClosureBinding,
     ClosureScalar,
+    GuardedNone,
 }
 
 impl RecipeOmission {
@@ -167,12 +169,20 @@ impl RecipeOmission {
             Self::HashLength => "hash_length",
             Self::ClosureBinding => "formatted_evaluator",
             Self::ClosureScalar => "",
+            Self::GuardedNone => "guarded_none_check",
         }
     }
 
     /// Identify the operation that has to exist before the test can remove it.
     fn selects(&self, route: &incan_mir_plan_native::operation_recipe::OperationRoute) -> bool {
-        use incan_mir_plan_native::operation_recipe::{FormatOperation, OperationRoute};
+        use incan_mir_plan_native::operation_recipe::{
+            ComparisonInstruction, FormatOperation, GuardedComparisonBody, OperationRoute,
+        };
+        if matches!(self, Self::GuardedNone) {
+            return matches!(route, OperationRoute::Compare(comparison)
+                if matches!(&comparison.instruction, ComparisonInstruction::Guarded(guarded)
+                    if matches!(guarded.body, GuardedComparisonBody::NoneTag)));
+        }
         matches!(
             (self, route),
             (Self::Race, OperationRoute::Race(_))
@@ -746,7 +756,7 @@ fn verify_static_guard_signatures(
         .collect();
     assert_eq!(
         guards.len(),
-        12,
+        13,
         "fixture did not lower its direct, projected, exclusive, collection, and observation static guards"
     );
     for guard in guards {

@@ -386,6 +386,7 @@ pub(crate) fn compare_static_place(
             list_borrow(builder, place, false, span)?
         }
         GuardedArgument::Nominal => shared_nominal_argument(builder, other, reference, span)?,
+        GuardedArgument::Omitted => return Err("guarded comparison lost its written operand".into()),
     };
     let output = observation.emit_declared(
         builder,
@@ -815,6 +816,18 @@ fn optional_none_comparison(
     if none_constant(other) {
         return Ok(Some(RvalueKind::Use(literal(Constant::Bool(equal), span))));
     }
+    let comparison = if equal {
+        CheckedComparison::Equal
+    } else {
+        CheckedComparison::Unequal
+    };
+    if builder.operation_cursor.is_some() && GuardedComparison::candidate(comparison, left, right).is_some() {
+        if let Some(output) = crate::guarded_comparison_body::observe_none(builder, comparison, span)? {
+            return Ok(Some(RvalueKind::Use(output)));
+        }
+        let source = enum_comparison_place(builder, other, span)?;
+        return Ok(Some(compare_none_at(builder, &source, equal, span)?));
+    }
     if let SourceOperand::Place(read) = other
         && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
     {
@@ -831,7 +844,7 @@ fn optional_none_comparison(
 }
 
 /// Test only the discriminant of a selected Option; its payload never leaves the borrowed place.
-fn compare_none_at(
+pub(crate) fn compare_none_at(
     builder: &mut Builder,
     source: &Place,
     equal: bool,

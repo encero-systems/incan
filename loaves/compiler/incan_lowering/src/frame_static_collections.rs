@@ -6,8 +6,8 @@ use incan_mir_plan_native::{
     Callee as NativeCallee, CalleeKind, Carrier, EnumDeclaration, ExternalFunction, PlanType, SourceSpan,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentElement, Body, Callee, FormatStyle, HelperOp, Operand, OwnershipFact, Place, PlaceElem,
-    Rvalue, Statement, StatementKind, StaticDeclaration,
+    AggregateKind, ArgumentElement, BinOp, Body, Callee, Constant, FormatStyle, HelperOp, Operand, OwnershipFact,
+    Place, PlaceElem, Rvalue, Statement, StatementKind, StaticDeclaration,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{
@@ -39,7 +39,17 @@ pub(crate) fn checked_static_comparison(
         StatementKind::Assign {
             rvalue: Rvalue::BinaryOp(operator, left, right),
             ..
-        } => (CheckedComparison::from_operator(*operator)?, left, right, false),
+        } => {
+            let none = [left, right]
+                .into_iter()
+                .any(|operand| matches!(operand, Operand::Constant(Constant::None)));
+            let comparison = match (*operator, none) {
+                (BinOp::Is, true) => CheckedComparison::Equal,
+                (BinOp::IsNot, true) => CheckedComparison::Unequal,
+                (operator, _) => CheckedComparison::from_operator(operator)?,
+            };
+            (comparison, left, right, false)
+        }
         StatementKind::Call {
             callee: Callee::Helper(helper),
             args,
@@ -74,7 +84,7 @@ pub(crate) fn checked_static_comparison(
             branches: branches.to_vec(),
         },
         operation,
-        arity: 1,
+        arity: usize::from(!matches!(choice.other, Operand::Constant(Constant::None))),
         result: None,
         operands: checked_comparison_input(choice.other).into_iter().collect(),
         match_bindings: Vec::new(),

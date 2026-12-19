@@ -490,6 +490,7 @@ impl RecipePlacement<'_> {
                         GuardedArgument::Slice => b"slice_",
                         GuardedArgument::Collection => b"collct",
                         GuardedArgument::Nominal => b"nomnal",
+                        GuardedArgument::Omitted => b"omit__",
                     }),
                     self.write_guarded_body(&recipe.body)?,
                 ])],
@@ -511,6 +512,7 @@ impl RecipePlacement<'_> {
                     (b"slice_", []) => GuardedArgument::Slice,
                     (b"collct", []) => GuardedArgument::Collection,
                     (b"nomnal", []) => GuardedArgument::Nominal,
+                    (b"omit__", []) => GuardedArgument::Omitted,
                     _ => return Err("invalid native recipe guarded comparison argument".into()),
                 };
                 ComparisonInstruction::Guarded(GuardedComparisonRecipe {
@@ -531,6 +533,7 @@ impl RecipePlacement<'_> {
     fn write_guarded_body(&mut self, body: &GuardedComparisonBody) -> Result<Wire, String> {
         Ok(match body {
             GuardedComparisonBody::Tags => unit(b"tags__"),
+            GuardedComparisonBody::NoneTag => unit(b"nonetg"),
             GuardedComparisonBody::Borrowed {
                 target,
                 reference,
@@ -561,6 +564,7 @@ impl RecipePlacement<'_> {
     fn read_guarded_body(&mut self, wire: &Wire) -> Result<GuardedComparisonBody, String> {
         Ok(match wire_variant(wire)? {
             (b"tags__", []) => GuardedComparisonBody::Tags,
+            (b"nonetg", []) => GuardedComparisonBody::NoneTag,
             (b"borrow", [target, reference, negate]) => GuardedComparisonBody::Borrowed {
                 target: read_ordinal(&target.value)?,
                 reference: self.read_type(&reference.value)?,

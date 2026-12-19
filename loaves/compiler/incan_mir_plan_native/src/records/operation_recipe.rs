@@ -242,6 +242,8 @@ pub struct GuardedComparisonRecipe {
 pub enum GuardedComparisonBody<Target = usize> {
     /// Compare the tags of two checked fieldless enum values.
     Tags,
+    /// Test the observed Option's discriminant against None.
+    NoneTag,
     /// Compare two loans with the declared trait or runtime ABI.
     Borrowed {
         /// Closed target in the frame effect pool.
@@ -267,6 +269,7 @@ impl<Target> GuardedComparisonBody<Target> {
     pub fn map_target<Placed>(self, place: impl FnOnce(Target) -> Placed) -> GuardedComparisonBody<Placed> {
         match self {
             Self::Tags => GuardedComparisonBody::Tags,
+            Self::NoneTag => GuardedComparisonBody::NoneTag,
             Self::Borrowed {
                 target,
                 reference,
@@ -292,6 +295,8 @@ impl<Target> GuardedComparisonBody<Target> {
 /// Observed comparisons select the other operand's storage during declaration preparation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GuardedArgument {
+    /// A tag test requires only the guarded receiver.
+    Omitted,
     /// Borrow a checked text operand.
     Text,
     /// Lend the already evaluated slice.
@@ -504,9 +509,12 @@ impl OperationRoute {
                         _ => false,
                     };
                     let body = match &guarded.body {
-                        GuardedComparisonBody::Tags => true,
+                        GuardedComparisonBody::NoneTag => guarded.argument == GuardedArgument::Omitted,
+                        GuardedComparisonBody::Tags => guarded.argument != GuardedArgument::Omitted,
                         GuardedComparisonBody::Borrowed { target: effect, .. }
-                        | GuardedComparisonBody::Sliced { target: effect, .. } => target(*effect),
+                        | GuardedComparisonBody::Sliced { target: effect, .. } => {
+                            guarded.argument != GuardedArgument::Omitted && target(*effect)
+                        }
                     };
                     guard
                         && body

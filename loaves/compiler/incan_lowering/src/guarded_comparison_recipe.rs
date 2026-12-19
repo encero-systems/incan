@@ -58,7 +58,14 @@ pub(super) fn close(
     )?;
     let fields = checked_field_steps(frame, &root, &read.receiver.fields, intrinsics)?;
     let selected = fields.last().map_or_else(|| root.clone(), |field| field.ty.clone());
-    let (parameter, argument, body) = if selected == PlanType::String {
+    let (parameter, argument, body) = if read.arity == 0 {
+        let option = crate::options::retained_carrier_layout(frame.program.enums.len(), intrinsics, &selected)
+            .is_some_and(|(_, declaration)| declaration.carrier == incan_mir_plan_native::Carrier::Option);
+        if !option {
+            return Ok(None);
+        }
+        (None, GuardedArgument::Omitted, GuardedComparisonBody::NoneTag)
+    } else if selected == PlanType::String {
         if read.operation == StaticCollectionOperation::StructuralComparison(comparison) && read.operands.is_empty() {
             return Ok(None);
         }
@@ -77,7 +84,7 @@ pub(super) fn close(
             .declare(span);
         let target = retain_external(native, externals);
         (
-            parameter.clone(),
+            Some(parameter.clone()),
             GuardedArgument::Text,
             GuardedComparisonBody::Borrowed {
                 target,
@@ -104,7 +111,7 @@ pub(super) fn close(
             span,
             externals,
         )?;
-        (parameter, argument, body)
+        (Some(parameter), argument, body)
     };
     let receiver = shared_receiver_type(root.clone())?;
     let projection = if fields.is_empty() {
@@ -118,7 +125,7 @@ pub(super) fn close(
         native_owner,
         &format!("{binding}{lexical}"),
         receiver,
-        [parameter],
+        parameter,
         PlanType::Bool,
         span,
     );
