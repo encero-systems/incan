@@ -256,9 +256,10 @@ fn expected(records: &[CodegraphRecord]) -> Result<Vec<Value>, serde_json::Error
     Ok(values)
 }
 
+/// Match full, point and field-selected results across the two layout-9 carriers.
 #[test]
 fn every_record_kind_round_trips_through_its_typed_columns() -> Result<(), Box<dyn std::error::Error>> {
-    let records = every_kind()?;
+    let mut records = every_kind()?;
     let encoded = encode_graph(&records, Path::new("."))?;
     let graph = GraphArtifact::decode(&encoded)?;
     let expected = expected(&records)?;
@@ -270,19 +271,74 @@ fn every_record_kind_round_trips_through_its_typed_columns() -> Result<(), Box<d
         assert_eq!(graph.find(Path::new("."), id)?, vec![record.clone()], "{id}");
     }
     assert!(graph.find(Path::new("."), "missing")?.is_empty());
+    let (origins, rows) = transferred_rows(&graph)?;
+    let (origins_value, extent, version) = super::decode_origins(&origins)?;
+    assert_eq!(extent, origins.len());
+    assert_eq!(version, super::GRAPH_ARTIFACT_VERSION);
+    assert_eq!(super::origin_values(&origins_value), graph.origins()?);
+
+    assert_eq!(rows.len(), expected.len());
+    let transfer = framed_rows(&rows)?;
+    let mut projected = Vec::new();
+    super::project_store_rows(transfer.as_slice(), Path::new("."), &Default::default(), &mut projected)?;
+    assert_eq!(json_lines(&projected)?, expected);
+    let selected = BTreeMap::from([("declaration".to_owned(), vec!["record".to_owned(), "name".to_owned()])]);
+    projected.clear();
+    super::project_store_rows(transfer.as_slice(), Path::new("."), &selected, &mut projected)?;
+    assert_eq!(
+        json_lines(&projected)?,
+        graph.projected_records(Path::new("."), "", &selected)?
+    );
+
+    // One inserted file moves every following address without changing its stored semantic bytes.
+    let mut file = records
+        .iter()
+        .find_map(|record| match record {
+            CodegraphRecord::File(file) => Some(file.clone()),
+            _ => None,
+        })
+        .ok_or("no file record to extend")?;
+    file.id = "file:added.incn".into();
+    file.path = "added.incn".into();
+    records.insert(1, CodegraphRecord::File(file));
+    let edited = GraphArtifact::open(encode_graph(&records, Path::new("."))?)?;
+    let (_, moved) = transferred_rows(&edited)?;
+    assert_eq!(moved[0], rows[0]);
+    assert_eq!(moved[2..], rows[1..]);
+    Ok(())
+}
+
+/// Open the transfer's typed origins, then collect each payload without its separate ordinal address.
+fn transferred_rows(graph: &GraphArtifact) -> Result<(Vec<u8>, Vec<Vec<u8>>), Box<dyn std::error::Error>> {
     let mut transfer = Vec::new();
     graph.write_store_rows(&mut transfer)?;
-    let (_, rows) = std::str::from_utf8(&transfer)?
-        .split_once('\n')
-        .ok_or("missing transfer origins")?;
-    let mut projected = Vec::new();
-    super::project_store_rows(rows.as_bytes(), Path::new("."), &Default::default(), &mut projected)?;
-    let restored = std::str::from_utf8(&projected)?
+    let mut frames = transfer.as_slice();
+    let origins = super::store_rows::read_frame(&mut frames)?.ok_or("missing transfer origins")?;
+    let mut rows = Vec::new();
+    while let Some(address) = super::store_rows::read_frame(&mut frames)? {
+        assert!(address.starts_with(b"CRMB\x01\x01\x00"));
+        let row = super::store_rows::read_frame(&mut frames)?.ok_or("missing transfer payload")?;
+        assert!(row.starts_with(b"CRMB\x02\x01\x00"));
+        rows.push(row);
+    }
+    Ok((origins, rows))
+}
+
+/// Reassemble selected stored payloads in the decoder's binary framing.
+fn framed_rows(rows: &[Vec<u8>]) -> Result<Vec<u8>, GraphArtifactError> {
+    let mut framed = Vec::new();
+    for row in rows {
+        super::store_rows::write_frame(&mut framed, row)?;
+    }
+    Ok(framed)
+}
+
+/// Read the driver-facing projection as its exported JSON records.
+fn json_lines(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    Ok(std::str::from_utf8(bytes)?
         .lines()
         .map(serde_json::from_str)
-        .collect::<Result<Vec<Value>, _>>()?;
-    assert_eq!(restored, graph.records(Path::new("."), "")?);
-    Ok(())
+        .collect::<Result<Vec<Value>, _>>()?)
 }
 
 #[test]
@@ -683,6 +739,22 @@ fn a_cached_stable_owner_obeys_the_same_depth_limit() -> Result<(), Box<dyn std:
     }
     reference["stable_identity"] = owner.clone();
     writer.push_with_owner(reference.clone(), None)?;
+    let mut portable = Vec::new();
+    super::write_portable_rows(
+        [Ok(serde_json::to_value(header())?), Ok(reference.clone())].into_iter(),
+        &mut portable,
+    )?;
+    let graph = GraphArtifact::open(portable)?;
+    let (_, rows) = transferred_rows(&graph)?;
+    let payloads = framed_rows(&rows)?;
+    let mut projected = Vec::new();
+    super::project_store_rows(payloads.as_slice(), Path::new(""), &Default::default(), &mut projected)?;
+    let records = graph.records(Path::new(""), "")?;
+    let expected = records
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(String::from_utf8(projected)?.lines().collect::<Vec<_>>(), expected);
     let mut too_deep = stable(json!({"kind": "builtin"}), "name");
     too_deep["location"] = json!({"kind": "nested", "owner": owner, "binding_ordinal": 0});
     reference["stable_identity"] = too_deep;

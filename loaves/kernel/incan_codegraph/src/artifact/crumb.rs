@@ -13,6 +13,8 @@ mod nested;
 mod reader;
 #[path = "registry.rs"]
 mod registry;
+#[path = "store_record.rs"]
+mod store_record;
 #[path = "writer.rs"]
 mod writer;
 
@@ -28,6 +30,7 @@ use incan_crumb_codec::crumb::{
 pub(super) use directory::{decode_origins, encode_origins, read_first_row};
 pub(super) use legacy::{LEGACY_GRAPH_VERSION, LegacyGraph, RowModel};
 pub(super) use reader::GraphColumns;
+pub(super) use store_record::{StoreProjection, StoreRecords};
 pub(super) use writer::GraphWriter;
 #[cfg(test)]
 pub(super) use {model::MAX_OWNER_DEPTH as MAX_STABLE_OWNER_DEPTH, writer::split_digest};
@@ -184,7 +187,7 @@ pub(super) fn write_columns(writer: GraphWriter) -> Result<Vec<u8>, super::Graph
 }
 
 /// Describe one compiler-owned row without relying on layout or field order in a Rust type.
-fn description(selector: &[u8], model: &str, fields: &[(&[u8], &str, &str)]) -> Meta {
+pub(super) fn description(selector: &[u8], model: &str, fields: &[(&[u8], &str, &str)]) -> Meta {
     Meta::Map(vec![
         ("kind".to_string(), Meta::Text("Record".to_string())),
         ("nominal".to_string(), Meta::Binary(selector.to_vec())),

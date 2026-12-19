@@ -1,5 +1,5 @@
 //! The read-only reader of layout 8, the graph layout before typed columns, kept so that a graph a published Loaf
-//! carries in that layout stays readable. The independent graph store uses the same individual row codec.
+//! carries in that layout stays readable. Historical Bakery graphs also use this reader.
 //!
 //! After the origins row, layout 8 holds a record directory (shared field names, record kinds and paged ranges) and
 //! then one Crumb row per record. Each row's model wraps a 32-byte digest of the record's identity and a Crumb
@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 
 use super::super::GraphArtifactError;
 use super::hash::{self, Value};
-use super::rows::{self, Meta, ReadInputs, Record, Rows, Stored, admit, read_rows};
-use super::{Budget, MAX_PAYLOAD_BYTES, PAYLOAD_BUDGET_BYTES, decode_directory, description, row_write};
+use super::rows::{self, Meta, ReadInputs, Record, Stored, admit, read_rows};
+use super::{Budget, MAX_PAYLOAD_BYTES, PAYLOAD_BUDGET_BYTES, decode_directory, description};
 
 /// The layout this reader reads.
 pub(in crate::artifact) const LEGACY_GRAPH_VERSION: u32 = 8;
@@ -190,50 +190,6 @@ impl RowModel {
             return Err(malformed("unsupported graph wire schema"));
         }
         Ok(Json::Object(value))
-    }
-
-    /// Encode one independent store row, using only the field names that row references.
-    pub(in crate::artifact) fn encode(
-        &self,
-        id: &str,
-        value: Json,
-    ) -> Result<(Vec<String>, Vec<u8>), GraphArtifactError> {
-        let mut names = BTreeMap::new();
-        let value = project(value, &mut names)?;
-        let mut fields = vec![String::new(); names.len()];
-        for (name, slot) in names {
-            fields[usize::try_from(slot).map_err(|_| malformed("invalid graph field slot"))?] = name;
-        }
-        let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
-        let mut payload = Vec::new();
-        rows::encode_metadata(&value, &mut payload, &mut budget)
-            .map_err(|_| malformed("cannot encode graph row value"))?;
-        if payload.len() > MAX_PAYLOAD_BYTES {
-            return Err(malformed("graph row exceeds its payload limit"));
-        }
-        let binary = |identity: &[u8], value: Vec<u8>| hash::Field {
-            identity: identity.to_vec(),
-            canonical: true,
-            absent: 'r',
-            value: Value::Binary(value.into()),
-        };
-        let row = row_write::write_rows(&Rows {
-            dictionary: Arc::clone(&self.dictionary),
-            records: vec![Record {
-                slot: 0,
-                read_allowance: None,
-                value: Value::Record(vec![
-                    binary(b"id____", Sha256::digest(id.as_bytes()).to_vec()),
-                    binary(b"value_", payload),
-                ]),
-                origin: 0,
-                length: 0,
-            }],
-            sealed: false,
-            consumed: 0,
-        })
-        .ok_or_else(|| malformed("cannot encode graph row"))?;
-        Ok((fields, row))
     }
 
     /// Restore the payload of one row, refusing another model, record count or identity digest at that address.
@@ -431,41 +387,4 @@ fn number(value: &Value) -> Result<u64, GraphArtifactError> {
 /// Identify an unreadable layout-8 graph.
 fn malformed(reason: &str) -> GraphArtifactError {
     GraphArtifactError::Malformed(reason.into())
-}
-
-/// Lower a projected graph value into the ordinary Crumb value grammar without preserving a second wire codec.
-fn project(value: Json, names: &mut BTreeMap<String, u32>) -> Result<Meta, GraphArtifactError> {
-    Ok(match value {
-        Json::Null => Meta::Null,
-        Json::Bool(value) => Meta::Boolean(value),
-        Json::Number(value) => {
-            if let Some(value) = value.as_i64() {
-                Meta::Integer(i128::from(value))
-            } else if let Some(value) = value.as_u64() {
-                Meta::Integer(i128::from(value))
-            } else {
-                let float = value.as_f64().ok_or_else(|| malformed("invalid graph number"))?;
-                Meta::Binary(float.to_le_bytes().to_vec())
-            }
-        }
-        Json::String(value) => Meta::Text(value),
-        Json::Array(values) => Meta::List(
-            values
-                .into_iter()
-                .map(|value| project(value, names))
-                .collect::<Result<_, _>>()?,
-        ),
-        Json::Object(values) => {
-            let mut fields = Vec::with_capacity(values.len());
-            for (name, value) in values {
-                let next = u32::try_from(names.len()).map_err(|_| malformed("too many graph field names"))?;
-                let index = *names.entry(name).or_insert(next);
-                fields.push(Meta::List(vec![
-                    Meta::Integer(i128::from(index)),
-                    project(value, names)?,
-                ]));
-            }
-            Meta::Map(vec![("fields".to_owned(), Meta::List(fields))])
-        }
-    })
 }

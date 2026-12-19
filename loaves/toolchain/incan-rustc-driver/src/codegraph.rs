@@ -129,27 +129,35 @@ pub fn reencode(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-/// Transfer one checked publication to Oven's store writer as independently encoded rows.
+/// Transfer one checked publication to Oven as a binary sequence of typed origins, addresses and data records.
 pub fn store_rows(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [path] = arguments else {
         return Err("usage: --codegraph-store-rows GRAPH".into());
     };
-    let graph = incan_codegraph::artifact::GraphArtifact::decode(&std::fs::read(path)?)?;
+    let graph = incan_codegraph::artifact::GraphArtifact::open(std::fs::read(path)?)?;
     let mut output = BufWriter::new(std::io::stdout().lock());
     graph.write_store_rows(&mut output)?;
     output.flush()?;
     Ok(())
 }
 
-/// Render the selected committed rows for the caller's root and requested field projection.
+/// Render selected committed records, using the historical decoder only for historical Bakery rows.
 pub fn read_store_rows(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let [input, root, fields] = arguments else {
-        return Err("usage: --read-codegraph-store-rows INPUT ROOT FIELDS_JSON".into());
-    };
-    let fields = serde_json::from_str(fields)?;
-    let file = BufReader::new(std::fs::File::open(input)?);
+    use incan_codegraph::artifact::{project_legacy_store_rows, project_store_rows};
     let mut output = BufWriter::new(std::io::stdout().lock());
-    incan_codegraph::artifact::project_store_rows(file, Path::new(root), &fields, &mut output)?;
+    match arguments {
+        [input, root, fields] => {
+            let file = BufReader::new(std::fs::File::open(input)?);
+            project_store_rows(file, Path::new(root), &serde_json::from_str(fields)?, &mut output)?;
+        }
+        [input, root, fields, mode] if mode == "legacy" => {
+            let file = BufReader::new(std::fs::File::open(input)?);
+            project_legacy_store_rows(file, Path::new(root), &serde_json::from_str(fields)?, &mut output)?;
+        }
+        _ => {
+            return Err("usage: --read-codegraph-store-rows INPUT ROOT FIELDS_JSON [legacy]".into());
+        }
+    };
     output.flush()?;
     Ok(())
 }

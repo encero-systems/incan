@@ -16,7 +16,7 @@ use super::super::GraphArtifactError;
 use super::column_access::{ColumnView, PointRead};
 use super::hash::Value;
 use super::model::{self, Form, KINDS, Presence, TABLES, Table};
-use super::{Budget, PAYLOAD_BUDGET_BYTES, nested, registry, writer};
+use super::{Budget, PAYLOAD_BUDGET_BYTES, nested, registry, rows::Stored, writer};
 
 /// An opened graph envelope and the group holding each record kind and table.
 pub(in crate::artifact) struct GraphColumns {
@@ -237,6 +237,77 @@ impl GraphColumns {
         })
     }
 
+    /// Visit each portable record once, keeping the registry cells in their source-owned physical types.
+    pub(in crate::artifact) fn visit_store(
+        &self,
+        data: &[u8],
+        mut emit: impl FnMut(usize, usize, Json, Option<(&Stored, [Value; 2])>) -> Result<(), GraphArtifactError>,
+    ) -> Result<(), GraphArtifactError> {
+        let mut cells = Cells::new(self, data, true);
+        let order_group = self.tables[table_position(Table::Order)].ok_or_else(|| malformed("missing graph order"))?;
+        let order = cells.column(order_group, 0)?;
+        let registry_fields: Vec<_> = KINDS
+            .iter()
+            .find(|kind| kind.tag == "registry")
+            .ok_or_else(|| malformed("missing graph registry model"))?
+            .fields()
+            .filter(|field| field.form != Form::RegistryValue)
+            .map(|field| field.name.to_owned())
+            .collect();
+        self.visit_order(order, |position, kind, row| {
+            if KINDS[kind].tag != "registry" {
+                return emit(position, kind, cells.record(kind, row, None)?, None);
+            }
+            let record = cells.record(kind, row, Some(&registry_fields))?;
+            let group = self.kinds[kind].ok_or_else(|| malformed("missing graph registry records"))?;
+            let mut indices = KINDS[kind]
+                .fields()
+                .enumerate()
+                .filter(|(_, field)| field.form == Form::RegistryValue);
+            let mut registry_ordinal = || -> Result<u64, GraphArtifactError> {
+                let (field, _) = indices.next().ok_or_else(|| malformed("missing graph registry cell"))?;
+                number(&cells.get(group, self.parts[kind][field][0], row)?)
+            };
+            let ordinal = registry_ordinal()?;
+            if ordinal != registry_ordinal()? {
+                return Err(malformed("graph registry cells disagree on their source row"));
+            }
+            let identity = record
+                .get("registry_identity")
+                .and_then(Json::as_str)
+                .ok_or_else(|| malformed("missing graph registry identity"))?;
+            let (group, row) = self.registry_location(identity, ordinal)?;
+            let schema = &self.view.dictionary()[self.view.groups()[group].slot()];
+            emit(
+                position,
+                kind,
+                record,
+                Some((schema, [cells.get(group, 0, row)?, cells.get(group, 1, row)?])),
+            )
+        })
+    }
+
+    /// The closed registry descriptions from which independent store rows select their own reachable models.
+    pub(in crate::artifact) fn store_dictionary(&self) -> &[Stored] {
+        self.view.dictionary()
+    }
+
+    /// Resolve a checked registry ordinal against the source identity bound by its description.
+    fn registry_location(&self, identity: &str, ordinal: u64) -> Result<(usize, usize), GraphArtifactError> {
+        let owner = u32::try_from(ordinal >> 32).map_err(|_| malformed("invalid graph registry group"))?;
+        let group = *self
+            .registry_groups
+            .get(&owner)
+            .ok_or_else(|| malformed("missing graph registry owner"))?;
+        let slot = self.view.groups()[group].slot();
+        if registry::group_identity(&self.view.dictionary()[slot]).is_none_or(|(_, bound)| bound != identity) {
+            return Err(malformed("graph registry row names a different owner"));
+        }
+        let row =
+            usize::try_from(ordinal & u64::from(u32::MAX)).map_err(|_| malformed("invalid graph registry row"))?;
+        Ok((group, row))
+    }
+
     /// Check that the order lists the exact record roster and visit each address with its export position.
     fn visit_order(
         &self,
@@ -352,20 +423,9 @@ impl<'a> Cells<'a> {
             .position(|field| field.name == "registry_identity")
             .ok_or_else(|| malformed("missing graph registry identity model"))?;
         let identity = text(&self.get(from, self.graph.parts[kind][identity_field][0], row)?)?;
-        let owner = u32::try_from(ordinal >> 32).map_err(|_| malformed("invalid graph registry group"))?;
-        let group = *self
-            .graph
-            .registry_groups
-            .get(&owner)
-            .ok_or_else(|| malformed("missing graph registry owner"))?;
+        let (group, row) = self.graph.registry_location(&identity, ordinal)?;
         let slot = self.graph.view.groups()[group].slot();
-        let entry = &self.graph.view.dictionary()[slot];
-        if registry::group_identity(entry).is_none_or(|(_, bound)| bound != identity) {
-            return Err(malformed("graph registry row names a different owner"));
-        }
         let column = usize::from(field == "key");
-        let row =
-            usize::try_from(ordinal & u64::from(u32::MAX)).map_err(|_| malformed("invalid graph registry row"))?;
         let value = self.get(group, column, row)?;
         let dictionary = self.graph.view.dictionary();
         registry::decode(value, &dictionary[slot].fields[column].storage, dictionary)

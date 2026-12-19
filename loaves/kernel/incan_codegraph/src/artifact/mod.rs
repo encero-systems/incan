@@ -7,7 +7,7 @@ mod crumb;
 mod paths;
 mod store_rows;
 
-pub use store_rows::project_store_rows;
+pub use store_rows::{project_legacy_store_rows, project_store_rows};
 
 use crate::CodegraphRecord;
 use crumb::{

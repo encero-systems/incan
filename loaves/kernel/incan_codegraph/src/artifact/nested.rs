@@ -114,6 +114,14 @@ object!(STABLE, b"gnstab",
     b"locatn" "location" Record(&LOCATION);
     b"signtr" "signature" Text, Omit;
 );
+object!(STORE_OWNER, b"gnsown",
+    b"nspace" "namespace" Text;
+    b"origin" "origin" Record(&ORIGIN);
+    b"name__" "declaration_name" Text;
+    b"kind__" "declaration_kind" Text;
+    b"ord___" "binding_ordinal" Count, Omit;
+    b"signtr" "signature" Text, Omit;
+);
 tagged!(ORIGIN, b"gnorig",
     b"module" "module" { b"path__" "path" List(&Text); }
     b"packge" "package" { b"librry" "library" Text; b"path__" "module_path" List(&Text); }
@@ -212,6 +220,9 @@ object!(DIMENSION, b"gncapa",
 /// A compiler-owned nested field in a graph record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Nested {
+    Canonical,
+    Stable,
+    Span,
     Package,
     Contexts,
     Bindings,
@@ -230,6 +241,9 @@ impl Nested {
     /// Select the compiler model of the complete cell.
     fn shape(self) -> Shape {
         match self {
+            Self::Canonical => Record(&CANONICAL),
+            Self::Stable => Shape::ModelList(&STORE_OWNER),
+            Self::Span => Record(&SPAN),
             Self::Package => Record(&PACKAGE),
             Self::Contexts => Shape::ModelList(&CONTEXT),
             Self::Bindings => Shape::ModelList(&BINDING),
@@ -252,13 +266,81 @@ impl Nested {
 
     /// Check the wire fields and lower to a typed cell using the compiler's identities.
     pub(super) fn encode(self, value: Json) -> Result<Value, GraphArtifactError> {
+        let value = if self == Self::Stable {
+            owner_chain(value)?
+        } else {
+            value
+        };
         self.shape().encode(value, 0)
     }
 
     /// Restore the historical wire shape from the admitted cell.
     pub(super) fn decode(self, value: Value) -> Result<Json, GraphArtifactError> {
-        self.shape().decode(value)
+        let value = self.shape().decode(value)?;
+        if self == Self::Stable {
+            restore_owners(value)
+        } else {
+            Ok(value)
+        }
     }
+}
+
+/// Store one flat typed element per stable owner, including the binding ordinal that links it to the next owner.
+fn owner_chain(mut value: Json) -> Result<Json, GraphArtifactError> {
+    let mut owners = vec![];
+    for _ in 0..=super::model::MAX_OWNER_DEPTH {
+        let Json::Object(mut owner) = value else {
+            return Err(bad_type());
+        };
+        let Some(Json::Object(mut location)) = owner.remove("location") else {
+            return Err(bad_type());
+        };
+        match location.remove("kind").as_ref().and_then(Json::as_str) {
+            Some("nested") => {
+                let ordinal = location.remove("binding_ordinal").ok_or_else(bad_type)?;
+                value = location.remove("owner").ok_or_else(bad_type)?;
+                if !location.is_empty() {
+                    return Err(bad_type());
+                }
+                owner.insert("binding_ordinal".into(), ordinal);
+                owners.push(Json::Object(owner));
+            }
+            Some("module_level") if location.is_empty() => {
+                owners.push(Json::Object(owner));
+                return Ok(Json::Array(owners));
+            }
+            _ => return Err(bad_type()),
+        }
+    }
+    Err(malformed("graph stable owners nest too deeply"))
+}
+
+/// Reconstruct the stable wire identity from its leaf back to the declaration naming that owner chain.
+fn restore_owners(value: Json) -> Result<Json, GraphArtifactError> {
+    let Json::Array(owners) = value else {
+        return Err(bad_type());
+    };
+    if owners.len() > super::model::MAX_OWNER_DEPTH + 1 {
+        return Err(malformed("graph stable owners nest too deeply"));
+    }
+    let mut tail = None;
+    for value in owners.into_iter().rev() {
+        let Json::Object(mut owner) = value else {
+            return Err(bad_type());
+        };
+        let location = match (owner.remove("binding_ordinal"), tail) {
+            (None, None) => serde_json::json!({"kind": "module_level"}),
+            (Some(ordinal), Some(nested)) => Json::Object(Map::from_iter([
+                ("kind".into(), Json::String("nested".into())),
+                ("binding_ordinal".into(), ordinal),
+                ("owner".into(), nested),
+            ])),
+            _ => return Err(bad_type()),
+        };
+        owner.insert("location".into(), location);
+        tail = Some(Json::Object(owner));
+    }
+    tail.ok_or_else(bad_type)
 }
 
 /// All nested models named by the compiler's column descriptions or their member types.
@@ -291,6 +373,11 @@ pub(super) fn descriptions() -> impl Iterator<Item = ([u8; 7], Meta)> {
     ]
     .into_iter()
     .map(Model::description)
+}
+
+/// Describe the flat owner model used only by independent store records.
+pub(super) fn store_owner_description() -> ([u8; 7], Meta) {
+    STORE_OWNER.description()
 }
 
 impl Shape {
