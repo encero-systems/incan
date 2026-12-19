@@ -82,7 +82,7 @@ Standard packages compile as ordinary Loaves, and Rust dependencies come from th
   <a class="inc-route-card" href="language/tutorials/typed_data_processor/"><span class="inc-eyebrow">Typed data</span><strong>Run a typed data processor</strong><span>Model JSON, handle file failures, test the transformation, and produce a typed report.</span></a>
   <a class="inc-route-card" href="language/tutorials/build_your_first_api/"><span class="inc-eyebrow">Web</span><strong>Run a typed API</strong><span>Build a native server and exercise checked routes, path parameters, and response models.</span></a>
   <a class="inc-route-card" href="language/tutorials/async_worker_pipeline/"><span class="inc-eyebrow">Async</span><strong>Run an async worker</strong><span>Spawn tasks, preserve typed join failures, and bound slow work with a deadline.</span></a>
-  <a class="inc-route-card" href="language/tutorials/add_a_rust_crate/"><span class="inc-eyebrow">Rust crate</span><strong>Bake a crate boundary</strong><span>Keep Rust-facing calls narrow, lock the dependency, and reuse an explicit project extension.</span></a>
+  <a class="inc-route-card" href="language/tutorials/add_a_rust_crate/"><span class="inc-eyebrow">Rust crate</span><strong>Add a Rust crate</strong><span>Lock the Rust dependency and build with the installed registry closure.</span></a>
 </div>
 
 </section>
@@ -92,9 +92,9 @@ Standard packages compile as ordinary Loaves, and Rust dependencies come from th
 <span class="inc-flow-arrow"><img src="shared/incapunk/icons/arrow-right.svg" alt=""></span>
 <div class="inc-flow-step inc-tone-gold"><img src="shared/incapunk/icons/workflow.svg" alt=""><strong>Plan</strong><span>Ownership without ceremony</span></div>
 <span class="inc-flow-arrow"><img src="shared/incapunk/icons/arrow-right.svg" alt=""></span>
-<div class="inc-flow-step inc-tone-cyan"><img src="shared/incapunk/icons/file-code.svg" alt=""><strong>Emit</strong><span>Inspectable Rust</span></div>
+<div class="inc-flow-step inc-tone-cyan"><img src="shared/incapunk/icons/file-code.svg" alt=""><strong>Lower</strong><span>Checked native plan</span></div>
 <span class="inc-flow-arrow"><img src="shared/incapunk/icons/arrow-right.svg" alt=""></span>
-<div class="inc-flow-step inc-tone-cyan"><img src="shared/incapunk/icons/shield-check.svg" alt=""><strong>Verify</strong><span>rustc checks the handoff</span></div>
+<div class="inc-flow-step inc-tone-cyan"><img src="shared/incapunk/icons/shield-check.svg" alt=""><strong>Compile</strong><span>Pinned rustc backend</span></div>
 <span class="inc-flow-arrow"><img src="shared/incapunk/icons/arrow-right.svg" alt=""></span>
 <div class="inc-flow-step inc-tone-gold"><img src="shared/incapunk/icons/rocket.svg" alt=""><strong>Ship</strong><span>Native binary</span></div>
 </div>
@@ -121,14 +121,14 @@ Standard packages compile as ordinary Loaves, and Rust dependencies come from th
 
 ## Incan vs Rust, side by side.
 
-Same intent, same output. The Incan side stays Python-shaped and typed; Rust remains the artifact you can inspect when ownership and native deployment matter.
+These two examples implement the same behavior. Incan builds a native executable and exposes checked declarations and relationships through codegraph inspection.
 
 </div>
 
 <div class="inc-code-proof__checks">
 <span>Clear models</span>
 <span>No borrow ceremony</span>
-<span>Inspectable artifact</span>
+<span>Codegraph inspection</span>
 <span>Native path</span>
 </div>
 
@@ -303,7 +303,7 @@ Incan plans the Rust-facing ownership path. You keep writing clear application c
 
 ## Try Incan. Break it. Help shape it.
 
-Incan is beta software. Run it, inspect the generated artifacts, and compare it with Python and Rust on real application code. The project earns trust through feedback.
+Incan is beta software. Run it, inspect the checked codegraph, and compare it with Python and Rust on real application code. The project earns trust through feedback.
 
 </div>
 

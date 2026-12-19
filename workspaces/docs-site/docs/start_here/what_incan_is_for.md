@@ -29,7 +29,7 @@ That does not mean Incan is Python compatibility tooling or a Rust replacement. 
 
 ## Current beta versus 1.0 direction
 
-Incan is development software. Dev.8 compiles checked Body IR through the pinned Rust compiler and consumes standard packages as ordinary Loaves. Its public tooling exposes source diagnostics, unit descriptions and checked codegraph records. The [CLI reference](../tooling/reference/cli_reference.md) specifies the installed command surface.
+Incan is development software. The 0.6 toolchain compiles checked Body IR through the pinned Rust compiler and consumes standard packages as ordinary Loaves. Its public tooling exposes source diagnostics, unit descriptions and checked codegraph records. The [CLI reference](../tooling/reference/cli_reference.md) specifies the installed command surface.
 
 The 1.0 direction is:
 

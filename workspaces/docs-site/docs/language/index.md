@@ -42,4 +42,4 @@ This section owns Incan source: syntax, semantics, patterns, and the mental mode
 
 For installation, projects, commands, editor support, reports, and CI, continue to [Tooling](../tooling/index.md). RFCs remain [design records for contributors](../RFCs/index.md), not a prerequisite for learning the language.
 
-The [typed data processor](tutorials/typed_data_processor.md), [typed API](tutorials/build_your_first_api.md), [async worker](tutorials/async_worker_pipeline.md), and [external Rust crate](tutorials/add_a_rust_crate.md) are executable 0.5 projects. Standard-library work reuses the full toolchain Loaf; project-specific dependencies enter through an explicit Oven bake rather than a hidden Cargo fallback.
+The [typed data processor](tutorials/typed_data_processor.md), [typed API](tutorials/build_your_first_api.md), [async worker](tutorials/async_worker_pipeline.md), and [external Rust crate](tutorials/add_a_rust_crate.md) run with the installed development toolchain. Standard packages ship as compiled Loaves, and Oven resolves declared Rust dependencies from the installed registry closure.
