@@ -359,8 +359,8 @@ fn definitions(names: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 /// A unit without a native-interface record still gives every function its record input when the report's native
-/// definitions name them all, so native incremental reuse can track each definition; a report naming only some
-/// keeps the unit an ordinary compilation.
+/// definitions name them all. A partial report stays an ordinary compilation. When an interface is present,
+/// the reader requires a nonempty encoded plan before selecting the same definition inputs.
 #[test]
 fn native_definitions_give_every_function_an_input_without_an_interface() -> Result<(), Box<dyn std::error::Error>> {
     let report = tempfile::tempdir()?;
@@ -378,6 +378,22 @@ fn native_definitions_give_every_function_an_input_without_an_interface() -> Res
     std::fs::write(report.path().join(NATIVE_DEFINITIONS), definitions(&names[..1])?)?;
     let partial = fixture_reader(plan(&names), report.path(), Vec::new())?;
     assert!(!partial.has_record_inputs());
+
+    // Restore complete definition coverage and exercise the separate interface admission.
+    std::fs::write(report.path().join(NATIVE_DEFINITIONS), definitions(&names)?)?;
+    let interface = report.path().join(native_interface_filename());
+    std::fs::write(
+        &interface,
+        encode_native_interface(&NativeInterface { plan: Vec::new() })?,
+    )?;
+    let refused = fixture_reader(plan(&names), report.path(), Vec::new());
+    assert!(matches!(refused, Err(reason) if reason.contains("native-interface record has no encoded plan")));
+
+    let unit = plan(&names);
+    let payload = encode_record_plan(&unit)?;
+    std::fs::write(&interface, encode_native_interface(&NativeInterface { plan: payload })?)?;
+    let reader = fixture_reader(unit, report.path(), Vec::new())?;
+    assert!(names.iter().all(|name| reader.function_input(name).is_some()));
     Ok(())
 }
 
