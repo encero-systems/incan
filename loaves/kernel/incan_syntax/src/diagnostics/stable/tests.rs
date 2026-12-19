@@ -186,10 +186,25 @@ fn stable_diagnostic_keeps_cross_file_declarations_out_of_primary_source_coordin
     Ok(())
 }
 
+/// Retired SDK codes remain discoverable as historical explanations.
+#[test]
+fn retired_sdk_diagnostics_keep_catalog_explanations() -> Result<(), Box<dyn std::error::Error>> {
+    for code in ["INCAN-I0101", "INCAN-I0102"] {
+        let entry = explain(code).ok_or_else(|| format!("missing catalog explanation for {code}"))?;
+        assert_eq!(entry.code, code);
+        assert!(entry.title.ends_with("(retired)"), "{code}: {}", entry.title);
+        assert!(
+            entry.explanation.contains("no longer emitted"),
+            "{code}: {}",
+            entry.explanation
+        );
+    }
+    Ok(())
+}
+
+/// Active provider import refusals retain distinct stable codes and explanations.
 #[test]
 fn provider_import_failures_use_distinct_stable_codes() {
-    let disabled = errors::sdk_component_disabled("std.web", "stdlib-web", Span::default());
-    let unavailable = errors::sdk_component_unavailable("std.web", "stdlib-web", "incan@0.5.0", Span::default());
     let gated = errors::pub_library_symbol_requires_features(
         "JsonReport",
         "reporting",
@@ -197,8 +212,6 @@ fn provider_import_failures_use_distinct_stable_codes() {
         Span::default(),
     );
 
-    assert_eq!(code_for_error(&disabled, DiagnosticPhase::Import), "INCAN-I0101");
-    assert_eq!(code_for_error(&unavailable, DiagnosticPhase::Import), "INCAN-I0102");
     assert_eq!(code_for_error(&gated, DiagnosticPhase::Import), "INCAN-I0103");
     let loop_refusal = errors::import_link_loop(
         &[
@@ -217,8 +230,11 @@ fn provider_import_failures_use_distinct_stable_codes() {
     );
 
     assert_eq!(code_for_error(&loop_refusal, DiagnosticPhase::Import), "INCAN-I0104");
-    for code in ["INCAN-I0101", "INCAN-I0102", "INCAN-I0103", "INCAN-I0104"] {
-        assert!(explain(code).is_some(), "{code} must have a catalog explanation");
+    for code in ["INCAN-I0103", "INCAN-I0104"] {
+        assert!(
+            explain(code).is_some_and(|entry| !entry.title.ends_with("(retired)")),
+            "{code} must have an active catalog explanation"
+        );
     }
 }
 
