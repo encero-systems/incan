@@ -11,11 +11,11 @@ from oven_test_program import PROJECT_RESERVATION_BYTES, selected_builder_bakery
 from release_memory import guarded_release_memory, release_launch_reserve, small_release_host
 from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, native_generations
 from std.fs import Path
+from release_relocation import audit_relocation
 from verify_installation import (
     CENSUS_WORKER_RESERVATION_BYTES,
     Installation,
     LSP_CONTRACT_CASE,
-    audit_relocation,
     builder_environment,
     census_jobs,
     installed_verification_failure,

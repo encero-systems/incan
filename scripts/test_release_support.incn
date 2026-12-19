@@ -58,10 +58,9 @@ from release_verification_fixture import assert_installed_verification_retention
 from release_verifier_teardown import finish_installed_verifier
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
 from verification_options import parse_verification_options
+from release_relocation import audit_relocation, require_pristine_relocation_inputs
 from verify_installation import (
-    audit_relocation,
     census_arguments,
-    require_pristine_relocation_inputs,
     require_shipped_standard_sources,
 )
 from relink import absolute_manifest
@@ -1053,6 +1052,14 @@ def test_relocation_audit_reads_anchored_native_references() -> Result[None, str
     anchored = "{\"externs\": " + externs + ", \"macro_externs\": " + macros + ", \"search\": [\"sibling:.\"]}\n"
     write(closure, anchored)?
     audit_relocation(home, [])?
+    carrier = toolchain.joinpath("binary")
+    io_result(carrier.write_bytes(b"\xff/build-root/payload"))?
+    audit_relocation(home, ["/build-root"])?
+    write(closure, "{\"note\":\"built from /build-root/payload\"}\n")?
+    match audit_relocation(home, ["/build-root"]):
+        Ok(_) => return Err("the relocation audit accepted a builder path in native JSON")
+        Err(message) => assert message == "installed records name the builder: /build-root", message
+
     return Ok(None)
 
 

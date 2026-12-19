@@ -31,6 +31,7 @@ from oven_test_program import (
 )
 from release_helpers import command_text
 from release_memory import guarded_release_memory
+from release_relocation import audit_relocation, require_pristine_relocation_inputs
 from release_residents import ReleaseResidents
 from release_script_tests import GATE as RELEASE_SCRIPT_TESTS, ScriptTests
 from release_support import (
@@ -670,77 +671,6 @@ def installed_contract_report(installation: Installation) -> Result[BaselineRepo
     )
 
 
-pub def audit_relocation(home: Path, builder_paths: list[str]) -> Result[None, str]:
-    """Refuse stale generations and nonlocal paths in portable installed content after local observations may exist."""
-    installation = io_result(home.resolve())?
-    toolchain = installed_toolchain(installation)?
-    if not toolchain.is_dir():
-        return Err(f"missing installed toolchain: {toolchain.0}")
-    if len(io_result(toolchain.rglob("*.previous.*"))?) > 0:
-        return Err("stale toolchain generation")
-    for document in release_json_documents(toolchain)?:
-        value = JsonValue
-            .parse(read(document)?)
-            .map_err((error) => f"{document.0}: {error.message()}")?
-        for observed in strings_and_keys(value)?:
-            path = audited_path(observed)
-            if path.startswith("/") and path != installation.0 and not path.startswith(installation.0 + "/"):
-                return Err(f"nonportable toolchain JSON {document.0}: {observed}")
-    # One walk and one read of each installed file serve every builder path.
-    builders = [builder for builder in builder_paths if builder != ""]
-    if len(builders) == 0:
-        return Ok(None)
-    for document in io_result(toolchain.rglob("*"))?:
-        if document.is_file() and not is_relocation_observation_cache(document):
-            match document.read_text("utf-8", "strict"):
-                Ok(text) =>
-                    for builder in builders:
-                        if f"{builder}/" in text:
-                            return Err(f"installed records name the builder: {builder}")
-                # Content that is not UTF-8 text, such as an executable, holds no records; a file that cannot be read
-                # leaves the audit unfinished.
-                Err(error) =>
-                    if error.operation != "decode":
-                        return Err(f"cannot audit installed file: {error.message()}")
-    return Ok(None)
-
-
-pub def require_pristine_relocation_inputs(home: Path) -> Result[None, str]:
-    """Require the archive to contain no path-keyed observation cache before installed commands regenerate them."""
-    toolchain = installed_toolchain(io_result(home.resolve())?)?
-    if not toolchain.is_dir():
-        return Err(f"missing installed toolchain: {toolchain.0}")
-    for name in ["native", "loaves"]:
-        directory = toolchain.joinpath(name)
-        if not directory.is_dir():
-            continue
-        for pattern in ["*observations.crumb", "*observations.json"]:
-            caches = io_result(directory.rglob(pattern))?
-            if len(caches) > 0:
-                return Err(f"installed archive retained path-keyed observations: {caches[0].0}")
-    return Ok(None)
-
-
-def release_json_documents(toolchain: Path) -> Result[list[Path], str]:
-    """Select release-owned metadata, excluding vendored registry sources and the Rust sysroot."""
-    mut documents = [toolchain.joinpath("toolchain.json")]
-    for name in ["native", "loaves"]:
-        directory = toolchain.joinpath(name)
-        if directory.is_dir():
-            documents += [path for path in io_result(directory.rglob("*.json"))? if not is_relocation_observation_cache(
-                path,
-            )]
-    for name in ["closure.json", "selected.json"]:
-        document = toolchain.joinpath("registry").joinpath(name)
-        if document.is_file():
-            documents.append(document)
-    return Ok(documents)
-
-
-def is_relocation_observation_cache(path: Path) -> bool:
-    """Recognize the path-keyed caches archive packing excludes and installed use recreates locally."""
-    return path.name().ends_with("observations.crumb") or path.name().ends_with("observations.json")
-
 
 def prepare(output: Path, jobs: int, timeout_seconds: int) -> Result[Installation, str]:
     """Resolve installed commands and create one retained `run.*` evidence directory."""
@@ -1230,33 +1160,6 @@ def owns_rust_facet(manifest: str) -> bool:
         if selected == "[rust]" or selected == "[[rust.bin]]":
             return true
     return false
-
-
-def audited_path(observed: str) -> str:
-    """
-    The path one JSON string names for the relocation audit. An `absolute:` native-closure reference names the path
-    after its anchor; `sibling:`, `toolchain:` and `bakery:` references resolve inside a home and stay as written.
-    """
-    parts = observed.split(":")
-    if len(parts) > 1 and parts[0] == "absolute":
-        return ":".join(parts[1:])
-    return observed
-
-
-def strings_and_keys(value: JsonValue) -> Result[list[str], str]:
-    """Collect every JSON string and object key for the relocation audit."""
-    mut values: list[str] = []
-    if value.is_str():
-        values.append(json_result(value.expect_str())?)
-    elif value.is_array():
-        for entry in json_result(value.expect_array())?:
-            values += strings_and_keys(entry)?
-    elif value.is_object():
-        fields = json_result(value.expect_object())?
-        for key in fields.keys():
-            values.append(key)
-            values += strings_and_keys(fields[key])?
-    return Ok(values)
 
 
 def retain_input_digests(run: Path, oven: Path, lsp: Path) -> Result[None, str]:

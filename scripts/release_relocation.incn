@@ -1,0 +1,121 @@
+"""Audit the installed toolchain's portable metadata and builder-path custody."""
+
+from rust::std::str import from_utf8
+from std.fs import Path
+from std.json import JsonValue
+from check_support import io_result, json_result
+from release_support import installed_toolchain
+
+
+pub def audit_relocation(home: Path, builder_paths: list[str]) -> Result[None, str]:
+    """Inventory the selected installation once and admit each applicable file from one mapping."""
+    installation = io_result(home.resolve())?
+    toolchain = installed_toolchain(installation)?
+    if not toolchain.is_dir():
+        return Err(f"missing installed toolchain: {toolchain.0}")
+    documents = io_result(toolchain.rglob("*"))?
+    for path in documents:
+        if ".previous." in path.name():
+            return Err("stale toolchain generation")
+    manifest = toolchain.joinpath("toolchain.json")
+    if not manifest.is_file():
+        return Err(f"missing installed toolchain description: {manifest.0}")
+    builders = [(builder, builder + "/") for builder in builder_paths if builder != ""]
+    for document in documents:
+        if is_relocation_observation_cache(document):
+            continue
+        relative = document.0[len(toolchain.0) + 1:]
+        metadata = release_json_document(relative)
+        if metadata or (len(builders) > 0 and document.is_file()):
+            audit_file(installation, document, metadata, builders)?
+    return Ok(None)
+
+
+def release_json_document(relative: str) -> bool:
+    """Identify release-owned JSON, leaving vendored registry and Rust sysroot content to the loose path check."""
+    return relative in ["toolchain.json", "registry/closure.json", "registry/selected.json"] or (
+        relative.endswith(".json") and (relative.startswith("native/") or relative.startswith("loaves/"))
+    )
+
+
+def audit_file(
+    installation: Path, document: Path, metadata: bool, builders: list[tuple[str, str]],
+) -> Result[None, str]:
+    """Check typed metadata and builder strings with shared bytes from this immutable installation."""
+    mapped = document.map_read().map_err((error) => f"cannot audit installed file: {error.message()}")?
+    match mapped.view(0, mapped.len()):
+        None => return Err(f"cannot audit installed file {document.0}: missing mapped bytes")
+        Some(view) =>
+            match from_utf8(view.0.as_bytes()):
+                Err(_) =>
+                    if metadata:
+                        return Err(f"{document.0}: invalid UTF-8 in toolchain JSON")
+                Ok(text) =>
+                    if metadata:
+                        audit_json(installation, document, str(text))?
+                    for builder, prefix in builders:
+                        if text.contains(prefix):
+                            return Err(f"installed records name the builder: {builder}")
+    return Ok(None)
+
+
+def audit_json(installation: Path, document: Path, text: str) -> Result[None, str]:
+    """Require each absolute JSON locator to carry this installation's root."""
+    parsed = match text.startswith("\u{feff}"):
+        true => JsonValue.parse(text[1:])
+        false => JsonValue.parse(text)
+    value = parsed.map_err((error) => f"{document.0}: {error.message()}")?
+    prefix = installation.0 + "/"
+    for observed in strings_and_keys(value)?:
+        path = audited_path(observed)
+        if path.startswith("/") and path != installation.0 and not path.startswith(prefix):
+            return Err(f"nonportable toolchain JSON {document.0}: {observed}")
+    return Ok(None)
+
+
+pub def require_pristine_relocation_inputs(home: Path) -> Result[None, str]:
+    """Require the archive to contain no path-keyed observation cache before installed commands regenerate them."""
+    toolchain = installed_toolchain(io_result(home.resolve())?)?
+    if not toolchain.is_dir():
+        return Err(f"missing installed toolchain: {toolchain.0}")
+    for name in ["native", "loaves"]:
+        directory = toolchain.joinpath(name)
+        if not directory.is_dir():
+            continue
+        for pattern in ["*observations.crumb", "*observations.json"]:
+            caches = io_result(directory.rglob(pattern))?
+            if len(caches) > 0:
+                return Err(f"installed archive retained path-keyed observations: {caches[0].0}")
+    return Ok(None)
+
+
+def is_relocation_observation_cache(path: Path) -> bool:
+    """Recognize the path-keyed caches archive packing excludes and installed use recreates locally."""
+    return path.name().ends_with("observations.crumb") or path.name().ends_with("observations.json")
+
+
+def audited_path(observed: str) -> str:
+    """
+    The path one JSON string names for the relocation audit. An `absolute:` native-closure reference names the path
+    after its anchor; `sibling:`, `toolchain:` and `bakery:` references resolve inside a home and stay as written.
+    """
+    parts = observed.split(":")
+    if len(parts) > 1 and parts[0] == "absolute":
+        return ":".join(parts[1:])
+    return observed
+
+
+def strings_and_keys(value: JsonValue) -> Result[list[str], str]:
+    """Collect every JSON string and object key for the relocation audit."""
+    mut values: list[str] = []
+    if value.is_str():
+        values.append(json_result(value.expect_str())?)
+    elif value.is_array():
+        for entry in json_result(value.expect_array())?:
+            values += strings_and_keys(entry)?
+    elif value.is_object():
+        fields = json_result(value.expect_object())?
+        for key in fields.keys():
+            values.append(key)
+            values += strings_and_keys(fields[key])?
+    return Ok(values)
