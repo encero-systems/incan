@@ -178,18 +178,21 @@ impl FrameSelection<'_> {
         if let Some(owned) = owned_carrier {
             let site = argument_site(argument);
             let owner = declaration.native_owner().to_owned();
-            if let PlanType::FunctionItem(name, _) = carrier
-                && let Some(signature) = crate::callable_calls::carrier_callable_signature(carrier, &owned, intrinsics)
-            {
-                stored_items.declare_constructor(&owner, name, (signature, false), &span, &mut declaration.helpers);
-            } else {
-                stored_items.declare_pointer_conversions(
+            let signature = crate::callable_calls::carrier_callable_signature(carrier, &owned, intrinsics);
+            match (carrier, signature) {
+                (PlanType::FunctionItem(name, _), Some(signature)) => {
+                    stored_items.declare_constructor(&owner, name, (signature, false), &span, &mut declaration.helpers);
+                }
+                (PlanType::FunctionPointer(_), Some(signature)) => {
+                    declare_pointer_argument(declaration, (argument, fact), signature, &span, operations)?;
+                }
+                _ => stored_items.declare_pointer_conversions(
                     (&owner, &site, &span),
                     carrier,
                     &owned,
                     intrinsics,
                     &mut declaration.helpers,
-                )?;
+                )?,
             }
         }
         declare_lending_argument(declaration, (argument, fact), carrier, expected, &span, operations)
