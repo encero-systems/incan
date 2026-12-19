@@ -1,6 +1,7 @@
 """Verify exact same-view publication when staged writes overlap or compare different bases."""
 
-from loaf.error_text import store_result
+from rust::std::mem import drop
+from loaf.error_text import store_io_result, store_result
 from loaf.store import EXPECT_ABSENT, begin, begin_compared, commit, commit_group, get, put, snapshot, stage_put
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.memory import root
@@ -53,4 +54,26 @@ pub def test_group_resolves_the_last_write_before_dropping_equal_frames() -> Res
         Ok(_) => return Err("an overwritten conditional write skipped its comparison")
         Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
     assert store_result(snapshot(store))?.digest == committed.digest
+    return Ok(None)
+
+
+pub def test_memory_store_retires_only_the_selected_subtree() -> Result[None, str]:
+    """Parent-range removal preserves neighboring names and lets a removed lock name acquire a new owner."""
+    store = root()
+    tree = store.joinpath("staging/run")
+    nested = tree.joinpath("nested")
+    neighbor = store.joinpath("staging/run-next")
+    for directory in [nested, neighbor]:
+        store_io_result(directory.store_mkdir(true, false))?
+        store_io_result(directory.joinpath("payload").store_write_bytes(b"work"))?
+    lock = nested.joinpath("lease")
+    held = store_io_result(lock.store_lock_shared())?
+    store_io_result(tree.store_remove_tree())?
+    assert not tree.exists()
+    assert not nested.joinpath("payload").exists()
+    assert neighbor.joinpath("payload").is_file()
+    assert len(store_io_result(tree.parent().store_children())?) == 1
+    store_io_result(nested.store_mkdir(true, false))?
+    assert store_io_result(lock.store_try_lock_exclusive())?.is_some()
+    drop(held)
     return Ok(None)

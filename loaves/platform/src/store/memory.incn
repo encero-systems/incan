@@ -1,6 +1,7 @@
 """Strictly in-memory placement for the shared segment-store engine."""
 
-from rust::std::collections import HashMap
+from rust::std::collections import HashMap, HashSet
+from rust::std::ops import RangeFrom
 from std.primitives.hash import sha256
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
@@ -221,35 +222,37 @@ def _write_segment(context: StoreContextRef, path: str, data: SegmentData) -> Re
 def _children(context: StoreContextRef, path: str, maximum: int) -> Result[Option[list[str]], str]:
     """Borrow placement state during bounded name discovery and restore it before returning."""
     current = _take(context.clone())
-    found = child_names(current, context, path, maximum)
+    found = child_names(current, path, maximum)
     _restore(context, current)
     return found
 
 
-def child_names(
-    current: Borrowed[StoreContext], context: StoreContextRef, path: str, maximum: int,
-) -> Result[Option[list[str]], str]:
+def child_names(current: Borrowed[StoreContext], path: str, maximum: int) -> Result[Option[list[str]], str]:
     """Return ordered names within the allowance without collecting the backing dictionaries' keys."""
     if path not in current.directories:
         return Err("directory does not exist")
     mut found: list[str] = []
+    if not append_children(current, path, maximum, found):
+        return Ok(None)
+    return Ok(Some(found))
+
+
+def append_children(current: Borrowed[StoreContext], path: str, maximum: int, mut found: list[str]) -> bool:
+    """Seek the indexed parent range and admit one direct child at a time."""
+    prefix = child_key(path, "")
+    bounds = RangeFrom(start=prefix.clone())
     mut consumed = 0
-    for candidate in current.directories:
-        if candidate != path and _parent(context.clone(), candidate) == path:
-            cost = directory_entry_bytes(candidate)
-            if maximum >= 0 and cost > maximum - consumed:
-                return Ok(None)
-            consumed += cost
-            found.append(candidate)
-    for borrowed in HashMap.keys(current.files):
-        candidate = str(borrowed)
-        if candidate not in current.directories and _parent(context.clone(), candidate) == path:
-            cost = directory_entry_bytes(candidate)
-            if maximum >= 0 and cost > maximum - consumed:
-                return Ok(None)
-            consumed += cost
-            found.append(candidate)
-    return Ok(Some(sorted(found)))
+    for key in current.child_names.range[str, RangeFrom[str]](bounds):
+        stored = str(key)
+        if not stored.startswith(prefix):
+            break
+        candidate = stored[len(prefix):]
+        cost = directory_entry_bytes(candidate)
+        if maximum >= 0 and cost > maximum - consumed:
+            return false
+        consumed += cost
+        found.append(candidate)
+    return true
 
 
 def _length(context: StoreContextRef, path: str) -> Result[int, str]:
@@ -290,24 +293,19 @@ def _remove(context: StoreContextRef, path: str) -> Result[None, str]:
 
 
 def _remove_tree(context: StoreContextRef, path: str) -> Result[None, str]:
-    """Remove one logical directory tree and every object named beneath it."""
+    """Remove each object in the named subtree while the rest of the placement stays in its owning maps."""
+    if path == "":
+        return Ok(None)
     mut current = _take(context.clone())
-    prefix = f"{path}/"
-    for name in current.directories:
-        if name == path or name.startswith(prefix):
-            _ = current.child_names.remove(child_key(_parent_path(name), name))
-    for name in HashMap.keys(current.files):
-        if name == path or name.startswith(prefix):
-            _ = current.child_names.remove(child_key(_parent_path(name), name))
-    current.files = {name: current.files[name].clone() for name in current.files.keys() if name != path and not name.startswith(
-        prefix,
-    )}
-    current.directories = set(
-        [name for name in current.directories if name == "" or (name != path and not name.startswith(prefix))],
-    )
-    current.leases = {name: current.leases[name].clone() for name in current.leases.keys() if name != path and not name.startswith(
-        prefix,
-    )}
+    mut pending = [path]
+    while len(pending) > 0:
+        name = pending.pop()
+        if name in current.directories:
+            _ = append_children(current, name, -1, pending)
+            _ = HashSet.remove(current.directories, name)
+        _ = HashMap.remove(current.files, name)
+        _ = HashMap.remove(current.leases, name)
+        _ = current.child_names.remove(child_key(_parent_path(name), name))
     _restore(context, current)
     return Ok(None)
 
