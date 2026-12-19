@@ -124,16 +124,37 @@ def settle_at(root: Path, directory: Path, coordinate: ReleaseCoordinate) -> Res
     journal = directory.joinpath("pending")
     if not journal.is_file():
         return Ok(None)
-    image = ReleaseImage.read(journal)?
-    redo = match image.is_crumb():
-        true => image.redo()?
-        false => legacy_redo(image)?
+    redo = decode_redo(journal)?
     if redo.coordinate.matches(coordinate):
         settle_selected(root, directory, journal, redo)?
     # Retire the redo only after the reference and queue rows and their physical changes are durable.
     journal.store_sync().map_err((error) => io_failure(journal, error))?
     unlink(journal)?
     return sync_directory(directory)
+
+
+pub def pending_selection(directory: Path, current: str, key: str) -> Result[Option[bool], StoreError]:
+    """Return the selected redo's exact admission decision, if it changes this selection."""
+    path = directory.joinpath("pending")
+    if not path.is_file():
+        return Ok(None)
+    redo = decode_redo(path)?
+    if redo.coordinate.spelling() != current:
+        return Ok(None)
+    for row in redo.references:
+        if row.key == key:
+            if let Some(item) = row.replacement:
+                return Ok(Some(item.count > 0))
+            return Ok(Some(false))
+    return Ok(None)
+
+
+def decode_redo(path: Path) -> Result[ReleaseRedo, StoreError]:
+    """Open one checksummed redo under its declared wire format."""
+    image = ReleaseImage.read(path)?
+    match image.is_crumb():
+        true => return image.redo()
+        false => return legacy_redo(image)
 
 
 def settle_selected(root: Path, directory: Path, journal: Path, redo: ReleaseRedo) -> Result[None, StoreError]:
@@ -328,14 +349,14 @@ def unlink(path: Path) -> Result[None, StoreError]:
 
 def valid_key(key: str) -> bool:
     """Refuse path separators, whitespace, and unexpected object kinds in a persisted key."""
-    if len(key) < 3 or key[1] != ":" or key[0] not in "vpmifsxe":
+    if len(key) < 3 or key[1] != ":" or key[0] not in "vpmnifsxer":
         return false
     for character in key[2:]:
         if character not in "0123456789abcdef-:.":
             return false
     if key.startswith("x:"):
         return valid_extent(key)
-    if key.startswith("e:"):
+    if key.startswith("e:") or key.startswith("r:"):
         return len(key) == 66
     return true
 
@@ -345,10 +366,13 @@ def layout_path(root: Path, key: str) -> Result[Path, StoreError]:
     if not valid_key(key):
         return Err(damaged(release_directory(root)))
     name = key[2:]
-    if key[0] == "m":
+    if key[0] in ["m", "n"]:
         parts = name.split(".")
-        if len(parts) == 2 and natural(parts[0]) is not None and len(parts[1]) == 16:
-            return Ok(root.joinpath("snapshots").joinpath(name + ".manifest"))
+        width = match key[0] == "n":
+            true => 64
+            false => 16
+        if len(parts) == 2 and natural(parts[0]) is not None and len(parts[1]) == width:
+            return Ok(root.joinpath("snapshots").joinpath(f"{parts[0]}.{parts[1][:16]}.manifest"))
     if key[0] == "s" and len(name) == 64:
         return Ok(root.joinpath("segments").joinpath(name + ".seg"))
     if key[0] == "x":

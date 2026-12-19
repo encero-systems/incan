@@ -13,7 +13,16 @@ from loaf.store.manifest import PublicationLink, check_view_key
 from loaf.store.path import StorePath
 from loaf.store.record_rows import StoreRow, optional_text, optional_text_cell
 
-const LAYOUT_PROTOCOL: int = 1
+from loaf.store.release_readers import GROUPED_LAYOUT_PROTOCOL
+
+
+pub def manifest_layout_protocol(root: StorePath, has_history: bool) -> int:
+    """Select the reader grouping declared by the exact published manifest."""
+    if root.managed_layouts:
+        return GROUPED_LAYOUT_PROTOCOL
+    if has_history:
+        return 1
+    return 0
 
 
 pub def persist_history_roots(root: StorePath, histories: Rc[dict[str, ViewHistory]]) -> Result[Rc[dict[str, ViewHistory]], StoreError]:
@@ -38,7 +47,7 @@ pub def managed_document(
     history = history_shape()
     fields = [
         history_integer(latest.generation + 1), history_integer(latest.generation), Value.Text(latest.digest),
-        Value.Text(transaction), history_integer(LAYOUT_PROTOCOL),
+        Value.Text(transaction), history_integer(manifest_layout_protocol(latest.root, true)),
         Value.List([view.record(item.view, [Value.Text(item.view), Value.Text(item.root)])? for item in views]),
         Value.List([
             history.record(name, history_cells(name, histories[name]))?
@@ -58,7 +67,8 @@ pub def open_managed_document(
     _ = decode_parent(fields, generation, digest)?
     if let Value.List(views) = fields[5]:
         if let Value.List(histories) = fields[6]:
-            return selected_manifest(root, generation, digest, requested, views, histories, view, history)
+            protocol = history_int(digest, fields[4])?
+            return selected_manifest(root, generation, digest, requested, views, histories, view, history, protocol)
     return Err(damaged(digest, "managed manifest inventories are malformed"))
 
 
@@ -72,7 +82,7 @@ pub def managed_publication_link(data: MappedView, generation: int, digest: str)
 
 def selected_manifest(
     root: StorePath, generation: int, digest: str, requested: str, views: list[Value], histories: list[Value],
-    view: Borrowed[StoreRow], history: Borrowed[StoreRow],
+    view: Borrowed[StoreRow], history: Borrowed[StoreRow], protocol: int,
 ) -> Result[Snapshot, StoreError]:
     """Admit one root per view and attach only its declared history summary."""
     mut roots: list[ViewRoot] = []
@@ -98,13 +108,14 @@ def selected_manifest(
         states[name] = decode_history(digest, generation, cells)?
     return Ok(Snapshot(
         root=root, generation=generation, digest=digest, view=requested, index=index,
-        views=Rc.new(roots), histories=Rc.new(states),
+        views=Rc.new(roots), histories=Rc.new(states), layout_protocol=protocol,
     ))
 
 
 def decode_parent(fields: Borrowed[list[Value]], generation: int, key: str) -> Result[PublicationLink, StoreError]:
     """Check the generation boundary and its direct authenticated parent."""
-    if history_int(key, fields[0])? != generation or history_int(key, fields[4])? != LAYOUT_PROTOCOL:
+    protocol = history_int(key, fields[4])?
+    if history_int(key, fields[0])? != generation or protocol not in [1, GROUPED_LAYOUT_PROTOCOL]:
         return Err(damaged(key, "unsupported managed manifest coordinate"))
     previous = history_int(key, fields[1])?
     digest = required_text(key, fields[2])?

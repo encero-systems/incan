@@ -8,9 +8,11 @@ from std.primitives.hex import hexlify
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store import begin, commit, get, lease_token, put, snapshot
+from loaf.store.collection import registered_readers
 from loaf.store.disk import root as disk_root
 from loaf.store.path import StorePath
 from loaf.store.release_state import load_reference, release_directory
+from loaf.store.releases import manage_layouts
 
 const CHILD_ROOT: str = "INCAN_TEST_RELEASE_RECORD_ROOT"
 
@@ -25,8 +27,11 @@ pub def test_release_records_recover_a_legacy_store_after_current_switches() -> 
         return Err("writer passed the selected interruption point")
 
     scratch = io_result(TemporaryDirectory.try_new())?
-    store = disk_root(scratch.path().0).managed()
-    prior = store_result(commit(put(begin(store_result(snapshot(store))?), "key", b"legacy")))?
+    raw = disk_root(scratch.path().0)
+    _ = store_result(commit(put(begin(store_result(snapshot(raw))?), "key", b"legacy")))?
+    store = raw.managed()
+    store_result(manage_layouts(store, registered_readers))?
+    prior = store_result(snapshot(store))?
     directory = release_directory(store)
     reference = "v:" + lease_token(prior)
     name = hexlify(sha256.digest(reference.encode("utf-8")))

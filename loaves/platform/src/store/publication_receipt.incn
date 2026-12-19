@@ -27,10 +27,10 @@ pub model Publication:
             self.maintenance_error = Some(error)
         return self
 
-    pub def maintain_selection(mut self) -> Self:
+    pub def maintain_selection(mut self, previous: Option[Snapshot] = None) -> Self:
         """Advance releases only when the committed references are ready to use."""
         if self.maintenance_error is None and self.snapshot.root.managed_layouts:
-            match advance_releases(self.snapshot):
+            match advance_releases(self.snapshot, previous):
                 Ok(_) => self.reclaimed_steps = release_steps()
                 Err(error) => self.maintenance_error = Some(error)
         return self

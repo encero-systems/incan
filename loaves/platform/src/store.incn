@@ -18,7 +18,9 @@ format bytes without naming host paths:
 - `indexes/<sha256>.pack`: each commit's new copy-on-write B+tree pages from full keys to frame locations, one pack
   per commit (`crate.store.index`); a store written before packs also holds `indexes/<sha256>.page` files.
 - `payloads/<aa>/<sha256>`: content-named objects, exposed as files by the disk placement.
-- `publication-staging/<transaction>/`, `leases/<lease>`, `locks/publication`, `claims/<key>`.
+- `publication-staging/<transaction>/`, `locks/publication`, and `claims/<key>`.
+- `root-readers/<backing>/<lease>` and `manifest-readers/<digest>/<lease>` group exact managed leases.
+  Unmanaged and legacy selections use `leases/<lease>`.
 
 Views: each generation names an index root per view. A fork shares its parent's root and pages. Its first write
 copies only the changed path. Reads use the view's root directly. Later parent writes never reach its forks.
@@ -74,7 +76,7 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision
 pub from loaf.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
 from loaf.store.history import current_revision
-from loaf.store.history_manifest import persist_history_roots
+from loaf.store.history_manifest import manifest_layout_protocol, persist_history_roots
 from loaf.store.history_policy import HistoryPolicy, ViewHistory
 from loaf.store.history_state import with_commits
 from loaf.store.manifest import (
@@ -104,6 +106,7 @@ from loaf.store.segment_data import SegmentData
 from loaf.store.stage import stage_view
 from loaf.store.replay_control import retire_replay
 from loaf.store.releases import check_selection
+from loaf.store.release_readers import exact_reader_path
 from loaf.store.publication_receipt import pinned_publication
 pub from loaf.store.publication_receipt import Publication
 pub from loaf.store.reader_leases import ReaderLease
@@ -185,6 +188,7 @@ pub model Snapshot:
     pub index: str
     pub views: Rc[list[ViewRoot]]
     pub histories: Rc[dict[str, ViewHistory]] = Rc.new({})
+    pub layout_protocol: int = 0
     pub pin: Option[ReaderLease] = None
     proof: Option[ManifestProof] = None
 
@@ -201,7 +205,7 @@ pub model Snapshot:
         """Share this manifest's evidence without borrowing the selected view's lease."""
         return Snapshot(
             root=self.root, generation=self.generation, digest=self.digest, view=name, index=index,
-            views=self.views, histories=self.histories, proof=self.proof,
+            views=self.views, histories=self.histories, layout_protocol=self.layout_protocol, proof=self.proof,
         )
 
     pub def proves_root(self) -> bool:
@@ -248,6 +252,7 @@ pub model Snapshot:
             index=selected_index,
             views=Rc.new(selected_views),
             histories=remembered,
+            layout_protocol=manifest_layout_protocol(root, len(remembered.as_ref()) > 0),
         )
         selected = selected.proven()
         prepare_publication(self, selected)?
@@ -1009,7 +1014,7 @@ pub class PublicationOrder:
         )
         remove_tree(staged)
         mut published = staged_result?
-        return Ok(published.maintain_selection())
+        return Ok(published.maintain_selection(Some(latest)))
 
 
 def stage_and_switch(
@@ -1180,10 +1185,11 @@ def lease_registered(view: Snapshot) -> Result[ReaderLease, StoreError]:
         return register_lease(view)
     if view.generation > 0:
         checked = read_manifest(view.root, view.generation, view.digest, view.view)?
-        if checked.index != view.index:
+        if checked.index != view.index or checked.layout_protocol != view.layout_protocol:
             return Err(
                 failure(StoreFailure.Integrity, lease_path(view).value, "lease disagrees with its immutable manifest"),
             )
+        return register_lease(checked)
     return register_lease(view)
 
 
@@ -1197,7 +1203,7 @@ def register_lease(view: Snapshot) -> Result[ReaderLease, StoreError]:
 
 def lease_path(view: Snapshot) -> Path:
     """The lock file naming one generation, manifest digest and view."""
-    return view.root.joinpath("leases").joinpath(lease_token(view))
+    return exact_reader_path(view)
 
 
 # ---- Payloads ----

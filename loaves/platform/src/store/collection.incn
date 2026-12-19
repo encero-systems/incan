@@ -41,6 +41,7 @@ from loaf.store.page_request import begin_page_request, end_page_request
 from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_bytes
 from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
 from loaf.store.releases import recover_releases
+from loaf.store.release_readers import exact_reader_path
 from loaf.store.relocated_frames import fragment_path, frame_key
 from loaf.store.retention_roots import RetainedRoot, selected_root
 from loaf.store.view_layers import layer_parent
@@ -361,17 +362,44 @@ pub def registered_readers(root: Path) -> Result[list[Snapshot], StoreError]:
 
 def live_snapshots(root: Path, mut marked: Marked, retire_ended: bool = false) -> Result[list[Snapshot], StoreError]:
     """Resolve immutable manifest descriptors only for locks the OS proves live; never infer liveness from a PID."""
-    leases = root.joinpath("leases")
-    if not leases.is_dir():
-        return Ok([])
     mut pending: list[Snapshot] = []
+    _ = scan_leases(root, root.joinpath("leases"), marked, pending, retire_ended)?
+    scan_grouped_leases(root, root.joinpath("root-readers"), marked, pending, retire_ended)?
+    scan_grouped_leases(root, root.joinpath("manifest-readers"), marked, pending, retire_ended)?
+    return Ok(pending)
+
+
+def scan_grouped_leases(
+    root: Path, directory: Path, mut marked: Marked, mut pending: list[Snapshot], retire_ended: bool,
+) -> Result[None, StoreError]:
+    """Visit each backing's reader registrations once and retire empty groups under the gate."""
+    if not directory.is_dir():
+        return Ok(None)
+    mut groups = CollectionDirectory.open(directory, marked.work)?
+    while let Some(group) = groups.next()?:
+        if not lease_digest(group.name()) or group.is_symlink() or not group.is_dir():
+            return Err(failure(StoreFailure.Integrity, group.value, "unexpected scoped reader group"))
+        live = scan_leases(root, group, marked, pending, retire_ended)?
+        if retire_ended and not live:
+            group.store_remove_tree().map_err((error) => io_failure(group, error))?
+    return Ok(None)
+
+
+def scan_leases(
+    root: Path, leases: Path, mut marked: Marked, mut pending: list[Snapshot], retire_ended: bool,
+) -> Result[bool, StoreError]:
+    """Open exact live registrations in this directory using the shared manifest inventory."""
+    if not leases.is_dir():
+        return Ok(false)
+    mut live = false
     mut children = CollectionDirectory.open(leases, marked.work)?
     while let Some(path) = children.next()?:
         name = path.name()
-        if not name.startswith(".") or not name.endswith(".incan.lock") or path.is_symlink():
+        if len(name) <= 12 or not name.startswith(".") or not name.endswith(".incan.lock") or path.is_symlink():
             return Err(failure(StoreFailure.Integrity, path.value, "unexpected lease entry"))
         token = name[1:len(name) - 11]
         if token in marked.roots and not retire_ended:
+            live = true
             continue
         logical = leases.joinpath(token)
         match probe_reader(logical).map_err((error) => io_failure(logical, error))?:
@@ -382,7 +410,7 @@ def live_snapshots(root: Path, mut marked: Marked, retire_ended: bool = false) -
                     path.store_unlink().map_err((error) => io_failure(path, error))?
                 drop(free)
                 continue
-            ReaderStatus.Live => pass
+            ReaderStatus.Live => live = true
         if token in marked.roots:
             continue
         fields = token.split("-")
@@ -399,12 +427,15 @@ def live_snapshots(root: Path, mut marked: Marked, retire_ended: bool = false) -
                     return Err(failure(StoreFailure.Integrity, path.value, "malformed lease manifest digest"))
                 digest = fields[LEASE_MANIFEST_PART]
                 match marked.leased.select(root, generation, digest, token, marked.work)?:
-                    Some(selected) => pending.append(selected)
+                    Some(selected) =>
+                        if exact_reader_path(selected).parent().value != leases.value:
+                            return Err(failure(StoreFailure.Integrity, path.value, "reader group disagrees with its view"))
+                        pending.append(selected)
                     None =>
                         # An empty view has no pages or frames to protect.
                         retain_name(marked.work, marked.roots, token)?
                         retain_name(marked.work, marked.files, manifest_path(root, generation, digest).value)?
-    return Ok(pending)
+    return Ok(live)
 
 
 def lease_coordinates_valid(token: str) -> bool:
