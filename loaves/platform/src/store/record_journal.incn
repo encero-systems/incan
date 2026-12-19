@@ -4,7 +4,7 @@ from rust::std::rc import Rc
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.crumb.values import Value
-from loaf.store import Snapshot, Transaction, get
+from loaf.store import Snapshot, Transaction, get, store_identity
 from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write, binding_revision
 from loaf.store.index import Entry
 from loaf.store.failure_kind import StoreFailure
@@ -77,9 +77,10 @@ pub class RecordJournal:
         return RecordJournal(selected=selected, collection=collection, prefix=journal_prefix(collection))
 
     pub def cursor(self) -> Result[RecordCursor, StoreError]:
-        """Read the head of the selected journal without reading any changed records."""
-        scope = self.selected.root.placement + "\t" + self.selected.root.value + "\t" + self.selected.view
-        return Ok(RecordCursor(scope=scope + "\t" + self.prefix, head=self.head()?))
+        """Identify the physical store and read the selected head without opening changed records."""
+        identity = store_identity(self.selected.root)?
+        scope = identity + "\t" + self.selected.view + "\t" + self.prefix
+        return Ok(RecordCursor(scope=scope, head=self.head()?))
 
     pub def changes_since(self, cursor: Borrowed[RecordCursor]) -> Result[list[RecordChange], StoreError]:
         """
