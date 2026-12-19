@@ -2,7 +2,7 @@
 
 use crate::decls::has_derive;
 use incan_lang::lang::derives::DeriveId;
-use incan_mir_plan_native::operation_recipe::{FormatOperation, OperationEffect, OperationRoute};
+use incan_mir_plan_native::operation_recipe::{FormatOperation, OperationEffect, OperationResult, OperationRoute};
 use incan_mir_plan_native::{
     CalleeKind, Carrier, Constant, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
     assign as plan_assign, carrier_position, is_carrier_index,
@@ -73,7 +73,7 @@ pub(crate) fn lower_format(
     let mut values: Vec<Place> = Vec::new();
     for (position, part) in retained.iter().enumerate() {
         builder.at_helper_site(crate::helper_sites::HelperSite::FormatPart(position), |builder| {
-            append_format_part(builder, part, &mut parts, &mut values, span)
+            append_format_part(builder, part, position, &mut parts, &mut values, span)
         })?;
     }
     format_parts(builder, destination, &parts, &values, span);
@@ -86,6 +86,7 @@ pub(crate) fn lower_format(
 fn append_format_part(
     builder: &mut Builder,
     part: &FormatPart,
+    position: usize,
     parts: &mut Vec<String>,
     values: &mut Vec<Place>,
     span: &SourceSpan,
@@ -98,7 +99,10 @@ fn append_format_part(
         }
         FormatPart::Expr { operand, style } => {
             let value = match style {
-                FormatStyle::Display => display_operand(builder, operand, span)?,
+                FormatStyle::Display => match display_admitted_scalar(builder, operand, position, span)? {
+                    Some(text) => text,
+                    None => display_operand(builder, operand, span)?,
+                },
                 FormatStyle::Debug => debug_operand(builder, operand, span)?,
                 FormatStyle::TypeParameterDisplay => display_value_operand(builder, operand, span, true)?,
             };
@@ -107,6 +111,87 @@ fn append_format_part(
         }
     }
     Ok(())
+}
+
+/// Materialize a scalar only after its declared interpolation formatter and ABI are available.
+fn display_admitted_scalar(
+    builder: &mut Builder,
+    value: &SourceOperand,
+    position: usize,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    let Some(cursor) = &builder.operation_cursor else {
+        return Ok(None);
+    };
+    let input = OperationInput::FormatPart(position);
+    let Some(claim) = cursor.claim(input) else {
+        if direct_runtime_scalar(builder, value) {
+            builder.require_operation(input)?;
+        }
+        return Ok(None);
+    };
+    let recipe = claim.recipe();
+    let OperationRoute::Format(FormatOperation::Native(effect)) = recipe.route else {
+        return Ok(None);
+    };
+    let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(effect) else {
+        return Err("interpolation has no selected formatter effect".into());
+    };
+    let CalleeKind::External(path) = &callee.kind else {
+        return Ok(None);
+    };
+    let ([operand], OperationResult::Temporary(PlanType::String)) = (recipe.operands.as_slice(), &recipe.result) else {
+        return Err("scalar interpolation has an incompatible native signature".into());
+    };
+    let carrier = operand
+        .ty
+        .as_ref()
+        .ok_or("scalar interpolation has no checked input carrier")?;
+    let value = match value {
+        SourceOperand::Place(read) if matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow) => {
+            read_place(scalar_place(builder, &read.place, span)?, false, span)
+        }
+        _ => value_operand(builder, value, span)?,
+    };
+    if value_type(builder, &value)? != *carrier {
+        return Err("scalar interpolation disagrees with its declared input carrier".into());
+    }
+    let output = temporary(builder, PlanType::String, span);
+    crate::frame::emit_declared_external(
+        builder,
+        incan_mir_plan_native::ExternalFunction {
+            path: path.clone(),
+            type_arguments: Vec::new(),
+            parameters: vec![carrier.clone()],
+            return_type: PlanType::String,
+            span: callee.span.clone(),
+        },
+        vec![value],
+        output.clone(),
+        span,
+    );
+    Ok(Some(output))
+}
+
+/// Identify a direct scalar input solely to diagnose a missing issued row.
+fn direct_runtime_scalar(builder: &Builder, source: &SourceOperand) -> bool {
+    match source {
+        SourceOperand::Constant(
+            SourceConstant::Int(..)
+            | SourceConstant::Float(..)
+            | SourceConstant::Bool(..)
+            | SourceConstant::TypedNumeric(..),
+        ) => true,
+        SourceOperand::Place(read) if read.place.projection.is_empty() => read
+            .place
+            .local_id()
+            .and_then(|local| builder.locals.get(table_position(builder.plan_local(local))))
+            .is_some_and(|local| {
+                numeric_carrier(&local.ty)
+                    || matches!(local.ty, PlanType::Decimal | PlanType::Bool | PlanType::FrozenStr)
+            }),
+        _ => false,
+    }
 }
 
 /// Borrow structural nominal places through their retained Debug implementation before materializing other values.

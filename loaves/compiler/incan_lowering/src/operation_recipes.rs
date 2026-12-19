@@ -375,6 +375,39 @@ impl OperationClosure {
         });
     }
 
+    /// Close scalar formatting with just its checked position and its existing monomorphic ABI.
+    pub(crate) fn scalar_formatter(
+        &mut self,
+        address: OperationAddress,
+        external: &incan_mir_plan_native::ExternalFunction,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::operation_recipe::FormatOperation;
+        let [carrier] = external.parameters.as_slice() else {
+            return Err("checked formatter does not accept exactly one scalar".into());
+        };
+        let effect = self.table.effects.len();
+        self.table.effects.push(OperationEffect::Target {
+            callee: incan_mir_plan_native::Callee {
+                kind: incan_mir_plan_native::CalleeKind::External(external.path.clone()),
+                span: external.span.clone(),
+            },
+            external: None,
+            declaration: None,
+        });
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Format(FormatOperation::Native(effect)),
+            operands: vec![OperationOperand {
+                source: OperandSource::Written(0),
+                access: OperandAccess::Materialize,
+                ty: Some(carrier.clone()),
+            }],
+            result: OperationResult::Temporary(external.return_type.clone()),
+            effects: vec![effect],
+        });
+        Ok(())
+    }
+
     /// Retain the verified foreign descriptor as both an executable target and a declaration occurrence.
     pub(crate) fn foreign_call(
         &mut self,

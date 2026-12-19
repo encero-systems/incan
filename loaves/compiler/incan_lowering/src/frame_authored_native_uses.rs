@@ -2,6 +2,7 @@
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, SourceSpan};
 use internal_models_native::namespace_nominal_records::{CollectionCallKind, FrameStorageFacts};
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::nominal_frames::{
     DeclaredFrameInput, FrameNativeUse, StatementSelection, checked_native_use, closure_frames, native_call,
@@ -91,6 +92,13 @@ impl FrameSelection<'_> {
             DeclaredFrameInput::Runtime(path) => {
                 declare_fixed_runtime(path, &location(start), &mut dependencies.externals);
                 Ok(())
+            }
+            DeclaredFrameInput::ScalarFormat(path, part) => {
+                let address = dependencies.operations.fact_address(
+                    None,
+                    lexical.map(|(branches, statement)| (branches, statement, OperationInput::FormatPart(part))),
+                );
+                super::scalar_format::declare_scalar_format(path, address, &location(start), dependencies)
             }
             DeclaredFrameInput::TypedRuntime(path, local) => self.declare_runtime_use(
                 path,

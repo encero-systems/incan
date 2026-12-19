@@ -170,13 +170,35 @@ pub(crate) fn visit_checked_statement_facades(
     body: &Body,
     statement: &incan_semantics_core::body_ir::StatementKind,
     polls: &[i64],
-    mut retain: impl FnMut(&'static str),
+    mut emit: impl FnMut(&'static str, Option<usize>),
 ) {
     use incan_semantics_core::IncanPrimitiveType;
     use incan_semantics_core::body_ir::{
         AssertionKind, FormatPart, FormatStyle, Rvalue, StatementKind, TryErrorRouting,
     };
 
+    if let StatementKind::Assign {
+        rvalue: Rvalue::Format(parts),
+        ..
+    } = statement
+    {
+        for (position, part) in parts.iter().enumerate() {
+            if let FormatPart::Expr {
+                operand,
+                style: FormatStyle::Display,
+            } = part
+                && let Some(facade) = display_facade(body, operand)
+            {
+                match facade {
+                    DisplayFacade::Fixed(path) => emit(path, None),
+                    DisplayFacade::Scalar(formatter) => emit(formatter.path(), Some(position)),
+                }
+            }
+        }
+        emit(FrameRuntimeCall::FormatText.path(), None);
+        return;
+    }
+    let mut retain = |path| emit(path, None);
     match statement {
         StatementKind::Assign {
             place,
@@ -198,21 +220,6 @@ pub(crate) fn visit_checked_statement_facades(
                 .is_some_and(|local| local.ty == IncanType::Primitive(IncanPrimitiveType::Str)) =>
         {
             visit_display_facades(body, operand, &mut retain);
-        }
-        StatementKind::Assign {
-            rvalue: Rvalue::Format(parts),
-            ..
-        } => {
-            for part in parts {
-                if let FormatPart::Expr {
-                    operand,
-                    style: FormatStyle::Display,
-                } = part
-                {
-                    visit_display_facades(body, operand, &mut retain);
-                }
-            }
-            retain(FrameRuntimeCall::FormatText.path());
         }
         StatementKind::Return { value: Some(operand) }
             if body.return_type == IncanType::Primitive(IncanPrimitiveType::Str) && body.returned_view.is_none() =>
@@ -289,16 +296,28 @@ fn directly_stored_frozen_text(body: &Body, place: &incan_semantics_core::body_i
 
 /// Lend the fixed display ABI when the checked operand proves it without reading projected storage.
 fn visit_display_facades(body: &Body, value: &Operand, retain: &mut impl FnMut(&'static str)) {
+    match display_facade(body, value) {
+        Some(DisplayFacade::Fixed(path)) => retain(path),
+        Some(DisplayFacade::Scalar(formatter)) => retain(formatter.path()),
+        None => {}
+    }
+}
+
+/// The effect already selected by the checked scalar or text input.
+enum DisplayFacade {
+    Fixed(&'static str),
+    Scalar(ScalarFormatter),
+}
+
+/// Distinguish scalar display from text materialization while choosing the runtime effect once.
+fn display_facade(body: &Body, value: &Operand) -> Option<DisplayFacade> {
     use incan_semantics_core::body_ir::OwnershipFact;
     if let Operand::Constant(constant) = value
         && crate::formatting::literal_text(constant).is_some()
     {
-        retain(FrameRuntimeCall::ConcatText.path());
-        return;
+        return Some(DisplayFacade::Fixed(FrameRuntimeCall::ConcatText.path()));
     }
-    let Some(ty) = scalar_builtin_input_type(body, value) else {
-        return;
-    };
+    let ty = scalar_builtin_input_type(body, value)?;
     if ty == PlanType::StringRef
         || ty == PlanType::String
             && matches!(value, Operand::Place(read) if matches!(
@@ -306,9 +325,9 @@ fn visit_display_facades(body: &Body, value: &Operand, retain: &mut impl FnMut(&
                 OwnershipFact::Copy | OwnershipFact::Clone | OwnershipFact::Borrow
             ))
     {
-        retain(FrameRuntimeCall::CloneText.path());
-    } else if let Some(formatter) = ScalarFormatter::for_type(&ty) {
-        retain(formatter.path());
+        Some(DisplayFacade::Fixed(FrameRuntimeCall::CloneText.path()))
+    } else {
+        ScalarFormatter::for_type(&ty).map(DisplayFacade::Scalar)
     }
 }
 

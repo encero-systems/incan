@@ -367,7 +367,17 @@ impl DemandProjection {
         site: Option<ReachedStatement<'_>>,
     ) {
         match input {
-            DeclaredFrameInput::Runtime(path) | DeclaredFrameInput::TypedRuntime(path, _) => {
+            DeclaredFrameInput::Runtime(path)
+            | DeclaredFrameInput::TypedRuntime(path, _)
+            | DeclaredFrameInput::ScalarFormat(path, _) => {
+                if let (DeclaredFrameInput::ScalarFormat(_, part), Some(site)) = (&input, site) {
+                    self.record_operation(
+                        site,
+                        OperationInput::FormatPart(*part),
+                        OperationFactKind::Runtime,
+                        self.facts.runtime_calls.len(),
+                    );
+                }
                 let local = match input {
                     DeclaredFrameInput::TypedRuntime(_, local) => Some(local),
                     _ => None,

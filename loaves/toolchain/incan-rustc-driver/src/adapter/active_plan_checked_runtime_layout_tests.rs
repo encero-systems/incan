@@ -81,7 +81,11 @@ fn compare_checked_race_recipes(directory: &std::path::Path) -> Result<(), Box<d
         tables,
         layouts,
         eager.span,
-        &[RecipeOmission::Race, RecipeOmission::RaceArmFormat],
+        &[
+            RecipeOmission::Race,
+            RecipeOmission::RaceArmFormat,
+            RecipeOmission::RaceArmScalar,
+        ],
     )
 }
 
@@ -142,6 +146,7 @@ fn retain_checked_frames(
 enum RecipeOmission {
     Race,
     RaceArmFormat,
+    RaceArmScalar,
     FormatText,
     DeferredDefault,
     HashLength,
@@ -152,7 +157,7 @@ impl RecipeOmission {
     fn owner_suffix(&self) -> &'static str {
         match self {
             Self::Race => "race_answer",
-            Self::RaceArmFormat => "_r0",
+            Self::RaceArmFormat | Self::RaceArmScalar => "_r0",
             Self::FormatText => "format_diagnostic_fields",
             Self::DeferredDefault => "format_with_deferred_default",
             Self::HashLength => "hash_length",
@@ -165,6 +170,7 @@ impl RecipeOmission {
         matches!(
             (self, route),
             (Self::Race, OperationRoute::Race(_))
+                | (Self::RaceArmScalar, OperationRoute::Format(FormatOperation::Native(_)))
                 | (Self::HashLength, OperationRoute::Collection(_))
                 | (
                     Self::FormatText | Self::DeferredDefault | Self::RaceArmFormat,

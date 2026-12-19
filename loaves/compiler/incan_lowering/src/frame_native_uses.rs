@@ -42,6 +42,8 @@ mod defaults;
 mod guarded_comparison;
 #[path = "frame_native_method_uses.rs"]
 mod methods;
+#[path = "frame_scalar_format.rs"]
+mod scalar_format;
 #[path = "frame_native_static_uses.rs"]
 mod statics;
 #[path = "frame_stored_walk_uses.rs"]
@@ -515,7 +517,7 @@ impl FrameSelection<'_> {
         native_owner: &str,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
-        let mut runtime = facts.runtime_calls.iter();
+        let mut runtime = facts.runtime_calls.iter().enumerate();
         let mut native = facts.native_calls.iter().enumerate();
         let mut list = facts.collection_calls.iter().enumerate();
         let mut clones = facts.owned_clones.iter();
@@ -539,13 +541,8 @@ impl FrameSelection<'_> {
         for order in &facts.external_order {
             match order {
                 ExternalUseOrder::Runtime => {
-                    let call = runtime.next().ok_or(mismatch)?;
-                    self.declare_recorded_runtime(
-                        call,
-                        intrinsics,
-                        &location(call.start),
-                        &mut dependencies.externals,
-                    )?;
+                    let (position, call) = runtime.next().ok_or(mismatch)?;
+                    self.declare_positioned_runtime(position, call, intrinsics, &location(call.start), dependencies)?;
                 }
                 ExternalUseOrder::Native => {
                     let (position, call) = native.next().ok_or(mismatch)?;
@@ -642,8 +639,8 @@ impl FrameSelection<'_> {
         native_owner: &str,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
-        for call in &facts.runtime_calls {
-            self.declare_recorded_runtime(call, intrinsics, &location(call.start), &mut dependencies.externals)?;
+        for (position, call) in facts.runtime_calls.iter().enumerate() {
+            self.declare_positioned_runtime(position, call, intrinsics, &location(call.start), dependencies)?;
         }
         for (position, call) in facts.native_calls.iter().enumerate() {
             self.declare_native_call(
