@@ -354,7 +354,10 @@ fn verify_collection_recipe_claims(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let source_enums = tables.source_enums;
     let mut recipe_bytes = Vec::new();
-    frames.write_native_receipt(&mut recipe_bytes, &tables.externals)?;
+    let external_positions = DeclarationIndexes::for_names(std::iter::empty(), &tables.externals);
+    frames.write_native_receipt(&mut recipe_bytes, &tables.externals, |path| {
+        external_positions.externals(path)
+    })?;
     let extent = incan_lowering::NativeRecipeExtent::read(recipe_bytes.as_slice())?;
     let transferred =
         PreparedOrdinaryFrames::read_native_receipt(extent, std::sync::Arc::clone(&layouts), None, &tables.externals)?;

@@ -138,10 +138,11 @@ impl PreparedOrdinaryFrames {
     }
 
     /// Write pending tables in their existing declaration order without reopening any checked executable.
-    pub(super) fn write_operation_roots(
+    pub(super) fn write_operation_roots<'index>(
         &self,
         mut writer: impl Write,
         externals: &[ExternalFunction],
+        external_positions: impl Fn(&str) -> &'index [usize],
     ) -> Result<(), String> {
         writer.write_all(SECTION).map_err(|why| why.to_string())?;
         let frames = self.pending.iter().enumerate().filter_map(|(position, slot)| {
@@ -154,11 +155,17 @@ impl PreparedOrdinaryFrames {
             };
             Some(BorrowedOperationFrame { selector, table })
         });
-        write_operation_recipe_roots(frames, &mut preserving_remap(), externals, |bytes| {
-            let length = u32::try_from(bytes.len()).map_err(|_| "checked operation root exceeds its extent")?;
-            writer.write_all(&length.to_be_bytes()).map_err(|why| why.to_string())?;
-            writer.write_all(&bytes).map_err(|why| why.to_string())
-        })?;
+        write_operation_recipe_roots(
+            frames,
+            &mut preserving_remap(),
+            externals,
+            external_positions,
+            |bytes| {
+                let length = u32::try_from(bytes.len()).map_err(|_| "checked operation root exceeds its extent")?;
+                writer.write_all(&length.to_be_bytes()).map_err(|why| why.to_string())?;
+                writer.write_all(&bytes).map_err(|why| why.to_string())
+            },
+        )?;
         writer.write_all(&0_u32.to_be_bytes()).map_err(|why| why.to_string())
     }
 }

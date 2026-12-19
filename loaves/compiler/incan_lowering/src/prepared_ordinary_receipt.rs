@@ -47,8 +47,13 @@ impl PreparedOrdinaryFrames {
         output.flush()
     }
 
-    /// Encode checked byte positions and recipes without lowering or reading any selected executable.
-    pub fn write_native_receipt(&self, mut writer: impl Write, externals: &[ExternalFunction]) -> Result<(), String> {
+    /// Encode the issued recipes against the same indexed native declarations the receiver will admit.
+    pub fn write_native_receipt<'index>(
+        &self,
+        mut writer: impl Write,
+        externals: &[ExternalFunction],
+        external_positions: impl Fn(&str) -> &'index [usize],
+    ) -> Result<(), String> {
         if !self.lifted.is_unopened() || self.pending.iter().any(|slot| slot.declaration.is_none()) {
             return Err("cannot transfer checked recipes after executable demand".into());
         }
@@ -58,7 +63,7 @@ impl PreparedOrdinaryFrames {
                 lines.entry(slot.source).or_insert(frame.source_lines());
             }
         }
-        self.write_operation_roots(&mut writer, externals)?;
+        self.write_operation_roots(&mut writer, externals, external_positions)?;
         postcard::to_io(&(&lines, self), writer)
             .map(|_| ())
             .map_err(|why| why.to_string())

@@ -113,8 +113,11 @@ impl CheckedNativeCompilation {
             Ok(())
         })?;
         let recipes = Extent::write(&directory.join(RECIPES), |writer| {
+            let roster = self.roster();
             pending
-                .write_native_receipt(writer, &self.roster().declarations.externals)
+                .write_native_receipt(writer, &roster.declarations.externals, |path| {
+                    roster.indexes.externals(path)
+                })
                 .map_err(|why| format!("encode checked native recipes: {why}"))?;
             Ok(())
         })?;

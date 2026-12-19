@@ -87,6 +87,22 @@ fn operation_recipe_codec_keeps_bound_alias_and_empty_roots() -> Result<(), Stri
     assert!(decode_operation_recipe_root(empty, &mut preserving_remap(), &externals)?.is_empty());
     let encoded = encode_operation_recipe_root(&frame_views(&frames), &mut preserving_remap(), &externals)?;
     assert!(decode_operation_recipe_root(encoded, &mut preserving_remap(), &externals)? == frames);
+    let authored = frame(3, CalleeKind::External(alias.into()), None);
+    let mut reader = OperationRecipeReader::default();
+    let declared = [0];
+    write_operation_recipe_roots(
+        frame_views(std::slice::from_ref(&authored)).into_iter(),
+        &mut preserving_remap(),
+        &externals,
+        |path| if path == alias { &declared } else { &[] },
+        |root| {
+            reader.read(root, &mut preserving_remap(), &externals, |restored| {
+                assert!(restored == frames[0]);
+                Ok(())
+            })
+        },
+    )?;
+    reader.finish()?;
     Ok(())
 }
 
@@ -142,6 +158,7 @@ fn operation_recipe_codec_continues_large_frames_in_bounded_roots() -> Result<()
         frame_views(&expected).into_iter(),
         &mut preserving_remap(),
         &[],
+        |_| &[],
         |root| {
             roots.push(root);
             Ok(())
@@ -201,6 +218,7 @@ fn operation_recipe_codec_continues_large_frames_in_bounded_roots() -> Result<()
         frame_views(&expected).into_iter(),
         &mut preserving_remap(),
         &[],
+        |_| &[],
         |root| {
             let expected = expected_frames.next().ok_or("unexpected additional recipe root")?;
             let mut owners = 0;
@@ -237,6 +255,7 @@ fn verify_lexical_continuation(frame: &FrameOperationRecipes) -> Result<(), Stri
         frame_views(std::slice::from_ref(frame)).into_iter(),
         &mut preserving_remap(),
         &[],
+        |_| &[],
         |bytes| {
             let root = read_owned_wire(bytes, ROOT, &OPERATION_RECIPE_SCHEMA)?;
             let [frames] = wire_fields(&root, 1)? else {

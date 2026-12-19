@@ -132,10 +132,11 @@ impl OperationRecipeReader {
 }
 
 /// Write bounded roots in placement order and consume each encoded root before building the next.
-pub fn write_operation_recipe_roots<'a>(
+pub fn write_operation_recipe_roots<'a, 'index>(
     frames: impl Iterator<Item = BorrowedOperationFrame<'a>>,
     remap: &mut NominalRemap,
     externals: &[ExternalFunction],
+    external_positions: impl Fn(&str) -> &'index [usize],
     mut write: impl FnMut(Vec<u8>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut placement = RecipePlacement {
@@ -150,7 +151,8 @@ pub fn write_operation_recipe_roots<'a>(
             roots.push(&mut part, Table::Sites, write_site(site)?)?;
         }
         for effect in &frame.table.effects {
-            roots.push(&mut part, Table::Effects, placement.write_effect(effect)?)?;
+            let bound = placement.bound_external(effect, &external_positions);
+            roots.push(&mut part, Table::Effects, placement.write_effect(effect, bound)?)?;
         }
         for operation in &frame.table.operations {
             roots.push(

@@ -59,7 +59,7 @@ impl RecipePlacement<'_> {
             required(b"sites_", list(&frame.table.sites, write_site)?),
             required(
                 b"effect",
-                list(&frame.table.effects, |effect| self.write_effect(effect))?,
+                list(&frame.table.effects, |effect| self.write_effect(effect, None))?,
             ),
             required(
                 b"ops___",
@@ -94,7 +94,7 @@ impl RecipePlacement<'_> {
     }
 
     /// Reuse Plan target and span bytes and carry the admitted slot for exact runtime bindings.
-    pub(super) fn write_effect(&mut self, effect: &OperationEffect) -> Result<Wire, String> {
+    pub(super) fn write_effect(&mut self, effect: &OperationEffect, bound: Option<usize>) -> Result<Wire, String> {
         Ok(match effect {
             OperationEffect::Target {
                 callee:
@@ -120,8 +120,9 @@ impl RecipePlacement<'_> {
                 if matches!(callee.kind, CalleeKind::Value(_)) {
                     return Err("native recipe cannot retain an executable value target".into());
                 }
+                let external = external.or(bound);
                 if let Some(position) = external {
-                    let signature = self.external(*position)?;
+                    let signature = self.external(position)?;
                     if !matches!(&callee.kind, CalleeKind::External(path) if path == &signature.path && signature.type_arguments.is_empty())
                         && !matches!(&callee.kind, CalleeKind::Instantiated(path, types) if path == &signature.path && types == &signature.type_arguments)
                     {
@@ -133,7 +134,7 @@ impl RecipePlacement<'_> {
                     vec![
                         wire_stored_target(&store_target(&callee.kind, self.remap)?)?,
                         wire_source_span(&callee.span)?,
-                        write_optional_ordinal(*external)?,
+                        write_optional_ordinal(external)?,
                         write_optional_ordinal(*declaration)?,
                     ],
                 )
@@ -146,6 +147,30 @@ impl RecipePlacement<'_> {
                 ],
             ),
             OperationEffect::Instance(position) => indexed(b"instnc", *position),
+        })
+    }
+
+    /// Locate the selected alias in the existing placed index without converting an unbound target.
+    pub(super) fn bound_external<'a>(
+        &self,
+        effect: &OperationEffect,
+        positions: &impl Fn(&str) -> &'a [usize],
+    ) -> Option<usize> {
+        let OperationEffect::Target {
+            callee, external: None, ..
+        } = effect
+        else {
+            return None;
+        };
+        let (path, types) = match &callee.kind {
+            CalleeKind::External(path) => (path, &[][..]),
+            CalleeKind::Instantiated(path, types) => (path, types.as_slice()),
+            _ => return None,
+        };
+        positions(path).iter().copied().find(|&position| {
+            self.externals
+                .get(position)
+                .is_some_and(|signature| signature.path == *path && signature.type_arguments == types)
         })
     }
 
