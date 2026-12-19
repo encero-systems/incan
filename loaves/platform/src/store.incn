@@ -83,6 +83,7 @@ from loaf.store.record_journal import RecordObservation, RecordObservations
 from loaf.store.repair import readmit_ordered_payload
 from loaf.store.relocated_frames import open_frame
 from loaf.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
+from loaf.store.retained_registry import RetainedRegistry
 pub from loaf.store.segment_reads import SegmentValue
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
 pub from loaf.store.segment_verification import segments, verify_segments
@@ -1248,14 +1249,10 @@ pub def check_retained(view: Snapshot) -> Result[None, StoreError]:
     registry = view.root.joinpath("RETAINED")
     if not registry.exists() or view.generation == 0:
         return Ok(None)
-    text = read_text(registry)?
-    lines = text.strip().split("\n")
-    if len(lines) == 0:
-        return Err(failure(StoreFailure.Integrity, registry.value, "empty retention registry"))
-    boundary = natural(lines[0])
-    match boundary:
-        None => return Err(failure(StoreFailure.Integrity, registry.value, "malformed retention generation"))
-        Some(generation) =>
-            if view.generation > generation or lease_token(view) in lines[1:]:
-                return Ok(None)
-    return Err(failure(StoreFailure.Expired, lease_token(view), "snapshot view was not retained by collection"))
+    retained = RetainedRegistry.open(registry)?
+    if view.generation > retained.through:
+        return Ok(None)
+    token = lease_token(view)
+    if retained.contains(token)?:
+        return Ok(None)
+    return Err(failure(StoreFailure.Expired, token, "snapshot view was not retained by collection"))
