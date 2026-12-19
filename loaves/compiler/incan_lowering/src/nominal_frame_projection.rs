@@ -408,10 +408,10 @@ impl DemandProjection {
             DeclaredFrameInput::Runtime(path)
             | DeclaredFrameInput::TypedRuntime(path, _)
             | DeclaredFrameInput::ScalarFormat(path, _) => {
-                if let (DeclaredFrameInput::ScalarFormat(_, part), Some(site)) = (&input, site) {
+                if let (DeclaredFrameInput::ScalarFormat(_, position), Some(site)) = (&input, site) {
                     self.record_operation(
                         site,
-                        OperationInput::FormatPart(*part),
+                        *position,
                         OperationFactKind::Runtime,
                         self.facts.runtime_calls.len(),
                     );

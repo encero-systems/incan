@@ -116,10 +116,10 @@ impl FrameSelection<'_> {
                 declare_fixed_runtime(path, &location(start), &mut dependencies.externals);
                 Ok(())
             }
-            DeclaredFrameInput::ScalarFormat(path, part) => {
+            DeclaredFrameInput::ScalarFormat(path, position) => {
                 let address = dependencies.operations.fact_address(
                     None,
-                    lexical.map(|(branches, statement)| (branches, statement, OperationInput::FormatPart(part))),
+                    lexical.map(|(branches, statement)| (branches, statement, position)),
                 );
                 super::scalar_format::declare_scalar_format(path, address, &location(start), dependencies)
             }
@@ -315,7 +315,7 @@ impl FrameSelection<'_> {
                 &[internal_models_native::namespace_nominal_records::ClosureBranch],
                 usize,
             ),
-            internal_models_native::namespace_operation_sites::OperationInput,
+            OperationInput,
         )>,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,

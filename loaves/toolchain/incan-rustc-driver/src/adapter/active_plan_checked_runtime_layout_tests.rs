@@ -106,6 +106,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         placed.span,
         &[
             RecipeOmission::FormatText,
+            RecipeOmission::PrintScalar,
+            RecipeOmission::StringScalar,
             RecipeOmission::DeferredDefault,
             RecipeOmission::HashLength,
             RecipeOmission::HashInsert,
@@ -153,6 +155,8 @@ enum RecipeOmission {
     RaceArmFormat,
     RaceArmScalar,
     FormatText,
+    PrintScalar,
+    StringScalar,
     DeferredDefault,
     HashLength,
     HashInsert,
@@ -169,6 +173,8 @@ impl RecipeOmission {
             Self::Race => "race_answer",
             Self::RaceArmFormat | Self::RaceArmScalar => "_r0",
             Self::FormatText => "format_diagnostic_fields",
+            Self::PrintScalar => "print_selected_scalar",
+            Self::StringScalar => "stringify_selected_scalar",
             Self::DeferredDefault => "format_with_deferred_default",
             Self::HashLength => "hash_length",
             Self::HashInsert => "hash_update",
@@ -196,6 +202,10 @@ impl RecipeOmission {
             (self, route),
             (Self::Race, OperationRoute::Race(_))
                 | (Self::RaceArmScalar, OperationRoute::Format(FormatOperation::Native(_)))
+                | (
+                    Self::PrintScalar | Self::StringScalar,
+                    OperationRoute::Format(FormatOperation::Native(_))
+                )
                 | (Self::HashLength, OperationRoute::Collection(_))
                 | (Self::ValueCall, OperationRoute::Call(CallOperation::Dynamic { .. }))
                 | (Self::ClosureBinding, OperationRoute::Closure(_))

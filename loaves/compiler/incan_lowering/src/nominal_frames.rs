@@ -250,8 +250,11 @@ pub(crate) fn checked_native_use<'a>(callee: &'a Callee, args: &[ArgumentElement
 pub(crate) enum DeclaredFrameInput<'a> {
     /// A fixed runtime signature shared by the declared and emitted operation.
     Runtime(&'static str),
-    /// A monomorphic runtime formatter at an original interpolation position.
-    ScalarFormat(&'static str, usize),
+    /// A monomorphic runtime formatter at the checked display input.
+    ScalarFormat(
+        &'static str,
+        internal_models_native::namespace_operation_sites::OperationInput,
+    ),
     /// Runtime facade whose exact native signature reads one checked carrier slot.
     TypedRuntime(&'static str, usize),
     /// An exact checked call whose linkage can depend on its destination and argument contract.
@@ -395,9 +398,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                     body,
                     &statement.kind,
                     &storage.polls,
-                    |path, part| {
-                        let input = match (site, part) {
-                            (Some(_), Some(part)) => DeclaredFrameInput::ScalarFormat(path, part),
+                    |path, position| {
+                        let input = match (site, position) {
+                            (Some(_), Some(position)) => DeclaredFrameInput::ScalarFormat(path, position),
                             _ => DeclaredFrameInput::Runtime(path),
                         };
                         visit(input, start);

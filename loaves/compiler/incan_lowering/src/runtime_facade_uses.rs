@@ -7,6 +7,7 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, Body, CallableTarget, Callee as CheckedCallee, Constant, HelperOp, Operand, TypedNumericConstant,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::frame_runtime::{
     CALLABLE_NAME, FrameRuntimeCall, MAKE_CODED_VALIDATION_ERROR, MAKE_VALIDATION_ERROR, PRINTLN_TEXT, ScalarFormatter,
@@ -24,11 +25,12 @@ pub(crate) fn visit_checked_call_facades(
     body: &Body,
     callee: &CheckedCallee,
     arguments: &[ArgumentElement],
-    mut retain: impl FnMut(&'static str),
+    mut emit: impl FnMut(&'static str, Option<OperationInput>),
 ) {
-    if visit_scalar_builtin(body, callee, arguments, &mut retain) {
+    if visit_scalar_builtin(body, callee, arguments, &mut emit) {
         return;
     }
+    let mut retain = |path| emit(path, None);
     if let Some(operation) = fixed_builtin_call(callee, arguments) {
         retain(operation.path());
         return;
@@ -53,9 +55,13 @@ pub(crate) fn visit_checked_call_facades(
     }
     let calls = checked_call_facades(callee, arguments);
     if calls == [PRINTLN_TEXT] {
-        for value in arguments.iter().filter_map(ArgumentElement::as_one) {
-            visit_display_facades(body, value, &mut retain);
+        for (position, argument) in arguments.iter().enumerate() {
+            if let Some(value) = argument.as_one() {
+                visit_display_at(body, value, OperationInput::WrittenArgument(position), &mut emit);
+            }
         }
+        emit(PRINTLN_TEXT, None);
+        return;
     }
     if let Some(start) = codec_text_start(calls) {
         for value in arguments.iter().skip(start).filter_map(ArgumentElement::as_one) {
@@ -91,7 +97,7 @@ fn visit_scalar_builtin(
     body: &Body,
     callee: &CheckedCallee,
     arguments: &[ArgumentElement],
-    retain: &mut impl FnMut(&'static str),
+    emit: &mut impl FnMut(&'static str, Option<OperationInput>),
 ) -> bool {
     let CheckedCallee::Function(CallableTarget::Named(target)) = callee else {
         return false;
@@ -105,16 +111,17 @@ fn visit_scalar_builtin(
     }
     if builtin == BuiltinFnId::Str {
         match arguments {
-            [] => retain(FrameRuntimeCall::ConcatText.path()),
+            [] => emit(FrameRuntimeCall::ConcatText.path(), None),
             [value] => {
                 if let Some(value) = value.as_one() {
-                    visit_display_facades(body, value, retain);
+                    visit_display_at(body, value, OperationInput::WrittenArgument(0), emit);
                 }
             }
             _ => {}
         }
         return true;
     }
+    let retain = &mut |path| emit(path, None);
     if let [argument] = arguments
         && let Some(value) = argument.as_one()
     {
@@ -170,7 +177,7 @@ pub(crate) fn visit_checked_statement_facades(
     body: &Body,
     statement: &incan_semantics_core::body_ir::StatementKind,
     polls: &[i64],
-    mut emit: impl FnMut(&'static str, Option<usize>),
+    mut emit: impl FnMut(&'static str, Option<OperationInput>),
 ) {
     use incan_semantics_core::IncanPrimitiveType;
     use incan_semantics_core::body_ir::{
@@ -187,12 +194,8 @@ pub(crate) fn visit_checked_statement_facades(
                 operand,
                 style: FormatStyle::Display,
             } = part
-                && let Some(facade) = display_facade(body, operand)
             {
-                match facade {
-                    DisplayFacade::Fixed(path) => emit(path, None),
-                    DisplayFacade::Scalar(formatter) => emit(formatter.path(), Some(position)),
-                }
+                visit_display_at(body, operand, OperationInput::FormatPart(position), &mut emit);
             }
         }
         emit(FrameRuntimeCall::FormatText.path(), None);
@@ -299,6 +302,20 @@ fn visit_display_facades(body: &Body, value: &Operand, retain: &mut impl FnMut(&
     match display_facade(body, value) {
         Some(DisplayFacade::Fixed(path)) => retain(path),
         Some(DisplayFacade::Scalar(formatter)) => retain(formatter.path()),
+        None => {}
+    }
+}
+
+/// Position a scalar display in the same visit that declares its checked runtime effect.
+fn visit_display_at(
+    body: &Body,
+    value: &Operand,
+    input: OperationInput,
+    emit: &mut impl FnMut(&'static str, Option<OperationInput>),
+) {
+    match display_facade(body, value) {
+        Some(DisplayFacade::Fixed(path)) => emit(path, None),
+        Some(DisplayFacade::Scalar(formatter)) => emit(formatter.path(), Some(input)),
         None => {}
     }
 }

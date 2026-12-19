@@ -1,4 +1,4 @@
-//! Close scalar interpolation without transporting the operand or choosing its formatter again.
+//! Close positioned scalar display without transporting the operand or choosing its formatter again.
 
 use incan_mir_plan_native::{EnumDeclaration, SourceSpan};
 use internal_models_native::namespace_nominal_records::RuntimeCallFacts;

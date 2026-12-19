@@ -7,6 +7,7 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{
     ArgumentElement, BuiltinFnId, Constant as SourceConstant, HelperOp, Place as SourcePlace,
 };
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::arithmetic_abi::ArithmeticCall;
 use crate::builtins::{ScalarBuiltin, emit_boolean_operator};
@@ -16,7 +17,7 @@ use crate::checked_values::scalar_operand;
 use crate::checked_values::scalar_place;
 use crate::closures::callable_signature;
 use crate::decls::library_enum_item;
-use crate::formatting::display_operand;
+use crate::formatting::{display_at_input, display_operand};
 use crate::frame::{
     Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, temporary, terminate_call,
     value_type,
@@ -194,9 +195,14 @@ fn lower_print(
     // `parts` holds the literal text around each value: "" before the first, " " between values, "" after the last.
     let mut parts = vec![String::new()];
     let mut values: Vec<Place> = Vec::new();
-    for argument in arguments {
+    for (position, argument) in arguments.iter().enumerate() {
         match argument.as_one() {
-            Some(value) => values.push(display_operand(builder, value, span)?),
+            Some(value) => values.push(display_at_input(
+                builder,
+                value,
+                OperationInput::WrittenArgument(position),
+                span,
+            )?),
             None => return Err("unsupported Body IR spread print argument".into()),
         }
         parts.push(" ".to_string());
@@ -327,7 +333,7 @@ fn lower_str_builtin(
     let text = match arguments {
         [] => owned_literal(builder, "", span),
         [argument] => match argument.as_one() {
-            Some(value) => display_operand(builder, value, span)?,
+            Some(value) => display_at_input(builder, value, OperationInput::WrittenArgument(0), span)?,
             None => return Err("unsupported Body IR spread str argument".into()),
         },
         _ => return Err("unsupported Body IR str arity".into()),

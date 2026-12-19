@@ -279,8 +279,12 @@ pub(super) fn visit_call_inputs<'a>(
     {
         visit(DeclaredFrameInput::TypedRuntime(read.cached_path(), local), start);
     } else {
-        crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
-            visit(DeclaredFrameInput::Runtime(path), start);
+        crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path, position| {
+            let input = match (site, position) {
+                (Some(_), Some(position)) => DeclaredFrameInput::ScalarFormat(path, position),
+                _ => DeclaredFrameInput::Runtime(path),
+            };
+            visit(input, start);
         });
     }
     crate::provider_calls::visit_authority_calls(body, callee, args, destination, |path| {

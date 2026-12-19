@@ -99,10 +99,7 @@ fn append_format_part(
         }
         FormatPart::Expr { operand, style } => {
             let value = match style {
-                FormatStyle::Display => match display_admitted_scalar(builder, operand, position, span)? {
-                    Some(text) => text,
-                    None => display_operand(builder, operand, span)?,
-                },
+                FormatStyle::Display => display_at_input(builder, operand, OperationInput::FormatPart(position), span)?,
                 FormatStyle::Debug => debug_operand(builder, operand, span)?,
                 FormatStyle::TypeParameterDisplay => display_value_operand(builder, operand, span, true)?,
             };
@@ -113,17 +110,29 @@ fn append_format_part(
     Ok(())
 }
 
-/// Materialize a scalar only after its declared interpolation formatter and ABI are available.
+/// Display one positioned checked input, borrowing the issued route before evaluating a governed scalar.
+pub(crate) fn display_at_input(
+    builder: &mut Builder,
+    value: &SourceOperand,
+    input: OperationInput,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    match display_admitted_scalar(builder, value, input, span)? {
+        Some(text) => Ok(text),
+        None => display_operand(builder, value, span),
+    }
+}
+
+/// Materialize a scalar only after its declared display formatter and ABI are available.
 fn display_admitted_scalar(
     builder: &mut Builder,
     value: &SourceOperand,
-    position: usize,
+    input: OperationInput,
     span: &SourceSpan,
 ) -> Result<Option<Place>, String> {
     let Some(cursor) = &builder.operation_cursor else {
         return Ok(None);
     };
-    let input = OperationInput::FormatPart(position);
     let Some(claim) = cursor.claim(input) else {
         if direct_runtime_scalar(builder, value) {
             builder.require_operation(input)?;
@@ -135,18 +144,18 @@ fn display_admitted_scalar(
         return Ok(None);
     };
     let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(effect) else {
-        return Err("interpolation has no selected formatter effect".into());
+        return Err("scalar display has no selected formatter effect".into());
     };
     let CalleeKind::External(path) = &callee.kind else {
         return Ok(None);
     };
     let ([operand], OperationResult::Temporary(PlanType::String)) = (recipe.operands.as_slice(), &recipe.result) else {
-        return Err("scalar interpolation has an incompatible native signature".into());
+        return Err("scalar display has an incompatible native signature".into());
     };
     let carrier = operand
         .ty
         .as_ref()
-        .ok_or("scalar interpolation has no checked input carrier")?;
+        .ok_or("scalar display has no checked input carrier")?;
     let value = match value {
         SourceOperand::Place(read) if matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow) => {
             read_place(scalar_place(builder, &read.place, span)?, false, span)
@@ -154,7 +163,7 @@ fn display_admitted_scalar(
         _ => value_operand(builder, value, span)?,
     };
     if value_type(builder, &value)? != *carrier {
-        return Err("scalar interpolation disagrees with its declared input carrier".into());
+        return Err("scalar display disagrees with its declared input carrier".into());
     }
     let output = temporary(builder, PlanType::String, span);
     crate::frame::emit_declared_external(
@@ -182,6 +191,9 @@ fn direct_runtime_scalar(builder: &Builder, source: &SourceOperand) -> bool {
             | SourceConstant::Bool(..)
             | SourceConstant::TypedNumeric(..),
         ) => true,
+        SourceOperand::Constant(SourceConstant::RustItem(_, incan_semantics_core::IncanType::Primitive(ty))) => {
+            crate::types::primitive_type(ty).is_ok_and(|carrier| ScalarFormatter::for_type(&carrier).is_some())
+        }
         SourceOperand::Place(read) if read.place.projection.is_empty() => read
             .place
             .local_id()
