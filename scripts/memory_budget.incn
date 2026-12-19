@@ -13,6 +13,7 @@ Budget outcomes are informational release signals. The selected budget applies t
 contract runner, and the 6 GiB lowering budget (`LOWERING_RESERVATION_BYTES`) to Oven. The floor build has no gate.
 """
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::env import args
 from rust::std::fs import File
 from rust::std::process import Child, Command, Stdio, exit
@@ -485,7 +486,7 @@ def sample_command(
     residents = ReleaseResidents(oven=oven, home=home, bakery=io_result(bakery.resolve())?.0, compilers_only=true)
     command.env("INCAN_HOME", home.0).env("INCAN_BAKERY", residents.bakery)
     command.env("INCAN_NO_BANNER", "1")
-    command.env("RUSTUP_TOOLCHAIN", "1.98.0")
+    command.env("RUSTUP_TOOLCHAIN", RUST_RELEASE)
     for key in ["INCAN", "INCAN_STDLIB", "INCAN_SOURCE_ROOT", "RUSTC_BOOTSTRAP", "INCAN_LSP"]:
         command.env_remove(key)
     command.env("INCAN_STDLIB", source.joinpath("loaves/stdlib").0)

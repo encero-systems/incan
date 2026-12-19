@@ -1,5 +1,6 @@
 """Verify one installed release toolchain against this checkout's complete contract and native-test surface."""
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::env import current_exe, temp_dir
 from rust::std::process import Command, exit
 from rust::std::string import String as RustString
@@ -957,7 +958,7 @@ def describe_unit(installation: Installation, oven: Path, source: Path, output: 
         .env("INCAN_HOME", installation.home.0)
         .env("INCAN_STDLIB", "")
         .env("INCAN_NO_BANNER", "1")
-        .env("RUSTUP_TOOLCHAIN", "1.98.0")
+        .env("RUSTUP_TOOLCHAIN", RUST_RELEASE)
         .env_remove("RUSTC_BOOTSTRAP")
         .arg("describe-unit")
         .arg(source.0)
@@ -1145,7 +1146,7 @@ def command_environment(installation: Installation) -> Dict[str, str]:
         "INCAN_STDLIB": "",
         "INCAN_NO_BANNER": "1",
         "OVEN_ENGINE_BINARY": installation.oven.0,
-        "RUSTUP_TOOLCHAIN": "1.98.0",
+        "RUSTUP_TOOLCHAIN": RUST_RELEASE,
     }
     if installation.test_state != "":
         environment[str(TEST_EXECUTION_ROOT)] = installation.test_state

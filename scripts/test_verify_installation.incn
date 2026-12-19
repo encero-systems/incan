@@ -1,5 +1,6 @@
 """Verify the installed-verification gate plan and the checks the census carries for the other gates."""
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::env::consts import OS
 from rust::std::fs import Permissions, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
@@ -32,7 +33,6 @@ from verify_installation import (
 from check_support import io_result, make_directory, read, repository_from_working_directory, write
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
 from release_helpers import command_text
-from release_script_prerequisites import DISPATCH_FIXTURE_RUST
 from rust_std_dispatch import build_rust_std_dispatch, require_rust_std_dispatch
 
 const BASELINE: str = "behavior/a/a\n"
@@ -80,7 +80,7 @@ def test_darwin_installed_verification_requires_the_bundled_dispatcher() -> Resu
         return Ok(None)
     temporary = io_result(TemporaryDirectory.try_new())?
     toolchain = temporary.path()
-    sysroot = Path(command_text("rustup", ["run", DISPATCH_FIXTURE_RUST, "rustc", "--print", "sysroot"])?.strip())
+    sysroot = Path(command_text("rustup", ["run", RUST_RELEASE, "rustc", "--print", "sysroot"])?.strip())
     write(toolchain.joinpath("toolchain.json"), "{\"sysroot\":\"sysroot\"}\n")?
     io_result(toolchain.joinpath("sysroot").symlink_to(sysroot))?
     member = darwin_std_member(sysroot.0)?

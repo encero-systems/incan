@@ -1,5 +1,6 @@
 """Build, verify, pack, and optionally prove one source toolchain generation without publishing it."""
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::process import exit
 from rust::std::time import Instant
 from std.environ import args, get_or
@@ -1002,7 +1003,7 @@ def census_step(
 
 def relocate_rust(run: ReleaseRun) -> Result[RelocatedRust, str]:
     """Select a verified shared copy of the pinned sysroot at a second path with different file identities."""
-    sysroot = Path(command_text("rustup", ["run", "1.98.0", "rustc", "--print", "sysroot"])?.strip())
+    sysroot = Path(command_text("rustup", ["run", RUST_RELEASE, "rustc", "--print", "sysroot"])?.strip())
     cache = release_rust_cache_root(run.seed_home)
     return shared_relocated_sysroot(sysroot, cache)
 

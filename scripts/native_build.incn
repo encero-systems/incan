@@ -1,5 +1,6 @@
 """Native release build steps over the existing Oven-owned unit-description authority."""
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from rust::std::time import Instant
@@ -799,7 +800,7 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         # A seed of 0.6.0-dev.9 or earlier still starts resident owners unless told not to.
         "OVEN_OWNER": "off",
         "OVEN_ENGINE_BINARY": context.builder,
-        "RUSTUP_TOOLCHAIN": "1.98.0",
+        "RUSTUP_TOOLCHAIN": RUST_RELEASE,
         "INCAN_RUST_INCREMENTAL": "0",
         "DEV8_LANE": context.lane.0,
         "SELFBUILD_HOME": context.home.0,

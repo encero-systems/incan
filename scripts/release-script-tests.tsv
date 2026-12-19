@@ -2,7 +2,7 @@
 # Columns hold comma-separated names or a dash. The gate also checks the candidate launcher, process census, host memory, and private scratch.
 # Temporary fixtures are created by their tests. tool: names an executable, and file: and directory: name checkout inputs.
 test_bundle_sizes.incn	tool:tar	-	-
-test_build_toolchain_pin.incn	file:build-toolchain.comic,file:.github/actions/install-build-toolchain/action.yml	-	-
+test_build_toolchain_pin.incn	file:build-toolchain.comic,file:.github/actions/install-build-toolchain/action.yml,tool:bash	-	-
 test_check_changed_rustdocs.incn	-	-	-
 test_check_doc_paths.incn	tool:git,tool:make,tool:/bin/sh,tool:xargs,file:Makefile,file:README.md,file:CONTRIBUTING.md,file:scripts/check_doc_paths.incn,file:scripts/check_support.incn,file:workspaces/oven/loaf.toml,file:workspaces/docs-site/mkdocs.yml,directory:workspaces/docs-site/docs,file:workspaces/docs-site/scripts/check_learning_journey.incn,file:workspaces/docs-site/scripts/check_incapunk_components.incn,file:workspaces/docs-site/scripts/docs_check_support.incn	-	-
 test_check_reference_contract.incn	tool:git,tool:make,tool:/bin/sh,file:Makefile,file:scripts/check_reference_contract.incn,file:scripts/check_reference_contract.allow,file:scripts/check_support.incn,file:scripts/check_changed_rustdocs.incn,file:scripts/check_doc_paths.incn,file:scripts/check_us_english.incn,file:workspaces/docs-site/docs/tooling/reference/checked_api_metadata.md,directory:workspaces/docs-site/docs	-	-

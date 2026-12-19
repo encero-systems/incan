@@ -1,5 +1,6 @@
 """Prepare the release source closure from the selected seed generation."""
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::time import Instant
 from std.fs import Path
 from std.json import JsonValue
@@ -96,9 +97,9 @@ pub def prepare_candidate_home(run: ReleaseRun) -> Result[tuple[PreparedRegistry
         run,
         "rust",
         "rustup",
-        ["run", "1.98.0", "rustc", "-vV"],
+        ["run", RUST_RELEASE, "rustc", "-vV"],
         run.paths.source,
-        {"RUSTUP_TOOLCHAIN": "1.98.0"},
+        {"RUSTUP_TOOLCHAIN": RUST_RELEASE},
     )
     require_release_step(run, rust_step)?
     return Ok((supply, transition))
@@ -324,7 +325,7 @@ pub def build_environment(run: ReleaseRun, home: Path, oven: Path) -> Dict[str, 
         # A seed of 0.6.0-dev.9 or earlier still starts resident owners unless told not to.
         "OVEN_OWNER": "off",
         "OVEN_ENGINE_BINARY": oven.0,
-        "RUSTUP_TOOLCHAIN": "1.98.0",
+        "RUSTUP_TOOLCHAIN": RUST_RELEASE,
         "INCAN_RUST_INCREMENTAL": "0",
         "DEV8_LANE": run.paths.lane.0,
         "SELFBUILD_HOME": home.0,

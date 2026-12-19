@@ -5,6 +5,7 @@ into it and its standard sources are this tree's, and an Oven built for this tre
 that generation in a candidate home beside the installation and commits it last, as a release install does.
 """
 
+from rust_release_pin import RUST_RELEASE
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.resident_processes import remove_resident_scratch
@@ -117,7 +118,7 @@ pub def require_one_generation(context: NativeContext, commit: str, driver: str,
     environment["INCAN_NO_BANNER"] = "1"
     environment["OVEN_OWNER"] = "off"
     environment["OVEN_ENGINE_BINARY"] = oven.0
-    environment["RUSTUP_TOOLCHAIN"] = "1.98.0"
+    environment["RUSTUP_TOOLCHAIN"] = RUST_RELEASE
     mut child = step(
         context,
         "relink-round-trip",
