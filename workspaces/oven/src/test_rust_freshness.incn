@@ -716,22 +716,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     record(stamp, key, [artifact, graph, dependencies])?
     record(installed.joinpath("library.graph-inputs"), rust_library_graph_key(key, toolchain.driver)?, [graph])?
     record_portable(installed, key, [artifact, graph, dependencies])?
-    # The graph-wide preflight uses this same proof before any output directory or replacement producer exists.
-    match require_coherent_installed_producer(facet, declared, request, built, [])?:
-        None =>
-            assert false, "fresh installed producer requested a rebuild"
-        Some(preflight) =>
-            assert preflight.reused and preflight.artifact == artifact.0
-    request.profile = "debug"
-    match require_coherent_installed_producer(facet, declared, request, built, [])?:
-        None =>
-            assert false, "debug consumer requested a release producer rebuild"
-        Some(debug_consumer) =>
-            assert debug_consumer.reused and debug_consumer.artifact == artifact.0
-    request.profile = "release"
-    request.native_compiler = "different pinned native compiler"
-    assert require_coherent_installed_producer(facet, declared, request, built, [])? is None
-    request.native_compiler = "pinned native compiler"
+    verify_installed_producer_preflight(facet, declared, request, built, artifact)?
     # 2. The selected producer is returned, rather than creating a consumer-local library with the same identity.
     output = scratch.joinpath("must-not-build")
     request.toolchain_search = [scratch.joinpath("unrelated-standard-directory").0]
@@ -748,6 +733,42 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     verify_relocated_rust_producer(facet, declared, output, request, built, artifact)?
     verify_installed_graph_refresh(facet, declared, output, request, built, artifact, graph, dependencies, included)?
     # 3. Each proof dimension independently prevents reuse.
+    return verify_installed_producer_refusals(
+        facet, declared, request, built, output, artifact, graph, dependencies, included, key,
+    )
+
+
+def verify_installed_producer_preflight(
+    facet: LocalFacet, declared: RustFacet, mut request: BorrowedMut[RustBuild],
+    built: Dict[str, BuiltUnit], artifact: Path,
+) -> Result[None, str]:
+    """Check exact preflight reuse before there is an output directory or a replacement producer."""
+    match require_coherent_installed_producer(facet, declared, request, built, [])?:
+        None =>
+            assert false, "fresh installed producer requested a rebuild"
+        Some(preflight) =>
+            assert preflight.reused and preflight.artifact == artifact.0
+    request.profile = "debug"
+    match require_coherent_installed_producer(facet, declared, request, built, [])?:
+        None =>
+            assert false, "debug consumer requested a release producer rebuild"
+        Some(debug_consumer) =>
+            assert debug_consumer.reused and debug_consumer.artifact == artifact.0
+    request.profile = "release"
+    request.native_compiler = "different pinned native compiler"
+    assert require_coherent_installed_producer(facet, declared, request, built, [])? is None
+    request.native_compiler = "pinned native compiler"
+    return Ok(None)
+
+
+def verify_installed_producer_refusals(
+    mut facet: BorrowedMut[LocalFacet], mut declared: BorrowedMut[RustFacet], mut request: BorrowedMut[RustBuild],
+    built: Dict[str, BuiltUnit], output: Path, artifact: Path, graph: Path, dependencies: Path, included: Path,
+    key: Key,
+) -> Result[None, str]:
+    """Restore each changed proof dimension before testing the next refusal against the same producer."""
+    installed = artifact.parent()
+    stamp = installed.joinpath("library.oven-inputs")
     request.installed["data"] = [artifact.0, artifact.0]
     require_installed_refusal(facet, declared, output, request, built, "unique")?
     request.installed["data"] = [artifact.0]
