@@ -424,7 +424,7 @@ impl FrameSelection<'_> {
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         if let Some(sites) = &facts.operation_sites {
-            dependencies.operations.retain(sites);
+            dependencies.operations.retain(sites)?;
         }
         for item in &facts.rust_items {
             if !dependencies.rust_items.contains(item) {

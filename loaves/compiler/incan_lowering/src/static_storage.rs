@@ -63,6 +63,9 @@ use crate::type_parameters::merge_instance_requests;
 mod literal_initializer;
 pub(crate) use literal_initializer::LiteralStatic;
 
+#[path = "static_scalar_result.rs"]
+mod scalar_result;
+
 /// Plan computed statics and effect-free literal lists or dictionaries as guarded adapter cells (RFC 052).
 ///
 /// A computed initializer body returns the first value, and its module gets a declaration-order initializer. Literal
@@ -292,7 +295,7 @@ pub fn read_static(
         builder.helper_sites.last(),
         Some(crate::helper_sites::HelperSite::ScalarResult)
     ) {
-        return read_selected_scalar_result(builder, global, span);
+        return scalar_result::read_result(builder, global, span);
     }
     if let Some(pointer) = read_generic_decorator(builder, value, global, span)? {
         return Ok(pointer);
@@ -356,110 +359,6 @@ pub fn read_static(
         return dictionary_value_read(builder, value, target, span);
     }
     projected_element_read(builder, value, target, 0, span)
-}
-
-/// Load a copied scalar using the cell, ABI and initialization policy closed for the checked result.
-fn read_selected_scalar_result(
-    builder: &mut Builder,
-    global: &GlobalPlace,
-    span: &SourceSpan,
-) -> Result<Operand, String> {
-    use incan_mir_plan_native::operation_recipe::{OperationEffect, OperationResult, OperationRoute};
-    use internal_models_native::namespace_operation_sites::OperationInput;
-
-    let claim = builder.require_operation(OperationInput::Result)?;
-    let recipe = claim.recipe();
-    let (OperationRoute::ScalarRead(read), OperationResult::Temporary(carrier)) = (&recipe.route, &recipe.result)
-    else {
-        return Err("checked scalar result has an incompatible native recipe".into());
-    };
-    let statics = std::sync::Arc::clone(&builder.program.statics);
-    let cell = statics
-        .get(read.slot)
-        .filter(|cell| cell.canonical == global.identity && cell.ty == global.ty)
-        .ok_or("checked scalar result changed its cell declaration")?;
-    let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(read.target) else {
-        return Err("checked scalar result has no declared load".into());
-    };
-    if let Some(helper) = read.helper {
-        emit_selected_scalar_reader(builder, claim.effects(), helper, carrier, span)?;
-    }
-    if read.initialize {
-        initialize_module_statics(builder, &static_owner(cell), span);
-    }
-    let output = match &callee.kind {
-        CalleeKind::External(path) => {
-            let (parameters, operands) = if read.literal {
-                let initial = static_initial_operand(builder, &cell.initial, carrier, span)?;
-                (
-                    vec![PlanType::U64, PlanType::Int, carrier.clone()],
-                    vec![
-                        unit_operand(span),
-                        literal(Constant::Int(plan_index(read.slot)), span),
-                        initial,
-                    ],
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let output = temporary(builder, carrier.clone(), span);
-            emit_declared_external(
-                builder,
-                ExternalFunction {
-                    path: path.clone(),
-                    type_arguments: Vec::new(),
-                    parameters,
-                    return_type: carrier.clone(),
-                    span: callee.span.clone(),
-                },
-                operands,
-                output.clone(),
-                span,
-            );
-            output
-        }
-        CalleeKind::StaticLoad(_) | CalleeKind::LinkedStaticMethod(..) => {
-            let output = temporary(builder, carrier.clone(), span);
-            terminate_call(builder, callee.kind.clone(), Vec::new(), output.clone(), span);
-            output
-        }
-        _ => return Err("checked scalar result lost its load ABI".into()),
-    };
-    Ok(read_place(output, false, span))
-}
-
-/// Materialize the declared linked scalar guard reader from its selected loan and copy result.
-fn emit_selected_scalar_reader(
-    builder: &mut Builder,
-    effects: &[incan_mir_plan_native::operation_recipe::OperationEffect],
-    helper: usize,
-    carrier: &PlanType,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let selected = builder.recipe_helper(effects, helper)?;
-    let crate::closure_evaluator::LiftedDeclaration::StaticCollectionRead(header) = selected.as_ref() else {
-        return Err("checked scalar recipe has a different guarded reader".into());
-    };
-    let [receiver] = header.parameters.as_slice() else {
-        return Err("checked scalar guard has no receiver".into());
-    };
-    if &header.result != carrier {
-        return Err("checked scalar guard changed its result carrier".into());
-    }
-    if !builder.synthesized.iter().any(|existing| existing.name == header.name) {
-        synthesize(
-            builder,
-            field_copier(
-                header.name.clone(),
-                receiver.ty.clone(),
-                carrier.clone(),
-                Vec::new(),
-                FieldCopy::Copy,
-                span,
-            ),
-        );
-    }
-    Ok(())
 }
 
 /// The checked carrier of a static's declared type in this frame.

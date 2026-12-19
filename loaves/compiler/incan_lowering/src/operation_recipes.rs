@@ -25,8 +25,16 @@ pub(crate) struct OperationClosure {
 
 /// Index the already admitted fact positions without reopening the checked executable.
 struct RetainedSites {
-    facts: BTreeMap<(OperationFactKind, usize), OperationAddress>,
+    facts: Vec<((OperationFactKind, usize), OperationAddress)>,
     race_arms: BTreeMap<(SiteOrdinal, usize), SiteOrdinal>,
+}
+
+impl RetainedSites {
+    /// Look up the original checked fact in this frame's compact position index.
+    fn fact(&self, key: (OperationFactKind, usize)) -> Option<OperationAddress> {
+        let position = self.facts.binary_search_by_key(&key, |(key, _)| *key).ok()?;
+        Some(self.facts[position].1)
+    }
 }
 
 /// Static storage and guard selected in the joined unit before it is assigned effect positions.
@@ -43,17 +51,24 @@ pub(crate) struct SelectedScalarRead {
 
 impl OperationClosure {
     /// Bind the retained checked directory once before closing any positioned declaration inputs.
-    pub(crate) fn retain(&mut self, sites: &CheckedOperationSites) {
-        let facts = sites
-            .operations
-            .iter()
-            .flat_map(|operation| {
-                operation
-                    .facts
-                    .iter()
-                    .map(|fact| ((fact.kind, fact.position), operation.address))
-            })
-            .collect();
+    pub(crate) fn retain(&mut self, sites: &CheckedOperationSites) -> Result<(), String> {
+        let mut facts = Vec::new();
+        for operation in &sites.operations {
+            if operation.facts.is_empty() {
+                self.table.operations.push(format_text(operation.address));
+            } else {
+                facts.extend(
+                    operation
+                        .facts
+                        .iter()
+                        .map(|fact| ((fact.kind, fact.position), operation.address)),
+                );
+            }
+        }
+        facts.sort_unstable_by_key(|(key, _)| *key);
+        if facts.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err("multiple native operation addresses select the same checked fact".into());
+        }
         let race_arms = sites
             .sites
             .iter()
@@ -64,14 +79,8 @@ impl OperationClosure {
             })
             .collect();
         self.table.sites = Arc::clone(&sites.sites);
-        self.table.operations.extend(
-            sites
-                .operations
-                .iter()
-                .filter(|operation| operation.facts.is_empty())
-                .map(|operation| format_text(operation.address)),
-        );
         self.retained = Some(RetainedSites { facts, race_arms });
+        Ok(())
     }
 
     /// Resolve the original source call before closing any of its omitted slots.
@@ -84,11 +93,7 @@ impl OperationClosure {
         )>,
     ) -> Option<SiteOrdinal> {
         if let Some(fact) = fact {
-            let address = self
-                .retained
-                .as_ref()?
-                .facts
-                .get(&(OperationFactKind::NativeCall, fact))?;
+            let address = self.retained.as_ref()?.fact((OperationFactKind::NativeCall, fact))?;
             Some(address.site)
         } else {
             authored.map(|(branches, statement)| self.authored.statement(branches, statement))
@@ -106,7 +111,7 @@ impl OperationClosure {
         )>,
     ) -> Option<OperationAddress> {
         if let Some(fact) = fact {
-            self.retained.as_ref()?.facts.get(&fact).copied()
+            self.retained.as_ref()?.fact(fact)
         } else {
             authored.map(|(branches, statement, input)| OperationAddress {
                 site: self.authored.statement(branches, statement),
@@ -315,8 +320,7 @@ impl OperationClosure {
         let address = if let Some(position) = position {
             self.retained
                 .as_ref()
-                .and_then(|retained| retained.facts.get(&(OperationFactKind::Format, position)))
-                .copied()
+                .and_then(|retained| retained.fact((OperationFactKind::Format, position)))
         } else {
             authored.map(|((branches, statement), input)| {
                 let site = self.authored.statement(branches, statement);
@@ -365,8 +369,7 @@ impl OperationClosure {
         let site = if let Some(position) = fact {
             let Some(retained) = &self.retained else { return Ok(()) };
             retained
-                .facts
-                .get(&(OperationFactKind::Foreign, position))
+                .fact((OperationFactKind::Foreign, position))
                 .ok_or("checked foreign call has no operation site")?
                 .site
         } else if let Some((branches, statement)) = authored {
@@ -435,9 +438,8 @@ impl OperationClosure {
 
         let address = if let Some(position) = fact {
             let Some(retained) = &self.retained else { return Ok(()) };
-            *retained
-                .facts
-                .get(&(OperationFactKind::Collection, position))
+            retained
+                .fact((OperationFactKind::Collection, position))
                 .ok_or("checked collection call has no operation site")?
         } else if let Some((branches, statement)) = lexical {
             OperationAddress {
@@ -507,9 +509,8 @@ impl OperationClosure {
         let input = OperationInput::BoundParameter(argument.slot);
         let address = if let Some(position) = fact {
             let Some(retained) = &self.retained else { return Ok(()) };
-            *retained
-                .facts
-                .get(&(OperationFactKind::CallableArgument, position))
+            retained
+                .fact((OperationFactKind::CallableArgument, position))
                 .ok_or("checked pointer argument has no operation site")?
         } else {
             OperationAddress {
@@ -566,9 +567,8 @@ impl OperationClosure {
 
         let address = if let Some(fact) = fact {
             let Some(retained) = &self.retained else { return Ok(()) };
-            *retained
-                .facts
-                .get(&(OperationFactKind::StaticCollection, fact))
+            retained
+                .fact((OperationFactKind::StaticCollection, fact))
                 .ok_or("checked comparison has no operation site")?
         } else {
             OperationAddress {
@@ -639,9 +639,8 @@ impl OperationClosure {
             let Some(retained) = &self.retained else {
                 return Ok(None);
             };
-            let address = *retained
-                .facts
-                .get(&(OperationFactKind::Collection, fact))
+            let address = retained
+                .fact((OperationFactKind::Collection, fact))
                 .ok_or("checked race has no operation site")?;
             let arm = |position| {
                 retained
@@ -825,7 +824,7 @@ mod tests {
         let mut authored = OperationClosure::default();
         authored.race(None, &race, 5, 2)?;
         let mut retained = OperationClosure::default();
-        retained.retain(&sites);
+        retained.retain(&sites)?;
         retained.race(Some(4), &race, 5, 2)?;
         let mut retained = retained.finish(1);
         assert!(Arc::ptr_eq(&retained.sites, &sites.sites));

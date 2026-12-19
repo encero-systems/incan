@@ -115,12 +115,16 @@ fn scalar_cell_intent(storage: &GlobalPlace, store: bool) -> Option<()> {
 
 /// Identify a copied result whose module-local or sibling scalar declaration must supply its storage.
 pub(crate) fn checked_scalar_result(operand: &Operand) -> Option<&GlobalPlace> {
+    use incan_semantics_core::IncanPrimitiveType::{Bool, Float, Int};
+
     let Operand::Place(read) = operand else { return None };
     if read.fact != OwnershipFact::Copy || !read.place.projection.is_empty() {
         return None;
     }
     let cell = read.place.global()?;
-    if !matches!(cell.identity.origin, SymbolOrigin::Module(_)) {
+    if !matches!(cell.identity.origin, SymbolOrigin::Module(_))
+        || !matches!(cell.ty, incan_semantics_core::IncanType::Primitive(Bool | Float | Int))
+    {
         return None;
     }
     scalar_cell_intent(cell, false)?;

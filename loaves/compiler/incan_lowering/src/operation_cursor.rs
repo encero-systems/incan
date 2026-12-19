@@ -1,6 +1,5 @@
 //! Resolve a native operation before emission using the checked frame's lexical tree.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use incan_mir_plan_native::operation_recipe::{FrameOperationTable, OperationRecipe};
@@ -25,14 +24,14 @@ struct Directory {
     table: Arc<FrameOperationTable>,
     children: Vec<usize>,
     operations: Vec<usize>,
-    intervals: Vec<Intervals>,
+    scopes: Vec<ScopeOffsets>,
 }
 
-/// Local lookup ranges under one shared lexical prefix.
-#[derive(Default)]
-struct Intervals {
-    children: Range<usize>,
-    operations: Range<usize>,
+/// The first child and operation of a checked site. The following site's offsets also end its ranges.
+#[derive(Clone, Copy, Default)]
+struct ScopeOffsets {
+    children: usize,
+    operations: usize,
 }
 
 /// Borrow a selected recipe across mutable MIR emission without copying any of its owned payloads.
@@ -85,39 +84,46 @@ impl Directory {
         let mut operations = (0..table.operations.len()).collect::<Vec<_>>();
         operations.sort_unstable_by_key(|&position| table.operations[position].address);
 
-        let mut intervals = (0..=table.sites.len())
-            .map(|_| Intervals::default())
-            .collect::<Vec<_>>();
-        for (start, group) in groups(&children, |position| table.sites[position].parent) {
-            let parent = table.sites[group[0]].parent.map_or(0, |parent| parent.0 + 1);
-            let interval = intervals
-                .get_mut(parent)
-                .ok_or("native recipe has a child outside its lexical directory")?;
-            interval.children = start..start + group.len();
+        let mut scopes = Vec::with_capacity(table.sites.len() + 2);
+        let mut offset = ScopeOffsets::default();
+        for scope in 0..=table.sites.len() {
+            scopes.push(offset);
+            while children
+                .get(offset.children)
+                .is_some_and(|&position| table.sites[position].parent.map_or(0, scope_index) == scope)
+            {
+                offset.children += 1;
+            }
+            while operations
+                .get(offset.operations)
+                .is_some_and(|&position| scope_index(table.operations[position].address.site) == scope)
+            {
+                offset.operations += 1;
+            }
         }
-        for (start, group) in groups(&operations, |position| table.operations[position].address.site) {
-            let parent = table.operations[group[0]].address.site.0 + 1;
-            let interval = intervals.get_mut(parent).ok_or_else(|| {
-                format!(
-                    "native recipe operation {:?} has no scope in its {} lexical sites",
-                    table.operations[group[0]].address,
-                    table.sites.len()
-                )
-            })?;
-            interval.operations = start..start + group.len();
+        scopes.push(offset);
+        if offset.children != children.len() {
+            return Err("native recipe has a child outside its lexical directory".into());
+        }
+        if let Some(&position) = operations.get(offset.operations) {
+            return Err(format!(
+                "native recipe operation {:?} has no scope in its {} lexical sites",
+                table.operations[position].address,
+                table.sites.len()
+            ));
         }
         Ok(Self {
             table: Arc::new(table),
             children,
             operations,
-            intervals,
+            scopes,
         })
     }
 
     /// Resolve a checked child by its parent-local original position.
     fn child(&self, parent: OperationPosition, component: LexicalComponent) -> Option<SiteOrdinal> {
-        let interval = self.interval(parent)?;
-        let children = &self.children[interval.children.clone()];
+        let (start, end) = self.range(parent)?;
+        let children = &self.children[start.children..end.children];
         let found = children
             .binary_search_by_key(&component, |&position| self.table.sites[position].component)
             .ok()?;
@@ -126,8 +132,8 @@ impl Directory {
 
     /// Lend one recipe at its admitted address without copying the operation or effect tables.
     fn claim(&self, parent: OperationPosition, input: OperationInput) -> Option<OperationClaim> {
-        let interval = self.interval(parent)?;
-        let operations = &self.operations[interval.operations.clone()];
+        let (start, end) = self.range(parent)?;
+        let operations = &self.operations[start.operations..end.operations];
         let found = operations
             .binary_search_by_key(&input, |&position| self.table.operations[position].address.input)
             .ok()?;
@@ -138,12 +144,16 @@ impl Directory {
     }
 
     /// Locate the indexed intervals for the exact reached prefix.
-    fn interval(&self, position: OperationPosition) -> Option<&Intervals> {
-        match position {
-            OperationPosition::Root => self.intervals.first(),
-            OperationPosition::Site(site) => self.intervals.get(site.0 + 1),
-            OperationPosition::Unissued => None,
-        }
+    fn range(&self, position: OperationPosition) -> Option<(ScopeOffsets, ScopeOffsets)> {
+        let position = match position {
+            OperationPosition::Root => 0,
+            OperationPosition::Site(site) => scope_index(site),
+            OperationPosition::Unissued => return None,
+        };
+        Some((
+            *self.scopes.get(position)?,
+            *self.scopes.get(position.saturating_add(1))?,
+        ))
     }
 }
 
@@ -159,13 +169,7 @@ impl OperationClaim {
     }
 }
 
-/// Scan each sorted index once, keeping the offset of every local interval.
-fn groups<K: Eq>(order: &[usize], key: impl Fn(usize) -> K) -> impl Iterator<Item = (usize, &[usize])> {
-    order
-        .chunk_by(move |&left, &right| key(left) == key(right))
-        .scan(0, |start, group| {
-            let position = *start;
-            *start += group.len();
-            Some((position, group))
-        })
+/// Keep the implicit root at zero, before any addressable checked site.
+fn scope_index(site: SiteOrdinal) -> usize {
+    site.0.saturating_add(1)
 }
