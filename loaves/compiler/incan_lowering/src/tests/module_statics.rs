@@ -156,5 +156,121 @@ fn computed_static_storage_omits_initializer_execution() -> Result<(), String> {
         unit_product_nominals(&mut synthetic_program_context(&module, Arc::default()), &[]).statics
     };
     assert_ne!(literal(17), literal(23));
+    checked_binary_storage_operands()?;
+    Ok(())
+}
+
+/// Exercise both copied scalar loads from the joined declarations before executing their binary instruction.
+fn checked_binary_storage_operands() -> Result<(), String> {
+    use incan_semantics_core::body_ir::{
+        BinOp, GlobalPlace, GlobalWritePolicy, LocalDecl, LocalId, LocalOrigin, OwnershipFact, Place, Rvalue, ScopeId,
+    };
+    use internal_models_native::namespace_operation_sites::OperationInput;
+
+    use crate::decorator_caches::DecoratorFrame;
+    use crate::function_frames::FrameSelection;
+    use crate::namespace_executable::NamespaceBodyDemand;
+
+    let mut producer = BodyIrModule::declarations_only("provider".into());
+    producer.static_declarations = [("LEFT", 17), ("RIGHT", 3)]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, value))| {
+            let mut cell = computed("provider", name, index * 10);
+            cell.initial = StaticInitializer::Literal(Constant::Int(value));
+            cell
+        })
+        .collect();
+    let source = |cell: &StaticDeclaration| {
+        Operand::place(
+            Place::from_global(GlobalPlace {
+                identity: cell.canonical.clone(),
+                ty: cell.ty.clone(),
+                write_policy: GlobalWritePolicy::ProjectionOnly,
+            }),
+            OwnershipFact::Copy,
+            false,
+        )
+    };
+    let mut body = empty_body("read_binary_cells");
+    body.canonical = Some(CanonicalSymbolId::module_declaration(
+        vec!["app".into()],
+        body.name.clone(),
+        SemanticSourceTargetKind::Function,
+        body.span,
+    ));
+    body.return_type = IncanType::Primitive(IncanPrimitiveType::Int);
+    let place = Place::from_local(LocalId(0));
+    body.locals.push(LocalDecl {
+        id: LocalId(0),
+        name: None,
+        identity: None,
+        ty: body.return_type.clone(),
+        origin: LocalOrigin::Temporary,
+        scope: ScopeId(0),
+        span: body.span,
+    });
+    Arc::make_mut(&mut body.block).stmts = vec![
+        Statement {
+            span: body.span,
+            kind: StatementKind::Assign {
+                place: place.clone(),
+                rvalue: Rvalue::BinaryOp(
+                    BinOp::Sub,
+                    source(&producer.static_declarations[0]),
+                    source(&producer.static_declarations[1]),
+                ),
+            },
+        },
+        Statement {
+            span: body.span,
+            kind: StatementKind::Return {
+                value: Some(Operand::place(place, OwnershipFact::Copy, true)),
+            },
+        },
+    ];
+    let reader = BodyIrModule::declarations_only("app".into());
+    let environment = synthetic_program_context(&producer, Arc::default());
+    let selection = || FrameSelection {
+        module: &reader,
+        program: &environment,
+        body: &body,
+        unions: &[],
+        file: "reader.incn",
+        type_arguments: &[],
+        role: DecoratorFrame::Normal,
+    };
+    let demand = NamespaceBodyDemand::OrdinaryFrame {
+        page_miss: "binary scalar fixture",
+    };
+    let frame = selection();
+    let mut declared = frame.declare(vec![0].into(), &[]).map_err(|why| why.to_string())?;
+    let _ = frame.declare_selected_inputs(&[], frame.role.checked_role(), &mut declared)?;
+    let table = declared
+        .operation_table
+        .as_mut()
+        .ok_or("binary fixture has no operation table")?;
+    assert_eq!(table.operations.len(), 2);
+    assert_eq!(table.operations[0].address.input, OperationInput::WrittenArgument(0));
+    assert_eq!(table.operations[1].address.input, OperationInput::WrittenArgument(1));
+    table.operations.remove(1);
+    let refusal = frame.with_declaration(&[], Ok(declared)).open(demand)?.lower();
+    let reason = refusal
+        .err()
+        .ok_or("checked binary executed without its second scalar recipe")?;
+    assert!(
+        reason.to_string().contains("[Statement(0)] input WrittenArgument(1)"),
+        "{reason}"
+    );
+    let (function, ..) = selection()
+        .prepare(" ", &[])
+        .open(demand)?
+        .lower()
+        .map_err(|why| why.to_string())?;
+    let observed = function.blocks.iter().filter(|block| {
+        matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+            if matches!(&callee.kind, CalleeKind::External(path) if path == "incan_native_runtime::read_static_int_in_unit"))
+    }).count();
+    assert_eq!(observed, 2);
     Ok(())
 }

@@ -33,7 +33,7 @@ use crate::lists::{is_list, list_element, require_list_shape};
 use crate::models::model_type;
 use crate::numerics::{integer_carrier, numeric_carrier};
 use crate::operand_borrows::borrow_text_operand;
-use crate::operators::scalar_operator_operand;
+use crate::operators::{binary_operands, scalar_operator_operand};
 use crate::plan_indices::table_position;
 use crate::slice_inputs::{require_viewed_list_shape, slice_argument, slice_length, slice_view};
 use crate::static_storage::computed_static_type;
@@ -444,10 +444,7 @@ pub fn lower_power_operator(
     right: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let mut operands = vec![
-        scalar_operator_operand(builder, left, span)?,
-        scalar_operator_operand(builder, right, span)?,
-    ];
+    let mut operands = Vec::from(binary_operands(builder, left, right, span, scalar_operator_operand)?);
     let target = place_type(&builder.locals, &destination);
     // A float result is a retained checker fact: legacy converts every numeric operand to that carrier before `powf`,
     // so an `int` exponent and an `f32` base both widen here.

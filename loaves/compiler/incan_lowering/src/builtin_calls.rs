@@ -37,7 +37,7 @@ use crate::newtype_sums::lower_newtype_sum_add;
 use crate::numerics::{float_conversion, integer_conversion};
 use crate::numerics::{has_sized_numeric, numeric_carrier};
 use crate::operand_borrows::{borrow_str_operand, borrow_text_operand, lower_text_helper};
-use crate::operators::{operand_type, scalar_operator_operand};
+use crate::operators::{binary_operands, operand_type, scalar_operator_operand};
 use crate::options::carrier_layout;
 use crate::plan_indices::table_position;
 use crate::ranges::builtin_range_bounds;
@@ -97,10 +97,7 @@ pub fn lower_boolean_operator(
     operation: ArithmeticCall,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let operands = vec![
-        scalar_operator_operand(builder, left, span)?,
-        scalar_operator_operand(builder, right, span)?,
-    ];
+    let operands = Vec::from(binary_operands(builder, left, right, span, scalar_operator_operand)?);
     emit_boolean_operator(builder, destination, operands, operation, span)
 }
 
@@ -119,21 +116,15 @@ pub fn lower_numeric_helper(
         .declare(ty.clone(), span)
         .ok_or("unsupported Body IR division or modulo type")?;
     let arguments = if sized {
-        let arguments = vec![
-            scalar_operand(builder, left, span)?,
-            scalar_operand(builder, right, span)?,
-        ];
+        let arguments = binary_operands(builder, left, right, span, scalar_operand)?;
         if value_type(builder, &arguments[0])? != ty || value_type(builder, &arguments[1])? != ty {
             return Err("unsupported Body IR mixed numeric division or modulo".into());
         }
         arguments
     } else {
-        vec![
-            value_operand(builder, left, span)?,
-            value_operand(builder, right, span)?,
-        ]
+        binary_operands(builder, left, right, span, value_operand)?
     };
-    crate::frame::emit_declared_external(builder, declaration, arguments, destination.clone(), span);
+    crate::frame::emit_declared_external(builder, declaration, Vec::from(arguments), destination.clone(), span);
     if sized {
         validate_exact_float(builder, &destination, span);
     }

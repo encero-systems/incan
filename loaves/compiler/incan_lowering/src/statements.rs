@@ -187,6 +187,14 @@ fn emit_statement(module: &BodyIrModule, builder: &mut Builder, statement: &Sour
                 Rvalue::Use(operand) | Rvalue::UnaryOp(_, operand) => {
                     builder.at_scalar_input(OperationInput::WrittenArgument(0), operand, assignment)
                 }
+                Rvalue::BinaryOp(_, left, right)
+                    if builder.operation_cursor.is_some()
+                        && [left, right]
+                            .into_iter()
+                            .any(|operand| crate::frame_static_access::checked_scalar_read(operand).is_some()) =>
+                {
+                    builder.at_helper_site(HelperSite::BinaryScalarInputs, assignment)
+                }
                 _ => assignment(builder),
             }
         }

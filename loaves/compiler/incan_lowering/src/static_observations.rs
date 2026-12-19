@@ -44,6 +44,7 @@ impl<'a> GuardedComparison<'a> {
             let SourceOperand::Place(read) = selected else { continue };
             let Some(global) = read.place.global() else { continue };
             if global.identity.kind != SemanticSourceTargetKind::Static
+                || crate::frame_static_access::checked_scalar_read(selected).is_some()
                 || matches!(other, SourceOperand::Place(read) if read.place.global().is_some())
                 || !read.place.projection.iter().all(|step| {
                     matches!(

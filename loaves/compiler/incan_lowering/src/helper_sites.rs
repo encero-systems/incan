@@ -28,6 +28,7 @@ pub(crate) enum HelperSite {
     Store(usize),
     Mutation { line: i64, column: i64, input: usize },
     ReturnValue(usize),
+    BinaryScalarInputs,
     ScalarInput(OperationInput),
     Default(usize),
     Variant(usize),
@@ -61,7 +62,9 @@ impl HelperSite {
             Self::Statement(index) => write!(name, "_s{index}"),
             Self::Then => write!(name, "_then"),
             Self::Else => write!(name, "_else"),
-            Self::Block | Self::ArmResult | Self::FormatPart(_) | Self::ScalarInput(_) => Ok(()),
+            Self::Block | Self::ArmResult | Self::FormatPart(_) | Self::BinaryScalarInputs | Self::ScalarInput(_) => {
+                Ok(())
+            }
             Self::MatchArm(index) => write!(name, "_m{index}"),
             Self::RaceArm(index) => write!(name, "_r{index}"),
             Self::MatchGuard => write!(name, "_guard"),
@@ -121,6 +124,15 @@ impl HelperSite {
 }
 
 impl Builder {
+    /// Identify an original binary statement with positioned scalar reads.
+    pub(crate) fn has_binary_scalar_inputs(&self) -> bool {
+        self.helper_sites
+            .iter()
+            .rev()
+            .take_while(|site| site.lexical().is_none())
+            .any(|site| matches!(site, HelperSite::BinaryScalarInputs))
+    }
+
     /// Determine whether this expression is bound directly in the authored frame's statement list.
     pub(crate) fn at_direct_checked_statement(&self) -> bool {
         let mut sites = self.helper_sites.iter().filter_map(|site| site.lexical());

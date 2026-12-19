@@ -51,8 +51,8 @@ pub(crate) fn visit_scalar_accesses(
                 Rvalue::Use(input) => read(input, written(0), false),
                 Rvalue::UnaryOp(_, input) => read(input, written(0), true),
                 Rvalue::BinaryOp(_, left, right) => {
-                    read(left, None, false);
-                    read(right, None, false);
+                    read(left, written(0), true);
+                    read(right, written(1), true);
                 }
                 Rvalue::Format(parts) => {
                     for part in parts {

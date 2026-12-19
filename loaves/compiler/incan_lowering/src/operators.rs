@@ -12,6 +12,7 @@ use incan_semantics_core::body_ir::{
     OwnershipFact, Place as SourcePlace, Rvalue, UnOp,
 };
 use internal_models_native::namespace_nominal_records::CheckedComparison;
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::assignments::lower_assignment;
 use crate::bytes_plan::bytes_literal;
@@ -167,6 +168,27 @@ pub fn scalar_operator_operand(
         return Err("unsupported Body IR list scalar operator".into());
     }
     Ok(operand)
+}
+
+/// Materialize binary inputs in order, lending the checked written position only in their original statement.
+pub(crate) fn binary_operands(
+    builder: &mut Builder,
+    left: &SourceOperand,
+    right: &SourceOperand,
+    span: &SourceSpan,
+    read: impl Fn(&mut Builder, &SourceOperand, &SourceSpan) -> Result<Operand, String>,
+) -> Result<[Operand; 2], String> {
+    if builder.has_binary_scalar_inputs() {
+        let left = builder.at_scalar_input(OperationInput::WrittenArgument(0), left, |builder| {
+            read(builder, left, span)
+        })?;
+        let right = builder.at_scalar_input(OperationInput::WrittenArgument(1), right, |builder| {
+            read(builder, right, span)
+        })?;
+        Ok([left, right])
+    } else {
+        Ok([read(builder, left, span)?, read(builder, right, span)?])
+    }
 }
 
 /// Borrow an owner's place for a destination declared as a reference to it, rather than reading a copy.
@@ -525,8 +547,7 @@ fn native_binary(
     if operator == BinOp::Div && (!float_operand(builder, left, span)? || !float_operand(builder, right, span)?) {
         return Err("unsupported Body IR non-float true division operands".into());
     }
-    let left_operand = scalar_operator_operand(builder, left, span)?;
-    let right_operand = scalar_operator_operand(builder, right, span)?;
+    let [left_operand, right_operand] = binary_operands(builder, left, right, span, scalar_operator_operand)?;
     let left_type = value_type(builder, &left_operand)?;
     let right_type = value_type(builder, &right_operand)?;
     if let PlanType::FrozenCollection(..) = left_type {
