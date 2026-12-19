@@ -23,6 +23,7 @@ Metadata only detects change. An epoch's identity is the digest of its roots, it
 its inputs, so touching a file without changing its bytes leaves the identity as it was.
 """
 
+from rust::incan_semantics_core::source_modules import is_incan_source_name
 from rust::std::mem import take
 from rust::std::rc import Rc
 from rust::std::str import from_utf8 as borrowed_text
@@ -44,7 +45,8 @@ from lock_format import read_lock_text
 from manifest_models import LocalDependency
 from pub::incan_platform.error_text import io_result
 from observation import (
-    FileMetadata, ObservationClock, ReachRead, SourceReading, children, file_metadata, source_reading,
+    INCAN_SOURCE_MEMBERSHIP, FileMetadata, ObservationClock, ReachRead, SourceReading,
+    children, file_metadata, matches_source_membership, source_reading,
 )
 from project_library import selects_shared_executable
 from pub::incan_platform.trace import Operation
@@ -614,8 +616,8 @@ model Capture:
             membership = self.incan_membership(root, project_library)?
             if source.0.startswith(membership.root + "/"):
                 return Ok([membership])
-            return Ok([membership, SourceMembership(root=source.parent().0, extension=".incn")])
-        return Ok([SourceMembership(root=source.parent().0, extension=".incn")])
+            return Ok([membership, SourceMembership(root=source.parent().0, extension=INCAN_SOURCE_MEMBERSHIP)])
+        return Ok([SourceMembership(root=source.parent().0, extension=INCAN_SOURCE_MEMBERSHIP)])
 
     def manifest_lookup(mut self, source: Path) -> Result[Option[str], str]:
         """Find the project root where the unit description does; retain absent manifest lookups on that path."""
@@ -769,7 +771,7 @@ model Capture:
         mut role = InputRole.Member
         if project_library:
             role = InputRole.ProjectMember
-        return Ok(SourceMembership(root=self.source_root(project)?, extension=".incn", role=role))
+        return Ok(SourceMembership(root=self.source_root(project)?, extension=INCAN_SOURCE_MEMBERSHIP, role=role))
 
     def members(mut self, source: SourceMembership) -> Result[None, str]:
         """
@@ -791,7 +793,7 @@ model Capture:
                 None => pass
                 Some(entry) =>
                     for name in entry.files:
-                        if name.endswith(source.extension):
+                        if matches_source_membership(name, source.extension):
                             _ = self.editable(Path(directory).joinpath(name).0, source.role)?
                     for name in entry.directories:
                         pending.append(Path(directory).joinpath(name).0)
@@ -829,7 +831,7 @@ model Capture:
                     path=directory,
                     metadata=observed,
                     settled=settled,
-                    files=[name for name in entry.files if name.endswith(".incn") or name.endswith(".rs")],
+                    files=[name for name in entry.files if is_incan_source_name(name) or name.endswith(".rs")],
                     directories=entry.directories,
                 )
                 self.listed[directory] = listing
@@ -985,7 +987,7 @@ model Capture:
                         digest = hexlify(sha256.digest(content))
                         record_work(Operation.FileHash, path, hashing, len(content))
                         settled = proved and (before == after or self.clock.proves(Path(path), after))
-                        if path.endswith(".incn"):
+                        if is_incan_source_name(path):
                             if let Ok(source) = content.decode("utf-8", "strict"):
                                 mut selected = source_reading(source, digest, retain_comments=true)
                                 if settled:

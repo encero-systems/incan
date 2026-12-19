@@ -1,6 +1,7 @@
 //! Source module import resolution, source roots, and logical module paths.
 
 use incan_lang::lang::keywords::LOAF_IMPORT_ROOT;
+use incan_semantics_core::source_modules::source_module_candidates;
 
 use super::{
     Declaration, ImportDecl, ImportKind, ImportPath, MissingSourceModule, Path, PathBuf, Program,
@@ -527,9 +528,7 @@ pub fn logical_module_segments_from_file(base: &Path, module_file: &Path) -> Opt
 
 /// Resolves an Incan module file under `base` from import path segments (e.g. `foo.bar` → `foo/bar`).
 ///
-/// Tries, in order: `segments.incn`, `segments.incan`, `segments/mod.incn`, `segments/mod.incan`,
-/// `segments/__init__.incn`, `segments/__init__.incan`. Returns the authored path of the first match and appends
-/// every path tried before it to `probes`. Returns `None` if none match.
+/// Returns the first authored candidate in language search order and records each preceding miss in `probes`.
 pub(super) fn resolve_module_path_from_base(
     base: &Path,
     path: &[String],
@@ -538,15 +537,7 @@ pub(super) fn resolve_module_path_from_base(
     let file_path = path
         .iter()
         .fold(base.to_path_buf(), |directory, segment| directory.join(segment));
-    let candidates = [
-        file_path.with_extension("incn"),
-        file_path.with_extension("incan"),
-        file_path.join("mod.incn"),
-        file_path.join("mod.incan"),
-        file_path.join("__init__.incn"),
-        file_path.join("__init__.incan"),
-    ];
-    for candidate in candidates {
+    for candidate in source_module_candidates(&file_path) {
         if candidate.exists() {
             return Some(candidate);
         }

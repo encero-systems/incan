@@ -1,5 +1,6 @@
 """Settle one captured program request, select its result and protect the caller's execution roots."""
 
+from rust::incan_semantics_core::source_modules import is_incan_source_name
 from bakery_registration import Registration
 from std.fs import Path
 from request_environment import get_or
@@ -405,7 +406,8 @@ def prepare_initial_program(
         if len(declaration.dependencies) > 0 or declaration.rust_source_root != "":
             return Ok(None)
     for item in captured.epoch.inputs:
-        if item.role == InputRole.ProjectMember or (item.role == InputRole.Member and not item.path.endswith(".incn")):
+        non_source_member = item.role == InputRole.Member and not is_incan_source_name(item.path)
+        if item.role == InputRole.ProjectMember or non_source_member:
             return Ok(None)
     mut prepared = prepare_program(
         store, captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,

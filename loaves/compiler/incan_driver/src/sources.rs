@@ -11,6 +11,7 @@ use crate::error::{CliError, CliResult};
 use crate::unit::UnitLoaf;
 use incan_frontend::ast::Span;
 use incan_frontend::diagnostics;
+use incan_semantics_core::source_modules::{is_incan_source, source_module_candidates};
 use sha2::{Digest, Sha256};
 
 /// Maximum source file size (100 MB)
@@ -108,14 +109,10 @@ pub(crate) fn package_source_path(root: &Path, module_path: &[String]) -> Option
     let joined = module_path
         .iter()
         .fold(root.to_path_buf(), |path, segment| path.join(segment));
-    [
-        joined.with_extension("incn"),
-        joined.join("mod.incn"),
-        joined.join("__init__.incn"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
-    .map(|path| path.canonicalize().unwrap_or(path))
+    source_module_candidates(&joined)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .map(|path| path.canonicalize().unwrap_or(path))
 }
 
 /// Read a diagnostic excerpt's producer file from the workspace source root or selected standard installation.
@@ -248,7 +245,7 @@ fn read_source_checked(file_path: &str) -> Result<String, SourceReadFailure> {
     })
 }
 
-/// Recursively collect authored `.incn` files without following directory symlinks.
+/// Recursively collect authored Incan source files without following directory symlinks.
 pub fn collect_incan_source_files(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     collect_incan_source_files_with_directories(directory, files, &mut Vec::new(), &mut false)
 }
@@ -279,11 +276,48 @@ pub(crate) fn collect_incan_source_files_with_directories(
             {
                 collect_incan_source_files_with_directories(&entry.path(), files, directories, contains_symlinks)?;
             }
-        } else if file_type.is_file() && entry.path().extension().is_some_and(|extension| extension == "incn") {
+        } else if file_type.is_file() && is_incan_source(&entry.path()) {
             files.push(entry.path());
         } else if file_type.is_symlink() {
             *contains_symlinks = true;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{collect_incan_source_files, package_source_path};
+    use std::{fs, io};
+
+    /// Published lookup follows the import order, and the library walk admits sources of either suffix.
+    #[test]
+    fn published_module_uses_the_authored_source_search_order() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path();
+        fs::create_dir(root.join("helper"))?;
+        let candidates = [
+            "helper.incn",
+            "helper.incan",
+            "helper/mod.incn",
+            "helper/mod.incan",
+            "helper/__init__.incn",
+            "helper/__init__.incan",
+        ];
+        for name in candidates {
+            fs::write(root.join(name), "")?;
+        }
+        let mut inventory = Vec::new();
+        collect_incan_source_files(root, &mut inventory)?;
+        assert_eq!(inventory.len(), candidates.len());
+
+        let module = ["helper".to_owned()];
+        for name in candidates {
+            let path = root.join(name);
+            assert_eq!(package_source_path(root, &module), Some(path.canonicalize()?));
+            fs::remove_file(path)?;
+        }
+        assert_eq!(package_source_path(root, &module), None);
+        Ok(())
+    }
 }

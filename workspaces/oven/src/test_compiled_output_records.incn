@@ -1,6 +1,8 @@
 """Compiler output publication: successful compiles publish reusable body pairs, executable reads require the current
 callee contract, and a rechecked namespace reads the imports whose bodies were retained."""
 
+from compiler_projection_cache import editable_dependency_projection_key, projection_cache
+from compiler_source_projection import compiled_owner_source
 from checker_record_fixtures import empty_checker_record, executable_namespace, executable_owner
 from compiler_body_rows import PROJECT_SOURCE_MODULES_FILE, PROJECT_SOURCE_MODULES_MARKER
 from compiler_graph_record_fixtures import required
@@ -209,7 +211,40 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
     check_fallback_lowering(scratch.path(), unit, published.snapshot, fallback_identity)?
     check_retained_body_pair(published.snapshot, identity, source_text, provider_source, helper_symbol, helper_signature)?
     verify_linked_capture(unit, scratch.path())?
+    verify_editable_dependency_layouts(unit, provider_root)?
     return verify_durable_source_values(scratch.path().joinpath("durable-source"))
+
+
+def verify_editable_dependency_layouts(unit: UnitDescription, provider: Path) -> Result[None, str]:
+    """The owner preflight and cached publication resolve the same source under all six module layouts."""
+    layouts = [
+        "flat_short.incn", "flat_long.incan", "mod_short/mod.incn", "mod_long/mod.incan",
+        "init_short/__init__.incn", "init_long/__init__.incan",
+    ]
+    modules = ["flat_short", "flat_long", "mod_short", "mod_long", "init_short", "init_long"]
+    for index in range(len(layouts)):
+        module = modules[index]
+        source = provider.joinpath(layouts[index])
+        io_result(source.parent().mkdir(true, true))?
+        text = f"pub def value() -> int:\n    return {index}\n"
+        io_result(source.write_text(text, "utf-8", "strict", None))?
+        identity = f"provider|module:{module}|value|function|module|0|() -> int"
+        read = CompiledBodyDependencyRead(
+            package=Some("provider"), module=module, name="value", identity=identity, reference_subject="",
+        )
+        consumer = CompiledBodyValue(
+            module="src/main.incn", name="main", identity="app|module:main|main|function|module|0|() -> int",
+            declaration=b"", local=b"", final=b"", body_ir=b"", dependency_reads=[read], scope_names=[],
+        )
+        assert projection_refusals(unit, "app", [consumer], {}) == []
+        outputs = CompiledBodyOutputs(namespaces=[], values=[consumer], fallbacks=[])
+        projections = projection_cache(unit, "app", outputs, set(), {}, {})?
+        key = editable_dependency_projection_key("provider", module)
+        projected = compiled_owner_source(projections[key], module, "value", identity)?
+        expected = compiled_owner_source(project_source("provider", module, text)?, module, "value", identity)?
+        assert projected.key == expected.key
+        assert projected.digest() == expected.digest()
+    return Ok(None)
 
 
 def publish_test_body_pair(
@@ -687,7 +722,9 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     unit.loaves.append(
         UnitLoaf(key="shadow", name="shadow", dir=unit.loaves[0].dir, standard=false, source_root=Some(shadow.0)),
     )
-    paths = [project.joinpath("src/main.incn"), provider.joinpath("lib.incn")]
+    shadowed = provider.joinpath("lib.incan")
+    io_result(shadowed.write_text("pub def shadowed() -> int:\n    return 99\n", "utf-8", "strict", None))?
+    paths = [project.joinpath("src/main.incn"), shadowed, provider.joinpath("lib.incn")]
     inputs = captured(paths)?
     empty = store_result(store_snapshot(memory_root()))?
     clock = begin_work()
@@ -701,6 +738,7 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     assert declarations[0].origin == "app" and declarations[0].identity == "src/main.incn"
     assert declarations[1].origin == "provider" and declarations[1].identity == "lib"
     assert len(prepared.positioned) == 2, "a fresh capture dropped a positioned write"
+    assert [key for key in prepared.keys if key.facet == "shadowed"] == []
     for slot in prepared.positioned.keys():
         match prepared.positioned[slot]:
             CapturedPosition.Staged(write) => assert write.as_ref().key == slot
