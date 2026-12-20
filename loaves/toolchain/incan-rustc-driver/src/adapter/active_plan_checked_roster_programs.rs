@@ -82,6 +82,23 @@ const DISPLAYED_LIST: &str = concat!(
     "    return 0\n",
 );
 
+/// A list literal takes its own copy of each list field while the owning models stay in use.
+const FIELD_LIST_LITERAL: &str = concat!(
+    "model Page:\n",
+    "    pub key: str\n\n",
+    "model Graph:\n",
+    "    pub pages: list[Page]\n\n",
+    "def main() -> int:\n",
+    "    first = Graph(pages=[Page(key=\"a\")])\n",
+    "    again = Graph(pages=[Page(key=\"a\"), Page(key=\"b\")])\n",
+    "    mut counts: list[int] = []\n",
+    "    for pages in [again.pages, first.pages]:\n",
+    "        counts.append(len(pages))\n",
+    "    assert counts == [2, 1]\n",
+    "    assert len(first.pages) == 1 and len(again.pages) == 2\n",
+    "    return 0\n",
+);
+
 /// A tuple key reaches its probe, insert and read helpers through the declared roster.
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
@@ -104,4 +121,10 @@ fn checked_borrowed_scalar_payloads_compare_by_value() -> Result<(), Box<dyn std
 #[test]
 fn checked_displayed_lists_are_lent_to_their_formatter() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(DISPLAYED_LIST, "displayed-list")
+}
+
+/// A list literal copies each list field it reads from a model still in use.
+#[test]
+fn checked_list_literals_copy_their_list_fields() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(FIELD_LIST_LITERAL, "field-list-literal")
 }

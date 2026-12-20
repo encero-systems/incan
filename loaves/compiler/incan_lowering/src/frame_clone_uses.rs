@@ -288,8 +288,9 @@ pub(crate) fn declare_owned_clone(
         crate::frame_carrier_methods::declare_payload_copy(&PlanType::Tuple(fields), span, externals)?;
         return Ok(None);
     }
+    // A projected collection, such as a list field written into a list literal, is copied as a tuple slot is.
     if clone.kind == OwnedCloneKind::Value
-        && clone.tuple_slot.is_some()
+        && (clone.tuple_slot.is_some() || !clone.fields.is_empty())
         && let Some(declaration) = declare_collection_copy(&storage, span)?
     {
         externals.push(declaration);
