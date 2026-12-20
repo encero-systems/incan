@@ -882,6 +882,7 @@ pub def retire_compiler_versions(
     producer = parts[0] + "/"
     key = RETIRED_PROFILE_PREFIX + parts[0] + "\t" + origin
     shape = retired_profile_shape()
+    note_graph_demand("retired-profile", selected, key)
     recorded = store_result(get(selected, key))?
     versions = "incan.engine.output/2\t" + producer
     # 2. Later transitions read only the departing version's index ranges.

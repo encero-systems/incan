@@ -68,6 +68,7 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
             "native-interface-index",
             "native-interface-part",
             "native-selection",
+            "retired-profile",
         ]:
             return Err(f"unknown graph selector {role}")
         if directory != store.0:

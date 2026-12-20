@@ -25,6 +25,7 @@ from pub::internal_models.records import (
 )
 from compiler_graph_record_fixtures import count_prefix, key, request
 from compiler_graph_rows import OutgoingEdge, encode_evaluation, encode_outgoing, encode_pointer, read_evaluation
+from graph_read_demands import begin_graph_demands, finish_graph_demands
 from std.encoding.hex import hexlify
 from pub::internal_models import (
     CompiledBodyFallback,
@@ -226,8 +227,12 @@ pub def test_toolchain_transition_retires_only_previous_profiles_of_the_same_sou
     assert len(readers_of(older, [dependency.key], "checker/18")?) == 2
     mut unchanged = begin(current)
     listed = read_counts().listed
+    begin_graph_demands(true)
     retire_compiler_versions(current, unchanged, "app", "checker/19")?
+    demands = finish_graph_demands()
     assert read_counts().listed == listed, "unchanged compiler profile listed historical output index keys"
+    # The frame budget accounts for the one marker read.
+    assert [(demand.role, demand.view) for demand in demands] == [("retired-profile", current.view)]
     assert store_result(commit(unchanged))?.index == current.index
 
     # An earlier publisher must retry when a peer switches the producer profile under it.
