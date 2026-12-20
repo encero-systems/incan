@@ -6,6 +6,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from pub::incan_platform.store import Snapshot, get, lookup_members, read_manifest
+from pub::incan_platform.store.codec import binding_revision
 from pub::incan_platform.store.index import Location, find
 from pub::internal_models import decode_read_receipt
 from pub::internal_models.overload_members import OVERLOAD_MEMBERS
@@ -198,7 +199,7 @@ def select_witness_frames(
             for member in members.members:
                 match frame_location(selected, member.key)?:
                     Some(found) =>
-                        if found.tombstone or hexlify(found.digest) != member.revision:
+                        if found.tombstone or binding_revision(member.key, found) != member.revision:
                             return Err("graph member frame differs from its selected revision")
                         add_frame(result, member.key, found)
                     None => return Err("graph member frame is missing")
@@ -252,5 +253,5 @@ def required_value(selected: Snapshot, key: str) -> Result[bytes, str]:
 
 
 def add_frame(mut result: GraphFrames, key: str, location: Location) -> None:
-    """Record the selected frame's byte length once per value digest and record key."""
-    result.lengths[hexlify(location.digest) + "\t" + key] = location.length
+    """Record the selected frame's byte length once per binding revision, the name the store measures a read by."""
+    result.lengths[binding_revision(key, location) + "\t" + key] = location.length
