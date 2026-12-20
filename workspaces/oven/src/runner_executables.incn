@@ -1,0 +1,102 @@
+"""
+Test executables whose lifetime the test runner owns.
+
+A runner that names a managed executable store in `OVEN_TEST_EXECUTABLES` owns the test executables its Oven invocation
+builds. A test executable the Bakery does not already hold is compiled privately, published there as one executable
+owner instead of into the Bakery, and run from a view of its stored files. When its last test has finished, the owner is
+retired with its view: its records go, and a payload another owner still holds stays until that owner is retired too.
+The tests never inherit the store, so the commands they start keep the Bakery's reuse.
+"""
+
+from rust::std::fs import symlink_metadata
+from rust::std::os::unix::fs import MetadataExt
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.native_source_evidence import fingerprint
+from pub::incan_platform.store import begin_compared, commit_strict, snapshot
+from pub::incan_platform.store.executable_lifetime import (
+    ExecutablePayload, ExecutableRelease, executable_payload, executable_revision, executable_view, retire_executable,
+    stage_executable,
+)
+from pub::incan_platform.store.path import StorePath
+from observation import trace
+from store_path_conversion import oven_path, store_path
+from view_directory import clone
+
+# The managed store a test runner names for the test executables its invocation builds.
+pub const EXECUTABLE_STORE: str = "OVEN_TEST_EXECUTABLES"
+
+
+pub def runner_store(kind: str, for_execution: bool) -> Option[Path]:
+    """The runner's store for a test executable this invocation runs, when the runner owns its lifetime."""
+    selected = get_or(EXECUTABLE_STORE, "")
+    if selected == "" or kind != "test" or not for_execution:
+        return None
+    return Some(Path(selected))
+
+
+pub model RunnerExecutable:
+    """One published test executable: its store, its owner, and the receipt revision that retires exactly it."""
+
+    pub store: str
+    pub owner: str
+    pub revision: str
+
+    pub def retire(self) -> Result[ExecutableRelease, str]:
+        """Withdraw this executable's records and private payloads; a payload another owner holds stays with it."""
+        return store_result(retire_executable(managed(Path(self.store)), self.owner, self.revision))
+
+
+pub def publish_runner_executable(
+    store: Path, compiled: Path, names: list[str], view: Path,
+) -> Result[RunnerExecutable, str]:
+    """
+    Publish the files `names` selects in the `compiled` directory as one executable owner, then place `view` from
+    the stored files.
+
+    1. The owner is the compiled directory, unique among the runner's live executables.
+    2. Each stored file is cloned into the view, keeping whether the compiled file was a program.
+    """
+    # 1. One transaction publishes the receipt and every file, compared against the owner's empty view.
+    owner = fingerprint([compiled.0])?
+    root = managed(store)
+    mut payloads: list[ExecutablePayload] = []
+    mut programs: set[str] = set()
+    for name in names:
+        source = compiled.joinpath(name)
+        info = symlink_metadata(source.0).map_err((error) => f"{source.0}: {error}")?
+        if (int(info.mode()) & 73) != 0:
+            programs.add(name)
+        payloads.append(ExecutablePayload(name=name, source=store_path(source)))
+    mut writes = begin_compared(store_result(snapshot(root, executable_view(owner)))?)
+    store_result(stage_executable(writes, owner, compiled.0.encode(), payloads))?
+    selected = store_result(commit_strict(writes))?
+    revision = match store_result(executable_revision(selected, owner))?:
+        Some(found) => found
+        None => return Err(f"the test executable published from {compiled.0} has no receipt")
+    # 2. The view is what runs; the store keeps the bytes the retirement releases.
+    for name in names:
+        destination = view.joinpath(name)
+        io_result(destination.parent().mkdir(true, true))?
+        match store_result(executable_payload(selected, owner, name))?:
+            Some(stored) => clone(oven_path(stored), destination, name in programs)?
+            None => return Err(f"the test executable published from {compiled.0} has no stored {name}")
+    return Ok(RunnerExecutable(store=store.0, owner=owner, revision=revision))
+
+
+pub def retire_runner_executable(executable: RunnerExecutable, view: Option[TemporaryDirectory]) -> Result[int, str]:
+    """Retire one executable and remove its view; the payload bytes this released."""
+    released = executable.retire()?
+    if let Some(directory) = view:
+        path = directory.path()
+        if path.is_dir():
+            io_result(path.remove_tree())?
+    trace(f"test executable {executable.owner}: retired {released.records} records, released {released.bytes} bytes")
+    return Ok(released.bytes)
+
+
+def managed(store: Path) -> StorePath:
+    """The runner's store with the managed layouts executable retirement accounts by."""
+    return store_path(store).managed()

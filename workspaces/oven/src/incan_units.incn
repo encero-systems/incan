@@ -94,6 +94,7 @@ from files import make_directory
 from publication import place
 from view_directory import replace_view_directory
 from view_lock import write_view_lock
+from runner_executables import RunnerExecutable, publish_runner_executable, retire_runner_executable, runner_store
 from unit_freshness import Key, unit_key
 from preparation_evidence import CompilerRejection, PreparationCause, record_compiler_refusal
 from unit_rust import obtain_library_unit, prepare_native
@@ -236,6 +237,8 @@ pub model Made:
     pub identity: str = ""
     # Uncacheable execution has no bakery payload. Its compiler output stays private until execution ends.
     pub scratch: Option[TemporaryDirectory] = None
+    # A test executable published to its runner's store, which retires it after its last test; its view is `scratch`.
+    pub runner: Option[RunnerExecutable] = None
     # The selected raw-source check's warning record, independent of positioned native code.
     pub warnings: str = ""
     # A deferred warning receipt keeps its own producer claim and payload until the request publishes.
@@ -440,17 +443,22 @@ pub def obtain_executable(
         retained.append(warnings)
     registration = Registration.start(store, unit.project_root, registration_label(unit, shared)?, retained)?
     admission = obtain_registered_executable(store, identity, output, unit, retry, recompile, documentation)?
-    mut made = match admission:
-        ExecutableAdmission.Reused(fact) => reuse_executable(
+    # A test executable the Bakery lacks goes to the runner's store when the runner owns its lifetime.
+    runner = runner_store(unit.kind, for_execution)
+    mut made = match (admission, runner):
+        (ExecutableAdmission.Reused(fact), _) => reuse_executable(
             store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
             graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution,
         )?
-        ExecutableAdmission.Held(held) => bake_executable(
+        (ExecutableAdmission.Held(_), Some(owned)) => runner_executable(
+            owned, output, unit, toolchain, key, shared, test_worker,
+        )?
+        (ExecutableAdmission.Held(held), None) => bake_executable(
             store, identity, output, unit, toolchain, key, warnings, shared, defer_publication, ranked,
             graph_body_records, records_directory, report_directory, held, plan_reads, for_execution,
             documentation, test_worker,
         )?
-    if made.code == 0:
+    if made.code == 0 and made.runner is None:
         if defer_publication:
             made.registration = Some(Rc.new(registration))
         else:
@@ -485,6 +493,55 @@ def obtain_registered_executable(
         trace(f"{label}: reused (built meanwhile by another command)")
         return Ok(ExecutableAdmission.Reused(fact))
     return Ok(ExecutableAdmission.Held(held))
+
+
+def runner_executable(
+    store: Path, output: Path, unit: UnitDescription, toolchain: Toolchain, key: Key, shared: bool,
+    test_worker: Option[Rc[TestWorker]],
+) -> Result[Made, str]:
+    """
+    Compile a test executable the runner owns in a private directory, publish its files to the runner's store, and
+    run its tests from a private view of the stored files. The compiled directory goes when this returns.
+    """
+    compiled = private_executable_directory(output)?
+    local = compiled.path().joinpath(output.name())
+    completed = compile_staged(
+        unit, toolchain, local, key, "the test runner owns this executable", shared, test_worker=test_worker,
+    )?
+    if completed.code != 0:
+        return Ok(Made(code=completed.code, launch=local, evaluations=1,
+            plan_module_selection_digest=completed.plan_module_selection_digest))
+    view = private_executable_directory(output)?
+    names = compiled_files(unit.kind, local, shared)?
+    published = publish_runner_executable(store, compiled.path(), names, view.path())?
+    return Ok(Made(code=0, launch=view.path().joinpath(output.name()), evaluations=1, scratch=Some(view),
+        runner=Some(published), plan_module_selection_digest=completed.plan_module_selection_digest))
+
+
+def compiled_files(kind: str, local: Path, shared: bool) -> Result[list[str], str]:
+    """The names, in the compiled directory, of every file `view_executable` would place beside this executable."""
+    mut names: list[str] = []
+    for path in executable_outputs(kind, local, shared) + [catalog_path(local)]:
+        if path.is_file():
+            names.append(path.name())
+    if local.name() not in names:
+        return Err(f"the compiler left no executable at {local.0}")
+    bundle = bundle_path(local)
+    if bundle.is_dir():
+        names.extend(files_below(bundle, bundle.name())?)
+    return Ok(names)
+
+
+def files_below(directory: Path, prefix: str) -> Result[list[str], str]:
+    """Every file below `directory`, named from the directory that holds it."""
+    mut names: list[str] = []
+    for child in io_result(directory.iterdir())?:
+        name = f"{prefix}/{child.name()}"
+        if child.is_dir():
+            names.extend(files_below(child, name)?)
+        else:
+            names.append(name)
+    return Ok(names)
 
 
 def private_executable_directory(output: Path) -> Result[TemporaryDirectory, str]:
@@ -837,6 +894,7 @@ pub class ProgramLaunch:
     baked: Option[tuple[Path, str, str]] = None
     authority: Option[Rc[LaunchAuthority]] = None
     loader_files: list[str] = []
+    runner: Option[RunnerExecutable] = None
 
     @staticmethod
     pub def rust_harness(program: str, logical: str, temporary: Option[NamedTemporaryFile]) -> ProgramLaunch:
@@ -851,7 +909,21 @@ pub class ProgramLaunch:
                 if file.program:
                     return ProgramLaunch.retain_view(bakery()?, binary, fact.identity, file.digest, made.launch)
             return Err(f"the selected unit has no executable named {binary.name()}")
-        return Ok(ProgramLaunch(program=made.launch.0, logical=binary.0, lease=None, scratch=made.scratch))
+        return Ok(ProgramLaunch(
+            program=made.launch.0, logical=binary.0, lease=None, scratch=made.scratch, runner=made.runner,
+        ))
+
+    pub def runner_owner(self) -> str:
+        """The runner's owner of the executable this launch runs; empty when the runner does not own it."""
+        match self.runner:
+            Some(executable) => return executable.owner
+            None => return ""
+
+    pub def retire_runner(self) -> Result[int, str]:
+        """Retire the runner-owned executable and remove its view; the payload bytes this released."""
+        if let Some(executable) = self.runner:
+            return retire_runner_executable(executable, self.scratch)
+        return Ok(0)
 
     @staticmethod
     pub def prepare(

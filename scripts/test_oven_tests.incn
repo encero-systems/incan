@@ -532,6 +532,8 @@ def test_a_passed_oven_source_gives_its_test_files_back_while_the_gate_runs() ->
         )
     assert planned[0].environment[str(EXECUTION_ROOT)] == gate.joinpath("0").0
     assert planned[1].environment[str(EXECUTION_ROOT)] == gate.joinpath("1").0
+    # Every source of the step shares one executable store, from which Oven retires each test executable.
+    assert planned[1].environment["OVEN_TEST_EXECUTABLES"] == gate.joinpath("executables").0
     assert len(invocation_environment({"INCAN_BAKERY": "/b"}, "", 0)) == 1
 
     failed = run_all_failures("/bin/sh", planned, 1, 0, len(planned))?

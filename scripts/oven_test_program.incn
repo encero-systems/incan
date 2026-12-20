@@ -29,9 +29,11 @@ that tree before removing it, including anything a test sealed there. The stop u
 that tree. If retirement fails, the tree remains available for diagnosis and another stop.
 
 Under installed verification (`OVEN_TEST_EXECUTION_ROOT`), each Oven source places its runnable test files in a
-directory of its own below that root, named by its position. When it passes, its directory is removed as soon as its
-process tree has gone; a failed source's directory stays. A Loaf's own tests keep theirs in the shared root, because the
-Rust facet gate runs the same tests of a Loaf with a Rust facet and finds their files there.
+directory of its own below that root, named by its position. Its test executables go to the step's store there
+(`OVEN_TEST_EXECUTABLES`), from which Oven retires each when its last test ends. When the source passes, its directory
+is removed as soon as its process tree has gone; a failed source's directory stays. A Loaf's own tests keep theirs in
+the shared root, because the Rust facet gate runs the same tests of a Loaf with a Rust facet and finds their files
+there.
 
 When an invocation exits, its process-tree cleanup leaves residents to their owners. The step owns the residents of
 its private scratch. The home's `oven owner stop` or installed-verifier teardown owns the shared builder and installed
@@ -106,6 +108,7 @@ const FAILURE_LOG_LINES: int = 12
 const REPORTER: str = "verify-installation"
 # Where installed verification places the runnable test files of a gate; each Oven source gets a directory of its own.
 const EXECUTION_ROOT: str = "OVEN_TEST_EXECUTION_ROOT"
+const EXECUTABLE_STORE: str = "OVEN_TEST_EXECUTABLES"
 
 
 pub model Options:
@@ -445,11 +448,13 @@ pub def invocations(
 pub def invocation_environment(shared: Dict[str, str], execution: str, position: int) -> Dict[str, str]:
     """
     The environment of one Oven source: the step's shared selections and, under installed verification, a directory of
-    its own for its runnable test files, so a passed source's files can go while later ones run.
+    its own for its runnable test files, so a passed source's files can go while later ones run, and the step's store
+    that holds each test executable only until its last test has ended.
     """
     mut environment = shared.clone()
     if execution != "":
         environment[str(EXECUTION_ROOT)] = Path(execution).joinpath(str(position)).0
+        environment[str(EXECUTABLE_STORE)] = Path(execution).joinpath("executables").0
     return environment
 
 

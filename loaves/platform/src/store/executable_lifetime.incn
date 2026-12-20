@@ -57,7 +57,7 @@ pub def stage_executable(
         view = match mapped.view(0, mapped.len()):
             Some(found) => found
             None => return Err(failure(StoreFailure.Format, source.value, "executable payload has no whole view"))
-        key = prefix + "payload\t" + hexlify(payload.name.encode())
+        key = payload_key(prefix, payload.name)
         transaction.writes.append(Rc.new[Write](Write(
             key=key, kind=KIND_VALUE, value=b"", expect=EXPECT_ABSENT, mapped=Some(view), shared=true,
         )))
@@ -72,6 +72,15 @@ pub def executable_revision(selected: Snapshot, owner: str) -> Result[Option[str
     key = executable_prefix(selected.root, selected.view, owner)? + "receipt"
     if let Some(location) = locate_value(selected, key)?:
         return Ok(Some(binding_revision(key, location)))
+    return Ok(None)
+
+
+pub def executable_payload(selected: Snapshot, owner: str, name: str) -> Result[Option[StorePath], StoreError]:
+    """The stored file of one named payload, which holds exactly its bytes while `selected` leases the executable."""
+    key = payload_key(executable_prefix(selected.root, selected.view, owner)?, name)
+    if let Some(location) = locate_value(selected, key)?:
+        if location.is_shared():
+            return Ok(Some(segment_path(selected.root, location.segment)))
     return Ok(None)
 
 
@@ -128,6 +137,11 @@ def executable_prefix(root: StorePath, view: str, owner: str) -> Result[str, Sto
     if not root.managed_layouts or view != executable_view(owner) or owner == "":
         return Err(failure(StoreFailure.Format, owner, "an executable owner needs a managed standalone view"))
     return Ok(EXECUTABLE_PREFIX + hexlify(owner.encode()) + "\t")
+
+
+def payload_key(prefix: str, name: str) -> str:
+    """Address one named payload within its executable's records."""
+    return prefix + "payload\t" + hexlify(name.encode())
 
 
 def receipt_shape() -> StoreRow:

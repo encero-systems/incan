@@ -11,7 +11,7 @@ from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store import Snapshot, begin, begin_compared, commit, commit_strict, get, lease, put, snapshot
 from loaf.store.disk import root as disk_root
 from loaf.store.executable_lifetime import (
-    ExecutablePayload, executable_revision, executable_view, retire_executable, stage_executable,
+    ExecutablePayload, executable_payload, executable_revision, executable_view, retire_executable, stage_executable,
 )
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import observe_work
@@ -53,6 +53,24 @@ pub def test_retiring_one_executable_preserves_the_other_owners_of_its_payloads(
         f"second retired {released_shared.records} records and {released_shared.bytes} bytes"
     )
     println(f"single executable released {released.bytes} bytes, last shared owner released {released_shared.bytes}")
+    return Ok(None)
+
+
+pub def test_an_executable_payload_names_the_stored_file_of_its_bytes() -> Result[None, str]:
+    """A published payload is one stored file with exactly its bytes; a name the executable lacks has none."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    fixture = disk_root(scratch.path().0)
+    root = fixture.joinpath("store").managed()
+    source = fixture.joinpath("program")
+    let program: bytes = b"program bytes"
+    store_io_result(source.store_write_bytes(program))?
+    _ = publish_executable(root, "owner", [ExecutablePayload(name="bin/program", source=source)])?
+    selected = store_result(snapshot(root, executable_view("owner")))?
+    stored = match store_result(executable_payload(selected, "owner", "bin/program"))?:
+        Some(found) => found
+        None => return Err("the published payload has no stored file")
+    assert store_io_result(stored.store_read_bytes())? == program, "the stored file differs from the payload"
+    assert store_result(executable_payload(selected, "owner", "missing"))? is None, "an absent payload was found"
     return Ok(None)
 
 
