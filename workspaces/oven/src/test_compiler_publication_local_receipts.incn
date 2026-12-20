@@ -92,7 +92,7 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
     mut first_selection = PublicationLocalReceipts.open(Some(graph), true)
     match first_selection.for_spans(graph, key, active):
         Ok(_) => return Err("span selection accepted a physically damaged frame")
-        Err(reason) => assert "frame does not match its digest" in reason, reason
+        Err(reason) => assert "value does not match its digest" in reason, reason
     return Ok(None)
 
 
