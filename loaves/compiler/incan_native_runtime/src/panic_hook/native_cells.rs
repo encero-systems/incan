@@ -6,17 +6,15 @@ use std::io::{Read, Seek, SeekFrom};
 const CELL_BYTES: usize = 24;
 
 /// Test the actual Rust allocation against the live address of the compiler-owned section of this executable.
-pub(super) fn contains(image: &mut File, length: u64, address: usize) -> bool {
-    live_section(image, length).is_some_and(|(start, size)| {
-        address
-            .checked_sub(start)
-            .is_some_and(|offset| offset <= size && CELL_BYTES <= size - offset)
-    })
+pub(super) fn contains((start, size): (usize, usize), address: usize) -> bool {
+    address
+        .checked_sub(start)
+        .is_some_and(|offset| offset <= size && CELL_BYTES <= size - offset)
 }
 
 /// Resolve the executable's Mach-O section through the slide of the main image, even when the hook lives in a dylib.
 #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
-fn live_section(image: &mut File, length: u64) -> Option<(usize, usize)> {
+pub(super) fn live_section(image: &mut File, length: u64) -> Option<(usize, usize)> {
     use incan_std_primitives::__private::main_executable_slide;
 
     const MH_MAGIC_64: u32 = 0xfeed_facf;
@@ -67,7 +65,7 @@ fn live_section(image: &mut File, length: u64) -> Option<(usize, usize)> {
 
 /// Resolve the executable's allocated ELF section relative to its process load bias.
 #[cfg(all(target_os = "linux", target_pointer_width = "64", target_endian = "little"))]
-fn live_section(image: &mut File, length: u64) -> Option<(usize, usize)> {
+pub(super) fn live_section(image: &mut File, length: u64) -> Option<(usize, usize)> {
     use incan_std_primitives::__private::main_executable_load_bias;
 
     const HEADER_BYTES: u64 = 64;
@@ -117,7 +115,7 @@ fn live_section(image: &mut File, length: u64) -> Option<(usize, usize)> {
     all(target_os = "macos", target_pointer_width = "64"),
     all(target_os = "linux", target_pointer_width = "64", target_endian = "little")
 )))]
-fn live_section(_: &mut File, _: u64) -> Option<(usize, usize)> {
+pub(super) fn live_section(_: &mut File, _: u64) -> Option<(usize, usize)> {
     None
 }
 

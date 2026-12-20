@@ -1,28 +1,49 @@
-//! Read the linked program's coordinate data when a panic needs it.
+//! Read the linked program's coordinate data once, when the first panic needs it.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::OnceLock;
+
+use super::position_index::PositionIndex;
 
 const MAGIC: &[u8; 8] = b"INCNPOS1";
 const FOOTER_LENGTH: usize = 16;
 const MAX_POSITION_BYTES: usize = 64 * 1024 * 1024;
 
-/// Open the executable itself. Oven includes the map inside its signed Mach-O string table or at the end of the
-/// native file on other targets. The stable code image and an executable without projected Loaves have no table.
-pub(super) fn read(caller: usize) -> Option<String> {
-    let path = std::env::current_exe().ok()?;
-    let mut image = File::open(path).ok()?;
-    let file_length = image.metadata().ok()?.len();
-    if super::native_cells::contains(&mut image, file_length, caller) {
+/// The authored point of a native caller location, or `None` when the executable already bound it or has no table.
+///
+/// The running executable does not change, so its caller-cell section and its indexed table are each read at most
+/// once per process and shared by every later panic on every thread.
+pub(super) fn authored(caller: usize, source: &str, native: (i64, i64)) -> Option<(i64, i64)> {
+    static CELLS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    static TABLE: OnceLock<Option<PositionIndex>> = OnceLock::new();
+    let cells = *CELLS.get_or_init(|| {
+        let (mut image, length) = open()?;
+        super::native_cells::live_section(&mut image, length)
+    });
+    if cells.is_some_and(|section| super::native_cells::contains(section, caller)) {
         return None;
     }
-    image.rewind().ok()?;
+    TABLE.get_or_init(index).as_ref()?.authored(source, native)
+}
+
+/// Open the executable itself with its length.
+fn open() -> Option<(File, u64)> {
+    let image = File::open(std::env::current_exe().ok()?).ok()?;
+    let length = image.metadata().ok()?.len();
+    Some((image, length))
+}
+
+/// Oven includes the map inside its signed Mach-O string table or at the end of the native file on other targets.
+/// The stable code image and an executable without projected Loaves have no table.
+fn index() -> Option<PositionIndex> {
+    let (mut image, file_length) = open()?;
     let end = if cfg!(target_os = "macos") {
         macho_string_table_end(&mut image, file_length)?
     } else {
         file_length
     };
-    read_table(&mut image, end)
+    PositionIndex::parse(&read_table(&mut image, end)?)
 }
 
 /// Read a bounded footer and its UTF-8 bytes. Mach-O signing may append alignment zeros to the string table.
