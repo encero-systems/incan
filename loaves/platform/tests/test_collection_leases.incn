@@ -3,6 +3,7 @@
 from rust::std::mem import drop
 from rust::std::env import current_exe
 from rust::std::process import Command, exit
+from std.datetime.runtime import Duration
 from std.primitives.environ import read
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
@@ -16,6 +17,9 @@ from loaf.store.collection import (
 from loaf.store.disk import root as disk_root
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, observe_work
+from loaf.store.historical_views import historical_view
+from loaf.store.history import set_history
+from loaf.store.history_policy import HistoryPolicy
 from loaf.store.index import Location
 from loaf.store.memory import root as memory_root
 from loaf.store.path import StorePath
@@ -248,6 +252,35 @@ pub def test_collection_reads_one_manifest_for_its_live_views() -> Result[None, 
     renewed = store_result(claim(root, "active producer"))?
     assert entry.is_file(), "the next claimant could not register again"
     drop(renewed)
+    return Ok(None)
+
+
+pub def test_a_historical_view_is_admitted_and_leased_in_one_step() -> Result[None, str]:
+    """
+    A generation collection retains comes back leased, and that lease keeps it through a later collection. Once no
+    reader holds it, collection expires it, and the same coordinates are a cache miss rather than a missing manifest.
+    The view's history expires at once, so only a lease keeps an old generation.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(scratch.path().0)
+    _ = store_result(commit(put(begin(store_result(snapshot(root, "rows"))?), "key", b"before")))?
+    store_result(set_history(root, "rows", HistoryPolicy(expire_after=Some(Duration.seconds(0)))))?
+    reader = store_result(snapshot(root, "rows"))?
+    # The coordinates are owned copies, so dropping the reader below ends its lease.
+    generation = reader.generation.clone()
+    digest = reader.digest.clone()
+    _ = store_result(commit(put(begin(reader), "key", b"after")))?
+    _ = store_result(collect_layouts(root))?
+    drop(reader)
+    found = match store_result(historical_view(root, generation, digest, "rows"))?:
+        Some(selected) => selected
+        None => return Err("a retained generation was reported as collected")
+    assert found.pin is not None, "the historical view was returned without its lease"
+    _ = store_result(collect_layouts(root))?
+    assert store_result(get(found, "key"))? == Some(b"before"), "the leased historical view lost its records"
+    drop(found)
+    _ = store_result(collect_layouts(root))?
+    assert store_result(historical_view(root, generation, digest, "rows"))? is None, "a collected generation was found"
     return Ok(None)
 
 

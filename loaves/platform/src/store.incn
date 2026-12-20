@@ -1199,7 +1199,7 @@ def lease_registered(view: Snapshot) -> Result[ReaderLease, StoreError]:
     return register_lease(view)
 
 
-def register_lease(view: Snapshot) -> Result[ReaderLease, StoreError]:
+pub def register_lease(view: Snapshot) -> Result[ReaderLease, StoreError]:
     """Hold the lease of a checked root while the caller still owns the lifecycle gate."""
     path = lease_path(view)
     ensure_directory(path.parent())?

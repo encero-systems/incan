@@ -7,11 +7,8 @@ from std.primitives.crumb.values import Value
 from std.primitives.locking import LockGuard
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.error_text import io_result, store_result
-from pub::incan_platform.store import (
-    Snapshot, Transaction, begin_compared, check_retained, get, read_manifest, stage_delete,
-    stage_put, view_snapshot,
-)
-from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store import Snapshot, Transaction, begin_compared, get, stage_delete, stage_put
+from pub::incan_platform.store.historical_views import historical_view
 from pub::incan_platform.store.record_index import RecordIndex
 from pub::incan_platform.store.record_journal import RecordJournal
 from pub::incan_platform.store.record_rows import StoreRow
@@ -187,7 +184,10 @@ pub def open_rows(entry: Path) -> Result[Snapshot, str]:
 
 
 pub def retained_rows(entry: Path) -> Result[Option[Snapshot], str]:
-    """Reopen the publication through its retained root, or classify a collected root as a cache miss."""
+    """
+    Reopen the publication through its retained root, or classify a collected root as a cache miss. A historical root
+    is admitted and leased in one step under the Bakery's lifecycle gate, so collection cannot expire it in between.
+    """
     fields = location(entry)?
     store = bakery()?
     current = store_result(snapshot(store, fields[0]))?
@@ -197,17 +197,9 @@ pub def retained_rows(entry: Path) -> Result[Option[Snapshot], str]:
             return Ok(Some(current))
         return Err(f"codegraph publication selects a different artifact: {entry.0}")
     generation = json_result(parse_json(fields[1])?.expect_int())?
-    mut requested = current.clone()
-    requested.generation = generation
-    requested.digest = fields[2]
-    match check_retained(requested):
-        Err(error) =>
-            if error.kind == StoreFailure.Expired:
-                return Ok(None)
-            return Err(error.message())
-        Ok(_) => pass
-    selected = store_result(read_manifest(store_path(store), generation, fields[2], fields[0]))?
-    held = store_result(view_snapshot(selected, fields[0]))?
+    held = match store_result(historical_view(store_path(store), generation, fields[2], fields[0]))?:
+        Some(selected) => selected
+        None => return Ok(None)
     if held.index != fields[3] or store_result(get(held, ARTIFACT))? != Some(digest):
         return Err(f"codegraph publication selects a different artifact: {entry.0}")
     return Ok(Some(held))
