@@ -488,7 +488,7 @@ impl NamespaceLayoutRecord {
         let mut budget = graph_read_budget().map_err(Admission)?;
         let rows = admit_rows_view(
             view,
-            &vec![description(true), description(false)],
+            vec![description(true), description(false)],
             MAX_GRAPH_RECORD_BYTES,
             &mut budget,
         )
