@@ -118,16 +118,14 @@ fn check_path_rust_reexport_without_manifest() -> Result<(), Box<dyn std::error:
         );
     }
 
-    let mut damaged: serde_json::Value = serde_json::from_slice(&std::fs::read(&facts_path)?)?;
-    damaged["manifest_digest"] = serde_json::Value::String("0".repeat(64));
-    std::fs::write(&facts_path, serde_json::to_vec(&damaged)?)?;
+    let mut damaged =
+        internal_models_native::library_fact_archive::FactSetReceipt::decode(&std::fs::read(&facts_path)?)?;
+    damaged.manifest_digest = "0".repeat(64);
+    std::fs::write(&facts_path, damaged.encode()?)?;
     let Err(error) = open() else {
         return Err("the index admitted a receipt naming a different publication".into());
     };
-    assert!(
-        error.to_string().contains("receipt names another manifest or schema"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("receipt names another manifest"), "{error}");
 
     manifest.manifest_format = OWNERSHIP_MANIFEST_FORMAT;
     publish(&mut manifest)?;
