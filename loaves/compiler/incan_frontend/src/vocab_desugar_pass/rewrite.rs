@@ -69,7 +69,7 @@ fn rewrite_vocab_blocks(
         rewrite.declaration_list(&mut program.declarations);
     }
     if let Some(runtime) = rewrite.runtime.as_deref_mut() {
-        runtime.flush_evidence();
+        runtime.flush_evidence(module_path.unwrap_or(""));
     }
     program.declarations.splice(..0, rewrite.helper_imports);
     if rewrite.errors.is_empty() {

@@ -1,7 +1,7 @@
 //! Retain bounded native workers and pure responses through the compilation owner's lifetime.
 
-use std::collections::{HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use incan_platform_clock::PipeCancellation;
+use internal_models_native::vocabulary_replies::VocabularyReplyRow;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -20,6 +21,8 @@ use super::surface::{self, Expansion, Output};
 use crate::ast;
 use crate::library_manifest::VocabDesugarerArtifact;
 use crate::loaf_index::{LoafEntry, LoafIndex};
+
+mod publication;
 
 /// Externally tagged serde Result::Ok reply in the native vocabulary protocol.
 const RUST_VOCAB_RESULT_OK_SYMBOL: &str = "Ok";
@@ -151,8 +154,12 @@ pub struct NativeDesugarerRuntime {
     policy: String,
     /// Stable authority labels keyed by the providing Loaf's published name.
     covered_by: HashMap<String, String>,
-    /// The current module's evidence records, written together when the module finishes.
-    evidence: Vec<Value>,
+    /// The current module's request decisions, kept for the module's publication when the module finishes.
+    evidence: Vec<VocabularyReplyRow>,
+    /// The decisions of each module this runtime desugared, by repository-scoped module, for its unit's publications.
+    activation: BTreeMap<String, Vec<VocabularyReplyRow>>,
+    /// Every repository-scoped module that a completed collection of this runtime's unit selected.
+    collected: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for NativeDesugarerRuntime {
@@ -209,12 +216,13 @@ impl NativeDesugarerRuntime {
         let deferred = !pending.is_empty();
         let mut batches: HashMap<String, Vec<Pending>> = HashMap::new();
         for item in pending {
-            if self.responses.contains_key(&item.digest) {
-                self.record(&item.provider, module, "reused");
+            if let Some(response) = self.responses.get(&item.digest) {
+                let stored = if response.is_ok() { item.digest.as_str() } else { "" };
+                self.record(&item.provider, module, "reused", stored);
                 continue;
             }
             if let Some(reply) = self.read_cached(&item) {
-                self.record(&item.provider, module, "reused");
+                self.record(&item.provider, module, "reused", &item.digest);
                 self.responses.insert(item.digest, reply);
                 continue;
             }
@@ -242,13 +250,13 @@ impl NativeDesugarerRuntime {
         let provider = self.provider(loaves, block)?;
         let failure = |message| native_error(&provider, message);
         if !self.covered_by.contains_key(&provider.name) {
-            self.record(&provider, module.unwrap_or(""), "not-trusted");
+            self.record(&provider, module.unwrap_or(""), "not-trusted", "");
             return Err(VocabDesugarPassError::NotTrusted {
                 provider: provider.name,
             });
         }
         if !self.admitted.contains(&provider.identity) {
-            self.record(&provider, module.unwrap_or(""), "denied");
+            self.record(&provider, module.unwrap_or(""), "denied", "");
             return Err(failure(
                 "provider policy denied this vocabulary unit; a locked dependency and admission are required".into(),
             ));
@@ -290,25 +298,15 @@ impl NativeDesugarerRuntime {
         self.responses.get(&request.digest).cloned().ok_or_else(missing)?
     }
 
-    /// Write the module's buffered evidence once and mirror it through Oven's trace destination.
-    pub(super) fn flush_evidence(&mut self) {
+    /// Mirror the module's decisions through Oven's trace destination and keep them, replacing any earlier ones of the
+    /// same module, for its unit's publication. A module without vocabulary keeps an empty entry, so its publication
+    /// releases what the module referenced before.
+    pub(super) fn flush_evidence(&mut self, module: &str) {
         let records = std::mem::take(&mut self.evidence);
-        if records.is_empty() {
-            return;
-        }
         let lines: Vec<String> = records.iter().map(trace_line).collect();
         write_trace(&lines);
-        if self.directory.as_os_str().is_empty() || fs::create_dir_all(&self.directory).is_err() {
-            return;
-        }
-        let encoded: String = records.iter().map(|record| format!("{record}\n")).collect();
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.directory.join("evidence.jsonl"))
-        {
-            let _ = file.write_all(encoded.as_bytes());
-        }
+        let module = self.scoped_module(module);
+        self.activation.insert(module, records);
     }
 
     /// Run one framed batch under the invocation deadline, preserving a separate diagnostic for every source node.
@@ -343,10 +341,13 @@ impl NativeDesugarerRuntime {
                 }
             };
             malformed |= matches!(reply, Err(ReplyFailure::Malformed(_)));
-            if let (Some(frame), Ok(_)) = (frame, &reply) {
+            let stored = if let (Some(frame), Ok(_)) = (frame, &reply) {
                 self.write_cached(&item.digest, &frame);
-            }
-            self.record(&provider, module, "computed");
+                item.digest.as_str()
+            } else {
+                ""
+            };
+            self.record(&provider, module, "computed", stored);
             self.responses
                 .insert(item.digest, reply.map_err(ReplyFailure::into_error));
         }
@@ -477,40 +478,38 @@ impl NativeDesugarerRuntime {
         }
     }
 
-    /// Buffer one repository-scoped admission and reuse record for the module's single evidence write.
-    fn record(&mut self, provider: &Provider, module: &str, decision: &str) {
+    /// Buffer one repository-scoped admission and reuse decision, with the stored reply it references, if any.
+    fn record(&mut self, provider: &Provider, module: &str, decision: &str, reply: &str) {
+        let row = VocabularyReplyRow {
+            unit_kind: String::new(),
+            unit_entry: String::new(),
+            module: self.scoped_module(module),
+            provider: provider.name.clone(),
+            unit_identity: provider.identity.clone(),
+            policy: self.policy.clone(),
+            admitted: !matches!(decision, "denied" | "not-trusted"),
+            covered_by: self.covered_by.get(&provider.name).cloned().unwrap_or_default(),
+            response: decision.to_owned(),
+            reply: reply.to_owned(),
+        };
+        self.evidence.push(row);
+    }
+
+    /// Spell a module path relative to the consumer root, or by its file name when it lies outside that root.
+    fn scoped_module(&self, module: &str) -> String {
         let path = Path::new(module);
-        let module = path
-            .strip_prefix(&self.project_root)
+        path.strip_prefix(&self.project_root)
             .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()))
-            .to_string_lossy();
-        let admitted = !matches!(decision, "denied" | "not-trusted");
-        let covered_by = self.covered_by.get(&provider.name).cloned().unwrap_or_default();
-        self.evidence
-            .push(json!({"provider": provider.name, "unit_identity": provider.identity,
-            "module": module, "policy": self.policy, "admitted": admitted, "capabilities": [],
-            "covered_by": covered_by, "response": decision}));
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
-/// Spell one evidence record as Oven's trace line.
-fn trace_line(record: &Value) -> String {
-    let text = |field: &str| {
-        record
-            .get(field)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
-    let admitted = record.get("admitted").and_then(Value::as_bool).unwrap_or_default();
+/// Spell one decision as Oven's trace line.
+fn trace_line(row: &VocabularyReplyRow) -> String {
     format!(
         "oven: vocabulary {} unit {} module {}: {} (policy {}; admitted {})",
-        text("provider"),
-        text("unit_identity"),
-        text("module"),
-        text("response"),
-        text("policy"),
-        admitted
+        row.provider, row.unit_identity, row.module, row.response, row.policy, row.admitted
     )
 }
 

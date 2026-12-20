@@ -101,6 +101,7 @@ pub mod source_value_records;
 pub mod store_record_source;
 pub mod toolchain_search;
 pub mod unit_document;
+pub mod vocabulary_replies;
 
 /// The public read boundary over `record_scope`.
 pub mod records {

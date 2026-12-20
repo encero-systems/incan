@@ -423,6 +423,35 @@ impl CompilationSession {
         Ok(())
     }
 
+    /// Publish the vocabulary reply references of a completed collection of this unit's own entry, whose selected
+    /// module set is `modules`. This is the project's publication boundary for vocabulary replies: the unit's
+    /// references are replaced, the evidence projection is written once, and replies no published reference names any
+    /// more are retired. A collection of another entry, or a session that runs no desugarer, publishes nothing. Reply
+    /// persistence never changes compilation: a publication whose index cannot be written keeps the previous
+    /// references, and every failure is traced.
+    pub(crate) fn publish_vocabulary_replies(&self, entry: &Path, modules: &[ParsedModule]) {
+        // A native attempt collects from the canonical spelling of the unit's source.
+        let source = &self.unit.source;
+        let own_entry = entry == source.as_path() || source.canonicalize().is_ok_and(|source| source == entry);
+        if self.checked_metadata || !own_entry {
+            return;
+        }
+        let Ok(mut runtime) = self.vocab_runtime.lock() else {
+            return;
+        };
+        let modules = modules.iter().map(|module| module.file_path.as_path());
+        if let Err(error) = runtime.publish(self.unit.kind.as_str(), &self.unit.source, modules) {
+            incan_frontend::trace_flags::emit(
+                incan_frontend::trace_flags::Category::VocabRuntime,
+                &format!(
+                    "oven: cannot publish the vocabulary replies of {} unit {}: {error}",
+                    self.unit.kind.as_str(),
+                    self.unit.source.display()
+                ),
+            );
+        }
+    }
+
     /// Move the capture provenance to the checked program so native compilation can select those exact texts.
     pub fn take_captured_source_paths(&self) -> CliResult<BTreeSet<String>> {
         let mut paths = self
