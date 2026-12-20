@@ -764,3 +764,33 @@ fn a_cached_stable_owner_obeys_the_same_depth_limit() -> Result<(), Box<dyn std:
     assert!(refusal.to_string().contains("nest too deeply"), "{refusal}");
     Ok(())
 }
+
+/// One Incan function declaration whose stable identity carries no signature.
+fn unsigned_function(id: &str, name: &str) -> Value {
+    json!({"record": "declaration", "id": id, "language": "incan", "module_id": "module:main", "kind": "function",
+        "name": name, "visibility": "private", "type_params": [], "signature": null, "canonical_identity": null,
+        "stable_identity": stable(json!({"kind": "module", "path": ["main"]}), name),
+        "span": span("src/main.incn", 0), "provenance": "checked", "degraded": false})
+}
+
+/// Overloads whose source signature cannot be projected share one stable identity, yet each gets its own graph ID; a
+/// declaration whose identity is its own keeps the ID that identity alone gives it (F52).
+#[test]
+fn overloads_sharing_a_stable_identity_get_distinct_graph_ids() -> Result<(), Box<dyn std::error::Error>> {
+    let records = [
+        header(),
+        unsigned_function("decl:span:1", "span"),
+        unsigned_function("decl:span:2", "span"),
+        unsigned_function("decl:main", "main"),
+    ]
+    .into_iter()
+    .map(serde_json::from_value)
+    .collect::<Result<Vec<CodegraphRecord>, _>>()?;
+    let ids = super::graph_identities(&records, Path::new("/loaf"))?;
+    let first = ids.get("decl:span:1").ok_or("missing first overload")?;
+    let second = ids.get("decl:span:2").ok_or("missing second overload")?;
+    assert_ne!(first, second, "two overloads share one graph ID");
+    let alone = super::graph_identities(&[records[0].clone(), records[3].clone()], Path::new("/loaf"))?;
+    assert_eq!(ids.get("decl:main"), alone.get("decl:main"));
+    Ok(())
+}
