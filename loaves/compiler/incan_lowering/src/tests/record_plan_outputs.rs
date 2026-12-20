@@ -6,7 +6,7 @@ use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, EventPosition, ExternalFunction, Function, INTERFACE_REPORT, Local,
     LoweringRefusal, ModelDeclaration, NATIVE_DEFINITIONS, NominalKind, Parameter, Plan, PlanType, ProductNominal,
     SourceSpan, TerminatorKind, block, decode_admitted_definitions, decode_lowering_event, decode_lowering_refusal,
-    decode_plan_function_record, encode_lowering_refusal, product_nominals, read_module_admission, source_span,
+    decode_plan_function_record, encode_lowering_refusal, product_nominals, source_span,
 };
 
 use crate::entry_frames::IntegerEntry;
@@ -511,12 +511,8 @@ fn admitted_positions_are_private_to_the_compiler_request() -> Result<(), String
         )?;
     }
     for (line, attempt) in (8..).zip(&attempts) {
-        let note = read_module_admission(
-            &attempt
-                .join("products")
-                .join("admissions")
-                .join("6d.admitted")
-                .to_string_lossy(),
+        let note = crate::plan_modules::read_module_admission(
+            &attempt.join("products").join("admissions").join("6d.admitted"),
         )?;
         assert!(note.inspected && note.functions.len() == 1);
         let Some(placed) = &note.functions[0].placement else {

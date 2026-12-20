@@ -17,8 +17,8 @@ use incan_mir_plan_native::{
     MAX_PLAN_MODULE_SELECTION_BYTES, PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE,
     PlanModuleMember, PlanModuleReuse, PlanModuleSelectionRecord, PlanSelectedModule, PlanSelectionScope,
     REPOSITION_MODULE_PAGE, WholeModuleAdmission, decode_staged_plan_module_selection, encode_module_note,
-    encode_whole_module_admission, open_lowering_event, projected_definition, read_plan_module_selection,
-    write_module_placement,
+    encode_module_placement, encode_whole_module_admission, open_lowering_event, projected_definition,
+    read_plan_module_selection,
 };
 
 use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
@@ -990,8 +990,30 @@ fn validate_admitted_products(
 fn write_admitted_note(path: &Path, diagnostic: &Path, note: &AdmittedModule) -> Result<(), String> {
     let encoded = encode_module_note(note)?;
     prepare_note_directory(path)?;
-    write_module_placement(&placement_path(path).to_string_lossy(), note)?;
+    store_module_placement(&placement_path(path), note)?;
     write_note_bytes(path, diagnostic, &encoded)
+}
+
+/// Store only the note's changed placements at the companion `path`, or remove a stale companion.
+pub(crate) fn store_module_placement(path: &Path, note: &AdmittedModule) -> Result<(), String> {
+    match encode_module_placement(note)? {
+        Some(encoded) => Ok(file_access::write_file(path, encoded)?),
+        None if path.is_file() => Ok(file_access::remove_file(path)?),
+        None => Ok(()),
+    }
+}
+
+/// Read an admission note with its sparse placement companion, as Oven's Plan facade reads it.
+#[cfg(test)]
+pub(crate) fn read_module_admission(path: &Path) -> Result<AdmittedModule, String> {
+    use incan_mir_plan_native::{bind_module_placement, decode_module_note};
+
+    let note = decode_module_note(&file_access::read_file(path)?)?;
+    let companion = placement_path(path);
+    if !companion.is_file() {
+        return Ok(note);
+    }
+    bind_module_placement(note, &file_access::read_file(&companion)?)
 }
 
 /// Ensure the request-private admission directory exists before emitting either note shape.
@@ -1009,7 +1031,7 @@ fn write_note_bytes(path: &Path, diagnostic: &Path, encoded: &[u8]) -> Result<()
 }
 
 /// The coordinates beside the note Oven reads.
-fn placement_path(note: &Path) -> PathBuf {
+pub(crate) fn placement_path(note: &Path) -> PathBuf {
     PathBuf::from(format!("{}.placement", note.display()))
 }
 
@@ -1032,7 +1054,7 @@ fn read_admitted(directory: &Path) -> Result<Vec<AdmittedModule>, String> {
         if !text.ends_with(ADMITTED_MODULE_NOTE) && !text.ends_with(PARTIAL_MODULE_NOTE) {
             continue;
         }
-        let note = incan_mir_plan_native::read_module_admission(&path.to_string_lossy())?;
+        let note = read_module_admission(&path)?;
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
         let expected = format!("{}{}", hex::encode(note.module.as_bytes()), note_suffix(note.complete));
         if name.as_deref() != Some(expected.as_str()) {

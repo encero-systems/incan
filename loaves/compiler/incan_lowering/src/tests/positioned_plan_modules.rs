@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use incan_mir_plan_native::{
     ADMITTED_DEFINITIONS, AdmittedFunction, ExternalFunction, Function, INTERFACE_REPORT, Local, NATIVE_DEFINITIONS,
     Plan, PlanType, decode_admitted_definitions, decode_lowering_event, decode_plan_function_record, product_nominals,
-    read_module_admission,
 };
 
 use crate::file_access;
@@ -407,7 +406,7 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     let scalar_publication = publish(&mut request, None, owner, evidence, &unit)?;
     assert_eq!(scalar_publication.pin, None);
     assert!(scalar_publication.definitions.is_empty());
-    let scalar = read_module_admission(&note_path.to_string_lossy())?;
+    let scalar = crate::plan_modules::read_module_admission(&note_path)?;
     assert!(scalar.complete && scalar.functions.len() == 1);
     assert_eq!(file_access::read_file(&request.report(INTERFACE_REPORT))?, interface);
     assert_interface_plan_matches(&request, &unit)

@@ -253,7 +253,7 @@ mod tests {
         PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule, PlanSelectionScope, PlanType, RvalueKind,
         TerminatorKind, WholeModuleAdmission, assign, block, encode_lowering_event, encode_module_note,
         encode_plan_function_record, encode_plan_module, encode_product, encode_whole_module_admission, integer, place,
-        plan_function_digest, read_module_admission, source_span, write_module_placement,
+        plan_function_digest, source_span,
     };
     use sha2::{Digest, Sha256};
 
@@ -463,8 +463,8 @@ mod tests {
         let scalar = legacy_scalar_note();
         let scalar_path = admissions.join(format!("{}{PARTIAL_MODULE_NOTE}", hex::encode("legacy")));
         file_access::write_file(&scalar_path, &encode_module_note(&scalar)?)?;
-        write_module_placement(&format!("{}.placement", scalar_path.display()), &scalar)?;
-        assert_eq!(read_module_admission(&scalar_path.to_string_lossy())?, scalar);
+        super::super::store_module_placement(&super::super::placement_path(&scalar_path), &scalar)?;
+        assert_eq!(super::super::read_module_admission(&scalar_path)?, scalar);
         let read = || read_plan_module_admissions(&root, Some(&selected));
         POSITIONED_BACKING_BYTES.with(|count| count.set((0, 0)));
         let kept = read()?;

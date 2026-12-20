@@ -2,7 +2,6 @@
 //! notes of admitted modules: one Crumb graph row each.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
 
 use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
 
@@ -755,10 +754,9 @@ pub fn decode_request_module_note(encoded: &[u8]) -> Result<RequestModuleNote, S
     }
 }
 
-/// Store only changed placements at the companion path `path`, given as text as an Incan caller passes it. Refuse a
-/// stale companion if it cannot be removed.
-pub fn write_module_placement(path: &str, note: &AdmittedModule) -> Result<(), String> {
-    let path = Path::new(path);
+/// Encode only changed placements for the admission's companion file. `None` means the admission has no placement
+/// and was not inspected, so no companion may remain beside it.
+pub fn encode_module_placement(note: &AdmittedModule) -> Result<Option<Vec<u8>>, String> {
     let mut functions: Vec<Wire> = Vec::new();
     for function in &note.functions {
         if let Some(placement) = &function.placement {
@@ -771,34 +769,18 @@ pub fn write_module_placement(path: &str, note: &AdmittedModule) -> Result<(), S
         }
     }
     if functions.is_empty() && !note.inspected {
-        if path.is_file() {
-            std::fs::remove_file(path)
-                .map_err(|error| format!("cannot remove placement {}: {error}", path.display()))?;
-        }
-        return Ok(());
+        return Ok(None);
     }
     let fields: Vec<WireField> = vec![
         required(b"funct_", Wire::List(functions)),
         required(b"module", Wire::Text(note.module.clone())),
     ];
-    let encoded = encode_graph_row(PLACEMENT, &PLACEMENT_SCHEMA, fields)?;
-    std::fs::write(path, encoded).map_err(|error| format!("cannot write placement {}: {error}", path.display()))
+    encode_graph_row(PLACEMENT, &PLACEMENT_SCHEMA, fields).map(Some)
 }
 
-/// Bind a sparse coordinates companion to the exact functions and identities in the admission at `path`, given as text
-/// as an Incan caller passes it.
-pub fn read_module_admission(path: &str) -> Result<AdmittedModule, String> {
-    let path = Path::new(path);
-    let mut note = decode_module_note(
-        &std::fs::read(path).map_err(|error| format!("cannot read module admission {}: {error}", path.display()))?,
-    )?;
-    let companion = Path::new(&format!("{}.placement", path.display())).to_path_buf();
-    if !companion.is_file() {
-        return Ok(note);
-    }
-    let encoded =
-        std::fs::read(&companion).map_err(|error| format!("cannot read placement {}: {error}", companion.display()))?;
-    let fields = decode_graph_row(&encoded, PLACEMENT, &PLACEMENT_SCHEMA, 2)?;
+/// Bind a sparse coordinates companion to the exact functions and identities of its decoded admission.
+pub fn bind_module_placement(mut note: AdmittedModule, encoded: &[u8]) -> Result<AdmittedModule, String> {
+    let fields = decode_graph_row(encoded, PLACEMENT, &PLACEMENT_SCHEMA, 2)?;
     if text(&fields[1].value)? != note.module {
         return Err("placement belongs to a different admitted module".into());
     }
