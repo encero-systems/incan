@@ -452,6 +452,7 @@ fn callable_input_identity<'a>(body: &'a Body, local: &'a LocalDecl) -> Option<C
         && has_declared_callable_slot(body, local.id.index());
     let generated_binding = local.origin == LocalOrigin::Temporary
         && (crate::closures::checked_callable_object(&local.ty)
+            || crate::closures::declared_pointer_slot(body, local.id.index())
             || params
                 .iter()
                 .any(|input| matches!(input.ty.callable_view_signature(), IncanType::Function { .. })));
