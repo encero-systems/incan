@@ -511,6 +511,33 @@ pub(crate) fn checked_field_clone(input: &Operand, start: usize) -> Option<Colle
     })
 }
 
+/// Retain the copy a C span constructor takes of a lent buffer, which it then owns as its elements.
+pub(crate) fn checked_span_buffer_copy(
+    callee: &Callee,
+    args: &[incan_semantics_core::body_ir::ArgumentElement],
+    start: usize,
+) -> Option<CollectionCallFacts> {
+    let Callee::CheckedBridge(call) = callee else {
+        return None;
+    };
+    if call.operation != incan_semantics_core::body_ir::CheckedBridgeOperation::MakeSpan {
+        return None;
+    }
+    let [buffer] = args else { return None };
+    let Operand::Place(read) = buffer.as_one()? else {
+        return None;
+    };
+    if !matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow) {
+        return None;
+    }
+    Some(CollectionCallFacts {
+        local: read.place.local_id()?.index(),
+        kind: CollectionCallKind::ClonePlace(checked_collection_fields(&read.place)?),
+        start,
+        text_literal: None,
+    })
+}
+
 /// Lend each field's checker identity in projection order, leaving other projection kinds to their owner.
 pub(crate) fn checked_collection_fields(place: &Place) -> Option<Vec<FrameFieldRead>> {
     checked_collection_fields_in(&place.projection)

@@ -307,6 +307,9 @@ pub(super) fn visit_call_inputs<'a>(
     if let Some(clone) = crate::frame_clone_uses::checked_clone(callee, args, start) {
         visit(DeclaredFrameInput::Clone(clone), start);
     }
+    if let Some(copy) = crate::frame_collection_uses::checked_span_buffer_copy(callee, args, start) {
+        visit(DeclaredFrameInput::Collection(copy), start);
+    }
     let future = site.filter(|_| {
         destination
             .and_then(whole_slot)
