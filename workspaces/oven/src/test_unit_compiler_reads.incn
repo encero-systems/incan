@@ -3,7 +3,7 @@
 from compiler_facts import SIGNATURE_CELLS
 from files import make_directory, write
 from pub::incan_platform.error_text import io_result
-from rust_macro_compiler import selected_reads
+from macro_compiler_support import selected_reads
 from scratch import scratch_directory
 from toolchain import load_toolchain
 from unit import UnitDescription
