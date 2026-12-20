@@ -2,7 +2,7 @@
 
 use std::fmt::Debug;
 
-use incan_std_testing::fail_t;
+use incan_std_primitives::errors::__private::raise_runtime_misuse;
 
 /// `assert value is Some(...)` met None.
 pub fn missing_some() {
@@ -11,7 +11,7 @@ pub fn missing_some() {
 
 /// `assert value is Some(...), message` met None.
 pub fn missing_some_with(message: String) {
-    fail_t(message)
+    raise_runtime_misuse(&message)
 }
 
 /// `assert value is None` met Some.
@@ -21,7 +21,7 @@ pub fn unexpected_some() {
 
 /// `assert value is None, message` met Some.
 pub fn unexpected_some_with(message: String) {
-    fail_t(message)
+    raise_runtime_misuse(&message)
 }
 
 /// `assert value is Ok(...)` met Err.
@@ -31,7 +31,7 @@ pub fn missing_ok() {
 
 /// `assert value is Ok(...), message` met Err.
 pub fn missing_ok_with(message: String) {
-    fail_t(message)
+    raise_runtime_misuse(&message)
 }
 
 /// `assert value is Err(...)` met Ok.
@@ -41,7 +41,7 @@ pub fn missing_err() {
 
 /// `assert value is Err(...), message` met Ok.
 pub fn missing_err_with(message: String) {
-    fail_t(message)
+    raise_runtime_misuse(&message)
 }
 
 /// The standard None panic, with its static text payload.

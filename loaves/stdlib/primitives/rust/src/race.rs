@@ -1,4 +1,4 @@
-//! Tokio-backed race helpers for `std.async.race`.
+//! Race helpers for `std.async.race` and the native runtime's source races.
 
 use std::future::{Future, poll_fn};
 use std::pin::Pin;

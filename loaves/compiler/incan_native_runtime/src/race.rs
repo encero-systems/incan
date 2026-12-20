@@ -1,6 +1,6 @@
 //! Native source races through the SDK's source-order polling and cancellation boundary.
 
-use incan_std_async::race::{arm, race};
+use incan_std_primitives::race::{arm, race};
 use incan_std_primitives::task::RuntimeFuture;
 
 /// Race two owned futures: build owned arms with their callbacks, poll in source order and cancel the loser.

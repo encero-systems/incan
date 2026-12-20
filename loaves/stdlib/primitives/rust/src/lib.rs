@@ -19,11 +19,15 @@ pub mod file;
 pub mod frozen;
 mod image_load;
 pub mod iter;
+#[doc(hidden)]
+pub mod json;
 pub mod locking;
 pub mod mapping;
 pub mod num;
 mod positions;
+pub mod race;
 pub mod reflection;
+pub mod runtime;
 pub mod strings;
 pub mod sync;
 pub mod task;
