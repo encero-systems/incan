@@ -14,6 +14,7 @@ mod enum_layouts;
 mod explicit_arguments;
 mod explicit_input_storage;
 mod fallible_factories;
+mod field_moves;
 mod file_access;
 mod frame_symbols;
 mod indexed_field_reads;

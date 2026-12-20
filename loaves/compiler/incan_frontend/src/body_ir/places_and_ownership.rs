@@ -205,11 +205,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Whether an owner's last read may take one field out of it instead of copying that field.
     ///
-    /// The owner is a model the frame holds by value in a binding the source declared. The field is one stored
-    /// field holding a source model or enum. Direct aliases name the same place, so liveness sees their later reads.
-    /// The owner keeps its scope-exit drop, which rustc elaborates to the fields this read leaves behind (DD-0018).
-    /// Text, tuples and collections keep their copy, because lowering refuses those partial moves. Whether the read is
-    /// the owner's last is the caller's question.
+    /// The owner is a model, or an instance of a generic model, the frame holds by value: a binding the source declared
+    /// or a temporary, never a parameter, a receiver or a borrowed iteration item. The field is one stored field
+    /// holding a source model or enum, an instance of one, a list, set or dictionary, or a type parameter. Direct
+    /// aliases name the same place, so liveness sees their later reads. The owner keeps its scope-exit drop, which
+    /// rustc elaborates to the fields this read leaves behind (DD-0018). Text and tuples keep their copy, because
+    /// lowering refuses those partial moves; lowering also copies a type parameter's field its instance makes text or a
+    /// tuple. Whether the read is the owner's last is the caller's question.
     pub(super) fn field_may_leave_owner(&self, place: &bir::Place, ty: &IncanType) -> bool {
         let [
             bir::PlaceElem::Field {
@@ -228,12 +230,27 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return false;
         };
         let declared = |ty: &IncanType, kinds: &[SemanticSourceTargetKind]| {
-            matches!(ty, IncanType::Named(name) if parameter_types::retained_nominal_identity(name, self.type_info)
-                .is_some_and(|identity| kinds.contains(&identity.kind)))
+            let (IncanType::Named(name) | IncanType::Generic { base: name, .. }) = ty else {
+                return false;
+            };
+            parameter_types::retained_nominal_identity(name, self.type_info)
+                .is_some_and(|identity| kinds.contains(&identity.kind))
         };
-        matches!(owner.origin, bir::LocalOrigin::UserBinding)
+        let movable_field = matches!(ty, IncanType::TypeVar(_))
+            || matches!(
+                ty.collection(),
+                Some((
+                    CollectionTypeId::List | CollectionTypeId::Set | CollectionTypeId::Dict,
+                    _
+                ))
+            )
+            || declared(ty, &[SemanticSourceTargetKind::Model, SemanticSourceTargetKind::Enum]);
+        matches!(
+            owner.origin,
+            bir::LocalOrigin::UserBinding | bir::LocalOrigin::Temporary
+        ) && !self.borrowed_iteration_items.contains(&local)
             && declared(&owner.ty, &[SemanticSourceTargetKind::Model])
-            && declared(ty, &[SemanticSourceTargetKind::Model, SemanticSourceTargetKind::Enum])
+            && movable_field
             && !self.reads_as_copy(ty)
     }
 
