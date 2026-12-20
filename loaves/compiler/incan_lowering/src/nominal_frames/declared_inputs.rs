@@ -143,20 +143,7 @@ pub(super) fn visit_collection_inputs<'a>(
     {
         visit(DeclaredFrameInput::Collection(builtin), start);
     }
-    if let Some((path, local, finite)) = crate::frame_typed_runtime::checked_arithmetic(body, statement) {
-        visit(DeclaredFrameInput::TypedRuntime(path, local), start);
-        if finite {
-            visit(
-                DeclaredFrameInput::Runtime(FrameRuntimeCall::ValidateFloat.path()),
-                start,
-            );
-        }
-    } else if crate::frame_typed_runtime::stores_exact_float(body, statement) {
-        visit(
-            DeclaredFrameInput::Runtime(FrameRuntimeCall::ValidateFloat.path()),
-            start,
-        );
-    }
+    visit_numeric_inputs(body, statement, visit);
     if let Some(comparison) = crate::frame_comparisons::checked_indexed_comparison(statement) {
         visit(DeclaredFrameInput::Collection(comparison), start);
     } else {
@@ -232,6 +219,24 @@ pub(super) fn visit_collection_inputs<'a>(
         )
     {
         visit(DeclaredFrameInput::Collection(list), start);
+    }
+}
+
+/// Visit a statement's checked arithmetic helper and the float validation that keeps a stored `f32` value finite.
+fn visit_numeric_inputs<'a>(body: &Body, statement: &Statement, visit: &mut impl FnMut(DeclaredFrameInput<'a>, usize)) {
+    let start = statement.span.start;
+    let validates = match crate::frame_typed_runtime::checked_arithmetic(body, statement) {
+        Some((path, local, finite)) => {
+            visit(DeclaredFrameInput::TypedRuntime(path, local), start);
+            finite
+        }
+        None => crate::frame_typed_runtime::stores_exact_float(body, statement),
+    };
+    if validates {
+        visit(
+            DeclaredFrameInput::Runtime(FrameRuntimeCall::ValidateFloat.path()),
+            start,
+        );
     }
 }
 

@@ -100,6 +100,59 @@ impl FrameSelection<'_> {
         Ok(Some(arguments))
     }
 
+    /// Declare a call through a callable value, or a variant or model construction, each of which prepares its own
+    /// operands. Returns whether the call was one of them.
+    pub(super) fn declare_value_call(
+        &self,
+        call: &NativeCallFacts,
+        address: Option<internal_models_native::namespace_operation_sites::OperationAddress>,
+        intrinsics: &[EnumDeclaration],
+        (span, native_owner): (&SourceSpan, &str),
+        dependencies: &mut FrameDependencies,
+    ) -> Result<bool, String> {
+        if call.uses_callable_parameter() {
+            let signature = crate::frame_source_operands::declare_callable_input(
+                self,
+                call,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+                &mut dependencies.stored_items,
+            )?;
+            if let (Some(address), Some((receiver, signature))) = (address, signature) {
+                dependencies
+                    .operations
+                    .dynamic_call(address, call, receiver, signature)?;
+            }
+        } else if call.uses_variant_operands() {
+            crate::frame_source_operands::declare_variant_operands(
+                self,
+                call,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?;
+        } else if call.native_constructor || crate::frame_source_operands::constructor_kind(&call.target.kind) {
+            let model = crate::frame_source_operands::declare_constructor_operands(
+                self,
+                call,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+                &mut dependencies.stored_items,
+            )?;
+            if let Some(model) = model {
+                self.declare_model_defaults(model, &call.defaults, intrinsics, span, native_owner, dependencies)?;
+            }
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Declare a call through a callable parameter that its closed frame binds to the item's declaration, with the
     /// omitted defaults that declaration computes and, at a positioned site, its bound slots.
     pub(super) fn declare_forwarded_default(

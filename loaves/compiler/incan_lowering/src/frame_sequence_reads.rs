@@ -5,8 +5,8 @@ use incan_mir_plan_native::{
     Callee as NativeCallee, EnumDeclaration, ExternalFunction, ListLeaf, PlanType, SourceSpan,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, AssertionKind, Body, CallableTarget, Callee, Constant, FormatPart, FormatStyle, HelperOp, LocalId,
-    Operand, OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
+    AggregateKind, ArgumentElement, AssertionKind, Body, CallableTarget, Callee, Constant, FormatPart, FormatStyle,
+    HelperOp, LocalId, Operand, OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
@@ -163,22 +163,10 @@ pub(crate) fn visit_sequence_reads(
             }
         }
         StatementKind::Call { callee, args, .. } => {
-            if let Some(helper) = crate::strings::CheckedTextHelper::for_call(callee, args) {
-                for value in args.iter().take(helper.arity()).filter_map(|arg| arg.as_one()) {
-                    visit(value, true, None);
+            if let Some((arguments, text_input)) = in_place_arguments(callee, args) {
+                for value in arguments.iter().filter_map(|argument| argument.as_one()) {
+                    visit(value, text_input, None);
                 }
-            } else if crate::frame_text_reads::is_checked_slice(callee, args)
-                && let Some(value) = args[0].as_one()
-            {
-                visit(value, true, None);
-            } else if let Some(range) = crate::frame_sequence_builtins::sliced_sequence_argument(callee, args) {
-                visit(range, false, None);
-            } else if let Callee::Method(target) = callee
-                && target.builtin_str() == Some(incan_lang::lang::surface::string_methods::StringMethodId::Encode)
-                && let Some(value) = args.first().and_then(|argument| argument.as_one())
-            {
-                // The codec reads its receiver text through a loan, as a text helper does.
-                visit(value, true, None);
             } else {
                 let numeric = crate::frame_resize::checked_numeric_operands(callee, args);
                 if numeric.is_empty() {
@@ -197,6 +185,25 @@ pub(crate) fn visit_sequence_reads(
         }
         _ => {}
     }
+}
+
+/// The leading arguments a checked call reads in place before its own operation, and whether it reads them as text:
+/// a text helper's inputs, a checked text slice's receiver, a sorted or reduced written range, and an encoded text.
+fn in_place_arguments<'a>(callee: &Callee, args: &'a [ArgumentElement]) -> Option<(&'a [ArgumentElement], bool)> {
+    if let Some(helper) = crate::strings::CheckedTextHelper::for_call(callee, args) {
+        return Some((&args[..helper.arity().min(args.len())], true));
+    }
+    let first = args.first().and_then(ArgumentElement::as_one).is_some();
+    if first && crate::frame_text_reads::is_checked_slice(callee, args) {
+        return Some((&args[..1], true));
+    }
+    if crate::frame_sequence_builtins::sliced_sequence_argument(callee, args).is_some() {
+        return Some((args, false));
+    }
+    // The codec reads its receiver text through a loan, as a text helper does.
+    let encodes = matches!(callee, Callee::Method(target)
+        if target.builtin_str() == Some(incan_lang::lang::surface::string_methods::StringMethodId::Encode));
+    (first && encodes).then(|| (&args[..1], true))
 }
 
 /// Recognize a copied or shared scalar at one checked index of a directly bound vector.

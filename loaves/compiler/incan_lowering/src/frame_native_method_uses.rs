@@ -303,32 +303,8 @@ impl FrameSelection<'_> {
         if self.declare_stored_walk(call, receiver, &observed, intrinsics, &span, dependencies)? {
             return Ok(());
         }
-        if crate::operators::is_text_comparison_type(&observed)
-            && let Some(operator) = crate::derived_methods::comparison_dunder_identity(&call.target)
-        {
-            return crate::frame_comparisons::declare_text_dunder(
-                self,
-                call,
-                receiver,
-                operator,
-                intrinsics,
-                &span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-            );
-        }
-        if (crate::numerics::numeric_carrier(&observed) || observed == PlanType::Bool)
-            && crate::derived_methods::comparison_dunder_identity(&call.target).is_some()
-        {
-            return crate::frame_comparisons::declare_scalar_dunder(
-                self,
-                call,
-                receiver,
-                intrinsics,
-                &span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-            );
+        if self.declare_primitive_comparison(call, receiver, &observed, intrinsics, &span, dependencies)? {
+            return Ok(());
         }
         let Some(owner) = crate::method_calls::nominal_owner(self.module, &observed) else {
             return self.declare_adapted_method(call, &observed, intrinsics, (&span, native_owner), dependencies);
@@ -438,6 +414,35 @@ impl FrameSelection<'_> {
 }
 
 impl FrameSelection<'_> {
+    /// Declare a standard comparison method whose receiver closes to text, a number or a boolean, which lowering
+    /// compares directly rather than dispatching. Returns whether the call was such a comparison.
+    fn declare_primitive_comparison(
+        &self,
+        call: &NativeCallFacts,
+        receiver: usize,
+        observed: &PlanType,
+        intrinsics: &[EnumDeclaration],
+        span: &SourceSpan,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<bool, String> {
+        let Some(operator) = crate::derived_methods::comparison_dunder_identity(&call.target) else {
+            return Ok(false);
+        };
+        let (externals, effects) = (&mut dependencies.externals, &mut dependencies.calls);
+        if crate::operators::is_text_comparison_type(observed) {
+            crate::frame_comparisons::declare_text_dunder(
+                self, call, receiver, operator, intrinsics, span, externals, effects,
+            )?;
+        } else if crate::numerics::numeric_carrier(observed) || *observed == PlanType::Bool {
+            crate::frame_comparisons::declare_scalar_dunder(
+                self, call, receiver, intrinsics, span, externals, effects,
+            )?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Require the implementation a primitive receiver reaches through its source adapter.
     ///
     /// Lowering wraps the receiver in the adapter model and dispatches the method on it (`normalized_primitive_call`).

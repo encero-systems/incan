@@ -733,46 +733,7 @@ impl FrameSelection<'_> {
             return Ok(());
         }
         let default_bindings = self.declare_ordinary_defaults(call, intrinsics, &span, native_owner, dependencies)?;
-        if call.uses_callable_parameter() {
-            let signature = crate::frame_source_operands::declare_callable_input(
-                self,
-                call,
-                intrinsics,
-                &span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-                &mut dependencies.stored_items,
-            )?;
-            if let (Some(address), Some((receiver, signature))) = (address, signature) {
-                dependencies
-                    .operations
-                    .dynamic_call(address, call, receiver, signature)?;
-            }
-            return Ok(());
-        }
-        if call.uses_variant_operands() {
-            return crate::frame_source_operands::declare_variant_operands(
-                self,
-                call,
-                intrinsics,
-                &span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-            );
-        }
-        if call.native_constructor || crate::frame_source_operands::constructor_kind(&call.target.kind) {
-            let model = crate::frame_source_operands::declare_constructor_operands(
-                self,
-                call,
-                intrinsics,
-                &span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-                &mut dependencies.stored_items,
-            )?;
-            if let Some(model) = model {
-                self.declare_model_defaults(model, &call.defaults, intrinsics, &span, native_owner, dependencies)?;
-            }
+        if self.declare_value_call(call, address, intrinsics, (&span, native_owner), dependencies)? {
             return Ok(());
         }
         if self.declare_validated_constructor(call, intrinsics, &span, native_owner, dependencies)?

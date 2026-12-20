@@ -68,36 +68,8 @@ pub(crate) fn native_call(
     }
     if let Callee::Function(CallableTarget::Named(call)) = callee
         && let Some(selected) = checked_stored_reconstruction(body, call, args, destination, start)
-    {
-        return Some(selected);
-    }
-    if let Callee::Function(CallableTarget::Named(call)) = callee
-        && let Some(target) = call.canonical.as_ref()
-        && internal_models_native::namespace_nominal_records::is_string_conversion_method(target)
-        && call.direct_call_id.is_none()
-        && call.type_args.is_empty()
-        && let Some(receiver) = &call.receiver_type
-        && let [input] = args
-    {
-        return Some(NativeCallFacts {
-            target: target.clone(),
-            arguments: vec![receiver.clone()],
-            receiver: None,
-            trait_arguments: None,
-            future_site: None,
-            result: destination.and_then(whole_slot),
-            operands: input
-                .as_one()
-                .and_then(|input| crate::frame_native_operands::checked_operand(0, input))
-                .into_iter()
-                .collect(),
-            defaults: Vec::new(),
-            native_constructor: false,
-            start,
-        });
-    }
-    if let Callee::Function(CallableTarget::Named(call)) = callee
-        && let Some(selected) = checked_static_receiver(call, args, destination, start)
+            .or_else(|| checked_string_conversion(call, args, destination, start))
+            .or_else(|| checked_static_receiver(call, args, destination, start))
     {
         return Some(selected);
     }
@@ -346,6 +318,40 @@ fn checked_stored_reconstruction(
         future_site: None,
         result: destination.and_then(whole_slot),
         operands: crate::frame_native_operands::checked_native_operands(body, &call.binding, args),
+        defaults: Vec::new(),
+        native_constructor: false,
+        start,
+    })
+}
+
+/// Retain a string conversion method called on its checked receiver type, which names the conversion's native owner.
+fn checked_string_conversion(
+    call: &incan_semantics_core::body_ir::NamedCallableTarget,
+    args: &[ArgumentElement],
+    destination: Option<&Place>,
+    start: usize,
+) -> Option<NativeCallFacts> {
+    let target = call.canonical.as_ref()?;
+    if !internal_models_native::namespace_nominal_records::is_string_conversion_method(target)
+        || call.direct_call_id.is_some()
+        || !call.type_args.is_empty()
+    {
+        return None;
+    }
+    let receiver = call.receiver_type.as_ref()?;
+    let [input] = args else { return None };
+    Some(NativeCallFacts {
+        target: target.clone(),
+        arguments: vec![receiver.clone()],
+        receiver: None,
+        trait_arguments: None,
+        future_site: None,
+        result: destination.and_then(whole_slot),
+        operands: input
+            .as_one()
+            .and_then(|input| crate::frame_native_operands::checked_operand(0, input))
+            .into_iter()
+            .collect(),
         defaults: Vec::new(),
         native_constructor: false,
         start,
