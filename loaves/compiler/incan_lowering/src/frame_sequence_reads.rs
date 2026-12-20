@@ -171,6 +171,8 @@ pub(crate) fn visit_sequence_reads(
                 && let Some(value) = args[0].as_one()
             {
                 visit(value, true, None);
+            } else if let Some(range) = crate::frame_sequence_builtins::sliced_sequence_argument(callee, args) {
+                visit(range, false, None);
             } else {
                 let numeric = crate::frame_resize::checked_numeric_operands(callee, args);
                 if numeric.is_empty() {

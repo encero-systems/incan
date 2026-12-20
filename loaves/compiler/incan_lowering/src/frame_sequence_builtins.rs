@@ -284,15 +284,33 @@ pub(crate) fn checked_sequence_builtin(statement: &Statement) -> Option<Collecti
     let Operand::Place(read) = argument.as_one()? else {
         return None;
     };
+    // A written range is copied into a list of the same element storage first; `sliced_sequence_argument` retains
+    // that copy's read, and the operation runs on the copy at the storage the canonical fields select.
+    let projection = match read.place.projection.split_last() {
+        Some((PlaceElem::Slice { .. }, prefix)) => prefix,
+        _ => read.place.projection.as_slice(),
+    };
     Some(CollectionCallFacts {
         local: read.place.local_id()?.index(),
         kind: CollectionCallKind::SequenceBuiltin {
-            fields: checked_collection_fields(&read.place)?,
+            fields: crate::frame_collection_uses::checked_collection_fields_in(projection)?,
             builtin,
         },
         start: statement.span.start,
         text_literal: None,
     })
+}
+
+/// The written range a sorting, reduction or extremum reads, which the emitter copies before the operation.
+pub(crate) fn sliced_sequence_argument<'a>(callee: &Callee, args: &'a [ArgumentElement]) -> Option<&'a Operand> {
+    let Callee::Function(CallableTarget::Named(target)) = callee else {
+        return None;
+    };
+    sequence_builtin(target.builtin?)?;
+    let [argument] = args else { return None };
+    let value = argument.as_one()?;
+    let Operand::Place(read) = value else { return None };
+    matches!(read.place.projection.last(), Some(PlaceElem::Slice { .. })).then_some(value)
 }
 
 /// Retain the checked enumeration's source and its result slot without selecting executable values.

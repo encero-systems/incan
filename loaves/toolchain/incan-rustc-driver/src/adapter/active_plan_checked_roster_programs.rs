@@ -108,6 +108,15 @@ const KEYED_COMPREHENSION: &str = concat!(
     "    return 0\n",
 );
 
+/// Sorted copies of two list ranges compare by element, with the list displayed in the failure message.
+const SORTED_RANGES: &str = concat!(
+    "def main() -> int:\n",
+    "    listed = [5, 4, 3, 2, 1, 6, 7, 8]\n",
+    "    assert sorted(listed[3:6])[0] <= sorted(listed[0:3])[2], f\"keys listed per edit: {listed}\"\n",
+    "    assert sorted(listed[3:6]) == [1, 2, 6]\n",
+    "    return 0\n",
+);
+
 /// A tuple key reaches its probe, insert and read helpers through the declared roster.
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
@@ -142,4 +151,10 @@ fn checked_list_literals_copy_their_list_fields() -> Result<(), Box<dyn std::err
 #[test]
 fn checked_comprehensions_read_dictionaries_by_text_key() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(KEYED_COMPREHENSION, "keyed-comprehension")
+}
+
+/// Sorted list ranges compare by element.
+#[test]
+fn checked_sorted_ranges_compare_by_element() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(SORTED_RANGES, "sorted-ranges")
 }
