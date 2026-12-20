@@ -618,7 +618,7 @@ pub(crate) fn declare_dictionary_read(
     let Ok([key_type, value]) = <[PlanType; 2]>::try_from(collection_arguments(&storage)) else {
         return Ok(());
     };
-    if matches!(key_type, PlanType::Unit | PlanType::Tuple(_)) {
+    if key_type == PlanType::Unit {
         return Ok(());
     }
     externals.extend(declare_text_input(frame, key, &key_type, intrinsics, span)?);

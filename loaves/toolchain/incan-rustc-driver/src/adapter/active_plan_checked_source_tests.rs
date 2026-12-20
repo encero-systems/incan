@@ -52,6 +52,9 @@ mod session_tests;
 #[path = "active_plan_checked_program_tests.rs"]
 mod program_tests;
 
+#[path = "active_plan_checked_roster_programs.rs"]
+mod roster_programs;
+
 #[path = "active_plan_checked_role_tests.rs"]
 mod role_tests;
 

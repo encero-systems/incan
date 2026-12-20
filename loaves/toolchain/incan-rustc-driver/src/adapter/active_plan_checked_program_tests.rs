@@ -490,7 +490,7 @@ fn verify_typed_sequences() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Run a focused probe through two independent checked native program sessions.
-fn verify_checked_program(source: &str, revision: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn verify_checked_program(source: &str, revision: &str) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path();
     issue_fixture(path, source)?;
