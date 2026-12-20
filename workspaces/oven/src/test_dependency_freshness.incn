@@ -1006,7 +1006,8 @@ def verify_completed_library_abi(scratch: Path) -> Result[None, str]:
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\nset -eu\n"
     script += "[ \"$1\" = --resident ] && exit 1\n" + f"printf x >> '{attempts.0}'\n"
     script += "directory=${4%/*}\nmkdir -p \"$directory\"\n"
-    script += "for name in libapp.rlib app.incnlib app.incnbody app.native.json app.incngraph app.rustabi; do\n"
+    script += "for name in libapp.rlib app.incnlib app.incnbody app.native.json app.incngraph app.incnrecords "
+    script += "app.rustabi; do\n"
     script += "printf published > \"$directory/$name\"\ndone\n"
     script += f"cp '{header.0}' \"$directory/app.incnlib\"\n"
     write(driver, script)?
