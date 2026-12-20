@@ -63,9 +63,10 @@ pub(crate) fn checked_collection_method(body: &Body, statement: &Statement) -> O
     let Operand::Place(read) = receiver.as_one()? else {
         return None;
     };
+    // A membership helper whose haystack the collection builtin reads, including through a loan, is that builtin.
     if method == CheckedCollectionMethod::List(ListMethodId::Contains)
         && matches!(callee, Callee::Helper(_))
-        && checked_collection_fields_in(&read.place.projection).is_some()
+        && crate::frame_collection_uses::checked_collection_loan_fields(body, &read.place).is_some()
     {
         return None;
     }

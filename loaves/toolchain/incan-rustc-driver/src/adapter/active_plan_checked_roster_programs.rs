@@ -212,6 +212,23 @@ const GENERIC_ENTRY_COMPARISON: &str = concat!(
     "    return 0\n",
 );
 
+/// A membership test against a list a local borrows from a dictionary is one collection operation.
+const LOANED_MEMBERSHIP: &str = concat!(
+    "def kept(table: Dict[str, list[str]], digit: str, text: str) -> int:\n",
+    "    marks = table[digit]\n",
+    "    mut count = 0\n",
+    "    for row in text.split(\",\"):\n",
+    "        if row[:2] not in marks:\n",
+    "            continue\n",
+    "        count += 1\n",
+    "    return count\n\n",
+    "def main() -> int:\n",
+    "    mut table: Dict[str, list[str]] = {}\n",
+    "    table[\"a\"] = [\"ab\", \"cd\"]\n",
+    "    assert kept(table, \"a\", \"abx,zz,cdy\") == 2\n",
+    "    return 0\n",
+);
+
 /// A tuple key reaches its probe, insert and read helpers through the declared roster.
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
@@ -288,4 +305,10 @@ fn checked_generic_elements_compare_with_their_key() -> Result<(), Box<dyn std::
 #[test]
 fn checked_generic_entries_compare_with_their_key() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(GENERIC_ENTRY_COMPARISON, "generic-entry-comparison")
+}
+
+/// A borrowed list's membership test declares one operation at its site.
+#[test]
+fn checked_loaned_membership_is_one_operation() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(LOANED_MEMBERSHIP, "loaned-membership")
 }
