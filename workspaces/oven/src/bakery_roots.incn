@@ -10,6 +10,7 @@ from bakery_selection_roots import (
     missing_project_views, native_selection_roots, retire_missing_projects, stale_standalone_selectors,
 )
 from bakery_views import layout_identity
+from compiler_evaluation_history import settle_evaluation_history
 from editor_view_owners import retire_unowned_editors
 from engine_proof_lifetime import settle_legacy_proofs
 from files import make_directory, read
@@ -138,13 +139,17 @@ def remove_expired_records(
     mut order: PublicationOrder, current: Snapshot, expired: dict[str, bool], stale: list[str],
 ) -> Result[None, str]:
     """
-    Tombstone records and their name bindings, and the native source admissions no project selection reaches, in the
-    publication that selected the expiry candidates.
+    Tombstone records and their name bindings, the native source admissions no project selection reaches, and the
+    compiler evaluation history no view needs any more, in the publication that selected the expiry candidates.
     """
     mut transaction = begin(current)
     settle_legacy_proofs(current, transaction)?
+    histories = settle_evaluation_history(current, transaction)?
     admissions = retire_unreached_admissions(current)?
-    if len(expired) == 0 and len(stale) == 0 and len(transaction.writes) == 0 and admissions is None:
+    if (
+        len(expired) == 0 and len(stale) == 0 and len(transaction.writes) == 0 and admissions is None
+        and len(histories) == 0
+    ):
         order.release()
         return Ok(None)
     for key in stale:
@@ -154,6 +159,7 @@ def remove_expired_records(
     if len(expired) > 0:
         remove_expired_names(current, transaction, expired)?
     mut transactions = [transaction]
+    transactions.extend(histories)
     if let Some(retiring) = admissions:
         transactions.append(retiring)
     published = order.commit(transactions).map_err(store_failure)?

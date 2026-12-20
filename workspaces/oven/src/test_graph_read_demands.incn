@@ -13,6 +13,7 @@ from pub::internal_models.records import (
     PreparationEvidence, ReadScope, RecordKey, RecordRead, RecordReads, RecordRequest, RecordSelection,
     StoreRecordSource, encode_record_key,
 )
+from compiler_evaluation_history import RETAINED_PREFIX, retained_evaluation
 from compiler_plan_reads import PlanReads
 from benchmark_graph_frames import required_graph_frames
 from graph_read_demands import GraphDemand, begin_graph_demands, finish_graph_demands, note_graph_demand
@@ -74,6 +75,31 @@ pub def test_graph_oracle_selects_a_past_revision_without_read_counters() -> Res
             assert len(frames.lengths) == 1
             assert frames.lengths[wanted] == 15
     typed_receipt_controls(store, later)?
+    return Ok(None)
+
+
+pub def test_graph_oracle_budgets_a_retained_evaluation_row_only_where_it_exists() -> Result[None, str]:
+    """An exact-key miss's retained-row lookup is a demand the oracle selects: one frame when the row exists."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    present = RETAINED_PREFIX + "present"
+    selected = store_result(commit(put(begin(store_result(snapshot(store))?), present, b"row")))?
+
+    begin_graph_demands(true)
+    note_graph_demand("capture-mode", selected, "".join(list.repeat("a", 64)))
+    assert retained_evaluation(selected, "missing")? is None, "a missing retained row selected a generation"
+    note_graph_demand("retained-evaluation", selected, present)
+    demands = finish_graph_demands()
+    assert [demand.role for demand in demands] == ["capture-mode", "retained-evaluation", "retained-evaluation"]
+    report = JsonValue.object({"graph_demands": JsonValue.array([item.to_json() for item in demands])})
+    frames = required_graph_frames(report, store)?
+    assert len(frames.unknown) == 0, f"unresolved retained rows: {frames.unknown}"
+    match find(selected.root, selected.index, present).map_err((error) => error.detail)?:
+        Some(location) =>
+            identity = hexlify(location.digest) + "\t" + present
+            assert frames.lengths.get(identity) == Some(8 + len(present.encode("utf-8")) + 3), "wrong retained width"
+        None => return Err("fixture's retained row is absent")
+    assert len(frames.lengths) == 1, "a missing retained row was budgeted a frame"
     return Ok(None)
 
 

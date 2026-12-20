@@ -58,6 +58,7 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
         if role not in [
             "capture-mode", "program-handle", "standalone-selector", "baked-unit", "bakery-name", "output-slot",
             "reverse-edge", "evaluation", "evaluation-digest", "evaluation-frame", "evaluation-value", "receipt-frame",
+            "retained-evaluation",
             "witness", "retired-outgoing-edge", "bakery-staging-estimate", "cutoff-trust", "namespace-order",
             "source-documentation", "source-feature", "source-header", "source-tree", "source-positions",
             "source-capture", "carried-source-positions", "source-census", "source-member", "source-projection",
