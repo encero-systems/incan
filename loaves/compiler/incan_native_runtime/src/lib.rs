@@ -149,8 +149,8 @@ pub use text_codecs::{
     text_codec_errors_valid, validate_encoder_label,
 };
 pub use tuple_iterators::{
-    ZipLists, clone_zip, enumerate_bytes, enumerate_list, enumerate_text, poll_zip, text_items, zip_lists,
-    zip_lists_generator,
+    ZipLists, clone_zip, enumerate_bytes, enumerate_list, enumerate_text, poll_zip, text_scalar_at, text_scalar_width,
+    zip_lists, zip_lists_generator,
 };
 pub use validation_errors::{format_validation_error, make_coded_validation_error, make_validation_error};
 

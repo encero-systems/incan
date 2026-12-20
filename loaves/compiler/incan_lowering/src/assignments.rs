@@ -31,9 +31,7 @@ use crate::frozen_plan::frozen_bytes_literal;
 use crate::function_items::{FunctionItem, function_item_callee, source_function_item};
 use crate::generators::generator_reference;
 use crate::hashed_collections::{collection_assignment, dictionary_entry_assignment, dictionary_index_assignment};
-use crate::list_iteration::{
-    inherit_borrowed_item, initialize_text_iterator, iterator_assignment, list_root_place, operand_list_place,
-};
+use crate::list_iteration::{inherit_borrowed_item, iterator_assignment, list_root_place, operand_list_place};
 use crate::list_methods::{indexed_assignment, indexed_assignment_at, set_list_element};
 use crate::list_values::{frozen_list_assignment, list_assignment, list_base_place, list_borrow};
 use crate::lists::{is_exclusive_borrow, is_list, is_owned_list};
@@ -416,7 +414,7 @@ fn assign_stored_value(
         return list_assignment(builder, target, value, span);
     }
     if matches!(ty, PlanType::String | PlanType::StringRef) && builder.iteration_locals.contains(&target.local) {
-        return initialize_text_iterator(builder, target, value, span);
+        return crate::text_cursor::initialize_text_iterator(builder, target, value, span);
     }
     if ty == PlanType::String {
         return lower_string_assignment(builder, target, value, span);

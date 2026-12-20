@@ -271,6 +271,7 @@ mod string_conversion_contracts;
 mod string_input;
 mod strings;
 mod symbols;
+mod text_cursor;
 mod text_ownership;
 mod text_plan;
 mod text_positions;

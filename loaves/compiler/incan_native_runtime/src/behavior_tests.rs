@@ -46,12 +46,13 @@ use crate::{
     skip_generator, skip_while_int_generator, slice_list, slice_list_view, slice_text, slice_text_bounds, sorted_float,
     sorted_list, split_default_text, split_text, split_whitespace_text, starts_text, str_callable_step_generator,
     strip_text, sum_bool, sum_int, sum_int_generator, swap_list, take_generator, take_while_int_generator,
-    text_codec_encoding_valid, text_codec_errors_valid, text_items, truth_bool, truth_float, truth_int, truth_list,
-    truth_text, unequal_decimal, unequal_dict, unequal_list, unequal_model, unequal_set, unequal_text, unexpected_some,
-    unwrap_err, unwrap_none, upper_text, validate_encoder_label, validate_newtype_constraint, validate_range,
-    values_dict, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8, write_file_text,
-    write_static_bool_in_unit, write_static_float_in_unit, write_static_int_in_unit, write_static_int_set_in_unit,
-    write_static_text_in_unit, write_static_text_int_dict_in_unit, zip_generators, zip_lists, zip_lists_generator,
+    text_codec_encoding_valid, text_codec_errors_valid, text_scalar_at, text_scalar_width, truth_bool, truth_float,
+    truth_int, truth_list, truth_text, unequal_decimal, unequal_dict, unequal_list, unequal_model, unequal_set,
+    unequal_text, unexpected_some, unwrap_err, unwrap_none, upper_text, validate_encoder_label,
+    validate_newtype_constraint, validate_range, values_dict, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8,
+    wrapping_sub_u8, write_file_text, write_static_bool_in_unit, write_static_float_in_unit, write_static_int_in_unit,
+    write_static_int_set_in_unit, write_static_text_in_unit, write_static_text_int_dict_in_unit, zip_generators,
+    zip_lists, zip_lists_generator,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -364,8 +365,8 @@ mod texts {
         greater_text, invalid_decoder_options, invalid_utf8_error, join_text, length_frozen_bytes, length_text,
         less_equal_text, less_text, lower_text, not_contains_text, panic_message, replace_text, slice_text,
         slice_text_bounds, split_default_text, split_text, split_whitespace_text, starts_text, strip_text, text,
-        text_codec_encoding_valid, text_codec_errors_valid, text_items, unequal_text, upper_text,
-        validate_encoder_label,
+        text_codec_encoding_valid, text_codec_errors_valid, text_scalar_at, text_scalar_width, unequal_text,
+        upper_text, validate_encoder_label,
     };
 
     /// Strip, case changes, length, slicing (bounds, negative starts and steps), replace and concatenation work on
@@ -416,8 +417,14 @@ mod texts {
     /// Text iterates and enumerates by Unicode scalar, bytes enumerate as integers, and lists enumerate from index 0.
     #[test]
     fn text_iteration_yields_scalars() {
-        assert_eq!(text_items(&text("hé!")), vec!["h", "é", "!"]);
-        assert_eq!(text_items(&String::new()), Vec::<String>::new());
+        assert_eq!(
+            [0, 1, 3].map(|offset| text_scalar_at(&text("hé!"), offset)),
+            [text("h"), text("é"), text("!")]
+        );
+        assert_eq!(
+            [0, 1, 3, 4].map(|offset| text_scalar_width(&text("hé!"), offset)),
+            [1, 2, 1, 0]
+        );
         assert_eq!(enumerate_text(&text("hé")), vec![(0, text("h")), (1, text("é"))]);
         assert_eq!(enumerate_bytes(&vec![7_u8, 255]), vec![(0, 7), (1, 255)]);
         assert_eq!(

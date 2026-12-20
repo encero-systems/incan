@@ -230,7 +230,6 @@ pub(crate) fn visit_checked_statement_facades(
         }) =>
         {
             visit_text_borrow_facade(body, operand, &mut retain);
-            retain(FrameRuntimeCall::TextItems.path());
         }
         StatementKind::Assign {
             place,

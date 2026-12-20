@@ -1,4 +1,4 @@
-//! Iterate lists, text, and frozen collections.
+//! Iterate lists and frozen collections, and hand text cursors to their own poll.
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
@@ -35,7 +35,7 @@ use crate::lists::{
     require_list_shape,
 };
 use crate::models::field_step_type;
-use crate::operand_borrows::{borrow_str_operand, borrow_text_operand};
+use crate::operand_borrows::borrow_str_operand;
 use crate::owned_lists::{is_owned_list_iterator, owned_list_next};
 use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
@@ -87,34 +87,6 @@ pub fn inherit_borrowed_item(builder: &mut Builder, target: &Place, value: &Rval
             borrow_iteration_item(builder, target.local);
         }
     }
-}
-
-/// Materialize a text iterable's characters once, before its loop, as the one-character strings legacy's loop draws.
-///
-/// The checked iterator slot then holds that list and is polled through the ordinary list cursor.
-pub fn initialize_text_iterator(
-    builder: &mut Builder,
-    target: Place,
-    value: &Rvalue,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let Rvalue::Use(operand) = value else {
-        return Err("unsupported Body IR text iterator initialization".into());
-    };
-    let reference = borrow_text_operand(builder, operand, span)?;
-    let items = PlanType::List(ListLeaf::Str, 1);
-    builder.locals[table_position(target.local)].ty = items.clone();
-    let local = target.local;
-    crate::frame_runtime::FrameRuntimeCall::TextItems.emit(builder, vec![reference], target, span);
-    builder.owned.push(local);
-    let cursor = temporary(builder, PlanType::Int, span);
-    builder.emit(plan_assign(
-        cursor.clone(),
-        RvalueKind::Use(literal(Constant::Int(0), span)),
-        span,
-    ));
-    builder.iterators.push((local, cursor.local));
-    Ok(())
 }
 
 /// Read a shared collection receiver, taking an owned sequence only where the builtin requires one.
@@ -414,6 +386,10 @@ pub fn list_next(
     }
     let receiver = operand_list_place(builder, iterator, span)?;
     let ty = place_type(&builder.locals, &receiver);
+    if ty == PlanType::StringRef {
+        let target = list_root_place(builder, destination, span)?;
+        return crate::text_cursor::text_next(builder, receiver, target, span);
+    }
     if zip_shape(&ty).is_some() {
         let target = list_root_place(builder, destination, span)?;
         zip_next(builder, receiver, &target, span)?;

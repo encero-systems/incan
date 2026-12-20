@@ -1029,9 +1029,7 @@ fn declare_borrowed_cursor(
         return Ok(());
     }
     if matches!(storage, PlanType::String | PlanType::StringRef) {
-        let characters = PlanType::List(incan_mir_plan_native::ListLeaf::Str, 1);
-        externals.push(CollectionPoll::Length.declare(&characters, span)?);
-        externals.push(CollectionPoll::Item(PlanType::String).declare(&characters, span)?);
+        externals.extend(crate::text_cursor::text_cursor_declarations(span));
         return Ok(());
     }
     if let PlanType::FrozenCollection(name, elements) | PlanType::FrozenCollectionRef(name, elements) = &storage {

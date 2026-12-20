@@ -10,7 +10,6 @@ pub(crate) const CONCAT_TEXT: &str = "incan_std_primitives::strings::str_concat"
 pub(crate) const FORMAT_TEXT: &str = "incan_std_primitives::strings::fstring";
 pub(crate) const CLONE_TEXT: &str = "incan_native_runtime::clone_text";
 pub(crate) const CALLABLE_NAME: &str = "incan_native_runtime::callable_name";
-pub(crate) const TEXT_ITEMS: &str = "incan_native_runtime::text_items";
 pub(crate) const ASSERT_FAILURE: &str = "incan_native_runtime::assert_failure";
 pub(crate) const VALIDATE_RANGE: &str = "incan_native_runtime::validate_range";
 pub(crate) const VALIDATE_NEWTYPE_CONSTRAINT: &str = "incan_native_runtime::validate_newtype_constraint";
@@ -108,8 +107,10 @@ pub(crate) enum FrameRuntimeCall {
     CloneText,
     /// Resolve a checked callable address relative to its registration module.
     CallableName,
-    /// Materialize a checked text cursor's Unicode scalar items.
-    TextItems,
+    /// Measure the Unicode scalar at a checked text cursor's byte offset, 0 once the text is exhausted.
+    TextScalarWidth,
+    /// Draw the Unicode scalar at a checked text cursor's byte offset as its own string.
+    TextScalarAt,
     /// Print the checked entry effect's owned line.
     PrintLine,
     /// Combine literal fragments and already formatted argument values.
@@ -158,10 +159,15 @@ impl FrameRuntimeCall {
             ),
             Self::CloneText => (CLONE_TEXT, &[PlanType::StringRef], PlanType::String),
             Self::CallableName => (CALLABLE_NAME, &[PlanType::String, PlanType::USize], PlanType::String),
-            Self::TextItems => (
-                TEXT_ITEMS,
-                &[PlanType::StringRef],
-                PlanType::List(incan_mir_plan_native::ListLeaf::Str, 1),
+            Self::TextScalarWidth => (
+                "incan_native_runtime::text_scalar_width",
+                &[PlanType::StringRef, PlanType::Int],
+                PlanType::Int,
+            ),
+            Self::TextScalarAt => (
+                "incan_native_runtime::text_scalar_at",
+                &[PlanType::StringRef, PlanType::Int],
+                PlanType::String,
             ),
             Self::PrintLine => (PRINTLN_TEXT, &[PlanType::String], PlanType::Unit),
             Self::FormatText => (
@@ -226,7 +232,6 @@ impl FrameRuntimeCall {
             CLONE_TEXT => &[Self::CloneText],
             "incan_native_runtime::decimal_from_parts" => &[Self::DecimalFromParts],
             CALLABLE_NAME => &[Self::ConcatText, Self::CallableName],
-            TEXT_ITEMS => &[Self::TextItems],
             FORMAT_TEXT => &[Self::FormatText],
             ASSERT_FAILURE => &[Self::AssertFailure],
             VALIDATE_RANGE => &[Self::ValidateRange],
