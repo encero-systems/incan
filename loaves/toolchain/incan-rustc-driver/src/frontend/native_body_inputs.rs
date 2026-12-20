@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use incan_frontend::loaf_index::LoafIndex;
 use incan_lowering::RecordedLayouts;
+use internal_models_native::namespace_layout_records::PlanFrameWitness;
 use serde::{Deserialize, Serialize};
 
 use super::super::{checked_unit_spool::CheckedUnitSpool, namespace_lease::NamespaceLeases};
@@ -29,6 +30,8 @@ pub(super) struct NativeBodyInputReceipt {
     layouts: Vec<u8>,
     authored: BTreeMap<String, Vec<u8>>,
     namespace: Option<NamespaceLeases>,
+    /// Positioned rosters the producer already read from the leased companions, by module.
+    frames: Vec<u8>,
     published: BTreeMap<String, PublishedInput>,
     spool: Option<CheckedUnitSpool>,
     dependencies: Option<PlanDependencyReceipt>,
@@ -44,9 +47,13 @@ impl PreparedBodyInputs {
     /// Transfer the exact admitted input handles after native placement has selected a governed process.
     pub(super) fn stage(mut self, staging: &Path) -> Result<NativeBodyInputReceipt, Box<dyn std::error::Error>> {
         let mut ranges = CheckedRanges::default();
+        // Only a leased companion is selected again in the worker, so only its already read roster travels.
+        let mut frames = BTreeMap::new();
         if let Some(namespace) = &mut self.namespace {
             namespace.stage(staging, &mut ranges)?;
+            frames.extend(self.layouts.opened_plan_frames());
         }
+        let frames = postcard::to_allocvec(&frames)?;
         let mut published = BTreeMap::new();
         let dependencies = self
             .dependencies
@@ -86,6 +93,7 @@ impl PreparedBodyInputs {
             layouts: self.layouts.native_layout_witnesses()?,
             authored,
             namespace: self.namespace,
+            frames,
             published,
             spool: self.spool,
             dependencies,
@@ -109,6 +117,10 @@ impl NativeBodyInputReceipt {
         }
         if let Some(namespace) = self.namespace {
             namespace.install_prepared(staging, ranges, &mut layouts)?;
+            let frames: BTreeMap<String, Vec<PlanFrameWitness>> = postcard::from_bytes(&self.frames)?;
+            for (module, frames) in frames {
+                layouts.adopt_opened_plan_frames(&module, frames)?;
+            }
         }
         let segments = ranges.join("segments");
         for (owner, selected) in self.published {

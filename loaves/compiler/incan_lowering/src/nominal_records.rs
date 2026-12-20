@@ -216,6 +216,29 @@ impl RecordedLayouts {
         })
     }
 
+    /// Lend the positioned rosters this process already read from selected companions, by module, so a native worker
+    /// can adopt them in place of opening the same companions again.
+    pub fn opened_plan_frames(&self) -> impl Iterator<Item = (&str, &[PlanFrameWitness])> {
+        self.frames.iter().filter_map(|(module, frames)| match frames.as_ref() {
+            RecordedPlanFrames::Selected { opened, .. } => match opened.get() {
+                Some(Ok(frames)) => Some((module.as_str(), frames.as_ref())),
+                _ => None,
+            },
+            RecordedPlanFrames::Produced { .. } => None,
+        })
+    }
+
+    /// Adopt the roster the preparing process already read from this module's selected companion. The companion
+    /// stays selected for the facts a later consumer may still request.
+    pub fn adopt_opened_plan_frames(&self, module: &str, frames: Vec<PlanFrameWitness>) -> Result<(), String> {
+        let Some(RecordedPlanFrames::Selected { opened, .. }) = self.frames.get(module).map(AsRef::as_ref) else {
+            return Err(format!("adopted Plan frames of {module} have no selected companion"));
+        };
+        opened
+            .set(Ok(frames.into()))
+            .map_err(|_| format!("Plan frames of {module} were read before adoption"))
+    }
+
     /// Lend the already admitted nominal tape for a dependency executable.
     pub fn native_dependency_nominals(&self, owner: &str) -> Option<&[NominalFrameFacts]> {
         match self.dependency_frames.get(owner)?.as_ref() {

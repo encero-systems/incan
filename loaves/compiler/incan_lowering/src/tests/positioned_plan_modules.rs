@@ -604,6 +604,45 @@ fn reopen_probe_page(request: &Request) -> Result<Vec<u8>, String> {
     )
 }
 
+#[test]
+fn adopted_plan_frames_answer_without_reopening_the_selected_companion() -> Result<(), String> {
+    use std::sync::Arc;
+
+    use internal_models_native::namespace_layout_records::PlanFrameWitness;
+
+    let witness = PlanFrameWitness {
+        owner: "m::f".into(),
+        declaration: "f".into(),
+        meaning: "ab".repeat(32),
+        line: 3,
+        column: 1,
+        positions: vec![(0, 4), (1, 8)],
+    };
+    let mut layouts = crate::RecordedLayouts::default();
+    layouts.select_plan_frames("m", Arc::new(SealedRoster("2a".repeat(32))), Arc::default())?;
+    assert_eq!(
+        layouts.opened_plan_frames().count(),
+        0,
+        "an unread companion lent a roster"
+    );
+    assert!(
+        layouts
+            .adopt_opened_plan_frames("other", vec![witness.clone()])
+            .is_err(),
+        "a roster was adopted for a module with no selected companion"
+    );
+    layouts.adopt_opened_plan_frames("m", vec![witness.clone()])?;
+    // The sealed companion refuses every read, so this lookup succeeds only from the adopted roster.
+    layouts.positioned_plan_frames("m")?;
+    let lent: Vec<_> = layouts.opened_plan_frames().collect();
+    assert_eq!(lent, vec![("m", std::slice::from_ref(&witness))]);
+    assert!(
+        layouts.adopt_opened_plan_frames("m", vec![witness]).is_err(),
+        "an already read roster was replaced"
+    );
+    Ok(())
+}
+
 /// A selected namespace whose exact companion is enough to authorize whole-module replay.
 #[derive(Debug)]
 struct SealedRoster(String);
