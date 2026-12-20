@@ -97,7 +97,7 @@ pub def test_graph_oracle_budgets_a_retained_evaluation_row_only_where_it_exists
     assert len(frames.unknown) == 0, f"unresolved retained rows: {frames.unknown}"
     match find(selected.root, selected.index, present).map_err((error) => error.detail)?:
         Some(location) =>
-            identity = hexlify(location.digest) + "\t" + present
+            identity = binding_revision(present, location) + "\t" + present
             assert frames.lengths.get(identity) == Some(8 + len(present.encode("utf-8")) + 3), "wrong retained width"
         None => return Err("fixture's retained row is absent")
     assert len(frames.lengths) == 1, "a missing retained row was budgeted a frame"
