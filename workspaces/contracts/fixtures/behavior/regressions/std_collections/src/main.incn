@@ -141,7 +141,7 @@ def snapshot_controls() -> None:
     chain: ChainMap[str, list[int]] = ChainMap.from_layers([owner])
     assert chain.keys() == ["first", "second"]
     assert chain.items() == [("first", [9]), ("second", [3])]
-    queue: Deque[int] = Deque(items=[1, 2])
+    queue: Deque[int] = Deque.from_iter([1, 2])
     assert 2 in queue
     assert 3 not in queue
 

@@ -1,0 +1,100 @@
+"""Check Deque ring storage against a list model through the public collections facade."""
+
+from std.collections import Deque
+
+
+def test_deque_matches_a_list_through_wrapping_and_growth() -> None:
+    """Mix pushes and pops at both ends so the front wraps around storage and storage grows while wrapped."""
+    mut queue = Deque[int]()
+    mut mirror: list[int] = []
+    for step in range(4000):
+        match (step * 7 + step // 13) % 5:
+            0 =>
+                queue.push_back(step)
+                mirror.append(step)
+            1 =>
+                queue.appendleft(step)
+                mirror = [step] + mirror
+            2 =>
+                if len(mirror) > 0:
+                    assert queue.pop_front() == mirror[0]
+                    mirror = mirror[1:]
+            3 =>
+                if len(mirror) > 0:
+                    assert queue.pop() == mirror[len(mirror) - 1]
+                    mirror.pop()
+            _ =>
+                queue.push_front(step)
+                mirror = [step] + mirror
+        assert len(queue) == len(mirror)
+        if step % 97 == 0:
+            assert queue.to_list() == mirror
+    assert queue.to_list() == mirror
+
+
+def test_deque_reads_by_position_and_membership() -> None:
+    """Index from either end after the front has wrapped, and refuse positions outside the deque."""
+    queue = wrapped_deque()
+    assert queue.to_list() == ["a", "b", "c", "d", "e"]
+    assert queue[0] == "a"
+    assert queue[4] == "e"
+    assert queue[-1] == "e"
+    assert queue[-5] == "a"
+    assert "c" in queue
+    assert "z" not in queue
+    assert read_past_the_back() raises IndexError
+    assert read_before_the_front() raises IndexError
+
+
+def wrapped_deque() -> Deque[str]:
+    """Return a deque of five values whose front has wrapped around its storage."""
+    mut queue = Deque[str].from_iter(["c", "d"])
+    queue.push_front("b")
+    queue.push_front("a")
+    queue.push_back("e")
+    return queue
+
+
+def read_past_the_back() -> None:
+    """Read the first position after the back."""
+    _ = wrapped_deque()[5]
+
+
+def read_before_the_front() -> None:
+    """Read the first negative position before the front."""
+    _ = wrapped_deque()[-6]
+
+
+def test_deque_empties_clears_and_refills() -> None:
+    """Drain from both ends, refuse pops on an empty deque, and reuse the deque after clearing."""
+    mut queue = Deque[int].from_iter([1, 2, 3])
+    assert queue.popleft() == 1
+    assert queue.pop_back() == 3
+    assert queue.pop_front() == 2
+    assert len(queue) == 0
+    assert queue.to_list() == []
+    assert pop_front_of_empty() raises IndexError
+    assert pop_back_of_empty() raises IndexError
+    queue.append(4)
+    queue.appendleft(5)
+    queue.clear()
+    assert len(queue) == 0
+    queue.push_front(6)
+    queue.push_back(7)
+    assert queue.to_list() == [6, 7]
+    snapshot = queue.clone()
+    queue.pop()
+    assert snapshot.to_list() == [6, 7]
+
+
+def pop_front_of_empty() -> None:
+    """Pop the front of an empty deque."""
+    mut queue = Deque[int]()
+    queue.pop_front()
+
+
+def pop_back_of_empty() -> None:
+    """Pop the back of a drained deque."""
+    mut queue = Deque[int].from_iter([1])
+    queue.pop()
+    queue.pop_back()

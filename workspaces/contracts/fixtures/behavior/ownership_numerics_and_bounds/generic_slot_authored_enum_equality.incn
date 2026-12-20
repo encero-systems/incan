@@ -11,5 +11,5 @@ enum Equivalent:
         return true
 
 def main() -> None:
-    owner: Deque[Equivalent] = Deque(items=[Equivalent.First])
+    owner: Deque[Equivalent] = Deque.from_iter([Equivalent.First])
     assert Equivalent.Second in owner

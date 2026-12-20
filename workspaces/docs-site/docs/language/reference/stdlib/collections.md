@@ -144,18 +144,20 @@ Common decoding error kinds:
 
 ## Deque
 
-`Deque[T]` stores values in front-to-back order. Paired operation names in the table are aliases.
+`Deque[T]` stores values in front-to-back order. Paired operation names in the table are aliases. `n` is the number of values in the deque.
 
 | API | Returns | Description |
 | --- | --- | --- |
 | `Deque[T]()` | `Deque[T]` | Construct an empty deque. |
-| `len(deque)` | `int` | Number of elements. |
-| `deque.push_back(value)` / `deque.append(value)` | `None` | Add to the back. |
-| `deque.push_front(value)` / `deque.appendleft(value)` | `None` | Add to the front. |
-| `deque.pop_back()` / `deque.pop()` | `T` | Remove from the back. Empty queues fail through builtin list indexing behavior. |
-| `deque.pop_front()` / `deque.popleft()` | `T` | Remove from the front. Empty queues fail through builtin list indexing behavior. |
-| `deque.to_list()` | `list[T]` | Snapshot values in front-to-back order. |
-| `deque.clear()` | `None` | Remove all values. |
+| `len(deque)` | `int` | Number of elements, in O(1) time. |
+| `deque.push_back(value)` / `deque.append(value)` | `None` | Add to the back in amortized O(1) time. |
+| `deque.push_front(value)` / `deque.appendleft(value)` | `None` | Add to the front in amortized O(1) time. |
+| `deque.pop_back()` / `deque.pop()` | `T` | Remove from the back in O(1) time. Raises `IndexError` on an empty deque. |
+| `deque.pop_front()` / `deque.popleft()` | `T` | Remove from the front in O(1) time. Raises `IndexError` on an empty deque. |
+| `deque.to_list()` | `list[T]` | Snapshot values in front-to-back order in O(n) time. |
+| `deque.clear()` | `None` | Remove all values and release their storage. |
+
+`deque[index]` reads one position in O(1) time; a negative index counts back from the back. `value in deque` compares values front to back in O(n) time, and iteration copies a front-to-back snapshot in O(n) time. A push that finds every slot in use doubles the storage, so pushes cost amortized O(1) each at either end.
 
 ## Counter
 

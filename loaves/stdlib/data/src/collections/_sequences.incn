@@ -1,6 +1,8 @@
 """Double-ended and priority queues for `std.collections`."""
 
-from loaf.collections._values import _contains_value
+from rust::incan_std_primitives::collections import list_get_mut
+from rust::incan_std_primitives::errors import raise_index_error, raise_list_pop_empty
+from rust::std::mem import take
 
 
 pub enum PriorityOrder:
@@ -19,8 +21,10 @@ pub model Deque[T with (Clone, Eq)]:
     """
     Double-ended queue value.
 
-    Values are stored in front-to-back order. The deque exposes both `append()` / `appendleft()` and
-    `push_back()` / `push_front()` spellings so callers can use the convention that fits their codebase.
+    Values are kept in front-to-back order in ring storage, so pushing or popping at either end moves one value. When
+    every slot is in use, the next push doubles the storage, which keeps both ends amortized O(1). The deque exposes
+    both `append()` / `appendleft()` and `push_back()` / `push_front()` spellings so callers can use the convention that
+    fits their codebase.
 
     Example:
 
@@ -33,7 +37,11 @@ pub model Deque[T with (Clone, Eq)]:
     ```
     """
 
-    pub items: list[T] = []
+    # Ring storage: the value at position `i` from the front sits in `slots[(head + i) % len(slots)]`. Free slots
+    # hold None.
+    slots: list[Option[T]] = []
+    head: int = 0
+    size: int = 0
 
     @staticmethod
     def __incan_new() -> Self:
@@ -41,9 +49,9 @@ pub model Deque[T with (Clone, Eq)]:
         Create an empty deque.
 
         Returns:
-            A deque with no values.
+            A deque with no values and no storage.
         """
-        return Deque(items=[])
+        return Deque(slots=[], head=0, size=0)
 
     @staticmethod
     pub def from_iter(items: list[T]) -> Self:
@@ -54,12 +62,10 @@ pub model Deque[T with (Clone, Eq)]:
             items: Values to copy into the deque from front to back.
 
         Returns:
-            A deque containing the values in their original order.
+            A deque containing the values in their original order, with every slot in use.
         """
-        mut out = Deque(items=[])
-        for item in items:
-            out.push_back(item)
-        return out
+        size = len(items)
+        return Deque(slots=[Some(item) for item in items], head=0, size=size)
 
     def __len__(self) -> int:
         """
@@ -68,7 +74,7 @@ pub model Deque[T with (Clone, Eq)]:
         Returns:
             The current length.
         """
-        return len(self.items)
+        return self.size
 
     def __iter__(self) -> list[T]:
         """
@@ -77,19 +83,23 @@ pub model Deque[T with (Clone, Eq)]:
         Returns:
             A list snapshot in deque order.
         """
-        return self.items
+        return self.to_list()
 
     def __getitem__(self, index: int) -> T:
         """
         Return the value at an index.
 
         Args:
-            index: Zero-based position from the front of the deque.
+            index: Zero-based position from the front of the deque. A negative index counts back from the back.
 
         Returns:
             The value at `index`.
         """
-        return self.items[index]
+        if index < -self.size or index >= self.size:
+            return raise_index_error(f"deque index {index} out of range for length {self.size}")
+        if index < 0:
+            return self.value_at(index + self.size)
+        return self.value_at(index)
 
     def __contains__(self, value: T) -> bool:
         """
@@ -101,7 +111,10 @@ pub model Deque[T with (Clone, Eq)]:
         Returns:
             `true` when an equal value is present.
         """
-        return _contains_value(self.items, value)
+        for position in range(self.size):
+            if self.value_at(position) == value:
+                return true
+        return false
 
     pub def push_back(mut self, value: T) -> None:
         """
@@ -110,7 +123,10 @@ pub model Deque[T with (Clone, Eq)]:
         Args:
             value: Value to add after the current back element.
         """
-        self.items.append(value)
+        if self.size == len(self.slots):
+            self.grow()
+        self.slots[self.slot_of(self.size)] = Some(value)
+        self.size += 1
 
     pub def append(mut self, value: T) -> None:
         """
@@ -128,11 +144,11 @@ pub model Deque[T with (Clone, Eq)]:
         Args:
             value: Value to add before the current front element.
         """
-        self.items.append(value)
-        mut index = len(self.items) - 1
-        while index > 0:
-            self.items.swap(index, index - 1)
-            index -= 1
+        if self.size == len(self.slots):
+            self.grow()
+        self.head = self.slot_of(len(self.slots) - 1)
+        self.slots[self.head] = Some(value)
+        self.size += 1
 
     pub def appendleft(mut self, value: T) -> None:
         """
@@ -150,7 +166,10 @@ pub model Deque[T with (Clone, Eq)]:
         Returns:
             The value that was at the back of the deque.
         """
-        return self.items.pop()
+        if self.size == 0:
+            return raise_list_pop_empty()
+        self.size -= 1
+        return self.take_value(self.slot_of(self.size))
 
     pub def pop(mut self) -> T:
         """
@@ -168,8 +187,11 @@ pub model Deque[T with (Clone, Eq)]:
         Returns:
             The value that was at the front of the deque.
         """
-        value = self.items[0].clone()
-        self.items.remove(0)
+        if self.size == 0:
+            return raise_list_pop_empty()
+        value = self.take_value(self.head)
+        self.head = self.slot_of(1)
+        self.size -= 1
         return value
 
     pub def popleft(mut self) -> T:
@@ -183,12 +205,13 @@ pub model Deque[T with (Clone, Eq)]:
 
     pub def clear(mut self) -> None:
         """
-        Remove every value from the deque.
+        Remove every value from the deque and release its storage.
 
         The deque remains usable after clearing.
         """
-        while len(self.items) > 0:
-            self.items.pop()
+        self.slots = []
+        self.head = 0
+        self.size = 0
 
     pub def to_list(self) -> list[T]:
         """
@@ -197,7 +220,37 @@ pub model Deque[T with (Clone, Eq)]:
         Returns:
             A list snapshot in front-to-back order.
         """
-        return self.items
+        return [self.value_at(position) for position in range(self.size)]
+
+    def slot_of(self, position: int) -> int:
+        """Return the storage slot of a logical position, counting from the front and wrapping past the last slot."""
+        return (self.head + position) % len(self.slots)
+
+    def value_at(self, position: int) -> T:
+        """Return a copy of the value at a logical position that the caller has checked is in use."""
+        return self.slots[self.slot_of(position)].unwrap()
+
+    def take_value(mut self, slot: int) -> T:
+        """Move the value out of a slot in use, leaving the slot free."""
+        # Reading `self.slots[slot]` would copy the value; borrowing the slot lets `take` move it out instead.
+        held: BorrowedMut[Option[T]] = list_get_mut(self.slots, slot)
+        return take(held).unwrap()
+
+    def grow(mut self) -> None:
+        """
+        Double the storage once every slot is in use.
+
+        1. Add as many free slots as there are slots in use, and at least four.
+        2. Swap each value stored before `head` into the free slot at the same distance past the old end, so the values
+           run in order from `head` without wrapping.
+        """
+        capacity = len(self.slots)
+        # 1. Doubling keeps the total cost of growth linear in the number of pushes.
+        for _ in range(max([capacity, 4])):
+            self.slots.append(None)
+        # 2. Slots before `head` hold the back of the deque; a swap moves each value once and leaves its old slot free.
+        for slot in range(self.head):
+            self.slots.swap(slot, capacity + slot)
 
 
 @derive(Clone)
