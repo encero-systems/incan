@@ -1,5 +1,6 @@
 """Check DefaultDict, OrderedDict and OrderedSet through the public collections facade."""
 
+from rust::std::vec import Vec
 from std.collections import DefaultDict, OrderedDict, OrderedSet
 
 
@@ -29,6 +30,23 @@ def remove_absent() -> None:
     """Remove a key the dict does not hold."""
     mut table: OrderedDict[str, int] = OrderedDict.from_items([("a", 1)])
     table.remove("b")
+
+
+def test_ordered_dict_hands_back_the_value_it_stored() -> None:
+    """Storing a value and removing its key move the value in and out, so the removed list keeps its spare room."""
+    mut stored = [1, 2]
+    stored.reserve(64)
+    mut table: OrderedDict[int, list[int]] = OrderedDict()
+    table.set(1, [0])
+    table.set(2, stored)
+    table.set(3, [3])
+    removed = table.remove(2)
+    assert removed == [1, 2]
+    # A copy of a list has no room to spare. The view reads the removed list itself; a read-only list parameter would
+    # lend a slice, and viewing that as a vector copies it.
+    native: Borrowed[Vec[int]] = removed
+    assert int(native.capacity()) - len(removed) >= 64
+    assert table.keys() == [1, 3]
 
 
 def test_default_dict_materializes_each_missing_key_once() -> None:

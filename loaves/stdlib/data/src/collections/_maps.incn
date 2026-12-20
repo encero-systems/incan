@@ -8,7 +8,7 @@ with the same binary search as `SortedSet`.
 
 from rust::incan_std_primitives::errors import raise_key_error, raise_value_error
 from rust::incan_std_primitives::collections import list_get
-from loaf.collections._values import _holds_at, _insert_at, _lower_bound, _stable_order
+from loaf.collections._values import _holds_at, _insert_at, _lower_bound, _remove_at, _stable_order
 
 
 @derive(Clone)
@@ -653,9 +653,9 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return raise_key_error("OrderedDict key is not present")
-        value = self.entries[index].value.clone()
-        self.entries.remove(index)
-        return value
+        # The removed entry is this frame's own, so its value moves out of it.
+        removed = _remove_at(self.entries, index)
+        return removed.value
 
     pub def keys(self) -> list[K]:
         """
