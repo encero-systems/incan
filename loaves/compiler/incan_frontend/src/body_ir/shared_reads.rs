@@ -21,6 +21,7 @@ mod derived_reads;
 mod ended_loans;
 mod loop_reads;
 pub(super) mod match_reads;
+mod owned_inputs;
 mod place_reads;
 mod published_reads;
 mod read_rules;
@@ -29,6 +30,7 @@ mod string_parameter_reads;
 
 use derived_reads::{derived_temporaries_are_read_only, retain_shared_temporaries, temporary_is_read_only};
 use match_reads::pattern_is_read_only;
+pub(super) use owned_inputs::plain_collection_input;
 use place_reads::{argument_uses, borrowed, place_uses, projection_uses, scalar_projection, uses};
 use read_rules::{readonly, shared_statement};
 use string_parameter_reads::retain_shared_call_temporaries;
@@ -278,13 +280,14 @@ pub(super) fn retain_modules_with_namespaces(
     // Fresh inference uses the never-consumed rule. While compatible published callables can retain the base ABI,
     // a published callable also keeps each shared input the base's read-only rule lends under its own hypothesis.
     let walker = stored_walker::borrowed_parameters(modules, context, selected, restored);
-    let base = candidate_parameters(modules, selected, restored, InputRule::Base);
+    let fixed = modules.iter().map(FixedFrames::collect).collect::<Vec<_>>();
+    let base = candidate_parameters(modules, &fixed, selected, restored, InputRule::Base);
     let mut published = published_reads::read_only_parameters(modules, &signatures, &field_types, base)
         .into_iter()
         .filter(|&(module_index, body_index, _)| published_body(modules, module_index, body_index))
         .collect::<HashSet<_>>();
     published.extend(walker);
-    let mut candidates = candidate_parameters(modules, selected, restored, InputRule::NeverConsumed);
+    let mut candidates = candidate_parameters(modules, &fixed, selected, restored, InputRule::NeverConsumed);
     candidates.extend(published.iter().copied());
     consumed_reads::refuse_consumed_parameters(modules, &signatures, &field_types, &published, &mut candidates);
 
@@ -296,6 +299,15 @@ pub(super) fn retain_modules_with_namespaces(
             retain_shared_parameter(body, *parameter_index, &signatures, &field_types, &candidates);
         }
     }
+    owned_inputs::retain_owned_inputs(
+        modules,
+        &fixed,
+        &signatures,
+        &field_types,
+        selected,
+        restored,
+        &candidates,
+    );
     for (index, module) in modules.iter_mut().enumerate() {
         if restored.get(index) == Some(&true) {
             continue;
@@ -363,54 +375,26 @@ fn retain_shared_parameter(
 /// selects every eligible callable's inputs for the read-only fixed point (`published_reads`); the never-consumed rule
 /// selects them too, published or not, since an explicit ownership contract is the only override. Such a frame receives
 /// shared storage because the binding is immutable; a move, store, return or owned call inside it materializes the
-/// independent value at that operation, unless the body consumes the input on any path (`consumed_reads`). Open trait
-/// slots and their checked implementations keep the trait's authored ABI because an implementation body cannot refine
-/// that contract independently. An authored standard comparison is the exception: native comparison bridges forward to
-/// its settled operand, so its body decides whether that operand is lent. A method targeted by a partial also keeps its
-/// authored ABI because the retained partial frame has already copied that parameter surface.
+/// independent value at that operation, unless the body consumes the input on any path (`consumed_reads`). Generic
+/// frames and frames whose passing is fixed elsewhere ([`FixedFrames`]) keep their authored ABI.
 fn candidate_parameters(
     modules: &[bir::BodyIrModule],
+    fixed: &[FixedFrames],
     selected: &HashSet<CanonicalSymbolId>,
     restored: &[bool],
     rule: InputRule,
 ) -> HashSet<Candidate> {
     let mut candidates = HashSet::new();
     let copy_nominals = copy_nominal_identities(modules);
-    for (module_index, module) in modules.iter().enumerate() {
+    for (module_index, (module, fixed)) in modules.iter().zip(fixed).enumerate() {
         if restored.get(module_index) == Some(&true) {
             continue;
         }
-        let trait_implementations = module
-            .trait_implementations
-            .iter()
-            .filter(|implementation| !super::source_comparison::authored_comparison(implementation))
-            .map(|implementation| implementation.implementation.clone())
-            .collect::<HashSet<_>>();
-        let comparisons = module
-            .trait_implementations
-            .iter()
-            .filter(|implementation| super::source_comparison::authored_comparison(implementation))
-            .map(|implementation| &implementation.implementation)
-            .collect::<HashSet<_>>();
-        let method_partial_targets = module
-            .nominal_declarations
-            .iter()
-            .flat_map(|declaration| &declaration.method_partial_defaults)
-            .map(|partial| partial.target.clone())
-            .collect::<HashSet<_>>();
         for (body_index, body) in module.bodies.iter().enumerate() {
-            if super::body_is_selected(body, selected) {
-                continue;
-            }
-            let eligible = body.type_parameters.is_empty()
-                && !body.is_async
-                && !body.is_generator()
-                && body.native_attributes.is_empty()
-                && body.canonical.as_ref().is_none_or(|identity| {
-                    !trait_implementations.contains(identity) && !method_partial_targets.contains(identity)
-                })
-                && !has_open_trait_receiver(body);
-            if !eligible {
+            if super::body_is_selected(body, selected)
+                || !body.type_parameters.is_empty()
+                || !fixed.chooses_inputs(body)
+            {
                 continue;
             }
             for (parameter_index, parameter) in body.params.iter().enumerate() {
@@ -418,7 +402,7 @@ fn candidate_parameters(
                     && body
                         .canonical
                         .as_ref()
-                        .is_some_and(|identity| comparisons.contains(identity));
+                        .is_some_and(|identity| fixed.comparisons.contains(identity));
                 if parameter_is_candidate(body, parameter, rule, &copy_nominals, comparison_operand) {
                     candidates.insert((module_index, body_index, parameter_index));
                 }
@@ -426,6 +410,75 @@ fn candidate_parameters(
         }
     }
     candidates
+}
+
+/// The frames of one module whose input passing is fixed outside their own bodies: checked trait implementations
+/// other than authored standard comparisons, whose second operand may still be lent because native comparison
+/// bridges forward to its settled operand, the methods a partial targets, whose retained partial frame has already
+/// copied that parameter surface, and decorated declarations.
+struct FixedFrames {
+    trait_implementations: HashSet<CanonicalSymbolId>,
+    comparisons: HashSet<CanonicalSymbolId>,
+    partial_targets: HashSet<CanonicalSymbolId>,
+    decorated: HashSet<CanonicalSymbolId>,
+}
+
+impl FixedFrames {
+    /// Index one module's trait implementations and method partial targets once per settlement.
+    fn collect(module: &bir::BodyIrModule) -> Self {
+        let mut trait_implementations = HashSet::new();
+        let mut comparisons = HashSet::new();
+        for implementation in &module.trait_implementations {
+            if super::source_comparison::authored_comparison(implementation) {
+                comparisons.insert(implementation.implementation.clone());
+            } else {
+                trait_implementations.insert(implementation.implementation.clone());
+            }
+        }
+        let partial_targets = module
+            .nominal_declarations
+            .iter()
+            .flat_map(|declaration| &declaration.method_partial_defaults)
+            .map(|partial| partial.target.clone())
+            .collect();
+        let decorated = module
+            .decorated_bindings
+            .iter()
+            .filter_map(|binding| binding.original_body.canonical.clone())
+            .collect();
+        Self {
+            trait_implementations,
+            comparisons,
+            partial_targets,
+            decorated,
+        }
+    }
+
+    /// Whether a frame chooses its own input passing: a synchronous, non-generator body without native attributes that
+    /// is neither a trait slot, a partial target nor a trait default over the open receiver. Open trait slots and
+    /// their checked implementations keep the trait's authored ABI because an implementation body cannot refine that
+    /// contract independently.
+    fn chooses_inputs(&self, body: &bir::Body) -> bool {
+        !body.is_async
+            && !body.is_generator()
+            && body.native_attributes.is_empty()
+            && body.canonical.as_ref().is_none_or(|identity| {
+                !self.trait_implementations.contains(identity) && !self.partial_targets.contains(identity)
+            })
+            && !has_open_trait_receiver(body)
+    }
+
+    /// Whether a frame may take a consumed collection input owned: it chooses its own passing, and its signature is no
+    /// trait default's or authored standard comparison's, whose operands keep the trait's slot, nor a decorated
+    /// declaration's, which matches the decorated value's stored signature.
+    fn owns_inputs(&self, body: &bir::Body) -> bool {
+        self.chooses_inputs(body)
+            && body.trait_default_instantiation.is_none()
+            && body
+                .canonical
+                .as_ref()
+                .is_none_or(|identity| !self.comparisons.contains(identity) && !self.decorated.contains(identity))
+    }
 }
 
 /// The models, classes, newtypes and enums these modules declare whose checked derives include `Copy`.

@@ -552,9 +552,9 @@ fn borrowed_text_concatenates_into_owned_text() -> Result<(), Box<dyn std::error
 
 /// A read-only list parameter, inferred or `Borrowed`, is lent as a slice of its caller's list. Length, indexing, a
 /// field of an element, iteration and comprehension, membership, `count` and `index`, equality, `join`, and lending the
-/// slice on to another slice input read it in place; returning, storing or cloning it copies its elements. A caller
-/// lends an owned list, a list field and a stored list element through their slice views. A `mut` list and a byte
-/// string keep their vector reference.
+/// slice on to another slice input read it in place; cloning it copies its elements. A list the body returns or stores
+/// is taken owned instead (`stored_collection_inputs`). A caller lends an owned list, a list field and a stored list
+/// element through their slice views. A `mut` list and a byte string keep their vector reference.
 #[test]
 fn read_only_list_inputs_lend_slices() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
@@ -632,10 +632,15 @@ def measure(data: bytes) -> int:
         );
     }
     assert!(!function(&plans, "forward")?.contains("AsRef"));
-    for name in ["keep", "copied", "packed"] {
+    let copied = function(&plans, "copied")?;
+    assert!(
+        copied.contains("Local(ty=SliceRef([Int])") && copied.contains("[]::to_vec"),
+        "{copied}"
+    );
+    for name in ["keep", "packed"] {
         let plan = function(&plans, name)?;
         assert!(
-            plan.contains("Local(ty=SliceRef([Int])") && plan.contains("[]::to_vec"),
+            !plan.contains("SliceRef") && !plan.contains("[]::to_vec") && !plan.contains("clone_list"),
             "{name}: {plan}"
         );
     }

@@ -1,5 +1,7 @@
 //! Shared read rules for checked statements. Fresh settlement can retain their call-dependent conditions.
 
+use incan_lang::lang::types::collections::CollectionTypeId;
+
 use super::call_proofs::{Checks, Conjunction, Proof};
 use super::match_reads::{match_bindings_proof, pattern_is_read_only, pattern_selects_shared_carrier};
 use super::place_reads::{independent_access, independent_value};
@@ -137,12 +139,30 @@ fn argument_proof(
     if scalar_projection(value, context)
         || independent_value(value, context)
         || (read_only_callee(callee) && !through_payload(value))
+        || builtin_collection_read(callee, value, context)
     {
         return true.into();
     }
     checks.forwards(context.signatures, callee, index, || {
         operand_type(value, context.locals, context.field_types)
     })
+}
+
+/// A builtin function observes a list, set or dictionary argument, or works on a copy it takes at that call, so the
+/// transfer of a collection input at its last use into a builtin is still a read of that input: it neither stores nor
+/// returns the caller's collection.
+fn builtin_collection_read(callee: &bir::Callee, value: &bir::Operand, context: &ReadContext<'_>) -> bool {
+    matches!(callee, bir::Callee::Function(bir::CallableTarget::Named(target)) if target.builtin.is_some())
+        && !through_payload(value)
+        && operand_type(value, context.locals, context.field_types).is_some_and(|ty| {
+            matches!(
+                ty.collection(),
+                Some((
+                    CollectionTypeId::List | CollectionTypeId::Set | CollectionTypeId::Dict,
+                    _
+                ))
+            )
+        })
 }
 
 /// Admit observations and independent copies of selected parts. Aggregate and capture operations that take the

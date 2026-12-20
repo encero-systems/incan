@@ -34,6 +34,7 @@ mod never_operands;
 mod read_patterns;
 mod seed;
 mod shared_loans;
+mod stored_collection_inputs;
 mod trait_adoptions;
 
 use baselines::{assert_free_function_input_baseline, assert_settled_function_seeds, capture_module_baseline};

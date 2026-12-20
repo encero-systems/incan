@@ -226,6 +226,39 @@ pub(super) fn refuse_consumed_parameters(
     settlement.settle(candidates);
 }
 
+/// The inputs among `inputs` that the frame consumes on some path under the settled sharing decisions: a move that is
+/// not proven a loan into a lent slot, or a payload an owned pattern takes.
+pub(super) fn consumed_inputs(
+    body: &bir::Body,
+    signatures: &Signatures,
+    field_types: &FieldTypes,
+    candidates: &HashSet<Candidate>,
+    inputs: &[bir::LocalId],
+) -> HashSet<bir::LocalId> {
+    let moves = FrameMoves::collect(body, field_types);
+    let checks = Checks::current(candidates);
+    let mut consumed = HashSet::new();
+    for &local in inputs {
+        let context = ReadContext {
+            locals: &body.locals,
+            signatures,
+            field_types,
+            candidates,
+            local,
+            cursor: false,
+            derived: false,
+        };
+        moves.proofs(&context, checks, |proof| {
+            let holds = proof.holds(candidates);
+            if !holds {
+                consumed.insert(local);
+            }
+            holds
+        });
+    }
+    consumed
+}
+
 /// A pattern with a moved, cloned or exclusively borrowed payload needs the owned subject. Native lowering cannot
 /// take that payload from shared storage.
 fn bound_payload(statement: &bir::Statement) -> Option<&bir::Place> {

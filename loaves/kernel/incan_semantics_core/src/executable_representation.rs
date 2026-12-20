@@ -135,7 +135,8 @@ use crate::body_ir::{
 /// Version 71 carries checked callable result dependencies in executable declaration frames.
 /// Version 72 retains checked provider-operation authority.
 /// Version 74 binds compiled callable frames to the emitted name selected by their native plan.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 74;
+/// Version 75 takes a list, set or dictionary input that its body stores, returns or hands to an owned slot by value.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 75;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned

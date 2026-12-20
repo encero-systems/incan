@@ -524,14 +524,15 @@ pub(crate) fn checked_item_abi(
         }
         validate_item_receiver(body, index, parameter)?;
         let component = component(&parameter.ty)?;
+        // The item names the frame itself, which takes a collection its body consumes by value and lends a read-only
+        // list as a slice.
         let mut input = packed_input(
             component.clone(),
             parameter.kind,
             parameter.mutable,
-            parameter.native_owned,
+            parameter.native_owned || declared.native_owned,
             parameter.input_access,
         )?;
-        // The item names the frame itself, which lends a read-only list as a slice.
         if lends_list_slice(body, declared, generator) {
             input = read_only_list_slot(input);
         }

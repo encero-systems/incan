@@ -632,3 +632,7 @@ mod scalar_inputs_tests;
 #[cfg(test)]
 #[path = "validation/slice_inputs_tests.rs"]
 mod slice_inputs_tests;
+
+#[cfg(test)]
+#[path = "validation/owned_inputs_tests.rs"]
+mod owned_inputs_tests;

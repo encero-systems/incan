@@ -959,7 +959,9 @@ fn lower_callable_parameters(
 }
 
 /// Seed parameter ownership from the retained callable contracts. Receiver borrowing is already recorded when a
-/// method receiver is declared, so method callers exclude it from this ordinary mutable-parameter pass.
+/// method receiver is declared, so method callers exclude it from this ordinary mutable-parameter pass. A plain
+/// collection input is frame storage like any other non-Copy input: its last read transfers it, and the module's
+/// settlement then lends it or, when some path consumes it, takes the caller's argument owned (`shared_reads`).
 fn retain_parameter_ownership(
     builder: &mut BodyBuilder<'_, '_>,
     params: &[bir::CallableParam],
@@ -987,6 +989,8 @@ fn retain_parameter_ownership(
                 param.input_access == incan_semantics_core::IncanInputAccess::Owned
                     || (param.input_access.is_inferred()
                         && (param.native_owned || param.kind != IncanCallableParamKind::Normal))
+                    || ((!exclude_receiver || param.name != "self")
+                        && super::shared_reads::plain_collection_input(param))
             })
             .map(|param| param.local),
     );
