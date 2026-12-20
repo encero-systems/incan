@@ -44,9 +44,11 @@ pub(crate) fn checked_sequence_call(
         _ => None,
     }
         && let Some(place) = indexed_observation_source(argument)
-        // The existing one-index length route owns a plain nested list's element.
+        // The existing one-index length route owns a plain nested list's element. A dictionary value has no other
+        // route: it is measured through the same shared path the emitter lends.
         && !(matches!(callee, Callee::Function(CallableTarget::Named(target)) if target.builtin == Some(BuiltinFnId::Len))
-            && matches!(place.projection.as_slice(), [PlaceElem::Index(_)]))
+            && matches!(place.projection.as_slice(), [PlaceElem::Index(_)])
+            && !indexes_dictionary(body, place))
         && let Some(input) = crate::frame_indexed_fields::checked_indexed_method_receiver(argument.as_one()?)
     {
         let facts = sequence_fact(target, destination, Vec::new(), vec![input], start);
@@ -93,6 +95,20 @@ pub(crate) fn checked_sequence_call(
     };
     let facts = sequence_fact(target, destination, arguments, operands, start);
     (facts.nonlocal_sequence_input().is_some() || facts.indexed_list_length().is_some()).then_some(facts)
+}
+
+/// Whether a one-index place reads a dictionary's stored value.
+fn indexes_dictionary(body: &Body, place: &Place) -> bool {
+    place
+        .local_id()
+        .and_then(|local| body.locals.get(local.index()))
+        .is_some_and(|local| {
+            match &local.ty {
+                IncanType::Ref(inner) | IncanType::RefMut(inner) => inner.collection_arguments(CollectionTypeId::Dict),
+                ty => ty.collection_arguments(CollectionTypeId::Dict),
+            }
+            .is_some()
+        })
 }
 
 /// Identify the checked receiver whose indexed storage an observation can lend through the ordinary shared route.

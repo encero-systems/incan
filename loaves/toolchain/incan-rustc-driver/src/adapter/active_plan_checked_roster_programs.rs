@@ -99,6 +99,15 @@ const FIELD_LIST_LITERAL: &str = concat!(
     "    return 0\n",
 );
 
+/// A comprehension over a dictionary's keys reads the dictionary by each text key.
+const KEYED_COMPREHENSION: &str = concat!(
+    "def main() -> int:\n",
+    "    built: Dict[str, list[int]] = {\"w\": [1, 2, 3, 4], \"v\": [1]}\n",
+    "    workers = [process for process in built.keys() if len(built[process]) >= 4]\n",
+    "    assert workers == [\"w\"]\n",
+    "    return 0\n",
+);
+
 /// A tuple key reaches its probe, insert and read helpers through the declared roster.
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
@@ -127,4 +136,10 @@ fn checked_displayed_lists_are_lent_to_their_formatter() -> Result<(), Box<dyn s
 #[test]
 fn checked_list_literals_copy_their_list_fields() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(FIELD_LIST_LITERAL, "field-list-literal")
+}
+
+/// A comprehension reads a dictionary by the text keys it iterates.
+#[test]
+fn checked_comprehensions_read_dictionaries_by_text_key() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(KEYED_COMPREHENSION, "keyed-comprehension")
 }
