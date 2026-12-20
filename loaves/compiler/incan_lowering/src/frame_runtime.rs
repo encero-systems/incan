@@ -240,6 +240,7 @@ impl FrameRuntimeCall {
             PROVIDER_REFUSAL => &[Self::ProviderRefusal],
             RESTRICTION_SPECIFICATION => &[Self::RestrictionSpecification],
             "incan_native_runtime::enter_capability_scope" => &[Self::EnterCapabilityScope],
+            REQUIRE_FINITE_F32 => &[Self::ValidateFloat],
             _ => &[],
         }
     }

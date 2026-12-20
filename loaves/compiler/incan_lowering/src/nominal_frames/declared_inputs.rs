@@ -150,6 +150,11 @@ pub(super) fn visit_collection_inputs<'a>(
                 start,
             );
         }
+    } else if crate::frame_typed_runtime::stores_exact_float(body, statement) {
+        visit(
+            DeclaredFrameInput::Runtime(FrameRuntimeCall::ValidateFloat.path()),
+            start,
+        );
     }
     if let Some(comparison) = crate::frame_comparisons::checked_indexed_comparison(statement) {
         visit(DeclaredFrameInput::Collection(comparison), start);

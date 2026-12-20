@@ -78,6 +78,27 @@ impl TypedRuntimeCall {
     }
 }
 
+/// Whether lowering keeps this statement's stored value finite: every store to a whole `f32` local and every return
+/// from an `f32` frame passes through `validate_exact_float`.
+pub(crate) fn stores_exact_float(
+    body: &incan_semantics_core::body_ir::Body,
+    statement: &incan_semantics_core::body_ir::Statement,
+) -> bool {
+    use incan_semantics_core::body_ir::StatementKind;
+
+    let exact = |ty: &IncanType| {
+        matches!(ty, IncanType::Primitive(primitive)
+            if crate::types::primitive_type(primitive).is_ok_and(|carrier| carrier == PlanType::F32))
+    };
+    match &statement.kind {
+        StatementKind::Assign { place, .. } => whole_slot(place)
+            .and_then(|slot| body.locals.get(slot))
+            .is_some_and(|local| exact(&local.ty)),
+        StatementKind::Return { value: Some(_) } => exact(&body.return_type),
+        _ => false,
+    }
+}
+
 /// Retain the checked scalar destination and linkage for an arithmetic operation with a native helper.
 pub(crate) fn checked_arithmetic(
     body: &incan_semantics_core::body_ir::Body,
