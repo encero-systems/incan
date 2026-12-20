@@ -682,17 +682,17 @@ impl FrameSelection<'_> {
         } else {
             dependencies.operations.default_parent(position, lexical)
         };
+        let forwarded = crate::generic_callable_defaults::forwarded_default(
+            self.body,
+            input.facts(),
+            dependencies.forwarded_defaults,
+        );
         let address = if input.facts().uses_positioned_rust_abi()
             || input.facts().uses_positioned_source_abi()
             || input.facts().uses_positioned_receiver_abi()
             || self.body.type_parameters.is_empty() && input.facts().uses_positioned_generic_abi()
             || crate::frame_source_operands::is_declared_value_call(self.body, input.facts())
-            || crate::generic_callable_defaults::forwarded_default(
-                self.body,
-                input.facts(),
-                dependencies.forwarded_defaults,
-            )
-            .is_some()
+            || forwarded.is_some()
         {
             dependencies.operations.fact_address(
                 position.map(|position| (OperationFactKind::NativeCall, position)),
@@ -702,16 +702,28 @@ impl FrameSelection<'_> {
             None
         };
         let outer = std::mem::replace(&mut dependencies.default_parent, parent);
-        let result = self.close_native_call(input, address, intrinsics, span, native_owner, facts, dependencies);
+        let result = self.close_native_call(
+            input,
+            (address, forwarded),
+            intrinsics,
+            span,
+            native_owner,
+            facts,
+            dependencies,
+        );
         dependencies.default_parent = outer;
         result
     }
 
-    /// Close the call's checked ABI before declaring the effects of preparing each operand.
+    /// Close the call's checked ABI before declaring the effects of preparing each operand. `forwarded` is the
+    /// demanded default the call omits through a callable parameter, selected once with the call's address.
     fn close_native_call(
         &self,
         input: NativeCallInput<'_>,
-        address: Option<internal_models_native::namespace_operation_sites::OperationAddress>,
+        (address, forwarded): (
+            Option<internal_models_native::namespace_operation_sites::OperationAddress>,
+            Option<(&crate::generic_callable_defaults::GenericCallableDefault, usize)>,
+        ),
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
         native_owner: &str,
@@ -722,7 +734,15 @@ impl FrameSelection<'_> {
         if self.declare_special_native_call(call, intrinsics, &span, dependencies)? {
             return Ok(());
         }
-        if self.declare_forwarded_default(call, address, intrinsics, (&span, native_owner), dependencies)? {
+        if let Some(forwarded) = forwarded {
+            self.declare_forwarded_default(
+                call,
+                forwarded,
+                address,
+                intrinsics,
+                (&span, native_owner),
+                dependencies,
+            )?;
             return Ok(());
         }
         if let Some(receiver) = call.receiver

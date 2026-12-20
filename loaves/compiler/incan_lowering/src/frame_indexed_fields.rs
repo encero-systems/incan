@@ -444,10 +444,7 @@ fn declare_sliced_path(
     let Some((storage, steps)) = resolve(frame, slot, &operand.indexed_field, intrinsics)? else {
         return Ok(None);
     };
-    let lent = steps.iter().all(|step| match step {
-        IndexedStep::Index(receiver, _) => crate::element_borrows::shares_index_storage(receiver, true),
-        IndexedStep::Field(_) => true,
-    });
+    let lent = lends_every_index(&steps);
     let mut through_index = false;
     for step in steps {
         match step {
@@ -567,10 +564,7 @@ fn declare_indexed_access(
         IndexedUse::Compared if field == PlanType::String => true,
         IndexedUse::Compared => {
             (crate::lists::is_owned_list(&field) || crate::collections::is_owned_collection(&field))
-                && steps.iter().all(|step| match step {
-                    IndexedStep::Index(receiver, _) => crate::element_borrows::shares_index_storage(receiver, true),
-                    IndexedStep::Field(_) => true,
-                })
+                && lends_every_index(&steps)
         }
         IndexedUse::Method | IndexedUse::HashedMethod => {
             let independent_frozen_value = matches!(usage, IndexedUse::HashedMethod)
@@ -578,11 +572,7 @@ fn declare_indexed_access(
                     &field,
                     PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..)
                 );
-            !independent_frozen_value
-                && steps.iter().all(|step| match step {
-                    IndexedStep::Index(receiver, _) => crate::element_borrows::shares_index_storage(receiver, true),
-                    IndexedStep::Field(_) => true,
-                })
+            !independent_frozen_value && lends_every_index(&steps)
         }
         IndexedUse::SharedListPath => steps.iter().all(|step| match step {
             IndexedStep::Index(receiver, _) => viewed_list_shape(receiver).is_some(),
@@ -727,6 +717,14 @@ fn lends_field(field: &PlanType, expected: &PlanType) -> bool {
     }
     crate::explicit_arguments::reference_contract(expected)
         .is_ok_and(|(referent, writable)| !writable && referent == *field)
+}
+
+/// Whether every index of a resolved path reads list, slice or dictionary storage that lends its element in place.
+fn lends_every_index(steps: &[IndexedStep]) -> bool {
+    steps.iter().all(|step| match step {
+        IndexedStep::Index(receiver, _) => crate::element_borrows::shares_index_storage(receiver, true),
+        IndexedStep::Field(_) => true,
+    })
 }
 
 /// Physical storage traversed by an indexed value read.

@@ -153,21 +153,17 @@ impl FrameSelection<'_> {
         Ok(true)
     }
 
-    /// Declare a call through a callable parameter that its closed frame binds to the item's declaration, with the
-    /// omitted defaults that declaration computes and, at a positioned site, its bound slots.
+    /// Declare a call through a callable parameter that its closed frame binds to the selected item's declaration, with
+    /// the omitted defaults that declaration computes and, at a positioned site, its bound slots.
     pub(super) fn declare_forwarded_default(
         &self,
         call: &NativeCallFacts,
+        (selected, receiver_slots): (&crate::generic_callable_defaults::GenericCallableDefault, usize),
         address: Option<internal_models_native::namespace_operation_sites::OperationAddress>,
         intrinsics: &[EnumDeclaration],
         (span, native_owner): (&SourceSpan, &str),
         dependencies: &mut FrameDependencies,
-    ) -> Result<bool, String> {
-        let Some((selected, receiver_slots)) =
-            crate::generic_callable_defaults::forwarded_default(self.body, call, dependencies.forwarded_defaults)
-        else {
-            return Ok(false);
-        };
+    ) -> Result<(), String> {
         let callee = self
             .program
             .body_indices
@@ -203,7 +199,7 @@ impl FrameSelection<'_> {
             &mut dependencies.stored_items,
             positioned,
         )?;
-        Ok(true)
+        Ok(())
     }
 
     /// Prepare exactly the omitted defaults of the declaration selected for the call.
