@@ -1,10 +1,12 @@
 //! Close checked fields read from shared list, slice, and dictionary elements.
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
-use incan_semantics_core::body_ir::{Body, FormatStyle, Operand, Place, PlaceElem, Rvalue, Statement, StatementKind};
+use incan_semantics_core::body_ir::{
+    Body, FormatStyle, Operand, OwnershipFact, Place, PlaceElem, PlaceOperand, Rvalue, Statement, StatementKind,
+};
 use internal_models_native::namespace_nominal_records::{
-    CheckedOperandAccess, CheckedTextInput, CloneReceiverStep, CollectionCallFacts, CollectionCallKind,
-    FrameFormatFacts, NativeOperandFacts,
+    CheckedOperandAccess, CheckedSequenceRead, CheckedTextInput, CloneReceiverStep, CollectionCallFacts,
+    CollectionCallKind, FrameFormatFacts, NativeOperandFacts,
 };
 
 use crate::collections::collection_arguments;
@@ -202,6 +204,32 @@ fn declare_exclusive_path(
     Ok(())
 }
 
+/// Retain the path that a slice of a stored entry reads, such as `rows[key][1:]`. A slice reached through fields alone
+/// keeps its ordinary sequence read.
+pub(crate) fn checked_sliced_path(parameter: usize, read: &PlaceOperand) -> Option<NativeOperandFacts> {
+    if matches!(read.fact, OwnershipFact::MutBorrow | OwnershipFact::Unknown) {
+        return None;
+    }
+    let (PlaceElem::Slice { .. }, prefix) = read.place.projection.split_last()? else {
+        return None;
+    };
+    let path = crate::frame_clone_receiver::checked_steps(prefix)?;
+    if !path.iter().any(|step| step.index_input().is_some()) {
+        return None;
+    }
+    Some(NativeOperandFacts {
+        parameter,
+        value: CheckedTextInput::Local {
+            slot: read.place.local_id()?.index(),
+            clone: false,
+        },
+        fields: Vec::new(),
+        access: CheckedOperandAccess::Slice,
+        indexed_field: path,
+        payload_steps: Vec::new(),
+    })
+}
+
 /// Retain a value read that has no enclosing call or constructor to carry its indexed field facts.
 pub(crate) fn checked_indexed_value(body: &Body, statement: &Statement, polls: &[i64]) -> Option<CollectionCallFacts> {
     let (source, local, returned) = match &statement.kind {
@@ -385,6 +413,9 @@ pub(crate) fn declare_materialized_operand(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<Option<PlanType>, String> {
+    if operand.access == CheckedOperandAccess::Slice {
+        return declare_sliced_path(frame, slot, operand, intrinsics, span, externals, effects);
+    }
     declare_indexed_access(
         frame,
         slot,
@@ -395,6 +426,70 @@ pub(crate) fn declare_materialized_operand(
         externals,
         effects,
     )
+}
+
+/// Declare a slice copied out of an indexed path. When every index reads stored list, slice or dictionary storage, the
+/// slice copies its selection through a loan of the stored entry, as native lowering does; otherwise each index first
+/// reads an owned element. Returns the copied sequence's carrier.
+#[allow(clippy::too_many_arguments)] // One retained path yields both its carrier and acquisition effects.
+fn declare_sliced_path(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    operand: &NativeOperandFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<Option<PlanType>, String> {
+    let Some((storage, steps)) = resolve(frame, slot, &operand.indexed_field, intrinsics)? else {
+        return Ok(None);
+    };
+    let lent = steps.iter().all(|step| match step {
+        IndexedStep::Index(receiver, _) => crate::element_borrows::shares_index_storage(receiver, true),
+        IndexedStep::Field(_) => true,
+    });
+    let mut through_index = false;
+    for step in steps {
+        match step {
+            IndexedStep::Index(receiver, key) if lent => {
+                crate::frame_projected_aliases::declare_shared_index(
+                    frame, &receiver, key, intrinsics, span, externals,
+                )?;
+            }
+            IndexedStep::Index(receiver, key) => {
+                declare_owned_index(frame, receiver, key, intrinsics, span, externals, effects)?;
+                through_index = true;
+            }
+            IndexedStep::Field(ty) if through_index => {
+                crate::frame_clone_receiver::declare_copy(frame, &ty, span, externals, effects)?;
+            }
+            IndexedStep::Field(_) => {}
+        }
+    }
+    let copied = crate::element_places::slice_result_type(&storage)?;
+    crate::frame_sequence_reads::declare_sequence_storage(
+        frame,
+        storage,
+        CheckedSequenceRead::Slice,
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )?;
+    Ok(Some(copied))
+}
+
+/// The carrier a slice of an indexed path copies, for a consumer whose operand read declares the path itself.
+pub(crate) fn sliced_path_type(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    operand: &NativeOperandFacts,
+    intrinsics: &[EnumDeclaration],
+) -> Result<Option<PlanType>, String> {
+    let Some((storage, _)) = resolve(frame, slot, &operand.indexed_field, intrinsics)? else {
+        return Ok(None);
+    };
+    crate::element_places::slice_result_type(&storage).map(Some)
 }
 
 /// A match lends a list path where possible and otherwise observes the same owned value as native lowering.

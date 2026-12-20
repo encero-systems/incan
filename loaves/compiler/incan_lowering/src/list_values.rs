@@ -343,8 +343,32 @@ pub fn indexed_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSp
     if source.projection.is_empty() {
         return Err("unsupported Body IR list read without index".into());
     }
+    if let Some(copied) = lent_entry_slice(builder, source, span)? {
+        let owned = element_field_is_owned(builder, &copied);
+        return Ok(read_place(copied, owned, span));
+    }
     let container = list_base_place(builder, source, span)?;
     projected_element_read(builder, source, container, 0, span)
+}
+
+/// Copy a slice of a stored list, slice or dictionary entry through a loan of the entry, so the entry itself is not
+/// copied first. Any other indexed path keeps its stepwise owned reads.
+fn lent_entry_slice(builder: &mut Builder, source: &SourcePlace, span: &SourceSpan) -> Result<Option<Place>, String> {
+    let Some((slice @ PlaceElem::Slice { .. }, prefix)) = source.projection.split_last() else {
+        return Ok(None);
+    };
+    if !prefix.iter().any(|step| matches!(step, PlaceElem::Index(_))) {
+        return Ok(None);
+    }
+    let entry = SourcePlace {
+        root: source.root.clone(),
+        projection: prefix.to_vec(),
+    };
+    let Some(stored) = shared_element_place(builder, &entry, span)? else {
+        return Ok(None);
+    };
+    let stored = sequence_read_storage(builder, stored, span)?;
+    read_sequence_slice(builder, stored, slice, span).map(Some)
 }
 
 /// Copy the value the indexes, slices and element fields after `start` steps select out of `container`.

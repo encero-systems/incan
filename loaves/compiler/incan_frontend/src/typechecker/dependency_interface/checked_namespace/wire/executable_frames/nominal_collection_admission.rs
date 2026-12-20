@@ -534,7 +534,10 @@ impl CollectionPayload {
             }
             56 if version.has_indexed_value_operands() => {
                 let input = self.payload.take().ok_or("missing namespace indexed value operand")?;
-                if !matches!(input.access, CheckedOperandAccess::IndexedField { .. }) || input.parameter != 0 {
+                let sliced_entry = input.access == CheckedOperandAccess::Slice && !input.indexed_field.is_empty();
+                if !(matches!(input.access, CheckedOperandAccess::IndexedField { .. }) || sliced_entry)
+                    || input.parameter != 0
+                {
                     return Err("invalid namespace indexed value operand".into());
                 }
                 CollectionCallKind::IndexedOperand(input)

@@ -331,7 +331,17 @@ fn selected_read(body: &Body, operand: &Operand, start: usize, text_input: bool)
                 CheckedSequenceRead::Index(key)
             }
         }
-        PlaceElem::Slice { .. } => CheckedSequenceRead::Slice,
+        PlaceElem::Slice { .. } => {
+            if let Some(path) = crate::frame_indexed_fields::checked_sliced_path(0, read) {
+                return Some(CollectionCallFacts {
+                    local,
+                    kind: CollectionCallKind::IndexedOperand(path),
+                    text_literal: None,
+                    start,
+                });
+            }
+            CheckedSequenceRead::Slice
+        }
         _ => return None,
     };
     // A shared text dereference still reads the root whose loop checkpoints the emitter lends.

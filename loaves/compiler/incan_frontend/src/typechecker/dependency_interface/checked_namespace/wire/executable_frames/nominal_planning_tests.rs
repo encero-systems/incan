@@ -29,6 +29,47 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
     check_static_collection_fields(frame)
 }
 
+/// A slice of a stored entry keeps the indexed path it copies from, and a path without an index is refused.
+#[test]
+fn sliced_entry_operands_keep_their_indexed_path() -> Result<(), String> {
+    use internal_models_native::namespace_nominal_records::{
+        CheckedOperandAccess, CheckedTextInput, CloneReceiverStep, NativeOperandFacts,
+    };
+    let mut frame = base_nominal_frame();
+    frame.demands.collection_calls.push(super::CollectionCallFacts {
+        kind: super::CollectionCallKind::IndexedOperand(NativeOperandFacts {
+            parameter: 0,
+            value: CheckedTextInput::Local { slot: 1, clone: false },
+            fields: Vec::new(),
+            access: CheckedOperandAccess::Slice,
+            indexed_field: vec![CloneReceiverStep::Index(CheckedTextInput::Local {
+                slot: 2,
+                clone: false,
+            })],
+            payload_steps: Vec::new(),
+        }),
+        local: 1,
+        start: 17,
+        text_literal: None,
+    });
+    frame.demands.external_order = vec![super::ExternalUseOrder::Collection];
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert_eq!(
+        decode_nominal_frames(&encoded)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+    let super::CollectionCallKind::IndexedOperand(operand) = &mut frame.demands.collection_calls[0].kind else {
+        return Err("test fixture lost its sliced entry operand".into());
+    };
+    operand.indexed_field = vec![CloneReceiverStep::TupleField(0)];
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert_eq!(
+        decode_nominal_frames(&encoded).err().as_deref(),
+        Some("invalid namespace sliced entry operand")
+    );
+    Ok(())
+}
+
 /// Admit the receiver-only invocation's exact checked local without assigning a projected operand to a sibling slot.
 fn check_whole_method_receiver() -> Result<(), String> {
     use internal_models_native::namespace_nominal_records::{

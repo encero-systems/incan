@@ -372,6 +372,11 @@ pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) 
         if !is_local || !fields.is_empty() || !supported {
             return Err("invalid namespace indexed field operand".into());
         }
+    } else if access == CheckedOperandAccess::Slice && !indexed_field.is_empty() {
+        // A slice of a stored entry carries the indexed path it copies from.
+        if !is_local || !fields.is_empty() || !indexed_field.iter().any(|step| step.index_input().is_some()) {
+            return Err("invalid namespace sliced entry operand".into());
+        }
     } else if !indexed_field.is_empty() {
         return Err("unexpected namespace indexed field projection".into());
     }

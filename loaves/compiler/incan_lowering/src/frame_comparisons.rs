@@ -102,10 +102,7 @@ pub(crate) fn checked_indexed_comparison(statement: &Statement) -> Option<Collec
         return None;
     };
     let comparison = CheckedComparison::from_operator(*operator)?;
-    let operands = [
-        crate::frame_native_operands::checked_operand(0, left)?,
-        crate::frame_native_operands::checked_operand(1, right)?,
-    ];
+    let operands = [compared_operand(0, left)?, compared_operand(1, right)?];
     let indexed = operands.iter().find(|input| {
         matches!(
             input.access,
@@ -135,6 +132,14 @@ pub(crate) fn checked_indexed_comparison(statement: &Statement) -> Option<Collec
         start: statement.span.start,
         text_literal: None,
         kind: CollectionCallKind::IndexedCompare { comparison, operands },
+    })
+}
+
+/// Retain one compared operand, including a slice of an indexed path.
+fn compared_operand(parameter: usize, operand: &Operand) -> Option<NativeOperandFacts> {
+    crate::frame_native_operands::checked_operand(parameter, operand).or_else(|| {
+        let Operand::Place(read) = operand else { return None };
+        crate::frame_indexed_fields::checked_sliced_path(parameter, read)
     })
 }
 
@@ -194,6 +199,13 @@ pub(crate) fn declare_indexed_comparison(
                     )?;
                 }
                 element
+            } else if operand.access == CheckedOperandAccess::Slice && !operand.indexed_field.is_empty() {
+                // The operand's own read declares the indexed path and the copied slice.
+                let Some(copied) = crate::frame_indexed_fields::sliced_path_type(frame, slot, operand, intrinsics)?
+                else {
+                    return Ok(());
+                };
+                copied
             } else if operand.access == CheckedOperandAccess::Slice {
                 crate::element_places::slice_result_type(&storage)?
             } else {

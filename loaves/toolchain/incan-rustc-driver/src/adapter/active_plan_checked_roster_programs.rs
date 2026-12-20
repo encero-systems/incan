@@ -243,6 +243,30 @@ const KEYWORD_CALLBACK: &str = concat!(
     "    return 0\n",
 );
 
+/// Slices of stored entries: iterated through a text key, compared through a loop key, and compared from a list
+/// element.
+const ENTRY_SLICE: &str = concat!(
+    "def tail_total(built: Dict[str, list[list[int]]], worker: str) -> int:\n",
+    "    mut total = 0\n",
+    "    for kept in built[worker][1:]:\n",
+    "        total += len(kept)\n",
+    "    return total\n\n",
+    "def same_heads(fresh: Dict[str, list[str]], after: Dict[str, list[str]]) -> bool:\n",
+    "    for owner in fresh.keys():\n",
+    "        if fresh[owner][:2] != after[owner][:2]:\n",
+    "            return false\n",
+    "    return true\n\n",
+    "def main() -> int:\n",
+    "    built: Dict[str, list[list[int]]] = {\"a\": [[1], [2, 3], [4]]}\n",
+    "    assert tail_total(built, \"a\") == 3\n",
+    "    rows = [[5, 6, 7], [8]]\n",
+    "    assert rows[0][1:] == [6, 7]\n",
+    "    fresh: Dict[str, list[str]] = {\"x\": [\"p\", \"q\", \"r\"]}\n",
+    "    after: Dict[str, list[str]] = {\"x\": [\"p\", \"q\", \"s\"]}\n",
+    "    assert same_heads(fresh, after)\n",
+    "    return 0\n",
+);
+
 /// A tuple key reaches its probe, insert and read helpers through the declared roster.
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
@@ -331,4 +355,10 @@ fn checked_loaned_membership_is_one_operation() -> Result<(), Box<dyn std::error
 #[test]
 fn checked_keyword_callbacks_reach_generic_parameters() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(KEYWORD_CALLBACK, "keyword-callback")
+}
+
+/// A slice of a stored entry declares the entry's loan and the copied selection its consumer reads.
+#[test]
+fn checked_entry_slices_view_the_stored_list() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(ENTRY_SLICE, "entry-slice")
 }

@@ -18,7 +18,12 @@ use crate::slice_inputs::{slice_element, slice_element_declaration};
 
 /// Retain canonical fields and checked keys in the order that the native receiver visits them.
 pub(crate) fn checked_projection(place: &Place) -> Option<Vec<CloneReceiverStep>> {
-    let projections = match place.projection.as_slice() {
+    checked_steps(&place.projection)
+}
+
+/// Retain the steps of a projection, or of a prefix of one, that a checked dereference may start.
+pub(crate) fn checked_steps(projection: &[PlaceElem]) -> Option<Vec<CloneReceiverStep>> {
+    let projections = match projection {
         [PlaceElem::Deref, referent @ ..] => referent,
         projections => projections,
     };

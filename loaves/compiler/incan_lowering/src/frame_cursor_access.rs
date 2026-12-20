@@ -14,11 +14,14 @@ pub(crate) fn checked_projected_cursor(read: &PlaceOperand, item: usize) -> Opti
     let slot = read.place.local_id()?.index();
     let writable = read.fact == OwnershipFact::MutBorrow;
     let (access, fields, indexed_field) = match read.place.projection.split_last()? {
-        (PlaceElem::Slice { .. }, prefix) if !writable => (
-            CheckedOperandAccess::Slice,
-            checked_collection_fields_in(prefix)?,
-            Vec::new(),
-        ),
+        (PlaceElem::Slice { .. }, prefix) if !writable => match checked_collection_fields_in(prefix) {
+            Some(fields) => (CheckedOperandAccess::Slice, fields, Vec::new()),
+            None => (
+                CheckedOperandAccess::Slice,
+                Vec::new(),
+                crate::frame_indexed_fields::checked_sliced_path(0, read)?.indexed_field,
+            ),
+        },
         _ => {
             let path = crate::frame_clone_receiver::checked_projection(&read.place)?;
             if !path.iter().any(|step| step.index_input().is_some()) {
@@ -53,6 +56,10 @@ pub(crate) fn declare_projected_cursor(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<Option<PlanType>, String> {
+    if source.access == CheckedOperandAccess::Slice && !source.indexed_field.is_empty() {
+        // The source operand's own read declares the indexed path and the copied slice the cursor polls.
+        return crate::frame_indexed_fields::sliced_path_type(frame, slot, source, intrinsics);
+    }
     if source.access == CheckedOperandAccess::Slice {
         let container = selected_field_type(frame, slot, &source.fields, intrinsics)?;
         return Ok(crate::slice_inputs::viewed_list_shape(&container).map(|(leaf, depth)| PlanType::List(leaf, depth)));
