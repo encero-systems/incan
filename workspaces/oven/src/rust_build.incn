@@ -32,6 +32,7 @@ from target_link import ShippedHostUnit, cross_link, shipped_host_units
 from target_selection import cross_target, output_profile, rustc_target_arguments, toolchain_host
 from registry_units import RegistryUnits, is_dynamic_library, sole_library
 from retained_readings import installed_digest
+from rust_release_pin import RUST_RELEASE
 from rust_target import (
     compiler_sysroot, compiler_version, decoded, deployment_target, host_triple,
   inherited_deployment_selection, run_text,
@@ -707,6 +708,7 @@ pub model ToolchainLibraries:
     # The loader's token for the binary's own directory, so `<origin>/../sysroot` is the `sysroot` link beside `bin`.
     pub origin: str
     # `INCAN_DRIVER_RUSTC_IDENTITY`, `_LIBRARY` (relative to the sysroot) and `_LIBRARY_DIGEST`: content, not location.
+    # `INCAN_DRIVER_RUST_RELEASE`: the shared pin the driver requires its compiler identity to name.
 
     pub environment: Dict[str, str]
     pub admitted_runtime: Option[InstalledRuntime] = None
@@ -784,7 +786,12 @@ pub def toolchain_libraries(rustc: str, runtime: Option[InstalledRuntime] = None
     # 3. The identity is content, not location: the compiler's version output and the digest of the library's bytes.
     library = found[0]
     digest = installed_digest(library)?
-    environment: Dict[str, str] = {"INCAN_DRIVER_RUSTC_IDENTITY": compiler, "INCAN_DRIVER_LIBRARY": f"{relative}/{library.name()}", "INCAN_DRIVER_LIBRARY_DIGEST": digest}
+    environment: Dict[str, str] = {
+        "INCAN_DRIVER_RUSTC_IDENTITY": compiler,
+        "INCAN_DRIVER_LIBRARY": f"{relative}/{library.name()}",
+        "INCAN_DRIVER_LIBRARY_DIGEST": digest,
+        "INCAN_DRIVER_RUST_RELEASE": RUST_RELEASE,
+    }
     mut origin = "$ORIGIN"
     if host.endswith("apple-darwin"):
         origin = "@loader_path"
@@ -829,6 +836,7 @@ pub def target_toolchain_libraries(rustc: str, sysroot: str, target: str) -> Res
         "INCAN_DRIVER_RUSTC_IDENTITY": "\n".join(lines),
         "INCAN_DRIVER_LIBRARY": f"lib/{found[0].name()}",
         "INCAN_DRIVER_LIBRARY_DIGEST": installed_digest(found[0])?,
+        "INCAN_DRIVER_RUST_RELEASE": RUST_RELEASE,
     }
     return Ok(
         ToolchainLibraries(
