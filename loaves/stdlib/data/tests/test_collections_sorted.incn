@@ -1,7 +1,10 @@
 """Check SortedDict and SortedSet search, bulk construction and ranges through the public collections facade."""
 
+from rust::std::vec import Vec
 from std.collections import SortedDict, SortedSet
 from std.derives.comparison import Ord
+
+const SPARE_ROOM: int = 64
 
 
 @derive(Clone)
@@ -30,6 +33,27 @@ model Tagged with Ord:
     def __ge__(self, other: Self) -> bool:
         """Include equal keys in descending order."""
         return self.key >= other.key
+
+
+@derive(Clone)
+model Spare:
+    """A value whose list has spare room, which a copy of the list does not keep."""
+
+    pub items: list[int]
+
+
+def spare(items: list[int]) -> Spare:
+    """Return a value holding `items` in a list with room for `SPARE_ROOM` more."""
+    mut held: list[int] = []
+    held.reserve(SPARE_ROOM)
+    held.extend(items)
+    return Spare(items=held)
+
+
+def is_moved(value: Borrowed[Spare]) -> bool:
+    """Return whether `value` still holds the list `spare()` made rather than a copy of it."""
+    native: Borrowed[Vec[int]] = value.items
+    return int(native.capacity()) >= SPARE_ROOM
 
 
 def scrambled(count: int, distinct: int) -> list[int]:
@@ -110,6 +134,19 @@ def read_absent() -> None:
     """Index a key past the last stored key."""
     table: SortedDict[int, str] = SortedDict.from_items([(1, "one"), (3, "three")])
     _ = table[4]
+
+
+def test_sorted_dict_remove_moves_the_stored_value_out() -> None:
+    """`remove()` returns the value the dict stored rather than a copy, and the other keys keep their values."""
+    mut table = SortedDict[int, Spare]()
+    table.set(3, spare([3, 4]))
+    table.set(1, spare([1]))
+    table.set(2, spare([2]))
+    removed = table.remove(2)
+    assert removed.items == [2]
+    assert is_moved(removed)
+    assert table.keys() == [1, 3]
+    assert [value.items for value in table.values()] == [[1], [3, 4]]
 
 
 def test_sorted_ranges_are_half_open() -> None:

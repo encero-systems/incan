@@ -225,7 +225,7 @@ Keys and values need only equality, so `set()`, `get()`, `remove()`, `add()`, `c
 | `SortedDict[K, V]()` | `SortedDict[K, V]` | Construct an empty sorted map. |
 | `sorted_dict.set(key, value)` | `None` | Insert or replace a key with O(log n) comparisons. An insert moves the later entries, O(n) time. |
 | `sorted_dict.get(key)` | `Option[V]` | Lookup by key with O(log n) comparisons. |
-| `sorted_dict.remove(key)` | `V` | Remove one key with O(log n) comparisons and O(n) moves. Missing keys fail through builtin list indexing behavior. |
+| `sorted_dict.remove(key)` | `V` | Remove one key with O(log n) comparisons and O(n) moves. Raises `KeyError` when the key is absent. |
 | `sorted_dict.keys()` | `list[K]` | Keys in sorted order, copied in O(n) time. |
 | `sorted_dict.values()` | `list[V]` | Values in sorted-key order, copied in O(n) time. |
 | `sorted_dict.items()` | `list[tuple[K, V]]` | Items in sorted-key order, copied in O(n) time. |

@@ -870,10 +870,8 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return raise_key_error("SortedDict key is not present")
-        value = self.sorted_values[index].clone()
         self.sorted_keys.remove(index)
-        self.sorted_values.remove(index)
-        return value
+        return _remove_at(self.sorted_values, index)
 
     pub def keys(self) -> list[K]:
         """
