@@ -167,6 +167,16 @@ pub fn scalar_operator_operand(
     if is_list(&ty) || is_collection(&ty) {
         return Err("unsupported Body IR list scalar operator".into());
     }
+    // A pattern binding of a lent scalar carrier holds a loan of the stored value; the operator reads the scalar.
+    if let PlanType::ScalarRef(referent) = &ty
+        && let [scalar] = referent.as_slice()
+        && (numeric_carrier(scalar) || *scalar == PlanType::Bool)
+    {
+        let reference = temporary(builder, ty.clone(), span);
+        builder.emit(plan_assign(reference.clone(), RvalueKind::Use(operand), span));
+        let value = dereferenced_place(&reference, scalar.clone(), span)?;
+        return Ok(read_place(value, false, span));
+    }
     Ok(operand)
 }
 
