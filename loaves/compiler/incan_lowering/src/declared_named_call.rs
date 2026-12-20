@@ -1,11 +1,12 @@
 //! Emit directly admitted calls from their selected ABI and written argument bindings.
 
 use incan_mir_plan_native::operation_recipe::{
-    CallOperation, OperandAccess, OperandSource, OperationEffect, OperationRecipe, OperationResult, OperationRoute,
+    CallOperation, OperandAccess, OperandSource, OperationEffect, OperationOperand, OperationRecipe, OperationResult,
+    OperationRoute,
 };
 use incan_mir_plan_native::{CalleeKind, ExternalFunction, Operand, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, Body, BodyIrModule, LoafCallable, NamedCallableTarget, Place,
+    ArgumentBinding, ArgumentElement, Body, BodyIrModule, BoundArgument, LoafCallable, NamedCallableTarget, Place,
 };
 use incan_semantics_core::{IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::namespace_operation_sites::OperationInput;
@@ -118,7 +119,7 @@ pub(crate) fn closed_signature(claim: &OperationClaim) -> Result<(&CalleeKind, &
     Ok((&callee.kind, result))
 }
 
-/// Check the exact written binding and materialize its admitted carriers in source evaluation order.
+/// Check the exact named binding before materializing any admitted carrier.
 fn closed_operands(
     builder: &mut Builder,
     recipe: &OperationRecipe,
@@ -127,88 +128,159 @@ fn closed_operands(
     span: &SourceSpan,
     source: Option<(&BodyIrModule, &Body)>,
 ) -> Result<Vec<Operand>, String> {
-    let native = source.is_none();
-    let valid = if native {
-        crate::nominal_frames::fixed_written_arguments(target, arguments)
+    let mode = if source.is_some() {
+        if !crate::nominal_frames::positioned_free_arguments(target, arguments) {
+            return Err("native named call has an incompatible binding".into());
+        }
+        InvocationInputs::Source { offset: 0 }
     } else {
-        crate::nominal_frames::positioned_free_arguments(target, arguments)
+        InvocationInputs::Native
     };
-    let defaults = match &target.binding {
-        ArgumentBinding::Resolved { defaulted_slots, .. }
-        | ArgumentBinding::ResolvedDeclarationOrder { defaulted_slots, .. } => defaulted_slots.as_slice(),
-        ArgumentBinding::UnresolvedPositional => &[],
-    };
-    if !valid || recipe.operands.len() != arguments.len() + defaults.len() {
-        return Err("native named call has an incompatible binding".into());
+    DeclaredInputs::new(&target.binding, arguments, &recipe.operands, mode)?.materialize(builder, span, source)
+}
+
+/// The argument action and existing helper slot numbering of one invocation.
+#[derive(Clone, Copy)]
+enum InvocationInputs {
+    Native,
+    Source { offset: usize },
+}
+
+/// An admitted written-to-bound map, ready to materialize after any separate receiver loan.
+pub(crate) struct DeclaredInputs<'a> {
+    written: &'a [ArgumentElement],
+    instructions: &'a [OperationOperand],
+    slots: Option<&'a [BoundArgument]>,
+    defaults: &'a [usize],
+    mode: InvocationInputs,
+}
+
+impl<'a> DeclaredInputs<'a> {
+    /// Check a method's ordinary arguments independently of its first receiver slot.
+    pub(crate) fn method(
+        binding: &'a ArgumentBinding,
+        written: &'a [ArgumentElement],
+        instructions: &'a [OperationOperand],
+    ) -> Result<Self, String> {
+        Self::new(binding, written, instructions, InvocationInputs::Source { offset: 1 })
     }
-    let binding = target.binding.slot_arguments();
-    let declaration_order = matches!(target.binding, ArgumentBinding::ResolvedDeclarationOrder { .. });
-    let slot_for = |written: usize| binding.map_or(written, |slots| slots[written].slot);
-    for written in 0..arguments.len() {
-        let slot = slot_for(written);
-        if declaration_order && written > 0 && slot_for(written - 1) >= slot {
-            return Err("unsupported Body IR binding outside declaration order".into());
-        }
-        if !recipe.operands.get(slot).is_some_and(|operand| {
-            operand.source == OperandSource::Written(written)
-                && operand.ty.is_some()
-                && input_access(&operand.access, native).is_some()
-        }) {
-            return Err("native named call changed a written operand position or ABI".into());
-        }
-    }
-    let issued_defaults = recipe.operands.iter().enumerate().filter_map(|(slot, operand)| {
-        (operand.source == OperandSource::Default(slot)
-            && operand.ty.is_some()
-            && input_access(&operand.access, native).is_some())
-        .then_some(slot)
-    });
-    if !issued_defaults.eq(defaults.iter().copied()) {
-        return Err("native source call changed its omitted operand positions".into());
-    }
-    let mut operands = std::iter::repeat_with(|| None)
-        .take(recipe.operands.len())
-        .collect::<Vec<_>>();
-    for (written, argument) in arguments.iter().enumerate() {
-        let slot = slot_for(written);
-        let instruction = &recipe.operands[slot];
-        let (Some(value), Some(ty), Some(access)) = (
-            argument.as_one(),
-            instruction.ty.as_ref(),
-            input_access(&instruction.access, native),
-        ) else {
-            return Err("native named call lost its prepared argument ABI".into());
+
+    /// Check every written and omitted slot without creating a temporary or evaluating an argument.
+    fn new(
+        binding: &'a ArgumentBinding,
+        written: &'a [ArgumentElement],
+        instructions: &'a [OperationOperand],
+        mode: InvocationInputs,
+    ) -> Result<Self, String> {
+        let slots = binding.slot_arguments();
+        let defaults = match binding {
+            ArgumentBinding::Resolved { defaulted_slots, .. }
+            | ArgumentBinding::ResolvedDeclarationOrder { defaulted_slots, .. } => defaulted_slots.as_slice(),
+            ArgumentBinding::UnresolvedPositional => &[],
         };
-        operands[slot] = Some(builder.at_helper_site(HelperSite::CallInput(slot), |builder| {
-            let materialize = |builder: &mut Builder| call_argument_operand(builder, value, ty, span, native, access);
-            if native {
-                materialize(builder)
-            } else {
-                builder.at_scalar_input(OperationInput::BoundParameter(slot), value, materialize)
-            }
-        })?);
-    }
-    if let Some((module, body)) = source {
-        for &slot in defaults {
-            let instruction = &recipe.operands[slot];
-            let (Some(ty), Some(access)) = (instruction.ty.as_ref(), input_access(&instruction.access, false)) else {
-                return Err("native source call lost its prepared default ABI".into());
-            };
-            operands[slot] = Some(crate::defaults::evaluate_default_input(
-                module,
-                builder,
-                body,
-                slot,
-                (ty, access),
-                span,
-                false,
-            )?);
+        let native = matches!(mode, InvocationInputs::Native);
+        if instructions.len() != written.len() + defaults.len()
+            || slots.is_some_and(|slots| slots.len() != written.len())
+            || written.iter().any(|argument| argument.as_one().is_none())
+            || !defaults.is_empty() && !matches!(mode, InvocationInputs::Source { offset: 0 })
+        {
+            return Err("native call has an incompatible binding".into());
         }
+        let inputs = Self {
+            written,
+            instructions,
+            slots,
+            defaults,
+            mode,
+        };
+        let declaration_order = matches!(binding, ArgumentBinding::ResolvedDeclarationOrder { .. });
+        for position in 0..written.len() {
+            let slot = inputs.slot(position);
+            if declaration_order && position > 0 && inputs.slot(position - 1) >= slot {
+                return Err("unsupported Body IR binding outside declaration order".into());
+            }
+            if !instructions.get(slot).is_some_and(|operand| {
+                operand.source == OperandSource::Written(position)
+                    && operand.ty.is_some()
+                    && input_access(&operand.access, native).is_some()
+            }) {
+                return Err("native call changed a written operand position or ABI".into());
+            }
+        }
+        let issued_defaults = instructions.iter().enumerate().filter_map(|(slot, operand)| {
+            (operand.source == OperandSource::Default(slot)
+                && operand.ty.is_some()
+                && input_access(&operand.access, native).is_some())
+            .then_some(slot)
+        });
+        if !issued_defaults.eq(defaults.iter().copied()) {
+            return Err("native source call changed its omitted operand positions".into());
+        }
+        Ok(inputs)
     }
-    operands
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| "native named call lost a bound operand".into())
+
+    /// Place one authored operand into its already validated ABI slot.
+    fn slot(&self, position: usize) -> usize {
+        self.slots.map_or(position, |slots| slots[position].slot)
+    }
+
+    /// Materialize operands in source evaluation order and return them in declaration order.
+    pub(crate) fn materialize(
+        self,
+        builder: &mut Builder,
+        span: &SourceSpan,
+        source: Option<(&BodyIrModule, &Body)>,
+    ) -> Result<Vec<Operand>, String> {
+        let (native, offset) = match self.mode {
+            InvocationInputs::Native => (true, 0),
+            InvocationInputs::Source { offset } => (false, offset),
+        };
+        let mut operands = std::iter::repeat_with(|| None)
+            .take(self.instructions.len())
+            .collect::<Vec<_>>();
+        for (written, argument) in self.written.iter().enumerate() {
+            let slot = self.slot(written);
+            let instruction = &self.instructions[slot];
+            let (Some(value), Some(ty), Some(access)) = (
+                argument.as_one(),
+                instruction.ty.as_ref(),
+                input_access(&instruction.access, native),
+            ) else {
+                return Err("native call lost its prepared argument ABI".into());
+            };
+            operands[slot] = Some(builder.at_helper_site(HelperSite::CallInput(slot + offset), |builder| {
+                let materialize =
+                    |builder: &mut Builder| call_argument_operand(builder, value, ty, span, native, access);
+                if native || offset != 0 {
+                    materialize(builder)
+                } else {
+                    builder.at_scalar_input(OperationInput::BoundParameter(slot), value, materialize)
+                }
+            })?);
+        }
+        if let Some((module, body)) = source {
+            for &slot in self.defaults {
+                let instruction = &self.instructions[slot];
+                let (Some(ty), Some(access)) = (instruction.ty.as_ref(), input_access(&instruction.access, false))
+                else {
+                    return Err("native source call lost its prepared default ABI".into());
+                };
+                operands[slot] = Some(crate::defaults::evaluate_default_input(
+                    module,
+                    builder,
+                    body,
+                    slot,
+                    (ty, access),
+                    span,
+                    false,
+                )?);
+            }
+        }
+        operands
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| "native call lost a bound operand".into())
+    }
 }
 
 /// Interpret the admitted argument action as the input contract used by native parameter emission.

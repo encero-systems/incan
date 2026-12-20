@@ -111,29 +111,30 @@ pub(crate) fn selected_method_request(
     )))
 }
 
-/// Whether one ordinary receiver loan fully determines this source method's invocation ABI.
-pub(crate) fn supports_receiver_only_call(
+/// Whether the caller can use the prepared receiver and complete binding for this ordinary source method.
+pub(crate) fn supports_positioned_method(
     module: &BodyIrModule,
     program: &ProgramContext,
     body: &Body,
+    arity: usize,
 ) -> Result<bool, String> {
     let Some(identity) = &body.canonical else {
         return Ok(false);
     };
-    let [receiver] = body.params.as_slice() else {
-        return Ok(false);
-    };
-    Ok(body.type_parameters.is_empty()
+    Ok(body.params.len() == arity
+        && body.type_parameters.is_empty()
         && !body.is_async
         && !body.span.is_generated()
         && !module.body_is_trait_default(body)
         && !crate::callable_calls::retained_trait_slot(module, identity)
         && matches!(body.return_type, IncanType::Primitive(_))
         && body.explicit_result_dependency().is_none()
-        && matches!(
-            receiver.input_access,
-            IncanInputAccess::Inferred | IncanInputAccess::InferredShared
-        )
+        && body.params.iter().all(|parameter| {
+            matches!(
+                parameter.input_access,
+                IncanInputAccess::Inferred | IncanInputAccess::InferredShared
+            )
+        })
         && !program.constructors.open_callees.contains_key(identity)
         && !program.recorded.is_generator(body)?)
 }
@@ -147,7 +148,8 @@ pub(crate) fn declare_method_operands(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
-) -> Result<(), String> {
+    retain_invocation: bool,
+) -> Result<Vec<(PlanType, IncanInputAccess)>, String> {
     let method = &frame.module.bodies[selected.position];
     let arguments = &selected.arguments;
     let writable = method
@@ -172,8 +174,13 @@ pub(crate) fn declare_method_operands(
             effects,
             |_, _, _| {},
         )?;
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let mut parameters = if retain_invocation {
+        Vec::with_capacity(call.ordinary_operands().len())
+    } else {
+        Vec::new()
+    };
     for input in call.ordinary_operands() {
         let parameter = method
             .params
@@ -196,8 +203,11 @@ pub(crate) fn declare_method_operands(
             externals,
             effects,
         )?;
+        if retain_invocation {
+            parameters.push((expected, parameter.input_access));
+        }
     }
-    Ok(())
+    Ok(parameters)
 }
 
 /// Read the concrete receiver carrier from its retained whole slot or canonical checked projection.

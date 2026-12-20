@@ -29,6 +29,7 @@ pub(super) enum RecipeOmission {
     SourceCall,
     GenericSourceCall,
     SourceReceiverCall,
+    SourceReceiverSlots,
     SourceDefaultCall,
     GenericCallback,
 }
@@ -63,6 +64,7 @@ impl RecipeOmission {
             Self::SourceCall => "sum_nested",
             Self::GenericSourceCall => "call_declared_generic",
             Self::SourceReceiverCall => "call_declared_method",
+            Self::SourceReceiverSlots => "call_declared_method_slots",
             Self::SourceDefaultCall => "format_with_omitted_input",
             Self::GenericCallback => "invoke_layout_check",
         }
@@ -121,6 +123,7 @@ impl RecipeOmission {
                         | Self::SourceCall
                         | Self::GenericSourceCall
                         | Self::SourceReceiverCall
+                        | Self::SourceReceiverSlots
                         | Self::SourceDefaultCall,
                     OperationRoute::Call(CallOperation::Declared(_))
                 )

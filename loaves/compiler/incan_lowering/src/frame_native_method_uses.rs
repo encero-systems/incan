@@ -354,7 +354,20 @@ impl FrameSelection<'_> {
         if let Some((method, receiver_type)) =
             crate::frame_method_arguments::selected_method_request(self, call, &owner, &selected, intrinsics, carriers)?
         {
-            crate::frame_method_arguments::declare_method_operands(
+            let frame = &self.module.bodies[method.position];
+            let invocation = if let Some(address) = address.filter(|_| {
+                call.uses_positioned_receiver_abi() && selected.identity == call.target && selected.adoption.is_none()
+            }) && crate::frame_method_arguments::supports_positioned_method(
+                self.module,
+                self.program,
+                frame,
+                call.operands.len(),
+            )? {
+                Some(address)
+            } else {
+                None
+            };
+            let parameters = crate::frame_method_arguments::declare_method_operands(
                 self,
                 call,
                 (&owner, &method),
@@ -362,12 +375,9 @@ impl FrameSelection<'_> {
                 &span,
                 &mut dependencies.externals,
                 &mut dependencies.calls,
+                invocation.is_some(),
             )?;
-            let frame = &self.module.bodies[method.position];
-            if let Some(address) = address.filter(|_| {
-                call.uses_positioned_receiver_abi() && selected.identity == call.target && selected.adoption.is_none()
-            }) && crate::frame_method_arguments::supports_receiver_only_call(self.module, self.program, frame)?
-            {
+            if let Some(address) = invocation {
                 let result = crate::layout_types::native_source_type(
                     &self.program.constructors,
                     &self.program.nominals,
@@ -379,9 +389,10 @@ impl FrameSelection<'_> {
                 )?;
                 dependencies.operations.receiver_call(
                     address,
+                    call,
                     crate::classes::function_name(self.module, frame),
-                    receiver,
-                    receiver_type,
+                    (receiver, receiver_type),
+                    parameters,
                     result,
                     &span,
                 )?;

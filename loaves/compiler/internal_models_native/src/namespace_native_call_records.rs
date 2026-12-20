@@ -420,9 +420,9 @@ impl NativeCallFacts {
         &self.operands[usize::from(self.receiver_operand().is_some())..]
     }
 
-    /// Identify an ordinary synchronous method whose whole receiver supplies its only written input.
+    /// Identify an ordinary method with a whole receiver and explicit written-to-bound operand facts.
     pub fn uses_positioned_receiver_abi(&self) -> bool {
-        let [operand] = self.operands.as_slice() else {
+        let Some((operand, ordinary)) = self.operands.split_first() else {
             return false;
         };
         self.target.kind == SemanticSourceTargetKind::Method
@@ -436,6 +436,7 @@ impl NativeCallFacts {
             && operand.fields.is_empty()
             && operand.indexed_field.is_empty()
             && operand.payload_steps.is_empty()
+            && ordinary.iter().all(|input| input.parameter > 0)
             && self.arguments.is_empty()
             && self.defaults.is_empty()
             && self.trait_arguments.is_none()

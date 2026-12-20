@@ -122,13 +122,14 @@ impl OperationClosure {
         Ok(())
     }
 
-    /// Close the receiver loan already selected by the checked method's native declaration.
+    /// Close the checked receiver loan and written bindings sharing this source method's declaration.
     pub(crate) fn receiver_call(
         &mut self,
         address: OperationAddress,
+        call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
         name: String,
-        slot: usize,
-        receiver: PlanType,
+        (slot, receiver): (usize, PlanType),
+        parameters: Vec<SourceParameter>,
         result: PlanType,
         span: &SourceSpan,
     ) -> Result<(), String> {
@@ -137,17 +138,31 @@ impl OperationClosure {
             PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..) => OperandAccess::Exclusive,
             _ => return Err("checked source receiver has an incompatible native loan".into()),
         };
-        self.planned_call(
-            address,
-            name,
-            vec![OperationOperand {
-                source: OperandSource::Local(slot),
-                access,
-                ty: Some(receiver),
-            }],
-            result,
-            span,
-        );
+        let receiver = OperationOperand {
+            source: OperandSource::Local(slot),
+            access,
+            ty: Some(receiver),
+        };
+        let count = parameters.len();
+        let ordinary = call.ordinary_operands();
+        if ordinary.len() != count {
+            return Err("checked source method lost a written parameter".into());
+        }
+        let written = ordinary
+            .iter()
+            .zip(parameters)
+            .enumerate()
+            .map(|(position, (input, (ty, access)))| {
+                // The checked receiver witness proves that each other bound parameter follows slot zero.
+                (
+                    input.parameter - 1,
+                    OperandSource::Written(position),
+                    source_input_access(access),
+                    Some(ty),
+                )
+            });
+        let operands = written_call_operands(count, Some(receiver), written)?;
+        self.planned_call(address, name, operands, result, span);
         Ok(())
     }
 

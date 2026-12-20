@@ -140,6 +140,7 @@ fn checked_bound_operands(
     args: &[ArgumentElement],
     receiver: Option<usize>,
 ) -> Option<Vec<internal_models_native::namespace_nominal_records::NativeOperandFacts>> {
+    let positioned = matches!(callee, Callee::Method(call) if positioned_receiver_method(call, args));
     let mut operands = match callee {
         Callee::Function(CallableTarget::Named(call)) if matches!(target.origin, SymbolOrigin::RustCrate(_)) => {
             if fixed_written_arguments(call, args) {
@@ -174,6 +175,15 @@ fn checked_bound_operands(
                 .into_iter()
                 .collect()
         }
+        Callee::Method(call) if positioned => {
+            crate::frame_native_operands::checked_positional_source_operands(body, &call.binding, &args[1..], true)
+                .into_iter()
+                .map(|mut operand| {
+                    operand.parameter += 1;
+                    operand
+                })
+                .collect()
+        }
         Callee::Method(call) if checked_source_method_operands(call, args) => {
             crate::frame_native_operands::checked_native_operands(body, &call.binding, &args[1..])
                 .into_iter()
@@ -185,12 +195,12 @@ fn checked_bound_operands(
         }
         _ => Vec::new(),
     };
-    if let Callee::Method(call) = callee {
+    if let Callee::Method(_) = callee {
         use internal_models_native::namespace_nominal_records::{
             CheckedOperandAccess, CheckedTextInput, NativeOperandFacts,
         };
 
-        if let Some(slot) = receiver.filter(|_| positioned_receiver_method(call, args)) {
+        if let Some(slot) = receiver.filter(|_| positioned) {
             operands.insert(
                 0,
                 NativeOperandFacts {
@@ -241,11 +251,13 @@ pub(crate) fn positioned_generic_arguments(
         && positioned_free_arguments(call, args)
 }
 
-/// Require a single ordinary whole receiver before closing a receiver-only source invocation.
+/// Require a whole receiver and complete checked written slots before closing an ordinary source invocation.
 pub(crate) fn positioned_receiver_method(call: &MethodTarget, args: &[ArgumentElement]) -> bool {
     use incan_semantics_core::body_ir::PlaceElem;
 
-    let [receiver] = args else { return false };
+    let Some((receiver, ordinary)) = args.split_first() else {
+        return false;
+    };
     let Some(Operand::Place(read)) = receiver.as_one() else {
         return false;
     };
@@ -259,7 +271,11 @@ pub(crate) fn positioned_receiver_method(call: &MethodTarget, args: &[ArgumentEl
         && call.intrinsic_carrier.is_none()
         && call.operation.is_none()
         && !crate::call_arguments::has_defaulted_slots(&call.binding)
-        && call.binding.slot_arguments().is_none_or(<[_]>::is_empty)
+        && call
+            .binding
+            .slot_arguments()
+            .is_none_or(|slots| slots.len() == ordinary.len())
+        && ordinary.iter().all(|argument| argument.as_one().is_some())
         && matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::MutBorrow)
         && read.place.local_id().is_some()
         && matches!(read.place.projection.as_slice(), [] | [PlaceElem::Deref])
