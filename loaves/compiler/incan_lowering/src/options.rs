@@ -1046,17 +1046,24 @@ pub fn lower_option_as_mut(
     Ok(())
 }
 
+/// The carrier a method reads, and whether that read is the checked last use of a carrier this frame owns.
+pub struct CarrierSource {
+    pub place: Place,
+    /// The carrier is consumed, so its present payload moves out of it instead of being copied.
+    pub consumed: bool,
+}
+
 /// Lower retained carrier predicates and eager defaults using the shared discriminant and payload machinery.
 pub fn lower_carrier_method_plan(
     builder: &mut Builder,
     option_method: Option<OptionMethodId>,
     result_method: Option<ResultMethodId>,
-    source: Place,
+    source: CarrierSource,
     target: Place,
     fallback: Option<PlanOperand>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let (_, declaration) = carrier_layout(builder, &place_type(&builder.locals, &source))?;
+    let (_, declaration) = carrier_layout(builder, &place_type(&builder.locals, &source.place))?;
     let mut present = if declaration.carrier == Carrier::Option { 1 } else { 0 };
     let predicate = matches!(option_method, Some(OptionMethodId::IsSome | OptionMethodId::IsNone))
         || matches!(result_method, Some(ResultMethodId::IsOk | ResultMethodId::IsErr));
@@ -1064,7 +1071,7 @@ pub fn lower_carrier_method_plan(
         if option_method == Some(OptionMethodId::IsNone) || result_method == Some(ResultMethodId::IsErr) {
             present = 1 - present;
         }
-        let condition = variant_condition(builder, &source, present, span);
+        let condition = variant_condition(builder, &source.place, present, span);
         builder.emit(plan_assign(target, RvalueKind::Use(condition), span));
         return Ok(());
     }
@@ -1090,12 +1097,25 @@ fn payload_owns(ty: &PlanType) -> bool {
     !numeric_carrier(ty) && *ty != PlanType::Bool && *ty != PlanType::Unit
 }
 
+/// Read the selected payload: a consumed carrier gives it up, any other carrier keeps it and the read copies it.
+fn selected_payload(
+    builder: &mut Builder,
+    source: &CarrierSource,
+    payload: Place,
+    span: &SourceSpan,
+) -> Result<PlanOperand, String> {
+    if source.consumed {
+        return Ok(read_place(payload, true, span));
+    }
+    carrier_payload_value(builder, payload, span)
+}
+
 /// Select the active borrowed payload, or fail through the runtime exactly as legacy's `unwrap` does.
 fn lower_carrier_unwrap(
     builder: &mut Builder,
     declaration: &EnumDeclaration,
     present: i64,
-    source: Place,
+    source: CarrierSource,
     target: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
@@ -1103,7 +1123,7 @@ fn lower_carrier_unwrap(
     let selected = builder.new_block(span);
     let missing = builder.new_block(span);
     let incoming = builder.owned.clone();
-    let condition = variant_condition(builder, &source, present, span);
+    let condition = variant_condition(builder, &source.place, present, span);
     builder.finish(TerminatorKind::SwitchBool(condition, missing, selected), span);
     // `None` fails with the standard message; `Err` passes a clone of its payload so the message renders it as Debug.
     builder.select(missing);
@@ -1112,15 +1132,15 @@ fn lower_carrier_unwrap(
         unwrap_failure(builder, "unwrap_none", Vec::new(), Vec::new(), unit, span);
     } else {
         let error_type = declaration.variants[table_position(1 - present)].fields[0].clone();
-        let error_place = carrier_payload_place(&source, 1 - present, error_type.clone(), span)?;
+        let error_place = carrier_payload_place(&source.place, 1 - present, error_type.clone(), span)?;
         let error = carrier_payload_value(builder, error_place, span)?;
         unwrap_failure(builder, "unwrap_err", vec![error_type], vec![error], unit, span);
     }
     builder.finish(TerminatorKind::Unreachable, span);
     builder.select(selected);
     builder.owned = incoming;
-    let projected = carrier_payload_place(&source, present, payload_type.clone(), span)?;
-    let payload = carrier_payload_value(builder, projected, span)?;
+    let projected = carrier_payload_place(&source.place, present, payload_type.clone(), span)?;
+    let payload = selected_payload(builder, &source, projected, span)?;
     let value = RvalueKind::Use(payload);
     track_rvalue_moves(builder, &value);
     let local = target.local;
@@ -1156,7 +1176,7 @@ fn lower_carrier_default(
     builder: &mut Builder,
     declaration: &EnumDeclaration,
     present: i64,
-    (source, target): (Place, Place),
+    (source, target): (CarrierSource, Place),
     fallback: PlanOperand,
     span: &SourceSpan,
 ) -> Result<(), String> {
@@ -1165,11 +1185,11 @@ fn lower_carrier_default(
     let missing = builder.new_block(span);
     let join = builder.new_block(span);
     let owners = builder.owned.clone();
-    let condition = variant_condition(builder, &source, present, span);
+    let condition = variant_condition(builder, &source.place, present, span);
     builder.finish(TerminatorKind::SwitchBool(condition, missing, selected), span);
     builder.select(selected);
-    let projected = carrier_payload_place(&source, present, payload_type.clone(), span)?;
-    let payload = carrier_payload_value(builder, projected, span)?;
+    let projected = carrier_payload_place(&source.place, present, payload_type.clone(), span)?;
+    let payload = selected_payload(builder, &source, projected, span)?;
     let value = RvalueKind::Use(payload);
     track_rvalue_moves(builder, &value);
     builder.emit(plan_assign(target.clone(), value, span));

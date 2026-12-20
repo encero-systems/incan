@@ -5,8 +5,8 @@ use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_mir_plan_native::{
-    Carrier, EnumDeclaration, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
-    carrier_position, place as plan_place,
+    Carrier, EnumDeclaration, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
+    assign as plan_assign, carrier_position, place as plan_place,
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
@@ -31,7 +31,7 @@ use crate::list_values::{indexed_read, value_operand};
 use crate::lists::is_exclusive_borrow;
 use crate::model_lists::structural_prefix;
 use crate::options::{
-    carrier_layout, lower_carrier_method_plan, none_operand, propagate_result, replace_owned_destination,
+    CarrierSource, carrier_layout, lower_carrier_method_plan, none_operand, propagate_result, replace_owned_destination,
 };
 use crate::plan_indices::{plan_index, table_position};
 use crate::statements::{carrier_payload, is_nominal_type};
@@ -361,6 +361,10 @@ pub fn lower_carrier_method(
             }
             let output = observation.emit(builder, PlanType::Bool, Vec::new(), span, |frame, source| {
                 let target = temporary(frame, PlanType::Bool, span);
+                let source = CarrierSource {
+                    place: source,
+                    consumed: false,
+                };
                 lower_carrier_method_plan(frame, option_method, result_method, source, target.clone(), None, span)?;
                 Ok(read_place(target, false, span))
             })?;
@@ -414,7 +418,24 @@ pub fn lower_carrier_method(
         fallback = Some(boundary_operand(builder, value, &ty, span)?);
     }
     let target = call_destination(builder, destination, ty, span)?;
+    let source = CarrierSource {
+        consumed: unwrap && consumes_owned_carrier(builder, arguments, &source),
+        place: source,
+    };
     lower_carrier_method_plan(builder, option_method, result_method, source, target, fallback, span)
+}
+
+/// Whether the checked body reads a whole carrier this frame owns for the last time, so the read may consume it.
+fn consumes_owned_carrier(builder: &Builder, arguments: &[ArgumentElement], source: &Place) -> bool {
+    let Some(SourceOperand::Place(read)) = arguments.first().and_then(ArgumentElement::as_one) else {
+        return false;
+    };
+    read.fact == OwnershipFact::Move
+        && read.place.projection.is_empty()
+        && read.place.global().is_none()
+        && source.projection == Projection::Whole
+        && builder.owned.contains(&source.local)
+        && matches!(place_type(&builder.locals, source), PlanType::Enum(..))
 }
 
 /// The place a carrier method reads: the exact scalar referent, a static snapshot, or a copy of a list element.
