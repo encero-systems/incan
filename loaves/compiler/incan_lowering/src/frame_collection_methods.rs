@@ -98,6 +98,11 @@ pub(crate) fn checked_collection_method(body: &Body, statement: &Statement) -> O
         }
         _ => (None, read.place.projection.as_slice()),
     };
+    // A local that holds a loan of the collection is read through that loan, as a whole receiver.
+    let fields = match fields {
+        [PlaceElem::Deref, fields @ ..] if holds_loan(body, &read.place) => fields,
+        fields => fields,
+    };
     let (fields, receiver_index, receiver_path) = match checked_collection_fields_in(fields) {
         Some(fields) => (fields, receiver_index, None),
         None if matches!(method, CheckedCollectionMethod::List(_))
@@ -129,6 +134,19 @@ pub(crate) fn checked_collection_method(body: &Body, statement: &Statement) -> O
         start: statement.span.start,
         text_literal: None,
     })
+}
+
+/// Whether the receiver's local is itself a shared or exclusive loan.
+fn holds_loan(body: &Body, place: &incan_semantics_core::body_ir::Place) -> bool {
+    place
+        .local_id()
+        .and_then(|local| body.locals.get(local.index()))
+        .is_some_and(|local| {
+            matches!(
+                local.ty,
+                incan_semantics_core::IncanType::Ref(_) | incan_semantics_core::IncanType::RefMut(_)
+            )
+        })
 }
 
 /// Whether checked written values enter the mutated collection's owned element slots.

@@ -118,6 +118,20 @@ const KEYED_BYTE_ELEMENTS: &str = concat!(
     "    return 0\n",
 );
 
+/// A dictionary field reached through a list element lists its keys and tests membership in each value.
+const PROJECTED_DICTIONARY_KEYS: &str = concat!(
+    "model Roots:\n",
+    "    pub project: str\n",
+    "    pub registrations: dict[str, list[str]]\n\n",
+    "def main() -> int:\n",
+    "    registrations = [Roots(project=\"p\", registrations={\"a\": [\"x\"], \"b\": [\"y\"]})]\n",
+    "    identity = \"x\"\n",
+    "    entries = registrations[0].registrations\n",
+    "    labels = [label for label in entries.keys() if identity in entries[label]]\n",
+    "    assert labels == [\"a\"]\n",
+    "    return 0\n",
+);
+
 /// Sorted copies of two list ranges compare by element, with the list displayed in the failure message.
 const SORTED_RANGES: &str = concat!(
     "def main() -> int:\n",
@@ -176,6 +190,12 @@ fn checked_comprehensions_read_dictionaries_by_text_key() -> Result<(), Box<dyn 
 #[test]
 fn checked_comprehensions_compare_keyed_byte_elements() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(KEYED_BYTE_ELEMENTS, "keyed-byte-elements")
+}
+
+/// A projected dictionary lists its keys and tests membership in its values.
+#[test]
+fn checked_projected_dictionaries_list_their_keys() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(PROJECTED_DICTIONARY_KEYS, "projected-dictionary-keys")
 }
 
 /// Sorted list ranges compare by element.
