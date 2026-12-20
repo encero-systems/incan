@@ -452,7 +452,7 @@ pub enum OperandSource {
 }
 
 /// Operand acquisition selected using the declaration's resolved storage and ownership.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum OperandAccess {
     /// Transfer the value out of its checked storage.
     Move,

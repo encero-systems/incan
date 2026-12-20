@@ -34,6 +34,10 @@ pub(super) enum RecipeOmission {
     SourceReceiverSlots,
     SourceDefaultCall,
     GenericCallback,
+    ValidationError,
+    UnwrapNone,
+    UnwrapErr,
+    ModelJson,
 }
 
 impl RecipeOmission {
@@ -71,6 +75,10 @@ impl RecipeOmission {
             Self::SourceReceiverSlots => "call_declared_method_slots",
             Self::SourceDefaultCall => "format_with_omitted_input",
             Self::GenericCallback => "invoke_layout_check",
+            Self::ValidationError => "make_selected_error",
+            Self::UnwrapNone => "unwrap_selected_option",
+            Self::UnwrapErr => "unwrap_selected_result",
+            Self::ModelJson => "write_selected_json",
         }
     }
 
@@ -95,6 +103,24 @@ impl RecipeOmission {
                         Some(PlanType::Closure(_) | PlanType::NativeClosure(..) | PlanType::BorrowingClosure(_))
                     )
                 });
+        }
+        if matches!(self, Self::ValidationError) {
+            use incan_mir_plan_native::PlanType;
+            use incan_mir_plan_native::operation_recipe::OperationResult;
+            return matches!(route, OperationRoute::Call(CallOperation::Declared(_)))
+                && recipe.result == OperationResult::Temporary(PlanType::ValidationError);
+        }
+        if matches!(self, Self::UnwrapNone | Self::UnwrapErr) {
+            use incan_mir_plan_native::PlanType;
+            use incan_mir_plan_native::operation_recipe::OperationResult;
+            return matches!(route, OperationRoute::Call(CallOperation::Declared(_)))
+                && recipe.result == OperationResult::Temporary(PlanType::Unit)
+                && recipe.operands.len() == usize::from(matches!(self, Self::UnwrapErr));
+        }
+        if matches!(self, Self::ModelJson) {
+            use incan_mir_plan_native::operation_recipe::OperandAccess;
+            return matches!(route, OperationRoute::Call(CallOperation::Declared(_)))
+                && matches!(recipe.operands.as_slice(), [operand] if operand.access == OperandAccess::Shared);
         }
         if matches!(self, Self::GuardedNone) {
             return matches!(route, OperationRoute::Compare(comparison)

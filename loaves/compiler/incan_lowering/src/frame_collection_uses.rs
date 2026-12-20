@@ -748,7 +748,8 @@ fn declare_collection_value(
     if let CollectionCallKind::CarrierRead(read) = &call.kind {
         return crate::frame_carrier_methods::declare_carrier_read(
             frame, call.local, read, intrinsics, span, externals, effects,
-        );
+        )
+        .map(|_| ());
     }
     if let CollectionCallKind::CarrierWrite {
         fields,

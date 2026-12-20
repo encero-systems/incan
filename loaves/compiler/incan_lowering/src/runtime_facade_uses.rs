@@ -68,7 +68,10 @@ pub(crate) fn visit_checked_call_facades(
             visit_text_borrow_facade(body, value, &mut retain);
         }
     }
-    calls.iter().copied().for_each(retain);
+    for &path in calls {
+        let position = FrameRuntimeCall::positioned_call(path).map(|_| OperationInput::Primary);
+        emit(path, position);
+    }
 }
 
 /// Select fixed native ABIs from the exact checker-selected builtin and its accepted argument shape.

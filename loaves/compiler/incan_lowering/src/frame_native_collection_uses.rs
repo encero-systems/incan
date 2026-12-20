@@ -1,5 +1,6 @@
 //! Prepare checked collection calls and any native iterator helper bodies they require.
 
+use incan_mir_plan_native::operation_recipe::OperandAccess;
 use incan_mir_plan_native::{EnumDeclaration, SourceSpan};
 use internal_models_native::namespace_nominal_records::{CollectionCallFacts, CollectionCallKind};
 
@@ -96,6 +97,27 @@ impl FrameSelection<'_> {
                     )?;
                     dependencies.externals.extend(selected.view);
                     dependencies.externals.push(selected.contains);
+                }
+                return Ok(());
+            }
+            CollectionCallKind::CarrierRead(read) if read.fallback.is_none() && read.fallback_operand.is_none() => {
+                let failure = crate::frame_carrier_methods::declare_carrier_read(
+                    self,
+                    call.local,
+                    read,
+                    intrinsics,
+                    span,
+                    &mut dependencies.externals,
+                    &mut dependencies.calls,
+                )?;
+                let address = dependencies.operations.fact_address(
+                    position.map(|position| (OperationFactKind::Collection, position)),
+                    lexical.map(|(branches, statement)| (branches, statement, OperationInput::Result)),
+                );
+                if let (Some(address), Some(failure)) = (address, failure) {
+                    dependencies
+                        .operations
+                        .declared_call(address, &failure, OperandAccess::Move);
                 }
                 return Ok(());
             }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use incan_mir_plan_native::{CalleeKind, PlanType, SharedShape};
+use incan_mir_plan_native::{PlanType, SharedShape};
 use incan_semantics_core::body_ir::{
     BodyIrModule, EnumDeclaration, NominalDeclaration, StaticDeclaration, StaticInitializer, ValueEnumDeclaration,
 };
@@ -22,7 +22,17 @@ use crate::signature_lifetimes::NominalSignatures;
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DisplayFunction {
     pub owner: i64,
-    pub callee: CalleeKind,
+    pub selection: DisplaySelection,
+}
+
+/// The display method selected once for a nominal: its checked source body, or the native entry an SDK item
+/// publishes. Declaration preparation and lowering both read this value; neither selects again.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum DisplaySelection {
+    /// The checked source body's function symbol.
+    Source(String),
+    /// The SDK item's native path, entered with the shared-receiver ABI of `model_display_declaration`.
+    Native(String),
 }
 
 /// Checked tables, body positions, arithmetic policy and diagnostic policy shared across frames.

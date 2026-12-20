@@ -137,6 +137,10 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             RecipeOmission::SourceReceiverSlots,
             RecipeOmission::SourceDefaultCall,
             RecipeOmission::GenericCallback,
+            RecipeOmission::ValidationError,
+            RecipeOmission::UnwrapNone,
+            RecipeOmission::UnwrapErr,
+            RecipeOmission::ModelJson,
         ],
     )
 }

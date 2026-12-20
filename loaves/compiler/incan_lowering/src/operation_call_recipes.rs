@@ -85,6 +85,72 @@ impl OperationClosure {
         Ok(())
     }
 
+    /// Close a compiler-selected native call from the same declaration it adds to the frame's roster. Each written
+    /// operand fills the declared parameter at its own position.
+    pub(crate) fn declared_call(
+        &mut self,
+        address: OperationAddress,
+        external: &incan_mir_plan_native::ExternalFunction,
+        access: OperandAccess,
+    ) {
+        let effect = self.external_effect(external);
+        self.written_call(
+            address,
+            effect,
+            &external.parameters,
+            access,
+            external.return_type.clone(),
+        );
+    }
+
+    /// Close a compiler-selected source root with the same written operand rule as a declared native call.
+    pub(crate) fn planned_root_call(
+        &mut self,
+        address: OperationAddress,
+        name: String,
+        (parameters, access): (&[PlanType], OperandAccess),
+        result: PlanType,
+        span: &SourceSpan,
+    ) {
+        let effect = self.table.effects.len();
+        self.table.effects.push(OperationEffect::Target {
+            callee: Callee {
+                kind: CalleeKind::Planned(name),
+                span: span.clone(),
+            },
+            external: None,
+            declaration: None,
+        });
+        self.written_call(address, effect, parameters, access, result);
+    }
+
+    /// Bind each written operand to the parameter at its own position and retain the declared result ABI.
+    fn written_call(
+        &mut self,
+        address: OperationAddress,
+        effect: usize,
+        parameters: &[PlanType],
+        access: OperandAccess,
+        result: PlanType,
+    ) {
+        use incan_mir_plan_native::operation_recipe::CallOperation;
+        let operands = parameters
+            .iter()
+            .enumerate()
+            .map(|(written, ty)| OperationOperand {
+                source: OperandSource::Written(written),
+                access,
+                ty: Some(ty.clone()),
+            })
+            .collect();
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Call(CallOperation::Declared(effect)),
+            operands,
+            result: OperationResult::Temporary(result),
+        });
+    }
+
     /// Retain the selected source ABI in its bound slots after preparing the same written inputs. The checked call's
     /// `receiver_slots` leading slots name the invoked callable value, so the callee's slots follow them.
     pub(crate) fn source_call(

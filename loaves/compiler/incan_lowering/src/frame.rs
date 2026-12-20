@@ -663,6 +663,15 @@ pub(crate) fn emit_declared_external(
     }
 }
 
+/// The callee of a selected native declaration, monomorphic or instantiated with its declared type arguments.
+pub(crate) fn declared_callee(declaration: &ExternalFunction) -> CalleeKind {
+    if declaration.type_arguments.is_empty() {
+        CalleeKind::External(declaration.path.clone())
+    } else {
+        CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone())
+    }
+}
+
 /// Wrap a plan constant as an operand.
 pub fn literal(constant: Constant, span: &SourceSpan) -> Operand {
     Operand {

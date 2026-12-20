@@ -2,10 +2,10 @@
 
 use super::{FrameAddress, OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames, semantic_digest};
 use crate::LoweringError;
+use crate::frame::declared_callee;
 use crate::function_frames::LoweredFrame;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::plan_product_inputs::{NativeExecutableInput, native_executable_input};
-use crate::runtime_calls::runtime_selection;
 use crate::type_parameters::Instance;
 use incan_semantics_core::body_ir::Body;
 use std::sync::Arc;
@@ -150,7 +150,7 @@ impl PreparedOrdinaryFrames {
         let declared = &self.pending[owner].runtime_inputs;
         let mut redirected = false;
         for external in &product.1 {
-            let selected = runtime_selection(external);
+            let selected = declared_callee(external);
             if self.runtime.binding(&selected).is_some() {
                 if !declared.contains(&selected) {
                     return Err(format!(
@@ -168,7 +168,7 @@ impl PreparedOrdinaryFrames {
             }
             product
                 .1
-                .retain(|external| self.runtime.binding(&runtime_selection(external)).is_none());
+                .retain(|external| self.runtime.binding(&declared_callee(external)).is_none());
         }
         Ok(())
     }

@@ -23,7 +23,7 @@ use crate::layout_types::native_source_type;
 use crate::list_methods::materialized_receiver;
 use crate::options::carrier_layout;
 use crate::plan_indices::table_position;
-use crate::program_context::ProgramContext;
+use crate::program_context::{DisplaySelection, ProgramContext};
 use crate::sequence_builtins::text_argument;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::type_parameters::substitute;
@@ -46,6 +46,27 @@ pub fn nominal_place(builder: &mut Builder, value: &SourceOperand, span: &Source
     match place_type(&builder.locals, &place) {
         PlanType::Model(..) => Ok(Some(place)),
         _ => Ok(None),
+    }
+}
+
+/// Lend a whole model or enum operand to a writer whose parameter borrows it, from its retained storage.
+pub(crate) fn lend_nominal(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Operand, String> {
+    if let Some(place) = nominal_place(builder, value, span)? {
+        let ty = place_type(&builder.locals, &place);
+        return borrow_model(builder, place, &ty, span);
+    }
+    let SourceOperand::Place(read) = value else {
+        return Err("unsupported Body IR JSON writer operand".into());
+    };
+    let place = scalar_place(builder, &read.place, span)?;
+    match place_type(&builder.locals, &place) {
+        PlanType::Enum(owner, name) => {
+            let reference = temporary(builder, PlanType::EnumRef(owner, name), span);
+            builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(place), span));
+            Ok(read_place(reference, false, span))
+        }
+        PlanType::ModelRef(..) | PlanType::EnumRef(..) => Ok(read_place(place, false, span)),
+        _ => Err("unsupported Body IR JSON writer nominal operand".into()),
     }
 }
 
@@ -184,9 +205,9 @@ pub fn display_model_place(builder: &mut Builder, place: Place, span: &SourceSpa
 
 /// Call the exact validated source body or SDK item; a crate call keeps its metadata-checked shared signature.
 fn display_checked_model(builder: &mut Builder, owner: i64, place: Place, span: &SourceSpan) -> Result<Place, String> {
-    // The call consumes its selected callee, while the program mapping remains shared.
-    let callee = checked_model_display_callee(&builder.program, owner).cloned();
-    let Some(callee) = callee else {
+    // The call consumes its selected display, while the program mapping remains shared.
+    let selection = checked_model_display(&builder.program, owner).cloned();
+    let Some(selection) = selection else {
         let name = &builder.nominals()[table_position(owner)].name;
         return Err(format!(
             "unsupported Body IR unavailable checked display body on {name}"
@@ -195,8 +216,8 @@ fn display_checked_model(builder: &mut Builder, owner: i64, place: Place, span: 
     let ty = place_type(&builder.locals, &place);
     let argument = borrow_model(builder, place, &ty, span)?;
     let result = temporary(builder, PlanType::String, span);
-    match callee {
-        CalleeKind::Planned(symbol) => {
+    match selection {
+        DisplaySelection::Source(symbol) => {
             terminate_call(
                 builder,
                 CalleeKind::Planned(symbol),
@@ -205,24 +226,23 @@ fn display_checked_model(builder: &mut Builder, owner: i64, place: Place, span: 
                 span,
             );
         }
-        CalleeKind::External(path) => {
+        DisplaySelection::Native(path) => {
             let name = &builder.nominals()[table_position(owner)].name;
             let declaration = model_display_declaration(path, owner, name, span);
             emit_declared_external(builder, declaration, vec![argument], result.clone(), span);
         }
-        _ => return Err("unsupported Body IR checked display callee kind".into()),
     }
     builder.owned.push(result.local);
     Ok(result)
 }
 
 /// Lend the validated display method selected for the exact closed nominal owner.
-pub(crate) fn checked_model_display_callee(program: &ProgramContext, owner: i64) -> Option<&CalleeKind> {
+pub(crate) fn checked_model_display(program: &ProgramContext, owner: i64) -> Option<&DisplaySelection> {
     program
         .display_functions
         .iter()
         .find(|display| display.owner == owner)
-        .map(|display| &display.callee)
+        .map(|display| &display.selection)
 }
 
 /// Declare the compiled display method that lends the original model and returns owned text.

@@ -302,8 +302,8 @@ pub(super) fn visit_call_inputs<'a>(
             visit(DeclaredFrameInput::Runtime(path), start);
         });
         let input = match json {
-            JsonOperand::Stored(local) => DeclaredFrameInput::TypedRuntime(crate::json_builtins::JSON_TEXT, local),
-            JsonOperand::Literal(path) => DeclaredFrameInput::Runtime(path),
+            JsonOperand::Stored(local) => DeclaredFrameInput::JsonWriter(crate::json_builtins::JSON_TEXT, Some(local)),
+            JsonOperand::Literal(path) => DeclaredFrameInput::JsonWriter(path, None),
         };
         visit(input, start);
     }
@@ -319,7 +319,7 @@ pub(super) fn visit_call_inputs<'a>(
     } else {
         crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path, position| {
             let input = match (site, position) {
-                (Some(_), Some(position)) => DeclaredFrameInput::DisplayFormat(path, position),
+                (Some(_), Some(position)) => DeclaredFrameInput::PositionedRuntime(path, position),
                 _ => DeclaredFrameInput::Runtime(path),
             };
             visit(input, start);

@@ -42,11 +42,20 @@ pub(crate) fn lower(
     destination: &Option<Place>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let declaration = claimed_external(claim, span)?;
+    let operands = closed_operands(builder, claim.recipe(), target, arguments, span, None)?;
+    let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+    emit_instantiated_external(builder, declaration, operands, output)
+}
+
+/// Rebuild the declared native signature from the claim's target, operand carriers and result ABI, so the emitted
+/// call and the frame's roster entry are the one value declaration preparation selected.
+pub(crate) fn claimed_external(claim: &OperationClaim, span: &SourceSpan) -> Result<ExternalFunction, String> {
     let (callee, result) = closed_signature(claim)?;
     let (path, type_arguments) = match callee {
         CalleeKind::External(path) => (path.clone(), Vec::new()),
         CalleeKind::Instantiated(path, types) => (path.clone(), types.clone()),
-        _ => return Err("native metadata call has an incompatible target".into()),
+        _ => return Err("native declared call has an incompatible target".into()),
     };
     let parameters = claim
         .recipe()
@@ -57,23 +66,31 @@ pub(crate) fn lower(
                 .ty
                 .as_ref()
                 .cloned()
-                .ok_or("native metadata call lost a parameter ABI")
+                .ok_or("native declared call lost a parameter ABI")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let operands = closed_operands(builder, claim.recipe(), target, arguments, span, None)?;
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    emit_instantiated_external(
-        builder,
-        ExternalFunction {
-            path,
-            type_arguments,
-            parameters,
-            return_type: result.clone(),
-            span: span.clone(),
-        },
-        operands,
-        output,
-    )
+    Ok(ExternalFunction {
+        path,
+        type_arguments,
+        parameters,
+        return_type: result.clone(),
+        span: span.clone(),
+    })
+}
+
+/// Emit the claimed native call with already materialized operands, retaining its declaration in the roster.
+pub(crate) fn emit_claimed_external(
+    builder: &mut Builder,
+    claim: &OperationClaim,
+    operands: Vec<Operand>,
+    output: incan_mir_plan_native::Place,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let declaration = claimed_external(claim, span)?;
+    if declaration.parameters.len() != operands.len() {
+        return Err("native declared call has an incompatible operand count".into());
+    }
+    emit_instantiated_external(builder, declaration, operands, output)
 }
 
 /// Call the admitted source owner while preserving the original result and explicit input profile.

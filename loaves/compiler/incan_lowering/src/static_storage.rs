@@ -23,8 +23,7 @@ use crate::collections::{
 };
 use crate::computed_statics::{
     ModuleInitializer, guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static,
-    linked_static, linked_static_item, module_initialization_externals, static_binding_suffix, static_initializer_name,
-    static_owner, unit_operand,
+    linked_static, linked_static_item, static_binding_suffix, static_initializer_name, static_owner, unit_operand,
 };
 use crate::decls::{ScalarCellOperation, static_slot};
 use crate::decorator_caches::{DecoratorDeclaration, DecoratorFrame};
@@ -224,7 +223,7 @@ fn computed_static_cell(
     initializer.name.clone_from(&cell.initializer);
     if let Some(module_initializer) = module_initialization {
         keys.push(key);
-        let externals = module_initialization_externals(module_initializer.signature().span);
+        let externals = module_initializer.externals().to_vec();
         inventories.functions.push(module_initializer.lower().into());
         inventories.merge_externals(externals)?;
     }

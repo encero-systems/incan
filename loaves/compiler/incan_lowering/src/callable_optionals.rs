@@ -87,7 +87,8 @@ pub(crate) struct OptionalAdapter {
     name: String,
     constructor: String,
     span: SourceSpan,
-    external: bool,
+    /// The implementation selected once when the adapter is queued; its header and its body both call it.
+    implementation: CalleeKind,
     exclusive: bool,
 }
 
@@ -175,14 +176,15 @@ pub(crate) fn adapt_named_item(
     let constructor = if let Some(adapter) = existing {
         adapter.constructor.clone()
     } else {
-        let external = builder.externals.iter().any(|declaration| declaration.path == item);
-        let implementation = if external {
-            CalleeKind::External(item.to_owned())
-        } else {
-            CalleeKind::Planned(item.to_owned())
-        };
-        let (header, environment) =
-            OptionalAdapterHeader::declare(&builder.name, implementation, item, caller_signature, exclusive, span)?;
+        let implementation = crate::function_items::function_item_callee(builder, item, span).kind;
+        let (header, environment) = OptionalAdapterHeader::declare(
+            &builder.name,
+            implementation.clone(),
+            item,
+            caller_signature,
+            exclusive,
+            span,
+        )?;
         let constructor = environment.signature().name.to_owned();
         builder.optional_adapters.push(OptionalAdapter {
             item: item.to_owned(),
@@ -192,7 +194,7 @@ pub(crate) fn adapt_named_item(
             name: header.name,
             constructor: constructor.clone(),
             span: span.clone(),
-            external,
+            implementation,
             exclusive,
         });
         synthesize(builder, environment.lower());
@@ -251,11 +253,7 @@ fn lower_optional_adapter(
         };
         operands.push(operand);
     }
-    let callee = if adapter.external {
-        CalleeKind::External(adapter.item.clone())
-    } else {
-        CalleeKind::Planned(adapter.item.clone())
-    };
+    let callee = adapter.implementation.clone();
     let output = temporary(&mut lifted, result.clone(), span);
     lower_callable_result(&mut lifted, callee, operands, output.clone(), result.clone(), span)?;
     finish_return(&mut lifted, read_place(output, owns_argument(result), span), span)?;

@@ -22,7 +22,7 @@ use super::{
 use crate::async_::{BoxedFutureDeclaration, declare_async_entry, evaluator_name};
 use crate::checked_values::SourcePositions;
 use crate::closure_evaluator::LiftedDeclaration;
-use crate::computed_statics::{ModuleInitializer, module_initialization_externals, static_owner};
+use crate::computed_statics::{ModuleInitializer, static_owner};
 use crate::decls::publish_local_layouts;
 use crate::decorator_caches::{CachedBindingFrame, DecoratorFrame};
 use crate::entry_frames::{AsyncRunner, IntegerEntry};
@@ -1121,7 +1121,7 @@ impl PreparedOrdinaryFrames {
             }
             if keys.insert(key) {
                 let initializer = ModuleInitializer::checked(&owner, key, forced, &cell.span);
-                let calls = module_initialization_externals(&cell.span);
+                let calls = initializer.externals().to_vec();
                 let runtime_inputs = self.runtime_inputs(&calls);
                 externals.merge(calls)?;
                 PendingFrame {

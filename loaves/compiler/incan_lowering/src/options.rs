@@ -11,9 +11,9 @@ use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_mir_plan_native::{
-    CalleeKind, Carrier, Constant, EnumDeclaration, EnumVariant, Operand as PlanOperand, OperandKind, Place, PlanType,
-    Projection, RvalueKind, SourceSpan, TerminatorKind, Unwind, assign as plan_assign, carrier_position,
-    place as plan_place, source_span,
+    Carrier, Constant, EnumDeclaration, EnumVariant, Operand as PlanOperand, OperandKind, Place, PlanType, Projection,
+    RvalueKind, SourceSpan, TerminatorKind, Unwind, assign as plan_assign, carrier_position, place as plan_place,
+    source_span,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, LoafCallable, Operand, OwnershipFact, Place as SourcePlace, StaticInitializer,
@@ -21,6 +21,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::body_ir::{Constant as SourceConstant, Pattern, ResultVariantKind};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, OPTIONAL_CALLABLE_INPUT, SymbolOrigin, generic};
+use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::body_index::BodyIndex;
 use crate::callable_optionals::optional_input;
@@ -1120,6 +1121,11 @@ fn lower_carrier_unwrap(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let payload_type = declaration.variants[table_position(present)].fields[0].clone();
+    let failure = if builder.operation_cursor.is_some() {
+        Some(builder.require_operation(OperationInput::Result)?)
+    } else {
+        None
+    };
     let selected = builder.new_block(span);
     let missing = builder.new_block(span);
     let incoming = builder.owned.clone();
@@ -1128,13 +1134,22 @@ fn lower_carrier_unwrap(
     // `None` fails with the standard message; `Err` passes a clone of its payload so the message renders it as Debug.
     builder.select(missing);
     let unit = temporary(builder, PlanType::Unit, span);
-    if declaration.carrier == Carrier::Option {
-        unwrap_failure(builder, "unwrap_none", Vec::new(), Vec::new(), unit, span);
-    } else {
-        let error_type = declaration.variants[table_position(1 - present)].fields[0].clone();
+    let error_type = (declaration.carrier != Carrier::Option)
+        .then(|| declaration.variants[table_position(1 - present)].fields[0].clone());
+    let mut arguments = Vec::new();
+    if let Some(error_type) = &error_type {
         let error_place = carrier_payload_place(&source.place, 1 - present, error_type.clone(), span)?;
-        let error = carrier_payload_value(builder, error_place, span)?;
-        unwrap_failure(builder, "unwrap_err", vec![error_type], vec![error], unit, span);
+        arguments.push(carrier_payload_value(builder, error_place, span)?);
+    }
+    if let Some(claim) = failure {
+        crate::calls::declared_call::emit_claimed_external(builder, &claim, arguments, unit, span)?;
+    } else {
+        let name = if error_type.is_some() {
+            "unwrap_err"
+        } else {
+            "unwrap_none"
+        };
+        unwrap_failure(builder, name, error_type.into_iter().collect(), arguments, unit, span);
     }
     builder.finish(TerminatorKind::Unreachable, span);
     builder.select(selected);
@@ -1151,7 +1166,8 @@ fn lower_carrier_unwrap(
     Ok(())
 }
 
-/// Call the runtime failure for an absent carrier payload; its type argument is the `Err` payload's carrier.
+/// Call the runtime failure for an absent carrier payload in a frame lowered without an issued table; its type
+/// argument is the `Err` payload's carrier.
 fn unwrap_failure(
     builder: &mut Builder,
     name: &str,
@@ -1162,11 +1178,7 @@ fn unwrap_failure(
 ) {
     let declaration = crate::frame_carrier_methods::unwrap_failure_declaration(name, type_arguments, span);
     // Keep the full instantiation next to the signature that declares it, as `list_call` does.
-    let callee = if declaration.type_arguments.is_empty() {
-        CalleeKind::External(declaration.path.clone())
-    } else {
-        CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone())
-    };
+    let callee = crate::frame::declared_callee(&declaration);
     builder.externals.push(declaration);
     terminate_call(builder, callee, arguments, destination, span);
 }

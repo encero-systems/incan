@@ -146,7 +146,7 @@ impl RuntimeDeclarations {
                 self.canonical(module, &external.path)
                     .is_ok_and(|identity| identity.is_some_and(|identity| self.compiled.contains_key(identity)))
             })
-            .map(runtime_selection)
+            .map(crate::frame::declared_callee)
             .collect()
     }
 }
@@ -666,7 +666,7 @@ pub fn retain_runtime_instances(
             externals.push(external);
             continue;
         }
-        if runtime_redirect(redirects, &runtime_selection(&external)).is_some() {
+        if runtime_redirect(redirects, &crate::frame::declared_callee(&external)).is_some() {
             continue;
         }
         if let Some(body) = governed.frames.program.runtime.body_position(
@@ -833,14 +833,6 @@ pub fn runtime_owned_slots(body: &Body, external: &ExternalFunction) -> Result<V
     Ok(owned)
 }
 
-/// The callee kind a call with this exact external signature names, as its redirect binding selects it.
-pub(crate) fn runtime_selection(external: &ExternalFunction) -> CalleeKind {
-    if external.type_arguments.is_empty() {
-        return CalleeKind::External(external.path.clone());
-    }
-    CalleeKind::Instantiated(external.path.clone(), external.type_arguments.clone())
-}
-
 /// Record a signature that needs native linkage, so later queue requests keep it without examining it.
 fn settle_native(redirects: &mut RuntimeRedirects, external: &ExternalFunction) {
     if external.type_arguments.is_empty() {
@@ -862,7 +854,7 @@ struct CompiledRuntimeBinding {
     symbol: String,
     target: CalleeKind,
     adapter: Option<RuntimeAdapter>,
-    external: Option<ExternalFunction>,
+    external: ExternalFunction,
 }
 
 /// Attach one compiled runtime implementation and share the same declaration with either body publisher.
@@ -880,9 +872,7 @@ fn retain_runtime_frame_call(
         retain_runtime_adapter(functions, adapter)?;
     }
     retain_runtime_redirect(redirects, external, binding.target, &binding.symbol)?;
-    if let Some(compiled) = binding.external {
-        externals.merge(vec![compiled])?;
-    }
+    externals.merge(vec![binding.external])?;
     Ok(true)
 }
 
@@ -893,7 +883,7 @@ fn declare_runtime_frame_call(
 ) -> Result<Option<CompiledRuntimeBinding>, String> {
     // 1. Read the governed frame selected by the public facade's canonical identity.
     let module = tables.module;
-    let Some((frame, callee)) = runtime_callable_frame(module, tables.program, &external.path)? else {
+    let Some((frame, native)) = runtime_callable_frame(module, tables.program, &external.path)? else {
         return Ok(None);
     };
     let nominals = &module.nominal_declarations;
@@ -921,28 +911,33 @@ fn declare_runtime_frame_call(
         "",
     )?;
     let symbol = function_name(module, frame);
-    // 2. Adapt declared storage; an exact ABI calls the compiled item directly.
-    let adapter = RuntimeAdapter::declare(module, external, &parameters, &result, &symbol, &callee)?;
+    // 2. The compiled callee itself owns the checked ABI rustc must verify; its callee is that declaration's.
+    let compiled = ExternalFunction {
+        path: native,
+        type_arguments: Vec::new(),
+        parameters,
+        return_type: result,
+        span: external.span.clone(),
+    };
+    let callee = crate::frame::declared_callee(&compiled);
+    // 3. Adapt declared storage; an exact ABI calls the compiled item directly.
+    let adapter = RuntimeAdapter::declare(
+        module,
+        external,
+        &compiled.parameters,
+        &compiled.return_type,
+        &symbol,
+        &callee,
+    )?;
     let target = adapter.as_ref().map_or_else(
         || callee.clone(),
         |adapter| CalleeKind::Planned(adapter.signature().name.to_owned()),
     );
-    // 3. The compiled callee itself owns the checked ABI rustc must verify.
-    let external = match callee {
-        CalleeKind::External(path) => Some(ExternalFunction {
-            path,
-            type_arguments: Vec::new(),
-            parameters,
-            return_type: result,
-            span: external.span.clone(),
-        }),
-        _ => None,
-    };
     Ok(Some(CompiledRuntimeBinding {
         symbol,
         target,
         adapter,
-        external,
+        external: compiled,
     }))
 }
 
@@ -977,7 +972,7 @@ pub(crate) fn declare_compiled_runtime_frames(
             externals.values.push(external);
             continue;
         }
-        if runtime_redirect(&redirects, &runtime_selection(&external)).is_some() {
+        if runtime_redirect(&redirects, &crate::frame::declared_callee(&external)).is_some() {
             continue;
         }
         let Some(binding) = declare_runtime_frame_call(&tables, &external)? else {
@@ -996,7 +991,7 @@ pub(crate) fn declare_compiled_runtime_frames(
             }
         }
         retain_runtime_redirect(&mut redirects, &external, binding.target, &binding.symbol)?;
-        linked.extend(binding.external);
+        linked.push(binding.external);
     }
     externals.merge(linked)?;
     Ok((redirects, adapters))
@@ -1043,7 +1038,7 @@ fn runtime_callable_frame<'a>(
     module: &'a BodyIrModule,
     program: &ProgramContext,
     path: &str,
-) -> Result<Option<(&'a Body, CalleeKind)>, String> {
+) -> Result<Option<(&'a Body, String)>, String> {
     let Some(identity) = program.runtime.canonical(module, path)? else {
         return Ok(None);
     };
@@ -1068,7 +1063,7 @@ fn runtime_callable_frame<'a>(
             None => found = Some((candidate, native)),
         }
     }
-    Ok(found.map(|(frame, native)| (frame, CalleeKind::External(native))))
+    Ok(found)
 }
 
 /// Settle each exact external signature once; contradictory implementation selections remain refused.
@@ -1078,7 +1073,7 @@ fn retain_runtime_redirect(
     replacement: CalleeKind,
     original: &str,
 ) -> Result<(), String> {
-    let selected = runtime_selection(external);
+    let selected = crate::frame::declared_callee(external);
     if let Some(index) = runtime_redirect(redirects, &selected) {
         let retained = &redirects.bindings[index];
         if retained.replacement != replacement || retained.original != original {

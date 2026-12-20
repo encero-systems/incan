@@ -55,7 +55,8 @@ pub(crate) fn checked_carrier_read(statement: &Statement) -> Option<CollectionCa
     })
 }
 
-/// Declare the exact present payload clone, and the failure or eager fallback that precedes it.
+/// Declare the exact present payload clone, and the failure or eager fallback that precedes it. The selected failure
+/// call is returned so its checked operation can close the same declaration.
 pub(crate) fn declare_carrier_read(
     frame: &FrameSelection<'_>,
     local: usize,
@@ -64,14 +65,14 @@ pub(crate) fn declare_carrier_read(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<NativeCallee>,
-) -> Result<(), String> {
+) -> Result<Option<ExternalFunction>, String> {
     let storage = selected_field_type(frame, local, &read.fields, intrinsics)?;
     let storage = match storage {
         PlanType::EnumRef(owner, name) => PlanType::Enum(owner, name),
         other => other,
     };
     let Some((_, carrier)) = retained_carrier_layout(frame.program.enums.len(), intrinsics, &storage) else {
-        return Ok(());
+        return Ok(None);
     };
     let kind = if read.option { Carrier::Option } else { Carrier::Result };
     if carrier.carrier != kind {
@@ -83,12 +84,13 @@ pub(crate) fn declare_carrier_read(
         .get(present)
         .and_then(|variant| variant.fields.first())
         .ok_or("checked carrier has no present payload")?;
+    let mut failure = None;
     if let Some(operand) = &read.fallback_operand {
         declare_retained_operand(frame, operand, payload, intrinsics, span, externals, effects)?;
     } else if let Some(input) = read.fallback {
         externals.extend(declare_text_input(frame, input, payload, intrinsics, span)?);
     } else if read.option {
-        externals.push(unwrap_failure_declaration("unwrap_none", Vec::new(), span));
+        failure = Some(unwrap_failure_declaration("unwrap_none", Vec::new(), span));
     } else {
         let error = carrier
             .variants
@@ -96,9 +98,11 @@ pub(crate) fn declare_carrier_read(
             .and_then(|variant| variant.fields.first())
             .ok_or("checked result has no error payload")?;
         declare_payload_copy(error, span, externals)?;
-        externals.push(unwrap_failure_declaration("unwrap_err", vec![error.clone()], span));
+        failure = Some(unwrap_failure_declaration("unwrap_err", vec![error.clone()], span));
     }
-    declare_payload_copy(payload, span, externals)
+    externals.extend(failure.clone());
+    declare_payload_copy(payload, span, externals)?;
+    Ok(failure)
 }
 
 /// Declare Rust's payload Clone or the ordered native operations for tuple fields.

@@ -26,7 +26,7 @@ use crate::frame_runtime::FrameRuntimeCall;
 use crate::generator_adapters::zip_generators;
 use crate::generators::generator_shape;
 use crate::hashed_collections::collection_contains;
-use crate::json_builtins::lower_model_json_builtin;
+use crate::json_builtins::lower_json_stringify;
 use crate::list_methods::{
     argument_value, borrowed_list_argument, call_destination, lower_list_builtin, lower_list_helper,
 };
@@ -170,7 +170,7 @@ pub fn lower_builtin(
         BuiltinFnId::Zip => lower_zip_builtin(builder, arguments, destination, span),
         BuiltinFnId::Enumerate => crate::enumeration::lower_enumerate_builtin(builder, arguments, destination, span),
         BuiltinFnId::Len => lower_list_builtin(builder, arguments, destination, span),
-        BuiltinFnId::JsonStringify => lower_model_json_builtin(builder, arguments, destination, span),
+        BuiltinFnId::JsonStringify => lower_json_stringify(builder, arguments, destination, span),
         BuiltinFnId::Range => lower_range_builtin(builder, arguments, destination, span),
         _ => Err(format!("unsupported Body IR builtin {builtin:?}")),
     }

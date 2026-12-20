@@ -701,6 +701,25 @@ impl FrameSelection<'_> {
         } else {
             None
         };
+        // A selected string conversion closes its target at its own checked callee position.
+        if let Some(receiver) = input.facts().string_conversion_receiver() {
+            let address = dependencies.operations.fact_address(
+                position.map(|position| (OperationFactKind::NativeCall, position)),
+                lexical.map(|(branches, statement)| (branches, statement, OperationInput::Callee)),
+            );
+            if crate::string_conversion::declare_string_conversion(
+                self,
+                input.facts(),
+                receiver,
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+                address.map(|address| (&mut dependencies.operations, address)),
+            )? {
+                return Ok(());
+            }
+        }
         let outer = std::mem::replace(&mut dependencies.default_parent, parent);
         let result = self.close_native_call(
             input,
@@ -838,19 +857,6 @@ impl FrameSelection<'_> {
         span: &SourceSpan,
         dependencies: &mut FrameDependencies,
     ) -> Result<bool, String> {
-        if let Some(receiver) = call.string_conversion_receiver()
-            && crate::string_conversion::declare_string_conversion(
-                self,
-                call,
-                receiver,
-                intrinsics,
-                span,
-                &mut dependencies.externals,
-                &mut dependencies.calls,
-            )?
-        {
-            return Ok(true);
-        }
         if let Some(declaration) = crate::frame_float_methods::declare_call(self, call, intrinsics, span)? {
             dependencies.externals.push(declaration);
             return Ok(true);

@@ -3,14 +3,18 @@
 use incan_mir_plan_native::{CalleeKind, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{ArgumentElement, Place as SourcePlace};
 
+use internal_models_native::namespace_operation_sites::OperationInput;
+
 use crate::builtin_calls::fixed_arguments;
 use crate::callable_calls::lower_callable_result;
+use crate::calls::declared_call::emit_claimed_external;
 use crate::checked_values::scalar_place;
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::sequence_builtins::argument_type;
 
-/// Use checked owned String arguments and the actual runtime constructor, retaining normal and unwind ownership.
+/// Use checked owned String arguments and the runtime constructor declared at this operation, retaining normal and
+/// unwind ownership. A frame lowered without an issued table keeps the fixed constructor.
 pub fn lower_validation_error(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
@@ -18,7 +22,6 @@ pub fn lower_validation_error(
     coded: bool,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let runtime = FrameRuntimeCall::ValidationError { coded };
     let count = if coded { 2 } else { 1 };
     if arguments.len() != count {
         return Err("invalid Body IR validation error constructor arity".into());
@@ -35,6 +38,12 @@ pub fn lower_validation_error(
     if place_type(&builder.locals, &output) != PlanType::ValidationError {
         return Err("unsupported Body IR validation error constructor destination".into());
     }
+    if builder.operation_cursor.is_some() {
+        let claim = builder.require_operation(OperationInput::Primary)?;
+        let operands = fixed_arguments(builder, arguments, span)?;
+        return emit_claimed_external(builder, &claim, operands, output, span);
+    }
+    let runtime = FrameRuntimeCall::ValidationError { coded };
     let operands = fixed_arguments(builder, arguments, span)?;
     builder.externals.push(runtime.declare(span));
     lower_callable_result(

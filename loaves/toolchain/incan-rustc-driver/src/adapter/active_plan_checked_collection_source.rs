@@ -3,6 +3,7 @@
 /// A single Loaf exercises projected reads, copies, generic instances, and static guards together.
 pub(super) const COLLECTION_SOURCE: &str = concat!(
     "from rust::std::convert import identity\n\n",
+    "from std.serde.json import Serialize\n\n",
     "from rust::std::array import from_fn as fixed_callback_array\n",
     "from rust::std::primitive import u128 as NativeU128\n\n",
     "@derive(Clone, PartialEq)\npub model Snapshot:\n    pub values: List[int]\n\n",
@@ -416,4 +417,10 @@ pub(super) const COLLECTION_SOURCE: &str = concat!(
     "\npub def configure_counter(name: str) -> CounterConfig:\n    return CounterConfig(name=name)\n",
     "def formatted_default(text: str = f\"value {17}\") -> str:\n    return text\n\n",
     "pub def format_with_omitted_input() -> str:\n    return formatted_default()\n",
+    "\npub def make_selected_error(code: str) -> ValidationError:\n",
+    "    return ValidationError(\"selected\", code=code)\n",
+    "\npub def unwrap_selected_option(value: Option[int]) -> int:\n    return value.unwrap()\n",
+    "\npub def unwrap_selected_result(value: Result[int, str]) -> int:\n    return value.unwrap()\n",
+    "\n@derive(Serialize)\npub model SelectedSummary:\n    pub count: int\n",
+    "\npub def write_selected_json(summary: SelectedSummary) -> str:\n    return json_stringify(summary)\n",
 );

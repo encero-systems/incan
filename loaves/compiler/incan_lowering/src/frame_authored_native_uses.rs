@@ -116,12 +116,26 @@ impl FrameSelection<'_> {
                 declare_fixed_runtime(path, &location(start), &mut dependencies.externals);
                 Ok(())
             }
-            DeclaredFrameInput::DisplayFormat(path, position) => {
+            DeclaredFrameInput::PositionedRuntime(path, position) => {
                 let address = dependencies.operations.fact_address(
                     None,
                     lexical.map(|(branches, statement)| (branches, statement, position)),
                 );
-                super::scalar_format::declare_runtime_format(path, address, &location(start), dependencies)
+                super::scalar_format::declare_positioned_facade(path, address, &location(start), dependencies)
+            }
+            DeclaredFrameInput::JsonWriter(path, local) => {
+                let address = dependencies.operations.fact_address(
+                    None,
+                    lexical.map(|(branches, statement)| (branches, statement, OperationInput::Primary)),
+                );
+                match address {
+                    Some(address) => {
+                        self.declare_json_writer(path, local, address, intrinsics, &location(start), dependencies)
+                    }
+                    None => {
+                        self.declare_runtime_use(path, local, intrinsics, &location(start), &mut dependencies.externals)
+                    }
+                }
             }
             DeclaredFrameInput::TypedRuntime(path, local) => self.declare_runtime_use(
                 path,

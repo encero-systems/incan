@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use incan_mir_plan_native::operation_recipe::OperandAccess;
 use incan_mir_plan_native::{
     CalleeKind, EnumDeclaration, ExternalFunction, Function, Parameter, PlanType, RvalueKind, SourceSpan,
     TerminatorKind, assign as plan_assign, place as plan_place, source_span as plan_span,
@@ -9,6 +10,7 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{BodyIrModule, NamedCallableTarget, NominalDeclaration, StringConversionContract};
 use incan_semantics_core::{IncanPrimitiveType, IncanType, generic};
 use internal_models_native::namespace_nominal_records::NativeCallFacts;
+use internal_models_native::namespace_operation_sites::{OperationAddress, OperationInput};
 
 use crate::frame::{Builder, drop_all_owned, forget_owned, read_place, temporary, terminate_call, track_rvalue_moves};
 use crate::function_frames::FrameSelection;
@@ -269,7 +271,9 @@ fn selected_conversion(
     )
 }
 
-/// Declare the selected parser or planned newtype root once the checked receiver is closed.
+/// Declare the selected parser or planned newtype root once the checked receiver is closed, and close the call's
+/// recipe at its checked address with that same target.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn declare_string_conversion(
     frame: &FrameSelection<'_>,
     call: &NativeCallFacts,
@@ -278,6 +282,7 @@ pub(crate) fn declare_string_conversion(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<incan_mir_plan_native::Callee>,
+    recipe: Option<(&mut crate::operation_recipes::OperationClosure, OperationAddress)>,
 ) -> Result<bool, String> {
     if !selected_conversion(frame.module, &call.target)? {
         return Ok(false);
@@ -308,6 +313,16 @@ pub(crate) fn declare_string_conversion(
             effects,
         )?;
     }
+    if let Some((operations, address)) = recipe {
+        let input = (std::slice::from_ref(&PlanType::String), OperandAccess::OwnedInput);
+        match (&kind, &external) {
+            (_, Some(external)) => operations.declared_call(address, external, OperandAccess::OwnedInput),
+            (CalleeKind::Planned(root), None) => {
+                operations.planned_root_call(address, root.clone(), input, result.clone(), span)
+            }
+            _ => return Err("checked string conversion has no declared target".into()),
+        }
+    }
     if let Some(external) = external {
         externals.push(external);
     } else {
@@ -327,7 +342,8 @@ fn conversion_result(receiver: IncanType) -> IncanType {
     )
 }
 
-/// Dispatch only the actual selected Package trait slot at its checked closed receiver, never a method spelling.
+/// Dispatch only the actual selected Package trait slot at its checked closed receiver, never a method spelling. The
+/// target is the one declaration preparation closed at this call; only a frame without an issued table selects it.
 pub fn string_conversion_callee(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -349,6 +365,17 @@ pub fn string_conversion_callee(
     let Some(receiver) = &target.receiver_type else {
         return Err("unsupported Body IR string conversion without checked receiver".into());
     };
+    if builder.operation_cursor.is_some() {
+        let claim = builder.require_operation(OperationInput::Callee)?;
+        let (callee, result) = crate::calls::declared_call::closed_signature(&claim)?;
+        let (callee, result) = (callee.clone(), result.clone());
+        if !matches!(callee, CalleeKind::Planned(_)) {
+            builder
+                .externals
+                .push(crate::calls::declared_call::claimed_external(&claim, span)?);
+        }
+        return Ok(Some((callee, result)));
+    }
     let closed = substitute(receiver, &builder.type_parameters, &builder.type_arguments)?;
     let output = conversion_result(closed.clone());
     let result = native_source_type(

@@ -213,7 +213,10 @@ pub(crate) fn visit_runtime_calls<'a>(
         &FrameStorageFacts::default(),
         None,
         |input, start, _| {
-            if let DeclaredFrameInput::Runtime(path) | DeclaredFrameInput::TypedRuntime(path, _) = input {
+            if let DeclaredFrameInput::Runtime(path)
+            | DeclaredFrameInput::TypedRuntime(path, _)
+            | DeclaredFrameInput::JsonWriter(path, _) = input
+            {
                 visit(path, start);
             }
         },
@@ -251,13 +254,16 @@ pub(crate) fn checked_native_use<'a>(callee: &'a Callee, args: &[ArgumentElement
 pub(crate) enum DeclaredFrameInput<'a> {
     /// A fixed runtime signature shared by the declared and emitted operation.
     Runtime(&'static str),
-    /// A selected runtime formatter at the checked display input.
-    DisplayFormat(
+    /// A selected runtime formatter or call at its checked operation input.
+    PositionedRuntime(
         &'static str,
         internal_models_native::namespace_operation_sites::OperationInput,
     ),
     /// Runtime facade whose exact native signature reads one checked carrier slot.
     TypedRuntime(&'static str, usize),
+    /// The JSON writer a checked `json_stringify` call names at its primary input: a stored operand's slot closes
+    /// the writer's instantiation, and a literal names a fixed writer.
+    JsonWriter(&'static str, Option<usize>),
     /// An exact checked call whose linkage can depend on its destination and argument contract.
     Call(&'a Callee, &'a [ArgumentElement], Option<&'a Place>),
     /// A canonical call whose checked operands and result have already been selected.
@@ -403,7 +409,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                     &storage.polls,
                     |path, position| {
                         let input = match (site, position) {
-                            (Some(_), Some(position)) => DeclaredFrameInput::DisplayFormat(path, position),
+                            (Some(_), Some(position)) => DeclaredFrameInput::PositionedRuntime(path, position),
                             _ => DeclaredFrameInput::Runtime(path),
                         };
                         visit(input, start);

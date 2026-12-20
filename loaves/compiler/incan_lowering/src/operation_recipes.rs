@@ -703,16 +703,10 @@ impl OperationClosure {
 
     /// Retain the selected native target without duplicating a second effect occurrence.
     fn external_effect(&mut self, external: &incan_mir_plan_native::ExternalFunction) -> usize {
-        use incan_mir_plan_native::{Callee, CalleeKind};
-        let kind = if external.type_arguments.is_empty() {
-            CalleeKind::External(external.path.clone())
-        } else {
-            CalleeKind::Instantiated(external.path.clone(), external.type_arguments.clone())
-        };
         let effect = self.table.effects.len();
         self.table.effects.push(OperationEffect::Target {
-            callee: Callee {
-                kind,
+            callee: incan_mir_plan_native::Callee {
+                kind: crate::frame::declared_callee(external),
                 span: external.span.clone(),
             },
             external: None,

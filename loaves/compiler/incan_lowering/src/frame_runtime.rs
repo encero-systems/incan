@@ -245,6 +245,15 @@ impl FrameRuntimeCall {
         }
     }
 
+    /// The runtime call a checked operation names at its own address, so its declaration closes the executable call.
+    pub(crate) fn positioned_call(path: &str) -> Option<Self> {
+        match path {
+            MAKE_VALIDATION_ERROR => Some(Self::ValidationError { coded: false }),
+            MAKE_CODED_VALIDATION_ERROR => Some(Self::ValidationError { coded: true }),
+            _ => None,
+        }
+    }
+
     /// Lend the runtime selection from the same declaration the emitter uses.
     pub(crate) fn path(self) -> &'static str {
         self.signature().0

@@ -387,6 +387,7 @@ impl DemandProjection {
         }
         if (!call.defaults.is_empty()
             || call.uses_positioned_rust_abi()
+            || call.string_conversion_receiver().is_some()
             || call.uses_positioned_source_abi()
             || call.uses_positioned_receiver_abi()
             || body.type_parameters.is_empty() && call.uses_positioned_generic_abi()
@@ -415,8 +416,8 @@ impl DemandProjection {
         match input {
             DeclaredFrameInput::Runtime(path)
             | DeclaredFrameInput::TypedRuntime(path, _)
-            | DeclaredFrameInput::DisplayFormat(path, _) => {
-                if let (DeclaredFrameInput::DisplayFormat(_, position), Some(site)) = (&input, site) {
+            | DeclaredFrameInput::PositionedRuntime(path, _) => {
+                if let (DeclaredFrameInput::PositionedRuntime(_, position), Some(site)) = (&input, site) {
                     self.record_operation(
                         site,
                         *position,
@@ -428,6 +429,22 @@ impl DemandProjection {
                     DeclaredFrameInput::TypedRuntime(_, local) => Some(local),
                     _ => None,
                 };
+                self.facts.runtime_calls.push(RuntimeCallFacts {
+                    path: path.to_owned(),
+                    start,
+                    local,
+                });
+                self.ordered(ExternalUseOrder::Runtime, start);
+            }
+            DeclaredFrameInput::JsonWriter(path, local) => {
+                if let Some(site) = site {
+                    self.record_operation(
+                        site,
+                        OperationInput::Primary,
+                        OperationFactKind::Runtime,
+                        self.facts.runtime_calls.len(),
+                    );
+                }
                 self.facts.runtime_calls.push(RuntimeCallFacts {
                     path: path.to_owned(),
                     start,
@@ -452,6 +469,11 @@ impl DemandProjection {
                     let position = self.facts.collection_calls.len();
                     match &call.kind {
                         CollectionCallKind::Race(_) => self.record_race(site, position),
+                        CollectionCallKind::CarrierRead(read)
+                            if read.fallback.is_none() && read.fallback_operand.is_none() =>
+                        {
+                            self.record_operation(site, OperationInput::Result, OperationFactKind::Collection, position)
+                        }
                         CollectionCallKind::Length(_)
                         | CollectionCallKind::Contains(_)
                         | CollectionCallKind::ContainsOperand { .. } => self.record_operation(

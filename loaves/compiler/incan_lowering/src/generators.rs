@@ -12,7 +12,7 @@ use crate::checked_values::location;
 use crate::classes::function_name;
 use crate::collections::{leaf_type, primitive_leaf};
 use crate::frame::{Builder, drop_owned, exhaust_loop, read_place, temporary, terminate_call, value_type};
-use crate::frame_runtime::REQUIRE_FINITE_F32;
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::frame_parameters;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
@@ -268,6 +268,11 @@ pub(crate) fn declare_generator_constructor(
     let parameters = frame_parameters(constructors, module, body, source, file, intrinsics, true)?;
     let name = function_name(module, body);
     let span = location(&body.span, source, file);
+    // An f32 input is validated by the constructor before the deferred producer captures it.
+    let validation = parameters
+        .iter()
+        .any(|parameter| parameter.ty == PlanType::F32)
+        .then(|| FrameRuntimeCall::ValidateFloat.declare(&span));
     let spawn = Callee {
         kind: CalleeKind::SpawnGenerator(producer_name(&name), leaf.clone(), depth),
         span,
@@ -277,6 +282,7 @@ pub(crate) fn declare_generator_constructor(
         parameters,
         result: PlanType::Generator(leaf, depth),
         spawn,
+        validation,
     })
 }
 
@@ -287,6 +293,8 @@ pub(crate) struct GeneratorConstructor {
     parameters: Vec<Parameter>,
     result: PlanType,
     spawn: Callee,
+    /// The input validation selected with the header; each f32 input calls this declaration.
+    validation: Option<ExternalFunction>,
 }
 
 impl GeneratorConstructor {
@@ -322,6 +330,7 @@ impl GeneratorConstructor {
             parameters,
             result,
             spawn,
+            validation,
         } = self;
         let span = &spawn.span;
         let output = plan_place(0, span);
@@ -339,9 +348,11 @@ impl GeneratorConstructor {
             let parameter = plan_place(plan_index(index) + 1, span);
             captures.push(read_place(parameter.clone(), true, span));
             // Validate f32 ingress before constructing the deferred producer.
-            if parameter_declaration.ty == PlanType::F32 {
+            if parameter_declaration.ty == PlanType::F32
+                && let Some(validation) = &validation
+            {
                 let checked = Callee {
-                    kind: CalleeKind::External(REQUIRE_FINITE_F32.into()),
+                    kind: crate::frame::declared_callee(validation),
                     span: span.clone(),
                 };
                 let next = plan_index(blocks.len()) + 1;
@@ -537,7 +548,39 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
 
 #[cfg(test)]
 mod tests {
+    use incan_mir_plan_native::{
+        Callee, CalleeKind, ListLeaf, Parameter, PlanType, TerminatorKind, source_span as plan_span,
+    };
     use incan_semantics_core::IncanType;
+
+    /// The constructor validates each f32 input with the declaration its header selected, not one chosen while
+    /// lowering: a header naming another validation emits that one.
+    #[test]
+    fn generator_constructor_validates_with_its_declared_runtime_call() -> Result<(), String> {
+        let span = plan_span("constructor.incn", 1, 1);
+        let mut validation = crate::frame_runtime::FrameRuntimeCall::ValidateFloat.declare(&span);
+        validation.path = "selected::validation".into();
+        let constructor = super::GeneratorConstructor {
+            name: "produce".into(),
+            parameters: vec![Parameter {
+                name: "value".into(),
+                ty: PlanType::F32,
+                span: span.clone(),
+            }],
+            result: PlanType::Generator(ListLeaf::Int, 0),
+            spawn: Callee {
+                kind: CalleeKind::SpawnGenerator("produce_producer".into(), ListLeaf::Int, 0),
+                span: span.clone(),
+            },
+            validation: Some(validation),
+        };
+        let function = constructor.lower();
+        let Some(TerminatorKind::Call(callee, ..)) = function.blocks.first().map(|block| &block.terminator.kind) else {
+            return Err("the constructor does not validate its f32 input first".into());
+        };
+        assert!(matches!(&callee.kind, CalleeKind::External(path) if path == "selected::validation"));
+        Ok(())
+    }
 
     /// A generator whose item has no list layout is refused with the item's own refusal, which names the leaf.
     #[test]

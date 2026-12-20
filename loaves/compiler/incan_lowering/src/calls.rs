@@ -456,11 +456,7 @@ pub(crate) fn emit_instantiated_external(
     operands: Vec<Operand>,
     output: Place,
 ) -> Result<(), String> {
-    let callee = if declaration.type_arguments.is_empty() {
-        CalleeKind::External(declaration.path.clone())
-    } else {
-        CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone())
-    };
+    let callee = crate::frame::declared_callee(&declaration);
     let span = declaration.span.clone();
     let result = declaration.return_type.clone();
     builder.externals.push(declaration);
