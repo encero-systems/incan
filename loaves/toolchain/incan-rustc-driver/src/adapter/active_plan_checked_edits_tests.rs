@@ -174,12 +174,13 @@ fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-/// Where a fixture's positioned frames come from: a checked namespace's graph, or the authored module of a library
-/// that its own invocation checks and spools.
+/// Where a fixture's frames come from: a checked namespace's graph, or the authored module of a library that its own
+/// invocation checks and spools, with or without a Plan record report that positions its frames.
 #[derive(Clone, Copy)]
 enum FrameSource {
     Graph,
     Authored,
+    Spooled,
 }
 
 /// Read each frame's checked input with the positioned witnesses and Plan frames that a checked namespace supplies,
@@ -212,9 +213,10 @@ fn frame_inputs(
             namespace_nominal_frames(&module),
             "test".into(),
         )?,
-        FrameSource::Authored => {
+        FrameSource::Authored | FrameSource::Spooled => {
             layouts.admit_authored_frames(&module);
-            layouts.admit_authored_products(&module, source, &admitted, true)?;
+            let positioned = matches!(frames, FrameSource::Authored);
+            layouts.admit_authored_products(&module, source, &admitted, positioned)?;
         }
     }
     let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
@@ -290,11 +292,11 @@ fn callable_provider(documentation: &str) -> String {
 }
 
 /// A longer one-line docstring keeps every frame's native input, including Callables, defaults and generic frames,
-/// whether a checked namespace or the library's own authored module supplies the positioned frames.
+/// whether a checked namespace or the library's own authored module supplies the frames, positioned or not.
 #[test]
 fn longer_documentation_keeps_every_native_checked_input() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    for frames in [FrameSource::Graph, FrameSource::Authored] {
+    for frames in [FrameSource::Graph, FrameSource::Authored, FrameSource::Spooled] {
         let [_, short] = frame_inputs(directory.path(), &callable_provider("Short."), frames)?;
         let longer = callable_provider("A longer docstring on one line.");
         let [_, longer] = frame_inputs(directory.path(), &longer, frames)?;
