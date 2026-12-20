@@ -23,7 +23,7 @@ use crate::signature_lifetimes::{
     NominalSignature, NominalSignatureKey, NominalSignatures, SignatureLayouts, stored_signature_lifetimes,
 };
 use crate::symbols::type_component;
-use crate::type_parameters::{close_result_requirements, close_trait_environment, substitute};
+use crate::type_parameters::{close_result_requirements, close_trait_environment, instantiate_parameter, substitute};
 
 /// A source nominal and one closed argument list occurring in checked frame or field types.
 #[derive(Clone, Debug, PartialEq)]
@@ -953,8 +953,9 @@ pub(crate) fn close_owner_body_at(
     for local in &mut result.locals {
         local.ty = substitute(&local.ty, &names, &arguments)?;
     }
+    // An owner type argument keeps a value parameter's owned ABI, as a callable's own type argument does.
     for parameter in &mut result.params {
-        parameter.ty = substitute(&parameter.ty, &names, &arguments)?;
+        *parameter = instantiate_parameter(parameter, &names, &arguments)?;
     }
     result.return_type = substitute(&result.return_type, &names, &arguments)?;
     close_result_requirements(&mut result, &names, &arguments)?;
