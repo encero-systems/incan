@@ -142,6 +142,9 @@ impl HelperSite {
 
 impl Builder {
     /// Lend the position of a copied static or indexed value while the original assignment or return materializes it.
+    ///
+    /// An index of a local the declaration read as a whole scalar list takes the declared index route, and a missing
+    /// recipe there is refused. A closed instance decides with its template's types, as its shared declaration did.
     pub(crate) fn at_value_input<T>(
         &mut self,
         input: OperationInput,
@@ -150,7 +153,7 @@ impl Builder {
     ) -> Result<T, String> {
         if self.operation_cursor.is_some()
             && let Some((local, fact)) = crate::frame_sequence_reads::checked_scalar_list_index(operand, |local| {
-                self.checked_local_types.get(local.index())
+                self.declared_scalar_lists.contains(&local)
             })
         {
             return self.at_helper_site(HelperSite::IndexInput(input, local, fact), emit);

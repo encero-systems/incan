@@ -1040,6 +1040,7 @@ fn body_builder(
         moved_tuple_fields: Vec::new(),
         body_identity: body.canonical.clone(),
         checked_local_types: body.locals.iter().map(|local| local.ty.clone()).collect(),
+        declared_scalar_lists: crate::frame_sequence_reads::declared_scalar_lists(module, program, body),
         initializing_decorator: start.initializing_decorator,
         cached_decorator: start.cached_decorator,
         callable_name_dynamic_profile,

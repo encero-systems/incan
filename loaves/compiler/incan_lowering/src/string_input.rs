@@ -143,6 +143,7 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         moved_tuple_fields: Vec::new(),
         body_identity: None,
         checked_local_types: Vec::new(),
+        declared_scalar_lists: Vec::new(),
         initializing_decorator: None,
         cached_decorator: -1,
         callable_name_dynamic_profile: false,

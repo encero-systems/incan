@@ -774,6 +774,7 @@ pub fn lifted_frame<'a>(
         moved_tuple_fields: Vec::new(),
         body_identity: builder.body_identity.clone(),
         checked_local_types: Vec::new(),
+        declared_scalar_lists: Vec::new(),
         initializing_decorator: builder.initializing_decorator.clone(),
         cached_decorator: builder.cached_decorator,
         callable_name_dynamic_profile: builder.callable_name_dynamic_profile,

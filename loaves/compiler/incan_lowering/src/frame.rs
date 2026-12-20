@@ -137,6 +137,8 @@ pub struct Builder {
     pub moved_tuple_fields: Vec<(i64, i64)>,
     pub body_identity: Option<CanonicalSymbolId>,
     pub checked_local_types: Vec<IncanType>,
+    /// Locals the frame's declaration read as whole scalar lists; a closed instance keeps its template's reading.
+    pub declared_scalar_lists: Vec<LocalId>,
     pub initializing_decorator: Option<CanonicalSymbolId>,
     pub cached_decorator: i64,
     pub callable_name_dynamic_profile: bool,

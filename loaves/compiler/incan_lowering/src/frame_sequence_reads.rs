@@ -5,8 +5,8 @@ use incan_mir_plan_native::{
     Callee as NativeCallee, EnumDeclaration, ExternalFunction, ListLeaf, PlanType, SourceSpan,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentElement, AssertionKind, Body, CallableTarget, Callee, Constant, FormatPart, FormatStyle,
-    HelperOp, LocalId, Operand, OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
+    AggregateKind, ArgumentElement, AssertionKind, Body, BodyIrModule, CallableTarget, Callee, Constant, FormatPart,
+    FormatStyle, HelperOp, LocalId, Operand, OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
@@ -23,6 +23,7 @@ use crate::hashed_collections::CollectionPoll;
 use crate::lists::{list_element, list_shape};
 use crate::nominal_frames::DeclaredFrameInput;
 use crate::operand_borrows::list_slice_declaration;
+use crate::program_context::ProgramContext;
 use crate::slice_inputs::{slice_element, slice_element_declaration, viewed_list_shape};
 
 /// Visit operands that materialize an indexed element or slice before the statement's own operation.
@@ -58,7 +59,11 @@ pub(crate) fn visit_sequence_reads(
         if let Some(read) = selected_read(body, operand, statement.span.start, text_input) {
             let input = input.filter(|_| {
                 matches!(
-                    checked_scalar_list_index(operand, |local| body.locals.get(local.index()).map(|local| &local.ty)),
+                    checked_scalar_list_index(operand, |local| {
+                        body.locals
+                            .get(local.index())
+                            .is_some_and(|local| scalar_list_type(&local.ty))
+                    }),
                     Some((_, OwnershipFact::Copy))
                 )
             });
@@ -207,9 +212,9 @@ fn in_place_arguments<'a>(callee: &Callee, args: &'a [ArgumentElement]) -> Optio
 }
 
 /// Recognize a copied or shared scalar at one checked index of a directly bound vector.
-pub(crate) fn checked_scalar_list_index<'a>(
+pub(crate) fn checked_scalar_list_index(
     operand: &Operand,
-    checked_type: impl FnOnce(LocalId) -> Option<&'a IncanType>,
+    scalar_list: impl FnOnce(LocalId) -> bool,
 ) -> Option<(LocalId, OwnershipFact)> {
     let Operand::Place(read) = operand else { return None };
     if !matches!(read.fact, OwnershipFact::Copy | OwnershipFact::Borrow)
@@ -218,7 +223,31 @@ pub(crate) fn checked_scalar_list_index<'a>(
         return None;
     }
     let local = read.place.local_id()?;
-    scalar_list_type(checked_type(local)?).then_some((local, read.fact))
+    scalar_list(local).then_some((local, read.fact))
+}
+
+/// Locals the frame's declaration read as whole scalar lists. A closed instance shares its template's declaration, so
+/// the template's local types decide, not the closed ones; an index of such a local requires its declared recipe.
+pub(crate) fn declared_scalar_lists(module: &BodyIrModule, program: &ProgramContext, body: &Body) -> Vec<LocalId> {
+    let template = body.canonical.as_ref().and_then(|identity| {
+        program
+            .body_indices
+            .positions(identity)
+            .iter()
+            .filter_map(|position| module.bodies.get(*position))
+            .find(|template| {
+                template.direct_call_id == body.direct_call_id
+                    && template.nominal_instantiation.is_empty()
+                    && template.locals.len() == body.locals.len()
+            })
+    });
+    template
+        .unwrap_or(body)
+        .locals
+        .iter()
+        .filter(|local| scalar_list_type(&local.ty))
+        .map(|local| local.id)
+        .collect()
 }
 
 /// Whether one whole list index has a scalar carrier that does not need an element clone.
