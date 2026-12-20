@@ -179,6 +179,9 @@ fn validate_native_call(call: NativeCallFacts, version: NominalFrameVersion) -> 
     {
         return Err("namespace future site has no checked call result".into());
     }
+    if call.static_trait_receiver().is_some() {
+        return Ok(call);
+    }
     if call.trait_arguments.is_some() && !call.uses_method_arguments() {
         return Err("namespace trait selection has no checked instance receiver".into());
     }

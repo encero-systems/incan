@@ -523,6 +523,16 @@ fn check_native_operands(frame: &mut NominalFrameFacts) -> Result<(), String> {
     let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x37"));
     assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
+    // A receiverless trait slot names the type parameter whose closed argument selects its implementation.
+    let selected = &mut frame.demands.native_calls[1];
+    selected.receiver = None;
+    selected.arguments = vec![IncanType::TypeVar("K".into())];
+    selected.trait_arguments = Some(Vec::new());
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
+    let selected = &mut frame.demands.native_calls[1];
+    selected.receiver = Some(0);
+    selected.arguments = Vec::new();
     frame.demands.native_calls[1].trait_arguments = None;
     Ok(())
 }
