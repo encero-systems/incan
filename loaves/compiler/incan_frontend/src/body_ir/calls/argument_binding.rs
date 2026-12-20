@@ -7,6 +7,7 @@ use super::{
     expand_shaped_spread, fixed_elements, fixed_spreads, hir_span, named_static_receiver_type, parameter_types,
     plan_declared_args,
 };
+use crate::symbols::CallableParam;
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Keep the source trait instantiation independently of the method's own generic header. Synthetic calls with
@@ -539,7 +540,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             };
             return Ok(DirectCallDeclaration {
                 is_async: binding.is_async,
-                slots: Some(binding.params.iter().map(DeclaredSlot::from_checked_param).collect()),
+                slots: Some(self.local_declaration_slots(&binding.params, call_span)),
                 direct_call_id: Some(CompilerNodeId::declaration_at(self.module_identity, *selected_span)),
                 builtin: None,
                 // The identity anchors to the declaration span, so the selected overload is as nameable as any other
@@ -568,13 +569,49 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
         Ok(DirectCallDeclaration {
             is_async: binding.is_async,
-            slots: Some(binding.params.iter().map(DeclaredSlot::from_checked_param).collect()),
+            slots: Some(self.local_declaration_slots(&binding.params, call_span)),
             direct_call_id: Some(CompilerNodeId::declaration_at(self.module_identity, *declaration_span)),
             builtin: None,
             // Consumed from the declaration's checked binding — minted once by the typechecker at the declaration
             // site, never re-derived here from module path plus spelling.
             canonical,
         })
+    }
+
+    /// A rest pack's elements are stored in this frame, so its checked element type spells the frame's own type
+    /// parameters as placeholders, as the frame's locals do.
+    fn frame_pack_slots(&self, mut slots: Vec<DeclaredSlot>) -> Vec<DeclaredSlot> {
+        if !self.type_parameters.is_empty() {
+            for slot in slots
+                .iter_mut()
+                .filter(|slot| slot.kind != IncanCallableParamKind::Normal)
+            {
+                let ty = std::mem::replace(&mut slot.ty, IncanType::Unknown);
+                slot.ty = parameter_types::retain_parameter_type(ty, &self.type_parameters);
+            }
+        }
+        slots
+    }
+
+    /// Bind a same-module declaration's slots. A rest pack stores its elements at the type the checker instantiated
+    /// at this call, as an imported callee's slots do; a generic callee's declared pack names its own type parameters.
+    fn local_declaration_slots(&self, params: &[CallableParam], call_span: ast::Span) -> Vec<DeclaredSlot> {
+        let pack =
+            |param: &CallableParam| matches!(param.kind, ast::ParamKind::RestPositional | ast::ParamKind::RestKeyword);
+        let instantiated = params
+            .iter()
+            .any(pack)
+            .then(|| self.type_info.body_ir_call_site_callable_params(call_span))
+            .flatten()
+            .filter(|checked| checked.len() == params.len());
+        params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| match instantiated.filter(|_| pack(param)) {
+                Some(checked) => DeclaredSlot::from_checked_param(&checked[index]),
+                None => DeclaredSlot::from_checked_param(param),
+            })
+            .collect()
     }
 
     /// Refuse factory calls whose legacy parameter-order evaluation differs from Body IR's written-order facts.
@@ -653,6 +690,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             })
             .collect();
         if slots.iter().any(|slot| slot.kind != IncanCallableParamKind::Normal) {
+            let slots = self.frame_pack_slots(slots);
             return self.bind_rest_args(callee, &slots, &expanded, scope, out);
         }
 
