@@ -419,21 +419,8 @@ impl TypeCheckInfo {
         let Some(binding) = self.ordinary_header_binding(call)? else {
             return Ok(None);
         };
-        // A native borrow slot takes its access from its mode, whatever instantiates its referent (RFC 164).
         let free_parameter_types_changed = call.callee.kind == SemanticSourceTargetKind::Function
-            && binding.params.iter().zip(&call.parameters).any(|(declared, selected)| {
-                declared.ty != selected.ty
-                    && !matches!(
-                        (&declared.ty, &selected.ty),
-                        (
-                            crate::symbols::ResolvedType::Ref(_),
-                            crate::symbols::ResolvedType::Ref(_)
-                        ) | (
-                            crate::symbols::ResolvedType::RefMut(_),
-                            crate::symbols::ResolvedType::RefMut(_)
-                        )
-                    )
-            });
+            && !instantiated_header_matches(&binding.params, &call.parameters);
         // An async callee whose inputs are all native borrows or Copy scalars passes each by its mode, as its
         // explicit spelling did (RFC 164); its loans last until the call is awaited.
         let async_by_modes = binding.params.iter().all(|parameter| {
@@ -1025,6 +1012,62 @@ fn ordinary_header_matches(
                 && declared.is_mut == selected.is_mut
                 && declared.is_partial_preset == selected.is_partial_preset
         })
+}
+
+/// Whether a free function's selected slot types are its declared ones. A native borrow slot takes its access from
+/// its mode, whatever instantiates its referent (RFC 164). A generic function's selected header replaces each of its
+/// own type parameters by one type across every slot, as the call binder did; any other difference is an adapter
+/// the source-flow graph does not describe.
+pub(super) fn instantiated_header_matches(
+    declared: &[crate::symbols::CallableParam],
+    selected: &[crate::symbols::CallableParam],
+) -> bool {
+    use crate::symbols::ResolvedType::{Ref, RefMut};
+    let mut instantiation = BTreeMap::new();
+    declared.iter().zip(selected).all(|(declared, selected)| {
+        matches!((&declared.ty, &selected.ty), (Ref(_), Ref(_)) | (RefMut(_), RefMut(_)))
+            || instantiates(&declared.ty, &selected.ty, &mut instantiation)
+    })
+}
+
+/// Whether `selected` is `declared` with each type parameter replaced by the type it was first bound to.
+fn instantiates<'a>(
+    declared: &'a crate::symbols::ResolvedType,
+    selected: &'a crate::symbols::ResolvedType,
+    instantiation: &mut BTreeMap<&'a str, &'a crate::symbols::ResolvedType>,
+) -> bool {
+    use crate::symbols::ResolvedType as Type;
+    let each = |declared: &'a [Type], selected: &'a [Type], instantiation: &mut BTreeMap<&'a str, &'a Type>| {
+        declared.len() == selected.len()
+            && declared
+                .iter()
+                .zip(selected)
+                .all(|(declared, selected)| instantiates(declared, selected, instantiation))
+    };
+    match (declared, selected) {
+        (Type::TypeVar(name), _) => *instantiation.entry(name.as_str()).or_insert(selected) == selected,
+        (Type::Generic(left, declared), Type::Generic(right, selected)) => {
+            left == right && each(declared, selected, instantiation)
+        }
+        (Type::Tuple(declared), Type::Tuple(selected)) => each(declared, selected, instantiation),
+        (Type::FrozenList(declared), Type::FrozenList(selected))
+        | (Type::FrozenSet(declared), Type::FrozenSet(selected))
+        | (Type::TypeToken(declared), Type::TypeToken(selected))
+        | (Type::Ref(declared), Type::Ref(selected))
+        | (Type::RefMut(declared), Type::RefMut(selected)) => instantiates(declared, selected, instantiation),
+        (Type::FrozenDict(key, value), Type::FrozenDict(selected_key, selected_value)) => {
+            instantiates(key, selected_key, instantiation) && instantiates(value, selected_value, instantiation)
+        }
+        (Type::Function(declared, result), Type::Function(selected, selected_result)) => {
+            ordinary_header_matches(declared, selected)
+                && declared
+                    .iter()
+                    .zip(selected.iter())
+                    .all(|(declared, selected)| instantiates(&declared.ty, &selected.ty, instantiation))
+                && instantiates(result, selected_result, instantiation)
+        }
+        _ => declared == selected,
+    }
 }
 
 /// Whether an invocation argument passes a closure local: its source read is of the closure local itself.

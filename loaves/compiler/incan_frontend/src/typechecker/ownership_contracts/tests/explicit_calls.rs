@@ -767,30 +767,16 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
                         .any(|call| call.callee.declaration_name == "add")
                 );
             }
-            for (source, accepted) in [
-                (
-                    "def identity[T](value: T) -> T:\n    return value\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return identity(value)\n",
-                    false,
-                ),
-                (
-                    "def phantom[T](value: int) -> int:\n    return value\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return phantom[int](value)\n",
-                    true,
-                ),
-                (
-                    "def absent[T](value: int) -> Option[T]:\n    return None\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> Option[int]:\n    return absent[int](value)\n",
-                    true,
-                ),
+            // A generic function checks against its instantiated header, also in a body that owes the proof only
+            // because it holds a returned view.
+            for source in [
+                "def identity[T](value: T) -> T:\n    return value\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return identity(value)\n",
+                "def phantom[T](value: int) -> int:\n    return value\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return phantom[int](value)\n",
+                "def absent[T](value: int) -> Option[T]:\n    return None\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> Option[int]:\n    return absent[int](value)\n",
+                "model Entry:\n    pub key: str\n    pub value: int\nmodel Table:\n    entries: list[Entry]\n    pub def entry_view(self) -> Borrowed[list[Entry]] from self.entries:\n        return self.entries\ndef key_length[K with Clone](key: K) -> int:\n    return 1\ndef pair_size[T with Clone](first: T, second: T) -> int:\n    return 2\ndef use() -> int:\n    table = Table(entries=[Entry(key=\"a\", value=1), Entry(key=\"bb\", value=2)])\n    view = table.entry_view()\n    return key_length(view[1].key) + pair_size(\"a\", \"b\")\n",
             ] {
                 let checker = checked(source)?;
-                assert_eq!(checker.errors.is_empty(), accepted, "{source}\n{:?}", checker.errors);
-                assert!(
-                    checker
-                        .errors
-                        .iter()
-                        .all(|error| error.stable_code() == Some("INCAN-T0123")),
-                    "{source}\n{:?}",
-                    checker.errors
-                );
+                assert!(checker.errors.is_empty(), "{source}\n{:?}", checker.errors);
             }
             let failed = checked(
                 "def choose(value: int) -> int:\n    return value\ndef choose(other: int) -> int:\n    return other\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return choose(value)\n",
@@ -964,3 +950,37 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
         },
     },
 ];
+
+/// A free function's selected header instantiates its declaration only when each type parameter takes one type across
+/// every slot and a slot without one keeps its declared type.
+#[test]
+fn a_free_header_matches_only_a_consistent_instantiation() {
+    use crate::typechecker::ownership_contracts::projection::instantiated_header_matches;
+    let header = |types: [ResolvedType; 3]| {
+        types
+            .into_iter()
+            .enumerate()
+            .map(|(slot, ty)| {
+                crate::symbols::CallableParam::named(format!("p{slot}"), ty, crate::ast::ParamKind::Normal)
+            })
+            .collect::<Vec<_>>()
+    };
+    let list = |item| ResolvedType::Generic("list".into(), vec![item]);
+    let declared = header([
+        ResolvedType::TypeVar("T".into()),
+        list(ResolvedType::TypeVar("T".into())),
+        ResolvedType::Int,
+    ]);
+    assert!(instantiated_header_matches(
+        &declared,
+        &header([ResolvedType::Str, list(ResolvedType::Str), ResolvedType::Int])
+    ));
+    assert!(!instantiated_header_matches(
+        &declared,
+        &header([ResolvedType::Str, list(ResolvedType::Int), ResolvedType::Int])
+    ));
+    assert!(!instantiated_header_matches(
+        &declared,
+        &header([ResolvedType::Str, list(ResolvedType::Str), ResolvedType::Float])
+    ));
+}
