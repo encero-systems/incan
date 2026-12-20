@@ -22,7 +22,7 @@ oven test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]
 oven describe-unit PATH [--unattended] [UNIT OPTIONS]
 oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [--report json [--report-output PATH]] [UNIT OPTIONS]
 oven owner stop
-oven bakery gc [--keep-days N] | status [--format text|json] | verify | repair-payload SHA256 FILE
+oven bakery gc [--keep-days N] | status [--format text|json] | verify | repair-payload SHA256 FILE | rebind
 oven inspect dependencies PATH [UNIT OPTIONS]
 oven inspect facts LIBRARY [DECLARATION] [--docs]
 oven inspect caller-plan PATH [--profile debug|release]
@@ -390,6 +390,10 @@ Reads every record segment the bakery's current views reach, every unit record a
 ## `oven bakery repair-payload SHA256 FILE`
 
 Re-admits an explicit replacement file only when its full SHA-256 digest matches the committed payload name. A mismatched replacement is refused before changing the store. Existing damaged bytes are moved to quarantine; frozen payloads are never edited in place. This command does not select another record revision or namespace.
+
+## `oven bakery rebind`
+
+Binds the home to the bakery its [storage policy](#storage-policy) selects, after the bakery its `bakery.view` names was replaced by another bakery at that place. A build refuses a home whose `bakery.view` names another bakery's identity and names this command. The home gets a new view of the selected bakery; the replaced bakery's records stay in that bakery. A home that already binds the selected bakery keeps its view. A bakery that `INCAN_BAKERY` selects is refused, because it serves one invocation and binds no view. Success exits `0` and names the bound view.
 
 ## `oven bakery status`
 

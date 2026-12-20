@@ -27,7 +27,9 @@ const BUILD_OPERANDS: str = "build [PATH [OUTPUT_DIR]] [--codegraph] [--substitu
 const EXPLAIN_USAGE: str = "incan explain CODE [--format text|json]"
 const DESCRIBE_USAGE: str = "oven describe-unit PATH [--unattended] [UNIT OPTIONS]"
 const OWNER_USAGE: str = "oven owner stop"
-const BAKERY_USAGE: str = "oven bakery gc [--keep-days N] | status [--format text|json] | verify | repair-payload SHA256 FILE"
+const BAKERY_USAGE: str = (
+    "oven bakery gc [--keep-days N] | status [--format text|json] | verify | repair-payload SHA256 FILE | rebind"
+)
 const DEPENDENCIES_USAGE: str = "oven inspect dependencies PATH [UNIT OPTIONS]"
 const LOCK_USAGE: str = "oven lock [--check] [--versions lowest|lowest-direct|newest] [--target TRIPLE] [PATH]"
 const ADD_USAGE: str = "oven add NAME [--version REQUIREMENT] [--key KEY] [--project PATH]"
@@ -167,7 +169,7 @@ pub def command_help(surface: str, command: str, arguments: list[str]) -> Option
             ),
         )
     elif command == "bakery":
-        for subcommand in ["gc", "verify", "repair-payload"]:
+        for subcommand in ["gc", "verify", "repair-payload", "rebind"]:
             if nested_help(arguments, subcommand):
                 return Some(render(BAKERY_USAGE, [], "oven bakery verify"))
     elif command == "fmt" and requested(arguments):

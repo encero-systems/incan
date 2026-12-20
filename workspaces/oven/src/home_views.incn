@@ -22,6 +22,8 @@ from pub::incan_platform.error_text import store_result
 const HOME_VIEW_PREFIX: str = "home-"
 # The record that makes a new home view's root durable before its descriptor is published.
 const HOME_VIEW_RECORD: str = "incan.home-view"
+# The command that binds a home to the bakery now at its configured place after its bakery was replaced.
+pub const REBIND_COMMAND: str = "oven bakery rebind"
 
 
 pub def selected_home_view() -> Result[Option[str], str]:
@@ -36,14 +38,41 @@ pub def bind_home_view(home: Path, location: BakeryLocation) -> Result[Option[st
     """
     if location.source == BAKERY_OVERRIDE:
         return Ok(None)
+    store, identity = configured_store(location)?
+    return Ok(Some(home_view(home, store, identity)?))
+
+
+pub def rebind_home_view(home: Path, location: BakeryLocation) -> Result[tuple[str, bool], str]:
+    """
+    Bind `home` to the bakery its configuration selects now, after the bakery its descriptor names was replaced.
+
+    1. A bakery that `INCAN_BAKERY` selects binds no view, so there is no descriptor to replace.
+    2. Under the home's claim, a descriptor naming this bakery keeps its view.
+    3. Otherwise a new view of this bakery replaces the descriptor. The records of the replaced bakery stay with it.
+
+    Returns the bound view and whether it is new.
+    """
+    # 1. Rebinding an invocation's bakery would make the home's descriptor name it.
+    if location.source == BAKERY_OVERRIDE:
+        return Err(f"`{BAKERY_OVERRIDE}` selects a bakery for one invocation, which binds no home view")
+    store, identity = configured_store(location)?
+    descriptor = home.joinpath("bakery.view")
+    # 2. The claim orders this command with a first build that binds the same home.
+    _held = store_result(claim(store, f"{HOME_VIEW_RECORD}\t{home.0}"))?
+    if let Binding.Kept(view) = descriptor_binding(descriptor, store, identity)?:
+        return Ok((view, false))
+    # 3. Only a descriptor that is absent or names another bakery reaches here.
+    return Ok((new_view(descriptor, store, identity)?, true))
+
+
+def configured_store(location: BakeryLocation) -> Result[tuple[Path, str], str]:
+    """The configured bakery's absolute path and its persistent identity, provisioned when it has none yet."""
     store = location.path.absolute().map_err((error) => f"cannot {error.message()}")?
     root = store_path(store)
-    mut identity = ""
     match read_store_identity(root):
-        Ok(found) => identity = found
+        Ok(found) => return Ok((store, found))
         # A store without an identity yet is provisioned; `store_identity` reports one that exists and cannot be read.
-        Err(_) => identity = store_result(store_identity(root))?
-    return Ok(Some(home_view(home, store, identity)?))
+        Err(_) => return Ok((store, store_result(store_identity(root))?))
 
 
 pub def home_view(home: Path, store: Path, identity: str) -> Result[str, str]:
@@ -51,7 +80,8 @@ pub def home_view(home: Path, store: Path, identity: str) -> Result[str, str]:
     The home's own view of the physical bakery `store`, created when the home first binds it.
 
     1. A descriptor naming this store keeps its view, even after the store moved: copying or moving a descriptor
-       never forks a view. A descriptor naming another store is refused, never silently replaced.
+       never forks a view. A descriptor naming another store is refused with its recovery step, never silently
+       replaced.
     2. Otherwise, under the home's claim, a new view key is drawn and its root made durable; only then is the
        descriptor published.
     """
@@ -63,6 +93,51 @@ pub def home_view(home: Path, store: Path, identity: str) -> Result[str, str]:
     _held = store_result(claim(store, f"{HOME_VIEW_RECORD}\t{home.0}"))?
     if let Some(view) = bound_view(descriptor, store, identity)?:
         return Ok(view)
+    return new_view(descriptor, store, identity)
+
+
+enum Binding:
+    """What a home's descriptor says about the bakery at its configured place."""
+
+    Absent
+    Kept(str)
+    Replaced(StoreView)
+
+
+def bound_view(descriptor: Path, store: Path, identity: str) -> Result[Option[str], str]:
+    """The view a home's descriptor binds in this store, or none; a descriptor naming another bakery is refused."""
+    match descriptor_binding(descriptor, store, identity)?:
+        Binding.Absent => return Ok(None)
+        Binding.Kept(view) => return Ok(Some(view))
+        Binding.Replaced(stale) =>
+            return Err(
+                f"{descriptor.0} binds bakery {stale.store_id} at {stale.locator}, but the bakery at {store.0} is "
+                + f"{identity}: the bakery was replaced; run `{REBIND_COMMAND}` to bind this home to it",
+            )
+
+
+def descriptor_binding(descriptor: Path, store: Path, identity: str) -> Result[Binding, str]:
+    """
+    Read a home's descriptor once. A store found at another locator keeps its view, and the descriptor is republished
+    with the new locator.
+    """
+    if not descriptor.is_file():
+        return Ok(Binding.Absent)
+    selected = select_store_view(descriptor.0)?
+    bound = selected.binding
+    if bound.store_id != identity:
+        return Ok(Binding.Replaced(bound.clone()))
+    if bound.locator != store.0:
+        rebound = StoreView(store_id=identity, locator=store.0, home_view=bound.home_view)
+        publish_binding(descriptor, rebound)?
+    elif selected.backfill:
+        # Older homes and copied portable bindings remain usable when the home is mounted read-only.
+        _ = publish_binary(Path(descriptor.0 + ".crumb"), encode_store_binding(bound)?)
+    return Ok(Binding.Kept(bound.home_view.clone()))
+
+
+def new_view(descriptor: Path, store: Path, identity: str) -> Result[str, str]:
+    """Draw a view key, make its root durable, then publish the descriptor; the caller holds the home's claim."""
     view = HOME_VIEW_PREFIX + hexlify(session_id()?)
     created = store_result(placed_snapshot(store_path(store), view))?
     _ = store_result(commit(put(begin(created), HOME_VIEW_RECORD, encode_binding(HOME_VIEW_RECORD, view)?)))?
@@ -70,27 +145,20 @@ pub def home_view(home: Path, store: Path, identity: str) -> Result[str, str]:
     return Ok(view)
 
 
-def bound_view(descriptor: Path, store: Path, identity: str) -> Result[Option[str], str]:
-    """
-    The view a home's descriptor binds in this store, or none. A store found at another locator keeps its view, and
-    the descriptor is republished with the new locator.
-    """
-    if not descriptor.is_file():
-        return Ok(None)
-    selected = select_store_view(descriptor.0)?
-    bound = selected.binding
-    if bound.store_id != identity:
-        return Err(f"{descriptor.0} binds bakery {bound.store_id} at {bound.locator}, not {identity} at {store.0}")
-    if bound.locator != store.0:
-        rebound = StoreView(store_id=identity, locator=store.0, home_view=bound.home_view)
-        publish_binding(descriptor, rebound)?
-    elif selected.backfill:
-        # Older homes and copied portable bindings remain usable when the home is mounted read-only.
-        _ = publish_binary(Path(descriptor.0 + ".crumb"), encode_store_binding(bound)?)
-    return Ok(Some(bound.home_view))
-
-
 def publish_binding(path: Path, binding: StoreView) -> Result[None, str]:
     """Publish the private row before committing a portable binding so independently installed readers agree."""
     publish_binary(Path(path.0 + ".crumb"), encode_store_binding(binding)?)?
     return publish_binary(path, portable_store_view(binding)?)
+
+
+pub def rebind_command(arguments: list[str]) -> Result[i32, str]:
+    """`oven bakery rebind`: bind this home to the bakery at its configured place and say which view it uses."""
+    if len(arguments) > 1:
+        return Err(f"unexpected argument `{arguments[1]}`")
+    location = bakery_location()?
+    view, created = rebind_home_view(home()?, location)?
+    if created:
+        println(f"bound this home to the bakery at {location.path.0} as view {view}")
+    else:
+        println(f"this home already binds the bakery at {location.path.0} as view {view}")
+    return Ok(0)

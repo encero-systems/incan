@@ -60,7 +60,7 @@ from resident_stop import stop_residents
 from observation import trace_boundary
 from installation_page import begin_command as begin_installation_command
 from installation_page import close_scope as close_installation_scope
-from home_views import selected_home_view
+from home_views import rebind_command, selected_home_view
 from graph_inspection import inspect_codegraph, options as graph_options
 from library_facts_inspection import inspect_facts, parse_facts
 from interop_plan import inspect_interop_plan, plan_options
@@ -451,6 +451,9 @@ def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
             return true
         if len(rest) > 0 and rest[0] == "repair-payload":
             finish("bakery", repair_payload_command(rest))
+            return true
+        if len(rest) > 0 and rest[0] == "rebind":
+            finish("bakery", rebind_command(rest))
             return true
         match parse_bakery(rest):
             Err(reason) => argument_error("bakery", reason)

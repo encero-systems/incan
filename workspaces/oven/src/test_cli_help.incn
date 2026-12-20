@@ -79,7 +79,10 @@ pub def test_help_uses_each_commands_synopsis_and_respects_operands() -> Result[
             ("describe-unit", "oven describe-unit PATH [--unattended] [UNIT OPTIONS]"),
             ("build", "oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [UNIT OPTIONS]"),
             ("owner stop", "oven owner stop"),
-            ("bakery status", "oven bakery gc [--keep-days N] | status [--format text|json] | verify | repair-payload SHA256 FILE"),
+            ("bakery status", "oven bakery gc [--keep-days N] | status [--format text|json] | verify | "
+                + "repair-payload SHA256 FILE | rebind"),
+            ("bakery rebind", "oven bakery gc [--keep-days N] | status [--format text|json] | verify | "
+                + "repair-payload SHA256 FILE | rebind"),
             ("inspect dependencies", "oven inspect dependencies PATH [UNIT OPTIONS]"),
             ("inspect features", "oven inspect features [PATH] [--format text|json] [--features A,B] [--no-default-features] [--all-features]"),
             ("new", "oven new [NAME] [--dir PATH] [--description TEXT] [--author AUTHOR] [--license LICENSE] [--force] [--yes]"),
