@@ -93,7 +93,7 @@ pub(super) fn project(
 ) -> Result<NamespacePlanningProjection, String> {
     let mut constructed_rust = BTreeSet::new();
     constructed_rust_items(module, &mut constructed_rust);
-    let nominal_frames = namespace_nominal_frames(module);
+    let nominal_frames = namespace_nominal_frames(module, &module.loaf_callables);
     let declarations = encode_namespace_plan_roster(source, module, scopes, &nominal_frames)
         .map_err(|error| format!("checked namespace declarations for {source}: {error}"))?;
     Ok(NamespacePlanningProjection {

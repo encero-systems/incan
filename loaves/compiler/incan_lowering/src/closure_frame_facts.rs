@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentBinding, ArgumentElement, Body, CallableTarget, Callee, ConstructorTarget, LocalOrigin,
-    Operand, OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
+    AggregateKind, ArgumentBinding, ArgumentElement, Body, CallableTarget, Callee, ConstructorTarget, LoafCallable,
+    LocalOrigin, Operand, OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanPrimitiveType, IncanType, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{
@@ -54,6 +54,7 @@ impl Projection {
     }
 
     /// Keep a callable locally available until its destination changes and identify the named supplier of a return.
+    /// `callables` are the module's checked Rust calls, which name the parameter slots that take a native callback.
     pub(crate) fn observe<'a>(
         &mut self,
         owner: &Body,
@@ -61,6 +62,7 @@ impl Projection {
         position: usize,
         branches: &[ClosureBranch],
         declaration: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
+        callables: &[LoafCallable],
     ) -> Option<usize> {
         let item = crate::callable_item_declarations::checked_named_item(owner, statement, position, branches);
         if self.scope != branches {
@@ -120,6 +122,7 @@ impl Projection {
                     args,
                     (position, statement.span.start, branches),
                     declaration,
+                    callables,
                 );
                 if let Some(local) = destination.as_ref().and_then(|place| place.local_id()) {
                     self.live.remove(&local.index());
@@ -175,6 +178,7 @@ impl Projection {
         arguments: &[incan_semantics_core::body_ir::ArgumentElement],
         (statement, start, branches): (usize, usize, &[ClosureBranch]),
         declaration: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
+        callables: &[LoafCallable],
     ) {
         let (identity, binding, type_args, offset) = match callee {
             Callee::Function(CallableTarget::Named(target)) if target.builtin.is_none() => {
@@ -211,7 +215,8 @@ impl Projection {
                 continue;
             };
             let (source, fields) = if read.place.projection.is_empty() {
-                let Some(source) = self.argument_source(owner, local, rust) else {
+                let callback = rust.then(|| native_callback_slot(callables, identity, slot));
+                let Some(source) = self.argument_source(owner, local, callback) else {
                     continue;
                 };
                 (source, Vec::new())
@@ -256,8 +261,11 @@ impl Projection {
         }
     }
 
-    /// Lend a live closure or its dominating binding across a branch that cannot replace the stored item.
-    fn argument_source(&self, owner: &Body, local: usize, rust: bool) -> Option<CallableArgumentSource> {
+    /// Lend a live closure or its dominating binding across a branch that cannot replace the stored item. A local
+    /// typed by one of the frame's own type parameters at a Rust callee's native callback slot holds that callback in
+    /// every instance, so the instance reads its native callback from that local's storage.
+    /// `callback` is present for a Rust callee and says whether the argument's slot takes a native callback.
+    fn argument_source(&self, owner: &Body, local: usize, callback: Option<bool>) -> Option<CallableArgumentSource> {
         if self.pointer_bindings.contains(&local) {
             return Some(CallableArgumentSource::Local(local));
         }
@@ -265,10 +273,15 @@ impl Projection {
             return Some(source);
         }
         let binding = owner.locals.get(local)?;
+        if callback == Some(true)
+            && matches!(&binding.ty, IncanType::TypeVar(name) if owner.type_parameters.contains(name))
+        {
+            return Some(CallableArgumentSource::Local(local));
+        }
         if !matches!(binding.ty.callable_view_signature(), IncanType::Function { .. }) {
             return None;
         }
-        if rust && binding.origin == LocalOrigin::Temporary {
+        if callback.is_some() && binding.origin == LocalOrigin::Temporary {
             // A temporary from a native expression is not automatically a concrete function pointer.
             return None;
         }
@@ -317,6 +330,17 @@ impl Projection {
             }
         }
     }
+}
+
+/// Whether the checked Rust call `target` takes a native callback at parameter `slot`.
+fn native_callback_slot(callables: &[LoafCallable], target: &CanonicalSymbolId, slot: usize) -> bool {
+    callables.iter().any(|callable| {
+        callable.canonical == *target
+            && callable
+                .native_callable_parameters
+                .iter()
+                .any(|parameter| parameter.parameter_slot == slot)
+    })
 }
 
 /// Whether a checked value can convert a stored callable through an Option or Result payload.
@@ -467,10 +491,13 @@ pub(crate) fn has_scoped_evaluator(body: &Body, site: &ClosureFrameFacts) -> boo
 #[cfg(test)]
 mod tests {
     use incan_semantics_core::body_ir::{
-        CallableRepresentation, LocalDecl, LocalId, LocalOrigin, Operand, OwnershipFact, Place, Rvalue, ScopeId,
-        Statement, StatementKind,
+        ArgumentBinding, ArgumentElement, BodyIrModule, CallableRepresentation, CallableTarget, Callee, LoafCallable,
+        LocalDecl, LocalId, LocalOrigin, NamedCallableTarget, NativeCallableParameter, Operand, OwnershipFact, Place,
+        Rvalue, ScopeId, Statement, StatementKind, rust_item_identity,
     };
-    use incan_semantics_core::{IncanPrimitiveType, IncanType};
+    use incan_semantics_core::{
+        CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
+    };
     use internal_models_native::namespace_nominal_records::{
         CallableArgumentSource, CheckedOperandAccess, CheckedTextInput, ClosureBranch, ClosureRegion,
         CollectionCallKind,
@@ -507,7 +534,7 @@ mod tests {
         let mut projection = Projection::for_body(&body);
         projection.live.insert(3, CallableArgumentSource::Closure(1));
         assert_eq!(
-            projection.argument_source(&body, 3, false),
+            projection.argument_source(&body, 3, None),
             Some(CallableArgumentSource::Local(3))
         );
         for (slot, source) in [
@@ -524,7 +551,7 @@ mod tests {
             },
             span: body.span,
         };
-        assert_eq!(projection.observe(&body, &alias, 2, &[], |_| None), None);
+        assert_eq!(projection.observe(&body, &alias, 2, &[], |_| None, &[]), None);
         for (region, id, expected) in [
             (ClosureRegion::Then, LocalId(1), 0),
             (ClosureRegion::Else, LocalId(2), 2),
@@ -536,7 +563,7 @@ mod tests {
                 span: body.span,
             };
             let branches = [ClosureBranch { statement: 3, region }];
-            let source = projection.observe(&body, &returned, 0, &branches, |_| None);
+            let source = projection.observe(&body, &returned, 0, &branches, |_| None, &[]);
             let selected = checked_projected_return(&body, &returned, source)
                 .ok_or("owned callable return did not retain its source")?;
             assert_eq!(selected.local, expected);
@@ -550,7 +577,7 @@ mod tests {
             },
             span: body.span,
         };
-        let source = projection.observe(&body, &pointer_return, 4, &[], |_| None);
+        let source = projection.observe(&body, &pointer_return, 4, &[], |_| None, &[]);
         assert_eq!(source, None);
         let selected = checked_projected_return(&body, &pointer_return, source)
             .ok_or("owned callable return did not retain the checked pointer")?;
@@ -558,6 +585,79 @@ mod tests {
         assert!(matches!(selected.kind, CollectionCallKind::ProjectedReturn(input)
             if input.access == CheckedOperandAccess::Direct
                 && matches!(input.value, CheckedTextInput::Local { slot: 3, clone: false })));
+        Ok(())
+    }
+
+    /// A generic frame's local typed by its own type parameter is the source of a Rust callee's native callback at
+    /// that callee's callback slot, and of no other argument. The callback slots come from the inventory the projection
+    /// is given, because a dependency module's frames are projected after the unit joined its callables into the entry.
+    #[test]
+    fn a_type_parameter_local_at_a_native_callback_slot_is_its_source() -> Result<(), String> {
+        let mut body = empty_body("forward");
+        body.canonical = Some(CanonicalSymbolId::module_declaration(
+            vec!["app".into()],
+            "forward",
+            SemanticSourceTargetKind::Function,
+            body.span,
+        ));
+        body.type_parameters = vec!["TaskFuture".into(), "OnWin".into()];
+        for (id, parameter) in [(LocalId(0), "TaskFuture"), (LocalId(1), "OnWin")] {
+            body.locals.push(LocalDecl {
+                id,
+                name: None,
+                identity: None,
+                ty: IncanType::TypeVar(parameter.into()),
+                origin: LocalOrigin::Parameter,
+                scope: ScopeId(0),
+                span: body.span,
+            });
+        }
+        let target = rust_item_identity("demo::arm").ok_or("no Rust item identity")?;
+        let argument =
+            |local| ArgumentElement::One(Operand::place(Place::from_local(local), OwnershipFact::Move, true));
+        std::sync::Arc::make_mut(&mut body.block).stmts.push(Statement {
+            kind: StatementKind::Call {
+                destination: None,
+                callee: Callee::Function(CallableTarget::Named(NamedCallableTarget {
+                    name: "arm".into(),
+                    direct_call_id: None,
+                    builtin: None,
+                    type_args: Vec::new(),
+                    binding: ArgumentBinding::resolved_positional(2),
+                    canonical: Some(target.clone()),
+                    receiver_type: None,
+                    trait_arguments: None,
+                })),
+                args: vec![argument(LocalId(0)), argument(LocalId(1))],
+                may_panic: false,
+            },
+            span: HirSourceSpan::new(4, 9),
+        });
+        let mut module = BodyIrModule::declarations_only("app".into());
+        module.bodies.push(body);
+        let callables = [LoafCallable {
+            canonical: target.clone(),
+            item: "demo::arm".into(),
+            parameters: Vec::new(),
+            return_type: IncanType::Primitive(IncanPrimitiveType::Unit),
+            type_parameters: Vec::new(),
+            native_type_arguments: Vec::new(),
+            native_callable_parameters: vec![NativeCallableParameter {
+                parameter_slot: 1,
+                type_argument_slot: 0,
+            }],
+            parameter_defaults: Vec::new(),
+            declaration_frame: None,
+        }];
+        let sources = |callables: &[LoafCallable]| {
+            crate::namespace_nominal_frames(&module, callables)
+                .into_iter()
+                .flat_map(|frame| frame.demands.callable_arguments)
+                .map(|argument| (argument.target, argument.start, argument.slot, argument.source))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sources(&callables), [(target, 4, 1, CallableArgumentSource::Local(1))]);
+        assert!(sources(&module.loaf_callables).is_empty());
         Ok(())
     }
 }

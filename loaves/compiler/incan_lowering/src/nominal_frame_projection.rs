@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, convert::Infallible};
 
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, CallableParamDefault, Operand, Rvalue, Statement, StatementKind,
+    Body, BodyIrModule, CallableParamDefault, LoafCallable, Operand, Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use internal_models_native::namespace_nominal_records::{
@@ -25,7 +25,11 @@ use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements
 use crate::helper_sites::HelperSite;
 
 /// Keep one positioned source fact per unambiguous owner above the executable frame's statement boundary.
-pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts> {
+///
+/// `callables` is the checked callable inventory that declares `module`'s Rust callees. A module holds its own until
+/// the unit joins every module's inventory into its entry module, so a module projected after that join reads the
+/// entry's.
+pub fn namespace_nominal_frames(module: &BodyIrModule, callables: &[LoafCallable]) -> Vec<NominalFrameFacts> {
     let mut declarations = BTreeMap::new();
     let mut owners = BTreeMap::new();
     for (body, role) in module.executable_roles() {
@@ -49,7 +53,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
     for (owner, body) in owners {
         let Some(body) = body else { continue };
         if let Some(frame) = project_frame(
-            module,
+            (module, callables),
             declaration,
             body,
             &body.block.stmts,
@@ -68,7 +72,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             for (slot, parameter) in body.params.iter().enumerate() {
                 if let CallableParamDefault::Source(computation) = &parameter.default
                     && let Some(projected) = project_frame(
-                        module,
+                        (module, callables),
                         declaration,
                         body,
                         &computation.stmts,
@@ -100,7 +104,7 @@ pub(crate) fn project_default(
 ) -> Option<NominalFrameFacts> {
     let body = frame.body;
     project_frame(
-        frame.module,
+        (frame.module, &frame.module.loaf_callables),
         |identity| {
             frame
                 .program
@@ -136,7 +140,7 @@ pub(crate) fn project_lifted_scope(
     start: usize,
 ) -> Option<NominalFrameFacts> {
     project_frame(
-        frame.module,
+        (frame.module, &frame.module.loaf_callables),
         |identity| {
             frame
                 .program
@@ -163,7 +167,7 @@ pub(crate) fn evaluator_owner(parent: &str, site: &ClosureFrameFacts) -> String 
 
 /// Retain declaration inputs from the selected statement sequence and its own checked local storage.
 fn project_frame<'body>(
-    module: &BodyIrModule,
+    (module, rust_callables): (&BodyIrModule, &[LoafCallable]),
     declaration: impl Copy + Fn(&CanonicalSymbolId) -> Option<&'body Body>,
     body: &'body Body,
     statements: &'body [Statement],
@@ -197,7 +201,8 @@ fn project_frame<'body>(
         let mut selection = StatementSelection::default();
         if !generator {
             let previous = callables.closures.len();
-            selection.named_return_source = callables.observe(body, statement, position, branches, declaration);
+            selection.named_return_source =
+                callables.observe(body, statement, position, branches, declaration, rust_callables);
             if let Some(site) = callables.closures.get(previous)
                 && let StatementKind::Assign {
                     rvalue: Rvalue::Closure { body: closure, .. },
@@ -242,7 +247,7 @@ fn project_frame<'body>(
     );
     for (address, statements, result, start) in scopes.into_inner() {
         if let Some(mut evaluator) = project_frame(
-            module,
+            (module, rust_callables),
             declaration,
             body,
             statements,

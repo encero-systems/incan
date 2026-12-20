@@ -210,11 +210,11 @@ fn frame_inputs(
         FrameSource::Graph => layouts.record_plan_frames(
             module.module_id.path(),
             namespace_plan_frames(&module, source, &admitted),
-            namespace_nominal_frames(&module),
+            namespace_nominal_frames(&module, &module.loaf_callables),
             "test".into(),
         )?,
         FrameSource::Authored | FrameSource::Spooled => {
-            layouts.admit_authored_frames(&module);
+            layouts.admit_authored_frames(&module, &module.loaf_callables);
             let positioned = matches!(frames, FrameSource::Authored);
             layouts.admit_authored_products(&module, source, &admitted, positioned)?;
         }

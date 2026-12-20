@@ -30,6 +30,8 @@ pub(super) struct AuthoredSpoolInput<'a, 'source> {
     pub(super) module: &'a mut BodyIrModule,
     pub(super) source: &'source str,
     pub(super) keep_resident: bool,
+    /// The unit's entry module, which holds every module's checked callables once the unit has joined them.
+    pub(super) entry: bool,
 }
 
 impl<'a> CheckedSpoolProducts<'a> {
@@ -84,6 +86,7 @@ impl CheckedUnitSpool {
                 module,
                 source: "",
                 keep_resident: false,
+                entry: true,
             }),
             None,
         )
@@ -97,8 +100,13 @@ impl CheckedUnitSpool {
         products: Option<CheckedSpoolProducts<'_>>,
     ) -> Result<Option<Self>, String> {
         let mut modules: Vec<_> = modules.into_iter().collect();
+        let mut entries = modules.iter().filter(|input| input.entry);
+        let callables = match (entries.next(), entries.next()) {
+            (Some(entry), None) => entry.module.loaf_callables.as_slice(),
+            _ => return Err("checked unit spool needs exactly one entry module".into()),
+        };
         for AuthoredSpoolInput { module, source, .. } in &modules {
-            layouts.admit_authored_frames(module);
+            layouts.admit_authored_frames(module, callables);
             if let Some(products) = &products {
                 layouts.admit_authored_products(module, source, &products.admitted, products.positioned)?;
             }

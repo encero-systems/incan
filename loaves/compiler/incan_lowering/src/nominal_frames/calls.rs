@@ -207,7 +207,7 @@ mod tests {
         let authored = instantiated_nominal_frames(&constructors, &module, &defaults, None)?;
         assert_eq!(authored.len(), 1);
         assert_eq!(authored[0].result(), &integer);
-        let facts = super::super::namespace_nominal_frames(&module);
+        let facts = super::super::namespace_nominal_frames(&module, &module.loaf_callables);
         drop(authored);
         let StaticInitializer::Computed(initializer) = &mut module.static_declarations[0].initial else {
             return Err("fixture has no checked initializer".into());

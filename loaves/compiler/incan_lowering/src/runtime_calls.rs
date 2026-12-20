@@ -450,7 +450,7 @@ mod tests {
         });
         entry.bodies.push(body);
         let mut recorded = RecordedLayouts::default();
-        let facts = namespace_nominal_frames(&entry);
+        let facts = namespace_nominal_frames(&entry, &entry.loaf_callables);
         assert_eq!(
             facts[0]
                 .demands

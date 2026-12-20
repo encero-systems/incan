@@ -171,7 +171,7 @@ fn published_callable_parameters_keep_their_recipe_after_body_admission() -> Res
     assert!(published.locals[callback.local.index()].identity.is_none());
     let slot = callback.local.index();
     module.bodies = vec![published];
-    let frames = incan_lowering::namespace_nominal_frames(&module);
+    let frames = incan_lowering::namespace_nominal_frames(&module, &module.loaf_callables);
     let frame = frames
         .iter()
         .find(|frame| frame.canonical == owner)
@@ -353,7 +353,7 @@ fn without_recipe(
 
 /// Verify the producer and consumer agree on the authored nominal demand records.
 fn verify_collection_nominal_demands(module: &BodyIrModule) -> Result<(), Box<dyn std::error::Error>> {
-    let projected = incan_lowering::namespace_nominal_frames(module);
+    let projected = incan_lowering::namespace_nominal_frames(module, &module.loaf_callables);
     let callback = projected
         .iter()
         .find(|frame| frame.canonical.declaration_name == "invoke_layout_check")
@@ -396,7 +396,7 @@ fn verify_collection_nominal_demands(module: &BodyIrModule) -> Result<(), Box<dy
     };
     assert_eq!(argument.slot, 0);
     assert_eq!(argument.target.declaration_name, "apply_defaulted");
-    let demands = incan_lowering::namespace_nominal_frames(module);
+    let demands = incan_lowering::namespace_nominal_frames(module, &module.loaf_callables);
     let checkpoint_view = module
         .bodies
         .iter()

@@ -119,6 +119,7 @@ impl CheckedUnit<'_> {
                 module,
                 source,
                 keep_resident: retained.next_if_eq(&offset).is_some(),
+                entry: program.own + offset == program.entry,
             });
         let products = CheckedSpoolProducts::selected(
             &program.cacheable_bodies,

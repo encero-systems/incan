@@ -237,7 +237,12 @@ mod tests {
             ))),
         });
         let mut recorded = RecordedLayouts::default();
-        recorded.record_plan_frames("module", Vec::new(), namespace_nominal_frames(&module), "test".into())?;
+        recorded.record_plan_frames(
+            "module",
+            Vec::new(),
+            namespace_nominal_frames(&module, &module.loaf_callables),
+            "test".into(),
+        )?;
         for (frame, _) in module.executable_roles_mut() {
             std::sync::Arc::make_mut(&mut frame.block).stmts.clear();
         }
