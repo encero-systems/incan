@@ -777,6 +777,7 @@ impl FrameSelection<'_> {
         }
         if self.declare_validated_constructor(call, intrinsics, &span, native_owner, dependencies)?
             || self.declare_stored_reconstruction(call, intrinsics, &span, native_owner, dependencies)?
+            || self.declare_static_receiver(call, address, intrinsics, (&span, native_owner), dependencies)?
         {
             return Ok(());
         }

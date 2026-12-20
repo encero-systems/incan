@@ -331,7 +331,7 @@ impl FrameSelection<'_> {
             );
         }
         let Some(owner) = crate::method_calls::nominal_owner(self.module, &observed) else {
-            return self.declare_adapted_method(call, &observed, intrinsics, dependencies);
+            return self.declare_adapted_method(call, &observed, intrinsics, (&span, native_owner), dependencies);
         };
         let selected = crate::frame_method_arguments::selected_implementation(self, call, &owner)?;
         if matches!(selected.identity.origin, SymbolOrigin::Package { .. })
@@ -441,12 +441,14 @@ impl FrameSelection<'_> {
     /// Require the implementation a primitive receiver reaches through its source adapter.
     ///
     /// Lowering wraps the receiver in the adapter model and dispatches the method on it (`normalized_primitive_call`).
-    /// A trait default the adapter inherits is then a lazily instantiated body, which this frame requires.
+    /// An implementation compiled with the adapter's Loaf is its linked method, as for any compiled owner. A trait
+    /// default the adapter inherits is a lazily instantiated body, which this frame requires.
     fn declare_adapted_method(
         &self,
         call: &NativeCallFacts,
         observed: &PlanType,
         intrinsics: &[EnumDeclaration],
+        (span, native_owner): (&SourceSpan, &str),
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         if !crate::callable_calls::has_adapter_slot(self.module, &call.target) {
@@ -471,6 +473,11 @@ impl FrameSelection<'_> {
         let name = self.module.nominal_declarations[adapter].name.clone();
         let owner = close(&incan_semantics_core::IncanType::Named(name))?;
         let selected = crate::frame_method_arguments::selected_implementation(self, call, &owner)?;
+        if matches!(selected.identity.origin, SymbolOrigin::Package { .. })
+            && let Some(declaration) = self.compiled_call(&selected.identity, Some(&owner), intrinsics, span.clone())?
+        {
+            return self.declare_external_operands(call, intrinsics, declaration, native_owner, dependencies);
+        }
         let Some((method, _)) =
             crate::frame_method_arguments::selected_method_request(self, call, &owner, &selected, intrinsics, None)?
         else {
@@ -480,6 +487,63 @@ impl FrameSelection<'_> {
             dependencies.required_callables.push(method);
         }
         Ok(())
+    }
+
+    /// Declare a receiverless trait slot called through the frame's type parameter with the implementation the closed
+    /// parameter selects. A primitive reaches it through its source adapter, as `normalized_primitive_static` lowers
+    /// it. Any other owner keeps the slot's own compiled declaration, and a source body needs no linkage.
+    pub(super) fn declare_static_receiver(
+        &self,
+        call: &NativeCallFacts,
+        address: Option<OperationAddress>,
+        intrinsics: &[EnumDeclaration],
+        (span, native_owner): (&SourceSpan, &str),
+        dependencies: &mut FrameDependencies,
+    ) -> Result<bool, String> {
+        let ([receiver], Some(_)) = (call.arguments.as_slice(), &call.trait_arguments) else {
+            return Ok(false);
+        };
+        if call.receiver.is_some()
+            || call.target.kind != incan_semantics_core::SemanticSourceTargetKind::Method
+            || !call.operands.is_empty()
+            || internal_models_native::namespace_nominal_records::is_stored_reconstruction(&call.target)
+        {
+            return Ok(false);
+        }
+        let close = |source: &incan_semantics_core::IncanType| {
+            crate::layout_types::native_source_type(
+                &self.program.constructors,
+                &self.module.nominal_declarations,
+                &self.module.enum_declarations,
+                self.unions,
+                source,
+                intrinsics,
+                self.file,
+            )
+        };
+        let closed = crate::frame_call_types::close_arguments(self, std::slice::from_ref(receiver))?;
+        let observed = close(closed.first().ok_or("checked static receiver lost its owner")?)?;
+        let adapter = if crate::callable_calls::has_adapter_slot(self.module, &call.target) {
+            crate::primitive_traits::primitive_adapter_owner(self.module, &call.target, &observed, &close)?
+        } else {
+            None
+        };
+        let identity = match adapter {
+            Some(owner) => {
+                crate::primitive_traits::adapter_associated_implementation(self.module, owner, &call.target)?
+            }
+            None if matches!(call.target.origin, SymbolOrigin::Package { .. }) => call.target.clone(),
+            None => return Ok(true),
+        };
+        if self.program.body_indices.unique(&identity).is_some() {
+            return Ok(true);
+        }
+        let Some(declaration) = self.compiled_call(&identity, None, intrinsics, span.clone())? else {
+            return Ok(true);
+        };
+        dependencies.operations.external_call(address, call, &declaration)?;
+        self.declare_external_operands(call, intrinsics, declaration, native_owner, dependencies)?;
+        Ok(true)
     }
 }
 

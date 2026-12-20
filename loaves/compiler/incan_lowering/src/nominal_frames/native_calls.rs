@@ -96,6 +96,11 @@ pub(crate) fn native_call(
             start,
         });
     }
+    if let Callee::Function(CallableTarget::Named(call)) = callee
+        && let Some(selected) = checked_static_receiver(call, args, destination, start)
+    {
+        return Some(selected);
+    }
     let (target, arguments, receiver) = selected_native_call(callee, args)?;
     let operands = checked_bound_operands(body, callee, target, args, receiver)?;
     let trait_arguments = match callee {
@@ -341,6 +346,40 @@ fn checked_stored_reconstruction(
         future_site: None,
         result: destination.and_then(whole_slot),
         operands: crate::frame_native_operands::checked_native_operands(body, &call.binding, args),
+        defaults: Vec::new(),
+        native_constructor: false,
+        start,
+    })
+}
+
+/// Retain the type parameter that selects a receiverless trait slot's implementation, with the slot's trait arguments.
+///
+/// The closed parameter chooses the implementation, so the fact names it in place of the owner; an associated call
+/// whose owner is written keeps its ordinary owner arguments.
+fn checked_static_receiver(
+    call: &incan_semantics_core::body_ir::NamedCallableTarget,
+    args: &[ArgumentElement],
+    destination: Option<&Place>,
+    start: usize,
+) -> Option<NativeCallFacts> {
+    let identity = call.canonical.as_ref().filter(|identity| {
+        identity.kind == SemanticSourceTargetKind::Method
+            && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+    })?;
+    let receiver @ IncanType::TypeVar(_) = call.receiver_type.as_ref()? else {
+        return None;
+    };
+    if !args.is_empty() || !call.type_args.is_empty() || call.builtin.is_some() {
+        return None;
+    }
+    Some(NativeCallFacts {
+        target: identity.clone(),
+        arguments: vec![receiver.clone()],
+        receiver: None,
+        trait_arguments: Some(call.trait_arguments.clone().unwrap_or_default()),
+        future_site: None,
+        result: destination.and_then(whole_slot),
+        operands: Vec::new(),
         defaults: Vec::new(),
         native_constructor: false,
         start,
