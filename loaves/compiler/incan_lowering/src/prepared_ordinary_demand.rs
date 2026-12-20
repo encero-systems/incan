@@ -59,7 +59,9 @@ impl PreparedOrdinaryFrames {
         let frame = self.frame(*address, selected.source)?;
         let role = address.role();
         let input = if self.inherits_dependency_template(frame.body) {
-            NativeExecutableInput::Inherited(semantic_digest(frame.body).map_err(|why| why.to_string())?)
+            NativeExecutableInput::Inherited(
+                semantic_digest(frame.body).map_err(|why| format!("digest an inherited dependency method: {why}"))?,
+            )
         } else {
             let owner = role.record_node(&frame.body.direct_call_id);
             let witness = self.checked_witnesses.get(owner.as_ref()).map(String::as_str);
