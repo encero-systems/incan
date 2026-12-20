@@ -209,6 +209,9 @@ struct CodegraphBuilder<'analysis> {
     reference_sites: BTreeSet<(String, Span, Option<CanonicalSymbolId>)>,
     /// Call linkage retains expansion context even though public locations contain authored coordinates.
     call_ids: BTreeMap<(String, Span), String>,
+    /// Exports emitted so far under each ID. Overloads share their module, name and kind, so each export after the
+    /// first under one ID takes its collision-local ordinal.
+    export_ids: BTreeMap<String, usize>,
 }
 
 /// Borrowed source and owner context shared by one expression-record walk. Helper boundaries retain the same

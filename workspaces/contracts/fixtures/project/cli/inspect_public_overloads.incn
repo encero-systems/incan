@@ -1,0 +1,40 @@
+# behavior: public overloads, also ones whose result is a `rusttype`, each get their own graph declaration and export
+# cli-commands:
+#   inspect codegraph src/main.incn --query defs span
+# expect-stderr:
+# expect-stdout-contains:
+#   declaration main::span src/main.incn:28
+#   declaration main::span src/main.incn:33
+# expect-exit: 0
+
+"""Two public overloads over `int`, and two whose result is a `rusttype`, so no source signature tells them apart."""
+
+from rust::std::time import Duration as RustDuration
+
+pub type Span = rusttype RustDuration:
+    """A native duration."""
+
+
+pub def width(value: int) -> int:
+    """Return the value."""
+    return value
+
+
+pub def width(value: int, extra: int) -> int:
+    """Return the value widened by `extra`."""
+    return value + extra
+
+
+pub def span(seconds: u64) -> Span:
+    """A span of whole seconds."""
+    return Span(RustDuration.from_secs(seconds))
+
+
+pub def span(seconds: u64, millis: u64) -> Span:
+    """A span of seconds and milliseconds."""
+    return Span(RustDuration.from_millis(seconds * 1000 + millis))
+
+
+def main() -> None:
+    """Use the `int` overloads."""
+    println(f"{width(1)} {width(1, 2)}")
