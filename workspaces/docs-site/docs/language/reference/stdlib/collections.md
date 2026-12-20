@@ -161,19 +161,19 @@ Common decoding error kinds:
 
 ## Counter
 
-`Counter[T]` stores counts by element. Missing elements read as zero.
+`Counter[T]` stores counts by element. Missing elements read as zero. Elements need only equality, so each lookup or update searches the `d` distinct elements once, in O(d) comparisons.
 
 | API | Returns | Description |
 | --- | --- | --- |
 | `Counter[T]()` | `Counter[T]` | Construct an empty counter. |
-| `Counter.from_iter(items: list[T])` | `Counter[T]` | Count values from an iterable collection. |
-| `counter.get(value)` | `int` | Count for one value, or zero when absent. |
-| `counter.set(value, count: int)` | `None` | Set the count for one value. |
-| `counter.update(values: list[T])` | `None` | Add one count for each value. |
-| `counter.subtract(values: list[T])` | `None` | Subtract one count for each value. |
-| `counter.total()` | `int` | Sum of counts. |
-| `counter.most_common(n: int = -1)` | `list[tuple[T, int]]` | Returns up to `n` elements in descending count order, or all elements when `n` is negative. Ties follow first-seen order. |
-| `counter.elements()` | `list[T]` | Expand positive counts back into repeated elements. |
+| `Counter.from_iter(items: list[T])` | `Counter[T]` | Count values from an iterable collection, with one search per value. |
+| `counter.get(value)` | `int` | Count for one value, or zero when absent, with one search. |
+| `counter.set(value, count: int)` | `None` | Set the count for one value with one search. |
+| `counter.update(values: list[T])` | `None` | Add one count for each value, with one search per value. |
+| `counter.subtract(values: list[T])` | `None` | Subtract one count for each value, with one search per value. |
+| `counter.total()` | `int` | Sum of counts, in O(d) time. |
+| `counter.most_common(n: int = -1)` | `list[tuple[T, int]]` | Returns up to `n` elements in descending count order, or all elements when `n` is negative. Ties follow first-seen order. All elements take one sort, O(d log d) time; a smaller `n` takes O(d log n) time, and `n = 0` returns at once. |
+| `counter.elements()` | `list[T]` | Expand positive counts back into repeated elements, in time proportional to the total count. |
 
 ## DefaultDict
 

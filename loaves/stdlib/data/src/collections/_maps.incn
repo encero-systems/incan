@@ -25,7 +25,9 @@ pub model Counter[T with (Clone, Eq)]:
     Multiset-style counted collection.
 
     `Counter` stores non-negative counts and removes entries whose count reaches zero. Iteration returns distinct
-    values in first-seen order; `elements()` expands counts back into repeated values.
+    values in first-seen order; `elements()` expands counts back into repeated values. Values need only equality, so
+    each lookup or update searches the d distinct values once, in O(d) comparisons. `most_common()` ranks every value
+    with one sort, or keeps a bounded heap of the strongest values for a smaller bound.
 
     Example:
 
@@ -37,7 +39,8 @@ pub model Counter[T with (Clone, Eq)]:
     ```
     """
 
-    pub entries: list[_MapEntry[T, int]] = []
+    # Entries in first-seen order, each with a positive count.
+    entries: list[_MapEntry[T, int]] = []
 
     @staticmethod
     def __incan_new() -> Self:
@@ -143,7 +146,7 @@ pub model Counter[T with (Clone, Eq)]:
 
     pub def increment(mut self, key: T, amount: int = 1) -> None:
         """
-        Increase a value's count.
+        Increase a value's count, searching for the value once.
 
         Args:
             key: Value to increment.
@@ -151,11 +154,16 @@ pub model Counter[T with (Clone, Eq)]:
         """
         if amount < 0:
             return raise_value_error("Counter.increment requires a non-negative amount")
-        self.set(key, self.get(key) + amount)
+        index = self.index_of(key)
+        if index >= 0:
+            current = self.entries[index].value
+            self.entries[index] = _MapEntry(key=key, value=current + amount)
+        elif amount > 0:
+            self.entries.append(_MapEntry(key=key, value=amount))
 
     pub def decrement(mut self, key: T, amount: int = 1) -> None:
         """
-        Decrease a value's count.
+        Decrease a value's count, searching for the value once.
 
         Args:
             key: Value to decrement.
@@ -163,11 +171,14 @@ pub model Counter[T with (Clone, Eq)]:
         """
         if amount < 0:
             return raise_value_error("Counter.decrement requires a non-negative amount")
-        current = self.get(key)
+        index = self.index_of(key)
+        if index < 0:
+            return
+        current = self.entries[index].value
         if amount >= current:
-            self.set(key, 0)
+            self.entries.remove(index)
         else:
-            self.set(key, current - amount)
+            self.entries[index] = _MapEntry(key=key, value=current - amount)
 
     pub def subtract_strict(self, other: Counter[T]) -> Result[Counter[T], str]:
         """
@@ -184,7 +195,9 @@ pub model Counter[T with (Clone, Eq)]:
             other_count = other.get(entry.key)
             if other_count > entry.value:
                 return Err("Counter subtraction would produce a negative count")
-            out.set(entry.key, entry.value - other_count)
+            # The keys of `self` are distinct, so each positive result is appended without searching `out`.
+            if other_count < entry.value:
+                out.entries.append(_MapEntry(key=entry.key, value=entry.value - other_count))
         for entry in other.entries:
             if self.get(entry.key) == 0 and entry.value > 0:
                 return Err("Counter subtraction would produce a negative count")
@@ -253,13 +266,27 @@ pub model Counter[T with (Clone, Eq)]:
         """
         Return the most common values.
 
+        1. Return at once when `n` is zero.
+        2. Rank every value with one stable sort when `n` is negative or covers every value: O(d log d) comparisons
+           for d distinct values.
+        3. Otherwise keep only the `n` strongest values in a bounded heap: O(d log n) comparisons.
+
         Args:
             n: Maximum number of pairs to return. A negative value returns every pair.
 
         Returns:
             `(value, count)` pairs sorted from highest count to lowest count, with ties in first-seen order.
         """
-        return _counter_most_common(self.entries, n)
+        # 1. A bound of zero needs no ranking.
+        if n == 0:
+            return []
+        counts = _entry_values(self.entries)
+        # 2. Sorting negated counts puts higher counts first, and the stable sort keeps first-seen order for ties.
+        if n < 0 or n >= len(counts):
+            negated = [-count for count in counts]
+            return _entry_pairs_at(self.entries, _stable_order(negated))
+        # 3. A smaller bound ranks only the values that can still make the cut.
+        return _entry_pairs_at(self.entries, _top_ranked(counts, n))
 
     pub def plus(self, other: Counter[T]) -> Counter[T]:
         """
@@ -271,9 +298,8 @@ pub model Counter[T with (Clone, Eq)]:
         Returns:
             A new counter containing count-wise sums.
         """
-        mut out = Counter(entries=[])
-        for entry in self.entries:
-            out.set(entry.key, entry.value)
+        # A copy of `self` already holds its counts in first-seen order, so only `other` needs searching.
+        mut out = self.clone()
         for entry in other.entries:
             out.increment(entry.key, entry.value)
         return out
@@ -291,8 +317,9 @@ pub model Counter[T with (Clone, Eq)]:
         mut out = Counter(entries=[])
         for entry in self.entries:
             remaining = entry.value - other.get(entry.key)
+            # The keys of `self` are distinct, so each positive result is appended without searching `out`.
             if remaining > 0:
-                out.set(entry.key, remaining)
+                out.entries.append(_MapEntry(key=entry.key, value=remaining))
         return out
 
     pub def index_of(self, key: T) -> int:
@@ -890,21 +917,68 @@ def _counter_elements[T with (Clone, Eq)](entries: list[_MapEntry[T, int]]) -> l
     return out
 
 
-def _counter_most_common[T with (Clone, Eq)](source: list[_MapEntry[T, int]], n: int) -> list[Tuple[T, int]]:
-    """Return up to `n` pairs, every pair when `n` is negative, highest count first and ties in first-seen order."""
-    mut entries: list[_MapEntry[T, int]] = source.clone()
-    mut out: list[Tuple[T, int]] = []
-    while len(entries) > 0 and (n < 0 or len(out) < n):
-        mut best_index = 0
-        mut best_count = entries[0].value.clone()
-        for index in range(len(entries)):
-            if entries[index].value > best_count:
-                best_count = entries[index].value
-                best_index = index
-        best = entries[best_index].clone()
-        entries.remove(best_index)
-        out.append((best.key, best.value))
-    return out
+def _top_ranked(counts: list[int], limit: int) -> list[int]:
+    """
+    Return the positions of the `limit` highest counts, highest first and equal counts in position order.
+
+    1. Keep the strongest `limit` positions seen so far in a heap whose root is the weakest of them.
+    2. Empty the heap weakest first, filling the result from its end.
+
+    Each position costs one comparison with the root, plus O(log limit) comparisons when it enters the heap, so the
+    selection makes O(d log limit) comparisons for d counts.
+    """
+    # 1. Positions arrive in ascending order, so a later position with an equal count never displaces the root.
+    mut heap: list[int] = []
+    for position in range(len(counts)):
+        if len(heap) < limit:
+            heap.append(position)
+            _restore_heap_up(counts, heap, len(heap) - 1)
+        elif _ranks_below(counts, heap[0], position):
+            heap[0] = position
+            _restore_heap_down(counts, heap, 0)
+    # 2. The root is always the weakest position left, so it takes the last open place of the result.
+    mut ranked = list.repeat(0, len(heap))
+    while len(heap) > 0:
+        ranked[len(heap) - 1] = heap[0]
+        last = heap.pop()
+        if len(heap) > 0:
+            heap[0] = last
+            _restore_heap_down(counts, heap, 0)
+    return ranked
+
+
+def _ranks_below(counts: list[int], position: int, other: int) -> bool:
+    """Return whether `position` ranks below `other`: a lower count, or an equal count seen later."""
+    count = counts[position]
+    other_count = counts[other]
+    if count != other_count:
+        return count < other_count
+    return position > other
+
+
+def _restore_heap_up(counts: list[int], mut heap: list[int], start: int) -> None:
+    """Move the entry at `start` toward the root while it ranks below its parent."""
+    mut index = start.clone()
+    while index > 0:
+        parent = (index - 1) // 2
+        if not _ranks_below(counts, heap[index], heap[parent]):
+            return
+        heap.swap(index, parent)
+        index = parent
+
+
+def _restore_heap_down(counts: list[int], mut heap: list[int], start: int) -> None:
+    """Move the entry at `start` away from the root while a child ranks below it."""
+    size = len(heap)
+    mut index = start.clone()
+    while 2 * index + 1 < size:
+        mut child = 2 * index + 1
+        if child + 1 < size and _ranks_below(counts, heap[child + 1], heap[child]):
+            child += 1
+        if not _ranks_below(counts, heap[child], heap[index]):
+            return
+        heap.swap(index, child)
+        index = child
 
 
 def _entry_index[K with (Clone, Eq), V with Clone](entries: list[_MapEntry[K, V]], key: K) -> int:
@@ -938,5 +1012,17 @@ def _entry_items[K with Clone, V with Clone](entries: Borrowed[list[_MapEntry[K,
     mut out: list[Tuple[K, V]] = []
     for index in range(len(entries)):
         entry: Borrowed[_MapEntry[K, V]] = list_get(entries, index)
+        out.append((entry.key, entry.value))
+    return out
+
+
+def _entry_pairs_at[K with Clone, V with Clone](
+    entries: Borrowed[list[_MapEntry[K, V]]],
+    positions: list[int],
+) -> list[Tuple[K, V]]:
+    """Copy the `(key, value)` pairs at `positions`, in that order, from borrowed entry storage."""
+    mut out: list[Tuple[K, V]] = []
+    for position in positions:
+        entry: Borrowed[_MapEntry[K, V]] = list_get(entries, position)
         out.append((entry.key, entry.value))
     return out
