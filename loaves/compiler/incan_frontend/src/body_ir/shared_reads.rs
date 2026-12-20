@@ -454,13 +454,18 @@ impl FixedFrames {
         }
     }
 
-    /// Whether a frame chooses its own input passing: a synchronous, non-generator body without native attributes that
-    /// is neither a trait slot, a partial target nor a trait default over the open receiver. Open trait slots and
-    /// their checked implementations keep the trait's authored ABI because an implementation body cannot refine that
-    /// contract independently.
+    /// Whether a frame chooses its own read-only input passing: a synchronous frame whose own body decides how it
+    /// takes its inputs. An async frame's future captures its inputs at their declared storage.
     fn chooses_inputs(&self, body: &bir::Body) -> bool {
-        !body.is_async
-            && !body.is_generator()
+        !body.is_async && self.decides_passing(body)
+    }
+
+    /// Whether a frame's own body decides how it takes its inputs: a non-generator body without native attributes
+    /// that is neither a trait slot, a partial target nor a trait default over the open receiver. Open trait slots
+    /// and their checked implementations keep the trait's authored ABI because an implementation body cannot refine
+    /// that contract independently.
+    fn decides_passing(&self, body: &bir::Body) -> bool {
+        !body.is_generator()
             && body.native_attributes.is_empty()
             && body.canonical.as_ref().is_none_or(|identity| {
                 !self.trait_implementations.contains(identity) && !self.partial_targets.contains(identity)
@@ -468,11 +473,12 @@ impl FixedFrames {
             && !has_open_trait_receiver(body)
     }
 
-    /// Whether a frame may take a consumed collection input owned: it chooses its own passing, and its signature is no
-    /// trait default's or authored standard comparison's, whose operands keep the trait's slot, nor a decorated
-    /// declaration's, which matches the decorated value's stored signature.
+    /// Whether a frame may take a consumed collection input owned: its own body decides its passing, synchronous or
+    /// async, and its signature is no trait default's or authored standard comparison's, whose operands keep the
+    /// trait's slot, nor a decorated declaration's, which matches the decorated value's stored signature. An async
+    /// frame's future then owns the collection it consumes.
     fn owns_inputs(&self, body: &bir::Body) -> bool {
-        self.chooses_inputs(body)
+        self.decides_passing(body)
             && body.trait_default_instantiation.is_none()
             && body
                 .canonical
