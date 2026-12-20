@@ -174,27 +174,49 @@ fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// Where a fixture's positioned frames come from: a checked namespace's graph, or the authored module of a library
+/// that its own invocation checks and spools.
+#[derive(Clone, Copy)]
+enum FrameSource {
+    Graph,
+    Authored,
+}
+
 /// Read each frame's checked input with the positioned witnesses and Plan frames that a checked namespace supplies,
 /// once with authored coordinates and once in a producer digest that reads the native position map.
 fn positioned_inputs(
     directory: &Path,
     source: &str,
 ) -> Result<[BTreeMap<String, String>; 2], Box<dyn std::error::Error>> {
+    frame_inputs(directory, source, FrameSource::Graph)
+}
+
+/// Read each frame's checked input as `positioned_inputs` does, with the frames admitted from the selected source.
+fn frame_inputs(
+    directory: &Path,
+    source: &str,
+    frames: FrameSource,
+) -> Result<[BTreeMap<String, String>; 2], Box<dyn std::error::Error>> {
     let mut module = check_fixture_for(source, Some("proof"))?;
     let admitted = module.bodies.iter().map(|body| &body.direct_call_id).collect();
-    let frames = namespace_plan_frames(&module, source, &admitted);
     let witnesses = module
         .bodies
         .iter()
         .map(|body| Ok((body.direct_call_id.clone(), body_semantic_digest(&mut body.clone())?)))
         .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
     let mut layouts = RecordedLayouts::default();
-    layouts.record_plan_frames(
-        module.module_id.path(),
-        frames,
-        namespace_nominal_frames(&module),
-        "test".into(),
-    )?;
+    match frames {
+        FrameSource::Graph => layouts.record_plan_frames(
+            module.module_id.path(),
+            namespace_plan_frames(&module, source, &admitted),
+            namespace_nominal_frames(&module),
+            "test".into(),
+        )?,
+        FrameSource::Authored => {
+            layouts.admit_authored_frames(&module);
+            layouts.admit_authored_products(&module, source, &admitted, true)?;
+        }
+    }
     let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
         .ok_or("positioned fixture had no checked spool")?;
     let _spool = lease.install(directory, &mut layouts)?;
@@ -257,6 +279,37 @@ fn moved_declaration_bytes_keep_their_checked_inputs() -> Result<(), Box<dyn std
     let [longer, _] = positioned_inputs(directory.path(), &longer)?;
     assert!(short.contains_key("second"), "{short:?}");
     assert_eq!(short.get("second"), longer.get("second"));
+    Ok(())
+}
+
+/// A provider whose documented function carries a default, a Callable and a generic neighbor before the compared one.
+fn callable_provider(documentation: &str) -> String {
+    format!(
+        "pub def first(value: int = 3) -> int:\n    \"\"\"{documentation}\"\"\"\n    local: Callable[(int) -> int] = (amount) => amount + 1\n    return local(value)\n\npub def identity[T](value: T) -> T:\n    return value\n\npub def second(value: int) -> int:\n    local: Callable[(int) -> int] = (amount) => amount + 2\n    if value < 0:\n        return 0\n    return local(value)\n"
+    )
+}
+
+/// A longer one-line docstring keeps every frame's native input, including Callables, defaults and generic frames,
+/// whether a checked namespace or the library's own authored module supplies the positioned frames.
+#[test]
+fn longer_documentation_keeps_every_native_checked_input() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    for frames in [FrameSource::Graph, FrameSource::Authored] {
+        let [_, short] = frame_inputs(directory.path(), &callable_provider("Short."), frames)?;
+        let longer = callable_provider("A longer docstring on one line.");
+        let [_, longer] = frame_inputs(directory.path(), &longer, frames)?;
+        let changed = short
+            .iter()
+            .filter(|(owner, input)| longer.get(*owner) != Some(*input))
+            .map(|(owner, _)| owner.as_str())
+            .collect::<Vec<_>>();
+        assert!(short.len() > 2, "{short:?}");
+        assert!(
+            changed.is_empty(),
+            "{changed:?} of {:?}",
+            short.keys().collect::<Vec<_>>()
+        );
+    }
     Ok(())
 }
 

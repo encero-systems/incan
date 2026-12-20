@@ -282,7 +282,8 @@ pub(crate) enum NativeExecutableInput<'a> {
 }
 
 /// Prove executable admission before using the positioned input that an authored or retained source frame shares.
-/// An exact lease still supplies the identity for roles whose frame or checked input is unavailable in the graph.
+/// The frame is the one the product key reads: the graph's, or the library's own authored frame. An exact lease
+/// still supplies the identity for roles whose frame or checked input is unavailable.
 pub(crate) fn native_executable_input<'a>(
     records: &'a RecordedLayouts,
     body: &Body,
@@ -295,7 +296,7 @@ pub(crate) fn native_executable_input<'a>(
     };
     if role == CheckedBodyRole::Callable
         && let Some(witness) = witness
-        && let Some(frame) = recorded_frame(records, body)?
+        && let Some(frame) = positioned_frame(records, body)?
     {
         return Ok(Some(NativeExecutableInput::Positioned {
             witness,
