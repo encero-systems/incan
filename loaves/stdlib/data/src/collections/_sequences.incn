@@ -233,9 +233,13 @@ pub model Deque[T with (Clone, Eq)]:
 
     def take_value(mut self, slot: int) -> T:
         """Move the value out of a slot in use, leaving the slot free."""
-        # Reading `self.slots[slot]` would copy the value; borrowing the slot lets `take` move it out instead.
+        # Reading `self.slots[slot]` would copy the value, and so would `unwrap()`; borrowing the slot lets `take` move
+        # the option out, and matching it moves the value out of the option. A slot in use always holds a value, so the
+        # `None` arm is reached only if that invariant breaks.
         held: BorrowedMut[Option[T]] = list_get_mut(self.slots, slot)
-        return take(held).unwrap()
+        match take(held):
+            Some(value) => return value
+            None => return raise_list_pop_empty()
 
     def grow(mut self) -> None:
         """

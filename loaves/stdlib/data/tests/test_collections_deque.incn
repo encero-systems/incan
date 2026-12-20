@@ -1,6 +1,35 @@
 """Check Deque ring storage against a list model through the public collections facade."""
 
+from rust::std::vec import Vec
 from std.collections import Deque
+from std.derives.comparison import Eq
+
+const SPARE_ROOM: int = 64
+
+
+@derive(Clone)
+model Spare with Eq:
+    """A value whose list has spare room, which a copy of the list does not keep."""
+
+    pub items: list[int]
+
+    def __eq__(self, other: Self) -> bool:
+        """Compare by the items alone."""
+        return self.items == other.items
+
+
+def spare(items: list[int]) -> Spare:
+    """Return a value holding `items` in a list with room for `SPARE_ROOM` more."""
+    mut held: list[int] = []
+    held.reserve(SPARE_ROOM)
+    held.extend(items)
+    return Spare(items=held)
+
+
+def is_moved(value: Borrowed[Spare]) -> bool:
+    """Return whether `value` still holds the list `spare()` made rather than a copy of it."""
+    native: Borrowed[Vec[int]] = value.items
+    return int(native.capacity()) >= SPARE_ROOM
 
 
 def test_deque_matches_a_list_through_wrapping_and_growth() -> None:
@@ -98,3 +127,20 @@ def pop_back_of_empty() -> None:
     mut queue = Deque[int].from_iter([1])
     queue.pop()
     queue.pop_back()
+
+
+def test_deque_pops_move_values_out() -> None:
+    """Pops at either end return the values the deque stored rather than copies, also after it grew while wrapped."""
+    mut queue = Deque[Spare]()
+    queue.push_back(spare([2]))
+    queue.push_back(spare([3]))
+    queue.push_front(spare([1]))
+    queue.push_back(spare([4]))
+    queue.push_back(spare([5]))
+    front = queue.pop_front()
+    back = queue.pop_back()
+    assert front.items == [1]
+    assert back.items == [5]
+    assert is_moved(front)
+    assert is_moved(back)
+    assert [value.items for value in queue.to_list()] == [[2], [3], [4]]
