@@ -20,6 +20,7 @@ from engine_programs import (
     CheckProjections, NativeUnit, PreparedProgram, ProgramOutcome, check_program, obtain, prepare_program,
     prepare_selection, program_handle, view_sealed,
 )
+from selection_owners import capture_owner
 from graph_view_moves import holding_evaluations, settle_on_moved_view
 from graph_read_demands import begin_graph_demands, finish_graph_demands, note_graph_demand
 from engine_epochs import CapturedRequest, admit_compiler_inputs, after_projection, initial_program_epoch
@@ -208,6 +209,7 @@ def selected_program(
         false => pending.handle
     mut selection = prepare_selection(
         admission, pending.view, unit, handle, restored=take(produced.restored_selection),
+        owner=capture_owner(pending.capture.epoch),
     )?
     mut group: list[Transaction] = []
     if let Some(transaction) = take(captured.transaction):
