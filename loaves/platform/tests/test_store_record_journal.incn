@@ -13,7 +13,9 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.history_state import HistoryPolicy
 from loaf.store.memory import root
 from loaf.store.public_views import ensure_view
-from loaf.store.record_journal import RecordChangeKind, RecordJournal, RecordReplayFailure
+from loaf.store.record_journal import (
+    JOURNAL_BATCH_KEY_SCALARS, JOURNAL_BATCH_ROWS, RecordChangeKind, RecordJournal, RecordReplayFailure,
+)
 from loaf.store.record_rows import StoreRow
 from loaf.store.replay_control import JOURNAL_PREFIX
 from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write, encoded_frames, leaf_entries
@@ -99,6 +101,57 @@ def verify_pre_index_batch_is_refused() -> Result[None, str]:
         Ok(_) => return Err("replay admitted an old batch without an expiry entry")
         Err(RecordReplayFailure.Store(error)) => assert error.kind == StoreFailure.Integrity, error.message()
         Err(error) => return Err(error.message())
+    return Ok(None)
+
+
+pub def test_one_publication_journals_more_changes_than_one_batch_holds() -> Result[None, str]:
+    """Chain a large publication's changes in bounded batches and replay them in key order from one head."""
+    store = root()
+    empty = store_result(snapshot(store))?
+    cursor = store_result(RecordJournal.open(empty, "declarations").cursor())?
+    # Keys of four-byte scalars, short enough that the change count closes each full batch.
+    mut stem = "\u{1d11e}"
+    while len(stem) * 2 < JOURNAL_BATCH_KEY_SCALARS // JOURNAL_BATCH_ROWS - 6:
+        stem = stem + stem
+    mut publication = begin_compared(empty)
+    mut keys: set[str] = set()
+    for index in range(JOURNAL_BATCH_ROWS * 2 + 1):
+        key = f"{stem}{index}"
+        stage_put(publication, key, b"value")
+        keys.add(key)
+    store_result(RecordJournal.open(empty, "declarations").observe(publication, keys))?
+    latest = store_result(commit(publication))?
+    before = read_counts()
+    changes = RecordJournal.open(latest, "declarations").changes_since(cursor).map_err((error) => error.message())?
+    after = read_counts()
+    assert after.records - before.records == 4, "expected one head and three chained batches"
+    assert [change.key for change in changes] == sorted([key for key in keys])
+    for change in changes:
+        assert change.before is None and change.after == revision(latest, change.key)?
+    return Ok(None)
+
+
+pub def test_long_record_keys_close_a_journal_batch_early() -> Result[None, str]:
+    """Close a batch at its key allowance before its change count, so each of three long keys gets its own batch."""
+    store = root()
+    empty = store_result(snapshot(store))?
+    cursor = store_result(RecordJournal.open(empty, "declarations").cursor())?
+    mut stem = "\u{1d11e}"
+    while len(stem) <= JOURNAL_BATCH_KEY_SCALARS // 2:
+        stem = stem + stem
+    mut publication = begin_compared(empty)
+    mut keys: set[str] = set()
+    for index in range(3):
+        key = f"{stem}{index}"
+        stage_put(publication, key, b"value")
+        keys.add(key)
+    store_result(RecordJournal.open(empty, "declarations").observe(publication, keys))?
+    latest = store_result(commit(publication))?
+    before = read_counts()
+    changes = RecordJournal.open(latest, "declarations").changes_since(cursor).map_err((error) => error.message())?
+    after = read_counts()
+    assert after.records - before.records == 4, "expected one head and one batch for each long key"
+    assert [change.key for change in changes] == sorted([key for key in keys])
     return Ok(None)
 
 

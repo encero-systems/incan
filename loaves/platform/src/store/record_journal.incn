@@ -17,6 +17,12 @@ from loaf.store.record_rows import StoreRow, optional_text, optional_text_cell
 from loaf.store.replay_control import JOURNAL_PREFIX, journal_expiry, replay_floor
 
 const JOURNAL_SHAPE: str = "incan.store.record-change-batch/2"
+# A batch is one encoded value, so it must fit one value's Crumb allowance (1,048,576 elements and 64 MiB of charged
+# work). Encoding charges about twenty bytes for each byte of text: one key of 3.1 MB still fits, 3.4 MB does not. A
+# batch closes at 8,192 changes, whose revision addresses are 1 MiB, or at keys of 262,144 Unicode scalars, at most
+# 1 MiB, whichever comes first.
+pub const JOURNAL_BATCH_ROWS: int = 8192
+pub const JOURNAL_BATCH_KEY_SCALARS: int = 262144
 const JOURNAL_SELECTOR: bytes = b"\xf0\x53\x77\xd6\xb2\x30\x00"
 
 
@@ -151,17 +157,26 @@ pub class RecordJournal:
         return Ok(None)
 
     pub def append(self, rows: list[RecordChange], mut writes: list[Rc[Write]]) -> Result[None, StoreError]:
-        """Attach one immutable batch and its head to the same publication as the changed records."""
+        """
+        Attach immutable batches and the head to the same publication as the changed records.
+
+        Each batch names the one before it and stays inside one value's allowance, so a publication that changes more
+        records than one value can hold still journals them all, and a reader replays them in key order.
+        """
         head_key = self.head_key()
-        previous = self.head()?
-        encoded = journal_shape().encode(head_key, [
-            Value.Text(previous), Value.List([change_value(change) for change in rows]),
-        ])?
-        name = hexlify(sha256.digest(encoded))
-        batch = self.batch_key(name)
-        writes.append(Rc.new(Write(key=batch, kind=KIND_VALUE, value=encoded, expect=EXPECT_ANY)))
-        expiry: Write = journal_expiry(batch, self.selected.generation + 1)?
-        writes.append(Rc.new[Write](expiry))
+        mut name = self.head()?
+        mut start = 0
+        while start < len(rows):
+            end = batch_end(rows, start)
+            encoded = journal_shape().encode(head_key, [
+                Value.Text(name), Value.List([change_value(rows[index]) for index in range(start, end)]),
+            ])?
+            name = hexlify(sha256.digest(encoded))
+            batch = self.batch_key(name)
+            writes.append(Rc.new(Write(key=batch, kind=KIND_VALUE, value=encoded, expect=EXPECT_ANY)))
+            expiry: Write = journal_expiry(batch, self.selected.generation + 1)?
+            writes.append(Rc.new[Write](expiry))
+            start = end
         writes.append(Rc.new(Write(key=head_key, kind=KIND_VALUE, value=name.encode("utf-8"), expect=EXPECT_ANY)))
         return Ok(None)
 
@@ -249,6 +264,18 @@ pub class RecordObservations:
             if len(rows) > 0:
                 RecordJournal.open(selected, collection).append(rows, writes)?
         return Ok(writes)
+
+
+def batch_end(rows: list[RecordChange], start: int) -> int:
+    """End the batch from `start` before it passes `JOURNAL_BATCH_ROWS` changes or `JOURNAL_BATCH_KEY_SCALARS`."""
+    mut end = start + 1
+    mut scalars = len(rows[start].key)
+    while end < len(rows) and end - start < JOURNAL_BATCH_ROWS:
+        scalars += len(rows[end].key)
+        if scalars > JOURNAL_BATCH_KEY_SCALARS:
+            break
+        end += 1
+    return end
 
 
 def journal_prefix(collection: str) -> str:
