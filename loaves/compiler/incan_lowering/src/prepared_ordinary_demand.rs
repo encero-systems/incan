@@ -4,9 +4,10 @@ use super::{FrameAddress, OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames, 
 use crate::LoweringError;
 use crate::function_frames::LoweredFrame;
 use crate::namespace_executable::NamespaceBodyDemand;
-use crate::plan_product_inputs::native_executable_input;
+use crate::plan_product_inputs::{NativeExecutableInput, native_executable_input};
 use crate::runtime_calls::runtime_selection;
 use crate::type_parameters::Instance;
+use incan_semantics_core::body_ir::Body;
 use std::sync::Arc;
 
 impl PreparedOrdinaryFrames {
@@ -57,10 +58,15 @@ impl PreparedOrdinaryFrames {
         };
         let frame = self.frame(*address, selected.source)?;
         let role = address.role();
-        let owner = role.record_node(&frame.body.direct_call_id);
-        let witness = self.checked_witnesses.get(owner.as_ref()).map(String::as_str);
-        let Some(input) = native_executable_input(&self.program.recorded, frame.body, role, witness)? else {
-            return Ok(None);
+        let input = if self.inherits_dependency_template(frame.body) {
+            NativeExecutableInput::Inherited(semantic_digest(frame.body).map_err(|why| why.to_string())?)
+        } else {
+            let owner = role.record_node(&frame.body.direct_call_id);
+            let witness = self.checked_witnesses.get(owner.as_ref()).map(String::as_str);
+            let Some(input) = native_executable_input(&self.program.recorded, frame.body, role, witness)? else {
+                return Ok(None);
+            };
+            input
         };
         // The digest drops the canonical identity's declaration span. The role stands in for the owner node, whose
         // spelling carries the declaration's byte range, so moving a declaration's bytes leaves its input unchanged.
@@ -83,6 +89,18 @@ impl PreparedOrdinaryFrames {
         }
         .map_err(|why| why.to_string())?;
         Ok(Some(digest))
+    }
+
+    /// Whether a frame closes a receiver template that the unit retained from a dependency for one of its classes.
+    /// Only dependency templates are retained this way; the scan runs once per input request of a receiver frame.
+    fn inherits_dependency_template(&self, body: &Body) -> bool {
+        body.declaring_receiver_type().is_some()
+            && body.canonical.as_ref().is_some_and(|identity| {
+                self.context
+                    .inherited_receiver_bodies
+                    .iter()
+                    .any(|template| template.canonical.as_ref() == Some(identity))
+            })
     }
 
     /// Identify the first generic application whose exact template and arguments were never declared.

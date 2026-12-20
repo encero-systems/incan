@@ -277,6 +277,9 @@ pub(crate) enum NativeExecutableInput<'a> {
     },
     /// An exact executable authority for a role or body with no authenticated positioned witness.
     Lease(Option<&'a str>, CheckedExecutableIdentity<'a>),
+    /// A dependency's authenticated receiver template closed over one of this unit's classes. No spool of either
+    /// unit holds the instantiation, so the unit lowers it live and its checked meaning is the input.
+    Inherited(String),
 }
 
 /// Prove executable admission before using the positioned input that an authored or retained source frame shares.

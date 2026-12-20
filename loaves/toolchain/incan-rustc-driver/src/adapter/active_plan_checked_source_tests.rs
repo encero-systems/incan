@@ -58,6 +58,9 @@ mod roster_programs;
 #[path = "active_plan_checked_role_tests.rs"]
 mod role_tests;
 
+#[path = "active_plan_checked_inherited_tests.rs"]
+mod inherited_tests;
+
 /// Test transport of existing declaration records and the checked archive's independently issued receipt.
 #[derive(Serialize, Deserialize)]
 struct CheckedFixtureReceipt {
