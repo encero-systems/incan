@@ -85,17 +85,30 @@ impl OperationClosure {
         Ok(())
     }
 
-    /// Retain the selected source ABI in its bound slots after preparing the same written inputs.
+    /// Retain the selected source ABI in its bound slots after preparing the same written inputs. The checked call's
+    /// `receiver_slots` leading slots name the invoked callable value, so the callee's slots follow them.
     pub(crate) fn source_call(
         &mut self,
         address: OperationAddress,
-        call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
+        (call, receiver_slots): (
+            &internal_models_native::namespace_nominal_records::NativeCallFacts,
+            usize,
+        ),
         name: String,
         (parameters, defaults): (Vec<SourceParameter>, Vec<SourceParameter>),
         result: incan_mir_plan_native::PlanType,
         span: &incan_mir_plan_native::SourceSpan,
     ) -> Result<(), String> {
         let count = parameters.len() + defaults.len();
+        if call
+            .operands
+            .iter()
+            .map(|input| input.parameter)
+            .chain(call.defaults.iter().copied())
+            .any(|slot| slot < receiver_slots)
+        {
+            return Err("checked callable has an invalid bound slot".into());
+        }
         let written = call
             .operands
             .iter()
@@ -103,20 +116,25 @@ impl OperationClosure {
             .enumerate()
             .map(|(written, (input, (ty, access)))| {
                 (
-                    input.parameter,
+                    input.parameter - receiver_slots,
                     OperandSource::Written(written),
                     source_input_access(access),
                     Some(ty),
                 )
             });
-        let omitted = call.defaults.iter().copied().zip(defaults).map(|(slot, (ty, access))| {
-            (
-                slot,
-                OperandSource::Default(slot),
-                source_input_access(access),
-                Some(ty),
-            )
-        });
+        let omitted = call
+            .defaults
+            .iter()
+            .map(|slot| slot - receiver_slots)
+            .zip(defaults)
+            .map(|(slot, (ty, access))| {
+                (
+                    slot,
+                    OperandSource::Default(slot),
+                    source_input_access(access),
+                    Some(ty),
+                )
+            });
         let operands = written_call_operands(count, None, written.chain(omitted))?;
         self.planned_call(address, name, operands, result, span);
         Ok(())

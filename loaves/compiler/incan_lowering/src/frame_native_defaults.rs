@@ -100,6 +100,59 @@ impl FrameSelection<'_> {
         Ok(Some(arguments))
     }
 
+    /// Declare a call through a callable parameter that its closed frame binds to the item's declaration, with the
+    /// omitted defaults that declaration computes and, at a positioned site, its bound slots.
+    pub(super) fn declare_forwarded_default(
+        &self,
+        call: &NativeCallFacts,
+        address: Option<internal_models_native::namespace_operation_sites::OperationAddress>,
+        intrinsics: &[EnumDeclaration],
+        (span, native_owner): (&SourceSpan, &str),
+        dependencies: &mut FrameDependencies,
+    ) -> Result<bool, String> {
+        let Some((selected, receiver_slots)) =
+            crate::generic_callable_defaults::forwarded_default(self.body, call, dependencies.forwarded_defaults)
+        else {
+            return Ok(false);
+        };
+        let callee = self
+            .program
+            .body_indices
+            .unique(&selected.source.declaration)
+            .and_then(|position| self.module.bodies.get(position))
+            .ok_or("forwarded callable default lost its declaration")?;
+        if !callee.type_parameters.is_empty() {
+            return Err("unsupported generic callable default declaration".into());
+        }
+        for &slot in &call.defaults {
+            let slot = slot
+                .checked_sub(receiver_slots)
+                .ok_or("checked call omitted its invoked callable")?;
+            self.declare_default_computation((callee, &[]), slot, intrinsics, span, native_owner, dependencies)?;
+        }
+        let positioned = match address {
+            Some(address)
+                if !callee.is_async
+                    && !self.program.recorded.is_generator(callee)?
+                    && call.operands.len() + call.defaults.len() == callee.params.len() =>
+            {
+                Some((&mut dependencies.operations, address))
+            }
+            _ => None,
+        };
+        crate::frame_source_operands::declare_fixed_source_operands(
+            self,
+            call,
+            (callee, receiver_slots),
+            intrinsics,
+            span,
+            (&mut dependencies.externals, &mut dependencies.calls),
+            &mut dependencies.stored_items,
+            positioned,
+        )?;
+        Ok(true)
+    }
+
     /// Prepare exactly the omitted defaults of the declaration selected for the call.
     pub(super) fn declare_default_slots(
         &self,

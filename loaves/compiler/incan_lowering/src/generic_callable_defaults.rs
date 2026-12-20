@@ -651,6 +651,41 @@ pub(crate) fn current_default_requests(
     })
 }
 
+/// The demanded default a call through a callable parameter omits, which `specialize_default_calls` binds to the
+/// item's own declaration in the closed frame, with the checked slots that name the invoked value: the standard
+/// callable method's receiver precedes the item's parameters. A provider item keeps its metadata route.
+pub(crate) fn forwarded_default<'a>(
+    body: &Body,
+    call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
+    sources: &'a [GenericCallableDefault],
+) -> Option<(&'a GenericCallableDefault, usize)> {
+    use incan_semantics_core::SemanticSourceTargetKind;
+
+    let slot = call.receiver.filter(|_| !call.defaults.is_empty())?;
+    let receiver_slots = match call.target.kind {
+        SemanticSourceTargetKind::Local | SemanticSourceTargetKind::Parameter => 0,
+        _ if crate::method_calls::is_std_primitives_identity(
+            &call.target,
+            "traits",
+            "callable",
+            callables::METHOD_NAME,
+        ) =>
+        {
+            1
+        }
+        _ => return None,
+    };
+    let selected = sources.iter().find(|selected| {
+        selected.demanded()
+            && selected.source.provider_item.is_none()
+            && body
+                .params
+                .get(selected.slot)
+                .is_some_and(|parameter| parameter.local.index() == slot)
+    })?;
+    Some((selected, receiver_slots))
+}
+
 /// Bind omitted calls in the closed frame to the original declaration, using the checked argument evaluation.
 /// Frames with no omitted calls keep sharing the original statement block.
 pub(crate) fn specialize_default_calls(

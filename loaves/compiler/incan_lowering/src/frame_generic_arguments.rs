@@ -235,7 +235,7 @@ impl<'a> FixedInvocation<'a> {
         )?;
         self.owner.source_call(
             self.address,
-            call,
+            (call, 0),
             name,
             (self.written, Vec::new()),
             crate::closures::return_representation(callee, carrier)?,

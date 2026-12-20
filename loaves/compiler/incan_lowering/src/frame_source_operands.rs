@@ -598,82 +598,109 @@ pub(crate) fn declare_source_operands(
         } else {
             None
         };
-        let mut parameters = if positioned.is_some() {
-            Vec::with_capacity(call.operands.len())
-        } else {
-            Vec::new()
-        };
-        for input in &call.operands {
-            let parameter = callee
-                .params
-                .get(input.parameter)
-                .ok_or("checked source operand lost its declared slot")?;
-            let ty = declare_call_parameter_type(
-                frame.program,
-                callee.into(),
-                parameter,
-                frame.unions,
-                intrinsics,
-                frame.file,
-            )?;
-            callable_storage.retain_parameter(input, &ty, parameter.input_access, span);
-            if matches!(ty, PlanType::Enum(..) | PlanType::EnumRef(..)) {
-                callable_storage.retain_observed_item(input);
-            }
-            declare_parameter_operand(
-                frame,
-                input,
-                (&ty, parameter.input_access),
-                intrinsics,
-                span,
-                externals,
-                effects,
-            )?;
-            if positioned.is_some() {
-                parameters.push((ty, parameter.input_access));
-            }
-        }
-        if let Some((operations, address)) = positioned {
-            let omitted = call
-                .defaults
-                .iter()
-                .map(|&slot| {
-                    let parameter = callee
-                        .params
-                        .get(slot)
-                        .ok_or("checked source default lost its declared slot")?;
-                    let ty = declare_call_parameter_type(
-                        frame.program,
-                        callee.into(),
-                        parameter,
-                        frame.unions,
-                        intrinsics,
-                        frame.file,
-                    )?;
-                    Ok::<_, String>((ty, parameter.input_access))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let result = native_source_type(
-                &frame.program.constructors,
-                &frame.program.nominals,
-                &frame.program.enums,
-                frame.unions,
-                &callee.return_type,
-                intrinsics,
-                frame.file,
-            )?;
-            let result = crate::closures::return_representation(callee, result)?;
-            operations.source_call(
-                address,
-                call,
-                crate::classes::function_name(frame.module, callee),
-                (parameters, omitted),
-                result,
-                span,
-            )?;
-        }
+        declare_fixed_source_operands(
+            frame,
+            call,
+            (callee, 0),
+            intrinsics,
+            span,
+            (externals, effects),
+            callable_storage,
+            positioned,
+        )?;
     }
     Ok(true)
+}
+
+/// Prepare a non-generic source callee's written operands and, at a positioned site, close its bound slots.
+/// `receiver_slots` leading checked slots name the invoked callable value rather than a callee parameter.
+#[allow(clippy::too_many_arguments)] // The selected call names the existing linkage, ownership and operation tables.
+pub(crate) fn declare_fixed_source_operands(
+    frame: &FrameSelection<'_>,
+    call: &NativeCallFacts,
+    (callee, receiver_slots): (&Body, usize),
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    (externals, effects): (&mut Vec<ExternalFunction>, &mut Vec<Callee>),
+    callable_storage: &mut crate::callable_item_declarations::StoredItemUses,
+    positioned: Option<(&mut crate::operation_recipes::OperationClosure, OperationAddress)>,
+) -> Result<(), String> {
+    let mut parameters = if positioned.is_some() {
+        Vec::with_capacity(call.operands.len())
+    } else {
+        Vec::new()
+    };
+    for input in &call.operands {
+        let parameter = input
+            .parameter
+            .checked_sub(receiver_slots)
+            .and_then(|slot| callee.params.get(slot))
+            .ok_or("checked source operand lost its declared slot")?;
+        let ty = declare_call_parameter_type(
+            frame.program,
+            callee.into(),
+            parameter,
+            frame.unions,
+            intrinsics,
+            frame.file,
+        )?;
+        callable_storage.retain_parameter(input, &ty, parameter.input_access, span);
+        if matches!(ty, PlanType::Enum(..) | PlanType::EnumRef(..)) {
+            callable_storage.retain_observed_item(input);
+        }
+        declare_parameter_operand(
+            frame,
+            input,
+            (&ty, parameter.input_access),
+            intrinsics,
+            span,
+            externals,
+            effects,
+        )?;
+        if positioned.is_some() {
+            parameters.push((ty, parameter.input_access));
+        }
+    }
+    if let Some((operations, address)) = positioned {
+        let omitted = call
+            .defaults
+            .iter()
+            .map(|&slot| {
+                let parameter = slot
+                    .checked_sub(receiver_slots)
+                    .and_then(|slot| callee.params.get(slot))
+                    .ok_or("checked source default lost its declared slot")?;
+                let ty = declare_call_parameter_type(
+                    frame.program,
+                    callee.into(),
+                    parameter,
+                    frame.unions,
+                    intrinsics,
+                    frame.file,
+                )?;
+                Ok::<_, String>((ty, parameter.input_access))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = native_source_type(
+            &frame.program.constructors,
+            &frame.program.nominals,
+            &frame.program.enums,
+            frame.unions,
+            &callee.return_type,
+            intrinsics,
+            frame.file,
+        )?;
+        let result = crate::closures::return_representation(callee, result)?;
+        operations.source_call(
+            address,
+            (call, receiver_slots),
+            crate::classes::function_name(frame.module, callee),
+            (parameters, omitted),
+            result,
+            span,
+        )?;
+    }
+    Ok(())
 }
 
 /// Declare written constructor operands and lend their exact model declaration for omitted fields.

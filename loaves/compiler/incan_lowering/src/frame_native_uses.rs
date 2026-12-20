@@ -687,6 +687,12 @@ impl FrameSelection<'_> {
             || input.facts().uses_positioned_receiver_abi()
             || self.body.type_parameters.is_empty() && input.facts().uses_positioned_generic_abi()
             || crate::frame_source_operands::is_declared_value_call(self.body, input.facts())
+            || crate::generic_callable_defaults::forwarded_default(
+                self.body,
+                input.facts(),
+                dependencies.forwarded_defaults,
+            )
+            .is_some()
         {
             dependencies.operations.fact_address(
                 position.map(|position| (OperationFactKind::NativeCall, position)),
@@ -714,6 +720,9 @@ impl FrameSelection<'_> {
     ) -> Result<(), String> {
         let call = input.facts();
         if self.declare_special_native_call(call, intrinsics, &span, dependencies)? {
+            return Ok(());
+        }
+        if self.declare_forwarded_default(call, address, intrinsics, (&span, native_owner), dependencies)? {
             return Ok(());
         }
         if let Some(receiver) = call.receiver

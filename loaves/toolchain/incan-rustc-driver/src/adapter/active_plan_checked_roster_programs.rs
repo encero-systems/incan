@@ -229,6 +229,20 @@ const LOANED_MEMBERSHIP: &str = concat!(
     "    return 0\n",
 );
 
+/// A function item with a defaulted keyword input passes to a generic callable parameter.
+const KEYWORD_CALLBACK: &str = concat!(
+    "def render_through[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut renderer: F) -> str:\n",
+    "    return renderer(\"hello\", limit=3)\n\n",
+    "def render_default[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut renderer: F) -> str:\n",
+    "    return renderer(\"hello\")\n\n",
+    "def slice(text: str, /, *, limit: int = 4) -> str:\n",
+    "    return text[:limit]\n\n",
+    "def main() -> int:\n",
+    "    assert render_through(slice) == \"hel\"\n",
+    "    assert render_default(slice) == \"hell\"\n",
+    "    return 0\n",
+);
+
 /// A tuple key reaches its probe, insert and read helpers through the declared roster.
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
@@ -311,4 +325,10 @@ fn checked_generic_entries_compare_with_their_key() -> Result<(), Box<dyn std::e
 #[test]
 fn checked_loaned_membership_is_one_operation() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(LOANED_MEMBERSHIP, "loaned-membership")
+}
+
+/// A function item with a defaulted keyword input reaches a generic callable parameter.
+#[test]
+fn checked_keyword_callbacks_reach_generic_parameters() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(KEYWORD_CALLBACK, "keyword-callback")
 }
