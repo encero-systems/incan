@@ -12,7 +12,7 @@ use internal_models_native::namespace_nominal_records::{
 };
 
 use crate::call_arguments::declare_call_parameter_type;
-use crate::callable_adapters::{InputTransfer, adapter_argument, item_adapter_name};
+use crate::callable_adapters::{InputTransfer, adapter_argument, explicit_access, item_adapter_name};
 use crate::callable_optionals::{OptionalAdapterHeader, optional_slot_layout};
 use crate::checked_values::indexed_location;
 use crate::closure_constructor::ClosureConstructor;
@@ -317,7 +317,8 @@ impl StoredItemUses {
             } else {
                 Vec::new()
             };
-            let observed = (item.original || self.observed_items.contains(&item.destination))
+            // The emitted store holds an adapter as its own item, as it holds an observed or original item.
+            let observed = (item.original || adapter.is_some() || self.observed_items.contains(&item.destination))
                 && !repeated_slots.contains(&item.destination)
                 && matches!(target, PlanType::FunctionPointer(_));
             if observed || local_view.is_some() || !fields.is_empty() {
@@ -644,14 +645,12 @@ impl ItemAdapter {
             .params
             .iter()
             .any(|param| !matches!(param.default, CallableParamDefault::Required));
-        if !provides_defaults
-            && !parameters.iter().any(|parameter| {
-                matches!(
-                    parameter.input_access,
-                    IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
-                )
-            })
-        {
+        let explicit = provides_defaults
+            || parameters
+                .iter()
+                .any(|parameter| explicit_access(parameter.input_access));
+        // Only a frame that takes a collection owned, or a generic frame that may, can copy a lent collection input.
+        if !explicit && !target.params.iter().any(|param| param.native_owned) && target.type_parameters.is_empty() {
             return Ok(None);
         }
 
@@ -674,19 +673,30 @@ impl ItemAdapter {
         if target.params.len() != provided.len() || parameters.len() != provided.len() {
             return Ok(None);
         }
-        let mut differs = false;
-        let mut effects = Vec::new();
-        for ((provided, parameter), source) in provided.iter().zip(parameters).zip(&target.params) {
-            let required = declare_call_parameter_type(
+        let mut required = Vec::with_capacity(target.params.len());
+        for source in &target.params {
+            required.push(declare_call_parameter_type(
                 frame.program,
                 target.into(),
                 source,
                 frame.unions,
                 intrinsics,
                 frame.file,
-            )?;
-            let transfer = InputTransfer::select(provided, &required, parameter.input_access, source.input_access)?;
-            differs |= provided != &required;
+            )?);
+        }
+        let accesses = parameters
+            .iter()
+            .map(|parameter| parameter.input_access)
+            .collect::<Vec<_>>();
+        if !explicit && !InputTransfer::copies_any(provided, &required, &accesses) {
+            return Ok(None);
+        }
+        let mut differs = false;
+        let mut effects = Vec::new();
+        for (((provided, access), source), required) in provided.iter().zip(accesses).zip(&target.params).zip(required)
+        {
+            let transfer = InputTransfer::select(provided, &required, access, source.input_access)?;
+            differs |= *provided != required;
             declare_transfer(frame, transfer, provided, span, externals, &mut effects)?;
         }
         if !differs {
