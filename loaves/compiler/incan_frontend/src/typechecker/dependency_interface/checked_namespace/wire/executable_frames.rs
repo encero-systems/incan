@@ -82,7 +82,7 @@ impl ExecutableScopeRecords {
                 ));
             };
             let encoded =
-                internal_models::encode_executable_scope(&source, &entries).map_err(CheckedNamespaceError::Codec)?;
+                internal_models::encode_executable_scope(&source, entries).map_err(CheckedNamespaceError::Codec)?;
             let digest = hex::encode(Sha256::digest(&encoded));
             if values.insert(digest.clone(), encoded).is_some() {
                 return Err(CheckedNamespaceError::Invalid(
