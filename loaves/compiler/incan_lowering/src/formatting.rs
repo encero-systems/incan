@@ -550,11 +550,6 @@ fn display_value_operand(
         if let Some(text) = display_structured_place(builder, &place, &ty, whole, span)? {
             return Ok(text);
         }
-        // A lent slice displays a copy of its elements, as a lent vector does.
-        if is_list(&ty) || is_collection(&ty) || slice_element(&ty).is_some() {
-            let operand = value_operand(builder, value, span)?;
-            return display_plan_value(builder, operand, span, type_parameter);
-        }
         match &ty {
             PlanType::ScalarMutRef(elements) if matches!(elements.as_slice(), [referent] if numeric_carrier(referent) || *referent == PlanType::Bool) =>
             {
@@ -669,7 +664,7 @@ fn display_structured_place(
             debug_plan_operand(builder, argument, span)?
         }
         _ => {
-            let Some(borrow) = projected_collection_display(ty, whole.is_none()) else {
+            let Some(borrow) = borrowed_collection_display(ty) else {
                 return Ok(None);
             };
             let argument = if borrow {
@@ -683,9 +678,11 @@ fn display_structured_place(
     Ok(Some(text))
 }
 
-/// Projected collections use native Debug on their existing loan or a new shared loan of an owned field.
-pub(crate) fn projected_collection_display(ty: &PlanType, projected: bool) -> Option<bool> {
-    (projected && (is_list(ty) || is_collection(ty))).then(|| is_owned_list(ty) || is_owned_collection(ty))
+/// A list, slice, set or dictionary displays through native Debug on a loan of its storage, whole or projected:
+/// display only reads, so no value is copied or moved. `Some(true)` marks owned storage that needs a new shared loan.
+pub(crate) fn borrowed_collection_display(ty: &PlanType) -> Option<bool> {
+    (is_list(ty) || is_collection(ty) || slice_element(ty).is_some())
+        .then(|| is_owned_list(ty) || is_owned_collection(ty))
 }
 
 /// Retain the enum's selected derived, native, declared-value or intrinsic-carrier display contract.

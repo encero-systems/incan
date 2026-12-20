@@ -71,6 +71,17 @@ const BORROWED_OPTION_SCALAR: &str = concat!(
     "    return 0\n",
 );
 
+/// A whole list displays for an assertion message and a string conversion without a copy of its elements.
+const DISPLAYED_LIST: &str = concat!(
+    "def main() -> int:\n",
+    "    listed = [\"a\", \"b\"]\n",
+    "    assert len(listed) == 2, str(listed)\n",
+    "    shown = str(listed)\n",
+    "    assert shown == \"[\\\"a\\\", \\\"b\\\"]\", shown\n",
+    "    assert len(listed) == 2\n",
+    "    return 0\n",
+);
+
 /// A tuple key reaches its probe, insert and read helpers through the declared roster.
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
@@ -87,4 +98,10 @@ fn checked_borrowed_models_compare_without_a_copy() -> Result<(), Box<dyn std::e
 #[test]
 fn checked_borrowed_scalar_payloads_compare_by_value() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(BORROWED_OPTION_SCALAR, "borrowed-option-scalar")
+}
+
+/// A whole list displays through a loan of its storage.
+#[test]
+fn checked_displayed_lists_are_lent_to_their_formatter() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(DISPLAYED_LIST, "displayed-list")
 }

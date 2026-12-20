@@ -244,14 +244,11 @@ pub(crate) fn declare_format_carrier(
     if projected && matches!(ty, PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..)) {
         return crate::formatting::borrowed_format_type(ty).map(|view| Some(CalleeKind::FormatValue(view, true)));
     }
-    if !debug && let Some(borrow) = crate::formatting::projected_collection_display(&ty, projected) {
+    if !debug && let Some(borrow) = crate::formatting::borrowed_collection_display(&ty) {
         let carrier = if borrow { shared_receiver_type(ty)? } else { ty };
         return Ok(Some(CalleeKind::FormatValue(carrier, true)));
     }
     if !debug && !projected {
-        if crate::call_arguments::owned_collection(&ty) {
-            return Ok(Some(CalleeKind::FormatValue(ty, true)));
-        }
         if let Some(copy) = crate::frame_collection_uses::declare_collection_copy(&ty, span)? {
             let carrier = copy.return_type.clone();
             externals.push(copy);
