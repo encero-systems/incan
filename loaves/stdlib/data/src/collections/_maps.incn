@@ -332,7 +332,8 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
     Mapping that materializes missing keys.
 
     A `DefaultDict` can use a stored default value or a zero-argument factory. Indexing a missing key creates and
-    stores a value; `get()` inspects only already materialized keys.
+    stores a value; `get()` inspects only already materialized keys. Keys need only equality, so each lookup, write or
+    materialization searches the stored keys once, in O(n) comparisons for n keys.
 
     Example:
 
@@ -343,9 +344,10 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
     ```
     """
 
-    pub entries: list[_MapEntry[K, V]] = []
-    pub default_value: Option[V] = None
-    pub default_factory: Option[Callable[() -> V]] = None
+    # Entries in first-insertion order. A missing key takes the factory's result, or else a copy of the default value.
+    entries: list[_MapEntry[K, V]] = []
+    default_value: Option[V] = None
+    default_factory: Option[Callable[() -> V]] = None
 
     @staticmethod
     def __incan_new() -> Self:
@@ -521,10 +523,12 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
     Insertion-ordered mapping.
 
     Updating an existing key replaces its value without moving it. Iteration, `keys()`, `values()`, and `items()` follow
-    first insertion order.
+    first insertion order. Keys need only equality, so each lookup, write or removal searches the stored keys once, in
+    O(n) comparisons for n keys, and `from_items()` searches once per pair.
     """
 
-    pub entries: list[_MapEntry[K, V]] = []
+    # Entries in first-insertion order, one per key.
+    entries: list[_MapEntry[K, V]] = []
 
     @staticmethod
     def __incan_new() -> Self:
@@ -683,6 +687,34 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
     pub def index_of(self, key: K) -> int:
         """Return the insertion position of `key`, or -1 when it is absent."""
         return _entry_index(self.entries, key)
+
+    pub def key_at(self, index: int) -> K:
+        """
+        Return the key at an insertion position without copying its value.
+
+        Args:
+            index: Zero-based insertion position. A negative index counts back from the last key, and an index out of
+                range raises `IndexError`.
+
+        Returns:
+            A copy of the key at `index`.
+        """
+        entry: Borrowed[_MapEntry[K, V]] = list_get(self.entries, index)
+        return entry.key
+
+    pub def value_at(self, index: int) -> V:
+        """
+        Return the value at an insertion position without copying its key.
+
+        Args:
+            index: Zero-based insertion position. A negative index counts back from the last key, and an index out of
+                range raises `IndexError`.
+
+        Returns:
+            A copy of the value at `index`.
+        """
+        entry: Borrowed[_MapEntry[K, V]] = list_get(self.entries, index)
+        return entry.value
 
 
 @derive(Clone)

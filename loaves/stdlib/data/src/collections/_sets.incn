@@ -9,10 +9,12 @@ pub model OrderedSet[T with (Clone, Eq)]:
     Insertion-ordered set.
 
     Reinserting an existing value does not duplicate or move it. Iteration follows the order in which values were first
-    added.
+    added. Values need only equality, so each membership check, addition or removal searches the stored values once, in
+    O(n) comparisons for n values, and `from_iter()` searches once per value.
     """
 
-    pub items: list[T] = []
+    # Values in first-insertion order, no two equal.
+    items: list[T] = []
 
     @staticmethod
     def __incan_new() -> Self:

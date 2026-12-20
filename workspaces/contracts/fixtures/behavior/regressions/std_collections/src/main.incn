@@ -15,7 +15,6 @@ from std.collections import (
     SortedDict,
     SortedSet,
 )
-from std.collections import _MapEntry
 from rust::std::env import current_exe, var
 from rust::std::process import Command
 from rust::std::string import String as RustString
@@ -151,21 +150,20 @@ def memory_child(mode: str) -> None:
     if mode.startswith("chain_"):
         chain_memory_child(mode)
         return
-    owner: OrderedDict[int, list[int]] = OrderedDict(
-        entries=[_MapEntry(key=7, value=[index for index in range(8388608)])],
-    )
-    assert len(owner.entries) == 1
+    mut owner: OrderedDict[int, list[int]] = OrderedDict()
+    owner.set(7, [index for index in range(8388608)])
+    assert len(owner) == 1
     if mode == "keys":
         for _ in range(8):
             assert owner.keys() == [7]
-    assert len(owner.entries) == 1
+    assert len(owner) == 1
 
 
 def chain_memory_child(mode: str) -> None:
     """Keep layer allocation separate from repeated key reads without copying the stored value."""
-    owner: ChainMap[int, list[int]] = ChainMap(
-        layers=[OrderedDict(entries=[_MapEntry(key=7, value=[index for index in range(8388608)])])],
-    )
+    mut layer: OrderedDict[int, list[int]] = OrderedDict()
+    layer.set(7, [index for index in range(8388608)])
+    owner: ChainMap[int, list[int]] = ChainMap(layers=[layer])
     assert len(owner.layers) == 1
     if mode == "chain_keys":
         for _ in range(8):

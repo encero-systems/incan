@@ -3,7 +3,7 @@
 from rust::incan_std_primitives::errors import raise_key_error
 from rust::incan_std_primitives::collections import list_get
 from loaf.collections._values import _clone_referent
-from loaf.collections._maps import _MapEntry, OrderedDict
+from loaf.collections._maps import OrderedDict
 
 
 @derive(Clone)
@@ -25,7 +25,7 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
         Returns:
             A chain map ready for reads and writes.
         """
-        return ChainMap(layers=[OrderedDict(entries=[])])
+        return ChainMap(layers=[OrderedDict[K, V]()])
 
     @staticmethod
     pub def from_layers(layers: list[OrderedDict[K, V]]) -> Self:
@@ -39,7 +39,7 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
             A chain map containing `layers`, or one empty layer when `layers` is empty.
         """
         if len(layers) == 0:
-            return ChainMap(layers=[OrderedDict(entries=[])])
+            return ChainMap(layers=[OrderedDict[K, V]()])
         return ChainMap(layers=layers)
 
     @staticmethod
@@ -120,8 +120,7 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
             value: Value to store.
         """
         if len(self.layers) == 0:
-            empty: OrderedDict[K, V] = OrderedDict(entries=[])
-            self.layers.append(empty.clone())
+            self.layers.append(OrderedDict[K, V]())
         mut layer = self.layers[0]
         layer.set(key, value)
         self.layers[0] = layer
@@ -156,7 +155,7 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
             The removed layer, or an empty ordered dict when the chain has no layers.
         """
         if len(self.layers) == 0:
-            return OrderedDict(entries=[])
+            return OrderedDict[K, V]()
         layer = self.layers[0].clone()
         self.layers.remove(0)
         return layer
@@ -200,9 +199,9 @@ def _chain_keys[K with (Clone, Eq), V with Clone](layers: Borrowed[list[OrderedD
     mut out: list[K] = []
     for layer_index in range(len(layers)):
         layer: Borrowed[OrderedDict[K, V]] = list_get(layers, layer_index)
-        for entry_index in range(len(layer.entries)):
-            entry: Borrowed[_MapEntry[K, V]] = list_get(layer.entries, entry_index)
-            _append_visible_key(out, entry.key)
+        # `len()` does not yet accept a borrowed model, so the length hook is called directly.
+        for entry_index in range(layer.__len__()):
+            _append_visible_key(out, layer.key_at(entry_index))
     return out
 
 
@@ -212,9 +211,9 @@ def _chain_items[K with (Clone, Eq), V with Clone](layers: Borrowed[list[Ordered
     mut visible: list[K] = []
     for layer_index in range(len(layers)):
         layer: Borrowed[OrderedDict[K, V]] = list_get(layers, layer_index)
-        for entry_index in range(len(layer.entries)):
-            entry: Borrowed[_MapEntry[K, V]] = list_get(layer.entries, entry_index)
-            _append_visible_key(visible, entry.key)
+        # `len()` does not yet accept a borrowed model, so the length hook is called directly.
+        for entry_index in range(layer.__len__()):
+            _append_visible_key(visible, layer.key_at(entry_index))
     for index in range(len(visible)):
         key: Borrowed[K] = list_get(visible, index)
         for layer_index in range(len(layers)):

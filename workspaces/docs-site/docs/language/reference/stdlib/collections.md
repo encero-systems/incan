@@ -191,6 +191,8 @@ Common decoding error kinds:
 | `default_dict.values()` | `list[V]` | Current values. |
 | `default_dict.items()` | `list[tuple[K, V]]` | Current key/value pairs. |
 
+Keys need only equality, so `default_dict[key]`, `get()`, `set()` and `key in default_dict` each search the stored keys once, with O(n) comparisons for n keys. `keys()`, `values()` and `items()` copy in O(n) time.
+
 ## Ordered Collections
 
 `OrderedDict[K, V]` and `OrderedSet[T]` preserve insertion order for iteration, display, and order-sensitive serialization.
@@ -204,11 +206,15 @@ Common decoding error kinds:
 | `ordered_dict.keys()` | `list[K]` | Keys in insertion order. |
 | `ordered_dict.values()` | `list[V]` | Values in key insertion order. |
 | `ordered_dict.items()` | `list[tuple[K, V]]` | Items in key insertion order. |
+| `ordered_dict.key_at(index)` | `K` | Key at an insertion position, in O(1) time. A negative index counts back from the last key; an index out of range raises `IndexError`. |
+| `ordered_dict.value_at(index)` | `V` | Value at an insertion position, in O(1) time. A negative index counts back from the last key; an index out of range raises `IndexError`. |
 | `OrderedSet[T]()` | `OrderedSet[T]` | Construct an empty ordered set. |
 | `ordered_set.add(value)` | `None` | Add a value if it is absent. |
 | `ordered_set.remove(value)` | `None` | Remove a value when present. |
 | `ordered_set.contains(value)` | `bool` | Membership check. |
 | `ordered_set.to_list()` | `list[T]` | Values in insertion order. |
+
+Keys and values need only equality, so `set()`, `get()`, `remove()`, `add()`, `contains()` and membership each search the stored entries once, with O(n) comparisons for n entries, and `remove()` also moves the later entries. `OrderedDict.from_items(items)` and `OrderedSet.from_iter(items)` search once per item. `keys()`, `values()`, `items()` and `to_list()` copy in O(n) time.
 
 ## Sorted Collections
 
