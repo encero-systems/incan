@@ -15,12 +15,26 @@ use crate::nominal_frames::whole_slot;
 use crate::options::retained_carrier_layout;
 use crate::text_primitives::{NUL_TERMINATED_UTF8, nul_terminated_declaration};
 
+/// Native identities of the typed C span effects, as `c_bridges` declares them.
+const SPAN_LENGTH: &str = "incan_native_runtime::length_list";
+const SPAN_VIEW: &str = "core::convert::AsRef::as_ref";
+const SPAN_MUT_VIEW: &str = "core::convert::AsMut::as_mut";
+const SPAN_PREFIX: &str = "incan_native_runtime::slice_list_view";
+
 /// One runtime call whose exact parameters depend on a checked input or result slot.
 #[derive(Clone, Copy)]
 pub(crate) enum TypedRuntimeCall {
     Extract(NewtypeExtract),
     AddNewtypeSum,
     MakeCString,
+    /// The element count of a checked C span's owned vector.
+    SpanLength,
+    /// The shared or exclusive element view a checked C pointer addresses.
+    SpanView {
+        mutable: bool,
+    },
+    /// The owned copy of a finished span's written prefix.
+    SpanPrefix,
 }
 
 impl TypedRuntimeCall {
@@ -29,6 +43,10 @@ impl TypedRuntimeCall {
         match path {
             ADD_NEWTYPE_SUM => Some(Self::AddNewtypeSum),
             NUL_TERMINATED_UTF8 => Some(Self::MakeCString),
+            SPAN_LENGTH => Some(Self::SpanLength),
+            SPAN_VIEW => Some(Self::SpanView { mutable: false }),
+            SPAN_MUT_VIEW => Some(Self::SpanView { mutable: true }),
+            SPAN_PREFIX => Some(Self::SpanPrefix),
             path => NewtypeExtract::for_path(path).map(Self::Extract),
         }
     }
@@ -39,7 +57,38 @@ impl TypedRuntimeCall {
             Self::Extract(kind) => kind.path(),
             Self::AddNewtypeSum => ADD_NEWTYPE_SUM,
             Self::MakeCString => NUL_TERMINATED_UTF8,
+            Self::SpanLength => SPAN_LENGTH,
+            Self::SpanView { mutable: false } => SPAN_VIEW,
+            Self::SpanView { mutable: true } => SPAN_MUT_VIEW,
+            Self::SpanPrefix => SPAN_PREFIX,
         }
+    }
+
+    /// The typed runtime effects of one checked C bridge operation on its span or C string operand, in the order
+    /// lowering emits them (`c_bridges`): a count reads the vector's length, a pointer lends its element view, and
+    /// finishing reads the length and copies the written prefix through a shared view.
+    pub(crate) fn checked_bridge(callee: &Callee, arguments: &[ArgumentElement]) -> Vec<(Self, usize)> {
+        let Callee::CheckedBridge(call) = callee else {
+            return Vec::new();
+        };
+        let kinds: &[Self] = match call.operation {
+            CheckedBridgeOperation::SpanCount => &[Self::SpanLength],
+            CheckedBridgeOperation::SpanConstPointer | CheckedBridgeOperation::CStringPointer => {
+                &[Self::SpanView { mutable: false }]
+            }
+            CheckedBridgeOperation::SpanMutPointer => &[Self::SpanView { mutable: true }],
+            CheckedBridgeOperation::FinishSpan => {
+                &[Self::SpanLength, Self::SpanView { mutable: false }, Self::SpanPrefix]
+            }
+            _ => return Vec::new(),
+        };
+        let Some(Operand::Place(read)) = arguments.first().and_then(ArgumentElement::as_one) else {
+            return Vec::new();
+        };
+        let Some(local) = whole_slot(&read.place) else {
+            return Vec::new();
+        };
+        kinds.iter().map(|kind| (*kind, local)).collect()
     }
 
     /// Select the checked storage authority and count the static labels evaluated before the call.
@@ -151,6 +200,12 @@ pub(crate) fn declare(
     match kind {
         TypedRuntimeCall::AddNewtypeSum => Ok((storage == PlanType::Int).then(|| int_sum_declaration(span))),
         TypedRuntimeCall::MakeCString => Ok(Some(nul_terminated_declaration(storage, span))),
+        TypedRuntimeCall::SpanLength => crate::c_bridges::span_length_declaration(&storage, span).map(Some),
+        // A C string whose storage is not a byte vector lends no vector view.
+        TypedRuntimeCall::SpanView { mutable } => crate::lists::list_shape(&storage)
+            .map(|_| crate::c_bridges::span_view_declaration(&storage, mutable, span))
+            .transpose(),
+        TypedRuntimeCall::SpanPrefix => crate::c_bridges::span_prefix_declaration(&storage, span).map(Some),
         TypedRuntimeCall::Extract(extract) => {
             let (_, result) = retained_carrier_layout(frame.program.enums.len(), intrinsics, &storage)
                 .filter(|(_, declaration)| declaration.carrier == Carrier::Result)

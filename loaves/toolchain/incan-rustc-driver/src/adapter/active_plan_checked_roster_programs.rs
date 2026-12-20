@@ -150,6 +150,38 @@ const KEYED_TEXT_CODEC: &str = concat!(
     "    return 0\n",
 );
 
+/// C spans own a copy of a lent buffer, report their count and capacity, and finish with their written prefix.
+const C_SPANS: &str = concat!(
+    "from std.interop import c\n\n",
+    "def span_length(data: bytes) -> usize:\n",
+    "    source = c.bytes_span(data)\n",
+    "    unsafe:\n",
+    "        return source.byte_length()\n\n",
+    "def finish_bytes(written: int) -> str:\n",
+    "    mut buffer = c.mutable_bytes_span(b\"abcd\")\n",
+    "    unsafe:\n",
+    "        capacity = buffer.byte_capacity()\n",
+    "        match buffer.into_bytes(written):\n",
+    "            Ok(kept) => return f\"{capacity} {len(kept)} {kept.decode().unwrap_or(\"?\")}\"\n",
+    "            Err(error) => return error\n\n",
+    "def f32_total() -> f32:\n",
+    "    first: f32 = 0.5\n",
+    "    second: f32 = 0.25\n",
+    "    source = c.f32_span([first, second])\n",
+    "    mut target = c.mutable_f32_span([first, second])\n",
+    "    unsafe:\n",
+    "        assert source.element_count() == 2usize\n",
+    "        match target.into_f32s(2):\n",
+    "            Ok(values) => return values[0] + values[1]\n",
+    "            Err(_) => return 0.0\n\n",
+    "def main() -> int:\n",
+    "    assert span_length(b\"hello\") == 5usize\n",
+    "    assert finish_bytes(2) == \"4 2 ab\"\n",
+    "    assert finish_bytes(5) != \"4 5 abcd\"\n",
+    "    assert f32_total() == 0.75\n",
+    "    return 0\n",
+);
+
 /// A tuple key reaches its probe, insert and read helpers through the declared roster.
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
@@ -208,4 +240,10 @@ fn checked_sorted_ranges_compare_by_element() -> Result<(), Box<dyn std::error::
 #[test]
 fn checked_keyed_text_values_encode_in_place() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(KEYED_TEXT_CODEC, "keyed-text-codec")
+}
+
+/// The C span operations declare the copy, length, view and prefix copy lowering selects.
+#[test]
+fn checked_c_spans_declare_their_buffer_operations() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(C_SPANS, "c-spans")
 }

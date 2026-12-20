@@ -298,7 +298,7 @@ pub enum CollectionCallKind {
     },
     /// Poll the slice lent by an exact checked parameter and write the item to its checked local.
     SliceCursor { item: usize },
-    /// Copy an owned collection operand reached by checked nominal field selectors.
+    /// Copy a collection operand: the whole checked local, or the value its checked nominal field selectors reach.
     ClonePlace(Vec<FrameFieldRead>),
     /// Begin a checked set or dictionary literal and insert the selected plain entries.
     HashLiteral {

@@ -1,15 +1,15 @@
 //! Lower checked C bridge operations without reopening source names, initialization state, or lifetimes.
 
 use incan_mir_plan_native::{
-    BinaryOp, Constant, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
-    TerminatorKind, TupleElement, assign as plan_assign,
+    BinaryOp, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind,
+    SourceSpan, TerminatorKind, TupleElement, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, CheckedBridgeCall, CheckedBridgeOperation, Operand as SourceOperand, Place as SourcePlace,
 };
 
 use crate::builtin_calls::coerce_numeric_operand;
-use crate::builtins::list_call;
+use crate::builtins::{emit_list_declaration, list_call, list_declaration};
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::enums::enum_owner;
 use crate::frame::{
@@ -641,22 +641,46 @@ fn span_buffer(builder: &mut Builder, arguments: &[ArgumentElement], span: &Sour
 
 /// Read the span vector's length through the runtime without consuming the span.
 fn buffer_length(builder: &mut Builder, buffer: Place, span: &SourceSpan) -> Result<Place, String> {
-    let (leaf, depth) = require_list_shape(&place_type(&builder.locals, &buffer), "invalid checked C span storage")?;
+    let declaration = span_length_declaration(&place_type(&builder.locals, &buffer), span)?;
     let reference = list_borrow(builder, buffer, false, span)?;
     let count = temporary(builder, PlanType::Int, span);
+    emit_list_declaration(builder, declaration, vec![reference], count.clone(), span);
+    Ok(count)
+}
+
+/// The length a span count or finish reads from the span's owned vector; declaration preparation declares the same.
+pub(crate) fn span_length_declaration(storage: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let (leaf, depth) = require_list_shape(storage, "invalid checked C span storage")?;
     let element = list_element(&leaf, depth);
-    let parameters = vec![PlanType::ListRef(leaf, depth)];
-    list_call(
-        builder,
+    Ok(list_declaration(
         "length_list",
         element,
-        parameters,
+        vec![PlanType::ListRef(leaf, depth)],
         PlanType::Int,
-        vec![reference],
-        count.clone(),
         span,
-    );
-    Ok(count)
+    ))
+}
+
+/// The element view a span pointer, a C string pointer or a finished span's prefix copy takes of the owned vector.
+pub(crate) fn span_view_declaration(
+    storage: &PlanType,
+    mutable: bool,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let (leaf, depth) = require_list_shape(storage, "invalid checked C span storage")?;
+    let element = list_element(&leaf, depth);
+    let reference = if mutable {
+        PlanType::ListMutRef(leaf, depth)
+    } else {
+        PlanType::ListRef(leaf, depth)
+    };
+    crate::operand_borrows::list_slice_declaration(reference, std::slice::from_ref(&element), mutable, span)
+}
+
+/// The owned copy of a finished span's written prefix.
+pub(crate) fn span_prefix_declaration(storage: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let (leaf, depth) = require_list_shape(storage, "invalid checked C span storage")?;
+    Ok(crate::list_values::list_range_declaration(leaf, depth, span))
 }
 
 /// Branch to `keep` only for `0 <= written <= capacity`, and to `refuse` otherwise.

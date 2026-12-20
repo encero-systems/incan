@@ -219,9 +219,7 @@ impl CollectionPayload {
             8 if version.has_collection_access() => CollectionCallKind::SliceCursor {
                 item: self.item.take().ok_or("missing namespace cursor item slot")?,
             },
-            9 if version.has_collection_access() && !self.selectors.is_empty() => {
-                CollectionCallKind::ClonePlace(std::mem::take(&mut self.selectors))
-            }
+            9 if version.has_collection_access() => CollectionCallKind::ClonePlace(std::mem::take(&mut self.selectors)),
             10 if version.has_collection_access() => CollectionCallKind::HashLiteral {
                 fields: std::mem::take(&mut self.selectors),
                 entries: std::mem::take(&mut self.inputs)

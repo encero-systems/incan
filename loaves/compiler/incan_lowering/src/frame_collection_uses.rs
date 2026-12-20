@@ -511,8 +511,10 @@ pub(crate) fn checked_field_clone(input: &Operand, start: usize) -> Option<Colle
     })
 }
 
-/// Retain the copy a C span constructor takes of a lent buffer, which it then owns as its elements.
+/// Retain the copy a C span constructor takes of a lent buffer, which it then owns as its elements: a checked copy,
+/// or a move out of a whole lent parameter, which hands over a copy of the caller's buffer.
 pub(crate) fn checked_span_buffer_copy(
+    body: &Body,
     callee: &Callee,
     args: &[incan_semantics_core::body_ir::ArgumentElement],
     start: usize,
@@ -524,10 +526,14 @@ pub(crate) fn checked_span_buffer_copy(
         return None;
     }
     let [buffer] = args else { return None };
-    let Operand::Place(read) = buffer.as_one()? else {
+    let operand = buffer.as_one()?;
+    let Operand::Place(read) = operand else {
         return None;
     };
-    if !matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow) {
+    if !matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow)
+        && !crate::frame_clone_uses::moves_lent_parameter(body, operand)
+        && !moves_inferred_buffer_loan(body, read)
+    {
         return None;
     }
     Some(CollectionCallFacts {
@@ -536,6 +542,22 @@ pub(crate) fn checked_span_buffer_copy(
         start,
         text_literal: None,
     })
+}
+
+/// A read-only buffer parameter without declared access is lent to an ordinary frame (`list_parameter_type`), so a
+/// move out of the whole parameter hands over a copy of the caller's buffer.
+fn moves_inferred_buffer_loan(body: &Body, read: &incan_semantics_core::body_ir::PlaceOperand) -> bool {
+    read.fact == OwnershipFact::Move
+        && read.place.projection.is_empty()
+        && !body.is_generator()
+        && read.place.local_id().is_some_and(|local| {
+            body.params.iter().any(|parameter| {
+                parameter.local == local
+                    && parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred
+                    && !parameter.mutable
+                    && !parameter.native_owned
+            })
+        })
 }
 
 /// Lend each field's checker identity in projection order, leaving other projection kinds to their owner.

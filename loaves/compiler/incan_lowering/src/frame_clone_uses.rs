@@ -182,7 +182,7 @@ fn retain_owned_clone(
 }
 
 /// A checked move out of a whole lent parameter still needs a copy at an owned destination.
-fn moves_lent_parameter(body: &Body, operand: &Operand) -> bool {
+pub(crate) fn moves_lent_parameter(body: &Body, operand: &Operand) -> bool {
     matches!(operand, Operand::Place(read) if read.place.projection.is_empty()
     && read.place.local_id().is_some_and(|local| body.params.iter().any(|parameter| {
         parameter.local == local

@@ -288,6 +288,9 @@ pub(super) fn visit_call_inputs<'a>(
         }
         visit(DeclaredFrameInput::TypedRuntime(kind.path(), local), start);
     }
+    for (kind, local) in TypedRuntimeCall::checked_bridge(callee, args) {
+        visit(DeclaredFrameInput::TypedRuntime(kind.path(), local), start);
+    }
     if let Some(call) = crate::frame_resize::checked_resize(body, callee, args, destination, start)
         .or_else(|| crate::frame_sequence_builtins::checked_sequence_call(body, callee, args, destination, start))
     {
@@ -312,7 +315,7 @@ pub(super) fn visit_call_inputs<'a>(
     if let Some(clone) = crate::frame_clone_uses::checked_clone(callee, args, start) {
         visit(DeclaredFrameInput::Clone(clone), start);
     }
-    if let Some(copy) = crate::frame_collection_uses::checked_span_buffer_copy(callee, args, start) {
+    if let Some(copy) = crate::frame_collection_uses::checked_span_buffer_copy(body, callee, args, start) {
         visit(DeclaredFrameInput::Collection(copy), start);
     }
     let future = site.filter(|_| {
