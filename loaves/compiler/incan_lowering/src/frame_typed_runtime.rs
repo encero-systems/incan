@@ -187,6 +187,12 @@ pub(crate) fn declare(
     if let Some(read) = crate::frame_text_reads::TextRead::cached_for_path(path) {
         return Ok(crate::text_positions::checkpoint_owner(&storage).then(|| read.declare(true, span)));
     }
+    if path == crate::json_builtins::JSON_TEXT {
+        let (nominals, enums) = (&frame.program.nominals, &frame.program.enums);
+        return Ok(crate::json_builtins::stored_json_declaration(
+            storage, nominals, enums, span,
+        ));
+    }
     if let Some(operation) = ArithmeticCall::for_path(path) {
         let declaration = operation
             .declare(storage, span)

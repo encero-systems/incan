@@ -150,6 +150,27 @@ const KEYED_TEXT_CODEC: &str = concat!(
     "    return 0\n",
 );
 
+/// `json_stringify` writes a model through its Serialize derive, a list, a lent text parameter, and literals.
+const JSON_TEXT: &str = concat!(
+    "from std.serde.json import Serialize\n",
+    "\n",
+    "@derive(Serialize)\n",
+    "model Summary:\n",
+    "    pub count: int\n",
+    "    pub name: str\n",
+    "\n",
+    "def describe(label: str) -> str:\n",
+    "    values = [1, 2]\n",
+    "    return json_stringify(values) + json_stringify(label)\n",
+    "\n",
+    "def main() -> int:\n",
+    "    summary = Summary(count=2, name=\"a\")\n",
+    "    assert json_stringify(summary) == \"{\\\"count\\\":2,\\\"name\\\":\\\"a\\\"}\"\n",
+    "    assert describe(\"b\") == \"[1,2]\\\"b\\\"\"\n",
+    "    assert json_stringify(\"c\") + json_stringify(3) + json_stringify(True) == \"\\\"c\\\"3true\"\n",
+    "    return 0\n",
+);
+
 /// C spans own a copy of a lent buffer, report their count and capacity, and finish with their written prefix.
 const C_SPANS: &str = concat!(
     "from std.interop import c\n\n",
@@ -361,4 +382,10 @@ fn checked_keyword_callbacks_reach_generic_parameters() -> Result<(), Box<dyn st
 #[test]
 fn checked_entry_slices_view_the_stored_list() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(ENTRY_SLICE, "entry-slice")
+}
+
+/// `json_stringify` declares the writer its operand's storage selects.
+#[test]
+fn checked_json_text_declares_its_writer() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(JSON_TEXT, "json-text")
 }

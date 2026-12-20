@@ -5,7 +5,8 @@ use incan_mir_plan_native::{
     CalleeKind, ExternalFunction, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace,
+    ArgumentElement, BuiltinFnId, CallableTarget, Callee, Constant as SourceConstant, Operand as SourceOperand,
+    Place as SourcePlace,
 };
 
 use crate::checked_values::scalar_place;
@@ -19,6 +20,7 @@ use crate::list_values::{checked_list_argument, value_operand};
 use crate::lists::{is_list, require_list_shape};
 use crate::model_values::serialize_model_operand;
 use crate::operand_borrows::borrow_text_operand;
+use crate::plan_indices::table_position;
 use crate::text_plan::owned_literal;
 
 /// Serialize exactly one checked operand through the same implementation as the JSON protocol default.
@@ -79,22 +81,117 @@ fn serialize_scalar_json(
     }
     let operand = value_operand(builder, value, span)?;
     let ty = value_type(builder, &operand)?;
-    let name = match ty {
-        PlanType::Int => "serialize_int",
-        PlanType::Float => "serialize_float",
-        PlanType::Bool => "serialize_bool",
-        _ => return Err(format!("unsupported Body IR JSON serialization type {ty:?}")),
+    let Some(writer) = scalar_writer(&ty) else {
+        return Err(format!("unsupported Body IR JSON serialization type {ty:?}"));
     };
-    external_call(
-        builder,
-        &format!("incan_native_runtime::{name}"),
-        vec![ty],
-        PlanType::String,
-        vec![operand],
-        result,
-        span,
-    );
+    external_call(builder, writer, vec![ty], PlanType::String, vec![operand], result, span);
     Ok(())
+}
+
+/// The runtime writer of one scalar JSON operand.
+fn scalar_writer(ty: &PlanType) -> Option<&'static str> {
+    match ty {
+        PlanType::Int => Some(SERIALIZE_INT),
+        PlanType::Float => Some(SERIALIZE_FLOAT),
+        PlanType::Bool => Some(SERIALIZE_BOOL),
+        _ => None,
+    }
+}
+
+const SERIALIZE_INT: &str = "incan_native_runtime::serialize_int";
+const SERIALIZE_FLOAT: &str = "incan_native_runtime::serialize_float";
+const SERIALIZE_BOOL: &str = "incan_native_runtime::serialize_bool";
+
+/// The checked runtime identity of serde's borrowed instantiation. A frame names it for a stored operand, whose closed
+/// storage selects the instantiation, and for a text literal, which serializes as owned text.
+pub(crate) const JSON_TEXT: &str = "incan_native_runtime::serialize_model";
+
+/// How frame selection declares one checked `json_stringify` operand, in the same cases lowering emits.
+pub(crate) enum JsonOperand {
+    /// A whole local, whose closed storage selects the runtime writer.
+    Stored(usize),
+    /// A literal with a fixed runtime writer.
+    Literal(&'static str),
+}
+
+impl JsonOperand {
+    /// Recognize the builtin's one operand. `None` and a projected place select no runtime writer here; lowering
+    /// writes `null` for the first and refuses an undeclared writer for the second.
+    pub(crate) fn checked<'a>(callee: &Callee, args: &'a [ArgumentElement]) -> Option<(Self, &'a SourceOperand)> {
+        let Callee::Function(CallableTarget::Named(target)) = callee else {
+            return None;
+        };
+        let ([argument], Some(BuiltinFnId::JsonStringify)) = (args, target.builtin) else {
+            return None;
+        };
+        let value = argument.as_one()?;
+        let operand = match value {
+            SourceOperand::Place(read) => Self::Stored(crate::nominal_frames::whole_slot(&read.place)?),
+            SourceOperand::Constant(SourceConstant::Str(_)) => Self::Literal(JSON_TEXT),
+            SourceOperand::Constant(SourceConstant::Int(_)) => Self::Literal(SERIALIZE_INT),
+            SourceOperand::Constant(SourceConstant::Float(_)) => Self::Literal(SERIALIZE_FLOAT),
+            SourceOperand::Constant(SourceConstant::Bool(_)) => Self::Literal(SERIALIZE_BOOL),
+            _ => return None,
+        };
+        Some((operand, value))
+    }
+}
+
+/// The fixed writer a literal JSON operand names: serde over borrowed owned text, or a scalar writer.
+pub(crate) fn literal_json_declaration(path: &str, span: &SourceSpan) -> Option<ExternalFunction> {
+    let ty = match path {
+        JSON_TEXT => {
+            return Some(serialize_borrowed_declaration(
+                PlanType::String,
+                PlanType::StringRef,
+                span,
+            ));
+        }
+        SERIALIZE_INT => PlanType::Int,
+        SERIALIZE_FLOAT => PlanType::Float,
+        SERIALIZE_BOOL => PlanType::Bool,
+        _ => return None,
+    };
+    Some(scalar_declaration(path, ty, span))
+}
+
+/// The writer a stored JSON operand's closed storage selects, as `lower_model_json_builtin` emits it: a model or enum
+/// with a Serialize derive, text and lists through serde's borrowed instantiation, and scalars through their writers.
+pub(crate) fn stored_json_declaration(
+    storage: PlanType,
+    nominals: &[incan_semantics_core::body_ir::NominalDeclaration],
+    enums: &[incan_semantics_core::body_ir::EnumDeclaration],
+    span: &SourceSpan,
+) -> Option<ExternalFunction> {
+    let serializes = |derives: &[String]| derives.iter().any(|derive| derive == "serde::Serialize");
+    let (owned, reference) = match storage {
+        PlanType::Model(index, name) | PlanType::ModelRef(index, name) | PlanType::ModelMutRef(index, name) => {
+            serializes(&nominals.get(table_position(index))?.derives)
+                .then(|| (PlanType::Model(index, name.clone()), PlanType::ModelRef(index, name)))?
+        }
+        PlanType::Enum(index, name) | PlanType::EnumRef(index, name) | PlanType::EnumMutRef(index, name) => {
+            serializes(&enums.get(table_position(index))?.derives)
+                .then(|| (PlanType::Enum(index, name.clone()), PlanType::EnumRef(index, name)))?
+        }
+        PlanType::String | PlanType::StringRef | PlanType::StrRef => (PlanType::String, PlanType::StringRef),
+        ty if is_list(&ty) => {
+            let (leaf, depth) = require_list_shape(&ty, "invalid checked JSON list storage").ok()?;
+            (PlanType::List(leaf.clone(), depth), PlanType::ListRef(leaf, depth))
+        }
+        ty => return scalar_writer(&ty).map(|path| scalar_declaration(path, ty, span)),
+    };
+    Some(serialize_borrowed_declaration(owned, reference, span))
+}
+
+/// A scalar writer's monomorphic signature.
+fn scalar_declaration(path: &str, ty: PlanType, span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: path.to_owned(),
+        type_arguments: Vec::new(),
+        parameters: vec![ty],
+        return_type: PlanType::String,
+        span: span.clone(),
+    }
 }
 
 /// Serialize a borrowed list through the same serde stringify boundary legacy's `json_stringify` uses.

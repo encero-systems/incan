@@ -9,6 +9,7 @@ use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::frame_typed_runtime::TypedRuntimeCall;
+use crate::json_builtins::JsonOperand;
 
 use super::{DeclaredFrameInput, frame_walk, future_result_type, native_call, whole_slot};
 
@@ -290,6 +291,16 @@ pub(super) fn visit_call_inputs<'a>(
     }
     for (kind, local) in TypedRuntimeCall::checked_bridge(callee, args) {
         visit(DeclaredFrameInput::TypedRuntime(kind.path(), local), start);
+    }
+    if let Some((json, value)) = JsonOperand::checked(callee, args) {
+        crate::runtime_calls::visit_text_borrow_facade(body, value, &mut |path| {
+            visit(DeclaredFrameInput::Runtime(path), start);
+        });
+        let input = match json {
+            JsonOperand::Stored(local) => DeclaredFrameInput::TypedRuntime(crate::json_builtins::JSON_TEXT, local),
+            JsonOperand::Literal(path) => DeclaredFrameInput::Runtime(path),
+        };
+        visit(input, start);
     }
     if let Some(call) = crate::frame_resize::checked_resize(body, callee, args, destination, start)
         .or_else(|| crate::frame_sequence_builtins::checked_sequence_call(body, callee, args, destination, start))
