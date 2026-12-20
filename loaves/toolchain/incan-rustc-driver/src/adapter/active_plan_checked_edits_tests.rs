@@ -1,13 +1,19 @@
 //! Observe rustc query reuse over the authenticated checked inputs of a fresh native process.
 
-use super::{checked_fixture_callbacks, compilation_arguments, issue_fixture};
+use super::{CheckedUnitSpool, check_fixture_for, checked_fixture_callbacks, compilation_arguments, issue_fixture};
 use crate::adapter::{Callbacks, active_plan};
 use incan_driver::unit::UnitKind;
+use incan_lowering::{
+    PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, namespace_nominal_frames, namespace_plan_frames,
+};
+use incan_semantics_core::semantic_digest::body_semantic_digest;
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
 use rustc_interface::interface;
 use rustc_middle::ty::TyCtxt;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 const EDIT_FIXTURE: &str = "INCAN_CHECKED_MIR_EDIT_TEST_FIXTURE";
 const EDIT_SESSION: &str = "INCAN_CHECKED_MIR_EDIT_TEST_SESSION";
@@ -163,5 +169,61 @@ fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::erro
         warm_plan == std::fs::read(directory.join(PLAN_REPORT))?,
         "checked incremental and independently fresh Plan reports differ after the result edit"
     );
+    Ok(())
+}
+
+/// Read each frame's checked input with the positioned witnesses and Plan frames that a checked namespace supplies.
+fn positioned_inputs(directory: &Path, source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    let mut module = check_fixture_for(source, Some("proof"))?;
+    let admitted = module.bodies.iter().map(|body| &body.direct_call_id).collect();
+    let frames = namespace_plan_frames(&module, source, &admitted);
+    let witnesses = module
+        .bodies
+        .iter()
+        .map(|body| Ok((body.direct_call_id.clone(), body_semantic_digest(&mut body.clone())?)))
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    let mut layouts = RecordedLayouts::default();
+    layouts.record_plan_frames(
+        module.module_id.path(),
+        frames,
+        namespace_nominal_frames(&module),
+        "test".into(),
+    )?;
+    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
+        .ok_or("positioned fixture had no checked spool")?;
+    let _spool = lease.install(directory, &mut layouts)?;
+    let file = directory.join("lease.incn");
+    let inputs = SourceInputs {
+        sources: vec![source.into()],
+        files: vec![file.to_str().ok_or("invalid positioned fixture path")?.to_owned()],
+        recorded_layouts: Arc::new(layouts),
+        scalar_bodies: witnesses,
+        ..Default::default()
+    };
+    let (prepared, _) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
+    let owners = prepared.owners().map(str::to_owned).collect::<Vec<_>>();
+    let mut inputs = BTreeMap::new();
+    for (position, owner) in owners.into_iter().enumerate() {
+        let input = prepared
+            .body_input(position)?
+            .ok_or("positioned fixture frame has no checked input")?;
+        inputs.insert(owner, input);
+    }
+    Ok(inputs)
+}
+
+/// A longer one-line docstring moves every later declaration's bytes but none of its lines or columns.
+#[test]
+fn moved_declaration_bytes_keep_their_checked_inputs() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let source = |documentation: &str| {
+        format!(
+            "pub def first() -> int:\n    \"\"\"{documentation}\"\"\"\n    return 1\n\npub def second(value: int) -> int:\n    return value + 2\n"
+        )
+    };
+    let short = positioned_inputs(directory.path(), &source("Short."))?;
+    let longer = positioned_inputs(directory.path(), &source("A longer docstring on the same line."))?;
+    assert!(short.contains_key("second"), "{short:?}");
+    assert_eq!(short.get("second"), longer.get("second"));
     Ok(())
 }

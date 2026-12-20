@@ -62,10 +62,12 @@ impl PreparedOrdinaryFrames {
         let Some(input) = native_executable_input(&self.program.recorded, frame.body, role, witness)? else {
             return Ok(None);
         };
+        // The digest drops the canonical identity's declaration span. The role stands in for the owner node, whose
+        // spelling carries the declaration's byte range, so moving a declaration's bytes leaves its input unchanged.
         let body_input = (
-            "incan.checked-native-body/2",
+            "incan.checked-native-body/3",
             &frame.body.canonical,
-            owner.as_ref(),
+            role,
             input,
             incan_mir_plan_native::logical_span_path(frame.file),
             self.program.overflow_checks,
