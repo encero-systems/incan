@@ -127,6 +127,15 @@ const SORTED_RANGES: &str = concat!(
     "    return 0\n",
 );
 
+/// A text value read by a key it iterates encodes through a loan of the stored text.
+const KEYED_TEXT_CODEC: &str = concat!(
+    "def main() -> int:\n",
+    "    expected: Dict[str, str] = {\"a\": \"x\", \"b\": \"y\"}\n",
+    "    for key in sorted([name for name in expected.keys()]):\n",
+    "        assert expected[key].encode(\"utf-8\") == key.replace(\"a\", \"x\").replace(\"b\", \"y\").encode(\"utf-8\"), f\"{key} reads another value\"\n",
+    "    return 0\n",
+);
+
 /// A tuple key reaches its probe, insert and read helpers through the declared roster.
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
@@ -173,4 +182,10 @@ fn checked_comprehensions_compare_keyed_byte_elements() -> Result<(), Box<dyn st
 #[test]
 fn checked_sorted_ranges_compare_by_element() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(SORTED_RANGES, "sorted-ranges")
+}
+
+/// A stored text value encodes through a loan of its storage.
+#[test]
+fn checked_keyed_text_values_encode_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(KEYED_TEXT_CODEC, "keyed-text-codec")
 }

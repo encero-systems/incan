@@ -173,6 +173,12 @@ pub(crate) fn visit_sequence_reads(
                 visit(value, true, None);
             } else if let Some(range) = crate::frame_sequence_builtins::sliced_sequence_argument(callee, args) {
                 visit(range, false, None);
+            } else if let Callee::Method(target) = callee
+                && target.builtin_str() == Some(incan_lang::lang::surface::string_methods::StringMethodId::Encode)
+                && let Some(value) = args.first().and_then(|argument| argument.as_one())
+            {
+                // The codec reads its receiver text through a loan, as a text helper does.
+                visit(value, true, None);
             } else {
                 let numeric = crate::frame_resize::checked_numeric_operands(callee, args);
                 if numeric.is_empty() {
@@ -477,6 +483,11 @@ pub(crate) fn declare_sequence_storage(
                 declare_frozen_dictionary_index(frame, &storage, key, intrinsics, span, externals, effects)?;
             } else if !borrows_text {
                 declare_dictionary_read(frame, storage, key, intrinsics, span, externals)?;
+            } else {
+                // A text operation reads the stored value through the same loan an indexed comparison takes.
+                crate::frame_projected_aliases::declare_shared_index(
+                    frame, &storage, key, intrinsics, span, externals,
+                )?;
             }
         }
     }
