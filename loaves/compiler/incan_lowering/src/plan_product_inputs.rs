@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use incan_mir_plan_native::{SourceSpan, native_crate, source_span};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
+use incan_semantics_core::native_positions::SourceCoordinate;
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
@@ -14,7 +15,7 @@ use incan_semantics_core::{
     CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, encode_checked_declaration_identity,
 };
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::async_::evaluator_name;
@@ -271,9 +272,7 @@ pub(crate) enum NativeExecutableInput<'a> {
     Positioned {
         witness: &'a str,
         meaning: Cow<'a, str>,
-        line: i64,
-        column: i64,
-        positions: &'a [(i64, i64)],
+        placement: NativePlacement<'a>,
     },
     /// An exact executable authority for a role or body with no authenticated positioned witness.
     Lease(Option<&'a str>, CheckedExecutableIdentity<'a>),
@@ -289,6 +288,7 @@ pub(crate) fn native_executable_input<'a>(
     body: &Body,
     role: CheckedBodyRole,
     witness: Option<&'a str>,
+    file: &'a str,
 ) -> Result<Option<NativeExecutableInput<'a>>, String> {
     let Some(lease) = records.executable_identity(body, role)? else {
         return Ok(None);
@@ -300,12 +300,61 @@ pub(crate) fn native_executable_input<'a>(
         return Ok(Some(NativeExecutableInput::Positioned {
             witness,
             meaning: recorded_meaning(frame, body)?,
-            line: frame.line,
-            column: frame.column,
-            positions: &frame.positions,
+            placement: NativePlacement {
+                file,
+                line: frame.line,
+                column: frame.column,
+                positions: &frame.positions,
+            },
         }));
     }
     Ok(Some(NativeExecutableInput::Lease(witness, lease)))
+}
+
+/// A frame's declaration coordinate and its node placements, whose lines are relative to the declaration. A producer
+/// digest reads them through the frame file's native position map, as it reads the Plan's spans, so a documentation
+/// or trivia edit leaves the digest unchanged. Outside a producer digest the authored coordinates stand.
+pub(crate) struct NativePlacement<'a> {
+    file: &'a str,
+    line: i64,
+    column: i64,
+    positions: &'a [(i64, i64)],
+}
+
+impl NativePlacement<'_> {
+    /// Project one authored coordinate of the frame's file.
+    fn native(&self, line: i64, column: i64) -> SourceCoordinate {
+        incan_mir_plan_native::native_coordinate(self.file, SourceCoordinate { line, column })
+    }
+}
+
+impl Serialize for NativePlacement<'_> {
+    /// Write the projected declaration coordinate, then the projected node placements.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let declaration = self.native(self.line, self.column);
+        let nodes = NodePlacements {
+            placement: self,
+            declaration: declaration.line,
+        };
+        (declaration.line, declaration.column, nodes).serialize(serializer)
+    }
+}
+
+/// A frame's node placements relative to its projected declaration line.
+struct NodePlacements<'p, 'a> {
+    placement: &'p NativePlacement<'a>,
+    declaration: i64,
+}
+
+impl Serialize for NodePlacements<'_, '_> {
+    /// Project each node as the sequence is written, without collecting the projection.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let placement = self.placement;
+        serializer.collect_seq(placement.positions.iter().map(|&(offset, column)| {
+            let node = placement.native(placement.line + offset, column);
+            (node.line - self.declaration, node.column)
+        }))
+    }
 }
 
 /// Qualify a source body's recorded executable meaning with the checked types of its closed planning frame.

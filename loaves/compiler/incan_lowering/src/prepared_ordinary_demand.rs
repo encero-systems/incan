@@ -63,7 +63,8 @@ impl PreparedOrdinaryFrames {
         } else {
             let owner = role.record_node(&frame.body.direct_call_id);
             let witness = self.checked_witnesses.get(owner.as_ref()).map(String::as_str);
-            let Some(input) = native_executable_input(&self.program.recorded, frame.body, role, witness)? else {
+            let Some(input) = native_executable_input(&self.program.recorded, frame.body, role, witness, frame.file)?
+            else {
                 return Ok(None);
             };
             input

@@ -515,7 +515,14 @@ impl ClosedInstanceFrame {
         let role = self.role.decorator_frame().checked_role();
         let owner = role.record_node(&template.direct_call_id);
         let witness = prepared.checked_witnesses.get(owner.as_ref()).map(String::as_str);
-        let Some(input) = native_executable_input(&prepared.program.recorded, template, role, witness)? else {
+        let Some(input) = native_executable_input(
+            &prepared.program.recorded,
+            template,
+            role,
+            witness,
+            &prepared.files[source],
+        )?
+        else {
             return Ok(None);
         };
         let input = (

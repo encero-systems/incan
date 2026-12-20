@@ -6,6 +6,8 @@ use incan_driver::unit::UnitKind;
 use incan_lowering::{
     PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, namespace_nominal_frames, namespace_plan_frames,
 };
+use incan_mir_plan_native::with_native_positions;
+use incan_semantics_core::native_positions::NativePositionMap;
 use incan_semantics_core::semantic_digest::body_semantic_digest;
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
 use rustc_interface::interface;
@@ -172,8 +174,12 @@ fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-/// Read each frame's checked input with the positioned witnesses and Plan frames that a checked namespace supplies.
-fn positioned_inputs(directory: &Path, source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+/// Read each frame's checked input with the positioned witnesses and Plan frames that a checked namespace supplies,
+/// once with authored coordinates and once in a producer digest that reads the native position map.
+fn positioned_inputs(
+    directory: &Path,
+    source: &str,
+) -> Result<[BTreeMap<String, String>; 2], Box<dyn std::error::Error>> {
     let mut module = check_fixture_for(source, Some("proof"))?;
     let admitted = module.bodies.iter().map(|body| &body.direct_call_id).collect();
     let frames = namespace_plan_frames(&module, source, &admitted);
@@ -193,37 +199,78 @@ fn positioned_inputs(directory: &Path, source: &str) -> Result<BTreeMap<String, 
         .ok_or("positioned fixture had no checked spool")?;
     let _spool = lease.install(directory, &mut layouts)?;
     let file = directory.join("lease.incn");
+    let file = file.to_str().ok_or("invalid positioned fixture path")?.to_owned();
+    let positions = Arc::new(BTreeMap::from([(file.clone(), native_positions(source)?)]));
     let inputs = SourceInputs {
         sources: vec![source.into()],
-        files: vec![file.to_str().ok_or("invalid positioned fixture path")?.to_owned()],
+        files: vec![file],
         recorded_layouts: Arc::new(layouts),
         scalar_bodies: witnesses,
         ..Default::default()
     };
     let (prepared, _) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
-    let owners = prepared.owners().map(str::to_owned).collect::<Vec<_>>();
-    let mut inputs = BTreeMap::new();
-    for (position, owner) in owners.into_iter().enumerate() {
-        let input = prepared
-            .body_input(position)?
-            .ok_or("positioned fixture frame has no checked input")?;
-        inputs.insert(owner, input);
+    let read = || -> Result<BTreeMap<String, String>, String> {
+        let mut inputs = BTreeMap::new();
+        for (position, owner) in prepared.owners().enumerate() {
+            let input = prepared
+                .body_input(position)?
+                .ok_or("positioned fixture frame has no checked input")?;
+            inputs.insert(owner.to_owned(), input);
+        }
+        Ok(inputs)
+    };
+    Ok([read()?, with_native_positions(&positions, read)?])
+}
+
+/// Elide the fixture's docstring and comment lines, as the checked source capture does for native code.
+fn native_positions(source: &str) -> Result<NativePositionMap, String> {
+    let opening = source.find("\"\"\"").ok_or("fixture has no docstring")?;
+    let closing = source[opening + 3..]
+        .find("\"\"\"")
+        .ok_or("fixture docstring is open")?
+        + opening
+        + 6;
+    let mut comments = Vec::new();
+    let mut start = 0;
+    for line in source.split_inclusive('\n') {
+        if line.trim_start().starts_with('#') {
+            comments.push(start..start + line.len());
+        }
+        start += line.len();
     }
-    Ok(inputs)
+    NativePositionMap::from_checked_source(source, [opening..closing], comments)
+}
+
+/// The fixture provider with one documented function before the function whose input is compared.
+fn documented_provider(documentation: &str, above: &str) -> String {
+    format!(
+        "pub def first() -> int:\n    \"\"\"{documentation}\"\"\"\n    return 1\n\n{above}pub def second(value: int) -> int:\n    if value < 0:\n        return 0\n    return value + 2\n"
+    )
 }
 
 /// A longer one-line docstring moves every later declaration's bytes but none of its lines or columns.
 #[test]
 fn moved_declaration_bytes_keep_their_checked_inputs() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    let source = |documentation: &str| {
-        format!(
-            "pub def first() -> int:\n    \"\"\"{documentation}\"\"\"\n    return 1\n\npub def second(value: int) -> int:\n    return value + 2\n"
-        )
-    };
-    let short = positioned_inputs(directory.path(), &source("Short."))?;
-    let longer = positioned_inputs(directory.path(), &source("A longer docstring on the same line."))?;
+    let [short, _] = positioned_inputs(directory.path(), &documented_provider("Short.", ""))?;
+    let longer = documented_provider("A longer docstring on the same line.", "");
+    let [longer, _] = positioned_inputs(directory.path(), &longer)?;
     assert!(short.contains_key("second"), "{short:?}");
     assert_eq!(short.get("second"), longer.get("second"));
+    Ok(())
+}
+
+/// Documentation and comment lines move the authored lines of a later declaration but none of its native lines.
+#[test]
+fn documentation_and_trivia_lines_keep_native_checked_inputs() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let [authored, native] = positioned_inputs(directory.path(), &documented_provider("Short.", ""))?;
+    let multiline = documented_provider("A description.\n\n    Another paragraph.", "");
+    let commented = documented_provider("Short.", "# Above the next declaration.\n# And one more line.\n");
+    for edited in [multiline, commented] {
+        let [moved, projected] = positioned_inputs(directory.path(), &edited)?;
+        assert_ne!(authored.get("second"), moved.get("second"), "{edited}");
+        assert_eq!(native.get("second"), projected.get("second"), "{edited}");
+    }
     Ok(())
 }

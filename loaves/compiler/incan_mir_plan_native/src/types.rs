@@ -149,6 +149,18 @@ pub fn with_native_positions<T>(positions: &Arc<BTreeMap<String, NativePositionM
     work()
 }
 
+/// Project one authored coordinate of `file` as a producer digest's span serialization does. Outside a digest scope,
+/// or for a file without a position map, the authored coordinate stands.
+pub fn native_coordinate(file: &str, authored: SourceCoordinate) -> SourceCoordinate {
+    NATIVE_POSITIONS.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .and_then(|positions| positions.get(file))
+            .map_or(authored, |positions| positions.native(authored))
+    })
+}
+
 impl Serialize for SourceSpan {
     /// Preserve the transport shape while choosing the coordinates appropriate to this output.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -156,13 +168,7 @@ impl Serialize for SourceSpan {
             line: self.line,
             column: self.column,
         };
-        let point = NATIVE_POSITIONS.with(|active| {
-            active
-                .borrow()
-                .as_ref()
-                .and_then(|positions| positions.get(self.file.as_str()))
-                .map_or(authored, |positions| positions.native(authored))
-        });
+        let point = native_coordinate(self.file.as_str(), authored);
         let mut span = serializer.serialize_struct("SourceSpan", 3)?;
         span.serialize_field("file", &self.file)?;
         span.serialize_field("line", &point.line)?;

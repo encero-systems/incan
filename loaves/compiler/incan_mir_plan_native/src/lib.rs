@@ -96,11 +96,11 @@ pub use records::plan_module_reuse::{PlanModuleReference, PlanModuleReuse, PlanM
 pub use records::unit_interface::UnitTable;
 pub use shape_metadata::{ShapeDeclaration, ShapeVariant, SharedShape, StoredShape};
 pub use span_file::{SpanFile, logical_span_path, with_logical_span_paths};
-pub use types::with_native_positions;
 pub use types::{
     ListLeaf, OPEN_CARRIER_PREFIX, PlanType, SharedPlanValue, SizedNumeric, SourceSpan, TupleElement, ZipElement,
     list_leaf_type, range_field_types, sized_plan_type, source_span, tuple_element_type,
 };
+pub use types::{native_coordinate, with_native_positions};
 
 #[cfg(test)]
 mod tests;
