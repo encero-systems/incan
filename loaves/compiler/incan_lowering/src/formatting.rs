@@ -11,7 +11,7 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{
     Constant as SourceConstant, FormatPart, FormatStyle, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
-    Rvalue,
+    PlaceElem, Rvalue,
 };
 use internal_models_native::namespace_operation_sites::OperationInput;
 
@@ -356,9 +356,13 @@ pub(crate) fn structural_debug_type(ty: &PlanType) -> bool {
     )
 }
 
-/// Close the direct whole-local routes that need no nested observation or owned replacement.
-pub(crate) fn direct_trait_format_access(ty: &PlanType, style: FormatStyle) -> Option<OperandAccess> {
+/// Close the direct routes that need no indexed or guarded observation.
+pub(crate) fn direct_trait_format_access(ty: &PlanType, style: FormatStyle, whole: bool) -> Option<OperandAccess> {
     match style {
+        FormatStyle::Debug if matches!(ty, PlanType::Model(..)) => Some(OperandAccess::Shared),
+        FormatStyle::Debug if whole && matches!(ty, PlanType::ModelRef(..) | PlanType::ModelMutRef(..)) => {
+            Some(OperandAccess::Shared)
+        }
         FormatStyle::Debug if structural_debug_type(ty) => match reference_contract(ty) {
             Ok((_, false)) => Some(OperandAccess::Copy),
             Ok((_, true)) => None,
@@ -392,18 +396,12 @@ fn direct_trait_format(
     let SourceOperand::Place(read) = value else {
         return Ok(None);
     };
-    let Some(local) = crate::nominal_frames::whole_slot(&read.place) else {
+    let Some(local) = read.place.local_id().map(|local| local.index()) else {
         return Ok(None);
     };
     let input = OperationInput::FormatPart(position);
     let Some(claim) = cursor.claim(input) else {
-        if builder
-            .locals
-            .get(table_position(builder.plan_local(
-                read.place.local_id().ok_or("checked formatting lost its local")?,
-            )))
-            .is_some_and(|local| direct_trait_format_access(&local.ty, style).is_some())
-        {
+        if requires_direct_trait_format(builder, &read.place, style, span) {
             builder.require_operation(input)?;
         }
         return Ok(None);
@@ -418,11 +416,11 @@ fn direct_trait_format(
     let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(effect) else {
         return Err("direct native format has no selected target".into());
     };
-    let CalleeKind::FormatValue(expected, _) = &callee.kind else {
+    let CalleeKind::FormatValue(expected, debug) = &callee.kind else {
         return Err("direct native format has an incompatible target".into());
     };
-    if instruction.source != OperandSource::Local(local) {
-        return Err("direct native format has another checked local".into());
+    if instruction.source != OperandSource::Local(local) || *debug != (style == FormatStyle::Debug) {
+        return Err("direct native format changed its checked input or style".into());
     }
     let argument = match instruction.access {
         OperandAccess::Materialize => value_operand(builder, value, span)?,
@@ -437,6 +435,40 @@ fn direct_trait_format(
         return Err("direct native format disagrees with its declared operand".into());
     }
     Ok(Some(emit_native_format(builder, callee.kind.clone(), argument, span)))
+}
+
+/// Diagnose a missing canonical-field formatter without allocating its native borrow or invoking projection helpers.
+fn requires_direct_trait_format(
+    builder: &Builder,
+    source: &SourcePlace,
+    style: FormatStyle,
+    span: &SourceSpan,
+) -> bool {
+    let Some(local) = source.local_id() else { return false };
+    if source.projection.is_empty() {
+        return builder
+            .locals
+            .get(table_position(builder.plan_local(local)))
+            .is_some_and(|local| direct_trait_format_access(&local.ty, style, true).is_some());
+    }
+    if !source.projection.iter().all(|step| {
+        matches!(
+            step,
+            PlaceElem::Field {
+                canonical: Some(_),
+                structural: false,
+                ..
+            }
+        )
+    }) {
+        return false;
+    }
+    crate::models::model_place(builder.tables(), &builder.locals, source, span, builder.local_offset).is_ok_and(
+        |mut place| {
+            place.local += builder.local_offset;
+            direct_trait_format_access(&place_type(&builder.locals, &place), style, false).is_some()
+        },
+    )
 }
 
 /// Declare the same shared carrier used when a structural formatter borrows its input.

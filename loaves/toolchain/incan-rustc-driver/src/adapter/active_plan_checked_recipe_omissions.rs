@@ -12,6 +12,8 @@ pub(super) enum RecipeOmission {
     StringScalar,
     DebugScalar,
     DebugList,
+    DebugModel,
+    DebugField,
     DeferredDefault,
     HashLength,
     HashInsert,
@@ -47,6 +49,8 @@ impl RecipeOmission {
             Self::StringScalar => "stringify_selected_scalar",
             Self::DebugScalar => "debug_selected_scalar",
             Self::DebugList => "debug_selected_list",
+            Self::DebugModel => "debug_selected_model",
+            Self::DebugField => "debug_selected_field",
             Self::DeferredDefault => "format_with_deferred_default",
             Self::HashLength => "hash_length",
             Self::HashInsert => "hash_update",
@@ -76,6 +80,12 @@ impl RecipeOmission {
         use incan_mir_plan_native::operation_recipe::{
             CallOperation, ComparisonInstruction, FormatOperation, GuardedComparisonBody, HashAction, OperationRoute,
         };
+        if matches!(self, Self::DebugModel | Self::DebugField) {
+            use incan_mir_plan_native::operation_recipe::{OperandAccess, OperandSource};
+            return matches!(route, OperationRoute::Format(FormatOperation::Native(_)))
+                && matches!(recipe.operands.as_slice(), [operand]
+                    if operand.access == OperandAccess::Shared && matches!(operand.source, OperandSource::Local(_)));
+        }
         if matches!(self, Self::RustCallbackCall) {
             use incan_mir_plan_native::PlanType;
             return matches!(route, OperationRoute::Call(CallOperation::Declared(_)))

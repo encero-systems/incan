@@ -197,7 +197,7 @@ fn walk_format_inputs<'a>(body: &Body, statement: &'a Statement, mut observe: im
 pub(crate) struct SelectedFormatter {
     /// Exact trait target for the placed native effect.
     pub(crate) kind: CalleeKind,
-    /// Direct whole-local access, when its representation is settled here.
+    /// Direct access to the admitted local or its canonical fields.
     pub(crate) access: Option<OperandAccess>,
 }
 
@@ -216,8 +216,10 @@ pub(crate) fn declare_format_use(
         crate::frame_indexed_fields::declare_indexed_format(frame, usage, intrinsics, span, externals, effects)?
     };
     let projected = !usage.fields.is_empty() || !usage.indexed.is_empty();
-    let access = (!projected)
-        .then(|| crate::formatting::direct_trait_format_access(&ty, usage.style))
+    let access = usage
+        .indexed
+        .is_empty()
+        .then(|| crate::formatting::direct_trait_format_access(&ty, usage.style, !projected))
         .flatten();
     Ok(
         declare_format_carrier(frame, ty, projected, usage.style, intrinsics, span, externals)?
@@ -262,7 +264,7 @@ pub(crate) fn declare_format_carrier(
             externals.push(FrameRuntimeCall::FormatValidationError.declare(span));
             None
         }
-        PlanType::Model(owner, name) | PlanType::ModelRef(owner, name) => {
+        PlanType::Model(owner, name) | PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => {
             let declaration = usize::try_from(*owner)
                 .ok()
                 .and_then(|owner| frame.module.nominal_declarations.get(owner))
