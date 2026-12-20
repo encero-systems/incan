@@ -1,7 +1,6 @@
 //! Zip list snapshots, enumerate lists, bytes and text, and materialize Unicode scalar strings.
 
 use incan_std_primitives::iter::{Generator, nonnegative_count};
-use incan_std_primitives::strings::{str_len, str_split};
 
 use crate::integer_helpers::int_length;
 
@@ -69,19 +68,34 @@ pub fn enumerate_bytes(values: &Vec<u8>) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// Unicode scalar strings with their zero-based positions.
+/// Unicode scalar strings with their zero-based positions, built in one pass over the text.
 pub fn enumerate_text(values: &String) -> Vec<(i64, String)> {
-    text_items(values)
-        .into_iter()
+    values
+        .chars()
         .enumerate()
-        .map(|(index, item)| (int_length(index), item))
+        .map(|(index, item)| (int_length(index), String::from(item)))
         .collect()
 }
 
-/// Materialize Unicode scalars by splitting at native boundaries and keeping the nonempty pieces.
+/// Materialize each Unicode scalar as its own string, in one pass over the text.
 pub fn text_items(values: &String) -> Vec<String> {
-    str_split(values, Some(""))
-        .into_iter()
-        .filter(|part| str_len(part) != 0)
-        .collect()
+    values.chars().map(String::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{enumerate_text, text_items};
+
+    /// Each Unicode scalar is its own item: a combining mark stays separate and a supplementary-plane scalar whole.
+    #[test]
+    fn text_items_are_unicode_scalars() {
+        let text = String::from("e\u{301}😀a");
+        assert_eq!(text_items(&text), ["e", "\u{301}", "😀", "a"]);
+        assert_eq!(
+            enumerate_text(&text),
+            [(0, "e"), (1, "\u{301}"), (2, "😀"), (3, "a")].map(|(index, item)| (index, String::from(item)))
+        );
+        assert!(text_items(&String::new()).is_empty());
+        assert!(enumerate_text(&String::new()).is_empty());
+    }
 }
