@@ -221,7 +221,7 @@ pub(crate) fn declare_call_parameter_type(
     file: &str,
 ) -> Result<PlanType, String> {
     let body = frame.signature;
-    let ty = declared_parameter_representation(program, body, parameter, unions, intrinsics, file)?;
+    let ty = declared_parameter_representation(program, body, parameter, true, unions, intrinsics, file)?;
     stored_parameter_type_for_frame(body, parameter, ty, frame.is_generator(&program.recorded)?)
 }
 
@@ -236,17 +236,20 @@ pub(crate) fn declare_instantiated_parameter_type(
     intrinsics: &[EnumDeclaration],
     file: &str,
 ) -> Result<(PlanType, CallableParam), String> {
+    // An instance whose checked argument is a function pointer keeps the parameter at pointer storage.
+    let pointer = crate::type_parameters::pointer_instance_parameter(body, parameter, arguments);
     let parameter = crate::type_parameters::instantiate_declaration_parameter(body, parameter, arguments)?;
-    let ty = declared_parameter_representation(program, body, &parameter, unions, intrinsics, file)?;
+    let ty = declared_parameter_representation(program, body, &parameter, !pointer, unions, intrinsics, file)?;
     let stored = stored_parameter_at_result(body, &parameter, ty, result, program.recorded.is_generator(body)?)?;
     Ok((stored, parameter))
 }
 
-/// Resolve the parameter's checked type and the representation retained for its original local.
+/// Resolve the parameter's checked type and, when `retained`, the representation retained for its original local.
 fn declared_parameter_representation(
     program: &ProgramContext,
     body: &Body,
     parameter: &CallableParam,
+    retained: bool,
     unions: &[IncanType],
     intrinsics: &[EnumDeclaration],
     file: &str,
@@ -260,7 +263,11 @@ fn declared_parameter_representation(
         intrinsics,
         file,
     )?;
-    let ty = parameter_representation(body, parameter.local.index(), declared)?;
+    let ty = if retained {
+        parameter_representation(body, parameter.local.index(), declared)?
+    } else {
+        declared
+    };
     if parameter.input_access == IncanInputAccess::Inferred && parameter.mutable && lacks_exclusive_parameter(&ty) {
         return Err("unsupported Body IR mutable tuple or iterator parameter".into());
     }

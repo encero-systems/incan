@@ -633,6 +633,12 @@ fn retain_pointer_callable_storage(original: &Body, result: &mut Body, arguments
     Ok(())
 }
 
+/// Whether an instance keeps this declared parameter at pointer storage, as `retain_pointer_callable_storage` does.
+pub(crate) fn pointer_instance_parameter(body: &Body, parameter: &CallableParam, arguments: &[IncanType]) -> bool {
+    arguments.len() == body.type_parameters.len()
+        && pointer_instantiation(&parameter.ty, &body.type_parameters, arguments)
+}
+
 /// Recognize a generic value's checked pointer argument; an authored callable keeps its environment capability.
 fn pointer_instantiation(ty: &IncanType, names: &[String], arguments: &[IncanType]) -> bool {
     if let IncanType::TypeVar(name) = ty {

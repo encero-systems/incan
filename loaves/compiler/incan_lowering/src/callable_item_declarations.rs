@@ -244,6 +244,10 @@ impl StoredItemUses {
         {
             self.bound_arguments.insert((start, input.parameter), expected.clone());
         }
+        // A pointer instance receives the named item itself, which its local stores as that item.
+        if matches!(expected, PlanType::FunctionPointer(_)) {
+            self.retain_observed_item(input);
+        }
     }
 
     /// Tell a call site whether its exact local item already has a stateless environment at this use.

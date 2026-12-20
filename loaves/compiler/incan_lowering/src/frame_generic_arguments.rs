@@ -119,11 +119,38 @@ pub(crate) fn declare_source_application(
     } else {
         None
     };
+    // The instance's operands use the same storage arguments as its emitted instantiation.
+    let instance = matches!(
+        call.target.kind,
+        SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
+    ) && callee.type_parameters.len() == bound.len()
+        && crate::nominal_frames::closed_arguments(&bound);
+    let owned_callable_slots = if instance {
+        crate::generic_callables::declared_owned_callable_slots(
+            frame,
+            callee,
+            &bound,
+            call.ordinary_operands(),
+            intrinsics,
+            None,
+        )?
+    } else {
+        Vec::new()
+    };
+    let storage = if owned_callable_slots.is_empty() {
+        std::borrow::Cow::Borrowed(&bound)
+    } else {
+        std::borrow::Cow::Owned(crate::type_parameters::callable_storage_arguments(
+            callee,
+            &bound,
+            &owned_callable_slots,
+        )?)
+    };
     let result = declare_bound_operands(
         frame,
         callee,
         call.ordinary_operands(),
-        &bound,
+        &storage,
         intrinsics,
         span,
         externals,
@@ -136,22 +163,9 @@ pub(crate) fn declare_source_application(
             }
         },
     )?;
-    if !matches!(
-        call.target.kind,
-        SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
-    ) || callee.type_parameters.len() != bound.len()
-        || !crate::nominal_frames::closed_arguments(&bound)
-    {
+    if !instance {
         return Ok(());
     }
-    let owned_callable_slots = crate::generic_callables::declared_owned_callable_slots(
-        frame,
-        callee,
-        &bound,
-        call.ordinary_operands(),
-        intrinsics,
-        None,
-    )?;
     let callable_defaults = crate::generic_callable_defaults::declared_defaults(frame, call, callee, facts, forwarded)?;
     let invocation_issued = positioned.is_some();
     if let Some(selected) = positioned {
