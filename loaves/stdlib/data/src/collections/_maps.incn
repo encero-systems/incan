@@ -1,11 +1,14 @@
 """
-Entry-list maps for `std.collections`: counting, default-value, insertion-ordered and key-ordered maps.
+Maps for `std.collections`: counting, default-value, insertion-ordered and key-ordered maps.
 
-The maps share one `_MapEntry` storage shape and its generic entry helpers, so they live in one module.
+The counting, default-value and insertion-ordered maps share one `_MapEntry` storage shape and its generic entry
+helpers, so they live in one module. The key-ordered map keeps aligned key and value lists, so it searches its keys
+with the same binary search as `SortedSet`.
 """
 
 from rust::incan_std_primitives::errors import raise_key_error, raise_value_error
 from rust::incan_std_primitives::collections import list_get
+from loaf.collections._values import _holds_at, _insert_at, _lower_bound, _stable_order
 
 
 @derive(Clone)
@@ -661,10 +664,13 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
     Key-sorted mapping.
 
     Keys must implement `Ord`. Iteration, `keys()`, `values()`, and `items()` use sorted-key order rather than insertion
-    order.
+    order. Lookups find a key by binary search in O(log n) comparisons. Writes and removals make the same O(log n)
+    comparisons and then shift the entries after the key by one place.
     """
 
-    pub entries: list[_MapEntry[K, V]] = []
+    # The key and value at the same index form one entry, and the keys ascend.
+    sorted_keys: list[K] = []
+    sorted_values: list[V] = []
 
     @staticmethod
     def __incan_new() -> Self:
@@ -674,22 +680,36 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             A sorted dict with no keys.
         """
-        return SortedDict(entries=[])
+        return SortedDict(sorted_keys=[], sorted_values=[])
 
     @staticmethod
     pub def from_items(items: list[Tuple[K, V]]) -> Self:
         """
-        Create a sorted dict from pairs.
+        Create a sorted dict from pairs in O(n log n) comparisons.
+
+        1. Order the pairs by key with one stable sort.
+        2. Keep the last pair of each run of equal keys, as repeated `set()` calls would.
 
         Args:
             items: `(key, value)` pairs to insert.
 
         Returns:
-            A sorted dict containing the pairs in sorted-key order.
+            A sorted dict containing the pairs in sorted-key order. A later pair replaces an earlier pair with an equal
+            key.
         """
-        mut out = SortedDict(entries=[])
-        for key, value in items:
-            out.set(key, value)
+        # 1. The sort is stable, so the pairs of each run of equal keys stay in input order.
+        keys = [key for key, _ in items]
+        mut out = SortedDict[K, V]()
+        for position in _stable_order(keys):
+            key, value = items[position]
+            # 2. Sorted order puts equal keys next to each other, so only the last kept key can equal this one.
+            last = len(out.sorted_keys) - 1
+            if _holds_at(out.sorted_keys, last, key):
+                out.sorted_keys[last] = key
+                out.sorted_values[last] = value
+            else:
+                out.sorted_keys.append(key)
+                out.sorted_values.append(value)
         return out
 
     def __len__(self) -> int:
@@ -699,7 +719,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             The number of stored keys.
         """
-        return len(self.entries)
+        return len(self.sorted_keys)
 
     def __iter__(self) -> list[K]:
         """
@@ -735,7 +755,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return raise_key_error("SortedDict key is not present")
-        return self.entries[index].value
+        return self.sorted_values[index]
 
     def __setitem__(mut self, key: K, value: V) -> None:
         """
@@ -755,12 +775,13 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
             key: Key to write.
             value: Value to store.
         """
-        index = self.index_of(key)
-        if index >= 0:
-            self.entries[index] = _MapEntry(key=key, value=value)
+        index = _lower_bound(self.sorted_keys, key)
+        if _holds_at(self.sorted_keys, index, key):
+            self.sorted_keys[index] = key
+            self.sorted_values[index] = value
             return
-        self.entries.append(_MapEntry(key=key, value=value))
-        self.bubble_entry_left(len(self.entries) - 1)
+        _insert_at(self.sorted_keys, index, key)
+        _insert_at(self.sorted_values, index, value)
 
     pub def get(self, key: K) -> Option[V]:
         """
@@ -775,7 +796,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return None
-        return Some(self.entries[index].value)
+        return Some(self.sorted_values[index])
 
     pub def remove(mut self, key: K) -> V:
         """
@@ -790,8 +811,9 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return raise_key_error("SortedDict key is not present")
-        value = self.entries[index].value.clone()
-        self.entries.remove(index)
+        value = self.sorted_values[index].clone()
+        self.sorted_keys.remove(index)
+        self.sorted_values.remove(index)
         return value
 
     pub def keys(self) -> list[K]:
@@ -801,7 +823,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             Keys in sorted order.
         """
-        return _entry_keys(self.entries)
+        return self.sorted_keys
 
     pub def values(self) -> list[V]:
         """
@@ -810,7 +832,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             Values in sorted-key order.
         """
-        return _entry_values(self.entries)
+        return self.sorted_values
 
     pub def items(self) -> list[Tuple[K, V]]:
         """
@@ -819,11 +841,11 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             `(key, value)` pairs in sorted-key order.
         """
-        return _entry_items(self.entries)
+        return [(self.sorted_keys[index], self.sorted_values[index]) for index in range(len(self.sorted_keys))]
 
     pub def range_keys(self, start: K, end: K) -> list[K]:
         """
-        Return keys in a half-open range.
+        Return keys in a half-open range in O(log n + k) time for k keys.
 
         Args:
             start: Inclusive lower bound.
@@ -832,11 +854,13 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             Keys where `start <= key < end`, in sorted order.
         """
-        return _entry_range_keys(self.entries, start, end)
+        first = _lower_bound(self.sorted_keys, start)
+        stop = _lower_bound(self.sorted_keys, end, first)
+        return self.sorted_keys[first:stop]
 
     pub def range_items(self, start: K, end: K) -> list[Tuple[K, V]]:
         """
-        Return items in a half-open key range.
+        Return items in a half-open key range in O(log n + k) time for k items.
 
         Args:
             start: Inclusive lower bound.
@@ -845,21 +869,16 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             `(key, value)` pairs where `start <= key < end`, in sorted-key order.
         """
-        return _entry_range_items(self.entries, start, end)
+        first = _lower_bound(self.sorted_keys, start)
+        stop = _lower_bound(self.sorted_keys, end, first)
+        return [(self.sorted_keys[index], self.sorted_values[index]) for index in range(first, stop)]
 
     pub def index_of(self, key: K) -> int:
-        """Return the sorted position of `key`, found by a linear scan, or -1 when it is absent."""
-        for index in range(len(self.entries)):
-            if self.entries[index].key == key:
-                return index
+        """Return the sorted position of `key`, found by binary search, or -1 when it is absent."""
+        index = _lower_bound(self.sorted_keys, key)
+        if _holds_at(self.sorted_keys, index, key):
+            return index
         return -1
-
-    pub def bubble_entry_left(mut self, start: int) -> None:
-        """Move the entry at `start` left past every entry with a greater key, restoring order after an append."""
-        mut index = start.clone()
-        while index > 0 and self.entries[index].key < self.entries[index - 1].key:
-            self.entries.swap(index, index - 1)
-            index -= 1
 
 
 def _counter_elements[T with (Clone, Eq)](entries: list[_MapEntry[T, int]]) -> list[T]:
@@ -920,26 +939,4 @@ def _entry_items[K with Clone, V with Clone](entries: Borrowed[list[_MapEntry[K,
     for index in range(len(entries)):
         entry: Borrowed[_MapEntry[K, V]] = list_get(entries, index)
         out.append((entry.key, entry.value))
-    return out
-
-
-def _entry_range_keys[K with (Clone, Ord), V with Clone](entries: list[_MapEntry[K, V]], start: K, end: K) -> list[K]:
-    """Return the keys with `start <= key < end`, in entry order."""
-    mut out: list[K] = []
-    for entry in entries:
-        if entry.key >= start and entry.key < end:
-            out.append(entry.key)
-    return out
-
-
-def _entry_range_items[K with (Clone, Ord), V with Clone](
-    entries: list[_MapEntry[K, V]],
-    start: K,
-    end: K,
-) -> list[Tuple[K, V]]:
-    """Return the `(key, value)` pairs with `start <= key < end`, in entry order."""
-    mut out: list[Tuple[K, V]] = []
-    for entry in entries:
-        if entry.key >= start and entry.key < end:
-            out.append((entry.key, entry.value))
     return out

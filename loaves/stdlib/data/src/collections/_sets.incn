@@ -1,6 +1,6 @@
 """Insertion-ordered and sorted sets for `std.collections`."""
 
-from loaf.collections._values import _value_index, _value_range
+from loaf.collections._values import _holds_at, _insert_at, _lower_bound, _stable_order, _value_index
 
 
 @derive(Clone)
@@ -122,10 +122,13 @@ pub model SortedSet[T with (Clone, Ord)]:
     """
     Value-sorted set.
 
-    Values must implement `Ord`. Iteration and `to_list()` return values in sorted order.
+    Values must implement `Ord`. Iteration and `to_list()` return values in sorted order. Membership finds a value by
+    binary search in O(log n) comparisons. Adding and removing make the same O(log n) comparisons and then shift the
+    values after the position by one place.
     """
 
-    pub items: list[T] = []
+    # Values ascend, and no two are equal.
+    items: list[T] = []
 
     @staticmethod
     def __incan_new() -> Self:
@@ -140,7 +143,10 @@ pub model SortedSet[T with (Clone, Ord)]:
     @staticmethod
     pub def from_iter(items: list[T]) -> Self:
         """
-        Create a sorted set from a list.
+        Create a sorted set from a list in O(n log n) comparisons.
+
+        1. Order the values with one stable sort.
+        2. Keep the first value of each run of equal values, as repeated `add()` calls would.
 
         Args:
             items: Values to insert.
@@ -148,9 +154,13 @@ pub model SortedSet[T with (Clone, Ord)]:
         Returns:
             A sorted set containing unique values in sorted order.
         """
-        mut out = SortedSet(items=[])
-        for item in items:
-            out.add(item)
+        # 1. The sort is stable, so each run of equal values stays in input order.
+        mut out = SortedSet[T]()
+        for position in _stable_order(items):
+            value = items[position]
+            # 2. Sorted order puts equal values next to each other, so only the last kept value can equal this one.
+            if not _holds_at(out.items, len(out.items) - 1, value):
+                out.items.append(value)
         return out
 
     def __len__(self) -> int:
@@ -190,10 +200,9 @@ pub model SortedSet[T with (Clone, Ord)]:
         Args:
             value: Value to add while preserving sorted order.
         """
-        if self.contains(value):
-            return
-        self.items.append(value)
-        self.bubble_value_left(len(self.items) - 1)
+        index = _lower_bound(self.items, value)
+        if not _holds_at(self.items, index, value):
+            _insert_at(self.items, index, value)
 
     pub def remove(mut self, value: T) -> None:
         """
@@ -220,7 +229,7 @@ pub model SortedSet[T with (Clone, Ord)]:
 
     pub def range(self, start: T, end: T) -> list[T]:
         """
-        Return values in a half-open range.
+        Return values in a half-open range in O(log n + k) time for k values.
 
         Args:
             start: Inclusive lower bound.
@@ -229,7 +238,9 @@ pub model SortedSet[T with (Clone, Ord)]:
         Returns:
             Values where `start <= value < end`, in sorted order.
         """
-        return _value_range(self.items, start, end)
+        first = _lower_bound(self.items, start)
+        stop = _lower_bound(self.items, end, first)
+        return self.items[first:stop]
 
     pub def to_list(self) -> list[T]:
         """
@@ -241,12 +252,8 @@ pub model SortedSet[T with (Clone, Ord)]:
         return self.items
 
     pub def index_of(self, value: T) -> int:
-        """Return the sorted position of `value`, found by a linear scan, or -1 when it is absent."""
-        return _value_index(self.items, value)
-
-    pub def bubble_value_left(mut self, start: int) -> None:
-        """Move the value at `start` left past every greater value, restoring sorted order after an append."""
-        mut index = start.clone()
-        while index > 0 and self.items[index] < self.items[index - 1]:
-            self.items.swap(index, index - 1)
-            index -= 1
+        """Return the sorted position of `value`, found by binary search, or -1 when it is absent."""
+        index = _lower_bound(self.items, value)
+        if _holds_at(self.items, index, value):
+            return index
+        return -1

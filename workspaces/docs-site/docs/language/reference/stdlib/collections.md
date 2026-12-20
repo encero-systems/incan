@@ -212,23 +212,25 @@ Common decoding error kinds:
 
 ## Sorted Collections
 
-`SortedDict[K, V]` and `SortedSet[T]` preserve sorted order for iteration and range-oriented work. Keys or values must support the ordinary ordering protocol.
+`SortedDict[K, V]` and `SortedSet[T]` preserve sorted order for iteration and range-oriented work. Keys or values must support the ordinary ordering protocol. `n` is the number of keys or values stored, and `k` the number a range returns.
 
 | API | Returns | Description |
 | --- | --- | --- |
 | `SortedDict[K, V]()` | `SortedDict[K, V]` | Construct an empty sorted map. |
-| `sorted_dict.set(key, value)` | `None` | Insert or replace a key. |
-| `sorted_dict.get(key)` | `Option[V]` | Lookup by key. |
-| `sorted_dict.remove(key)` | `V` | Remove one key. Missing keys fail through builtin list indexing behavior. |
-| `sorted_dict.keys()` | `list[K]` | Keys in sorted order. |
-| `sorted_dict.values()` | `list[V]` | Values in sorted-key order. |
-| `sorted_dict.items()` | `list[tuple[K, V]]` | Items in sorted-key order. |
+| `sorted_dict.set(key, value)` | `None` | Insert or replace a key with O(log n) comparisons. An insert moves the later entries, O(n) time. |
+| `sorted_dict.get(key)` | `Option[V]` | Lookup by key with O(log n) comparisons. |
+| `sorted_dict.remove(key)` | `V` | Remove one key with O(log n) comparisons and O(n) moves. Missing keys fail through builtin list indexing behavior. |
+| `sorted_dict.keys()` | `list[K]` | Keys in sorted order, copied in O(n) time. |
+| `sorted_dict.values()` | `list[V]` | Values in sorted-key order, copied in O(n) time. |
+| `sorted_dict.items()` | `list[tuple[K, V]]` | Items in sorted-key order, copied in O(n) time. |
 | `SortedSet[T]()` | `SortedSet[T]` | Construct an empty sorted set. |
-| `sorted_set.add(value)` | `None` | Add a value if it is absent. |
-| `sorted_set.remove(value)` | `None` | Remove a value when present. |
-| `sorted_set.contains(value)` | `bool` | Membership check. |
-| `sorted_set.range(start, end)` | `list[T]` | Values where `start <= value < end`. |
-| `sorted_set.to_list()` | `list[T]` | Values in sorted order. |
+| `sorted_set.add(value)` | `None` | Add a value if it is absent, with O(log n) comparisons. An insert moves the later values, O(n) time. |
+| `sorted_set.remove(value)` | `None` | Remove a value when present, with O(log n) comparisons and O(n) moves. |
+| `sorted_set.contains(value)` | `bool` | Membership check with O(log n) comparisons. |
+| `sorted_set.range(start, end)` | `list[T]` | Values where `start <= value < end`, in O(log n + k) time. |
+| `sorted_set.to_list()` | `list[T]` | Values in sorted order, copied in O(n) time. |
+
+Both types find positions by binary search, so membership, `index_of()` and `sorted_dict[key]` also take O(log n) comparisons, and `sorted_dict.range_keys(start, end)` and `range_items(start, end)` take O(log n + k) time. `SortedDict.from_items(items)` and `SortedSet.from_iter(items)` sort their input once, with O(n log n) comparisons; for equal keys a `SortedDict` keeps the last value given and a `SortedSet` keeps the first value given.
 
 ## ChainMap
 

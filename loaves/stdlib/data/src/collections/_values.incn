@@ -9,14 +9,84 @@ pub def _value_index[T with (Clone, Eq)](items: list[T], value: T) -> int:
     return -1
 
 
-pub def _value_range[T with (Clone, Ord)](items: list[T], start: T, end: T) -> list[T]:
-    """Return copies of the items with `start <= item < end`, in list order."""
-    mut out: list[T] = []
-    for item in items:
-        value: T = item.clone()
-        if value >= start and value < end:
-            out.append(value)
-    return out
+pub def _lower_bound[T with (Clone, Ord)](values: list[T], target: T, low: int = 0) -> int:
+    """
+    Return the first position at or after `low` whose value is not less than `target`.
+
+    `values` must ascend. Each comparison halves the positions still in question, so the search makes O(log n)
+    comparisons. A result equal to `len(values)` means every value from `low` on is less than `target`.
+    """
+    mut first = low.clone()
+    mut last = len(values)
+    while first < last:
+        middle = (first + last) // 2
+        if values[middle] < target:
+            first = middle + 1
+        else:
+            last = middle
+    return first
+
+
+pub def _holds_at[T with (Clone, Ord)](values: list[T], index: int, target: T) -> bool:
+    """Return whether `index` is a position of `values`, counted from the front, whose value equals `target`."""
+    if index < 0 or index >= len(values):
+        return false
+    return values[index] == target
+
+
+pub def _insert_at[T with Clone](mut values: list[T], index: int, value: T) -> None:
+    """Insert `value` before position `index`, moving each later value one place toward the back."""
+    values.append(value)
+    mut position = len(values) - 1
+    while position > index:
+        values.swap(position, position - 1)
+        position -= 1
+
+
+pub def _stable_order[T with (Clone, Ord)](values: list[T]) -> list[int]:
+    """
+    Return the positions of `values` in ascending value order, with equal values in their original order.
+
+    This is a bottom-up merge sort over positions: each pass merges neighboring sorted runs of `width` positions, and
+    `width` doubles until one run covers the list. It makes O(n log n) comparisons and moves no values.
+    """
+    count = len(values)
+    mut order = [position for position in range(count)]
+    mut width = 1
+    while width < count:
+        mut merged: list[int] = []
+        mut start = 0
+        while start < count:
+            middle = min([start + width, count])
+            end = min([start + 2 * width, count])
+            _merge_runs(values, order, start, middle, end, merged)
+            start = end
+        order = merged
+        width *= 2
+    return order
+
+
+def _merge_runs[T with (Clone, Ord)](
+    values: list[T],
+    order: list[int],
+    start: int,
+    middle: int,
+    end: int,
+    mut merged: list[int],
+) -> None:
+    """Append the sorted runs `order[start:middle]` and `order[middle:end]` to `merged` as one sorted run."""
+    mut left = start.clone()
+    mut right = middle.clone()
+    while left < middle and right < end:
+        # Taking from the right run only when its value is smaller keeps equal values in their original order.
+        if values[order[right]] < values[order[left]]:
+            merged.append(order[right])
+            right += 1
+        else:
+            merged.append(order[left])
+            left += 1
+    merged.extend(order[left:middle])
+    merged.extend(order[right:end])
 
 
 pub def _clone_referent[T with Clone](value: Borrowed[T]) -> T:
