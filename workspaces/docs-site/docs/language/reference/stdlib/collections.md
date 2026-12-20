@@ -202,7 +202,7 @@ Keys need only equality, so `default_dict[key]`, `get()`, `set()` and `key in de
 | `OrderedDict[K, V]()` | `OrderedDict[K, V]` | Construct an empty ordered map. |
 | `ordered_dict.set(key, value)` | `None` | Insert or replace a key without duplicating its position. |
 | `ordered_dict.get(key)` | `Option[V]` | Lookup by key. |
-| `ordered_dict.remove(key)` | `V` | Remove one key. Missing keys fail through builtin list indexing behavior. |
+| `ordered_dict.remove(key)` | `V` | Remove one key. Raises `KeyError` when the key is absent. |
 | `ordered_dict.keys()` | `list[K]` | Keys in insertion order. |
 | `ordered_dict.values()` | `list[V]` | Values in key insertion order. |
 | `ordered_dict.items()` | `list[tuple[K, V]]` | Items in key insertion order. |
