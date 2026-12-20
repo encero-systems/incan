@@ -232,6 +232,29 @@ fn adapter_owner(
     slot: &CanonicalSymbolId,
     receiver: &PlanType,
 ) -> Result<Option<usize>, String> {
+    primitive_adapter_owner(module, slot, receiver, |source| {
+        native_source_type(
+            builder.constructors(),
+            builder.nominals(),
+            builder.enums(),
+            &builder.unions,
+            source,
+            &builder.intrinsics,
+            "",
+        )
+    })
+}
+
+/// The one source adapter whose admitted receiver carrier is `receiver` and whose adoption fills `slot`.
+///
+/// Lowering wraps the primitive receiver in this adapter before ordinary method dispatch, and declaration preparation
+/// selects the adapter's method through the same owner, so both reach the same implementation.
+pub(crate) fn primitive_adapter_owner(
+    module: &BodyIrModule,
+    slot: &CanonicalSymbolId,
+    receiver: &PlanType,
+    close: impl Fn(&IncanType) -> Result<PlanType, String>,
+) -> Result<Option<usize>, String> {
     let mut selected: Option<usize> = None;
     for (owner, declaration) in module.nominal_declarations.iter().enumerate() {
         for adoption in &declaration.trait_adoptions {
@@ -242,19 +265,7 @@ fn adapter_owner(
                 return Err("invalid Body IR primitive source adapter".into());
             }
             let matches_slot = adoption.methods.as_ref().is_some_and(|methods| methods.contains(slot));
-            if !matches_slot {
-                continue;
-            }
-            let expected = native_source_type(
-                builder.constructors(),
-                builder.nominals(),
-                builder.enums(),
-                &builder.unions,
-                &adapter.receiver_type,
-                &builder.intrinsics,
-                "",
-            )?;
-            if expected != *receiver {
+            if !matches_slot || close(&adapter.receiver_type)? != *receiver {
                 continue;
             }
             if selected.is_some_and(|previous| previous != owner) {

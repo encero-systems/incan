@@ -331,7 +331,7 @@ impl FrameSelection<'_> {
             );
         }
         let Some(owner) = crate::method_calls::nominal_owner(self.module, &observed) else {
-            return Ok(());
+            return self.declare_adapted_method(call, &observed, intrinsics, dependencies);
         };
         let selected = crate::frame_method_arguments::selected_implementation(self, call, &owner)?;
         if matches!(selected.identity.origin, SymbolOrigin::Package { .. })
@@ -432,6 +432,52 @@ impl FrameSelection<'_> {
             if !method.arguments.is_empty() || crate::traits::is_lazy_method_body(self.module, frame) {
                 dependencies.required_callables.push(method);
             }
+        }
+        Ok(())
+    }
+}
+
+impl FrameSelection<'_> {
+    /// Require the implementation a primitive receiver reaches through its source adapter.
+    ///
+    /// Lowering wraps the receiver in the adapter model and dispatches the method on it (`normalized_primitive_call`).
+    /// A trait default the adapter inherits is then a lazily instantiated body, which this frame requires.
+    fn declare_adapted_method(
+        &self,
+        call: &NativeCallFacts,
+        observed: &PlanType,
+        intrinsics: &[EnumDeclaration],
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        if !crate::callable_calls::has_adapter_slot(self.module, &call.target) {
+            return Ok(());
+        }
+        let close = |source: &incan_semantics_core::IncanType| {
+            crate::layout_types::native_source_type(
+                &self.program.constructors,
+                &self.module.nominal_declarations,
+                &self.module.enum_declarations,
+                self.unions,
+                source,
+                intrinsics,
+                self.file,
+            )
+        };
+        let Some(adapter) =
+            crate::primitive_traits::primitive_adapter_owner(self.module, &call.target, observed, &close)?
+        else {
+            return Ok(());
+        };
+        let name = self.module.nominal_declarations[adapter].name.clone();
+        let owner = close(&incan_semantics_core::IncanType::Named(name))?;
+        let selected = crate::frame_method_arguments::selected_implementation(self, call, &owner)?;
+        let Some((method, _)) =
+            crate::frame_method_arguments::selected_method_request(self, call, &owner, &selected, intrinsics, None)?
+        else {
+            return Ok(());
+        };
+        if crate::traits::is_lazy_method_body(self.module, &self.module.bodies[method.position]) {
+            dependencies.required_callables.push(method);
         }
         Ok(())
     }
