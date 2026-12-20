@@ -3,6 +3,8 @@
 //! storage. List spreads capture their source contents before subsequent entries can mutate them; ordinary collection
 //! handles retain their borrowing rules.
 
+use incan_lang::lang::surface::scoped_dsl;
+
 use super::args::fixed_elements;
 use super::primitives::{RANGE_UNIT_STEP, result_error_type, result_type_parts};
 use super::refusals::surface_expr_label;
@@ -662,13 +664,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             (SurfaceFeatureKey::SoftKeyword(KeywordId::Await), ast::SurfaceExprPayload::PrefixUnary(awaited)) => {
                 self.lower_await(awaited, span, scope, out)
             }
-            (
-                SurfaceFeatureKey::ScopedDslSurface {
-                    dependency_key,
-                    descriptor_key,
-                },
-                ast::SurfaceExprPayload::RaceFor(race),
-            ) if dependency_key == "std.async" && descriptor_key == "race_for" => {
+            (key, ast::SurfaceExprPayload::RaceFor(race)) if key.is_scoped_dsl(scoped_dsl::STD_ASYNC_RACE_FOR) => {
                 self.lower_race_for(race, span, scope, out)
             }
             (_, payload) => self.unsupported_operand(surface_expr_label(payload), scope, hir_span(span), out),

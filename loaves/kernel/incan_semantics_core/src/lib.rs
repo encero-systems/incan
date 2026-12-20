@@ -24,6 +24,7 @@
 
 use incan_lang::lang::decorators::DecoratorId;
 use incan_lang::lang::keywords::KeywordId;
+use incan_lang::lang::surface::scoped_dsl::ScopedDslSurfaceId;
 
 /// Canonical numeric identities shared by the checker and native lowering.
 pub use incan_lang::lang::types::numerics::NumericTypeId;
@@ -84,6 +85,27 @@ pub enum SurfaceFeatureKey {
         dependency_key: String,
         descriptor_key: String,
     },
+}
+
+impl SurfaceFeatureKey {
+    /// The key of a scoped DSL surface the language's surface registry names.
+    pub fn scoped_dsl(surface: ScopedDslSurfaceId) -> Self {
+        Self::ScopedDslSurface {
+            dependency_key: surface.dependency_key.to_owned(),
+            descriptor_key: surface.descriptor_key.to_owned(),
+        }
+    }
+
+    /// Whether this key names the registry's scoped DSL surface `surface`.
+    pub fn is_scoped_dsl(&self, surface: ScopedDslSurfaceId) -> bool {
+        matches!(
+            self,
+            Self::ScopedDslSurface {
+                dependency_key,
+                descriptor_key,
+            } if dependency_key == surface.dependency_key && descriptor_key == surface.descriptor_key
+        )
+    }
 }
 
 /// Canonical decorator-feature identities used by semantics packs.
