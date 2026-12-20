@@ -14,6 +14,7 @@ from editor_view_owners import retire_unowned_editors
 from engine_proof_lifetime import settle_legacy_proofs
 from files import make_directory, read
 from graph_bindings import retire_graph_bindings, write_graph_bindings
+from native_source_admissions import retire_unreached_admissions
 from observation import trace
 from sealed_set import payload_record_prefixes, payload_references as sealed_payload_references
 from pub::incan_platform.error_text import io_result
@@ -136,10 +137,14 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
 def remove_expired_records(
     mut order: PublicationOrder, current: Snapshot, expired: dict[str, bool], stale: list[str],
 ) -> Result[None, str]:
-    """Tombstone records and their name bindings in the publication that selected the expiry candidates."""
+    """
+    Tombstone records and their name bindings, and the native source admissions no project selection reaches, in the
+    publication that selected the expiry candidates.
+    """
     mut transaction = begin(current)
     settle_legacy_proofs(current, transaction)?
-    if len(expired) == 0 and len(stale) == 0 and len(transaction.writes) == 0:
+    admissions = retire_unreached_admissions(current)?
+    if len(expired) == 0 and len(stale) == 0 and len(transaction.writes) == 0 and admissions is None:
         order.release()
         return Ok(None)
     for key in stale:
@@ -148,7 +153,10 @@ def remove_expired_records(
         transaction = delete(transaction, record_key(identity))
     if len(expired) > 0:
         remove_expired_names(current, transaction, expired)?
-    published = order.commit([transaction]).map_err(store_failure)?
+    mut transactions = [transaction]
+    if let Some(retiring) = admissions:
+        transactions.append(retiring)
+    published = order.commit(transactions).map_err(store_failure)?
     if let Some(notice) = published.maintenance_notice():
         trace(notice)
     return Ok(None)

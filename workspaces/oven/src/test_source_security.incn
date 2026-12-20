@@ -8,7 +8,14 @@ from scratch import scratch_directory, wait_past_tick
 from observation import PassReads, load_ledger
 from source_security import NativeSourceScanner, validate_native_project
 from trace_adapter import count_work, finish_counting
-from pub::incan_platform.error_text import io_result
+from bakery_roots import collect
+from native_source_admissions import NATIVE_SOURCE_VIEW
+from store_path_conversion import snapshot
+from pub::incan_platform.store import keys
+from pub::incan_platform.error_text import io_result, store_result
+
+const COLLECTION_ROOT: str = "OVEN_NATIVE_COLLECTION_ROOT"
+const COLLECTION_STEP: str = "OVEN_NATIVE_COLLECTION_STEP"
 
 
 pub def test_native_source_security_refuses_controls_before_rust_or_c_compilation() -> Result[None, str]:
@@ -153,3 +160,81 @@ def validate_twice(project: Path, source: Path) -> Result[None, str]:
     assert not caller.caller_probe(project, source)?, "the clean fixture has no caller marker"
     validate_native_project(project.0, readings)?
     return validate_native_project(project.0)
+
+
+pub def test_collection_releases_the_native_admissions_no_project_selection_reaches() -> Result[None, str]:
+    """
+    Collection keeps a project's current native admission and releases what no selection reaches: an edited source's
+    earlier admission, and a removed project's selection and admission.
+
+    1. Walk two projects into a private Bakery, then edit the first project's source and walk it again.
+    2. Remove the second project and collect.
+    3. Only the first project's selection and current admission remain, and they still spare its source a read.
+    """
+    child_root = get_or(COLLECTION_ROOT, "")
+    if child_root != "":
+        return walk_projects(Path(child_root), get_or(COLLECTION_STEP, ""))
+    # 1. Each walk runs in a process whose `INCAN_BAKERY` selects the private Bakery.
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    io_result(store.mkdir(true, true))?
+    kept = native_project(root.joinpath("kept"), b"pub fn kept() {}\n")?
+    removed = native_project(root.joinpath("removed"), b"pub fn removed() {}\n")?
+    walk_in_child(root, store, "both")?
+    source = kept.joinpath("src/lib.rs")
+    io_result(source.write_bytes(b"pub fn kept_again() {}\n"))?
+    wait_past_tick(source)?
+    walk_in_child(root, store, "kept")?
+    assert admission_rows(store)? == 5, "two selections and three admissions were not all retained"
+    # 2. The removed project's selection no longer has an owner.
+    io_result(removed.remove_tree())?
+    _ = collect(store, 0)?
+    # 3. One selection and the admission it names.
+    remaining = admission_rows(store)?
+    assert remaining == 2, f"collection left {remaining} native admission rows"
+    return walk_in_child(root, store, "unchanged")
+
+
+def native_project(project: Path, text: bytes) -> Result[Path, str]:
+    """A project with one settled Rust source."""
+    io_result(project.joinpath("src").mkdir(true, true))?
+    source = project.joinpath("src/lib.rs")
+    io_result(source.write_bytes(text))?
+    wait_past_tick(source)?
+    return Ok(project)
+
+
+def walk_in_child(root: Path, store: Path, step: str) -> Result[None, str]:
+    """Run one step of the walks in a fresh process of this test that selects the private Bakery."""
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    child = Command.new(executable)
+        .args(["--exact", "test_collection_releases_the_native_admissions_no_project_selection_reaches", "--nocapture"])
+        .env(COLLECTION_ROOT, root.0)
+        .env(COLLECTION_STEP, step)
+        .env("INCAN_BAKERY", store.0)
+        .output().map_err((error) => str(error))?
+    if not child.status.success():
+        return Err(f"{step} walk: {child.stdout.decode("utf-8", "replace")}{child.stderr.decode("utf-8", "replace")}")
+    return Ok(None)
+
+
+def walk_projects(root: Path, step: str) -> Result[None, str]:
+    """Walk the projects one step names; the unchanged walk admits the kept source from the Bakery alone."""
+    kept = root.joinpath("kept")
+    if step == "both":
+        validate_native_project(kept.0)?
+        return validate_native_project(root.joinpath("removed").0)
+    if step == "kept":
+        return validate_native_project(kept.0)
+    count_work(kept.joinpath("src/lib.rs").0)
+    walked = validate_native_project(kept.0)
+    counts = finish_counting()
+    walked?
+    assert counts.reads == 0, f"the kept admission did not spare its source: {counts.reads} reads"
+    return Ok(None)
+
+
+def admission_rows(store: Path) -> Result[int, str]:
+    """Count the rows of the Bakery's native admission view."""
+    return Ok(len(store_result(keys(store_result(snapshot(store, NATIVE_SOURCE_VIEW))?))?))

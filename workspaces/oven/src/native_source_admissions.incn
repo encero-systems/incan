@@ -1,11 +1,14 @@
-"""Keep settled native scan results in the checked Bakery and only a bounded decoded working set in memory."""
+"""
+Keep settled native scan results in the checked Bakery, where each project's latest walk selects the ones it reaches;
+a walk reads each source's admission from its one Bakery snapshot, and collection releases what no selection reaches.
+"""
 
-from rust::std::mem import take
 from std.fs import Path
 from std.primitives.crumb.values import Value
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import (
-    Snapshot, SnapshotAdmission, begin, commit, get, stage_delete, stage_put, view_snapshot,
+    Snapshot, SnapshotAdmission, Transaction, begin, commit, get, keys_with_prefix, stage_delete, stage_put,
+    view_snapshot,
 )
 from pub::incan_platform.store.record_rows import StoreRow
 from pub::incan_platform.native_source_evidence import fingerprint
@@ -17,7 +20,6 @@ const RULES: str = "incan.native-source-scan/2"
 pub const NATIVE_SOURCE_VIEW: str = "native-source-admissions"
 const ADMISSION_PREFIX: str = "native-source-admission/"
 const SELECTION_PREFIX: str = "native-source-selection/"
-const CACHE_BYTES: int = 1048576
 
 
 pub model NativeSourceAdmission:
@@ -47,50 +49,6 @@ pub model NativeSourceAdmission:
             Value.Text(self.diagnostic_position), Value.Text(self.diagnostic_control),
             Value.Text(self.diagnostic_escape), Value.Boolean(self.caller_candidate), Value.Text(self.utf8_error),
         ]
-
-    pub def estimated_bytes(self) -> int:
-        """Charge all text plus an allowance for the model, hash table bucket and shared handles."""
-        return (256 + len(self.observation) + len(self.digest) + len(self.diagnostic_position)
-                + len(self.diagnostic_control) + len(self.diagnostic_escape) + len(self.utf8_error))
-
-
-model AdmissionCache:
-    """Rotate two small generations of lookups, retaining at most the byte allowance in each."""
-
-    revision: str = ""
-    store: str = ""
-    recent: Dict[str, NativeSourceAdmission] = {}
-    older: Dict[str, NativeSourceAdmission] = {}
-    recent_bytes: int = 0
-
-    def select(mut self, store: Path, revision: str) -> None:
-        """Drop decoded receipts when the selected index changes, including after collection."""
-        if store.0 != self.store or revision != self.revision:
-            self.store = store.0
-            self.revision = revision
-            self.recent = {}
-            self.older = {}
-            self.recent_bytes = 0
-
-    def recall(self, key: str) -> Option[NativeSourceAdmission]:
-        """Select exactly this physical generation if it resides in either cache generation."""
-        if let Some(entry) = self.recent.get(key):
-            return Some(entry)
-        return self.older.get(key)
-
-    def remember(mut self, key: str, entry: NativeSourceAdmission) -> None:
-        """Evict the older generation at the bound, keeping all entries still point-readable in the Bakery."""
-        cost = len(key) + entry.estimated_bytes()
-        if cost > CACHE_BYTES // 2 or key in self.recent:
-            return
-        if self.recent_bytes + cost > CACHE_BYTES // 2:
-            self.older = take(self.recent)
-            self.recent_bytes = 0
-        self.recent[key] = entry
-        self.recent_bytes += cost
-
-
-static CACHE: AdmissionCache = AdmissionCache()
 
 
 model PendingAdmission:
@@ -124,12 +82,8 @@ pub class NativeAdmissionSelection:
         if let Some(found) = self.pending.get(key):
             return Ok(Some(found.entry))
         selected = self.open()?
-        if let Some(found) = CACHE.recall(key):
-            return Ok(Some(found))
         if let Some(data) = store_result(get(selected, key))?:
-            entry = decode_admission(key, data, stamp)?
-            CACHE.remember(key, entry)
-            return Ok(Some(entry))
+            return Ok(Some(decode_admission(key, data, stamp)?))
         return Ok(None)
 
     pub def record(mut self, key: str, entry: NativeSourceAdmission) -> None:
@@ -144,7 +98,7 @@ pub class NativeAdmissionSelection:
         """
         1. Stage each newly scanned settled observation.
         2. Compare each project's current selection using its typed row.
-        3. Publish both together, then let the process cache serve later requests.
+        3. Publish both together, so a later walk point-reads them and collection keeps what the selections reach.
         """
         if len(self.projects) == 0 and len(self.pending) == 0:
             return Ok(None)
@@ -175,13 +129,9 @@ pub class NativeAdmissionSelection:
             if previous != Some(encoded):
                 stage_put(change, key, encoded)
                 changed = true
-        # 3. Cache only committed rows, so eviction always has a retained lookup.
+        # 3. A selection and the admissions it names become visible together.
         if changed:
-            published = store_result(commit(change))?
-            admitted = store_result(view_snapshot(published, NATIVE_SOURCE_VIEW))?
-            CACHE.select(self.select_store()?, admitted.index)
-            for pending in self.pending.values():
-                CACHE.remember(pending.key, pending.entry)
+            _ = store_result(commit(change))?
         return Ok(None)
 
     def select_store(mut self) -> Result[Path, str]:
@@ -199,9 +149,53 @@ pub class NativeAdmissionSelection:
         store = self.select_store()?
         mut reader = SnapshotAdmission.for_store(store_path(store))
         selected = store_result(reader.open(NATIVE_SOURCE_VIEW))?
-        CACHE.select(store, selected.index)
         self.selected = Some(selected)
         return Ok(selected)
+
+
+pub def retire_unreached_admissions(current: Snapshot) -> Result[Option[Transaction], str]:
+    """
+    Stage, for the collector's expiry publication, the admission rows that no current project selection reaches.
+
+    1. Read each selection once. One whose project directory is gone, or that older scanner rules made, leaves.
+    2. Every other selection marks the admission keys it names.
+    3. Visit each admission key once by name: an unmarked one leaves. No admission value is opened.
+    """
+    admissions = store_result(view_snapshot(current, NATIVE_SOURCE_VIEW))?
+    if admissions.index == "":
+        return Ok(None)
+    mut retiring = begin(admissions)
+    mut marked: set[str] = set()
+    shape = selection_shape()
+    # 1. and 2. A selection names its owner beside the admissions its latest walk reached.
+    for key in store_result(keys_with_prefix(admissions, SELECTION_PREFIX))?:
+        match live_selection(admissions, shape, key)?:
+            Some(items) =>
+                for item in items:
+                    if let Value.Text(admission) = item:
+                        marked.add(admission)
+            None => stage_delete(retiring, key)
+    # 3. Admission keys carry the rules in their fingerprint, so older rules' rows are never marked.
+    for key in store_result(keys_with_prefix(admissions, ADMISSION_PREFIX))?:
+        if key not in marked:
+            stage_delete(retiring, key)
+    if len(retiring.writes) == 0:
+        return Ok(None)
+    return Ok(Some(retiring))
+
+
+def live_selection(admissions: Snapshot, shape: Borrowed[StoreRow], key: str) -> Result[Option[list[Value]], str]:
+    """The admission keys one selection names, while its project directory exists and the current rules made it."""
+    data = match store_result(get(admissions, key))?:
+        Some(found) => found
+        None => return Ok(None)
+    cells = store_result(shape.decode(key, data))?
+    match (cells[0], cells[1], cells[2]):
+        (Value.Text(owner), Value.Text(rules), Value.List(items)) =>
+            if rules == RULES and Path(owner).is_dir():
+                return Ok(Some(items))
+            return Ok(None)
+        _ => return Err("invalid stored native source selection")
 
 
 def admission_shape() -> StoreRow:
