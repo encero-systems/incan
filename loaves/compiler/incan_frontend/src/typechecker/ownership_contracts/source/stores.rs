@@ -290,6 +290,10 @@ impl Builder<'_> {
         {
             return Err(missing_dependencies(value.span));
         }
+        // A selected `__getitem__` stores its call's result, never the indexed place.
+        if self.checker.type_info.selected_index_input_call(value.span).is_some() {
+            return self.expression(value, incoming, false);
+        }
         let can_copy = self.source_can_copy(ty);
         let place = self.store_source_place(value, can_copy)?;
         if !can_copy && let Some(place) = place {

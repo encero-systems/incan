@@ -200,6 +200,17 @@ impl TypeCheckInfo {
         .then_some(call)
     }
 
+    /// Identify the selected source `__getitem__` hook of an index operator, with its receiver and one index slot.
+    pub(super) fn selected_index_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
+        let call = self.protocols.explicit_input_calls.get(&span)?;
+        let dispatch = self.resolved_operator_call(span)?;
+        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Index
+            && self.resolved_identity(span) == Some(&call.callee)
+            && call.receiver.is_some()
+            && call.parameters.len() == 1)
+            .then_some(call)
+    }
+
     /// Retain a selected Boolean comparison's exact canonical method and its single receiver-first slot.
     pub(super) fn selected_comparison_input_call(
         &self,
