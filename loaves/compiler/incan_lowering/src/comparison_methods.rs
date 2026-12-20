@@ -140,7 +140,7 @@ fn comparison_symbols(
     if witness.is_some_and(|witness| witness != equality) {
         return Err("unsupported Body IR mismatched native equality witness".into());
     }
-    let Some(symbol) = comparison_body(constructors, module, owner, equality, true, intrinsics)? else {
+    let Some(symbol) = comparison_body(constructors, module, owner, equality, intrinsics)? else {
         return Ok(Vec::new());
     };
     let mut symbols = vec![symbol];
@@ -148,7 +148,7 @@ fn comparison_symbols(
         for slot in ORDERING {
             let identity = selected_slot(module, owner.identity, slot)?
                 .ok_or("unsupported Body IR missing native ordering slot")?;
-            let symbol = comparison_body(constructors, module, owner, identity, false, intrinsics)?
+            let symbol = comparison_body(constructors, module, owner, identity, intrinsics)?
                 .ok_or("unsupported Body IR unavailable native ordering body")?;
             symbols.push(symbol);
         }
@@ -162,7 +162,6 @@ fn comparison_body(
     module: &BodyIrModule,
     owner: &Owner<'_>,
     identity: &CanonicalSymbolId,
-    equality: bool,
     intrinsics: &[EnumDeclaration],
 ) -> Result<Option<String>, String> {
     let nominals = &module.nominal_declarations;
@@ -183,7 +182,7 @@ fn comparison_body(
             continue;
         }
         let input = parameter(operand)?;
-        if (input == owner.reference && equality) || (input == owner.value && owner.cloneable) {
+        if input == owner.reference || (input == owner.value && owner.cloneable) {
             return Ok(Some(function_name(module, body)));
         }
         return Ok(None);

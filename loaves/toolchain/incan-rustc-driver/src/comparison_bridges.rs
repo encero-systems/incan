@@ -16,11 +16,16 @@ use thin_vec::{ThinVec, thin_vec};
 struct ComparisonMethods<'a> {
     name: &'a str,
     comparison_methods: &'a [String],
-    copy_equality_operand: bool,
+    /// Per slot, whether its source body takes an owned operand, which the bridge clones from the native loan.
+    copied_operands: Vec<bool>,
 }
 
 /// Validate every concrete bridge signature before injecting any trait implementation.
-fn validate(plan: &DeclarationInputs<'_>, owner: usize, model: &ModelDeclaration) -> Result<(i64, bool), PlanError> {
+fn validate(
+    plan: &DeclarationInputs<'_>,
+    owner: usize,
+    model: &ModelDeclaration,
+) -> Result<(i64, Vec<bool>), PlanError> {
     let refused = |reason: &str| PlanError::Invalid {
         function: model.name.clone(),
         reason: format!("unsupported native comparison bridge: {reason}"),
@@ -51,30 +56,24 @@ fn validate(plan: &DeclarationInputs<'_>, owner: usize, model: &ModelDeclaration
         .derives
         .iter()
         .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone));
-    let mut copy_equality_operand = false;
-    for (slot, symbol) in model.comparison_methods.iter().enumerate() {
+    let mut copied_operands = Vec::with_capacity(model.comparison_methods.len());
+    for symbol in &model.comparison_methods {
         let Some((function, unique)) = plan.function_with_uniqueness(symbol) else {
             return Err(refused("selected body is absent"));
         };
         let operand = function.parameters.get(1).map(|param| &param.ty);
-        if slot == 0 {
-            copy_equality_operand = operand == Some(&value) && cloneable;
-        }
-        let other = if slot == 0 && !copy_equality_operand {
-            &reference
-        } else {
-            &value
-        };
+        let copied = operand == Some(&value) && cloneable;
         if !unique
             || function.parameters.len() != 2
             || function.parameters[0].ty != reference
-            || operand != Some(other)
+            || !(copied || operand == Some(&reference))
             || *function.return_type != PlanType::Bool
         {
             return Err(refused("selected body has a different input or result ABI"));
         }
+        copied_operands.push(copied);
     }
-    Ok((owner, copy_equality_operand))
+    Ok((owner, copied_operands))
 }
 
 /// Grant hashed layout admission only when the exact native equality bridge and all of its referenced signatures
@@ -96,12 +95,12 @@ pub(crate) fn items(plan: &DeclarationInputs<'_>, span: Span) -> Result<Vec<Box<
         if model.comparison_methods.is_empty() {
             continue;
         }
-        let (owner, copy_equality_operand) = validate(plan, owner, model)?;
+        let (owner, copied_operands) = validate(plan, owner, model)?;
         let reference = crate::declarations::ty(&PlanType::ModelRef(owner, model.name.clone()), span);
         let methods = ComparisonMethods {
             name: &model.name,
             comparison_methods: &model.comparison_methods,
-            copy_equality_operand,
+            copied_operands,
         };
         result.extend(bridge_items(&methods, reference, span));
     }
@@ -109,12 +108,12 @@ pub(crate) fn items(plan: &DeclarationInputs<'_>, span: Span) -> Result<Vec<Box<
         if declaration.comparison_methods.is_empty() {
             continue;
         }
-        let (owner, copy_equality_operand) = validate_enum(plan, owner, declaration)?;
+        let (owner, copied_operands) = validate_enum(plan, owner, declaration)?;
         let reference = crate::declarations::ty(&PlanType::EnumRef(owner, declaration.name.clone()), span);
         let methods = ComparisonMethods {
             name: &declaration.name,
             comparison_methods: &declaration.comparison_methods,
-            copy_equality_operand,
+            copied_operands,
         };
         result.extend(bridge_items(&methods, reference, span));
     }
@@ -126,7 +125,7 @@ fn validate_enum(
     plan: &DeclarationInputs<'_>,
     owner: usize,
     declaration: &EnumDeclaration,
-) -> Result<(i64, bool), PlanError> {
+) -> Result<(i64, Vec<bool>), PlanError> {
     let refused = |reason: &str| PlanError::Unsupported {
         function: declaration.name.clone(),
         reason: format!("native enum comparison bridge: {reason}"),
@@ -157,41 +156,29 @@ fn validate_enum(
         .derives
         .iter()
         .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone));
-    let mut copy_equality_operand = false;
-    for (slot, symbol) in declaration.comparison_methods.iter().enumerate() {
+    let mut copied_operands = Vec::with_capacity(declaration.comparison_methods.len());
+    for symbol in &declaration.comparison_methods {
         let Some((function, unique)) = plan.function_with_uniqueness(symbol) else {
             return Err(refused("selected body is absent"));
         };
         let operand = function.parameters.get(1).map(|param| &param.ty);
-        if slot == 0 {
-            copy_equality_operand = operand == Some(&value) && cloneable;
-        }
-        let other = if slot == 0 && !copy_equality_operand {
-            &reference
-        } else {
-            &value
-        };
+        let copied = operand == Some(&value) && cloneable;
         if !unique
             || function.parameters.len() != 2
             || function.parameters[0].ty != reference
-            || operand != Some(other)
+            || !(copied || operand == Some(&reference))
             || *function.return_type != PlanType::Bool
         {
             return Err(refused("selected body has a different input or result ABI"));
         }
+        copied_operands.push(copied);
     }
-    Ok((owner, copy_equality_operand))
+    Ok((owner, copied_operands))
 }
 
 /// Inject shared comparison AST only after the owner's source signatures have been validated.
 fn bridge_items(model: &ComparisonMethods<'_>, reference: Box<ast::Ty>, span: Span) -> Vec<Box<ast::Item>> {
-    let argument = local("argument", span);
-    let other = if model.copy_equality_operand {
-        cloned(argument, span)
-    } else {
-        argument
-    };
-    let equality = planned(model, 0, self_value(span), other, span);
+    let equality = planned(model, 0, self_value(span), local("argument", span), span);
     let mut result = vec![
         implementation(
             model,
@@ -214,7 +201,8 @@ fn bridge_items(model: &ComparisonMethods<'_>, reference: Box<ast::Ty>, span: Sp
     result
 }
 
-/// Forward a native ABI method to its exact planned source function.
+/// Forward a native ABI method to its exact planned source function, passing the shared right operand as that slot's
+/// body takes it.
 fn planned(
     model: &ComparisonMethods<'_>,
     slot: usize,
@@ -222,6 +210,11 @@ fn planned(
     right: Box<ast::Expr>,
     span: Span,
 ) -> Box<ast::Expr> {
+    let right = if model.copied_operands[slot] {
+        cloned(right, span)
+    } else {
+        right
+    };
     expression(
         ast::ExprKind::Call(local(&model.comparison_methods[slot], span), thin_vec![left, right]),
         span,
@@ -316,13 +309,7 @@ fn partial_order(model: &ComparisonMethods<'_>, reference: Box<ast::Ty>, span: S
         span
     )];
     for (slot, name) in [(1, "lt"), (2, "le"), (3, "gt"), (4, "ge")] {
-        let body = planned(
-            model,
-            slot,
-            self_value(span),
-            cloned(local("argument", span), span),
-            span,
-        );
+        let body = planned(model, slot, self_value(span), local("argument", span), span);
         methods.push(crate::shared_callables::method(
             name,
             Some(reference.clone()),
@@ -337,8 +324,8 @@ fn partial_order(model: &ComparisonMethods<'_>, reference: Box<ast::Ty>, span: S
 /// Preserve legacy's total-order bridge: evaluate reverse less-than first, forward less-than second, then compare those
 /// bools.
 fn total_order(model: &ComparisonMethods<'_>, reference: Box<ast::Ty>, span: Span) -> Box<ast::Item> {
-    let reverse = planned(model, 1, local("argument", span), cloned(self_value(span), span), span);
-    let forward = planned(model, 1, self_value(span), cloned(local("argument", span), span), span);
+    let reverse = planned(model, 1, local("argument", span), self_value(span), span);
+    let forward = planned(model, 1, self_value(span), local("argument", span), span);
     let body = expression(
         ast::ExprKind::Call(
             expression(
