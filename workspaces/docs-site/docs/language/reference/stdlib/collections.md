@@ -245,15 +245,17 @@ Both types find positions by binary search, so membership, `index_of()` and `sor
 | API | Returns | Description |
 | --- | --- | --- |
 | `ChainMap.from_layers(layers: list[OrderedDict[K, V]])` | `ChainMap[K, V]` | Construct a layered map. |
-| `chain[key]` | `V` | Return the first matching value. Missing keys fail through builtin list indexing behavior. |
-| `chain.set(key, value)` | `None` | Write to the first writable mapping layer. |
-| `chain.contains(key)` | `bool` | Whether any layer contains the key. |
-| `chain.keys()` | `list[K]` | Distinct visible keys. |
-| `chain.items()` | `list[tuple[K, V]]` | Distinct visible key/value pairs. |
-| `chain.push_layer(layer)` | `None` | Add a highest-precedence mapping layer. |
+| `chain[key]` | `V` | Return the first matching value, asking the layers in precedence order. Missing keys fail through builtin list indexing behavior. |
+| `chain.set(key, value)` | `None` | Write to the first writable mapping layer, changing that layer in place. |
+| `chain.contains(key)` | `bool` | Whether any layer contains the key, asking the layers in precedence order. |
+| `chain.keys()` | `list[K]` | Distinct visible keys, in one pass over the layers. |
+| `chain.items()` | `list[tuple[K, V]]` | Distinct visible key/value pairs, in one pass over the layers that copies only visible values. |
+| `chain.push_layer(layer)` | `None` | Add a highest-precedence mapping layer in amortized O(1) time. |
 | `ChainMap.from_field_layers(layers: list[list[tuple[K, V]]])` | `ChainMap[K, V]` | Construct from read-only field snapshots such as `model.__field_items__()`. |
 | `chain.push_field_layer(layer)` | `None` | Add a highest-precedence read-only field snapshot. |
-| `chain.pop_layer()` | `OrderedDict[K, V]` | Remove the highest-precedence mapping layer. |
+| `chain.pop_layer()` | `OrderedDict[K, V]` | Remove the highest-precedence mapping layer in O(1) time. |
+
+Keys need only equality. `keys()`, `items()`, iteration and `len()` compare each entry's key only with the keys that higher layers showed and stop at the first equal key, so with m entries across all layers and v visible keys they make at most O(m v) equality checks.
 
 Model and class field overlays use compiler-generated `__field_value__(name: str) -> Option[T]` and `__field_items__() -> list[tuple[str, T]]` views, where `T` is either the common field type or a union of the exposed field types. `ChainMap` accepts `__field_items__()` snapshots through `from_field_layers()` and `push_field_layer()`; these layers are read-only snapshots and preserve the field ordering reported by `__fields__()`.
 

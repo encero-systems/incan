@@ -1,0 +1,75 @@
+"""Check ChainMap precedence, layer order and one-pass visible views through the public collections facade."""
+
+from std.collections import ChainMap, OrderedDict
+
+
+model Defaults:
+    """Supply a read-only field layer."""
+
+    pub host: int
+    pub port: int
+
+
+def layer(keys: list[int], tag: int) -> OrderedDict[int, int]:
+    """Map each key to `tag * 1000 + key`, so a value shows which layer it came from."""
+    return OrderedDict.from_items([(key, tag * 1000 + key) for key in keys])
+
+
+def test_chain_views_follow_precedence_and_first_visible_order() -> None:
+    """Four overlapping layers show each key once, from the first layer that holds it, in first-visible order."""
+    layers = [
+        layer([5, 1, 9], 1),
+        layer([1, 2, 5, 7], 2),
+        layer([7, 3, 2], 3),
+        layer([4, 9, 3, 8], 4),
+    ]
+    chain = ChainMap.from_layers(layers)
+    assert chain.keys() == [5, 1, 9, 2, 7, 3, 4, 8]
+    assert chain.items() == [(5, 1005), (1, 1001), (9, 1009), (2, 2002), (7, 2007), (3, 3003), (4, 4004), (8, 4008)]
+    assert len(chain) == 8
+    assert chain[7] == 2007
+    assert chain[8] == 4008
+    assert chain.contains(3)
+    assert not chain.contains(6)
+    assert 6 not in chain
+    assert missing_key() raises KeyError
+
+
+def missing_key() -> None:
+    """Read a key that no layer holds."""
+    chain = ChainMap.from_layers([layer([1, 2], 1), layer([3], 2)])
+    _ = chain[6]
+
+
+def test_chain_layers_push_pop_and_write_at_the_front() -> None:
+    """Pushed layers take precedence, writes reach only the first layer, and popping restores the earlier view."""
+    mut chain = ChainMap.from_layers([layer([1, 2], 1), layer([2, 3], 2)])
+    chain.set(3, 99)
+    assert chain.items() == [(1, 1001), (2, 1002), (3, 99)]
+    chain.push_layer(layer([3], 5))
+    assert chain[3] == 5003
+    chain[4] = 44
+    first = chain.pop_layer()
+    assert first.items() == [(3, 5003), (4, 44)]
+    assert chain.items() == [(1, 1001), (2, 1002), (3, 99)]
+    restored = chain.pop_layer()
+    assert restored.items() == [(1, 1001), (2, 1002), (3, 99)]
+    assert chain.items() == [(2, 2002), (3, 2003)]
+    _ = chain.pop_layer()
+    assert chain.pop_layer().items() == []
+    assert len(chain) == 0
+    chain.set(7, 70)
+    assert chain.items() == [(7, 70)]
+    empty: ChainMap[int, int] = ChainMap.from_layers([])
+    assert empty.keys() == []
+
+
+def test_chain_field_layers_overlay_mapping_layers() -> None:
+    """Field snapshots become read-only layers that a pushed mapping layer overrides."""
+    defaults = Defaults(host=2, port=3)
+    mut chain: ChainMap[str, int] = ChainMap.from_field_layers([defaults.__field_items__()])
+    chain.push_field_layer([("host", 7)])
+    assert chain.items() == [("host", 7), ("port", 3)]
+    chain.push_layer(OrderedDict.from_items([("port", 8)]))
+    assert chain.items() == [("port", 8), ("host", 7)]
+    assert chain.keys() == ["port", "host"]
