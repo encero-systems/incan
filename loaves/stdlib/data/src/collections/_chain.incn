@@ -49,7 +49,8 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
         mut chain = ChainMap(layers=layers)
         # Storage runs from lowest to highest precedence, the reverse of the argument; swapping inward copies no layer.
         mut low = 0
-        mut high = len(layers) - 1
+        # The chain now holds the layers: reading the argument here would have made the store above copy them.
+        mut high = len(chain.layers) - 1
         while low < high:
             chain.layers.swap(low, high)
             low += 1
