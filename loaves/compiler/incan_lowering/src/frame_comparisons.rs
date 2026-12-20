@@ -246,6 +246,58 @@ pub(crate) fn declare_text_dunder(
     )
 }
 
+/// Declare the element reads of a standard comparison method whose receiver closes to a number or a boolean.
+///
+/// Lowering compares the two values (`compare_scalars`): an indexed operand is read as any scalar element is read, a
+/// lent slice through its element accessor and a vector through its element read, and an element's field through a
+/// loan of the element.
+#[allow(clippy::too_many_arguments)] // The retained call names both ordered effect inventories.
+pub(crate) fn declare_scalar_dunder(
+    frame: &FrameSelection<'_>,
+    call: &NativeCallFacts,
+    receiver: usize,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    let [right] = call.ordinary_operands() else {
+        return Ok(());
+    };
+    let whole = NativeOperandFacts {
+        parameter: 0,
+        value: CheckedTextInput::Local {
+            slot: receiver,
+            clone: false,
+        },
+        fields: Vec::new(),
+        access: CheckedOperandAccess::Direct,
+        indexed_field: Vec::new(),
+        payload_steps: Vec::new(),
+    };
+    let left = call.receiver_operand().unwrap_or(&whole);
+    for operand in [left, right] {
+        let CheckedTextInput::Local { slot, .. } = operand.value else {
+            continue;
+        };
+        match operand.access {
+            CheckedOperandAccess::IndexedField { .. } => {
+                crate::frame_indexed_fields::declare_compared_field(
+                    frame, slot, operand, false, intrinsics, span, externals, effects,
+                )?;
+            }
+            CheckedOperandAccess::Index { .. } => {
+                let storage = selected_field_type(frame, slot, &operand.fields, intrinsics)?;
+                externals.extend(crate::frame_sequence_reads::scalar_list_index_declaration(
+                    &storage, false, span,
+                )?);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Close the shared structural operator contract after its operand storage is settled.
 pub(crate) fn declare_closed_comparison(
     frame: &FrameSelection<'_>,

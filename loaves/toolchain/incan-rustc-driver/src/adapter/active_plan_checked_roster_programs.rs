@@ -182,6 +182,36 @@ const C_SPANS: &str = concat!(
     "    return 0\n",
 );
 
+/// A generic lookup closed with integer keys compares a lent list's elements with the key.
+const GENERIC_ELEMENT_COMPARISON: &str = concat!(
+    "def shadowed[K with Eq](visible: list[K], shown: int, key: K) -> bool:\n",
+    "    for index in range(shown):\n",
+    "        if visible[index] == key:\n",
+    "            return true\n",
+    "    return false\n\n",
+    "def main() -> int:\n",
+    "    assert shadowed([1, 2, 3], 2, 2)\n",
+    "    assert not shadowed([1, 2, 3], 2, 3)\n",
+    "    return 0\n",
+);
+
+/// A generic lookup closed with integer keys compares a field of a lent list's elements with the key.
+const GENERIC_ENTRY_COMPARISON: &str = concat!(
+    "model Entry[K with (Clone, Eq), V with Clone]:\n",
+    "    pub key: K\n",
+    "    pub value: V\n\n",
+    "def entry_index[K with (Clone, Eq), V with Clone](entries: list[Entry[K, V]], key: K) -> int:\n",
+    "    for index in range(len(entries)):\n",
+    "        if entries[index].key == key:\n",
+    "            return index\n",
+    "    return -1\n\n",
+    "def main() -> int:\n",
+    "    entries = [Entry(key=1, value=\"a\"), Entry(key=2, value=\"b\")]\n",
+    "    assert entry_index(entries, 2) == 1\n",
+    "    assert entry_index(entries, 3) == -1\n",
+    "    return 0\n",
+);
+
 /// A tuple key reaches its probe, insert and read helpers through the declared roster.
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
@@ -246,4 +276,16 @@ fn checked_keyed_text_values_encode_in_place() -> Result<(), Box<dyn std::error:
 #[test]
 fn checked_c_spans_declare_their_buffer_operations() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(C_SPANS, "c-spans")
+}
+
+/// A generic comparison of a lent list's element reaches the element through the declared roster.
+#[test]
+fn checked_generic_elements_compare_with_their_key() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(GENERIC_ELEMENT_COMPARISON, "generic-element-comparison")
+}
+
+/// A generic comparison of an element's field reaches the element through the declared roster.
+#[test]
+fn checked_generic_entries_compare_with_their_key() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(GENERIC_ENTRY_COMPARISON, "generic-entry-comparison")
 }

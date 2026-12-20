@@ -317,6 +317,19 @@ impl FrameSelection<'_> {
                 &mut dependencies.calls,
             );
         }
+        if (crate::numerics::numeric_carrier(&observed) || observed == PlanType::Bool)
+            && crate::derived_methods::comparison_dunder_identity(&call.target).is_some()
+        {
+            return crate::frame_comparisons::declare_scalar_dunder(
+                self,
+                call,
+                receiver,
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            );
+        }
         let Some(owner) = crate::method_calls::nominal_owner(self.module, &observed) else {
             return Ok(());
         };
