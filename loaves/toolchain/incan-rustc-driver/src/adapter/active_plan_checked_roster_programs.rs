@@ -171,6 +171,16 @@ const JSON_TEXT: &str = concat!(
     "    return 0\n",
 );
 
+/// A list element that is itself a list displays through a loan of the stored element, in an assertion message and an
+/// interpolation.
+const ELEMENT_DISPLAY: &str = concat!(
+    "def main() -> int:\n",
+    "    idle: list[list[int]] = [[1], [2, 3]]\n",
+    "    assert sum(idle[-1]) == 5, f\"the idle worker still holds {idle[-1]}\"\n",
+    "    assert f\"last {idle[-1]}\" == \"last [2, 3]\"\n",
+    "    return 0\n",
+);
+
 /// C spans own a copy of a lent buffer, report their count and capacity, and finish with their written prefix.
 const C_SPANS: &str = concat!(
     "from std.interop import c\n\n",
@@ -388,4 +398,10 @@ fn checked_entry_slices_view_the_stored_list() -> Result<(), Box<dyn std::error:
 #[test]
 fn checked_json_text_declares_its_writer() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(JSON_TEXT, "json-text")
+}
+
+/// A displayed list element is lent to its formatter.
+#[test]
+fn checked_displayed_elements_are_lent_to_their_formatter() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(ELEMENT_DISPLAY, "element-display")
 }

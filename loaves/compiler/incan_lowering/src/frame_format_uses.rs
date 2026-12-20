@@ -43,7 +43,7 @@ pub(crate) fn visit_format_uses(body: &Body, statement: &Statement, mut retain: 
         let Some(local) = read.place.local_id().map(|local| local.index()) else {
             return;
         };
-        if let Some(indexed) = checked_frozen_format_path(body, operand) {
+        if let Some(indexed) = checked_shared_format_path(body, operand) {
             retain(FormatInput::Value(
                 input,
                 FrameFormatFacts {
@@ -92,8 +92,9 @@ pub(crate) fn visit_format_uses(body: &Body, statement: &Statement, mut retain: 
     });
 }
 
-/// Retain the checked indexes and fields of a format operand whose root has immutable collection storage.
-pub(crate) fn checked_frozen_format_path(body: &Body, operand: &Operand) -> Option<Vec<CloneReceiverStep>> {
+/// Retain the checked indexes and fields of a format operand that lowering displays through a loan of the stored
+/// value: any read into immutable collection storage, and a list or dictionary element that is itself a collection.
+pub(crate) fn checked_shared_format_path(body: &Body, operand: &Operand) -> Option<Vec<CloneReceiverStep>> {
     let Operand::Place(read) = operand else { return None };
     if !read
         .place
@@ -108,11 +109,29 @@ pub(crate) fn checked_frozen_format_path(body: &Body, operand: &Operand) -> Opti
         IncanType::Ref(inner) | IncanType::RefMut(inner) => inner.as_ref(),
         source => source,
     };
-    [CollectionTypeId::FrozenList, CollectionTypeId::FrozenDict]
+    let frozen = [CollectionTypeId::FrozenList, CollectionTypeId::FrozenDict]
         .into_iter()
-        .any(|id| source.collection_arguments(id).is_some())
+        .any(|id| source.collection_arguments(id).is_some());
+    (frozen || displays_collection_element(source, &read.place.projection))
         .then(|| crate::frame_clone_receiver::checked_projection(&read.place))
         .flatten()
+}
+
+/// One index into a list, or into a dictionary's values, whose element is a list, dictionary or set.
+fn displays_collection_element(source: &IncanType, projection: &[PlaceElem]) -> bool {
+    let ([PlaceElem::Index(_)] | [PlaceElem::Deref, PlaceElem::Index(_)]) = projection else {
+        return false;
+    };
+    let element = match source.collection_arguments(CollectionTypeId::List) {
+        Some([element]) => element,
+        _ => match source.collection_arguments(CollectionTypeId::Dict) {
+            Some([_, value]) => value,
+            _ => return false,
+        },
+    };
+    [CollectionTypeId::List, CollectionTypeId::Dict, CollectionTypeId::Set]
+        .into_iter()
+        .any(|id| element.collection_arguments(id).is_some())
 }
 
 /// Visit checked display and debug operands in their native evaluation order.

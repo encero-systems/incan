@@ -95,7 +95,7 @@ pub(crate) fn visit_sequence_reads(
             visit(cond, false, None);
             if let Some(message) = message
                 && !matches!(cond, Operand::Constant(Constant::Bool(true)))
-                && crate::frame_format_uses::checked_frozen_format_path(body, message).is_none()
+                && crate::frame_format_uses::checked_shared_format_path(body, message).is_none()
             {
                 visit(message, false, None);
             }
@@ -129,7 +129,7 @@ pub(crate) fn visit_sequence_reads(
                     style: FormatStyle::Display,
                 } = part
                 {
-                    if crate::frame_format_uses::checked_frozen_format_path(body, operand).is_none() {
+                    if crate::frame_format_uses::checked_shared_format_path(body, operand).is_none() {
                         visit(operand, false, None);
                     }
                 }
