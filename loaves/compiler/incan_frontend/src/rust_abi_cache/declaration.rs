@@ -160,7 +160,8 @@ pub struct NativeLookup {
     pub declaration: Option<NativeDeclaration>,
     /// The defining signature, retained for record exports when the checker projection changed it.
     pub(crate) defining_kind: Option<RustItemKind>,
-    /// A different public carrier selected for the exact native definition, independent of the import spelling.
+    /// The public carrier this unit selects for the exact native definition, independent of the import spelling. It
+    /// may be the spelled path itself; `None` means no public name route of this unit reaches the definition.
     pub(crate) public_type: Option<String>,
 }
 

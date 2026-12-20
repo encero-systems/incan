@@ -208,8 +208,12 @@ impl TypeChecker {
     }
 
     /// Bind an admitted Rust type to the public carrier witnessed for its native definition. Renamed and
-    /// cross-crate reexports use the same path selection as native signatures. An ABI without that projection can
-    /// use its public same-crate definition. Keep the attached metadata of the original spelling as its witness.
+    /// cross-crate reexports use the same path selection as native signatures, including when that selection is the
+    /// spelled path. An ABI without that projection can use the public same-crate definition its record displays for
+    /// the export. A record another Loaf published displays that definition by the public name that Loaf selected,
+    /// while this unit's signatures display the definition its attached declaration names, so the declaration replaces
+    /// the displayed name. A record that displays no definition keeps the spelled path, which its signatures display
+    /// as well. Keep the attached metadata of the original spelling as its witness.
     fn rust_type_import_at_definition(&self, mut info: RustItemInfo) -> RustItemInfo {
         let Some(metadata) = &info.metadata else {
             return info;
@@ -219,11 +223,15 @@ impl TypeChecker {
         }
         let spelled = Self::normalize_rust_namespace_path(&info.path);
         let selected = self.loaves.projected_rust_type_name(spelled).or_else(|| {
-            let definition = metadata.definition_path.as_deref()?;
+            let displayed = metadata.definition_path.as_deref()?;
+            let origin = self.loaves.unselected_rust_type_origin(spelled, metadata);
+            let definition = origin
+                .as_deref()
+                .map_or(displayed, |declaration| declaration.definition.identity.as_str());
             if definition == spelled {
                 return None;
             }
-            self.rust_public_definition_path(spelled, metadata).map(str::to_owned)
+            self.rust_public_definition_path(spelled, definition).map(str::to_owned)
         });
         if let Some(selected) = selected {
             info.path = selected;
@@ -320,5 +328,160 @@ mod tests {
             selected.metadata.as_ref().map(|item| item.canonical_path.as_str()),
             Some(alias)
         );
+    }
+
+    /// Bind an import of `alias` from a record another Loaf published. The record displays `displayed` as the
+    /// definition of `alias` and attaches the declaration of `definition`, a public type of the same crate.
+    fn import_published_export(
+        definition: &str,
+        alias: &str,
+        displayed: Option<&str>,
+    ) -> Result<RustItemInfo, Box<dyn std::error::Error>> {
+        use crate::rust_abi_cache::{
+            LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, RustAbiCache,
+            encode_selected_rust_abi_entries,
+        };
+        let item = |path: &str, displayed: Option<&str>| RustItemMetadata {
+            canonical_path: path.into(),
+            definition_path: displayed.map(str::to_owned),
+            kind: RustItemKind::Type(RustTypeInfo::default()),
+            visibility: RustVisibility::Public,
+        };
+        let declared = NativeDeclaration {
+            definition: LibraryDeclarationKey {
+                kind: LibraryDeclarationKind::Class,
+                identity: definition.into(),
+            },
+            defining_library: "native".into(),
+            exporting_library: None,
+            alias: None,
+            references: Vec::new(),
+            fields: Vec::new(),
+            signature_digest: None,
+            body_digest: None,
+        };
+        let exported = NativeDeclaration {
+            alias: Some(LibraryDeclarationKey {
+                kind: LibraryDeclarationKind::Alias,
+                identity: alias.into(),
+            }),
+            ..declared.clone()
+        };
+        let items = [(definition, item(definition, None)), (alias, item(alias, displayed))];
+        let declarations = BTreeMap::from([(definition.to_owned(), declared), (alias.to_owned(), exported)]);
+        let bytes = encode_selected_rust_abi_entries(items.iter().map(|(path, item)| (*path, item)), &declarations)?;
+        let mut loaves = LoafIndex::default();
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(bytes)?));
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::new(loaves));
+        let metadata = checker.rust_item_metadata_for_path(alias);
+        assert_eq!(
+            metadata.as_ref().and_then(|item| item.definition_path.as_deref()),
+            displayed
+        );
+        let imported = RustItemInfo {
+            crate_name: "native".into(),
+            path: alias.into(),
+            binding: RustImportBindingKind::FromImport,
+            metadata,
+        };
+        Ok(checker.rust_type_import_at_definition(imported))
+    }
+
+    /// A record another Loaf published displays a renamed export's definition by the public name that Loaf selected.
+    /// A unit without that projection still binds the definition the record's declaration names, which is the
+    /// carrier the producer's own signatures use.
+    #[test]
+    fn a_published_renamed_export_binds_its_declared_definition() -> Result<(), Box<dyn std::error::Error>> {
+        let alias = "native::sync::RawGate";
+        // The publisher bound the crate and selected the renamed export as the type's public name.
+        let selected = import_published_export("native::sync::Gate", alias, Some(alias))?;
+        assert_eq!(selected.path, "native::sync::Gate");
+        Ok(())
+    }
+
+    /// A record that displays no definition for an export, such as one for a public type of a public module that the
+    /// crate root re-exports under its own name, does not name another carrier: signatures display the export's own
+    /// path. The import keeps that path, though the attached declaration names the defining module's path.
+    #[test]
+    fn an_export_whose_record_displays_no_definition_keeps_its_spelling() -> Result<(), Box<dyn std::error::Error>> {
+        let alias = "native::Field";
+        let selected = import_published_export("native::rows::Field", alias, None)?;
+        assert_eq!(selected.path, alias);
+        Ok(())
+    }
+
+    /// When this unit's own public names select the renamed export for its definition, its signatures display that
+    /// export, so the import keeps it instead of the declaration's definition.
+    #[test]
+    fn a_renamed_export_this_unit_selects_keeps_its_spelling() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::rust_abi_cache::{
+            LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts, RustAbiCache,
+            RustPublicRoot, RustTypeIdentity, encode_native_facts,
+        };
+        let definition = "native::sync::Gate";
+        let alias = "native::sync::RawGate";
+        let item = |path: &str, target: Option<&str>| RustItemMetadata {
+            canonical_path: path.into(),
+            definition_path: target.map(str::to_owned),
+            kind: RustItemKind::Type(RustTypeInfo::default()),
+            visibility: RustVisibility::Public,
+        };
+        let declared = NativeDeclaration {
+            definition: LibraryDeclarationKey {
+                kind: LibraryDeclarationKind::Class,
+                identity: definition.into(),
+            },
+            defining_library: "native".into(),
+            exporting_library: None,
+            alias: None,
+            references: Vec::new(),
+            fields: Vec::new(),
+            signature_digest: None,
+            body_digest: None,
+        };
+        let exported = NativeDeclaration {
+            alias: Some(LibraryDeclarationKey {
+                kind: LibraryDeclarationKind::Alias,
+                identity: alias.into(),
+            }),
+            ..declared.clone()
+        };
+        let identity = RustTypeIdentity {
+            crate_id: 3,
+            local_id: 5,
+        };
+        let mut facts = NativeFacts::default();
+        facts.items.insert(definition.into(), item(definition, None));
+        facts.items.insert(alias.into(), item(alias, Some(definition)));
+        facts.declarations.insert(definition.into(), declared);
+        facts.declarations.insert(alias.into(), exported);
+        facts.type_names.definitions.insert(definition.into(), identity);
+        facts.type_names.roots.insert(
+            "native".into(),
+            RustPublicRoot {
+                crate_id: identity.crate_id,
+                paths: BTreeMap::from([(identity, "sync::RawGate".into())]),
+            },
+        );
+        let mut loaves = LoafIndex::default();
+        let requested = BTreeSet::from([definition.to_owned(), alias.to_owned()]);
+        loaves.add_rust_fact_cache(
+            &requested,
+            Arc::new(RustAbiCache::decode_owned(encode_native_facts(&facts)?)?),
+        );
+        loaves.bind_rust_crates([("native", std::path::Path::new("libnative.rlib"))]);
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::new(loaves));
+        let imported = RustItemInfo {
+            crate_name: "native".into(),
+            path: alias.into(),
+            binding: RustImportBindingKind::FromImport,
+            metadata: checker.rust_item_metadata_for_path(alias),
+        };
+        assert!(imported.metadata.is_some());
+        let selected = checker.rust_type_import_at_definition(imported);
+        assert_eq!(selected.path, alias);
+        Ok(())
     }
 }

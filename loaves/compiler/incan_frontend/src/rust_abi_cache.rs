@@ -627,7 +627,6 @@ impl RustAbiCache {
             let definition = &declaration.definition.identity;
             if let Some(identity) = names.definitions.get(definition)
                 && let Some(selected) = select(definition, *identity)
-                && selected != path
             {
                 item.public_type = Some(selected.into_owned());
             }

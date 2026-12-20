@@ -396,6 +396,18 @@ impl LoafIndex {
         item
     }
 
+    /// The attached declaration of a type for which no public name route of this unit selects a carrier. This unit's
+    /// signatures then display the declaration's own definition, whatever name the publishing Loaf displayed.
+    pub(crate) fn unselected_rust_type_origin(
+        &self,
+        path: &str,
+        item: &RustItemMetadata,
+    ) -> Option<Arc<NativeDeclaration>> {
+        let resolved = self.resolved_rust_items.lock().ok()?;
+        let fact = resolved.projected.get(path)?;
+        (std::ptr::eq(fact.item.as_ref(), item) && fact.public_type.is_none()).then(|| fact.declaration.clone())?
+    }
+
     /// Record the authority of an already attached item without re-reading its metadata or granting an unrelated
     /// indexed item authority over a checked import.
     pub(crate) fn attached_rust_origin(&self, path: &str, item: &RustItemMetadata) -> Option<Arc<NativeDeclaration>> {
@@ -474,7 +486,8 @@ impl LoafIndex {
             .flatten()
     }
 
-    /// Read the already witnessed carrier of a selected native type without another ABI lookup.
+    /// Read the already witnessed carrier of a selected native type without another ABI lookup, when it differs
+    /// from `path`.
     pub(crate) fn projected_rust_type_name(&self, path: &str) -> Option<String> {
         self.resolved_rust_items
             .lock()
@@ -483,6 +496,7 @@ impl LoafIndex {
             .get(path)?
             .public_type
             .clone()
+            .filter(|selected| selected != path)
     }
 
     /// Keep a found declaration and metadata together, rather than trying to infer the source of a memo hit.

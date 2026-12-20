@@ -115,15 +115,10 @@ impl TypeChecker {
         owners
     }
 
-    /// Select the metadata producer's public owner when it belongs to the selected extern namespace. A private
+    /// Select the native definition as the public owner when it belongs to the selected extern namespace. A private
     /// definition or a definition reached through another crate still needs the admitted public import projection.
     /// Source imports cannot choose a different carrier merely by naming another reexport of the same definition.
-    pub(super) fn rust_public_definition_path<'a>(
-        &self,
-        path: &str,
-        metadata: &'a RustItemMetadata,
-    ) -> Option<&'a str> {
-        let definition = metadata.definition_path.as_deref().unwrap_or(&metadata.canonical_path);
+    pub(super) fn rust_public_definition_path<'a>(&self, path: &str, definition: &'a str) -> Option<&'a str> {
         if definition.split("::").next() != path.split("::").next() {
             return None;
         }
