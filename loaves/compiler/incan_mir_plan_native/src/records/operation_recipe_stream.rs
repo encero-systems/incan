@@ -102,7 +102,7 @@ impl OperationRecipeReader {
                 effects: part.effects,
                 operations: part.operations,
             };
-            table.validate()?;
+            table.validate().map_err(|why| frame_error(&part.selector, &why))?;
             return admit(FrameOperationRecipes {
                 selector: part.selector,
                 table,
@@ -120,7 +120,10 @@ impl OperationRecipeReader {
                 return Err("missing native recipe continuation owner".into());
             };
             pending.table.sites = pending.sites.into();
-            pending.table.validate()?;
+            pending
+                .table
+                .validate()
+                .map_err(|why| frame_error(&pending.selector, &why))?;
             self.previous = Some(part.selector.pending);
             admit(FrameOperationRecipes {
                 selector: pending.selector,
@@ -129,6 +132,14 @@ impl OperationRecipeReader {
         }
         Ok(())
     }
+}
+
+/// Name the pending owner and checked origin of a frame whose table failed validation.
+fn frame_error(selector: &OperationFrameSelector, why: &str) -> String {
+    format!(
+        "{why} in the recipe of pending frame {} ({:?} of source {})",
+        selector.pending, selector.origin, selector.source,
+    )
 }
 
 /// Write bounded roots in placement order and consume each encoded root before building the next.

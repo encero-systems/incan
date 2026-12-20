@@ -494,8 +494,25 @@ impl FrameOperationTable {
         validate_lexical_sites(&self.sites)?;
         let mut operations = BTreeSet::new();
         for (position, operation) in self.operations.iter().enumerate() {
-            if operation.address.site.0 >= self.sites.len() || !operations.insert(operation.address) {
-                return Err("invalid or duplicate native operation address".into());
+            if operation.address.site.0 >= self.sites.len() {
+                return Err(format!(
+                    "native operation {position} names lexical site {} of {}",
+                    operation.address.site.0,
+                    self.sites.len(),
+                ));
+            }
+            if !operations.insert(operation.address) {
+                let first = self
+                    .operations
+                    .iter()
+                    .position(|earlier| earlier.address == operation.address)
+                    .unwrap_or(position);
+                return Err(format!(
+                    "duplicate native operation address {:?}: {} at operation {first} and {} at operation {position}",
+                    operation.address,
+                    self.operations[first].route.label(),
+                    operation.route.label(),
+                ));
             }
             if operation.operands.iter().any(|operand| {
                 matches!(operand.source, OperandSource::PriorResult(prior)
@@ -536,6 +553,25 @@ impl OperationEffect {
 }
 
 impl OperationRoute {
+    /// Name the route family in a diagnostic without exposing its closed carriers.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Race(_) => "race",
+            Self::Closure(_) => "closure binding",
+            Self::Compare(_) => "comparison",
+            Self::Collection(_) => "collection operation",
+            Self::Membership(_) => "membership",
+            Self::ScalarRead(_) => "scalar cell read",
+            Self::ScalarWrite(_) => "scalar cell write",
+            Self::Call(_) => "call",
+            Self::Format(FormatOperation::Text) => "literal text",
+            Self::Format(FormatOperation::Scalar { .. }) => "scalar format",
+            Self::Format(FormatOperation::Native(_)) => "native format",
+            Self::Inline => "inline",
+            Self::Refusal(_) => "refusal",
+        }
+    }
+
     /// A semantic route can borrow only the effect kinds it is able to execute.
     fn validate(&self, effects: &[OperationEffect], operands: usize) -> Result<(), String> {
         let target = |position| matches!(effects.get(position), Some(OperationEffect::Target { .. }));
