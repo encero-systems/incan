@@ -5,9 +5,16 @@ description: Run a high-thoroughness end-to-end implementation loop using clean 
 
 # Ralph Loop
 
-Use this skill when the user wants more than basic delegation. The goal is not "parallelize some work"; the goal is to carry a scoped task through planning, implementation, review, integration, and ship-ready artifacts with explicit backpressure.
+Use this skill when the user wants more than basic delegation. The goal is not "parallelize some work"; the goal is to carry a planned task through implementation, review, integration, and ship-ready artifacts with explicit backpressure.
 
-Keep `orchestrate-parallel-work` generic. Use this skill as the opinionated wrapper around it.
+This skill executes plans; it does not author them. The chain is `create-project-plan` -> `create-plan` -> `ralph-loop` -> `orchestrate-parallel-work`:
+
+- `create-project-plan` decides what the project is: destination, non-goals, acceptance contract, open decisions, slices.
+- `create-plan` plans one slice.
+- `ralph-loop` runs the slices through plan -> do -> check -> act.
+- `orchestrate-parallel-work` fans a decomposable step out to workers.
+
+Dependencies point one way. This skill calls the other three; the two planning skills never refer to this one, and `orchestrate-parallel-work` stays generic. Use this skill as the opinionated wrapper around it.
 
 ## Core stance
 
@@ -16,7 +23,8 @@ Keep `orchestrate-parallel-work` generic. Use this skill as the opinionated wrap
 - Treat user-facing docs and versioning as part of implementation, not optional closeout polish.
 - Optimize for end-to-end correctness, not maximal concurrency.
 - Use clean worktrees for real implementation slices.
-- For milestone, RFC-wide, or compiler-boundary work, define the acceptance contract before implementation starts. The contract should name required boundary parity coverage, downstream acceptance lanes, docs/generated-reference gates, performance/progress gates, and any criteria that must be satisfied before an RC or publish step.
+- For milestone, RFC-wide, or compiler-boundary work, the acceptance contract exists before implementation starts. It comes from the project plan; the loop verifies it and never writes or weakens it.
+- An unresolved decision is never a slice. It goes back to the project plan's open decisions, and the slices it blocks wait.
 - For language or stdlib work that is meant to be implemented in Incan, dogfood Incan rather than creating a thin `.incn` facade over a custom Rust backend. Direct `from rust::` imports of existing crates and primitives are acceptable when the `.incn` module still owns the behavior; bespoke `incan_std_<component>::feature` Rust modules that hide the feature logic are not acceptable unless the maintainer explicitly asks for that backend boundary.
 - Do not let workers assume Incan cannot express something. Before choosing Rust/backend fallback or narrowing a design, workers must inspect current `.incn` precedents, parser/typechecker/codegen tests, or run a small probe and record the specific capability evidence.
 - Every implementation must land in a fresh worktree rooted under `WORKTREE_ROOT` so VS Code picks it up. `WORKTREE_ROOT` must resolve to the primary repository's shared sibling `tmp/` directory; do not implement in the system `/tmp`, `/private/tmp`, or in the main repo checkout.
@@ -41,7 +49,7 @@ Keep `orchestrate-parallel-work` generic. Use this skill as the opinionated wrap
 
 Use these meanings consistently:
 
-- **Plan**: confirm scope, define slices, create task state, decide the next concrete increment
+- **Plan**: confirm scope against the project plan, register its slices, create task state, decide the next concrete increment
 - **Do**: implement the planned increment in the owned slice
 - **Check**: verify behavior, run review, compare delivered work against the requested scope
 - **Act**: either accept and move forward, repair findings, or go back to planning when scope is not actually satisfied
@@ -50,6 +58,7 @@ Important:
 
 - Review findings that are simple defects belong in **Act -> fix**.
 - Evidence that the slice or integration output does not satisfy the intended scope belongs in **Act -> re-plan**.
+- Re-planning has two levels. A slice that missed its own scope is re-planned with `create-plan`. Evidence that the slices, the acceptance contract, or a closed decision are wrong is a project-plan problem: revise the plan with `create-project-plan` before any further implementation.
 - Do not treat “missing promised behavior” as just another lint item. That is a planning/state problem first.
 
 ## Scope and state isolation
@@ -93,9 +102,9 @@ Consumer repositories such as IncQL may be used to reproduce, verify, or accepta
 Do not use this for:
 
 - a small task where one agent can finish faster than the orchestration overhead
-- a tightly coupled design problem with one unresolved architectural decision
+- a tightly coupled design problem with one unresolved architectural decision; record it as an open decision with `create-project-plan` instead
 - multiple workers that would need to edit the same files or shared API surface
-- tasks where the user wants a plan only
+- tasks where the user wants a plan only; use `create-project-plan` for a project and `create-plan` for one change
 
 ## Workflow
 
@@ -114,7 +123,7 @@ In RFC intake mode:
    - scope that should be split before implementation
 5. If the RFC is still `Draft` and design is settled, use `bump-rfc` to move it to `Planned`.
 6. If implementation is actually being picked up now, use `bump-rfc` to move it to `In Progress`. For this skill, the parent Ralph loop itself counts as "a contributor has picked up the work"; a child loop does not need its own PR or branch-level ceremony.
-7. Use the RFC's `Implementation Plan` and `Progress Checklist` as the source of truth for implementation phases. If they are missing or weak, strengthen them before spawning workers.
+7. Use the RFC's `Implementation Plan` and `Progress Checklist` as the source of truth for implementation phases. They are the project plan's slice list. If they are missing or weak, or the RFC has no acceptance contract, run `create-project-plan` on the RFC before spawning workers.
 8. Establish the docs/version baseline up front: verify the repo's actual dev version from the source-of-truth metadata, identify which user-facing docs must change if the feature lands, and do not assume an older release line from stale release notes or worker worktrees.
 
 Do not quietly force an RFC past open design questions. Stop and ask the user.
@@ -127,7 +136,7 @@ Resolve the line first:
 
 1. Find the open parent issue whose title contains `-dev.N:`. Stop and ask if there is not exactly one.
 2. List its sub-issues. Each open sub-issue is one unit of work. A sub-issue that has sub-issues of its own is still one unit: its children are part of its scope.
-3. Read each unit's brief from its issue body: Scope, Acceptance and Depends on. Where the body has a `0.6 plan` section, that section is the brief.
+3. Read each unit's brief from its issue body: Scope, Acceptance and Depends on. Where the body has a `0.6 plan` section, that section is the brief. The parent issue and its sub-issues are the line's project plan; the loop does not rewrite them.
 4. If `.agents/state/dev-lines/` exists, read `github-map.json` there and the story file it names for the issue. Its `Working notes` list existing branches, patches and handoffs. This directory is local and private; work from the issue alone when it is absent.
 5. The line's branch is `<version>-dev.N`. If it does not exist, create it at the previous line's proven head, and push it. The loop puts no commit of its own on the line's branch.
 6. The line's first PR, at the bottom of its stack, is its version bump: one commit, based on the line's branch. Search the tree for every earlier dev version, not only the previous line's (`git grep -n '0\.6\.0-dev\.'`), and update each mention that names the toolchain in use, keeping historical ones. This includes the learning pages that `workspaces/docs-site/scripts/check_learning_journey.incn` checks: the `Verified` field of each tutorial it lists, and `docs/_snippets/learning/development_toolchain.md`.
@@ -156,7 +165,15 @@ The boundary, once every remaining sub-issue has a PR:
 
 If the user set a usage limit for the run, check it before starting each issue, and stop at it.
 
-### 1. Confirm the scope
+### 1. Load the plan and confirm the scope
+
+Find the project plan first: a `.project-plan.md` file the user names, the parent issue and sub-issues of a dev line, or an RFC's `Implementation Plan` and `Progress Checklist`.
+
+- Multi-slice work with no project plan: run `create-project-plan` and get the plan accepted before going on.
+- A plan with open decisions: slices they block do not start. If every remaining slice is blocked, stop and report the decisions.
+- A single bounded change needs no project plan; `create-plan` in step 5 is enough.
+
+Check the plan against the latest user instruction. Where they differ, the instruction wins and the plan is revised first; the loop does not quietly execute a plan the user has moved away from.
 
 Restate the requested end-state before starting execution. Confirm:
 
@@ -266,14 +283,7 @@ Before spawning workers, identify:
 - whether the task is on a `-dev.N` line and therefore needs a version bump
 - the authored user-facing docs that must be updated if the change is user-visible
 
-For milestone, RFC-wide, or compiler-boundary work, also write an `## Acceptance Contract` section into `STATE_ROOT/overview.md` before implementation starts. Include:
-
-- the local/direct behavior that must work,
-- import, reexport/facade, package-consumer, test-batch, dependency, or vocab boundaries that can observe the behavior,
-- downstream acceptance lanes such as IncQL when the surface is exercised there,
-- performance or progress-output expectations when the change touches prewarm, test runner, metadata, or CI paths,
-- docs, rustdocs, generated-reference, release-note, or RFC lifecycle gates,
-- explicit non-applicable boundaries, with a short reason.
+For milestone, RFC-wide, or compiler-boundary work, copy the project plan's acceptance contract into an `## Acceptance Contract` section of `STATE_ROOT/overview.md` before implementation starts, with the slice that carries each item. `create-project-plan` defines what the contract contains. If the plan has no contract, that is a gap in the plan: go back to step 1.
 
 Do not defer this acceptance contract to release-branch closeout. The release branch should verify the contract, not discover it.
 
@@ -281,9 +291,11 @@ Do not treat RFC edits or release notes alone as sufficient user documentation.
 
 ### 4. Decide whether parallelism is justified
 
+The project plan already names the slices, their ownership, and which of them can be worked at the same time. Take the slices from it; do not re-derive them here. What this step decides is execution: whether those slices run in parallel or one after another.
+
 Before spawning workers, decide whether the task actually decomposes cleanly. If it does not, keep the work local and continue as a single-agent Ralph loop.
 
-When it does decompose, hand off to `orchestrate-parallel-work` for slice definition, ownership, and worktree isolation under `WORKTREE_ROOT`. Pass the resolved `WORKTREE_ROOT`, loop-specific `.ralph-cache/<loop-id>/` root, and 20 GiB ceiling as mandatory inputs; the delegated orchestrator and workers must not recompute or override their own temporary root.
+When it does decompose, hand off to `orchestrate-parallel-work` for worker contracts and worktree isolation under `WORKTREE_ROOT`, passing the plan's slices and ownership as its slice definition. Pass the resolved `WORKTREE_ROOT`, loop-specific `.ralph-cache/<loop-id>/` root, and 20 GiB ceiling as mandatory inputs; the delegated orchestrator and workers must not recompute or override their own temporary root.
 
 If the task came from an RFC:
 
@@ -515,7 +527,8 @@ If the task teaches a durable lesson about orchestration, testing, or worktree h
 - `start-work`: use once to resolve context and branch strategy before decomposition
 - `review-rfc`: use first in RFC intake mode
 - `bump-rfc`: use to move a settled RFC into `Planned` and then `In Progress` before phase execution, and to move fully implemented RFC-driven work to `Implemented` before PR review/publication; stop and ask the user if open questions or blockers remain
-- `create-plan`: each worker uses it for its own slice; the orchestrator may also use it if the whole task still needs a settled plan
+- `create-project-plan`: owns the project plan this loop executes; run it first when multi-slice work has none, and again whenever the slices, acceptance contract, or a closed decision prove wrong
+- `create-plan`: each worker uses it for its own slice
 - `orchestrate-parallel-work`: use it for decomposition, worker ownership, and isolation
 - `review`: report-only detector for smaller worker slices and local integration checks
 - `review-orchestrate`: preferred detector for broad integrated outputs or slices that are themselves wide enough to justify specialized reviewers
@@ -542,6 +555,10 @@ Do not recurse `ralph-loop` indefinitely. A child loop is a phase owner, not ano
 - [ ] If the input was an RFC, `bump-rfc` moved it to `In Progress` only after design was settled and work was actually being picked up
 - [ ] If the input was an RFC, child loops were derived from implementation phases or checklist groups
 - [ ] Child loops did not spawn further `ralph-loop` children
+- [ ] A project plan existed, or was created with `create-project-plan`, before multi-slice work started
+- [ ] No slice blocked by an open decision was started, and no agent closed a `maintainer` decision
+- [ ] The acceptance contract in `STATE_ROOT/overview.md` came from the project plan
+- [ ] Project-level re-planning went through `create-project-plan`, not through edits inside the loop
 - [ ] Scope was restated and confirmed before execution
 - [ ] Loop identity was written before workers were spawned or resumed
 - [ ] Existing durable state was filtered by loop identity before choosing work
