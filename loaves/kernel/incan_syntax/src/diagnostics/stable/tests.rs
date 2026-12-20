@@ -202,6 +202,31 @@ fn retired_sdk_diagnostics_keep_catalog_explanations() -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// Catalog guidance names only command forms the toolchain accepts: a library is built from its entry source file.
+#[test]
+fn catalog_guidance_names_the_current_library_build() -> Result<(), Box<dyn std::error::Error>> {
+    let import = explain("INCAN-I0001").ok_or("missing catalog explanation for INCAN-I0001")?;
+    assert!(
+        import
+            .common_causes
+            .iter()
+            .any(|cause| cause.contains("`incan build src/lib.incn`")),
+        "{:?}",
+        import.common_causes
+    );
+    for entry in super::catalog_entries() {
+        let guidance = [entry.summary, entry.explanation]
+            .into_iter()
+            .chain(entry.examples.iter().copied())
+            .chain(entry.common_causes.iter().copied())
+            .chain(entry.fixes.iter().copied());
+        for text in guidance {
+            assert!(!text.contains("--lib"), "{}: {text}", entry.code);
+        }
+    }
+    Ok(())
+}
+
 /// Active provider import refusals retain distinct stable codes and explanations.
 #[test]
 fn provider_import_failures_use_distinct_stable_codes() {

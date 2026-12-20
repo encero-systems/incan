@@ -574,7 +574,7 @@ pub(super) const IMPORT: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     examples: &["from missing import value", "from pub::unknown import helper"],
     common_causes: &[
         "The imported module does not exist relative to the source root.",
-        "A dependency library has not been built with `incan build --lib`.",
+        "A dependency library has not been built with `incan build src/lib.incn`.",
         "The symbol exists but is not exported publicly.",
     ],
     fixes: &[
