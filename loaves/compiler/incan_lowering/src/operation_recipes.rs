@@ -368,7 +368,11 @@ impl OperationClosure {
                     let access = match capture.access {
                         ClosureCaptureAccess::Copy => OperandAccess::Copy,
                         ClosureCaptureAccess::Move => OperandAccess::Move,
-                        _ => return Err("scoped evaluator has an incompatible capture instruction"),
+                        ClosureCaptureAccess::Shared => OperandAccess::Shared,
+                        ClosureCaptureAccess::Exclusive => OperandAccess::Exclusive,
+                        ClosureCaptureAccess::Clone => {
+                            return Err("scoped evaluator has an incompatible capture instruction");
+                        }
                     };
                     Ok(OperationOperand {
                         source: OperandSource::Local(capture.source),

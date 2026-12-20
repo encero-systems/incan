@@ -438,7 +438,8 @@ fn project(
     Some(closure)
 }
 
-/// Identify a direct evaluator whose binding needs no unclosed loan or default.
+/// Identify a direct evaluator whose binding needs no default and whose every capture has a typed instruction: a
+/// copied or moved whole scalar, or a retained shared or exclusive loan of a local or one of its fields.
 pub(crate) fn has_scoped_evaluator(body: &Body, site: &ClosureFrameFacts) -> bool {
     site.branches.is_empty()
         && !site.defaults.contains(&true)
@@ -447,20 +448,23 @@ pub(crate) fn has_scoped_evaluator(body: &Body, site: &ClosureFrameFacts) -> boo
             .capture_sources
             .iter()
             .zip(&site.captures)
-            .all(|(source, binding)| {
-                !source.is_projected()
-                    && matches!(source.access, ClosureCaptureAccess::Copy | ClosureCaptureAccess::Move)
-                    && body.locals.get(*binding).is_some_and(|local| {
-                        matches!(
-                            local.ty,
-                            IncanType::Primitive(
-                                IncanPrimitiveType::Int
-                                    | IncanPrimitiveType::Float
-                                    | IncanPrimitiveType::Bool
-                                    | IncanPrimitiveType::Unit
+            .all(|(source, binding)| match source.access {
+                ClosureCaptureAccess::Shared | ClosureCaptureAccess::Exclusive => true,
+                ClosureCaptureAccess::Copy | ClosureCaptureAccess::Move => {
+                    !source.is_projected()
+                        && body.locals.get(*binding).is_some_and(|local| {
+                            matches!(
+                                local.ty,
+                                IncanType::Primitive(
+                                    IncanPrimitiveType::Int
+                                        | IncanPrimitiveType::Float
+                                        | IncanPrimitiveType::Bool
+                                        | IncanPrimitiveType::Unit
+                                )
                             )
-                        )
-                    })
+                        })
+                }
+                ClosureCaptureAccess::Clone => false,
             })
 }
 

@@ -6,7 +6,7 @@ use incan_mir_plan_native::operation_recipe::{
 use incan_mir_plan_native::{Callee, CalleeKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{BodyIrModule, Operand as SourceOperand, OwnershipFact};
 
-use super::{ClosureExpression, assign_callable, construct_environment, lift_closure, synthesize};
+use super::{ClosureExpression, assign_callable, capture_operand, construct_environment, lift_closure, synthesize};
 use crate::frame::{Builder, read_place, temporary, value_type};
 use crate::partial_callables::{default_flags, record_partial};
 use crate::plan_indices::{plan_index, table_position};
@@ -64,9 +64,18 @@ pub(super) fn lower_declared_closure(
         None => return Err("checked closure binding has no capture environment".into()),
     };
     let mut operands = Vec::with_capacity(capture_count);
-    for (value, carrier) in closure.captures.iter().zip(captures) {
-        let value = crate::checked_values::scalar_operand(builder, value, span)?;
-        if value_type(builder, &value)? != carrier.ty {
+    let instructions = recipe.operands.iter().zip(closure.captures).zip(closure.capture_locals);
+    for (((instruction, value), &binding), carrier) in instructions.zip(captures) {
+        // A retained loan is lent from its checked place, field path included; a scalar is copied or moved whole.
+        let (value, ty) = match instruction.access {
+            OperandAccess::Shared | OperandAccess::Exclusive => capture_operand(builder, value, binding, span)?,
+            _ => {
+                let value = crate::checked_values::scalar_operand(builder, value, span)?;
+                let ty = value_type(builder, &value)?;
+                (value, ty)
+            }
+        };
+        if ty != carrier.ty {
             return Err("checked closure capture disagrees with its declared carrier".into());
         }
         operands.push(value);
@@ -93,19 +102,24 @@ pub(super) fn lower_declared_closure(
     bind_closure_item(builder, target, abi.name.to_owned(), signature, binding.pointer, span)
 }
 
-/// Check the exact written capture local and move-or-copy instruction before materializing any environment input.
+/// Check the exact written capture local and its copy, move or loan instruction before materializing any
+/// environment input. A copied or moved scalar is the whole local; a loan may select a field of it.
 fn verify_capture(instruction: &OperationOperand, value: &SourceOperand) -> Result<(), String> {
-    if let OperandSource::Local(expected) = instruction.source
-        && let SourceOperand::Place(read) = value
-        && crate::nominal_frames::whole_slot(&read.place) == Some(expected)
-        && matches!(
-            (&instruction.access, read.fact),
-            (OperandAccess::Copy, OwnershipFact::Copy) | (OperandAccess::Move, OwnershipFact::Move)
-        )
-    {
-        Ok(())
-    } else {
-        Err("checked closure capture has a mismatched input position or access".into())
+    let SourceOperand::Place(read) = value else {
+        return Err("checked closure capture has a mismatched input position or access".into());
+    };
+    let source = match (&instruction.access, read.fact) {
+        (OperandAccess::Copy, OwnershipFact::Copy) | (OperandAccess::Move, OwnershipFact::Move) => {
+            crate::nominal_frames::whole_slot(&read.place)
+        }
+        (OperandAccess::Shared, OwnershipFact::Borrow) | (OperandAccess::Exclusive, OwnershipFact::MutBorrow) => {
+            read.place.local_id().map(|local| local.index())
+        }
+        _ => None,
+    };
+    match (&instruction.source, source) {
+        (OperandSource::Local(expected), Some(source)) if source == *expected => Ok(()),
+        _ => Err("checked closure capture has a mismatched input position or access".into()),
     }
 }
 
