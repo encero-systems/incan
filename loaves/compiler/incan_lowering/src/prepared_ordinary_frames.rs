@@ -35,7 +35,8 @@ use crate::nominal_frames::ClosedCallable;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::program_entries::{
-    PlanEntries, TestEntryAbi, async_entry_name, async_export_name, no_emitted_frames, ordinary_body,
+    PlanEntries, TestEntryAbi, async_entry_name, async_export_name, comparison_bridge_positions, no_emitted_frames,
+    ordinary_body,
 };
 use crate::runtime_calls::{
     DeclaredRuntimeUse, RuntimeRedirects, declare_compiled_runtime_frames, module_original_positions,
@@ -615,6 +616,7 @@ impl PreparedOrdinaryFrames {
             products: None,
             open_scope: None,
         };
+        let bridges = comparison_bridge_positions(&prepared.context, &inventories.models, &inventories.enums);
         let DeclaredFrames {
             positions,
             statics,
@@ -628,7 +630,7 @@ impl PreparedOrdinaryFrames {
             &inputs,
             sources,
             &mut inventories.external_declarations(),
-            pending,
+            (pending, bridges),
             (&source_context, &template_constructors),
         )?;
         crate::callable_methods::declare_boxed_adopter_bridges(
@@ -754,7 +756,7 @@ impl PreparedOrdinaryFrames {
         inputs: &SourceInputs,
         sources: &[String],
         externals: &mut ExternalBatch<'_>,
-        declarations: PendingDeclarations,
+        (declarations, bridges): (PendingDeclarations, Vec<usize>),
         templates: (&BodyIrModule, &ConstructorIndex),
     ) -> Result<DeclaredFrames, String> {
         let locations: Vec<_> = sources.iter().map(|text| SourcePositions::new(text)).collect();
@@ -863,7 +865,7 @@ impl PreparedOrdinaryFrames {
             (owners, &locations, sources),
             (entry_source, kind, inputs),
             templates,
-            declarations.callables,
+            (declarations.callables, bridges),
             externals,
             PendingRoster {
                 frame_positions,
@@ -951,7 +953,7 @@ impl PreparedOrdinaryFrames {
         (owners, locations, sources): (&[String], &[SourcePositions<'_>], &[String]),
         (entry_source, kind, inputs): (usize, &str, &SourceInputs),
         templates: (&BodyIrModule, &ConstructorIndex),
-        callables: Vec<ClosedCallable>,
+        (callables, bridges): (Vec<ClosedCallable>, Vec<usize>),
         externals: &mut ExternalBatch<'_>,
         roster: PendingRoster,
     ) -> Result<DeclaredFrames, String> {
@@ -973,6 +975,7 @@ impl PreparedOrdinaryFrames {
             &mut statics,
         )?;
         self.declare_required_callables(
+            &bridges,
             owners,
             locations,
             sources,

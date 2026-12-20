@@ -1127,18 +1127,35 @@ pub fn comparison_bridge_instances(
     models: &[ModelDeclaration],
     enums: &[EnumDeclaration],
 ) -> Vec<Instance> {
-    let mut bridge_bodies: Vec<String> = Vec::new();
-    for declaration in models {
-        bridge_bodies.extend(declaration.comparison_methods.iter().cloned());
-    }
-    for declaration in enums {
-        bridge_bodies.extend(declaration.comparison_methods.iter().cloned());
-    }
     let mut instances = Vec::new();
-    for body in &context.bodies {
-        if is_lazy_method_body(context, body) && bridge_bodies.contains(&function_name(context, body)) {
-            request_instance(&mut instances, body, Vec::new(), Vec::new(), false);
-        }
+    for position in comparison_bridge_positions(context, models, enums) {
+        request_instance(&mut instances, &context.bodies[position], Vec::new(), Vec::new(), false);
     }
     instances
+}
+
+/// The lazy method bodies that native comparison bridges call. No checked call selects them: an inherited trait
+/// default reaches the program only through the bridge that forwards a native comparison to it.
+pub(crate) fn comparison_bridge_positions(
+    context: &BodyIrModule,
+    models: &[ModelDeclaration],
+    enums: &[EnumDeclaration],
+) -> Vec<usize> {
+    let bridge_bodies: Vec<&String> = models
+        .iter()
+        .flat_map(|declaration| &declaration.comparison_methods)
+        .chain(enums.iter().flat_map(|declaration| &declaration.comparison_methods))
+        .collect();
+    if bridge_bodies.is_empty() {
+        return Vec::new();
+    }
+    context
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| {
+            is_lazy_method_body(context, body) && bridge_bodies.contains(&&function_name(context, body))
+        })
+        .map(|(position, _)| position)
+        .collect()
 }
