@@ -245,7 +245,7 @@ Both types find positions by binary search, so membership, `index_of()` and `sor
 | API | Returns | Description |
 | --- | --- | --- |
 | `ChainMap.from_layers(layers: list[OrderedDict[K, V]])` | `ChainMap[K, V]` | Construct a layered map. |
-| `chain[key]` | `V` | Return the first matching value, asking the layers in precedence order. Missing keys fail through builtin list indexing behavior. |
+| `chain[key]` | `V` | Return the first matching value, asking the layers in precedence order. Raises `KeyError` when no layer holds the key. |
 | `chain.set(key, value)` | `None` | Write to the first writable mapping layer, changing that layer in place. |
 | `chain.contains(key)` | `bool` | Whether any layer contains the key, asking the layers in precedence order. |
 | `chain.keys()` | `list[K]` | Distinct visible keys, in one pass over the layers. |

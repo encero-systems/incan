@@ -227,18 +227,16 @@ def _chain_items[K with (Clone, Eq), V with Clone](layers: Borrowed[list[Ordered
     """
     Return the visible pairs in one walk from the highest-precedence layer; a shadowed value is never copied.
 
-    Keys within one layer are distinct, so each key is compared only with the keys that higher layers showed.
+    Keys within one layer are distinct, so each key is compared only with the keys of the pairs higher layers showed.
     """
     mut out: list[Tuple[K, V]] = []
-    mut visible: list[K] = []
     for layer_index in range(len(layers) - 1, -1, -1):
         layer: Borrowed[OrderedDict[K, V]] = list_get(layers, layer_index)
-        shown_above = len(visible)
+        shown_above = len(out)
         # `len()` does not yet accept a borrowed model, so the length hook is called directly.
         for entry_index in range(layer.__len__()):
             key = layer.key_at(entry_index)
-            if not _is_shadowed(visible, shown_above, key):
-                visible.append(key.clone())
+            if not _is_shadowed_pair(out, shown_above, key):
                 out.append((key, layer.value_at(entry_index)))
     return out
 
@@ -247,5 +245,13 @@ def _is_shadowed[K with (Clone, Eq)](visible: list[K], shown_above: int, key: K)
     """Return whether one of the first `shown_above` visible keys equals `key`, stopping at the first that does."""
     for index in range(shown_above):
         if visible[index] == key:
+            return true
+    return false
+
+
+def _is_shadowed_pair[K with (Clone, Eq), V with Clone](pairs: list[Tuple[K, V]], shown_above: int, key: K) -> bool:
+    """Return whether the key of one of the first `shown_above` pairs equals `key`, stopping at the first that does."""
+    for index in range(shown_above):
+        if pairs[index][0] == key:
             return true
     return false
