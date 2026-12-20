@@ -16,6 +16,7 @@ mod explicit_calls;
 mod invocations_and_accesses;
 mod lazy_reader_control_flow;
 mod one_type;
+mod parameter_views;
 mod signature_block;
 mod signature_package;
 mod signature_real_source;

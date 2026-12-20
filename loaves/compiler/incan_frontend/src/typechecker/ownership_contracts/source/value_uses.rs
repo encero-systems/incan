@@ -51,6 +51,19 @@ pub(super) struct ValueUsePlan {
     result_map_err: Option<ResultMapErrUse>,
 }
 
+/// Whether a place reads through at least one element and otherwise only stored fields: a value the caller can copy
+/// out without passing the parameter on.
+fn element_field_path(projection: &[super::Projection]) -> bool {
+    projection
+        .iter()
+        .any(|step| matches!(step, super::Projection::Element(_)))
+        && projection.iter().all(|step| match step {
+            super::Projection::Element(_) => true,
+            super::Projection::Field(field) => field.kind == SemanticSourceTargetKind::Field,
+            _ => false,
+        })
+}
+
 impl Builder<'_> {
     /// Compare two checked value types through the nominal scope this builder retained.
     fn same_source_value_type(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
@@ -444,7 +457,8 @@ impl Builder<'_> {
     }
 
     /// Whether an immutable slot may read this checked projection. Observing a scalar argument does not give a
-    /// constructor authority to retain the same element in a new object.
+    /// constructor authority to retain the same element in a new object. An observation of a plain parameter's element
+    /// field reads it in place, also through a read-only view of that parameter.
     fn immutable_projection_read(
         &mut self,
         value: &Spanned<Expr>,
@@ -471,7 +485,15 @@ impl Builder<'_> {
         let element_loan = path
             .through
             .is_some_and(|loan| self.independent_element_loan(loan, &path.place));
-        if (path.through.is_some() && !element_loan)
+        // A plain parameter only: explicit ownership keeps its own transfer and borrow rules.
+        let parameter_read = observation_only
+            && identity.kind == SemanticSourceTargetKind::Parameter
+            && !self.constrained.contains(&path.place.root)
+            && !self.dispatched_projection(value)
+            && path
+                .through
+                .is_none_or(|loan| self.parameter_view_loan(loan, &path.place));
+        if (path.through.is_some() && !element_loan && !parameter_read)
             || self.borrowed_inputs.contains(&path.place.root)
             || self.graph.local_loans.contains_key(identity)
             || self.graph.dependent_locals.contains_key(identity)
@@ -483,6 +505,9 @@ impl Builder<'_> {
                 .is_some_and(|permission| !permission.exclusive && !permission.writable && permission.transferable)
         {
             return false;
+        }
+        if parameter_read {
+            return element_field_path(&path.place.projection);
         }
         match path.place.projection.as_slice() {
             [super::Projection::Element(_)] => {
@@ -531,6 +556,31 @@ impl Builder<'_> {
                 Root::Binding(parameter) if parameter.kind == SemanticSourceTargetKind::Parameter)
             && !self.borrowed_inputs.contains(&lent.source.root)
             && !self.constrained.contains(&lent.source.root)
+    }
+
+    /// Whether a place expression passes through an operator the checker dispatched to a method, such as an authored
+    /// `__getitem__`: its value is that call's result, not the stored place.
+    fn dispatched_projection(&self, mut expression: &Spanned<Expr>) -> bool {
+        loop {
+            if self.checker.type_info.resolved_operator_call(expression.span).is_some() {
+                return true;
+            }
+            match &expression.node {
+                Expr::Paren(base) | Expr::Field(base, _) | Expr::Index(base, _) => expression = base,
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether a loan is a read-only view of the parameter the place reads, such as the view a call returns
+    /// (`view = table.entry_view()`). The parameter is immutable, so reading through the view observes its storage.
+    fn parameter_view_loan(&self, loan: super::LoanId, place: &super::Place) -> bool {
+        self.graph.loans.get(loan.0).is_some_and(|lent| {
+            lent.kind == super::LoanKind::Shared
+                && !lent.writable
+                && lent.source.root == place.root
+                && place.projection.starts_with(&lent.source.projection)
+        })
     }
 
     /// The read-only loan a bare `name = place` declaration takes of its place (RFC 129), when this is one.
