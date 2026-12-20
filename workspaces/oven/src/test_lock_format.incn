@@ -170,7 +170,7 @@ pub def test_two_versions_of_one_loaf_remain_distinct() -> Result[None, str]:
     assert len(matches) == 2
     assert sorted([entry.version for entry in matches]) == ["0.2.17", "0.3.4"]
     assert graph_identity(lock)? == lock.graph
-    original_stamp = lock.toolchain.identity
+    original_stamp = lock.toolchain.identity.clone()
     lock.toolchain.identity = "different-build"
     assert graph_identity(lock)? != lock.graph, "the full closure omitted the compiler stamp"
     lock.toolchain.identity = original_stamp
