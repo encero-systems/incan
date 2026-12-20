@@ -60,6 +60,7 @@ fn owner_collection_arguments_keep_value_parameters_owned() -> Result<(), String
         default: CallableParamDefault::Required,
         mutable,
         native_owned: false,
+        native_vector: false,
         input_access: IncanInputAccess::Inferred,
     };
     body.params = vec![parameter(0, "value", false), parameter(1, "slot", true)];
@@ -220,6 +221,7 @@ fn generic_instance_requests_select_the_exact_overload() -> Result<(), String> {
         default: CallableParamDefault::Required,
         mutable: false,
         native_owned: false,
+        native_vector: false,
         input_access: IncanInputAccess::Inferred,
     }];
     let mut module = BodyIrModule::declarations_only("app".into());

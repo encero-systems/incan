@@ -171,6 +171,7 @@ model! { CallableParam {
     default: 0x37a8eec1ce19,
     mutable: 0x1da805f3d03b,
     native_owned: 0xa6cbca317c1a,
+    native_vector: 0x016671f4b5f6,
     input_access: 0x2b237b58d072,
 } }
 

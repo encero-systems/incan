@@ -1035,7 +1035,7 @@ pub(super) fn walk(statements: &[bir::Statement], visit: &mut impl FnMut(&bir::S
 }
 
 /// Visit each lexical statement with its next sibling, never treating the end of one branch as adjacent to another.
-fn walk_neighbors<'a>(
+pub(in crate::body_ir) fn walk_neighbors<'a>(
     statements: &'a [bir::Statement],
     visit: &mut impl FnMut(&'a bir::Statement, Option<&'a bir::Statement>),
 ) {

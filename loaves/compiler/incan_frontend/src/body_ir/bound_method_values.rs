@@ -166,6 +166,7 @@ impl BodyBuilder<'_, '_> {
                 default: bir::CallableParamDefault::Required,
                 mutable: parameter.is_mut,
                 native_owned: parameter.native_owned,
+                native_vector: false,
                 input_access: parameter.input_access,
             });
         }

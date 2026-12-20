@@ -161,6 +161,12 @@ pub struct CallableParam {
     /// The local may still be mutable; that does not turn this by-value ABI into an exclusive caller loan.
     #[serde(default)]
     pub native_owned: bool,
+    /// The body views this list input as a native vector, through a checked Rust call that takes `Vec[T]`,
+    /// `Borrowed[Vec[T]]` or `BorrowedMut[Vec[T]]`. The frame then receives the caller's vector and is never lent a
+    /// slice, so the view keeps the caller's storage, capacity included. With `native_owned` this is the parameter's
+    /// one native collection boundary, recorded on the declaration so the provider and every caller agree.
+    #[serde(default)]
+    pub native_vector: bool,
     /// Checked explicit source input access, separate from binding mutation and native collection ownership.
     #[serde(default)]
     pub input_access: crate::IncanInputAccess,

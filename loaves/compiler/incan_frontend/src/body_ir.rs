@@ -403,6 +403,8 @@ struct BodyBuilder<'type_info, 'source> {
     input_body: Result<Option<crate::typechecker::CheckedInputBody<'type_info>>, &'static str>,
     /// Canonical whole owners authenticated by complete source-access coverage before branch lowering.
     input_transfer_subjects: std::collections::BTreeSet<CanonicalSymbolId>,
+    /// The argument roots checked Rust calls take as native vectors (`vector_views`).
+    vector_view_sources: Vec<bir::LocalId>,
     /// Complete source path coverage permits omitting a structurally unreachable statement suffix.
     input_paths_checked: bool,
     /// Actual whole non-Copy Owned initializer assignments retained for staged conditional cleanup.
@@ -680,6 +682,7 @@ mod seed_facts;
 mod text_codecs;
 mod trait_returns;
 mod trait_values;
+mod vector_views;
 mod work;
 
 mod primitives;

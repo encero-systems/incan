@@ -3,7 +3,7 @@
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, BodyIrLoweringFacts, CanonicalSymbolId, CompilerNodeId, HirSourceSpan,
     IncanCallableParamKind, IncanType, TypeCheckInfo, ast, bir, decorated_bindings, hir_span, parameter_types,
-    registry_descriptions, registry_effects,
+    registry_descriptions, registry_effects, vector_views,
 };
 use crate::symbols::ResolvedType;
 use crate::typechecker::FunctionBindingInfo;
@@ -353,6 +353,7 @@ pub(super) fn lower_function_body(
     ));
     let returned_view = result_dependency(&builder);
     let callable_representation = function_callable_representation(&mut builder, function, decl_span, &param_locals);
+    vector_views::retain_vector_inputs(&mut params, &stmts, &builder.vector_view_sources);
     bir::Body {
         type_parameters: builder.type_parameters,
         trait_default_instantiation: None,
@@ -498,6 +499,7 @@ pub(super) fn lower_method_body(
     for (slot, template) in self_parameters {
         params[slot].ty = template;
     }
+    vector_views::retain_vector_inputs(&mut params, &stmts, &builder.vector_view_sources);
     Some(bir::Body {
         trait_default_instantiation: None,
         nominal_instantiation: Vec::new(),
@@ -879,6 +881,7 @@ fn lower_method_parameters(
             mutable,
             input_access: incan_semantics_core::IncanInputAccess::Inferred,
             native_owned: false,
+            native_vector: false,
         });
     }
     let mut ordinary_param_locals = Vec::with_capacity(method.params.len());
@@ -942,6 +945,7 @@ fn lower_callable_parameters(
             default: builder.lower_callable_default(param.node.default.as_ref(), scope),
             mutable: param.node.is_mut,
             input_access: incan_semantics_core::IncanInputAccess::Inferred,
+            native_vector: false,
             native_owned: binding
                 .and_then(|binding| binding.params.get(index))
                 .is_some_and(|parameter| {

@@ -22,6 +22,7 @@ fn list_parameter(access: IncanInputAccess, mutable: bool) -> CallableParam {
         default: CallableParamDefault::Required,
         mutable,
         native_owned: false,
+        native_vector: false,
         input_access: access,
     }
 }
@@ -71,6 +72,25 @@ fn read_only_list_frame_slots_are_slices() -> Result<(), String> {
     let bytes = PlanType::List(ListLeaf::U8, 1);
     let lent_bytes = PlanType::ListRef(ListLeaf::U8, 1);
     assert!(stored_parameter_type(&body, &list_parameter(inferred, false), bytes)? == lent_bytes);
+    Ok(())
+}
+
+/// A list input the body views as a native vector receives the caller's vector, inferred or explicitly shared, so the
+/// view keeps the caller's storage; the frame and every caller read the fact from the same declaration.
+#[test]
+fn vector_viewed_list_inputs_keep_the_callers_vector() -> Result<(), String> {
+    let list = PlanType::List(ListLeaf::Int, 1);
+    let vector = PlanType::ListRef(ListLeaf::Int, 1);
+    let body = empty_body("spare");
+    for access in [
+        IncanInputAccess::Inferred,
+        IncanInputAccess::InferredShared,
+        IncanInputAccess::Shared,
+    ] {
+        let mut viewed = list_parameter(access, false);
+        viewed.native_vector = true;
+        assert!(stored_parameter_type(&body, &viewed, list.clone())? == vector);
+    }
     Ok(())
 }
 

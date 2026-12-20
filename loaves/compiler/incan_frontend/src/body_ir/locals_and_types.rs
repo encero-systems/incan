@@ -22,6 +22,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             type_info: lowering_facts.type_info,
             input_body: Ok(None),
             input_transfer_subjects: std::collections::BTreeSet::new(),
+            vector_view_sources: Vec::new(),
             input_paths_checked: false,
             input_owned_initializers: Vec::new(),
             nested_input_requirements: None,

@@ -199,6 +199,7 @@ fn partial_parameters(
                 mutable: parameter.is_mut,
                 input_access: incan_semantics_core::IncanInputAccess::Inferred,
                 native_owned,
+                native_vector: false,
             };
             super::input_access::apply(&mut projected, builder.type_info, owner, index);
             projected

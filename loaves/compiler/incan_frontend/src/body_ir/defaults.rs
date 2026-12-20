@@ -60,6 +60,7 @@ fn field_default_frame(
             mutable: false,
             input_access: incan_semantics_core::IncanInputAccess::Inferred,
             native_owned: false,
+            native_vector: false,
         });
     }
 

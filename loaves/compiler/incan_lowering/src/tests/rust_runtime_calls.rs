@@ -183,6 +183,7 @@ fn governed_frame(module: &mut BodyIrModule, name: &str, is_async: bool) -> (Str
         default: CallableParamDefault::Required,
         mutable: false,
         native_owned: false,
+        native_vector: false,
         input_access: IncanInputAccess::Inferred,
     });
     body.param_locals.push(LocalId(0));

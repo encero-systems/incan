@@ -484,6 +484,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 default: self.lower_callable_default(param.node.default.as_ref(), scope),
                 mutable: param.node.is_mut,
                 input_access,
+                native_vector: false,
                 native_owned: self
                     .type_info
                     .expr_type(param.span)

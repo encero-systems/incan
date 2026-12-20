@@ -274,6 +274,7 @@ impl BodyBuilder<'_, '_> {
                     span,
                     default,
                     mutable: parameter.is_mut,
+                    native_vector: false,
                     native_owned: super::parameter_types::native_collection_parameter(&parameter.ty, self.type_info),
                     input_access: self
                         .type_info
@@ -594,6 +595,7 @@ impl BodyBuilder<'_, '_> {
                 default,
                 mutable: parameter.is_mut,
                 input_access: incan_semantics_core::IncanInputAccess::Inferred,
+                native_vector: false,
                 native_owned: super::parameter_types::native_collection_parameter(&parameter.ty, self.type_info),
             };
             super::input_access::apply(&mut projected, self.type_info, target.binding.identity.as_ref(), index);
