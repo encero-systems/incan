@@ -1,12 +1,15 @@
 //! Task-local authority reductions for standard runtime dispatch boundaries (RFC 104, #3535).
 
 use std::future::Future;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use incan_authority::authority::{
     AuthorityRequest, AuthorityRestrictions, INVOCATION_AUTHORITY_CHANNEL, InvocationAuthority, OperationAuthority,
-    ScopedGrant, StaticAuthority, program_current_dir, resolve_restriction,
+    ScopedGrant, StaticAuthority, resolve_restriction,
 };
+
+use crate::directory::program_current_dir;
 
 mod lexical;
 
@@ -58,18 +61,28 @@ pub fn authority_scope_text(value: &String) -> &str {
 
 /// Bind evaluated source scopes to a checked capability for a standard dispatch boundary.
 pub fn restriction_specification(declaration: &str, values: &[&str]) -> String {
-    let selected = checked_restriction(declaration, values);
+    let selected = boundary_restriction(declaration, values);
     match serde_json::to_string(&selected) {
         Ok(value) => value,
         Err(error) => panic!("cannot encode checked capability restriction: {error}"),
     }
 }
 
-/// Use the same typed declaration and physical-scope resolution for value and lexical limits.
-fn checked_restriction(declaration: &str, values: &[&str]) -> ScopedGrant {
+/// Resolve a restriction at a dispatch boundary. The boundary observes the working directory and hands it to the
+/// authority model, so value and lexical limits resolve relative physical scopes from the same observation.
+fn boundary_restriction(declaration: &str, values: &[&str]) -> ScopedGrant {
+    match program_current_dir() {
+        Ok(directory) => checked_restriction(declaration, values, &directory),
+        Err(error) => panic!("invalid capability restriction: {error}"),
+    }
+}
+
+/// Use the same typed declaration and physical-scope resolution for value and lexical limits, resolving relative
+/// physical scopes from the given `directory` only.
+fn checked_restriction(declaration: &str, values: &[&str], directory: &Path) -> ScopedGrant {
     let result = (|| -> Result<ScopedGrant, Box<dyn std::error::Error>> {
         let declaration = serde_json::from_str(declaration)?;
-        Ok(resolve_restriction(declaration, values, &program_current_dir()?)?)
+        Ok(resolve_restriction(declaration, values, directory)?)
     })();
     match result {
         Ok(value) => value,

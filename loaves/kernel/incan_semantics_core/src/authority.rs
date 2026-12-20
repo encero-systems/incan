@@ -4,8 +4,7 @@ pub use incan_authority::authority::{
     AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, AuthorityDecisionSource, AuthorityGrantSet, AuthorityRequest,
     AuthorityRestrictions, CapabilityGrantDeclaration, GrantCatalog, GrantPolicyError, INVOCATION_AUTHORITY_CHANNEL,
     InvocationAuthority, LaunchAuthority, OperationAuthority, ScopeConstraint, ScopeMatch, ScopeValueKind, ScopedGrant,
-    StaticAuthority, capability_policy_path, host_capability, prepare_launch_authority, program_current_dir,
-    resolve_restriction,
+    StaticAuthority, capability_policy_path, host_capability, prepare_launch_authority, resolve_restriction,
 };
 
 #[cfg(test)]

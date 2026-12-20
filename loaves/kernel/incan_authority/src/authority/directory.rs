@@ -1,4 +1,6 @@
-//! Read the process's own directory metadata to resolve physical operation scopes.
+//! Observe the process's working directory for standard sources that predate the observation in `std.primitives`.
+//! A relink from a toolchain built from those sources compiles them against this tree, so this export stays until no
+//! base toolchain predates the move. Nothing in this tree calls it: the authority model takes the directory as input.
 
 use std::io;
 use std::path::PathBuf;

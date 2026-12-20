@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use incan_authority::authority::{AuthorityGrantSet, AuthorityRestrictions};
 
-use super::checked_restriction;
+use super::boundary_restriction;
 
 type Frame = Arc<Mutex<Vec<Arc<AuthorityGrantSet>>>>;
 
@@ -17,7 +17,7 @@ thread_local! {
 
 /// Retain the checked grant until the source block's hidden owner is dropped.
 pub fn enter_capability_scope(declaration: &str, values: &[&str]) -> Box<dyn Fn() + Send + Sync> {
-    let grant = checked_restriction(declaration, values);
+    let grant = boundary_restriction(declaration, values);
     let frame = POLLING
         .with(|polling| polling.borrow().last().cloned())
         .unwrap_or_else(|| {

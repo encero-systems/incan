@@ -1,10 +1,13 @@
-use incan_authority::authority::{AuthorityRequest, ScopeConstraint, ScopeMatch, ScopedGrant, StaticAuthority};
+use incan_authority::authority::{
+    AuthorityRequest, CapabilityGrantDeclaration, ScopeConstraint, ScopeMatch, ScopeValueKind, ScopedGrant,
+    StaticAuthority,
+};
 use incan_authority::{
     AuthorityDenialReason, AuthorityMode, CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind,
 };
 use tokio::sync::oneshot;
 
-use super::{Restriction, authorize};
+use super::{Restriction, authorize, checked_restriction};
 use crate::task::{spawn, spawn_blocking, yield_now};
 
 /// A checked environment operation whose key is the publisher's actual scope attribute.
@@ -120,4 +123,30 @@ async fn restriction_ends_with_its_boundary() {
         .await;
     assert_eq!(inside.denial_reason(), Some(AuthorityDenialReason::OutsideRestriction));
     assert_eq!(authorize(&authority, &request).denial_reason(), None);
+}
+
+/// A path restriction resolves its relative scope from the directory its caller observed, never from the process's.
+#[test]
+fn restriction_resolves_from_the_given_directory() -> Result<(), Box<dyn std::error::Error>> {
+    let root = incan_stdlib_tempfile::tempdir()?;
+    let granted = root.path().join("granted");
+    std::fs::create_dir(&granted)?;
+    let identity = read("UNUSED").capability;
+    let declaration = serde_json::to_string(&CapabilityGrantDeclaration {
+        identity: identity.clone(),
+        scope: [("path".to_owned(), ScopeValueKind::PhysicalPath)]
+            .into_iter()
+            .collect(),
+    })?;
+    let grant = checked_restriction(&declaration, &["path", "granted"], root.path());
+    let expected = ScopedGrant {
+        capability: identity,
+        scope: vec![ScopeConstraint {
+            dimension: "path".into(),
+            matcher: ScopeMatch::PathWithin(granted.canonicalize()?),
+        }],
+    };
+    assert_eq!(grant, expected);
+    assert_ne!(crate::directory::program_current_dir()?, root.path().canonicalize()?);
+    Ok(())
 }

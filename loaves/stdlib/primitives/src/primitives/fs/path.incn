@@ -1,6 +1,6 @@
 """Simple lexical paths for primitive filesystem operations."""
 
-from rust::incan_authority::authority import program_current_dir
+from rust::incan_std_primitives::directory import program_current_dir
 from rust::std::fs import (
     File,
     copy,
