@@ -5,11 +5,11 @@
 //! nanoseconds, host memory readings and process resource readings, the storage barrier a store publication orders its
 //! graph with, the call that returns freed heap pages to the system and the signal that ends a started child's process
 //! group, beside the threads that reap the children a long-lived process starts and does not wait on, as they exit,
-//! the wait for one of a set of sockets to become readable, the read and raise of the process's open-file limit, and
-//! the filesystem status and scratch calls that supply a physical volume identity to Oven;
-//! observation, process-tree policy, grant enforcement, publication, release policy and encoding stay in Incan. Neither
-//! supported clock advances during suspend or follows wall-clock adjustments. Values compare across processes on the
-//! same host boot.
+//! the wait for one of a set of sockets to become readable, the cancellation of a child's pending pipe transfers, the
+//! read and raise of the process's open-file limit, and the filesystem status and scratch calls that supply a
+//! physical volume identity to Oven; observation, process-tree policy, grant enforcement, publication, release policy
+//! and encoding stay in Incan. Neither supported clock advances during suspend or follows wall-clock adjustments.
+//! Values compare across processes on the same host boot.
 
 #[cfg(target_os = "macos")]
 use std::ffi::CStr;
@@ -20,15 +20,22 @@ use std::io;
 use std::sync::OnceLock;
 
 pub use filesystem_status::{anonymous_input_clock, read_followed_status, read_opened_status, volume_scratch};
+#[cfg(unix)]
 pub use process_boundary::{
-    ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked, wait_socket, write_socket,
+    CancellablePipe, PipeCancellation, ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked,
+    wait_socket, write_socket,
 };
+#[cfg(windows)]
+pub use windows_pipes::{CancellablePipe, PipeCancellation};
 
 pub use compiler_containment::{CompilerPipe, ProgramContainment, contained_compiler, contained_program};
 
 mod compiler_containment;
+#[cfg(unix)]
 mod process_boundary;
 mod reader_lease;
+#[cfg(windows)]
+mod windows_pipes;
 
 pub use reader_lease::RetiringReader;
 

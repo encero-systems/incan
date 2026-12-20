@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use super::{Grant, canonical_paths};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process_boundary::spawn_unmasked;
 
 /// Host rights already selected by the invocation's authority decision source.
