@@ -83,6 +83,8 @@ from bakery_records import (
     encode_fact,
     encode_unit_variants,
     executable_member,
+    layout_claim,
+    layout_directory,
     macro_invocation_receipt,
     name_key,
     record_key,
@@ -785,8 +787,8 @@ pub def library_fact(store: Path, marker: ViewSelection) -> Result[Option[Fact],
 
 def bind_library(store: Path, fact: Fact, layout: str, legacy: bool = false) -> Result[Path, str]:
     """Complete immutable filename bindings under a claim before returning the library to any consumer."""
-    held = claim(store, f"library-layout/{layout}")?
-    selected = store.joinpath("libraries").joinpath(layout)
+    held = claim(store, layout_claim(layout))?
+    selected = layout_directory(store, layout)
     make_directory(selected)?
     for file in fact.files:
         if file.path == "" or file.path.startswith("/") or ".." in file.path.split("/"):

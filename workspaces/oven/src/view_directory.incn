@@ -9,7 +9,7 @@ from std.hash import file_digest
 from std.tempfile import TemporaryDirectory
 from authored_library_archive import AuthoredLibraryArchive, authored_library_archive
 from bakery import bakery, claim, payload_current
-from bakery_records import Fact, FactFile
+from bakery_records import Fact, FactFile, layout_claim
 from bakery_views import ViewSelection, observed_file_digest, read_view, remember_file_digest, write_view
 from files import make_directory, read_json
 from home_paths import installed
@@ -217,7 +217,7 @@ def shared_authored_archive(authored: AuthoredLibraryArchive, bindings: Path) ->
     directory = bindings.joinpath(AUTHORED_BINDINGS)
     if authored.current(directory):
         return Ok(directory)
-    held = claim(bindings.parent().parent(), f"library-layout/{bindings.name()}")?
+    held = claim(bindings.parent().parent(), layout_claim(bindings.name()))?
     # The publisher this claim waited for may have finished the archive.
     if authored.current(directory):
         return Ok(directory)

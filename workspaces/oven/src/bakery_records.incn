@@ -332,6 +332,16 @@ pub def claim_file(store: Path, identity: str) -> Path:
     return store.joinpath("claims").joinpath(hexlify(sha256.digest(record_key(identity).encode("utf-8"))))
 
 
+pub def layout_directory(store: Path, layout: str) -> Path:
+    """Where one library layout keeps its filename bindings, and the authored archive its consumer views link."""
+    return store.joinpath("libraries").joinpath(layout)
+
+
+pub def layout_claim(layout: str) -> str:
+    """The claim that orders the binders, archive publishers and collection of one library layout."""
+    return f"library-layout/{layout}"
+
+
 pub def staging_root(store: Path) -> Path:
     """Where bakes in progress stage their files."""
     return store.joinpath("staging")

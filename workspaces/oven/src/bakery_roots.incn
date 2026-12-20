@@ -4,7 +4,8 @@ from rust::std::fs import remove_dir_all
 from store_selection_records import read_binding
 from std.fs import Path
 from bakery_records import (
-    Fact, UnitVariant, claim_file, decode_unit_variants, name_key, record_key, staging_root, store_failure,
+    Fact, UnitVariant, claim_file, decode_unit_variants, layout_claim, layout_directory, name_key, record_key,
+    staging_root, store_failure,
 )
 from bakery_selection_roots import (
     missing_project_views, native_selection_roots, retire_missing_projects, stale_standalone_selectors,
@@ -31,7 +32,7 @@ from pub::incan_platform.store.pending import stage_remove_binding
 from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure, index_failure
-from store_path_conversion import snapshot, store_path
+from store_path_conversion import claim as claim_key, snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from bakery_registration import (
     canonical_digest, registration_lock, registered, registered_lines,
@@ -126,6 +127,7 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     live = set([identity for identity in facts.keys() if identity not in expired])
     stale = stale_standalone_selectors(current, live)?
     remove_expired_records(order, current, expired, stale)?
+    remove_expired_layouts(store, facts, expired)?
     for project in registrations.orphaned:
         remove_dir_all(project.0).map_err((error) => str(error))?
     # Older stores logged superseded identities. Collection now derives eligibility from reachability.
@@ -134,6 +136,30 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
         log.unlink().map_err((error) => f"cannot {error.message()}")?
     counts = Expired(kept=len(facts) - len(expired), records=len(expired), roots=len(registrations.orphaned))
     return Ok((counts, units.ownership))
+
+def remove_expired_layouts(
+    store: Path, facts: Borrowed[dict[str, list[Fact]]], expired: Borrowed[dict[str, bool]],
+) -> Result[None, str]:
+    """
+    Remove the filename bindings of each expired library, with the authored archive published beside them. Their
+    payloads leave in the same collection, so no binding could still be read.
+    """
+    canonical = store.resolve().map_err((error) => f"cannot {error.message()}")?
+    for identity in expired.keys():
+        for fact in facts[identity]:
+            layout = layout_identity(fact, false)?
+            if layout_directory(canonical, layout).is_dir():
+                remove_layout(canonical, layout)?
+    return Ok(None)
+
+
+def remove_layout(store: Path, layout: str) -> Result[None, str]:
+    """Remove one library layout under its claim, so a binder still completing it finishes first."""
+    held = claim_key(store, record_key(layout_claim(layout))).map_err(store_failure)?
+    directory = layout_directory(store, layout)
+    remove_dir_all(directory.0).map_err((error) => f"cannot remove {directory.0}: {error}")?
+    return Ok(None)
+
 
 def remove_expired_records(
     mut order: PublicationOrder, current: Snapshot, expired: dict[str, bool], stale: list[str],

@@ -14,6 +14,7 @@ from std.json import JsonValue
 from std.fs.locking import FileLock
 from std.testing import feature, skipif
 from bakery import (
+    bind_library_fact,
     claim,
     fact_file,
     find,
@@ -570,6 +571,8 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
         Some(fact) => fact
         None => return Err("the linked unit was not baked")
     installed = [store.joinpath("libraries").joinpath(layout_identity(linked_fact, false)?).joinpath("payload")]
+    gone_layout = bind_library_fact(store, baked(store, gone)?)?
+    linked_layout = bind_library_fact(store, linked_fact)?
     preview = collection_preview(store, installed)?
     assert gone in preview.expiring and linked not in preview.expiring
     before = len(read_bytes(gone_payload)?)
@@ -590,6 +593,8 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     assert store_result(get(home, STANDALONE_PROGRAM_PREFIX + "gone"))? is None
     assert not gone_payload.exists()
     assert not old_payload.exists(), "an expired record's payload was kept"
+    assert not gone_layout.exists(), "an expired library's filename bindings were kept"
+    assert linked_layout.joinpath("payload").is_file(), "an installed library lost its filename bindings"
     assert not named(lookup(store, "app-old")?) and not named(lookup(store, "tool")?), "an expired name was kept"
     assert found(find(store, recent)?) and named(lookup(store, "app")?), "the current result expired"
     assert found(find(store, shared)?), "a record the current result reaches through another record expired"
