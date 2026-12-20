@@ -64,3 +64,53 @@ fn a_field_stays_until_the_last_read_and_text_stays() -> Result<(), Box<dyn std:
     }
     Ok(())
 }
+
+/// The scrutinee and the facts of the nominal field bindings of `name`'s first match.
+fn nominal_bindings(module: &bir::BodyIrModule, name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let body = module
+        .bodies
+        .iter()
+        .find(|body| body.name == name)
+        .ok_or("missing match body")?;
+    body.block
+        .stmts
+        .iter()
+        .find_map(|statement| match &statement.kind {
+            bir::StatementKind::Assign {
+                rvalue: bir::Rvalue::Match { scrutinee, arms },
+                ..
+            } => Some(format!(
+                "{scrutinee:?} {:?}",
+                arms.iter().map(|arm| &arm.pattern).collect::<Vec<_>>()
+            )),
+            _ => None,
+        })
+        .ok_or_else(|| format!("{name} has no match").into())
+}
+
+/// A nominal pattern over a model the frame owns takes a field as a field read does: a binding that moves the field
+/// takes it out of the model, and a binding read before the model is read again copies it.
+#[test]
+fn a_matched_owned_model_hands_a_bound_field_over() -> Result<(), Box<dyn std::error::Error>> {
+    let source = format!(
+        "{MODELS}def moved(mut entries: list[Pair]) -> Held:\n    removed = entries.pop()\n    match removed:\n        Pair(key=_, value=value) => return value\ndef copied(mut entries: list[Pair]) -> int:\n    removed = entries.pop()\n    match removed:\n        Pair(key=_, value=value) => return value.rank + removed.value.rank\n"
+    );
+    let (_, _, module) = checked_seed(&source)?;
+    let moved = nominal_bindings(&module, "moved")?;
+    assert!(moved.contains("fact: Move"), "{moved}");
+    let copied = nominal_bindings(&module, "copied")?;
+    assert!(!copied.contains("fact: Move"), "{copied}");
+    let plan = super::borrowed_plans::lowered(&source)?;
+    let blocks = |name: &str| {
+        plan.functions
+            .iter()
+            .find(|function| function.name == name)
+            .map(|function| format!("{:?}", function.blocks))
+            .ok_or_else(|| format!("missing planned function {name}"))
+    };
+    let moved = blocks("moved")?;
+    assert!(!moved.contains("Clone"), "{moved}");
+    let copied = blocks("copied")?;
+    assert!(copied.contains("Clone"), "{copied}");
+    Ok(())
+}

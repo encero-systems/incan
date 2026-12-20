@@ -11,7 +11,7 @@ use incan_semantics_core::body_ir::{
 
 use crate::builtins::list_call;
 use crate::carrier_operands::{bind_enum_fields, bind_payload_in_place, boundary_operand};
-use crate::checked_values::{clone_nominal_operand, scalar_operand, scalar_place};
+use crate::checked_values::{clone_nominal_operand, scalar_operand, scalar_place, target_read};
 use crate::closures::callable_copy_type;
 use crate::collections::{is_collection, is_owned_collection};
 use crate::decorator_caches::{binding_accessor_name, builder_signature};
@@ -837,13 +837,19 @@ pub fn bind_structural_pattern(
         Pattern::Nominal { target, fields } => {
             for (name, field_pattern) in fields {
                 let field = nominal_field(builder, source, target, name, span)?;
-                // A field binding reads out of the borrowed scrutinee, so it may only copy the value or clone text.
-                if let Pattern::Var(_) = field_pattern
-                    && !structural_binding_carrier(&place_type(&builder.locals, &field))
-                {
-                    return Err("unsupported Body IR owned model field pattern binding".into());
+                match field_pattern {
+                    Pattern::Var(binding)
+                        if !structural_binding_carrier(&place_type(&builder.locals, &field))
+                            && builder.locals[table_position(builder.plan_local(binding.local))].ty
+                                == place_type(&builder.locals, &field) =>
+                    {
+                        // A field binding takes its field as a field read does: a model the frame owns gives up a
+                        // field the binding moves, and a field read through a borrowed scrutinee is copied.
+                        let value = target_read(builder, field, binding.fact, span)?;
+                        bind_read_value(builder, builder.plan_local(binding.local), value, span);
+                    }
+                    _ => bind_structural_pattern(builder, &field, field_pattern, span)?,
                 }
-                bind_structural_pattern(builder, &field, field_pattern, span)?;
             }
         }
         Pattern::Or(_) => {
