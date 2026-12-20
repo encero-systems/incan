@@ -23,6 +23,7 @@ pub from loaf.collections._maps import _MapEntry, Counter, DefaultDict, OrderedD
 pub from loaf.collections._chain import ChainMap
 pub from loaf.collections._sets import OrderedSet, SortedSet
 pub from loaf.collections._sequences import PriorityOrder, Deque, PriorityQueue
+pub from loaf.collections._values import _SnapshotIterator
 
 const _ORDINAL_MAP_VERSION: int = 1
 const _ORDINAL_MAP_FLAGS: int = 0
@@ -489,9 +490,9 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
         """Return the number of keys."""
         return len(self.key_values)
 
-    def __iter__(self) -> list[K]:
-        """Iterate over keys in canonical ordinal order."""
-        return self.key_values
+    def __iter__(self) -> _SnapshotIterator[K]:
+        """Iterate over a snapshot of the keys in canonical ordinal order."""
+        return _SnapshotIterator[K](values=self.key_values)
 
     def __contains__(self, key: K) -> bool:
         """Check whether a key is present using exact byte verification."""

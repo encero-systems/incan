@@ -3,6 +3,7 @@
 from rust::incan_std_primitives::errors import raise_key_error
 from rust::incan_std_primitives::collections import list_get
 from loaf.collections._maps import OrderedDict
+from loaf.collections._values import _SnapshotIterator
 
 
 @derive(Clone)
@@ -77,14 +78,14 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
         """
         return len(self.keys())
 
-    def __iter__(self) -> list[K]:
+    def __iter__(self) -> _SnapshotIterator[K]:
         """
         Iterate over visible keys.
 
         Returns:
-            Distinct keys in first-visible-layer order.
+            An iterator over a snapshot of the distinct keys, in first-visible-layer order.
         """
-        return self.keys()
+        return _SnapshotIterator[K](values=self.keys())
 
     def __contains__(self, key: K) -> bool:
         """

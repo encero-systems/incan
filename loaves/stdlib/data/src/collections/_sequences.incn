@@ -3,6 +3,7 @@
 from rust::incan_std_primitives::collections import list_get_mut
 from rust::incan_std_primitives::errors import raise_index_error, raise_list_pop_empty
 from rust::std::mem import take
+from loaf.collections._values import _SnapshotIterator
 
 
 pub enum PriorityOrder:
@@ -76,14 +77,14 @@ pub model Deque[T with (Clone, Eq)]:
         """
         return self.size
 
-    def __iter__(self) -> list[T]:
+    def __iter__(self) -> _SnapshotIterator[T]:
         """
         Iterate from front to back.
 
         Returns:
-            A list snapshot in deque order.
+            An iterator over a snapshot in deque order.
         """
-        return self.to_list()
+        return _SnapshotIterator[T](values=self.to_list())
 
     def __getitem__(self, index: int) -> T:
         """

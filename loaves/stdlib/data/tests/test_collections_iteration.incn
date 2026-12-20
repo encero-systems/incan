@@ -1,0 +1,54 @@
+"""Check that the std.collections containers iterate in a loop and in a comprehension, through the public facade."""
+
+from std.collections import (
+    ChainMap,
+    Counter,
+    DefaultDict,
+    Deque,
+    OrderedDict,
+    OrderedSet,
+    SortedDict,
+    SortedSet,
+)
+
+
+def zero() -> int:
+    """Supply the default value of a missing key."""
+    return 0
+
+
+def test_maps_iterate_over_their_keys_in_order() -> None:
+    """Counter, DefaultDict, OrderedDict and SortedDict hand out their keys in their documented order."""
+    counter = Counter[str].from_iter(["b", "a", "b", "c"])
+    assert [key for key in counter] == ["b", "a", "c"]
+    mut defaults: DefaultDict[str, int] = DefaultDict.with_factory(zero)
+    defaults.set("y", 1)
+    defaults.set("x", 2)
+    mut seen: list[str] = []
+    for key in defaults:
+        seen.append(key)
+    assert seen == ["y", "x"]
+    ordered: OrderedDict[str, int] = OrderedDict.from_items([("b", 1), ("a", 2)])
+    assert [key + "!" for key in ordered] == ["b!", "a!"]
+    sorted_keys: SortedDict[int, str] = SortedDict.from_items([(3, "c"), (1, "a"), (2, "b")])
+    assert [key * 10 for key in sorted_keys] == [10, 20, 30]
+
+
+def test_sets_sequences_and_chains_iterate_in_order() -> None:
+    """OrderedSet, SortedSet, Deque and ChainMap hand out their values in order, and iterating leaves them whole."""
+    values = OrderedSet[int].from_iter([3, 1, 3, 2])
+    assert [value for value in values] == [3, 1, 2]
+    ranked = SortedSet[int].from_iter([3, 1, 2])
+    mut total = 0
+    for value in ranked:
+        total = total * 10 + value
+    assert total == 123
+    mut queue = Deque[int]()
+    queue.append(1)
+    queue.append(2)
+    queue.appendleft(0)
+    assert [value for value in queue] == [0, 1, 2]
+    assert len(queue) == 3
+    layers = [OrderedDict.from_items([(1, 10)]), OrderedDict.from_items([(2, 20), (1, 11)])]
+    chain = ChainMap.from_layers(layers)
+    assert [key for key in chain] == [1, 2]

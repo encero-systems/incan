@@ -8,7 +8,7 @@ with the same binary search as `SortedSet`.
 
 from rust::incan_std_primitives::errors import raise_key_error, raise_value_error
 from rust::incan_std_primitives::collections import list_get
-from loaf.collections._values import _holds_at, _insert_at, _lower_bound, _remove_at, _stable_order
+from loaf.collections._values import _SnapshotIterator, _holds_at, _insert_at, _lower_bound, _remove_at, _stable_order
 
 
 @derive(Clone)
@@ -76,14 +76,14 @@ pub model Counter[T with (Clone, Eq)]:
         """
         return len(self.entries)
 
-    def __iter__(self) -> list[T]:
+    def __iter__(self) -> _SnapshotIterator[T]:
         """
         Iterate over distinct counted values.
 
         Returns:
-            Counted values in first-seen order.
+            An iterator over a snapshot of the counted values, in first-seen order.
         """
-        return self.keys()
+        return _SnapshotIterator[T](values=self.keys())
 
     def __contains__(self, key: T) -> bool:
         """
@@ -394,14 +394,14 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         """
         return len(self.entries)
 
-    def __iter__(self) -> list[K]:
+    def __iter__(self) -> _SnapshotIterator[K]:
         """
         Iterate over materialized keys.
 
         Returns:
-            Keys in insertion order.
+            An iterator over a snapshot of the keys, in insertion order.
         """
-        return self.keys()
+        return _SnapshotIterator[K](values=self.keys())
 
     def __contains__(self, key: K) -> bool:
         """
@@ -565,14 +565,14 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         """
         return len(self.entries)
 
-    def __iter__(self) -> list[K]:
+    def __iter__(self) -> _SnapshotIterator[K]:
         """
         Iterate over keys.
 
         Returns:
-            Keys in insertion order.
+            An iterator over a snapshot of the keys, in insertion order.
         """
-        return self.keys()
+        return _SnapshotIterator[K](values=self.keys())
 
     def __contains__(self, key: K) -> bool:
         """
@@ -780,14 +780,14 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         """
         return len(self.sorted_keys)
 
-    def __iter__(self) -> list[K]:
+    def __iter__(self) -> _SnapshotIterator[K]:
         """
         Iterate over keys.
 
         Returns:
-            Keys in sorted order.
+            An iterator over a snapshot of the keys, in sorted order.
         """
-        return self.keys()
+        return _SnapshotIterator[K](values=self.keys())
 
     def __contains__(self, key: K) -> bool:
         """

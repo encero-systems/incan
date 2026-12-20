@@ -1,6 +1,7 @@
 """Value helpers shared by the list-backed `std.collections` containers."""
 
 from rust::incan_std_primitives::errors import raise_index_error
+from std.derives.collection import Iterator
 
 
 pub def _value_index[T with (Clone, Eq)](items: list[T], value: T) -> int:
@@ -110,3 +111,35 @@ def _merge_runs[T with (Clone, Ord)](
 pub def _clone_referent[T with Clone](value: Borrowed[T]) -> T:
     """Retain an explicit Clone effect on the referent rather than copying its shared reference."""
     return value.clone()
+
+
+pub model _SnapshotIterator[T with Clone] with Iterator[T]:
+    """
+    Iterator over a snapshot a collection's `__iter__` takes, handing its values out front to back.
+
+    Each step moves one value out of the snapshot. The first step turns the snapshot back to front in place, in O(n)
+    swaps, so every step after it pops the last value in O(1) time.
+    """
+
+    pub values: list[T]
+    pub turned: bool = false
+
+    def __next__(mut self) -> Option[T]:
+        """Move the next value out of the snapshot, or return `None` once every value has been handed out."""
+        # Turning the snapshot once lets every step take the next value from the back, where a pop moves nothing else.
+        if not self.turned:
+            _reverse_in_place(self.values)
+            self.turned = true
+        if len(self.values) == 0:
+            return None
+        return Some(self.values.pop())
+
+
+def _reverse_in_place[T with Clone](mut values: list[T]) -> None:
+    """Turn `values` back to front in place, swapping the outermost pair that is still unswapped each time."""
+    mut low = 0
+    mut high = len(values) - 1
+    while low < high:
+        values.swap(low, high)
+        low += 1
+        high -= 1

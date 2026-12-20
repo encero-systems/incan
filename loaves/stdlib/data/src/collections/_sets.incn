@@ -1,6 +1,6 @@
 """Insertion-ordered and sorted sets for `std.collections`."""
 
-from loaf.collections._values import _holds_at, _insert_at, _lower_bound, _stable_order, _value_index
+from loaf.collections._values import _SnapshotIterator, _holds_at, _insert_at, _lower_bound, _stable_order, _value_index
 
 
 @derive(Clone)
@@ -51,14 +51,14 @@ pub model OrderedSet[T with (Clone, Eq)]:
         """
         return len(self.items)
 
-    def __iter__(self) -> list[T]:
+    def __iter__(self) -> _SnapshotIterator[T]:
         """
         Iterate over stored values.
 
         Returns:
-            Values in insertion order.
+            An iterator over a snapshot of the values, in insertion order.
         """
-        return self.items
+        return _SnapshotIterator[T](values=self.items)
 
     def __contains__(self, value: T) -> bool:
         """
@@ -174,14 +174,14 @@ pub model SortedSet[T with (Clone, Ord)]:
         """
         return len(self.items)
 
-    def __iter__(self) -> list[T]:
+    def __iter__(self) -> _SnapshotIterator[T]:
         """
         Iterate over stored values.
 
         Returns:
-            Values in sorted order.
+            An iterator over a snapshot of the values, in sorted order.
         """
-        return self.items
+        return _SnapshotIterator[T](values=self.items)
 
     def __contains__(self, value: T) -> bool:
         """
