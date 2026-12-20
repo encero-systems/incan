@@ -5,7 +5,7 @@ use std::path::Path;
 
 use incan_worker_host_bindings::{
     Lookup, Snapshot, StoreError, begin, commit, disk_root, get, lease_token, lookup, owned, pin_lease, put,
-    read_manifest, read_store_identity, store_error_text, store_snapshot,
+    read_manifest, read_store_identity, store_error_text, store_snapshot, visible_value_length,
 };
 use internal_models_bindings::Value;
 use internal_models_native::crumb_rows::{ModelField, model_description, required_value};
@@ -172,6 +172,17 @@ impl ResolvedSnapshot {
             Lookup::Found(value) => Some(owned(&value)),
             Lookup::Deleted | Lookup::Absent => None,
         })
+    }
+
+    /// The length of one live selected value, fixed by its authenticated index entry without reading its bytes.
+    pub fn value_length(&self, key: &str) -> Result<Option<usize>, SnapshotFault> {
+        if !allowed(&self.allowed_roots, key) {
+            return Err(fault(SnapshotFaultKind::RootOutside, key));
+        }
+        let length = visible_value_length(&self.snapshot, &key.to_owned()).map_err(store_fault)?;
+        length
+            .map(|bytes| usize::try_from(bytes).map_err(|_| fault(SnapshotFaultKind::Store, key)))
+            .transpose()
     }
 
     /// This resolved snapshot and its allowed roots, as the compiler's authenticated read boundary.

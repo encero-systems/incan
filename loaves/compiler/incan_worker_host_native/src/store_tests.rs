@@ -207,6 +207,21 @@ fn snapshot_descriptors_are_staged_resolved_and_scoped_by_digest() -> Result<(),
             .map_err(|fault| fault.message())?,
         None
     );
+    // The index entry that authenticates a value also fixes its length, so a bound needs none of its bytes.
+    assert_eq!(
+        opened.value_length(ALLOWED).map_err(|fault| fault.message())?,
+        Some(b"old".len())
+    );
+    assert_eq!(
+        opened
+            .value_length("compiler.input\tmissing")
+            .map_err(|fault| fault.message())?,
+        None
+    );
+    assert_eq!(
+        fault_kind(opened.value_length("compiler.other\toutside")),
+        Some(SnapshotFaultKind::RootOutside)
+    );
     assert_eq!(
         outputs.staged_page("value")?.as_deref(),
         Some(b"local-value".as_slice())

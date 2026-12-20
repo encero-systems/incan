@@ -6,13 +6,14 @@ from loaf.store import (
     HOME_VIEW, begin, begin_request_reads, commit, end_request_reads, lookup_members, read_counts,
     snapshot, stage_delete, stage_put,
 )
+from loaf.store.codec import value_length
 from loaf.store.disk import root as disk_root
 from loaf.store.files import index_failure
-from loaf.store.index import page_file, read_page
+from loaf.store.index import Location, page_file, read_page
 from loaf.store.memory import root
 from loaf.store.page_request import observed_page_backings
 from loaf.store.path import StorePath
-from loaf.store.view_layers import layered_view, register_layer
+from loaf.store.view_layers import layered_view, register_layer, visible_value_length
 
 
 pub def test_member_pages_seek_the_range_and_resume_after_the_last_emitted_key() -> Result[None, str]:
@@ -43,6 +44,35 @@ pub def test_member_pages_seek_the_range_and_resume_after_the_last_emitted_key()
     last = store_result(lookup_members(selected, "member", "member\tb", "member\te", page.continuation, 1))?
     assert [member.key for member in last.members] == ["member\td"]
     assert last.continuation == "end"
+    return Ok(None)
+
+
+pub def test_a_value_length_comes_from_its_index_entry_without_opening_its_frame() -> Result[None, str]:
+    """A live value's length, in the layer or inherited from its base, comes from the index; a tombstone has none."""
+    store = root()
+    let from_base: bytes = b"from the base"
+    let in_layer: bytes = b"written in the layer"
+    mut base = begin(store_result(snapshot(store))?)
+    stage_put(base, "inherited", from_base)
+    stage_put(base, "removed", b"retired in the layer")
+    _ = store_result(commit(base))?
+    name = store_result(layered_view("local", HOME_VIEW))?
+    store_result(register_layer(store, name))?
+    mut edits = begin(store_result(snapshot(store, name))?)
+    stage_put(edits, "own\tkey", in_layer)
+    stage_delete(edits, "removed")
+    _ = store_result(commit(edits))?
+    selected = store_result(snapshot(store, name))?
+
+    before = read_counts()
+    own = store_result(visible_value_length(selected, "own\tkey"))?
+    inherited = store_result(visible_value_length(selected, "inherited"))?
+    assert own == Some(len(in_layer)), f"the layer's value has length {own}"
+    assert inherited == Some(len(from_base)), f"the inherited value has length {inherited}"
+    assert store_result(visible_value_length(selected, "removed"))? is None, "a tombstone has a length"
+    assert store_result(visible_value_length(selected, "absent"))? is None, "an absent key has a length"
+    assert read_counts().records == before.records, "a length read opened a frame"
+    assert value_length("any key", Location.shared_value("segment", 4096, b"")) == 4096
     return Ok(None)
 
 

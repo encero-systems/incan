@@ -30,6 +30,7 @@ pub from pub::incan_platform.store import (
 from pub::incan_platform.store import lease
 pub from pub::incan_platform.store.disk import root as disk_root
 pub from pub::incan_platform.store.files import StoreError
+pub from pub::incan_platform.store.view_layers import visible_value_length
 pub from pub::incan_platform.store.index import (
     Entry,
     IndexError,

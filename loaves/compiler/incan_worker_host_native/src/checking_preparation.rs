@@ -14,7 +14,7 @@ use internal_models_native::read_receipts::decode_read_receipt;
 use internal_models_native::record_lengths::record_length;
 use internal_models_native::record_scope::{
     DEFAULT_READ_BYTES, PayloadSelection, ReadReceipt, ReadScope, ReadWitness, RecordKey, RecordRead, RecordRequest,
-    RecordSelection, RevisionEvidence, checked_row_request,
+    RecordSelection, checked_row_request,
 };
 use internal_models_native::record_service::{
     InputSnapshot, PreparedInputs, ProducerProfile, ProducerRank, ProducerStage, RankCertificate, ReadyWork, RecordRoot,
@@ -35,6 +35,7 @@ const SELECTOR_FAMILIES: [&str; 4] = [
 /// The four project scalar families an independently closed owner reads.
 const CLOSED_FAMILIES: [&str; 4] = ["owner-source", "module-header", "owner-census", "declaration"];
 const UNSUPPORTED_CLOSED: &str = "unsupported-closed-checking-inputs";
+const UNFINISHED_SUPPLIER: &str = "checking supplier is unfinished or outside its preparation";
 
 /// The supplier receipt and namespace certificate one preparation is bound to.
 struct Certified {
@@ -196,13 +197,18 @@ impl Predecessors {
 }
 
 /// Project a supplier to its current semantic revision without asking the store for its full payload.
-fn read_supplier_revision(source: &StoreRecordSource, scope: &ReadScope, prior: &RevisionEvidence) -> RecordRead {
+fn read_supplier_revision(
+    source: &StoreRecordSource,
+    scope: &ReadScope,
+    key: &RecordKey,
+    semantic: &str,
+) -> RecordRead {
     source.read(
         scope,
         &RecordRequest {
-            key: prior.request.key.clone(),
+            key: key.clone(),
             selection: RecordSelection::Payload(PayloadSelection {
-                reference: prior.semantic_digest.clone(),
+                reference: semantic.to_owned(),
                 offset: 0,
                 length: 0,
             }),
@@ -231,19 +237,24 @@ fn supplier_reads(
         let supplier = &prior.request;
         seen.witness(supplier, output, module)?;
         let family = supplier.key.family.as_str();
-        let reply = if matches!(family, "local" | "declaration" | "declaration-slot") {
-            source.read(scope, supplier)
-        } else {
-            read_supplier_revision(&source, scope, prior)
-        };
-        let RecordRead::Found(current) = reply else {
-            return Err("checking supplier is unfinished or outside its preparation".to_owned());
-        };
         if family == "local" || family == "declaration" {
-            // The selected predecessor may have grown since preparation of the old receipt.
-            reads.push(checked_row_request(&supplier.key, record_length(current.value.len()))?);
+            // The selected predecessor may have grown since preparation of the old receipt. Its index entry bounds the
+            // read, and Evaluate reads and authenticates the value itself, once per check.
+            let encoded = encode_record_key(&supplier.key)?;
+            let Some(length) = resolved.value_length(&encoded).map_err(|error| error.message())? else {
+                return Err(UNFINISHED_SUPPLIER.to_owned());
+            };
+            reads.push(checked_row_request(&supplier.key, record_length(length))?);
             continue;
         }
+        let reply = if family == "declaration-slot" {
+            source.read(scope, supplier)
+        } else {
+            read_supplier_revision(&source, scope, &supplier.key, &prior.semantic_digest)
+        };
+        let RecordRead::Found(current) = reply else {
+            return Err(UNFINISHED_SUPPLIER.to_owned());
+        };
         // Only typed checker values can vary after selection. A source, census or declaration-slot change requires
         // fresh supplier discovery before this owner may be scheduled.
         if current.evidence.semantic_digest != prior.semantic_digest {
@@ -344,7 +355,9 @@ fn current_predecessor(
         let ReadWitness::Found(prior, _) = witness else {
             return Err("closed owner predecessor has unsupported supplier discovery".to_owned());
         };
-        let RecordRead::Found(current) = read_supplier_revision(&source, scope, prior) else {
+        let RecordRead::Found(current) =
+            read_supplier_revision(&source, scope, &prior.request.key, &prior.semantic_digest)
+        else {
             return Err("closed owner predecessor lost a required input".to_owned());
         };
         if prior.semantic_digest != current.evidence.semantic_digest {
@@ -453,11 +466,8 @@ fn closed_inputs(
         } else if supplier.key.identity != module || (family == "owner-source" && supplier.key.facet != output.facet) {
             return Err("closed owner source belongs to a different function or module".to_owned());
         }
-        let reply = if family == "declaration" {
-            source.read(scope, &supplier)
-        } else {
-            read_supplier_revision(&source, scope, previous)
-        };
+        // Only the revision is compared here; Evaluate reads each value once.
+        let reply = read_supplier_revision(&source, scope, &supplier.key, &previous.semantic_digest);
         let RecordRead::Found(current) = reply else {
             return Err("closed owner lost its selected input".to_owned());
         };

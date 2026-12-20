@@ -135,6 +135,13 @@ pub def binding_revision(key: str, location: Location) -> str:
     return hexlify(sha256.digest(("incan.store.shared-revision/1:" + hexlify(location.digest) + key).encode("utf-8")))
 
 
+pub def value_length(key: str, location: Location) -> int:
+    """The value bytes a live location fixes: a shared value fills its file, and a frame first holds its key."""
+    if location.is_shared():
+        return location.length
+    return location.length - 8 - len(key.encode("utf-8"))
+
+
 pub def tombstone_revision(key: str) -> Result[str, StoreError]:
     """Identify a tombstone before writing its exact canonical key frame."""
     prefix = frame_prefix(key.encode("utf-8"))?
