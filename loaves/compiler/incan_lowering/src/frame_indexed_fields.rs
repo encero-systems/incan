@@ -354,6 +354,27 @@ pub(crate) fn declare_indexed_field(
     )
 }
 
+/// Declare one indexed comparison operand: a shared read lends text and stored collections in place, as the emitter's
+/// comparison does, and any other read takes the field's value.
+#[allow(clippy::too_many_arguments)] // A single path grants both its ABI and its injected copy requirements.
+pub(crate) fn declare_compared_field(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    operand: &NativeOperandFacts,
+    borrowed: bool,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<Option<PlanType>, String> {
+    let usage = if borrowed {
+        IndexedUse::Compared
+    } else {
+        IndexedUse::Value
+    };
+    declare_indexed_access(frame, slot, operand, usage, intrinsics, span, externals, effects)
+}
+
 /// Declare an independent indexed value for an operation that needs the field's own storage.
 pub(crate) fn declare_materialized_operand(
     frame: &FrameSelection<'_>,
@@ -401,6 +422,8 @@ pub(crate) fn declare_indexed_match(
 enum IndexedUse<'a> {
     Value,
     Argument(&'a PlanType),
+    /// A comparison operand: text and stored collections compare through the shared element path.
+    Compared,
     SharedListPath,
     Method,
     HashedMethod,
@@ -446,6 +469,14 @@ fn declare_indexed_access(
     let lends = match usage {
         IndexedUse::Value => false,
         IndexedUse::Argument(expected) => lends_field(&field, expected),
+        IndexedUse::Compared if field == PlanType::String => true,
+        IndexedUse::Compared => {
+            (crate::lists::is_owned_list(&field) || crate::collections::is_owned_collection(&field))
+                && steps.iter().all(|step| match step {
+                    IndexedStep::Index(receiver, _) => crate::element_borrows::shares_index_storage(receiver, true),
+                    IndexedStep::Field(_) => true,
+                })
+        }
         IndexedUse::Method | IndexedUse::HashedMethod => {
             let independent_frozen_value = matches!(usage, IndexedUse::HashedMethod)
                 && matches!(

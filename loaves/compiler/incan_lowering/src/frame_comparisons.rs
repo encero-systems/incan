@@ -160,11 +160,10 @@ pub(crate) fn declare_indexed_comparison(
             _ => return Err("checked indexed comparison lost its operand slot".into()),
         };
         let ty = if let CheckedOperandAccess::IndexedField { borrowed } = operand.access {
-            let Some(ty) = crate::frame_indexed_fields::declare_indexed_field(
+            let Some(ty) = crate::frame_indexed_fields::declare_compared_field(
                 frame,
                 slot,
                 operand,
-                &PlanType::StringRef,
                 borrowed || borrow_operands,
                 intrinsics,
                 span,

@@ -108,6 +108,16 @@ const KEYED_COMPREHENSION: &str = concat!(
     "    return 0\n",
 );
 
+/// Two keyed byte lists compare element by element inside a comprehension over the first one's keys.
+const KEYED_BYTE_ELEMENTS: &str = concat!(
+    "def main() -> int:\n",
+    "    fresh: Dict[str, list[bytes]] = {\"a|1\": [b\"1\", b\"2\", b\"3\"], \"b|2\": [b\"4\", b\"5\", b\"6\"]}\n",
+    "    before: Dict[str, list[bytes]] = {\"a|1\": [b\"1\", b\"2\", b\"3\"], \"b|2\": [b\"4\", b\"5\", b\"7\"]}\n",
+    "    dirty = sorted([owner.split(\"|\")[0] for owner in fresh.keys() if fresh[owner][2] != before[owner][2]])\n",
+    "    assert dirty == [\"b\"]\n",
+    "    return 0\n",
+);
+
 /// Sorted copies of two list ranges compare by element, with the list displayed in the failure message.
 const SORTED_RANGES: &str = concat!(
     "def main() -> int:\n",
@@ -151,6 +161,12 @@ fn checked_list_literals_copy_their_list_fields() -> Result<(), Box<dyn std::err
 #[test]
 fn checked_comprehensions_read_dictionaries_by_text_key() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(KEYED_COMPREHENSION, "keyed-comprehension")
+}
+
+/// A comprehension compares byte elements of two dictionaries read by the same text key.
+#[test]
+fn checked_comprehensions_compare_keyed_byte_elements() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(KEYED_BYTE_ELEMENTS, "keyed-byte-elements")
 }
 
 /// Sorted list ranges compare by element.
