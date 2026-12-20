@@ -752,8 +752,9 @@ fn verify_static_observation_effects(
             .iter()
             .any(|declared| declared.kind == field_display)
     }));
+    // A lent list parameter displays through its slice loan, so its formatter never receives a copy.
     let value_display = incan_mir_plan_native::CalleeKind::FormatValue(
-        incan_mir_plan_native::PlanType::List(incan_mir_plan_native::ListLeaf::Int, 1),
+        incan_mir_plan_native::PlanType::SliceRef(vec![incan_mir_plan_native::PlanType::Int]),
         true,
     );
     assert!(
