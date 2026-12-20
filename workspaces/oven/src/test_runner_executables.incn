@@ -8,6 +8,14 @@ from files import make_directory, read, write
 from scratch import scratch_directory
 from pub::incan_platform.error_text import io_result
 
+const FIXTURE_MANIFEST: str = """[project]
+name = "runner_fixture"
+version = "0.1.0"
+
+[tool.incan.authority.environments.test]
+allow = ["host.env.read", "host.fs.read", "host.fs.write"]
+"""
+
 const FIXTURE_TEST: str = """from rust::std::env import current_exe
 from rust::std::fs import metadata
 from std.environ import get_or
@@ -39,7 +47,7 @@ pub def test_a_runner_owned_test_executable_is_retired_with_its_last_test() -> R
     scratch = scratch_directory()?
     root = scratch.path()
     make_directory(root.joinpath("src"))?
-    write(root.joinpath("loaf.toml"), "[project]\nname = \"runner_fixture\"\nversion = \"0.1.0\"\n")?
+    write(root.joinpath("loaf.toml"), str(FIXTURE_MANIFEST))?
     write(root.joinpath("src/lib.incn"), "\"\"\"The fixture Loaf.\"\"\"\n")?
     write(root.joinpath("src/test_owned.incn"), str(FIXTURE_TEST))?
     store = root.joinpath("executables")
