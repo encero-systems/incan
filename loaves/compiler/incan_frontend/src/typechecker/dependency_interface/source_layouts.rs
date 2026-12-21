@@ -64,7 +64,7 @@ pub(super) fn merge_layouts<T>(
 
 /// Share the newly collected provider's exact cells with an active checker, preserving the existing lookup order.
 pub(super) fn append_layouts<T>(
-    target: &mut HashMap<String, Vec<TransitiveLayout<T>>>,
+    target: &mut crate::nominal_inventory::NominalInventory<Vec<TransitiveLayout<T>>>,
     source: &HashMap<String, Vec<TransitiveLayout<T>>>,
 ) {
     for (name, entries) in source {

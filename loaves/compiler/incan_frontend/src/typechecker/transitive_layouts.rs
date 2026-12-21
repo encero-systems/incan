@@ -135,7 +135,7 @@ impl<T: LayoutValue> TransitiveLayout<T> {
 
 /// The values of every layout in `table`, each built if it was deferred.
 pub(in crate::typechecker) fn built_table<T: LayoutValue + Clone>(
-    table: &HashMap<String, Vec<TransitiveLayout<T>>>,
+    table: &crate::nominal_inventory::NominalInventory<Vec<TransitiveLayout<T>>>,
     checker: &TypeChecker,
 ) -> HashMap<String, Vec<T>> {
     table
@@ -209,7 +209,10 @@ fn remember_layout_entry<T>(
 }
 
 /// Undo one append-only overlay by visiting only its recorded names.
-fn restore_layouts<T>(writes: HashMap<String, Option<usize>>, table: &mut HashMap<String, Vec<TransitiveLayout<T>>>) {
+fn restore_layouts<T>(
+    writes: HashMap<String, Option<usize>>,
+    table: &mut crate::nominal_inventory::NominalInventory<Vec<TransitiveLayout<T>>>,
+) {
     for (name, previous) in writes {
         match previous {
             Some(length) => {

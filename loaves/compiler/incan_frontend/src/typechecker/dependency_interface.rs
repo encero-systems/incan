@@ -14,6 +14,7 @@ use super::{
 use super::{CompileError, ResolvedType};
 
 mod checked_namespace;
+mod compiled_bases;
 mod interface_releases;
 pub use interface_releases::DependencyInterfaceRelease;
 use interface_releases::InterfaceState;
@@ -59,6 +60,8 @@ type ExportedContracts = Result<Vec<(CanonicalSymbolId, crate::ownership_metadat
 /// diagnostics produced by a source module, or a merged source dependency closure.
 #[derive(Clone, Debug, Default)]
 pub struct DependencyInterfacePreparationCache {
+    /// Immutable compiled tables for each exact dependency set selected in this module graph.
+    compiled_bases: compiled_bases::CompiledBases,
     pub(super) foreign_remappings: LoafPreparations<PreparedForeignRemapping>,
     /// Each compiled library's nominal public types with their canonical spellings and admitted identities.
     pub(super) canonical_remappings: LoafPreparations<PreparedCanonicalRemapping>,
@@ -409,7 +412,7 @@ impl TypeChecker {
             map_table("input_contracts", &self.dependency_input_contracts),
             nested_table("member_reexports", &self.dependency_member_reexports),
             nested_table("body_ir_pub_reexports", &self.body_ir_dependency_pub_reexports),
-            map_table("module_paths", &*self.dependency_module_path_segments),
+            map_table("module_paths", &self.dependency_module_path_segments),
             nested_table(
                 "direct_member_partial_projections",
                 &self.dependency_direct_member_partial_projections,
@@ -429,7 +432,7 @@ impl TypeChecker {
                 "transitive_public_traits",
                 &built_table(&self.transitive_pub_traits, self),
             ),
-            map_table("public_library_type_identities", &**self.public_library_type_identities),
+            map_table("public_library_type_identities", &*self.public_library_type_identities),
             DependencyInterfaceTableSnapshot {
                 name: "symbol_rows",
                 entries: self
@@ -498,8 +501,8 @@ impl TypeChecker {
         }
         self.predeclare_dependency_interfaces(&programs, public_only);
         let source = self.collected_source_layouts();
-        *self.transitive_pub_types = source.types;
-        self.transitive_pub_traits = source.traits;
+        self.transitive_pub_types = source.types.into_iter().collect();
+        self.transitive_pub_traits = source.traits.into_iter().collect();
         let mut receipts = Vec::with_capacity(modules.len());
         {
             let _trace = tracing::trace_span!(
@@ -710,6 +713,7 @@ impl TypeChecker {
         )
         .entered();
         self.clear_dependency_interface_tables();
+        self.install_compiled_dependency_base(interfaces);
         for interface in interfaces {
             self.install_dependency_interface(interface);
         }
@@ -872,9 +876,6 @@ impl TypeChecker {
     fn install_transitive_provider_facts(&mut self, interface: &ModuleDependencyInterface) {
         append_layouts(&mut self.transitive_pub_types, &interface.transitive_public_types);
         append_layouts(&mut self.transitive_pub_traits, &interface.transitive_public_traits);
-        for library in interface.compiled_libraries.iter() {
-            self.cache_transitive_pub_export_semantics(library);
-        }
         for (name, identity) in interface.public_library_type_identities.iter() {
             self.public_library_type_identities
                 .install(name.clone(), identity.clone());
@@ -1054,10 +1055,10 @@ fn cached_entry<T: Clone + Default>(entry: Option<&T>) -> T {
 fn module_table<V: Serialize>(
     name: &'static str,
     module_name: &str,
-    values: &HashMap<String, V>,
+    values: &impl ModuleEntry<V>,
 ) -> DependencyInterfaceTableSnapshot {
     let entries = values
-        .get(module_name)
+        .module_entry(module_name)
         .map(|value| vec![stable_encode(&(module_name, value))])
         .unwrap_or_default();
     DependencyInterfaceTableSnapshot { name, entries }
@@ -1067,10 +1068,10 @@ fn module_table<V: Serialize>(
 fn nested_module_table<V: Serialize>(
     name: &'static str,
     module_name: &str,
-    values: &HashMap<String, Arc<HashMap<String, V>>>,
+    values: &impl ModuleEntry<Arc<HashMap<String, V>>>,
 ) -> DependencyInterfaceTableSnapshot {
     let mut entries = values
-        .get(module_name)
+        .module_entry(module_name)
         .into_iter()
         .flat_map(|members| members.iter())
         .map(|(member, value)| stable_encode(&(member, value)))
@@ -1112,11 +1113,11 @@ fn filtered_map_table<K: Serialize, V: Serialize>(
 /// Encode selected map values through their shared inner value rather than pointer identity.
 fn filtered_shared_map_table<K: Serialize, V: Serialize>(
     name: &'static str,
-    values: &HashMap<K, Arc<V>>,
+    values: &impl MapEntries<K, Arc<V>>,
     include: impl Fn(&K) -> bool,
 ) -> DependencyInterfaceTableSnapshot {
     let mut entries = values
-        .iter()
+        .entries()
         .filter(|(key, _)| include(key))
         .map(|(key, value)| stable_encode(&(key, value.as_ref())))
         .collect::<Vec<_>>();
@@ -1127,10 +1128,10 @@ fn filtered_shared_map_table<K: Serialize, V: Serialize>(
 /// Encode a complete map through each shared value's structural contents rather than pointer identity.
 fn shared_map_table<K: Serialize, V: Serialize>(
     name: &'static str,
-    values: &HashMap<K, Arc<V>>,
+    values: &impl MapEntries<K, Arc<V>>,
 ) -> DependencyInterfaceTableSnapshot {
     let mut entries = values
-        .iter()
+        .entries()
         .map(|(key, value)| stable_encode(&(key, value.as_ref())))
         .collect::<Vec<_>>();
     entries.sort();
@@ -1170,10 +1171,10 @@ fn map_table<K: Serialize, V: Serialize>(
 /// Render a module-keyed map whose inner maps also need deterministic ordering.
 fn nested_table<V: Serialize>(
     name: &'static str,
-    values: &HashMap<String, Arc<HashMap<String, V>>>,
+    values: &impl MapEntries<String, Arc<HashMap<String, V>>>,
 ) -> DependencyInterfaceTableSnapshot {
     let mut entries = values
-        .iter()
+        .entries()
         .flat_map(|(module, members)| {
             members
                 .iter()
@@ -1211,6 +1212,26 @@ trait MapEntries<K, V> {
         V: 'a;
 }
 
+/// A point lookup shared by local maps and layered module inventories.
+trait ModuleEntry<V> {
+    /// Borrow the selected module's value without scanning the inventory.
+    fn module_entry(&self, name: &str) -> Option<&V>;
+}
+
+impl<V> ModuleEntry<V> for HashMap<String, V> {
+    /// Read the ordinary module map.
+    fn module_entry(&self, name: &str) -> Option<&V> {
+        self.get(name)
+    }
+}
+
+impl<V> ModuleEntry<V> for crate::nominal_inventory::NominalInventory<V> {
+    /// Read the visible module binding from its local or shared dependency layer.
+    fn module_entry(&self, name: &str) -> Option<&V> {
+        self.get(name)
+    }
+}
+
 impl<K, V> MapEntries<K, V> for HashMap<K, V> {
     /// Iterates the hash map itself, in its arbitrary order.
     fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a K, &'a V)>
@@ -1227,6 +1248,16 @@ impl<K, V> MapEntries<K, V> for std::collections::BTreeMap<K, V> {
     fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a K, &'a V)>
     where
         K: 'a,
+        V: 'a,
+    {
+        self.iter()
+    }
+}
+
+impl<V> MapEntries<String, V> for crate::nominal_inventory::NominalInventory<V> {
+    /// Iterate visible local and shared dependency values without materializing a merged map.
+    fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a String, &'a V)>
+    where
         V: 'a,
     {
         self.iter()

@@ -102,6 +102,15 @@ pub struct LibraryTypeRows {
 }
 
 impl LibraryTypeRows {
+    /// Adopt compiled dependency rows without making them part of this source module's publication.
+    pub(super) fn install_base(&mut self, base: std::sync::Arc<HashMap<String, PublicLibraryTypeIdentity>>) {
+        self.rows.install_base(base);
+    }
+
+    /// Move an empty builder's complete table into an immutable dependency base.
+    pub(super) fn into_entries(self) -> HashMap<String, PublicLibraryTypeIdentity> {
+        self.rows.into_entries()
+    }
     /// Bind a name that the module being checked adds.
     pub fn insert(&mut self, name: String, identity: PublicLibraryTypeIdentity) {
         self.own.insert(name.clone());

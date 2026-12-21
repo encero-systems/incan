@@ -25,7 +25,7 @@ const PROVIDER: &str = "from pub::shapes import Outer\nfrom pub::base import Inn
 const CONSUMER: &str = "from provider import make\n\ndef main() -> int:\n    return make().inner.value\n";
 
 /// The installed `base` and `shapes` Loaves.
-pub(super) fn shapes(root: &Path) -> TestResult<Arc<LoafIndex>> {
+pub(in crate::typechecker) fn shapes(root: &Path) -> TestResult<Arc<LoafIndex>> {
     let base = installed(root, &published_root("base", BASE, LoafIndex::default())?)?;
     let shapes = installed(
         root,
