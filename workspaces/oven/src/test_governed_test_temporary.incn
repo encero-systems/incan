@@ -9,7 +9,7 @@ from scratch import scratch_directory
 
 
 pub def test_a_contained_test_writes_only_in_its_private_temporary_directory() -> Result[None, str]:
-    """The launch's `TMPDIR` is its private directory, which it may write; a sibling directory stays refused."""
+    """The launch's `TMPDIR` is its private directory, which it may write and read; a sibling stays refused."""
     directory = scratch_directory()?
     private = directory.path().joinpath("1.tmp")
     outside = directory.path().joinpath("outside")
@@ -17,6 +17,8 @@ pub def test_a_contained_test_writes_only_in_its_private_temporary_directory() -
     make_directory(outside)?
     assert governed_shell('touch "$TMPDIR/fixture"', private)?, "the private temporary directory was not writable"
     assert private.joinpath("fixture").is_file()
+    kept = 'echo kept > "$TMPDIR/kept"; read -r line < "$TMPDIR/kept" && [ "$line" = kept ]'
+    assert governed_shell(kept, private)?, "a contained test could not read the fixture that it wrote"
     escape = outside.joinpath("escape")
     assert not governed_shell(f'touch "{escape.0}"', private)?, "a write beside the private directory was admitted"
     assert not escape.exists()
