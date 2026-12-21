@@ -113,6 +113,10 @@ const FORMS: &[Form] = &[
         source: "from shapes import Label, label\n\ndef read(value: str) -> Result[Label, str]:\n    return Ok(label(value))\n\ndef use(seed: Borrowed[int], proof: Owned[int] = 0) -> Result[Label, str]:\n    header = [\"family\"]\n    found = read(header[0])?\n    return Ok(found)\n",
     },
     Form {
+        name: "a method an adopted trait provides",
+        source: "from shapes import Label, Titled, label\n\ndef use(text: str) -> str:\n    return label(text).title()\n",
+    },
+    Form {
         name: "a guarded match on a borrowed value",
         source: "from shapes import Shape\n\ndef use(shape: Borrowed[Shape], limit: int) -> int:\n    match shape:\n        Shape.Sized(label, size) if size > limit => return len(label.text)\n        _ => return 0\n",
     },

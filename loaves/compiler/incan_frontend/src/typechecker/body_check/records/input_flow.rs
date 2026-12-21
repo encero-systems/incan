@@ -7,8 +7,12 @@ use crate::typechecker::ownership_contracts::flow::{
     Access, ClosureCaptures, Event, Graph, InputEvaluation, Invocation, InvocationArgument, Loan, LoanId, LoanKind,
     MutationBody, Node, OperandDependency, OperationInputs, OwnedInitialization, Permission, Place, Projection, Root,
 };
-use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
+use crate::typechecker::ownership_contracts::native::native_callee;
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, SymbolOrigin};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The prefix of a callee key that names a Rust item instead of a declaration; no declaration kind is spelled so.
+const NATIVE_CALLEE: &str = "native-call:";
 
 /// Append a source anchor selected by the authenticated callable's structural binding map.
 pub(super) fn anchor(positions: &Positions, span: HirSourceSpan) -> Result<String, NodeBindingError> {
@@ -285,6 +289,7 @@ pub(super) fn project(
     for (span, invocation) in &graph.invocations {
         let mut row = vec![anchor(positions, *span)?];
         let key = canonical_key(&row);
+        row.push(callee_key(positions, *span, &invocation.callee)?);
         invocation_fields(positions, invocation, tuple_slots, &mut row)?;
         invocations.push((key, row));
     }
@@ -295,14 +300,29 @@ pub(super) fn project(
     Ok(())
 }
 
-/// One invocation's callee, result requirement, receiver, arguments and completion, after its span.
+/// Key an invocation's callee. A native callee is no declaration a record can bind: its key names the Rust item, and
+/// the restored call at this site must have selected the same one.
+fn callee_key(
+    positions: &Positions,
+    site: HirSourceSpan,
+    callee: &CanonicalSymbolId,
+) -> Result<String, NodeBindingError> {
+    if let SymbolOrigin::RustCrate(segments) = &callee.origin {
+        let path = segments.join("::");
+        if native_callee(&path, site).as_ref() == Some(callee) {
+            return Ok(format!("{NATIVE_CALLEE}{path}"));
+        }
+    }
+    positions.identity(callee)
+}
+
+/// One invocation's result requirement, receiver, arguments and completion, after its span and callee.
 fn invocation_fields(
     positions: &Positions,
     invocation: &Invocation,
     tuple_slots: bool,
     row: &mut Vec<String>,
 ) -> Result<(), NodeBindingError> {
-    row.push(positions.identity(&invocation.callee)?);
     match &invocation.result_requirement {
         Some(ty) => {
             row.push("some".into());
@@ -546,7 +566,7 @@ impl<'a> Reader<'a> {
             // Records never supply current-source classifications. A body that needs one follows fresh checking.
             value_uses: BTreeMap::new(),
             operations: self.ordered_map(Self::semantic_span, Self::operation)?,
-            invocations: self.ordered_map(Self::semantic_span, |reader| reader.invocation(schema))?,
+            invocations: self.invocations(schema)?,
             closures: self.ordered_map(Self::semantic_span, |reader| reader.closure(capture_layout))?,
             mutation: MutationBody::default(),
             nodes: self.list(Self::node)?,
@@ -657,11 +677,32 @@ impl<'a> Reader<'a> {
             final_access: self.number()?,
         })
     }
+    /// Every invocation at its call site, which a native callee is anchored to.
+    fn invocations(&mut self, schema: usize) -> Result<BTreeMap<HirSourceSpan, Invocation>, NodeBindingError> {
+        let site = std::cell::Cell::new(HirSourceSpan::new(0, 0));
+        self.ordered_map(
+            |reader| {
+                let span = reader.semantic_span()?;
+                site.set(span);
+                Ok(span)
+            },
+            |reader| reader.invocation(site.get(), schema),
+        )
+    }
+    /// The callee of the invocation at `site`: a native call's Rust item, or a bound declaration.
+    fn callee(&mut self, site: HirSourceSpan) -> Result<CanonicalSymbolId, NodeBindingError> {
+        let positions = self.positions;
+        let key = self.token()?;
+        match key.strip_prefix(NATIVE_CALLEE) {
+            Some(path) => native_callee(path, site).ok_or(NodeBindingError::MissingNode),
+            None => positions.canonical(key),
+        }
+    }
     /// An invocation: its callee, receiver loan and arguments, then how its receiver is evaluated, the node that
     /// completes it and the nodes of its final accesses.
-    fn invocation(&mut self, schema: usize) -> Result<Invocation, NodeBindingError> {
+    fn invocation(&mut self, site: HirSourceSpan, schema: usize) -> Result<Invocation, NodeBindingError> {
         Ok(Invocation {
-            callee: self.identity()?,
+            callee: self.callee(site)?,
             result_requirement: if schema >= 3 {
                 match super::types::next(&mut self.values)? {
                     "none" => None,

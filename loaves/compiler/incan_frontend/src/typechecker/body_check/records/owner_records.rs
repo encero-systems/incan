@@ -300,6 +300,7 @@ impl TypeChecker {
         self.reuse_checked_body(Arc::new(restored.view), current)
             .map_err(|_| NodeBindingError::ChangedBody)?;
         self.type_info.rust.checked_layouts.extend(restored.rust_layouts);
+        self.type_info.rust.checked_enums.extend(restored.rust_enums);
         match restored.ownership {
             Some(contract) => {
                 self.type_info

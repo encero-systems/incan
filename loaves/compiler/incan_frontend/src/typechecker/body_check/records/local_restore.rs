@@ -4,7 +4,7 @@ use super::{
     BTreeMap, BodyLocal, CanonicalSymbolId, NodeBindingError, Positions, SemanticSourceTargetKind, Span,
     StableDeclarationId, TypeChecker, call_artifacts_generated, inputs, next, protocol_artifacts_generated,
     read_number, read_parameters, read_type, read_type_identity_path, restore_identity_context, restored_identity,
-    retain_builtin_method_identity, retain_registry_identity, rust_artifacts_generated, span_of,
+    retain_builtin_method_identity, retain_registry_identity, rust_artifacts_generated, rust_variants, span_of,
 };
 use crate::symbols::ResolvedType;
 
@@ -37,6 +37,9 @@ pub(super) fn restore_local(
                 Some(canonical) => canonical,
                 None => restored_identity(positions, record_identities, identity)?,
             };
+            if let Some((path, layout)) = rust_variants::layout(checker, &canonical) {
+                local.rust.checked_enums.insert(path, layout);
+            }
             local.references.resolved_identities.insert(span, canonical);
         }
         "return-value" => {

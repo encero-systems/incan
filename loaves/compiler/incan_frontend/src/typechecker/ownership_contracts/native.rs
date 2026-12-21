@@ -74,17 +74,18 @@ pub(in crate::typechecker) fn retain_native_input_calls(
     }
 }
 
-/// Restore the checked native calls of each invocation frame from that frame's retained graph.
+/// Restore the checked native calls of each invocation frame from that frame's retained graph. A graph that names
+/// another Rust item at a call than its checked native call selected is refused.
 pub(in crate::typechecker) fn restore_native_input_calls(
     protocols: &mut ProtocolArtifacts,
     rust: &RustInteropArtifacts,
-) {
+) -> bool {
     for (owner, flow) in &protocols.explicit_input_flow {
         let graph = match flow {
             super::InputFlow::Checked { graph, .. } | super::InputFlow::Invalid { graph, .. } => graph,
             super::InputFlow::Unavailable(_) => continue,
         };
-        for &span in graph.invocations.keys() {
+        for (&span, invocation) in &graph.invocations {
             if !protocols.explicit_input_calls.contains_key(&span)
                 && let Some(checked) = rust.checked_calls.get(&span)
                 && let Some((call, contract)) = native_input_call(owner, span, checked)
@@ -92,8 +93,30 @@ pub(in crate::typechecker) fn restore_native_input_calls(
                 protocols.native_input_contracts.insert(call.callee.clone(), contract);
                 protocols.explicit_input_calls.insert(span, call);
             }
+            if matches!(invocation.callee.origin, SymbolOrigin::RustCrate(_))
+                && protocols
+                    .explicit_input_calls
+                    .get(&span)
+                    .is_none_or(|call| call.callee != invocation.callee)
+            {
+                return false;
+            }
         }
     }
+    true
+}
+
+/// The callee identity of a native call: its Rust item, anchored at the call site.
+pub(in crate::typechecker) fn native_callee(path: &str, span: Span) -> Option<CanonicalSymbolId> {
+    let segments: Vec<String> = path.split("::").map(str::to_owned).collect();
+    Some(CanonicalSymbolId {
+        namespace: SymbolNamespace::OrdinaryLexical,
+        declaration_name: segments.last()?.clone(),
+        origin: SymbolOrigin::RustCrate(segments),
+        kind: SemanticSourceTargetKind::Function,
+        scope_discriminant: None,
+        declaration_span: span,
+    })
 }
 
 /// The input call and contract a native call's checked signature gives it.
@@ -132,15 +155,7 @@ fn native_input_call(
             underlying,
         });
     }
-    let segments: Vec<String> = checked.path.split("::").map(str::to_owned).collect();
-    let callee = CanonicalSymbolId {
-        namespace: SymbolNamespace::OrdinaryLexical,
-        declaration_name: segments.last()?.clone(),
-        origin: SymbolOrigin::RustCrate(segments),
-        kind: SemanticSourceTargetKind::Function,
-        scope_discriminant: None,
-        declaration_span: span,
-    };
+    let callee = native_callee(&checked.path, span)?;
     let call = InputCall {
         site: span,
         kind: InputCallKind::Native,

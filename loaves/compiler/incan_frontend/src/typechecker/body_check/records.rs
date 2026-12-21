@@ -15,6 +15,7 @@ mod ownership;
 mod placement;
 mod protocol_artifacts_generated;
 mod rust_artifact_admission;
+mod rust_variants;
 mod scope_layout;
 pub(in crate::typechecker) use scope_layout::CallableScopeLayout;
 mod rust_artifacts_generated;
@@ -29,7 +30,7 @@ use std::sync::Arc;
 
 use super::super::canonical_nodes::{NodeBindingError, SemanticNodeAnchor, SemanticNodeBindings, callable_params};
 use super::super::diagnostic_values::DiagnosticPositions;
-use super::super::type_info::RustCheckedLayout;
+use super::super::type_info::{RustCheckedEnum, RustCheckedLayout};
 use super::{BodyCheckInput, BodyLocal, CheckedBodyView, LocalOwnerKind, TypeChecker};
 use crate::ast::{Program, Span};
 
@@ -132,6 +133,7 @@ impl TypeChecker {
         self.reuse_checked_declaration(Arc::new(restored.view), current)
             .map_err(|_| NodeBindingError::ChangedBody)?;
         self.type_info.rust.checked_layouts.extend(restored.rust_layouts);
+        self.type_info.rust.checked_enums.extend(restored.rust_enums);
         match restored.ownership {
             Some(contract) => {
                 self.type_info
@@ -584,6 +586,11 @@ impl<'a> Positions<'a> {
                 .map(|stable| stable.render_compact())
                 .ok_or(NodeBindingError::MissingOwner);
         }
+        if let Some(key) = rust_variants::key(canonical)
+            && rust_variants::bound(self.checker, &key).as_ref() == Some(canonical)
+        {
+            return Ok(key);
+        }
         tracing::debug!(target: "incan::invocation", declaration = ?canonical, "unadmitted checker record reference");
         Err(NodeBindingError::Unsupported("unadmitted declaration reference"))
     }
@@ -661,6 +668,7 @@ impl<'a> Positions<'a> {
     fn canonical(&self, identity: &str) -> Result<CanonicalSymbolId, NodeBindingError> {
         self.bound_identity(identity)
             .cloned()
+            .or_else(|| rust_variants::bound(self.checker, identity))
             .ok_or(NodeBindingError::MissingNode)
     }
 
@@ -818,10 +826,12 @@ fn restore(
         return Err(NodeBindingError::BaselineDifference("callee mut markers".into()));
     }
     // Native input calls are not recorded; rebuild them from the restored native calls, as the body proof built them.
-    super::super::ownership_contracts::native::restore_native_input_calls(
+    if !super::super::ownership_contracts::native::restore_native_input_calls(
         &mut rebound.local.protocols,
         &rebound.local.rust,
-    );
+    ) {
+        return Err(NodeBindingError::InvalidField("native invocation callee".into()));
+    }
     function_calls::restore(positions, &mut rebound.local)?;
     rebound.finish(&header[3])
 }
@@ -929,6 +939,11 @@ fn install_pending(
         .rust
         .checked_layouts
         .extend(std::mem::take(&mut local.rust.checked_layouts));
+    checker
+        .type_info
+        .rust
+        .checked_enums
+        .extend(std::mem::take(&mut local.rust.checked_enums));
     Ok(local)
 }
 
@@ -1069,6 +1084,7 @@ impl Rebinding {
         let diagnostics = ordered_diagnostics(self.diagnostics, "error")?;
         let warnings = ordered_diagnostics(self.warnings, "warning")?;
         let rust_layouts = std::mem::take(&mut self.local.rust.checked_layouts);
+        let rust_enums = std::mem::take(&mut self.local.rust.checked_enums);
         let view = CheckedBodyView {
             effect_reads: self.local.mutation.accepted_effect_reads(),
             local: Arc::new(self.local),
@@ -1084,6 +1100,7 @@ impl Rebinding {
         Ok(RestoredOwner {
             view,
             rust_layouts,
+            rust_enums,
             binding: self.binding,
             defaults: self.defaults,
             final_types: self.final_types,
@@ -1268,6 +1285,7 @@ fn compare_native(expected: &impl std::fmt::Debug, restored: &impl std::fmt::Deb
 struct RestoredOwner {
     view: CheckedBodyView,
     rust_layouts: HashMap<String, RustCheckedLayout>,
+    rust_enums: HashMap<String, RustCheckedEnum>,
     binding: Option<super::super::type_info::FunctionBindingInfo>,
     defaults: BTreeMap<Span, (Span, String)>,
     final_types: FinalTypes,
