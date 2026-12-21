@@ -35,6 +35,7 @@ mod read_rules;
 mod settlement;
 mod stored_walker;
 mod string_parameter_reads;
+mod table_views;
 mod whole_lists;
 
 use closure_reads::FrameClosures;

@@ -108,6 +108,12 @@ def read(name: str) -> int:
         found += ROWS.index(name)
     return found
 
+def measured() -> int:
+    mut found = len(TABLE) + len(SEEN) + len(STATE.table) + len(STATE.seen)
+    if bool(TABLE) and bool(SEEN) and bool(STATE.table) and bool(STATE.seen):
+        found += 100
+    return found
+
 def kept(name: str) -> int:
     before = ROWS.clone()
     ROWS.append(name)
@@ -118,6 +124,7 @@ def main() -> int:
     keyed("c")
     assert len(TABLE) == 3 and len(SEEN) == 2
     assert field("c") == "c"
+    assert measured() == 110
     itself()
     assert ROWS[1] == "1"
     assert read("1") == 7
@@ -132,7 +139,7 @@ def main() -> int:
 #[test]
 fn a_static_collection_changes_in_its_storage() -> Result<(), Box<dyn std::error::Error>> {
     let plan = checked_plan(CHANGED_STATICS, "changed-statics")?;
-    for name in ["listed", "keyed", "field", "emptied", "itself", "read"] {
+    for name in ["listed", "keyed", "field", "emptied", "itself", "read", "measured"] {
         assert_eq!(whole_values(&plan, CHANGED_STATICS, name)?, 0, "{name}");
     }
     assert_eq!(whole_values(&plan, CHANGED_STATICS, "kept")?, 1);
@@ -183,7 +190,7 @@ def looped(table: dict[str, list[str]], keys: list[str]) -> int:
 
 def paired(table: dict[int, tuple[str, int]], key: int) -> int:
     match table.get(key):
-        Some(pair) => return pair[1] + 4
+        Some(pair) => return pair[1] + len(pair[0])
         None => return -1
 
 def missing(mut table: dict[str, int], names: dict[str, str], key: str) -> int:
@@ -352,6 +359,119 @@ fn a_list_that_is_handed_on_is_not_copied() -> Result<(), Box<dyn std::error::Er
             ("keyed", 1, 0),
             ("callers", 1, 0),
             ("part", 1, 1),
+        ],
+    )
+}
+
+/// Frames that read a text of a tuple they are lent.
+const TUPLE_TEXTS: &str = r#"
+model Labeled:
+    pub pair: tuple[str, int]
+
+def measured(pair: tuple[str, int]) -> int:
+    return len(pair[0]) + pair[1]
+
+def compared(pair: tuple[str, int], other: str) -> bool:
+    return pair[0] == other
+
+def nested(pair: tuple[tuple[str, int], str]) -> int:
+    return len(pair[0][0]) + len(pair[1])
+
+def looped(pairs: list[tuple[str, list[str]]]) -> int:
+    mut total = 0
+    for pair in pairs:
+        total += len(pair[0]) + len(pair[1])
+    return total
+
+def labeled(item: Labeled) -> int:
+    return len(item.pair[0])
+
+def shown(pair: tuple[str, int]) -> str:
+    return f"{pair[0]}!"
+
+def kept(pair: tuple[str, int]) -> str:
+    return pair[0]
+
+def main() -> int:
+    pair = ("one", 2)
+    assert measured(pair) == 5 and compared(pair, "one") and not compared(pair, "two")
+    assert nested((pair, "four")) == 7
+    assert looped([("a", ["b"]), ("cd", [])]) == 4
+    assert labeled(Labeled(pair=pair)) == 3
+    assert shown(pair) == "one!" and kept(pair) == "one"
+    return 0
+"#;
+
+/// A frame reads a text of a tuple in place. The controls answer with a text of their own: one they return, and one
+/// they format, which also takes a text of its own for each text that it formats.
+#[test]
+fn a_text_of_a_tuple_is_read_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(TUPLE_TEXTS, "lent-tuple-texts")?;
+    assert_owned_answers(
+        TUPLE_TEXTS,
+        &[
+            ("measured", 1, 0),
+            ("compared", 1, 0),
+            ("nested", 1, 0),
+            ("looped", 1, 0),
+            ("labeled", 1, 0),
+            ("shown", 1, 2),
+            ("kept", 1, 1),
+        ],
+    )
+}
+
+/// Frames that ask a dictionary for what its keys and values hold, and controls that need a list of them.
+const TABLE_VIEWS: &str = r#"
+def measured(table: dict[str, str]) -> int:
+    return len(table.keys()) + len(table.values())
+
+def searched(table: dict[str, str], name: str) -> bool:
+    return name in table.keys() and name not in table.values()
+
+def named(table: dict[str, str], wanted: list[str]) -> int:
+    names = table.keys()
+    held = table.values()
+    mut found = len(names)
+    for name in wanted:
+        if name in names or name in held:
+            found += 1
+    for name in names:
+        found += len(name)
+    for value in held:
+        found += len(value)
+    return found
+
+def generic[K with (Eq, Hash), V with Eq](table: dict[K, V], key: K, value: V) -> bool:
+    return key in table.keys() and value in table.values()
+
+def sized(table: dict[str, str]) -> int:
+    names = table.keys()
+    return len(names) + len(names[0])
+
+def main() -> int:
+    table = {"a": "x", "bb": "yy"}
+    assert measured(table) == 4
+    assert searched(table, "a") and not searched(table, "x") and not searched(table, "c")
+    assert named(table, ["a", "yy", "z"]) == 10
+    assert generic(table, "a", "yy") and not generic(table, "a", "b") and generic({"k": 1}, "k", 1)
+    assert sized({"abc": "x"}) == 4
+    return 0
+"#;
+
+/// The dictionary answers for a list of its keys or values that a frame only asks about, so the frame makes no list and
+/// copies no key or value. The control reads one key by its position, for which it needs the list.
+#[test]
+fn a_dictionary_answers_for_its_keys_and_values() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(TABLE_VIEWS, "lent-table-views")?;
+    assert_owned_answers(
+        TABLE_VIEWS,
+        &[
+            ("measured", 1, 0),
+            ("searched", 1, 0),
+            ("named", 1, 0),
+            ("generic", 2, 0),
+            ("sized", 1, 1),
         ],
     )
 }

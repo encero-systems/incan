@@ -304,3 +304,60 @@ fn class_receiver_publication_preserves_the_compiled_declaration() -> Result<(),
     );
     Ok(())
 }
+
+/// A package publishes the receiver members of its own classes. Those of a parent that another package declares are in
+/// that package's section, and a second copy here would name a declaration that this package does not own.
+#[test]
+fn a_parent_of_another_package_keeps_its_own_receiver_section() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_semantics_core::SymbolOrigin;
+    use incan_semantics_core::executable_representation::{SurfaceReader, prepare_surface};
+    use std::collections::BTreeSet;
+
+    let source = r#"
+class Animal:
+    pub id: int
+
+    pub def sound(self) -> int:
+        return self.id
+
+class Dog extends Animal:
+    pub age: int
+
+    def bark(self) -> int:
+        return self.age + self.sound()
+"#;
+    let (_, _, mut dogs) = checked_seed(source)?;
+    let moved = |identity: &CanonicalSymbolId, library: &str| CanonicalSymbolId {
+        origin: SymbolOrigin::Package {
+            library: library.into(),
+            module_path: vec!["kinds".into()],
+        },
+        ..identity.clone()
+    };
+    let mut animals = BodyIrModule::declarations_only("kinds".into());
+    let mut classes = std::mem::take(&mut dogs.nominal_declarations);
+    for class in &mut classes {
+        let library = if class.name == "Animal" { "animals" } else { "dogs" };
+        class.canonical = moved(&class.canonical, library);
+        if let Some(edge) = &mut class.class_inheritance {
+            edge.parent = moved(&edge.parent, "animals");
+        }
+    }
+    for body in &mut dogs.bodies {
+        let library = if body.name == "sound" { "animals" } else { "dogs" };
+        body.canonical = body.canonical.as_ref().map(|identity| moved(identity, library));
+    }
+    (animals.nominal_declarations, dogs.nominal_declarations) =
+        classes.into_iter().partition(|class| class.name == "Animal");
+    let dog = dogs
+        .nominal_declarations
+        .first()
+        .ok_or("missing class")?
+        .canonical
+        .clone();
+    let public = BTreeSet::from([dog.clone()]);
+    let prepared = prepare_surface(&[animals, dogs], "dogs", "0.1.0", &public, &BTreeSet::new(), true, None)?;
+    let receivers = SurfaceReader::open(&prepared.receiver_bytes)?;
+    assert!(receivers.index().declarations.contains_key(&dog));
+    Ok(())
+}

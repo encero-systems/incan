@@ -127,7 +127,11 @@ pub(super) fn api_class(
         docstring,
         decorators: decorators_metadata(&class.decorators, checker, None),
         type_params: type_params(&export.type_params),
-        extends: export.extends.clone(),
+        extends: match defaults {
+            ParameterDefaults::Public => export.extends.clone(),
+            // Another module of the unit reads the parent in this module's own scope.
+            ParameterDefaults::SourceNamespace => class.extends.clone(),
+        },
         traits: export.traits.clone(),
         trait_adoptions: export.trait_adoptions.iter().map(type_bound).collect(),
         derives: export.derives.clone(),

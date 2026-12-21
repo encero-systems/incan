@@ -197,7 +197,7 @@ pub(super) fn checked_class_export(class: &ClassDecl, checker: &TypeChecker) -> 
     Some(CheckedClassExport {
         name: class.name.clone(),
         type_params: checked_type_params(&class.type_params, checker)?,
-        extends: extends.clone(),
+        extends: extends.as_deref().map(|parent| checker.published_parent_name(parent)),
         traits: sorted_vec(traits.to_vec()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, owner_type_params, checker),
         derives: sorted_vec(derives.to_vec()),

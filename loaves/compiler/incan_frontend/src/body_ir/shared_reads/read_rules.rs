@@ -4,11 +4,12 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 
 use super::call_proofs::{Checks, Conjunction, Proof};
 use super::match_reads::{match_bindings_proof, pattern_is_read_only, pattern_selects_shared_carrier};
+use super::owned_inputs::holds_reference;
 use super::place_reads::{entry_read, independent_access, independent_value, projection_takes};
 use super::{
     IncanType, ReadContext, argument_type, argument_uses, bir, borrowed, borrowed_temporary, carrier_reads,
-    closure_reads, collection_argument_requires_owned, derived_reads, observed_argument, operand_type, place_uses,
-    read_only_callee, scalar_projection, through_payload, uses, walk_neighbors, whole_type,
+    closure_reads, collection_argument_requires_owned, derived_reads, observed_argument, operand_type, place_type,
+    place_uses, read_only_callee, scalar_projection, through_payload, uses, walk_neighbors, whole_type,
 };
 
 /// Prove all uses in this frame against the current callable signatures.
@@ -140,7 +141,7 @@ fn argument_proof(
         || ((read_only_callee(callee) || observed_argument(callee, index) || standard_comparison(callee))
             && !through_payload(value))
         || builtin_collection_read(callee, value, context)
-        || lent_to_function_value(callee, value, context)
+        || lent_to_callable(callee, value, context)
     {
         return true.into();
     }
@@ -163,6 +164,26 @@ fn standard_comparison(callee: &bir::Callee) -> bool {
     })
 }
 
+/// A callable value reads an argument that its call lends. The call says so itself: it borrows an argument whose input
+/// the callable's type writes as `Borrowed`, and `callable_slots` lets it borrow one whose input is settled to be lent,
+/// as a list, a set or a dictionary always is. Only a result type that names a reference can hold the loan beyond the
+/// call.
+fn lent_to_callable(callee: &bir::Callee, value: &bir::Operand, context: &ReadContext<'_>) -> bool {
+    let bir::Callee::Function(bir::CallableTarget::Local(target)) = callee else {
+        return false;
+    };
+    if !borrowed(value, context) || through_payload(value) {
+        return false;
+    }
+    let callable = match place_type(&target.operand.place, context.locals, context.field_types) {
+        Some(IncanType::Ref(callable)) => *callable,
+        Some(callable) => callable,
+        None => return false,
+    };
+    matches!(callable.callable_view_signature(),
+        IncanType::Function { return_type, .. } if !holds_reference(return_type))
+}
+
 /// A builtin function observes a list, set or dictionary argument, or works on a copy it takes at that call, so the
 /// transfer of a collection input at its last use into a builtin is still a read of that input: it neither stores nor
 /// returns the caller's collection.
@@ -178,13 +199,6 @@ fn builtin_collection_read(callee: &bir::Callee, value: &bir::Operand, context: 
                 ))
             )
         })
-}
-
-/// A call of a function value whose settled input takes a reference (`callable_slots`) reads the argument it lends.
-fn lent_to_function_value(callee: &bir::Callee, value: &bir::Operand, context: &ReadContext<'_>) -> bool {
-    matches!(callee, bir::Callee::Function(bir::CallableTarget::Local(_)))
-        && borrowed(value, context)
-        && !through_payload(value)
 }
 
 /// Admit observations and independent copies of selected parts. Aggregate and capture operations that take the

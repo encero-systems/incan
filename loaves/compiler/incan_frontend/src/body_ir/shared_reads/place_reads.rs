@@ -87,21 +87,29 @@ pub(super) fn projection_takes(value: &bir::Operand, context: &ReadContext<'_>) 
         })
 }
 
-/// Whether a place is its root or a part the root stores: a path of fields and of list or dictionary elements. A slice
-/// and a narrowed payload make a value of their own.
+/// Whether a place is its root or a part the root stores: a path of fields and of list, dictionary or tuple elements. A
+/// slice and a narrowed payload make a value of their own.
 pub(super) fn stored_part(place: &bir::Place, context: &ReadContext<'_>) -> bool {
     place.projection.iter().enumerate().all(|(depth, step)| match step {
         bir::PlaceElem::Field { .. } => true,
-        bir::PlaceElem::Index(_) => matches!(
-            indexed_collection(place, depth, context),
-            Some(CollectionTypeId::List | CollectionTypeId::Dict)
-        ),
+        bir::PlaceElem::Index(_) => match indexed_type(place, depth, context) {
+            Some(IncanType::Tuple(_)) => true,
+            ty => matches!(
+                ty.and_then(|ty| ty.collection().map(|(id, _)| id)),
+                Some(CollectionTypeId::List | CollectionTypeId::Dict)
+            ),
+        },
         _ => false,
     })
 }
 
 /// The collection whose stored element the index at `depth` of this path selects.
 fn indexed_collection(place: &bir::Place, depth: usize, context: &ReadContext<'_>) -> Option<CollectionTypeId> {
+    indexed_type(place, depth, context)?.collection().map(|(id, _)| id)
+}
+
+/// The type of the value that the index at `depth` of this path selects from, without its reference.
+fn indexed_type(place: &bir::Place, depth: usize, context: &ReadContext<'_>) -> Option<IncanType> {
     let prefix = bir::Place {
         root: place.root.clone(),
         projection: place.projection[..depth].to_vec(),
@@ -110,7 +118,7 @@ fn indexed_collection(place: &bir::Place, depth: usize, context: &ReadContext<'_
     while let IncanType::Ref(inner) | IncanType::RefMut(inner) = ty {
         ty = *inner;
     }
-    ty.collection().map(|(id, _)| id)
+    Some(ty)
 }
 
 /// The read that binds the entry a loop over `values()` visits. Its local holds a loan or a copy of the entry, so the

@@ -1,16 +1,12 @@
 //! Loop items lent to their loop: a builtin loop over a list, a set or a dictionary whose body only reads its item
-//! binds a reference to each element. A set or dictionary that the loop leaves unchanged is walked in place, and so is
-//! the dictionary behind a loop over its keys.
+//! binds a reference to each element. A set or dictionary that the loop leaves unchanged is walked in place.
 
-use std::sync::Arc;
-
-use incan_lang::lang::surface::dict_methods::DictMethodId;
-
+use super::lookup_reads::Frame;
 use super::match_reads::{lend_locals, lendable_value};
 use super::{
     Candidate, CollectionTypeId, FieldTypes, HashMap, HashSet, IncanType, ReadContext, Signatures, argument_uses, bir,
     closure_reads, derived_temporaries_are_read_only, operand_type, place_type, read_only_callee, readonly,
-    scalar_projection, uses, walk, walk_frames, walk_neighbors,
+    scalar_projection, table_views, uses, walk, walk_frames, walk_neighbors,
 };
 
 /// The collection a builtin loop's iterator lends: its root local, the type of the item each poll binds, and whether
@@ -22,10 +18,10 @@ struct LentIterable {
 }
 
 /// The first statements of a builtin loop over a lent collection, and the item its source body reads.
-struct ItemPoll<'a> {
-    iterator: bir::LocalId,
+pub(super) struct ItemPoll<'a> {
+    pub(super) iterator: bir::LocalId,
     /// The local the iterator's poll binds.
-    polled: bir::LocalId,
+    pub(super) polled: bir::LocalId,
     /// The local the source body reads: the polled one, or the value a loop over `values()` reads by the polled key.
     item: bir::LocalId,
     body: &'a [bir::Statement],
@@ -33,7 +29,7 @@ struct ItemPoll<'a> {
 
 impl<'a> ItemPoll<'a> {
     /// Read the builtin poll that starts a loop, and the entry read that follows it in a loop over `values()`.
-    fn of(block: &'a bir::Block) -> Option<Self> {
+    pub(super) fn of(block: &'a bir::Block) -> Option<Self> {
         let (poll, body) = block.stmts.split_first()?;
         let bir::StatementKind::IterNext {
             destination,
@@ -74,7 +70,7 @@ impl<'a> ItemPoll<'a> {
     }
 
     /// Whether the loop binds the value of each entry rather than the element its iterator yields.
-    fn reads_values(&self) -> bool {
+    pub(super) fn reads_values(&self) -> bool {
         self.item != self.polled
     }
 }
@@ -125,7 +121,16 @@ pub(super) fn retain_borrowed_loop_items(
     {
         return;
     }
-    walk_keys_in_place(body, signatures, field_types, candidates, closures);
+    let read = table_views::read_tables(&Frame {
+        body,
+        signatures,
+        field_types,
+        candidates,
+        closures,
+    });
+    if let Some(read) = read {
+        *body = read;
+    }
     let iterables = lent_iterables(body, field_types);
     if iterables.is_empty() {
         return;
@@ -174,7 +179,9 @@ pub(super) fn retain_borrowed_loop_items(
                 lent.push(poll.polled);
             }
         }
-        if binds(poll.item, bir::LocalOrigin::UserBinding)
+        // A search in a dictionary's values reads each one through a temporary.
+        if (binds(poll.item, bir::LocalOrigin::UserBinding)
+            || (poll.reads_values() && binds(poll.item, bir::LocalOrigin::Temporary)))
             && reads(poll.item, body.returned_view.is_none().then_some(&body.return_type))
         {
             lent.push(poll.item);
@@ -351,126 +358,4 @@ fn lent_iterables(body: &bir::Body, field_types: &FieldTypes) -> HashMap<bir::Lo
     };
     walk_frames(&body.block.stmts, &mut |frame| walk(frame, &mut lend));
     iterators
-}
-
-/// Turn a loop over `table.keys()` into a loop over `table` itself when its body only reads the table's root local. The
-/// loop then sees the same keys, and nothing collects them into a list first.
-fn walk_keys_in_place(
-    body: &mut bir::Body,
-    signatures: &Signatures,
-    field_types: &FieldTypes,
-    candidates: &HashSet<Candidate>,
-    closures: &HashSet<bir::LocalId>,
-) {
-    let mut loops = HashMap::new();
-    walk_frames(&body.block.stmts, &mut |frame| {
-        walk_neighbors(frame, &mut |statement, _next| {
-            if let bir::StatementKind::Loop { body: block } = &statement.kind
-                && let Some(poll) = ItemPoll::of(block)
-            {
-                loops.insert(poll.iterator, poll.body);
-            }
-        });
-    });
-    let mut views = HashMap::new();
-    let mut view = |statement: &bir::Statement, next: Option<&bir::Statement>| {
-        if let Some((table, keys)) = key_list(statement)
-            && let Some(iterator) = next.and_then(|next| taken_iterator(next, keys))
-            && let Some(statements) = loops.get(&iterator)
-            && let Some(root) = table.local_id()
-            && let Some(ty) = place_type(table, &body.locals, field_types)
-            && readonly(
-                statements,
-                &ReadContext {
-                    locals: &body.locals,
-                    signatures,
-                    field_types,
-                    candidates,
-                    closures,
-                    local: root,
-                    cursor: false,
-                    derived: false,
-                },
-            )
-        {
-            views.insert(keys, (iterator, ty));
-        }
-    };
-    walk_frames(&body.block.stmts, &mut |frame| walk_neighbors(frame, &mut view));
-    if views.is_empty() {
-        return;
-    }
-    for (iterator, ty) in views.values() {
-        if let Some(local) = body.locals.get_mut(iterator.index()) {
-            local.ty = if let IncanType::Ref(owner) = ty {
-                owner.as_ref().clone()
-            } else {
-                ty.clone()
-            };
-        }
-    }
-    iterate_tables(&mut Arc::make_mut(&mut body.block).stmts, &views);
-}
-
-/// The dictionary and the list temporary of a statement that collects a dictionary's keys.
-fn key_list(statement: &bir::Statement) -> Option<(&bir::Place, bir::LocalId)> {
-    let bir::StatementKind::Call {
-        destination: Some(destination),
-        callee: bir::Callee::Method(target),
-        args,
-        ..
-    } = &statement.kind
-    else {
-        return None;
-    };
-    let [receiver] = args.as_slice() else { return None };
-    let bir::Operand::Place(table) = receiver.as_one()? else {
-        return None;
-    };
-    (target.builtin_dict() == Some(DictMethodId::Keys)
-        && destination.projection.is_empty()
-        && table.fact == bir::OwnershipFact::Borrow)
-        .then_some((&table.place, destination.local_id()?))
-}
-
-/// The iterator a statement starts by taking the whole list `keys`.
-fn taken_iterator(statement: &bir::Statement, keys: bir::LocalId) -> Option<bir::LocalId> {
-    let bir::StatementKind::Assign {
-        place,
-        rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
-    } = &statement.kind
-    else {
-        return None;
-    };
-    (place.projection.is_empty() && read.fact == bir::OwnershipFact::Move && read.place == bir::Place::from_local(keys))
-        .then_some(place.local_id()?)
-}
-
-/// Start each selected loop's iterator from its table and remove the key list the loop took, with its drop.
-fn iterate_tables(statements: &mut Vec<bir::Statement>, views: &HashMap<bir::LocalId, (bir::LocalId, IncanType)>) {
-    let mut table = None;
-    statements.retain_mut(|statement| {
-        if let Some((place, keys)) = key_list(statement)
-            && views.contains_key(&keys)
-        {
-            table = Some((place.clone(), keys));
-            return false;
-        }
-        if let Some((_, keys)) = &table
-            && taken_iterator(statement, *keys).is_some()
-            && let Some((place, _)) = table.take()
-            && let bir::StatementKind::Assign {
-                rvalue: bir::Rvalue::Use(source),
-                ..
-            } = &mut statement.kind
-        {
-            *source = bir::Operand::place(place, bir::OwnershipFact::Borrow, false);
-        }
-        !matches!(&statement.kind, bir::StatementKind::Drop { local } if views.contains_key(local))
-    });
-    for statement in statements {
-        for (nested, _deferred) in super::ended_loans::nested_lists(&mut statement.kind) {
-            iterate_tables(nested, views);
-        }
-    }
 }

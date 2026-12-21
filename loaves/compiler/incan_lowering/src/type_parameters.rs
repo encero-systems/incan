@@ -415,12 +415,12 @@ fn lends_instantiated_input(formal: &IncanType, concrete: &IncanType) -> bool {
 
 /// Lend each inferred loan of a plain type parameter that closing `template` into `closed` gave a type an instance
 /// lends (RFC 164). A loop or a match then binds the local through its element's or payload's shared reference, in the
-/// form a written `Borrowed` of that type has. A Rust type keeps the local's value, because it can change behind a
-/// shared reference while the local is still read. A type parameter this step leaves open keeps its loan for the step
-/// that closes it.
+/// form a written `Borrowed` of that type has. A Rust type is lent too, as it is for a whole input: the frame only
+/// reads the local, and the type may have no Clone to make a copy with. A type parameter this step leaves open keeps
+/// its loan for the step that closes it.
 pub(crate) fn settle_inferred_loans(template: &[LocalDecl], closed: &mut [LocalDecl]) {
     for (formal, local) in template.iter().zip(closed) {
-        if local.inferred_loan && matches!(formal.ty, IncanType::TypeVar(_)) && local.ty.lends_in_place() {
+        if local.inferred_loan && matches!(formal.ty, IncanType::TypeVar(_)) && local.ty.lends_as_type_argument() {
             local.ty = IncanType::Ref(Box::new(local.ty.clone()));
         }
     }

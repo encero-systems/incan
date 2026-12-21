@@ -102,7 +102,7 @@ fn result_may_borrow(body: &bir::Body, parameter: &bir::CallableParam) -> bool {
 }
 
 /// Whether `ty` holds a shared or exclusive reference, directly or inside a type argument or tuple element.
-fn holds_reference(ty: &IncanType) -> bool {
+pub(super) fn holds_reference(ty: &IncanType) -> bool {
     match ty {
         IncanType::Ref(_) | IncanType::RefMut(_) => true,
         IncanType::Generic { args, .. } => args.iter().any(holds_reference),

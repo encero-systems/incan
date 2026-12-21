@@ -1,0 +1,28 @@
+# behavior: a class of a package that extends a class of another package, and a class of the program that extends it in turn, answer with the ancestor's fields, methods, trait methods and text form, each with the override that is nearest to it
+# expect-stdout:
+#   1 says woof
+#   2
+#   11
+#   animal 1
+#   2 says woof
+#   12
+#   12
+#   animal 2
+#   2 Pip 3
+
+from pub::dogs import Dog
+from puppies import Puppy
+
+
+def main() -> None:
+    dog = Dog(id=1, name="Rex")
+    println(dog.speak())
+    println(dog.twice())
+    println(dog.volume())
+    println(f"{dog}")
+    puppy = Puppy(id=2, name="Pip", age=3)
+    println(puppy.speak())
+    println(puppy.twice())
+    println(puppy.volume())
+    println(f"{puppy}")
+    println(f"{puppy.id} {puppy.name} {puppy.age}")

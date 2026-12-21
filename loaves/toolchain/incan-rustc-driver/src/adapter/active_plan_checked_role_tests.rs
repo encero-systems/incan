@@ -332,9 +332,6 @@ fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(),
     verify_static_native_operations()
 }
 
-/// The start of the name of the accessor that reads a static's list for `main`.
-const LIST_READER: &str = "__incan_integer_main__incan_projected_read";
-
 /// Demand checked cell bodies, including the two initialization calls and the guarded aggregate paths.
 fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
     use incan_mir_plan_native::{CalleeKind, PlanType, TerminatorKind};
@@ -359,6 +356,11 @@ fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect())
     };
+    let selects = |selected: &[CalleeKind], external: &str| {
+        selected.iter().any(|callee| {
+            matches!(callee, CalleeKind::External(path) | CalleeKind::Instantiated(path, ..) if path == external)
+        })
+    };
     for (body, dependencies) in [
         (
             "__incan_init_module_statics_",
@@ -371,12 +373,8 @@ fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
                 "read_static_float_in_unit",
                 "read_static_int_in_unit",
                 "read_static_text_in_unit",
-                "length_set",
-                "length_dict",
             ][..],
         ),
-        // A list is measured in its storage, by an accessor that runs under the static's guard.
-        (LIST_READER, &["length_list"][..]),
         (
             "update",
             &[
@@ -391,36 +389,35 @@ fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
         let selected = calls(body)?;
         for dependency in dependencies {
             let external = format!("incan_native_runtime::{dependency}");
-            assert!(
-                selected.iter().any(|callee| {
-                    matches!(callee, CalleeKind::External(path) | CalleeKind::Instantiated(path, ..) if path == &external)
-                }),
-                "{body} did not select {external}"
-            );
+            assert!(selects(&selected, &external), "{body} did not select {external}");
             println!("checked-native-body\t{body}\t{external}");
         }
-        if matches!(body, "main" | "update") {
-            for cell in &tables.statics {
-                if body == "main" && matches!(cell.ty, PlanType::List(..)) {
-                    let guarded = selected.iter().any(|callee| {
-                        matches!(callee, CalleeKind::StaticMethod(slot, method)
-                            if *slot == cell.slot && method.starts_with(LIST_READER))
-                    });
-                    assert!(guarded, "{body} did not read list {} under its guard", cell.slot);
-                    assert!(
-                        !selected.contains(&CalleeKind::StaticLoad(cell.slot)),
-                        "{body} copied list {}",
-                        cell.slot
-                    );
-                } else if matches!(cell.ty, PlanType::Set(..) | PlanType::Dict(..) | PlanType::List(..)) {
-                    let operation = if body == "update" {
-                        CalleeKind::StaticStore(cell.slot)
-                    } else {
-                        CalleeKind::StaticLoad(cell.slot)
-                    };
-                    assert!(selected.contains(&operation), "{body} did not select {operation:?}");
-                    println!("checked-native-body\t{body}\t{operation:?}\t{:?}", cell.ty);
+        for cell in &tables.statics {
+            let measure = match cell.ty {
+                PlanType::List(..) => "incan_native_runtime::length_list",
+                PlanType::Set(..) => "incan_native_runtime::length_set",
+                PlanType::Dict(..) => "incan_native_runtime::length_dict",
+                _ => continue,
+            };
+            if body == "update" {
+                let operation = CalleeKind::StaticStore(cell.slot);
+                assert!(selected.contains(&operation), "{body} did not select {operation:?}");
+                println!("checked-native-body\t{body}\t{operation:?}\t{:?}", cell.ty);
+            }
+            if body == "main" {
+                // The collection is measured in its storage, by an accessor that runs under the static's guard.
+                let load = CalleeKind::StaticLoad(cell.slot);
+                assert!(!selected.contains(&load), "{body} copied {:?}", cell.ty);
+                let mut guarded = Vec::new();
+                for callee in &selected {
+                    if let CalleeKind::StaticMethod(slot, accessor) = callee
+                        && *slot == cell.slot
+                    {
+                        guarded.extend(calls(accessor)?);
+                    }
                 }
+                assert!(selects(&guarded, measure), "{body} did not select {measure}");
+                println!("checked-native-body\t{body}\t{measure}\t{:?}", cell.ty);
             }
         }
     }

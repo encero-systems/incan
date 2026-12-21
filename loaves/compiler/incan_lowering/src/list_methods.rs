@@ -41,6 +41,7 @@ use crate::sequence_builtins::argument_type;
 use crate::slice_inputs::{
     declare_slice_method, lower_slice_method, slice_argument, slice_view, snapshot_slice_place, viewed_list_shape,
 };
+use crate::static_guards::{guarded_collection, guarded_collection_call};
 use crate::static_projections::{self, ObservedList};
 use crate::static_storage::read_static;
 
@@ -670,6 +671,11 @@ pub fn lower_list_builtin(
     }
     if let Some(list) = static_projections::observed_list(builder, arguments)? {
         return observe_list_length(builder, &list, destination, span);
+    }
+    if let Some(guarded) = guarded_collection(builder, arguments)? {
+        let declaration = crate::hashed_collections::collection_length_declaration(&guarded.collection, span)?;
+        let output = call_destination(builder, destination, PlanType::Int, span)?;
+        return guarded_collection_call(builder, &guarded, declaration, Vec::new(), output, span);
     }
     // An indexed nested list, such as `len(rows[1])`, is measured through the copy a shared list argument reads.
     if indexes_nested_list(builder, arguments) {

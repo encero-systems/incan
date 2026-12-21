@@ -1,0 +1,8 @@
+from pub::animals import Animal
+
+
+pub class Dog extends Animal:
+    pub name: str
+
+    def sound(self) -> str:
+        return "woof"
