@@ -25,6 +25,8 @@ impl TypeChecker {
             trait_adoptions: Self::trait_adoptions_from_manifest(&export.traits, &export.trait_adoptions),
             derives: export.derives.clone(),
             stored_borrows: export.stored_borrows.clone(),
+            builtin_derives: export.builtin_derives.clone(),
+            derive_list_complete: export.derive_list_complete,
             // An omitted field is filled by the provider's published field-default frame, as for a class with private
             // fields, so a default counts whether or not its value is materializable in the consumer.
             fields: self.fields_from_manifest(&export.name, &export.fields, true),
@@ -50,6 +52,8 @@ impl TypeChecker {
             trait_adoptions: Self::trait_adoptions_from_manifest(&export.traits, &export.trait_adoptions),
             derives: export.derives.clone(),
             stored_borrows: export.stored_borrows.clone(),
+            builtin_derives: export.builtin_derives.clone(),
+            derive_list_complete: export.derive_list_complete,
             // An omitted field is filled by the provider's published field-default frame whatever the fields'
             // visibility, so a default counts whether or not its value is materializable in the consumer.
             fields: self.fields_from_manifest(&export.name, &export.fields, true),
@@ -437,6 +441,8 @@ impl TypeChecker {
             value_enum,
             derives: export.derives.clone(),
             stored_borrows: export.stored_borrows.clone(),
+            builtin_derives: export.builtin_derives.clone(),
+            derive_list_complete: export.derive_list_complete,
             method_overloads: self.method_overloads_from_manifest(&export.methods, Some(&export.name)),
             methods: self.methods_from_manifest(&export.methods, Some(&export.name)),
         }
@@ -463,7 +469,7 @@ impl TypeChecker {
             trait_adoptions: Self::trait_adoptions_from_manifest(&export.traits, &export.trait_adoptions),
             derives: export.derives.clone(),
             stored_borrows: export.stored_borrows.clone(),
-            rust_builtin_derives: export.rust_builtin_derives.clone(),
+            builtin_derives: export.builtin_derives.clone(),
             derive_list_complete: export.derive_list_complete,
             method_aliases: Self::method_aliases_from_manifest(&export.methods),
             methods: self.methods_from_manifest(&export.methods, Some(&export.name)),

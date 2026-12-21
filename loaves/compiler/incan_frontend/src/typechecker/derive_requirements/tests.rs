@@ -1,0 +1,251 @@
+//! A declaration's derives answer alike in its own module and in every module that imports it.
+
+use crate::diagnostics::CompileError;
+use crate::typechecker::TypeChecker;
+use crate::typechecker::ownership_contracts::tests::one_type::consumer_checkers;
+
+/// Types that provide equality by each authored route, and types that lack it by each kind of declaration.
+pub(in crate::typechecker) const PROVIDER: &str = r#"pub model Bare:
+    pub x: int
+
+pub class Box:
+    pub x: int
+
+pub type Wrap = newtype Bare
+
+pub enum Shape:
+    One(Bare)
+    Two
+
+pub model Gen[T]:
+    pub value: T
+
+@derive(Eq)
+pub model Derived:
+    pub x: int
+
+@derive(Ord)
+pub class Ordered:
+    pub x: int
+
+@rust.derive(Eq)
+pub model Native:
+    pub x: int
+
+pub model Authored:
+    pub x: int
+
+    def __eq__(self, other: Self) -> bool:
+        return self.x == other.x
+
+pub enum Plain:
+    One(int)
+    Two
+
+pub model Holder:
+    pub bare: Bare
+    pub authored: Authored
+
+pub def bare() -> Bare:
+    return Bare(x=1)
+
+pub def box() -> Box:
+    return Box(x=1)
+
+pub def wrap() -> Wrap:
+    return Wrap(Bare(x=1))
+
+pub def shape() -> Shape:
+    return Shape.Two
+
+pub def gen() -> Gen[int]:
+    return Gen(value=1)
+
+pub def bares() -> list[Bare]:
+    return [Bare(x=1)]
+
+pub def maybe() -> Option[Bare]:
+    return Some(Bare(x=1))
+
+pub def table() -> dict[str, Bare]:
+    return {"a": Bare(x=1)}
+
+pub def both() -> tuple[Bare, int]:
+    return (Bare(x=1), 1)
+
+pub def derived() -> Derived:
+    return Derived(x=1)
+
+pub def ordered() -> Ordered:
+    return Ordered(x=1)
+
+pub def native() -> Native:
+    return Native(x=1)
+
+pub def authored() -> Authored:
+    return Authored(x=1)
+
+pub def plain() -> Plain:
+    return Plain.Two
+
+pub def many() -> list[Derived]:
+    return [Derived(x=1)]
+
+pub def holder() -> Holder:
+    return Holder(bare=Bare(x=1), authored=Authored(x=1))
+
+pub def authoreds() -> list[Authored]:
+    return [Authored(x=1)]
+
+pub def maybe_authored() -> Option[Authored]:
+    return Some(Authored(x=1))
+
+pub def authored_table() -> dict[str, Authored]:
+    return {"a": Authored(x=1)}
+
+pub def both_authored() -> tuple[Authored, int]:
+    return (Authored(x=1), 1)
+"#;
+
+/// The functions of `PROVIDER` that the comparisons call, and the types that a consumer can name beside them.
+const CALLS: &str = "authored, authored_table, authoreds, bare, bares, both, both_authored, box, derived, gen, holder, many, maybe, maybe_authored, native, ordered, plain, shape, table, wrap";
+const TYPES: &str = "Authored, Bare, Box, Derived, Gen, Holder, Native, Ordered, Plain, Shape, Wrap";
+
+/// The first line of each error.
+fn messages(checker: &TypeChecker) -> Vec<&str> {
+    checker.errors.iter().map(|error| error.message.as_str()).collect()
+}
+
+/// Check one module that holds both sources.
+fn checked(source: &str) -> Result<TypeChecker, Box<dyn std::error::Error>> {
+    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut checker = TypeChecker::default();
+    if let Err(errors) = checker.check_test_program(&program) {
+        checker.errors = errors;
+    }
+    Ok(checker)
+}
+
+/// The message that refuses a comparison, and its hint.
+pub(in crate::typechecker) type Refusal = (String, String);
+
+/// Each comparison of values from `PROVIDER`, with its refusal if it has one.
+pub(in crate::typechecker) fn comparisons() -> Vec<(&'static str, Option<Refusal>)> {
+    let refusal = |message: String, derive: &str, holder: &str| {
+        let hint = format!(
+            "Add @derive({derive}) to the declaration of '{holder}', or define __eq__(self, other: Self) -> bool"
+        );
+        Some((message, hint))
+    };
+    let missing = |ty: &str| {
+        let message = format!("'{ty}' does not support '==': it neither derives Eq nor defines __eq__");
+        refusal(message, "Eq", ty)
+    };
+    let inside = |ty: &str| {
+        let message = format!("'{ty}' does not support '==': its 'Bare' neither derives Eq nor defines __eq__");
+        refusal(message, "Eq", "Bare")
+    };
+    let requires = |operation: &str, derive: &str| {
+        let message = format!("'Bare' does not support '{operation}': it neither derives {derive} nor defines __eq__");
+        refusal(message, derive, "Bare")
+    };
+    vec![
+        ("bare() == bare()", missing("Bare")),
+        ("box() == box()", missing("Box")),
+        ("wrap() == wrap()", missing("Wrap")),
+        ("shape() == shape()", missing("Shape")),
+        ("gen() == gen()", missing("Gen[Int]")),
+        ("bares()[0] == bare()", missing("Bare")),
+        ("holder().bare == bare()", missing("Bare")),
+        ("bares() == bares()", inside("List[Bare]")),
+        ("maybe() == maybe()", inside("Option[Bare]")),
+        ("table() == table()", inside("Dict[Str, Bare]")),
+        ("both() == both()", inside("Tuple[Bare, Int]")),
+        ("bare() in bares()", requires("in", "PartialEq")),
+        ("bares().contains(bare())", requires("contains", "Eq")),
+        ("bares().count(bare()) == 1", requires("List.count", "Eq")),
+        ("bares().index(bare()) == 0", requires("List.index", "Eq")),
+        ("derived() == derived()", None),
+        ("ordered() == ordered()", None),
+        ("native() == native()", None),
+        ("plain() == plain()", None),
+        ("many() == many()", None),
+        ("many().count(derived()) == 1", None),
+        ("gen().value == 1", None),
+        ("authored() == authored()", None),
+        ("holder().authored == authored()", None),
+        ("authoreds() == authoreds()", None),
+        ("maybe_authored() == maybe_authored()", None),
+        ("authored_table() == authored_table()", None),
+        ("both_authored() == both_authored()", None),
+    ]
+}
+
+/// The imports of a consumer of `PROVIDER`: what it calls, without and with the names of the types.
+pub(in crate::typechecker) fn imported_names() -> [String; 2] {
+    [CALLS.to_string(), format!("{TYPES}, {CALLS}")]
+}
+
+/// Require the refusal of a comparison, or no error for an accepted one.
+pub(in crate::typechecker) fn assert_comparison(errors: &[CompileError], expected: Option<&Refusal>, context: &str) {
+    let reported = errors
+        .iter()
+        .map(|error| (error.message.clone(), error.hints().join("\n")))
+        .collect::<Vec<_>>();
+    assert_eq!(reported, expected.cloned().into_iter().collect::<Vec<_>>(), "{context}");
+}
+
+/// A value without equality is refused and one with it is accepted, whichever module the comparison is in and
+/// whether that module names the type or only calls a function that returns it.
+#[test]
+fn imported_types_keep_the_derives_of_their_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    for (comparison, expected) in comparisons() {
+        let caller = format!("def main() -> bool:\n    return {comparison}\n");
+        let declaring = checked(&format!("{PROVIDER}\n{caller}"))?;
+        let context = format!("{comparison}: in the declaring module");
+        assert_comparison(&declaring.errors, expected.as_ref(), &context);
+        for names in imported_names() {
+            let consumer = format!("from views import {names}\n\n{caller}");
+            for (route, checker) in consumer_checkers(PROVIDER, &consumer)? {
+                let context = format!("{comparison}: {route}, importing {names}");
+                assert_comparison(&checker.errors, expected.as_ref(), &context);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A native derive that the compiler can't classify may provide equality, so its type isn't refused.
+#[test]
+fn an_unclassified_native_derive_leaves_an_absent_derive_undecided() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = "import rust::helpers::Equal\n\n@rust.derive(Equal)\npub model Opaque:\n    pub x: int\n\npub def opaque() -> Opaque:\n    return Opaque(x=1)\n";
+    let consumer = "from views import opaque\n\ndef main() -> bool:\n    return opaque() == opaque()\n";
+    for (route, checker) in consumer_checkers(provider, consumer)? {
+        assert_eq!(messages(&checker), Vec::<&str>::new(), "{route}");
+    }
+    Ok(())
+}
+
+/// Both values of a union can hold a member without equality.
+#[test]
+fn a_union_takes_equality_from_all_its_members() -> Result<(), Box<dyn std::error::Error>> {
+    let checker = checked(
+        "model Bare:\n    x: int\n\ndef same(left: Bare | int, right: Bare | int) -> bool:\n    return left == right\n",
+    )?;
+    let [message] = messages(&checker)[..] else {
+        return Err(format!("{:?}", checker.errors).into());
+    };
+    assert!(
+        message.contains("its 'Bare' neither derives Eq nor defines __eq__"),
+        "{message}"
+    );
+    let hints = checker.errors[0].hints();
+    assert!(
+        hints
+            .iter()
+            .any(|hint| hint.contains("Add @derive(Eq) to the declaration of 'Bare'")),
+        "{hints:?}"
+    );
+    Ok(())
+}

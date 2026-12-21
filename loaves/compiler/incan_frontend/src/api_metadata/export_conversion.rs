@@ -86,6 +86,8 @@ pub fn model_export_from_api(model: &ApiModel) -> ModelExport {
         trait_adoptions: model.trait_adoptions.clone(),
         derives: model.derives.clone(),
         stored_borrows: model.stored_borrows.clone(),
+        builtin_derives: model.builtin_derives.clone(),
+        derive_list_complete: model.derive_list_complete,
         fields: model.fields.clone(),
         properties: model.properties.iter().map(property_export_from_api).collect(),
         methods: model.methods.iter().map(method_export_from_api).collect(),
@@ -102,6 +104,8 @@ pub fn class_export_from_api(class: &ApiClass) -> ClassExport {
         trait_adoptions: class.trait_adoptions.clone(),
         derives: class.derives.clone(),
         stored_borrows: class.stored_borrows.clone(),
+        builtin_derives: class.builtin_derives.clone(),
+        derive_list_complete: class.derive_list_complete,
         fields: class.fields.clone(),
         properties: class.properties.iter().map(property_export_from_api).collect(),
         methods: class.methods.iter().map(method_export_from_api).collect(),
@@ -157,6 +161,8 @@ pub fn enum_export_from_api(enum_decl: &ApiEnum) -> EnumExport {
         methods: enum_decl.methods.iter().map(method_export_from_api).collect(),
         derives: enum_decl.derives.clone(),
         stored_borrows: enum_decl.stored_borrows.clone(),
+        builtin_derives: enum_decl.builtin_derives.clone(),
+        derive_list_complete: enum_decl.derive_list_complete,
     }
 }
 
@@ -169,7 +175,7 @@ pub fn newtype_export_from_api(newtype: &ApiNewtype) -> NewtypeExport {
         trait_adoptions: newtype.trait_adoptions.clone(),
         derives: newtype.derives.clone(),
         stored_borrows: newtype.stored_borrows.clone(),
-        rust_builtin_derives: newtype.rust_builtin_derives.clone(),
+        builtin_derives: newtype.builtin_derives.clone(),
         derive_list_complete: newtype.derive_list_complete,
         is_rusttype: newtype.is_rusttype,
         underlying: newtype.underlying.clone(),

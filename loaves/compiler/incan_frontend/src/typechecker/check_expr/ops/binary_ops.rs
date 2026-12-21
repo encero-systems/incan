@@ -727,7 +727,7 @@ impl TypeChecker {
             if !text_probe_for_text_member && self.types_compatible(&left_ty, member_ty) {
                 // A numeric probe of a narrower type is widened to the member type where it is lowered.
                 self.record_read_destination_if_compatible(left.span, &left_ty, member_ty);
-                self.refuse_operator_only_comparison(
+                self.refuse_operation_without_comparison(
                     member_ty,
                     incan_lang::lang::derives::DeriveId::PartialEq,
                     &op.to_string(),

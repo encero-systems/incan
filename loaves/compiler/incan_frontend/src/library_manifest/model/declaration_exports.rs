@@ -280,6 +280,12 @@ pub struct ModelExport {
     /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
     pub fields: Vec<FieldExport>,
     /// Public computed properties (empty for manifests predating this field).
     #[serde(default)]
@@ -305,6 +311,12 @@ pub struct ClassExport {
     /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
     pub fields: Vec<FieldExport>,
     /// Public computed properties (empty for manifests predating this field).
     #[serde(default)]
@@ -365,6 +377,12 @@ pub struct EnumExport {
     /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
 }
 
 /// Exported backing type for a value enum.
@@ -421,10 +439,10 @@ pub struct NewtypeExport {
     /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_borrows: Option<StoredBorrows>,
-    /// Builtin derives selected by the declaring module's Rust derive checker.
+    /// Every builtin derive this declaration provides, as its own module resolved them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rust_builtin_derives: Vec<String>,
-    /// Whether the producer can prove that an unlisted derive is absent. Older manifests have no such proof.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub derive_list_complete: bool,
     /// Whether this newtype is a zero-cost Rust type alias (`type X = rusttype RustX`).

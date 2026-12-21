@@ -1,10 +1,10 @@
 //! Derive validation, derive argument identities, Rust derive paths and `requires` extraction.
 
 use super::{
-    CanonicalSymbolId, Decorator, DecoratorArg, DecoratorArgValue, DecoratorId, Expr, HashSet, HirSourceSpan, Literal,
-    LocalDeriveFacts, ResolvedType, SemanticSourceTargetKind, Span, Spanned, SymbolKind, SymbolNamespace, SymbolOrigin,
-    TypeChecker, TypeInfo, decorator_resolution, decorators_named, derives, errors, positional_derive_names,
-    resolve_decorator_id,
+    BTreeSet, CanonicalSymbolId, Decorator, DecoratorArg, DecoratorArgValue, DecoratorId, DeriveId, Expr, HashSet,
+    HirSourceSpan, Literal, LocalDeriveFacts, ResolvedType, SemanticSourceTargetKind, Span, Spanned, SymbolId,
+    SymbolKind, SymbolNamespace, SymbolOrigin, TypeChecker, TypeInfo, decorator_resolution, decorators_named, derives,
+    errors, positional_derive_names, resolve_decorator_id,
 };
 
 impl TypeChecker {
@@ -70,6 +70,62 @@ impl TypeChecker {
             .collect()
     }
 
+    /// Record the derives of one local nominal type: its `@rust.derive(...)` facts, and with the type itself every
+    /// builtin derive it provides. This module's names resolve them once, so no reader of the type, here or in another
+    /// module, resolves a spelling again.
+    pub(in crate::typechecker) fn record_local_derives(
+        &mut self,
+        symbol_id: SymbolId,
+        type_name: &str,
+        decorators: &[Spanned<Decorator>],
+    ) {
+        self.record_local_rust_derive_paths(type_name, decorators);
+        let Some(facts) = self.local_derive_facts.get(type_name) else {
+            return;
+        };
+        let complete = !facts.has_unclassified_rust_derive;
+        let (derives, traits) = match self.symbols.get(symbol_id).map(|symbol| &symbol.kind) {
+            Some(SymbolKind::Type(TypeInfo::Model(info))) => (&info.derives, &info.traits),
+            Some(SymbolKind::Type(TypeInfo::Class(info))) => (&info.derives, &info.traits),
+            Some(SymbolKind::Type(TypeInfo::Enum(info))) => (&info.derives, &info.traits),
+            Some(SymbolKind::Type(TypeInfo::Newtype(info))) => (&info.derives, &info.traits),
+            _ => return,
+        };
+        // A set or dict hashes a type only through the derive: the `__hash__` that an adopter of
+        // `std.derives.comparison.Hash` defines is an ordinary method (#1822).
+        let provided = derives
+            .iter()
+            .filter_map(|spelling| self.builtin_derive_named(spelling))
+            .chain(
+                traits
+                    .iter()
+                    .filter_map(|spelling| self.builtin_derive_bound(spelling))
+                    .filter(|adopted| *adopted != DeriveId::Hash),
+            )
+            .chain(facts.rust_builtin_derives.iter().copied())
+            .map(derives::as_str)
+            .collect::<BTreeSet<_>>();
+        let provided = provided.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let (builtin_derives, derive_list_complete) =
+            match self.symbols.get_mut(symbol_id).map(|symbol| &mut symbol.kind) {
+                Some(SymbolKind::Type(TypeInfo::Model(info))) => {
+                    (&mut info.builtin_derives, &mut info.derive_list_complete)
+                }
+                Some(SymbolKind::Type(TypeInfo::Class(info))) => {
+                    (&mut info.builtin_derives, &mut info.derive_list_complete)
+                }
+                Some(SymbolKind::Type(TypeInfo::Enum(info))) => {
+                    (&mut info.builtin_derives, &mut info.derive_list_complete)
+                }
+                Some(SymbolKind::Type(TypeInfo::Newtype(info))) => {
+                    (&mut info.builtin_derives, &mut info.derive_list_complete)
+                }
+                _ => return,
+            };
+        *builtin_derives = provided;
+        *derive_list_complete = complete;
+    }
+
     /// Record canonical Rust derive paths applied directly to one local concrete type.
     ///
     /// Unlike `@derive(...)`, RFC 043 `@rust.derive(...)` is emitted verbatim and does not adopt an Incan trait.
@@ -77,10 +133,9 @@ impl TypeChecker {
     /// namespace without mixing it into [`TypeInfo`](crate::symbols::TypeInfo) derive names. Native rustc
     /// compilation remains authoritative for the real generated declaration.
     ///
-    /// Every local nominal type also gets its [`LocalDeriveFacts`] here, which the derive relation reads: the builtin
-    /// derives `@rust.derive(...)` spells (`Eq`, `"std::hash::Hash"`), and whether it names a derive macro the compiler
-    /// cannot classify (#1754, #1758).
-    pub fn record_local_rust_derive_paths(&mut self, type_name: &str, decorators: &[Spanned<Decorator>]) {
+    /// Every local nominal type also gets its [`LocalDeriveFacts`] here: the builtin derives `@rust.derive(...)` spells
+    /// (`Eq`, `"std::hash::Hash"`), and whether it names a derive macro the compiler cannot classify (#1754, #1758).
+    fn record_local_rust_derive_paths(&mut self, type_name: &str, decorators: &[Spanned<Decorator>]) {
         let mut paths = Vec::new();
         let mut facts = LocalDeriveFacts::default();
         for decorator in decorators_named(decorators, &self.symbols, DecoratorId::RustDerive) {

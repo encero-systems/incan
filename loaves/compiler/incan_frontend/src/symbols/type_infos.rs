@@ -16,6 +16,11 @@ pub struct ClassInfo {
     pub derives: Vec<String>,
     /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     pub fields: HashMap<String, FieldInfo>,
     /// Constructor defaults keyed by field name, including inherited fields.
     ///
@@ -52,6 +57,11 @@ pub struct ModelInfo {
     pub derives: Vec<String>,
     /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     pub fields: HashMap<String, FieldInfo>,
     pub field_order: Vec<String>,
     pub properties: HashMap<String, PropertyInfo>,
@@ -84,9 +94,10 @@ pub struct NewtypeInfo {
     pub derives: Vec<String>,
     /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
     pub stored_borrows: Option<StoredBorrows>,
-    /// Canonical builtin names selected by `@rust.derive(...)`.
-    pub rust_builtin_derives: Vec<String>,
-    /// Whether the producer classified every native derive and can prove that an omitted derive is absent.
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
     pub derive_list_complete: bool,
     pub method_aliases: HashMap<String, String>,
     pub methods: HashMap<String, MethodInfo>,
@@ -162,6 +173,11 @@ pub struct EnumInfo {
     pub derives: Vec<String>,
     /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     /// Inherent methods and associated functions declared in the enum body.
     pub methods: HashMap<String, MethodInfo>,
     /// All enum method declarations grouped by name for trait-backed overload resolution.

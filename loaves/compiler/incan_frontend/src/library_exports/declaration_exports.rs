@@ -126,6 +126,8 @@ pub(super) fn checked_model_export(model: &ModelDecl, checker: &TypeChecker) -> 
         trait_adoptions,
         derives,
         stored_borrows,
+        builtin_derives,
+        derive_list_complete,
         fields,
         field_order,
         properties,
@@ -154,6 +156,8 @@ pub(super) fn checked_model_export(model: &ModelDecl, checker: &TypeChecker) -> 
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, owner_type_params, checker),
         derives: sorted_vec(derives.to_vec()),
         stored_borrows: stored_borrows.clone(),
+        builtin_derives: sorted_vec(builtin_derives.to_vec()),
+        derive_list_complete: *derive_list_complete,
         fields: map_fields(fields, field_order, &defaults, None, None, &[], checker)?,
         properties: map_public_properties(properties, checker),
         methods: map_method_overloads_with_defaults(method_overloads, &model.methods, checker),
@@ -170,6 +174,8 @@ pub(super) fn checked_class_export(class: &ClassDecl, checker: &TypeChecker) -> 
         trait_adoptions,
         derives,
         stored_borrows,
+        builtin_derives,
+        derive_list_complete,
         fields,
         field_defaults,
         field_default_metadata,
@@ -196,6 +202,8 @@ pub(super) fn checked_class_export(class: &ClassDecl, checker: &TypeChecker) -> 
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, owner_type_params, checker),
         derives: sorted_vec(derives.to_vec()),
         stored_borrows: stored_borrows.clone(),
+        builtin_derives: sorted_vec(builtin_derives.to_vec()),
+        derive_list_complete: *derive_list_complete,
         fields: map_fields(
             fields,
             field_order,
@@ -290,6 +298,8 @@ pub(super) fn checked_enum_export(enum_decl: &EnumDecl, checker: &TypeChecker) -
         methods: map_method_overloads_with_defaults(&enum_info.method_overloads, &enum_decl.methods, checker),
         derives: sorted_vec(enum_info.derives.clone()),
         stored_borrows: enum_info.stored_borrows.clone(),
+        builtin_derives: sorted_vec(enum_info.builtin_derives.clone()),
+        derive_list_complete: enum_info.derive_list_complete,
     })
 }
 
@@ -321,7 +331,7 @@ pub(super) fn checked_newtype_export(
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, &info.type_params, checker),
         derives: sorted_vec(derives.clone()),
         stored_borrows: info.stored_borrows.clone(),
-        rust_builtin_derives: sorted_vec(info.rust_builtin_derives.clone()),
+        builtin_derives: sorted_vec(info.builtin_derives.clone()),
         derive_list_complete: info.derive_list_complete,
         is_rusttype: *is_rusttype,
         underlying: underlying.clone(),

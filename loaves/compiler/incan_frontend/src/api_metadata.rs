@@ -202,15 +202,34 @@ impl ApiDeclaration {
         }
     }
 
-    /// The slot of what a nominal declaration's values store; `None` for every other declaration.
-    pub(crate) fn stored_borrows_mut(&mut self) -> Option<&mut Option<StoredBorrows>> {
-        match self {
-            Self::Model(item) => Some(&mut item.stored_borrows),
-            Self::Class(item) => Some(&mut item.stored_borrows),
-            Self::Enum(item) => Some(&mut item.stored_borrows),
-            Self::Newtype(item) => Some(&mut item.stored_borrows),
-            _ => None,
-        }
+    /// Drop what only the checker reads of a nominal declaration: what its values store and the derives it provides.
+    pub(crate) fn drop_checker_facts(&mut self) {
+        let (stored, derives, complete) = match self {
+            Self::Model(item) => (
+                &mut item.stored_borrows,
+                &mut item.builtin_derives,
+                &mut item.derive_list_complete,
+            ),
+            Self::Class(item) => (
+                &mut item.stored_borrows,
+                &mut item.builtin_derives,
+                &mut item.derive_list_complete,
+            ),
+            Self::Enum(item) => (
+                &mut item.stored_borrows,
+                &mut item.builtin_derives,
+                &mut item.derive_list_complete,
+            ),
+            Self::Newtype(item) => (
+                &mut item.stored_borrows,
+                &mut item.builtin_derives,
+                &mut item.derive_list_complete,
+            ),
+            _ => return,
+        };
+        *stored = None;
+        derives.clear();
+        *complete = false;
     }
 }
 
@@ -256,6 +275,12 @@ pub struct ApiModel {
     /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
     pub fields: Vec<FieldExport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<ApiProperty>,
@@ -279,6 +304,12 @@ pub struct ApiClass {
     /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
     pub fields: Vec<FieldExport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<ApiProperty>,
@@ -331,6 +362,12 @@ pub struct ApiEnum {
     /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -368,10 +405,10 @@ pub struct ApiNewtype {
     /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_borrows: Option<StoredBorrows>,
-    /// Builtin derives selected by the declaring module's Rust derive checker.
+    /// Every builtin derive this declaration provides, as its own module resolved them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rust_builtin_derives: Vec<String>,
-    /// Whether the checked declaration can prove the absence of an unlisted derive.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub derive_list_complete: bool,
     pub is_rusttype: bool,

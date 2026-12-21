@@ -26,7 +26,7 @@ fn consumer_errors(
 }
 
 /// Check both authentic dependency routes while retaining their complete source-flow facts for ownership tests.
-pub(super) fn consumer_checkers(
+pub(in crate::typechecker) fn consumer_checkers(
     provider: &str,
     consumer: &str,
 ) -> Result<Vec<(&'static str, TypeChecker)>, Box<dyn std::error::Error>> {
@@ -818,7 +818,7 @@ fn imported_explicit_input_takes_its_value_type() -> Result<(), Box<dyn std::err
 /// iteration and comparison act as on that value (shape B2).
 #[test]
 fn imported_explicit_result_reads_as_its_value_type() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = "pub model Entry:\n    pub name: str\n    pub count: int\n\n    pub def label(self) -> str:\n        return self.name\n\npub def borrowed_table[T](values: Borrowed[list[T]]) -> Borrowed[list[T]] from values:\n    return values\n";
+    let provider = "@derive(Eq)\npub model Entry:\n    pub name: str\n    pub count: int\n\n    pub def label(self) -> str:\n        return self.name\n\npub def borrowed_table[T](values: Borrowed[list[T]]) -> Borrowed[list[T]] from values:\n    return values\n";
     let consumer = "from views import Entry, borrowed_table\n\ndef main() -> int:\n    entries = [Entry(name=\"a\", count=1)]\n    table = borrowed_table(entries)\n    mut total = len(table)\n    for entry in table:\n        total += entry.count\n    if table[0].label() == \"a\" and table == entries:\n        total += table[0].count\n    return total\n";
     for (route, errors) in consumer_errors(provider, consumer)? {
         assert!(errors.is_empty(), "{route}: {errors:?}");

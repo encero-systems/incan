@@ -39,6 +39,8 @@ model! { ApiClass {
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
     stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
@@ -99,6 +101,8 @@ model! { ApiEnum {
     methods: 0x3f3867313a9d,
     derives: 0xa88fe6ec6115,
     stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
 } }
 
 model! { ApiEnumVariant {
@@ -161,6 +165,8 @@ model! { ApiModel {
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
     stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
@@ -177,7 +183,7 @@ model! { ApiNewtype {
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
     stored_borrows: 0x2b5965bf7273,
-    rust_builtin_derives: 0x20a5deab29a0,
+    builtin_derives: 0x262727722ddd,
     derive_list_complete: 0xe26e78f29eae,
     is_rusttype: 0x46c9039d0e71,
     underlying: 0x342c8c61e679,
@@ -751,6 +757,8 @@ model! { ModelExport {
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
     stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
@@ -764,6 +772,8 @@ model! { ClassExport {
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
     stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
@@ -795,6 +805,8 @@ model! { EnumExport {
     methods: 0x3f3867313a9d,
     derives: 0xa88fe6ec6115,
     stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
 } }
 
 model! { EnumVariantExport {
@@ -816,7 +828,7 @@ model! { NewtypeExport {
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
     stored_borrows: 0x2b5965bf7273,
-    rust_builtin_derives: 0x20a5deab29a0,
+    builtin_derives: 0x262727722ddd,
     derive_list_complete: 0xe26e78f29eae,
     is_rusttype: 0x46c9039d0e71,
     underlying: 0x342c8c61e679,

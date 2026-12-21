@@ -551,6 +551,8 @@ pub(super) fn model_export_from_checked(package_name: &str, export: &CheckedMode
         trait_adoptions: export.trait_adoptions.iter().map(type_bound_from_checked).collect(),
         derives: export.derives.clone(),
         stored_borrows: export.stored_borrows.clone(),
+        builtin_derives: export.builtin_derives.clone(),
+        derive_list_complete: export.derive_list_complete,
         fields: export
             .fields
             .iter()
@@ -579,6 +581,8 @@ pub(super) fn class_export_from_checked(package_name: &str, export: &CheckedClas
         trait_adoptions: export.trait_adoptions.iter().map(type_bound_from_checked).collect(),
         derives: export.derives.clone(),
         stored_borrows: export.stored_borrows.clone(),
+        builtin_derives: export.builtin_derives.clone(),
+        derive_list_complete: export.derive_list_complete,
         fields: export
             .fields
             .iter()
@@ -657,6 +661,8 @@ pub(super) fn enum_export_from_checked(package_name: &str, export: &CheckedEnumE
             .collect(),
         derives: export.derives.clone(),
         stored_borrows: export.stored_borrows.clone(),
+        builtin_derives: export.builtin_derives.clone(),
+        derive_list_complete: export.derive_list_complete,
     }
 }
 
@@ -685,7 +691,7 @@ pub(super) fn newtype_export_from_checked(package_name: &str, export: &CheckedNe
         trait_adoptions: export.trait_adoptions.iter().map(type_bound_from_checked).collect(),
         derives: export.derives.clone(),
         stored_borrows: export.stored_borrows.clone(),
-        rust_builtin_derives: export.rust_builtin_derives.clone(),
+        builtin_derives: export.builtin_derives.clone(),
         derive_list_complete: export.derive_list_complete,
         is_rusttype: export.is_rusttype,
         underlying: type_ref_from_resolved(&export.underlying),

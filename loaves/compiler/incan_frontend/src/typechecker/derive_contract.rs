@@ -186,9 +186,10 @@ impl TypeChecker {
         self.add_operator_comparison_context(error, holder, derive, None)
     }
 
-    /// Reject a built-in consumer whose required trait cannot be supplied by an operator-only method.
-    /// Other types keep the consumer's existing checks.
-    pub(super) fn refuse_operator_only_comparison(
+    /// Refuse a built-in operation that compares values of a type known not to implement the comparison, such as
+    /// `list.count` over a model without `Eq`. The refusal says what the declaration needs, or why an operator-only
+    /// method cannot supply it.
+    pub(super) fn refuse_operation_without_comparison(
         &mut self,
         ty: &ResolvedType,
         derive: DeriveId,
@@ -198,19 +199,28 @@ impl TypeChecker {
         let DeriveSupport::Missing(holder) = self.derive_support(ty, derive) else {
             return;
         };
-        if self.operator_only_comparison(&holder, derive).is_none() {
-            return;
-        }
-        let error = CompileError::type_error(
-            format!(
-                "`{operation}` requires `{}` to provide `{}`",
-                self.diagnostic_type(ty),
-                derives::as_str(derive)
-            ),
-            span,
-        );
-        self.errors
-            .push(self.explain_operator_only_comparison(error, &holder, derive));
+        let error = if self.operator_only_comparison(&holder, derive).is_some() {
+            let error = CompileError::type_error(
+                format!(
+                    "`{operation}` requires `{}` to provide `{}`",
+                    self.diagnostic_type(ty),
+                    derives::as_str(derive)
+                ),
+                span,
+            );
+            self.explain_operator_only_comparison(error, &holder, derive)
+        } else {
+            errors::operator_not_provided(
+                &self.diagnostic_type(ty),
+                &self.diagnostic_type(&holder),
+                operation,
+                derives::as_str(DeriveId::Eq),
+                self.is_user_operator_receiver(&holder)
+                    .then_some(magic_methods::as_str(MagicMethodId::Eq)),
+                span,
+            )
+        };
+        self.errors.push(error);
     }
 
     /// Add the declared operator signature and the remedy for the source context that needs a comparison trait.

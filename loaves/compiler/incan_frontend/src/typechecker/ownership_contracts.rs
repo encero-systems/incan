@@ -1098,4 +1098,4 @@ fn lazy_source_is_place(value: &Spanned<Expr>) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::typechecker) mod tests;

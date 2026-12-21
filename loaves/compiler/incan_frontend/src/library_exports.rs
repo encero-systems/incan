@@ -540,6 +540,11 @@ pub struct CheckedModelExport {
     pub derives: Vec<String>,
     /// Whether its values hold a borrow, private storage included.
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     pub fields: Vec<CheckedField>,
     pub properties: Vec<CheckedProperty>,
     pub methods: Vec<CheckedMethod>,
@@ -556,6 +561,11 @@ pub struct CheckedClassExport {
     pub derives: Vec<String>,
     /// Whether its values hold a borrow, private storage included.
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     pub fields: Vec<CheckedField>,
     pub properties: Vec<CheckedProperty>,
     pub methods: Vec<CheckedMethod>,
@@ -599,6 +609,11 @@ pub struct CheckedEnumExport {
     pub derives: Vec<String>,
     /// Whether its values hold a borrow, private storage included.
     pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -611,9 +626,10 @@ pub struct CheckedNewtypeExport {
     pub derives: Vec<String>,
     /// Whether its values hold a borrow, private storage included.
     pub stored_borrows: Option<StoredBorrows>,
-    /// Builtin derives selected by the declaring module's Rust derive checker.
-    pub rust_builtin_derives: Vec<String>,
-    /// Whether the checked declaration can prove the absence of an unlisted derive.
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
     pub derive_list_complete: bool,
     pub is_rusttype: bool,
     pub underlying: ResolvedType,

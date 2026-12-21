@@ -1018,3 +1018,28 @@ pub def consume(reader: Owned[Reader]) -> int:
     }
     Ok(())
 }
+
+/// A compiled Loaf publishes the derives that each type provides, so a comparison there is refused or accepted as in
+/// the Loaf itself, whether or not the consumer names the type.
+#[test]
+fn a_loaf_publishes_the_derives_of_its_types() -> TestResult {
+    use crate::typechecker::derive_requirements::tests::{PROVIDER, assert_comparison, comparisons, imported_names};
+
+    let root = tempfile::tempdir()?;
+    let manifest = published_root("base", PROVIDER, LoafIndex::default())?;
+    // The checker reads the derives from typed records; the source tool's JSON gets no such key.
+    assert!(!String::from_utf8(manifest.source_metadata_json()?)?.contains("builtin_derives"));
+    let loaves = Arc::new(LoafIndex::new([installed(root.path(), &manifest)?])?);
+    let cache = DependencyInterfacePreparationCache::default();
+    for (comparison, expected) in comparisons() {
+        for names in imported_names() {
+            let consumer = parse(&format!(
+                "from pub::base import {names}\n\ndef main() -> bool:\n    return {comparison}\n"
+            ))?;
+            let errors = checker("consumer", &loaves, &cache).check_test_program(&consumer).err();
+            let context = format!("{comparison}: importing {names}");
+            assert_comparison(&errors.unwrap_or_default(), expected.as_ref(), &context);
+        }
+    }
+    Ok(())
+}
