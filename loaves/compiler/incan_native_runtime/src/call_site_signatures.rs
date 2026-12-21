@@ -310,6 +310,7 @@ fn pin_functions_r_to_z() {
     ) -> incan_std_primitives::iter::Generator<i64> = crate::take_while_int_generator;
     let _: for<'a> fn(&'a std::string::String) -> bool = crate::text_codec_encoding_valid;
     let _: for<'a> fn(&'a std::string::String) -> bool = crate::text_codec_errors_valid;
+    let _: for<'a> fn(&'a std::string::String) -> std::vec::Vec<std::string::String> = crate::text_items;
     let _: for<'a> fn(&'a std::string::String, i64) -> std::string::String = crate::text_scalar_at;
     let _: for<'a> fn(&'a std::string::String, i64) -> i64 = crate::text_scalar_width;
     let _: fn(bool) -> bool = crate::truth_bool;

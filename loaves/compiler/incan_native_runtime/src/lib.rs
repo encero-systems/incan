@@ -54,7 +54,7 @@ pub use collections::{
     borrow_mut_dict, borrow_mut_dict_with_key_text, clear_dict, clear_set, clone_dict, clone_set, contains_dict,
     contains_set, default_dict, empty_dict, empty_set, equal_dict, equal_set, extend_dict, extend_list_set, extend_set,
     get_dict, get_dict_with_key_text, insert_dict, insert_set, keys_dict, length_dict, length_set, nth_dict, nth_set,
-    optional_dict, unequal_dict, unequal_set, values_dict,
+    optional_dict, text_items, unequal_dict, unequal_set, values_dict,
 };
 pub use decimals::{
     decimal_from_parts, equal_decimal, format_decimal, greater_decimal, greater_equal_decimal, less_decimal,
