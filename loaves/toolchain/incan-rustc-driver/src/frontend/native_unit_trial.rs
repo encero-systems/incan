@@ -5,7 +5,8 @@ use std::sync::Arc;
 use incan_driver::loaf_publication::{LoafPublicationStage, StagedLoafPublication};
 
 use incan_lowering::{
-    CheckedDeclarationAttempt, PreparedOrdinaryFrames, RecordedLayouts, RuntimeInputs, SourceInputs, SpooledExecutables,
+    CheckedDeclarationAttempt, NativeFrameStores, PreparedOrdinaryFrames, RecordedLayouts, RuntimeInputs, SourceInputs,
+    SpooledExecutables,
 };
 use incan_mir_plan_native::source_span;
 use incan_semantics_core::executable_representation::{CompiledSurfaceBodies, PreparedSurface};
@@ -126,12 +127,7 @@ impl CheckedUnit<'_> {
             self.dependencies.plan_record_report.is_some(),
         );
         let spool = StagedCheckedBodies::issue(self.output, Arc::make_mut(&mut recorded), outgoing, products)?;
-        let mut prepared = self.prepare_leased_native_trial(
-            arguments,
-            recorded,
-            spool.as_ref().map(|spool| spool.reader.as_ref()),
-            fragments,
-        )?;
+        let mut prepared = self.prepare_leased_native_trial(arguments, recorded, spool.as_ref(), fragments)?;
         if let Some(spool) = spool {
             prepared.staging = Some(spool.directory);
             prepared.body_inputs.spool = Some(spool.receipt);
@@ -146,7 +142,7 @@ impl CheckedUnit<'_> {
         &mut self,
         _arguments: &[String],
         recorded: Arc<RecordedLayouts>,
-        spool: Option<&SpooledExecutables<std::fs::File>>,
+        spool: Option<&StagedCheckedBodies>,
         mut publication_surface: Option<LoafSurfaceFragments>,
     ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
         let TrialDeclarations {
@@ -155,7 +151,13 @@ impl CheckedUnit<'_> {
             layouts: recorded,
             loaves,
             product_dependencies,
-        } = self.prepare_trial_declarations(recorded, publication_surface.as_mut())?;
+        } = self.prepare_trial_declarations(
+            recorded,
+            publication_surface.as_mut(),
+            &NativeFrameStores {
+                staging: spool.map(|spool| spool.directory.path().to_owned()),
+            },
+        )?;
         self.timing.mark("native_declarations_prepared");
         let program = &mut self.program;
         let (declarations, callables, requirements) = native.declarations();
@@ -165,7 +167,7 @@ impl CheckedUnit<'_> {
             &self.project_root,
             publication_surface,
             declarations,
-            spool,
+            spool.map(|spool| spool.reader.as_ref()),
         )?;
         let native_facades = FacadeDeclarations::new(
             declarations.into(),
@@ -255,6 +257,7 @@ impl CheckedUnit<'_> {
         &mut self,
         mut recorded: Arc<RecordedLayouts>,
         publication_surface: Option<&mut LoafSurfaceFragments>,
+        stores: &NativeFrameStores,
     ) -> Result<TrialDeclarations, Box<dyn std::error::Error>> {
         if let Some(activation) = self.dependencies.caller_activation.take() {
             let manifest = self
@@ -306,6 +309,7 @@ impl CheckedUnit<'_> {
             &program.modules,
             selected,
             &program.sources,
+            stores,
             i64::try_from(program.entry)?,
             kind,
         )?;

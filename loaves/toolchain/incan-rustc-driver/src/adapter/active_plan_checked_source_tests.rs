@@ -110,13 +110,29 @@ impl NamespaceExecutableSource for ObservedSpool {
         Ok(body)
     }
 
+    /// Release the observed archive's shared templates where the unit does.
+    fn release_templates(&self) -> Result<(), String> {
+        self.source.release_templates()
+    }
+
     /// Lend the original checked declaration's separate default.
     fn source_default<'a>(&'a self, body: &'a Body, slot: usize) -> Result<Cow<'a, DefaultComputation>, String> {
         self.source.source_default(body, slot)
     }
 }
 
-/// One fixture activation with only checked bodies pending when rustc enters the provider.
+impl ObservedSpool {
+    /// Count the executables opened so far, each exactly once and none of them still held.
+    fn opened(&self) -> Result<usize, String> {
+        let scopes = self.scopes.lock().map_err(|why| why.to_string())?;
+        if scopes.values().any(|scope| scope.upgrade().is_some()) {
+            return Err("fixture still holds an executable it lowered".into());
+        }
+        Ok(scopes.len())
+    }
+}
+
+/// One fixture activation whose frames all lowered when they were declared, before rustc enters the provider.
 struct CheckedFrames {
     native: CheckedBodyProvider,
     spool: Arc<ObservedSpool>,
@@ -348,7 +364,7 @@ impl RustcCallbacks for CheckedQueries {
         self.native.after_crate_root_parsing(compiler, krate)
     }
 
-    /// Ensure each independent owner remains pending until rustc requests that owner's MIR.
+    /// Ensure each independent owner remains unclaimed until rustc requests that owner's MIR.
     fn after_expansion(&mut self, compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> Compilation {
         let outcome = self.native.after_expansion(compiler, tcx);
         let reader = active_plan().unwrap_or_else(|why| tcx.dcx().fatal(why.to_string()));
@@ -376,14 +392,8 @@ impl RustcCallbacks for CheckedQueries {
                 owner
             };
             tcx.mir_built(body);
-            let scopes = self
-                .checked
-                .spool
-                .scopes
-                .lock()
-                .unwrap_or_else(|why| tcx.dcx().fatal(why.to_string()));
-            assert_eq!(scopes.len(), requested + 1);
-            assert!(scopes.values().all(|scope| scope.upgrade().is_none()));
+            let opened = self.checked.spool.opened().unwrap_or_else(|why| tcx.dcx().fatal(why));
+            assert_eq!(opened, self.order.len(), "a claim opened an executable again");
         }
         let boxed = reader
             .item(tcx, OWNERS[2])
@@ -517,11 +527,12 @@ fn native_checked_spool_frames_can_lower_at_mir_built() -> Result<(), Box<dyn st
         first == fresh,
         "fresh placement changed the checked fixture's rlib bytes"
     );
-    compare_checked_refusal_order()
+    compare_checked_refusal()
 }
 
-/// A checked request observes the ordinary first lowering refusal even when it opens a later owner first.
-fn compare_checked_refusal_order() -> Result<(), Box<dyn std::error::Error>> {
+/// A unit that can't lower one of its frames gives the ordinary refusal of the first one while it is declared, so
+/// rustc never requests an owner.
+fn compare_checked_refusal() -> Result<(), Box<dyn std::error::Error>> {
     use incan_semantics_core::body_ir::StatementKind;
 
     let source = "pub def first() -> int:\n    return 17\n\npub def second() -> int:\n    return 23\n";
@@ -541,26 +552,10 @@ fn compare_checked_refusal_order() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("ordinary lowering did not refuse the fixture")?;
     assert!(ordinary.to_string().contains("fixture refusal in first"));
     issue_fixture_module(directory.path(), source, module)?;
-    for order in [[0, 1], [1, 0]] {
-        let (callbacks, checked) = checked_fixture_callbacks(directory.path())?;
-        let reader = callbacks.reader.ok_or("fixture has no native declaration reader")?;
-        for position in order {
-            let owner = reader
-                .query_owners
-                .get(position)
-                .ok_or("fixture has no requested owner")?;
-            let refusal = reader
-                .take_body(position, owner)
-                .err()
-                .ok_or("checked lowering did not refuse")?;
-            let crate::error::PlanError::CheckedLowering { owner: refused, reason } = refusal else {
-                return Err(format!("unexpected checked refusal {refusal}").into());
-            };
-            assert_eq!(refused, 0);
-            assert_eq!(reason.to_string(), ordinary.to_string());
-        }
-        assert!(checked.requested.lock().map_err(|why| why.to_string())?.is_empty());
-    }
+    let refusal = fixture_native_inputs(directory.path(), "library", &[])
+        .err()
+        .ok_or("a declaration lowered the refused fixture")?;
+    assert_eq!(refusal.to_string(), ordinary.to_string());
     Ok(())
 }
 
@@ -784,7 +779,7 @@ fn callback_symbols_use_checked_sites_instead_of_local_slots() -> Result<(), Box
     Ok(())
 }
 
-/// Recover an exact verified foreign declaration from the checked prefix before opening the executable.
+/// Declare the exact verified foreign call that the frame's own lowering selected.
 #[test]
 fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(), Box<dyn std::error::Error>> {
     use incan_semantics_core::IncanPrimitiveType;
@@ -871,14 +866,7 @@ fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(
     let directory = directory.path();
     issue_fixture_module(directory, source, checked()?)?;
     let (plan, headers, checked_frames) = prepare_frames(directory, "library", &[])?;
-    assert!(
-        checked_frames
-            .spool
-            .scopes
-            .lock()
-            .map_err(|why| why.to_string())?
-            .is_empty()
-    );
+    assert_eq!(checked_frames.spool.opened()?, 1);
     let requirements = NativeRequirements::from_declarations(
         NativeUnitDeclarations::from(&plan),
         |name| headers.iter().find(|header| header.name == name).map(Into::into),
@@ -1008,14 +996,7 @@ fn checked_preflight_declares_the_selected_field_table() -> Result<(), Box<dyn s
     };
     assert_eq!(plan.models[usize::try_from(*owner)?].source_name, "Entry");
     assert_eq!(plan.models[usize::try_from(*carrier)?].source_name, "FieldInfo");
-    assert!(
-        checked_frames
-            .spool
-            .scopes
-            .lock()
-            .map_err(|why| why.to_string())?
-            .is_empty()
-    );
+    assert_eq!(checked_frames.spool.opened()?, 1);
     let (position, header) = headers
         .iter_mut()
         .enumerate()
@@ -1074,7 +1055,7 @@ fn eager_fixture_plan_for(
     Ok(plan)
 }
 
-/// Public canonical exports and generic layouts settle before a library opens its checked callable.
+/// Public canonical exports and generic layouts settle with the one public callable that a library declares.
 #[test]
 fn checked_library_declares_exact_native_templates_and_exports() -> Result<(), Box<dyn std::error::Error>> {
     let source = concat!(
@@ -1092,7 +1073,7 @@ fn checked_library_declares_exact_native_templates_and_exports() -> Result<(), B
     assert_eq!(plan.exports, eager.exports);
     assert_eq!(plan.generic_models, eager.generic_models);
     assert_eq!(plan.generic_enums, eager.generic_enums);
-    assert!(checked.spool.scopes.lock().map_err(|why| why.to_string())?.is_empty());
+    assert_eq!(checked.spool.opened()?, 1);
     let [header] = headers.as_slice() else {
         return Err("fixture does not have one public native callable".into());
     };
@@ -1105,7 +1086,7 @@ fn checked_library_declares_exact_native_templates_and_exports() -> Result<(), B
     Ok(())
 }
 
-/// Describe producer storage aliases and wrappers before any native Loaf body opens.
+/// Describe producer storage aliases and wrappers in the same declarations as the Loaf's one callable.
 #[test]
 fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), Box<dyn std::error::Error>> {
     let source = concat!(
@@ -1142,7 +1123,7 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
             .ok_or("missing eager static accessor")?;
         assert_eq!(postcard::to_allocvec(&**product)?, postcard::to_allocvec(&**expected)?);
     }
-    assert!(checked.spool.scopes.lock().map_err(|why| why.to_string())?.is_empty());
+    assert_eq!(checked.spool.opened()?, 1);
 
     let moved_source = format!("pub static ADDED: int = 0\n{source}");
     let moved = tempfile::tempdir()?;
@@ -1157,18 +1138,11 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
         assert!(shifted.exports.contains(export));
     }
     assert!(shifted_headers.len() > headers.len());
-    assert!(
-        shifted_bodies
-            .spool
-            .scopes
-            .lock()
-            .map_err(|why| why.to_string())?
-            .is_empty()
-    );
+    assert_eq!(shifted_bodies.spool.opened()?, 1);
     Ok(())
 }
 
-/// Declare the native executor and future wrapper before either variant of the checked async main opens.
+/// Declare the native executor and future wrapper with either variant of the checked async main.
 #[test]
 fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(), Box<dyn std::error::Error>> {
     for (source, executor) in [
@@ -1231,7 +1205,7 @@ fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(),
     Ok(())
 }
 
-/// Resolve requested sync and coroutine tests in collection order without opening their executable rows.
+/// Resolve requested sync and coroutine tests in collection order from their declared signatures.
 #[test]
 fn checked_test_roster_uses_only_declared_entry_signatures() -> Result<(), Box<dyn std::error::Error>> {
     let source = "def zeta() -> None:\n    return None\n\nasync def alpha() -> Result[None, str]:\n    return Ok(None)\n\ndef invalid() -> int:\n    return 17\n";
@@ -1245,7 +1219,7 @@ fn checked_test_roster_uses_only_declared_entry_signatures() -> Result<(), Box<d
     assert_eq!(plan.tests, eager.tests);
     assert!(plan.programs.is_empty());
     assert!(headers.iter().any(|frame| frame.name == "__incan_test_alpha"));
-    assert!(checked.spool.scopes.lock().map_err(|why| why.to_string())?.is_empty());
+    assert_eq!(checked.spool.opened()?, 3);
 
     let tests = ["invalid", "omitted"];
     let prepared = prepare_frames(directory, "test", &tests)

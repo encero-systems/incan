@@ -216,6 +216,7 @@ impl InstanceSignature {
 }
 
 /// The generic part of a native signature, settled against the same layouts as the frame's regular inputs.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct InstanceAbi {
     /// Override the default binders only when the checked template supplies stored signature lifetimes.
     pub(crate) lifetimes: SignatureLoans,

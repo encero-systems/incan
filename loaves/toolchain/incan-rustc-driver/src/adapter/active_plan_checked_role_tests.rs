@@ -252,7 +252,7 @@ fn checked_graph_and_spool_restore_independent_decorator_roles() -> Result<(), B
     Ok(())
 }
 
-/// Demand a decorated overload's initializer and original without opening either visible wrapper.
+/// Claim a decorated overload's initializer and original without claiming either visible wrapper.
 #[test]
 fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(), Box<dyn std::error::Error>> {
     let source = concat!(
@@ -277,7 +277,8 @@ fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(
         .rev()
         .collect::<Vec<_>>();
     assert_eq!(selected.len(), 4);
-    for (count, position) in selected.into_iter().enumerate() {
+    let opened = checked.spool.opened()?;
+    for position in selected {
         assert!(checked.checked_input(position)?.is_some());
         let header = &headers[position];
         let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
@@ -295,14 +296,12 @@ fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(
             .find(|frame| frame.name == header.name)
             .ok_or("missing eager decorator frame")?;
         assert_eq!(postcard::to_allocvec(&function)?, postcard::to_allocvec(&**eager)?);
-        let scopes = checked.spool.scopes.lock().map_err(|why| why.to_string())?;
-        assert_eq!(scopes.len(), count + 1);
-        assert!(scopes.values().all(|scope| scope.upgrade().is_none()));
+        assert_eq!(checked.spool.opened()?, opened, "a claim opened an executable again");
     }
     Ok(())
 }
 
-/// Literal cells, the computed runner, and a checked runtime call declare their inputs before executable demand.
+/// Literal cells, the computed runner, and a checked runtime call declare their inputs before any frame is claimed.
 #[test]
 fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(), Box<dyn std::error::Error>> {
     let source = concat!(
@@ -324,7 +323,9 @@ fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(),
             .map(|header| header.name.as_str())
             .eq(eager.functions.iter().map(|frame| frame.name.as_str()))
     );
-    for (position, count) in [(4, 0), (3, 0), (1, 0), (2, 1), (0, 2)] {
+    // Only the callable and the computed initializer have an executable. The other three frames are generated.
+    assert_eq!(checked.spool.opened()?, 2);
+    for position in [4, 3, 1, 2, 0] {
         assert!(checked.checked_input(position)?.is_some());
         let function = checked.claim_from(position, &tables)?;
         assert!(headers[position].matches(&function));
@@ -332,9 +333,7 @@ fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(),
             postcard::to_allocvec(&**function)?,
             postcard::to_allocvec(&*eager.functions[position])?
         );
-        let scopes = checked.spool.scopes.lock().map_err(|why| why.to_string())?;
-        assert_eq!(scopes.len(), count);
-        assert!(scopes.values().all(|scope| scope.upgrade().is_none()));
+        assert_eq!(checked.spool.opened()?, 2, "a claim opened an executable again");
     }
     assert_eq!(
         &*checked.requested.lock().map_err(|why| why.to_string())?,

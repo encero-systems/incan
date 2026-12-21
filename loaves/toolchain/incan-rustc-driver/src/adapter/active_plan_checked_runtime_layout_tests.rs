@@ -15,11 +15,8 @@ use crate::native_declarations::{CallableDeclarations, DeclarationIndexes, Decla
 
 #[path = "active_plan_checked_collection_source.rs"]
 mod collection_source;
-#[path = "active_plan_checked_recipe_omissions.rs"]
-mod recipe_omissions;
 
 use collection_source::COLLECTION_SOURCE;
-use recipe_omissions::RecipeOmission;
 
 /// Select runtime carrier layouts before opening checked bodies.
 #[test]
@@ -104,17 +101,7 @@ fn compare_checked_race_recipes(directory: &std::path::Path) -> Result<(), Box<d
     let module = check_fixture_for(source, Some("proof"))?;
     let eager = eager_fixture_plan_for(directory, source, "library", &[], module.clone())?;
     let (checked, tables, layouts) = retain_checked_frames(directory, source, module)?;
-    verify_collection_recipe_claims(
-        checked,
-        tables,
-        layouts,
-        eager.span,
-        &[
-            RecipeOmission::Race,
-            RecipeOmission::RaceArmFormat,
-            RecipeOmission::RaceArmScalar,
-        ],
-    )
+    verify_collection_claims(checked, tables, layouts, eager.span)
 }
 
 /// Verify that checked collection declarations match lowering after the executable moves into its lease.
@@ -127,47 +114,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     verify_projected_collection_reads(&placed, &tables)?;
     verify_static_observation_effects(&placed, &checked)?;
     verify_collection_callback_adapters(&placed, &checked)?;
-    verify_collection_recipe_claims(
-        checked,
-        tables,
-        layouts,
-        placed.span,
-        &[
-            RecipeOmission::FormatText,
-            RecipeOmission::PrintScalar,
-            RecipeOmission::PrintText,
-            RecipeOmission::AssertMessage,
-            RecipeOmission::StringScalar,
-            RecipeOmission::DebugScalar,
-            RecipeOmission::DebugList,
-            RecipeOmission::DebugModel,
-            RecipeOmission::DebugField,
-            RecipeOmission::DeferredDefault,
-            RecipeOmission::HashLength,
-            RecipeOmission::HashInsert,
-            RecipeOmission::VectorMembership,
-            RecipeOmission::VectorIndex,
-            RecipeOmission::SliceIndex,
-            RecipeOmission::HashMembership,
-            RecipeOmission::BorrowedHashMembership,
-            RecipeOmission::ClosureBinding,
-            RecipeOmission::ClosureScalar,
-            RecipeOmission::GuardedNone,
-            RecipeOmission::ValueCall,
-            RecipeOmission::RustCall,
-            RecipeOmission::RustCallbackCall,
-            RecipeOmission::SourceCall,
-            RecipeOmission::GenericSourceCall,
-            RecipeOmission::SourceReceiverCall,
-            RecipeOmission::SourceReceiverSlots,
-            RecipeOmission::SourceDefaultCall,
-            RecipeOmission::GenericCallback,
-            RecipeOmission::ValidationError,
-            RecipeOmission::UnwrapNone,
-            RecipeOmission::UnwrapErr,
-            RecipeOmission::ModelJson,
-        ],
-    )
+    verify_collection_claims(checked, tables, layouts, placed.span)
 }
 
 /// Project the exact callback slot after publication has erased its authored binding identity.
@@ -263,23 +210,18 @@ fn retain_checked_frames(
     Ok((checked, tables, layouts))
 }
 
-/// Demand every fixture frame from both placements against the roster built before any executable opened.
-fn verify_collection_recipe_claims(
+/// Claim every fixture frame from both placements against the roster built before any frame was claimed.
+fn verify_collection_claims(
     frames: PreparedOrdinaryFrames,
     tables: OrdinaryDeclarationTables,
     layouts: std::sync::Arc<RecordedLayouts>,
     span: incan_mir_plan_native::SourceSpan,
-    omissions: &[RecipeOmission],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let source_enums = tables.source_enums;
-    let mut recipe_bytes = Vec::new();
-    let external_positions = DeclarationIndexes::for_names(std::iter::empty(), &tables.externals);
-    frames.write_native_receipt(&mut recipe_bytes, &tables.externals, |path| {
-        external_positions.externals(path)
-    })?;
-    let extent = incan_lowering::NativeRecipeExtent::read(recipe_bytes.as_slice())?;
-    let transferred =
-        PreparedOrdinaryFrames::read_native_receipt(extent, std::sync::Arc::clone(&layouts), None, &tables.externals)?;
+    let handoff = tempfile::tempdir()?;
+    let mut encoded = Vec::new();
+    frames.write_native_receipt(&mut encoded, handoff.path())?;
+    let transferred = PreparedOrdinaryFrames::read_native_receipt(&encoded, handoff.path(), layouts, None)?;
     let transferred = CheckedBodyProvider::new(transferred, source_enums);
     let native = CheckedNativeInputs::prepare(frames, tables, span)?
         .ok_or("checked collection library has no native declarations")?;
@@ -292,92 +234,13 @@ fn verify_collection_recipe_claims(
         CallableDeclarations::Headers(&native.callables),
         &indexes,
     );
-    for omission in omissions {
-        let owner = native
-            .callables
-            .iter()
-            .position(|header| omission.matches_owner(&header.name))
-            .ok_or("fixture has no callable for its required recipe mutation")?;
-        let (bytes, address) = without_recipe(&recipe_bytes, &native.declarations.externals, owner, |route| {
-            omission.selects(route)
-        })?
-        .ok_or_else(|| format!("{} has no required fixture recipe", native.callables[owner].name))?;
-        let extent = incan_lowering::NativeRecipeExtent::read(bytes.as_slice())?;
-        let frames = PreparedOrdinaryFrames::read_native_receipt(
-            extent,
-            std::sync::Arc::clone(&layouts),
-            None,
-            &native.declarations.externals,
-        )?;
-        let refused = CheckedBodyProvider::new(frames, source_enums);
-        let name = &native.callables[owner].name;
-        let Err(error) = refused.claim(owner, &inputs) else {
-            return Err(format!("{name} emitted without its recipe at {address}").into());
-        };
-        assert!(error.to_string().contains(&address), "{name} at {address}: {error}");
-    }
     for (position, header) in native.callables.iter().enumerate() {
         let resident = native.bodies.claim(position, &inputs)?;
+        header.verify_effects(&resident)?;
         let transferred = transferred.claim(position, &inputs)?;
         assert!(**resident == **transferred, "native body differs for {}", header.name);
     }
     Ok(())
-}
-
-/// Reissue a valid envelope without the selected operation, retaining the original effect inventory.
-fn without_recipe(
-    encoded: &[u8],
-    externals: &[incan_mir_plan_native::ExternalFunction],
-    owner: usize,
-    select: impl Fn(&incan_mir_plan_native::operation_recipe::OperationRecipe) -> bool,
-) -> Result<Option<(Vec<u8>, String)>, String> {
-    use incan_mir_plan_native::nominal::preserving_remap;
-    use incan_mir_plan_native::operation_recipe::{
-        BorrowedOperationFrame, decode_operation_recipe_root, encode_operation_recipe_root,
-    };
-    let (header, mut roots) = encoded.split_at_checked(8).ok_or("short recipe section header")?;
-    let mut changed = header.to_vec();
-    loop {
-        let (size, remaining) = roots.split_at_checked(4).ok_or("short recipe root size")?;
-        let length = usize::try_from(u32::from_be_bytes(size.try_into().map_err(|_| "invalid root size")?))
-            .map_err(|_| "root length exceeds host address")?;
-        if length == 0 {
-            return Ok(None);
-        }
-        let (root, rest) = remaining.split_at_checked(length).ok_or("short recipe root")?;
-        let mut frames = decode_operation_recipe_root(root.to_vec(), &mut preserving_remap(), externals)?;
-        for frame in frames.iter_mut().filter(|frame| frame.selector.pending == owner) {
-            let Some(position) = frame.table.operations.iter().position(&select) else {
-                continue;
-            };
-            let operation = frame.table.operations.remove(position);
-            let mut parent = Some(operation.address.site);
-            let mut path = Vec::new();
-            while let Some(site) = parent {
-                let site = &frame.table.sites[site.0];
-                path.push(site.component);
-                parent = site.parent;
-            }
-            path.reverse();
-            let input = operation.address.input;
-            let views: Vec<_> = frames
-                .iter()
-                .map(|frame| BorrowedOperationFrame {
-                    selector: frame.selector,
-                    table: &frame.table,
-                })
-                .collect();
-            let bytes = encode_operation_recipe_root(&views, &mut preserving_remap(), externals)?;
-            let length = u32::try_from(bytes.len()).map_err(|_| "test recipe root size exceeds transport limit")?;
-            changed.extend(length.to_be_bytes());
-            changed.extend(&bytes);
-            changed.extend(rest);
-            return Ok(Some((changed, format!("at {path:?} input {input:?}"))));
-        }
-        changed.extend(size);
-        changed.extend(root);
-        roots = rest;
-    }
 }
 
 /// Verify the producer and consumer agree on the authored nominal demand records.
@@ -972,7 +835,7 @@ fn verify_collection_copy_effects(
     Ok(())
 }
 
-/// A newly resolved native facade extends the preserved declaration authority before its checked body opens.
+/// A newly resolved native facade extends the preserved declaration authority before rustc claims its frames.
 fn compare_runtime_declaration_continuation(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 

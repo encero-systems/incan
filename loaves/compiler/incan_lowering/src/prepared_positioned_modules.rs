@@ -115,7 +115,7 @@ impl PositionedNativeProducts {
             let body_positions = positions
                 .iter()
                 .map(|&position| match &prepared.pending[position].declaration {
-                    Some(OrdinaryRecipe::Checked(FrameAddress::Callable(body), Ok(_))) => Ok(*body),
+                    Some(OrdinaryRecipe::Checked(FrameAddress::Callable(body))) => Ok(*body),
                     _ => Err("positioned module no longer names its checked callable"),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -224,7 +224,7 @@ fn positioned_candidates(
 ) -> Result<BTreeMap<String, (usize, Vec<usize>)>, String> {
     let mut candidates = BTreeMap::<_, (usize, Vec<usize>)>::new();
     for (position, pending) in prepared.pending.iter().enumerate() {
-        let Some(OrdinaryRecipe::Checked(FrameAddress::Callable(body), Ok(_))) = pending.declaration.as_ref() else {
+        let Some(OrdinaryRecipe::Checked(FrameAddress::Callable(body))) = &pending.declaration else {
             continue;
         };
         let Some(selection) = admissions.selection() else {

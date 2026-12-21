@@ -69,7 +69,7 @@ use generated_roots::{GeneratedRoot, generated_roots};
 #[path = "prepared_ordinary_frames.rs"]
 mod prepared_ordinary_frames;
 pub use prepared_ordinary_frames::{
-    CheckedDeclarationAttempt, CheckedDeclarationContinuation, NativeFrameEffects, NativeRecipeExtent,
+    CheckedDeclarationAttempt, CheckedDeclarationContinuation, NativeFrameEffects, NativeFrameStores,
     OrdinaryDeclarationTables, OrdinaryFrameSignature, PreparedOrdinaryFrames,
 };
 
@@ -500,7 +500,6 @@ impl Finishing<'_> {
             &mut self.inventories,
             &mut self.emitted_frames,
             &self.unions,
-            trace,
             inputs.scalar_products,
             &inputs.scalar_bodies,
             inputs.report.as_deref(),

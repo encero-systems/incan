@@ -298,7 +298,7 @@ pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
 pub use layout_types::context_free_type;
 pub use lowering::{
-    CheckedDeclarationAttempt, CheckedDeclarationContinuation, NativeFrameEffects, NativeRecipeExtent,
+    CheckedDeclarationAttempt, CheckedDeclarationContinuation, NativeFrameEffects, NativeFrameStores,
     OrdinaryDeclarationTables, OrdinaryFrameSignature, PreparedOrdinaryFrames, ReadyUnit, UnitAttempt,
     UnitContinuation, UnitPlanning,
 };

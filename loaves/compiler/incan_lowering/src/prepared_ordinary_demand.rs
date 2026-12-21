@@ -1,6 +1,8 @@
 //! Consume a prepared frame's authenticated inputs and publish its selected executable.
 
-use super::{FrameAddress, OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames, semantic_digest};
+use super::{
+    CheckedBodyRole, FrameProduct, FrameScope, OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames, semantic_digest,
+};
 use crate::LoweringError;
 use crate::frame::declared_callee;
 use crate::function_frames::LoweredFrame;
@@ -43,33 +45,24 @@ impl PreparedOrdinaryFrames {
             return Ok(Some(digest));
         }
         if let OrdinaryRecipe::Instance(instance) = recipe {
-            return instance.input(self, selected.source);
+            return instance.input(self.scope(), selected.source);
         }
-        if let OrdinaryRecipe::Lifted { owner, declaration } = recipe {
+        if let OrdinaryRecipe::Lifted { owner } = recipe {
             let Some(input) = self.body_input(*owner)? else {
                 return Ok(None);
             };
-            return semantic_digest(&("incan.checked-native-helper/1", input, declaration.signature().name))
+            return semantic_digest(&("incan.checked-native-helper/1", input, selected.name.as_ref()))
                 .map(Some)
                 .map_err(|why| why.to_string());
         }
-        let OrdinaryRecipe::Checked(address, _) = recipe else {
+        let OrdinaryRecipe::Checked(address) = recipe else {
             return Err("missing generated ordinary frame input".into());
         };
-        let frame = self.frame(*address, selected.source)?;
+        let scope = self.scope();
+        let frame = scope.checked(*address, selected.source)?;
         let role = address.role();
-        let input = if self.inherits_dependency_template(frame.body) {
-            NativeExecutableInput::Inherited(
-                semantic_digest(frame.body).map_err(|why| format!("digest an inherited dependency method: {why}"))?,
-            )
-        } else {
-            let owner = role.record_node(&frame.body.direct_call_id);
-            let witness = self.checked_witnesses.get(owner.as_ref()).map(String::as_str);
-            let Some(input) = native_executable_input(&self.program.recorded, frame.body, role, witness, frame.file)?
-            else {
-                return Ok(None);
-            };
-            input
+        let Some(input) = scope.executable_input(frame.body, role, selected.source)? else {
+            return Ok(None);
         };
         // The digest drops the canonical identity's declaration span. The role stands in for the owner node, whose
         // spelling carries the declaration's byte range, so moving a declaration's bytes leaves its input unchanged.
@@ -94,18 +87,6 @@ impl PreparedOrdinaryFrames {
         Ok(Some(digest))
     }
 
-    /// Whether a frame closes a receiver template that the unit retained from a dependency for one of its classes.
-    /// Only dependency templates are retained this way; the scan runs once per input request of a receiver frame.
-    fn inherits_dependency_template(&self, body: &Body) -> bool {
-        body.declaring_receiver_type().is_some()
-            && body.canonical.as_ref().is_some_and(|identity| {
-                self.context
-                    .inherited_receiver_bodies
-                    .iter()
-                    .any(|template| template.canonical.as_ref() == Some(identity))
-            })
-    }
-
     /// Identify the first generic application whose exact template and arguments were never declared.
     pub fn unadmitted_instance<'a>(&self, requests: &'a [Instance]) -> Option<&'a Instance> {
         requests
@@ -113,22 +94,69 @@ impl PreparedOrdinaryFrames {
             .find(|request| !self.instances.contains(&self.context, &self.program, request))
     }
 
-    /// Consume the selected frame and return its product and requests. The body lease ends before the caller
-    /// converts or publishes the native product.
+    /// Consume the selected frame and return its product and requests. A staged product comes from its one lowering
+    /// at declaration; a frame declared from an earlier product lowers now, once for its whole group.
     pub fn lower(&mut self, position: usize, demand: NamespaceBodyDemand) -> Result<LoweredFrame, LoweringError> {
-        if let Some(function) = self.lifted.take(position) {
-            return Ok(function);
-        }
-        let owner = self.executable_owner(position);
-        let mut products = self.products.take();
-        let product = match products.as_mut() {
-            Some(products) => self.lower_keyed_owner(owner, demand, products),
-            None => self.lower_owner(owner, demand),
+        let selected = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
+        let owner = match &selected.declaration {
+            None => return Err(format!("ordinary frame {} was already claimed", selected.name).into()),
+            Some(OrdinaryRecipe::Checked(_) | OrdinaryRecipe::Instance(_)) => position,
+            Some(OrdinaryRecipe::Lifted { owner }) => *owner,
+            Some(_) => return self.lower_generated(position),
         };
-        self.products = products;
-        let mut product = product?;
+        let mut requests = Vec::new();
+        let mut product = match (self.late.remove(&position), &selected.product) {
+            (Some(product), _) => product,
+            (None, Some(extent)) => {
+                let product = self.staged.read(extent)?;
+                if position == owner {
+                    self.publish_staged(position, &product)?;
+                }
+                product
+            }
+            (None, None) => {
+                requests = self.produce(owner, demand)?;
+                self.late
+                    .remove(&position)
+                    .ok_or("checked frame did not produce its declared function")?
+            }
+        };
         self.bind_runtime_product(owner, &mut product)?;
-        self.lifted.partition(owner, position, product).map_err(Into::into)
+        self.pending[position].declaration = None;
+        Ok((product.function, product.externals, requests, Vec::new()))
+    }
+
+    /// Lower a frame that an earlier product declared, and keep every function rustc can still ask for.
+    fn produce(&mut self, owner: usize, demand: NamespaceBodyDemand) -> Result<Vec<Instance>, LoweringError> {
+        let (function, externals, requests, helpers) = self.lower_owner(owner, demand)?;
+        let declared = &self.pending[owner].helpers;
+        if !helpers
+            .iter()
+            .map(|helper| helper.name.as_str())
+            .eq(declared.iter().map(|&helper| self.pending[helper].name.as_ref()))
+        {
+            return Err(format!(
+                "checked body of {} synthesizes other functions than it declared",
+                self.pending[owner].name
+            )
+            .into());
+        }
+        let externals = std::iter::once(externals).chain(std::iter::repeat_with(Vec::new));
+        let functions = std::iter::once((owner, function)).chain(declared.iter().copied().zip(helpers));
+        for ((position, function), externals) in functions.zip(externals) {
+            let slot = &self.pending[position];
+            if slot.declaration.is_some() && slot.product.is_none() {
+                self.late.insert(
+                    position,
+                    FrameProduct {
+                        function,
+                        externals,
+                        requests: None,
+                    },
+                );
+            }
+        }
+        Ok(requests)
     }
 
     /// Identify the checked owner of a generated helper before opening their shared executable.
@@ -136,129 +164,117 @@ impl PreparedOrdinaryFrames {
         self.pending
             .get(position)
             .and_then(|frame| match &frame.declaration {
-                Some(OrdinaryRecipe::Lifted { owner, .. }) => Some(*owner),
+                Some(OrdinaryRecipe::Lifted { owner }) => Some(*owner),
                 _ => None,
             })
             .unwrap_or(position)
     }
 
     /// Apply only the facade declarations this owner was authorized to use before producing its executable.
-    fn bind_runtime_product(&self, owner: usize, product: &mut LoweredFrame) -> Result<(), String> {
+    fn bind_runtime_product(&self, owner: usize, product: &mut FrameProduct) -> Result<(), String> {
         if self.runtime.bindings.is_empty() {
             return Ok(());
         }
         let declared = &self.pending[owner].runtime_inputs;
-        let mut redirected = false;
-        for external in &product.1 {
+        if let Some(external) = product.externals.iter().find(|external| {
             let selected = declared_callee(external);
-            if self.runtime.binding(&selected).is_some() {
-                if !declared.contains(&selected) {
-                    return Err(format!(
-                        "checked body selected an undeclared runtime binding `{}`",
-                        external.path
-                    ));
-                }
-                redirected = true;
-            }
+            self.runtime.binding(&selected).is_some() && !declared.contains(&selected)
+        }) {
+            return Err(format!(
+                "checked body selected an undeclared runtime binding `{}`",
+                external.path
+            ));
         }
-        if redirected {
-            self.runtime.redirect_owned(&mut product.0)?;
-            for helper in &mut product.3 {
-                self.runtime.redirect_owned(helper)?;
-            }
-            product
-                .1
-                .retain(|external| self.runtime.binding(&declared_callee(external)).is_none());
-        }
+        self.runtime.redirect_owned(&mut product.function)?;
+        product
+            .externals
+            .retain(|external| self.runtime.binding(&declared_callee(external)).is_none());
         Ok(())
     }
 
-    /// Lower the checked scope that owns the requested operation, keeping synthesized outputs with that scope.
-    pub(super) fn lower_owner(
-        &mut self,
-        position: usize,
-        demand: NamespaceBodyDemand,
-    ) -> Result<LoweredFrame, LoweringError> {
-        let PendingFrame {
-            name,
-            source,
-            declaration,
-            ..
-        } = self
-            .pending
-            .get_mut(position)
-            .ok_or("missing ordinary frame declaration")?;
-        let declaration = declaration
+    /// Lower a frame that its declaration generates entirely, with no checked body behind it.
+    fn lower_generated(&mut self, position: usize) -> Result<LoweredFrame, LoweringError> {
+        let recipe = self.pending[position]
+            .declaration
             .take()
-            .ok_or_else(|| format!("ordinary frame {name} was already claimed"))?;
-        let source = *source;
-        let (body, declaration) = match declaration {
-            OrdinaryRecipe::Checked(address, declaration) => (address, declaration),
-            OrdinaryRecipe::Instance(instance) => {
-                return instance.lower(self, position, source);
+            .ok_or("generated frame was already claimed")?;
+        let (function, externals) = match recipe {
+            OrdinaryRecipe::Checked(_) | OrdinaryRecipe::Instance(_) | OrdinaryRecipe::Lifted { .. } => {
+                return Err("checked frame requires its lowered product".into());
             }
             OrdinaryRecipe::Open(_) => return Err("open function requires its placed product".into()),
-            OrdinaryRecipe::Lifted { .. } => {
-                return Err("lifted body requested without its selected checked owner".into());
-            }
-            OrdinaryRecipe::RuntimeAdapter(adapter) => {
-                return Ok((adapter.lower()?, Vec::new(), Vec::new(), Vec::new()));
-            }
-            OrdinaryRecipe::CachedBinding(binding) => {
-                let (frame, runtime) = binding.lower(&self.program)?;
-                return Ok((frame, runtime, Vec::new(), Vec::new()));
-            }
             OrdinaryRecipe::Generated(root) => {
                 return root
                     .lower(&self.program.constructors, &self.context, &self.intrinsics)
                     .map_err(Into::into);
             }
-            OrdinaryRecipe::GeneratorConstructor(constructor) => {
-                return Ok((constructor?.lower()?, Vec::new(), Vec::new(), Vec::new()));
-            }
-            OrdinaryRecipe::BoxedFuture(export) => {
-                return Ok((export.lower(), Vec::new(), Vec::new(), Vec::new()));
-            }
-            OrdinaryRecipe::AsyncRunner(entry) => {
-                return Ok((entry.lower()?, Vec::new(), Vec::new(), Vec::new()));
-            }
-            OrdinaryRecipe::ModuleInitializer(entry) => {
-                return Ok((entry.lower()?, Vec::new(), Vec::new(), Vec::new()));
-            }
+            OrdinaryRecipe::RuntimeAdapter(adapter) => (adapter.lower()?, Vec::new()),
+            OrdinaryRecipe::CachedBinding(binding) => binding.lower(&self.program)?,
+            OrdinaryRecipe::GeneratorConstructor(constructor) => (constructor.lower()?, Vec::new()),
+            OrdinaryRecipe::BoxedFuture(export) => (export.lower(), Vec::new()),
+            OrdinaryRecipe::AsyncRunner(entry) => (entry.lower()?, Vec::new()),
+            OrdinaryRecipe::ModuleInitializer(entry) => (entry.lower()?, Vec::new()),
             OrdinaryRecipe::LiteralStatic(entry) => {
-                let (initializer, runtime) =
-                    entry.lower(&self.context, &self.program, &self.unions, &self.intrinsics)?;
-                return Ok((initializer, runtime, Vec::new(), Vec::new()));
+                entry.lower(&self.context, &self.program, &self.unions, &self.intrinsics)?
             }
-            OrdinaryRecipe::IntegerEntry(entry) => {
-                return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));
-            }
-            OrdinaryRecipe::ScalarAccessor(entry) => {
-                let (accessor, runtime) = entry.lower(&self.program)?;
-                return Ok((accessor, runtime, Vec::new(), Vec::new()));
-            }
+            OrdinaryRecipe::ScalarAccessor(entry) => entry.lower(&self.program)?,
         };
-        let name = Arc::clone(name);
-        let mut declaration = declaration;
-        if let Ok(frame) = &mut declaration {
-            self.borrow_operation_helpers(position, frame)?;
+        let mut product = FrameProduct {
+            function,
+            externals,
+            requests: None,
+        };
+        self.bind_runtime_product(position, &mut product)?;
+        Ok((product.function, product.externals, Vec::new(), Vec::new()))
+    }
+
+    /// Lower one checked frame through the same route its declaration takes.
+    pub(super) fn lower_checked(
+        &self,
+        position: usize,
+        demand: NamespaceBodyDemand,
+    ) -> Result<LoweredFrame, LoweringError> {
+        let selected = &self.pending[position];
+        let recipe = selected
+            .declaration
+            .as_ref()
+            .ok_or("ordinary frame was already claimed")?;
+        let lines = self
+            .lines
+            .get(&selected.source)
+            .ok_or("checked frame has no selected line index")?;
+        self.scope()
+            .lower(recipe, selected.source, Arc::clone(&lines.0), demand)
+    }
+}
+
+impl<'a> FrameScope<'a> {
+    /// Prove which executable a frame reads and what its checker decided, without opening it.
+    pub(super) fn executable_input(
+        self,
+        body: &Body,
+        role: CheckedBodyRole,
+        source: usize,
+    ) -> Result<Option<NativeExecutableInput<'a>>, String> {
+        if self.inherits_dependency_template(body) {
+            return semantic_digest(body)
+                .map(|digest| Some(NativeExecutableInput::Inherited(digest)))
+                .map_err(|why| format!("digest an inherited dependency method: {why}"));
         }
-        let frame = self.frame(body, source)?;
-        let authored = frame.body.name.as_str();
-        let file = frame.file;
-        let mut product = frame
-            .with_declaration(&self.intrinsics, declaration)
-            .open(if matches!(body, FrameAddress::StaticInitializer(_)) {
-                NamespaceBodyDemand::StaticInitializer
-            } else {
-                demand
-            })?
-            .lower()
-            .map_err(|refusal| refusal.in_frame(authored, file))?;
-        if !matches!(body, FrameAddress::Callable(_)) {
-            product.0.name.clear();
-            product.0.name.push_str(&name);
-        }
-        Ok(product)
+        let owner = role.record_node(&body.direct_call_id);
+        let witness = self.witnesses.get(owner.as_ref()).map(String::as_str);
+        native_executable_input(&self.program.recorded, body, role, witness, &self.files[source])
+    }
+
+    /// Whether a frame closes a receiver template that the unit retained from a dependency for one of its classes.
+    /// Only dependency templates are retained this way; the scan runs once per input request of a receiver frame.
+    fn inherits_dependency_template(self, body: &Body) -> bool {
+        body.declaring_receiver_type().is_some()
+            && body.canonical.as_ref().is_some_and(|identity| {
+                self.context
+                    .inherited_receiver_bodies
+                    .iter()
+                    .any(|template| template.canonical.as_ref() == Some(identity))
+            })
     }
 }

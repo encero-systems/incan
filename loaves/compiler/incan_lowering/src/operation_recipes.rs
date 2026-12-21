@@ -931,17 +931,6 @@ pub(crate) fn compact_native_effects(
     Ok(())
 }
 
-/// Check that typed declaration positions can be merged with the paired independent header effects.
-pub(crate) fn verify_native_effects(table: &FrameOperationTable, independent_count: usize) -> Result<(), String> {
-    let (shared, last) = table
-        .declaration_effects()
-        .fold((0, None), |(count, _), (position, _)| (count + 1, Some(position)));
-    if last.is_some_and(|position| position >= independent_count + shared) {
-        return Err("native operation effects disagree with the paired declaration extent".into());
-    }
-    Ok(())
-}
-
 /// Rebase helper references on the placed roster without copying any helper declaration or ABI.
 pub(crate) fn offset_helpers(table: &mut FrameOperationTable, offset: usize) {
     for effect in &mut table.effects {

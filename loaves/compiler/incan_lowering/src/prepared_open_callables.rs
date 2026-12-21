@@ -6,7 +6,7 @@ use std::sync::Arc;
 use incan_mir_plan_native::{FunctionSlot, fold_function_slots};
 use incan_semantics_core::{CanonicalSymbolId, body_ir::BodyIrModule};
 
-use super::{OrdinaryDeclarationTables, OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames};
+use super::{OrdinaryDeclarationTables, OrdinaryRecipe, PreparedOrdinaryFrames, Roster};
 use crate::lowering::Inventories;
 use crate::native_type_identity::ConstructorIndex;
 use crate::{OpenDeclaration, OpenSourceTrait};
@@ -68,26 +68,17 @@ impl PreparedOrdinaryFrames {
         crate::frame_instances::merge_indexed(&mut tables.externals, &mut tables.external_index, inventory.externals)?;
         tables.exports.extend(inventory.open_exports);
         tables.open_traits = inventory.open_traits;
-        let mut positions = self
-            .pending
-            .iter()
-            .enumerate()
-            .map(|(position, owner)| (Arc::clone(&owner.name), position))
-            .collect();
+        let mut roster = Roster::reopen(std::mem::take(&mut self.pending));
         for product in inventory.functions {
             let source = self
                 .files
                 .iter()
                 .position(|file| file == product.span.file.as_str())
                 .ok_or("open callable product has no checked source position")?;
-            PendingFrame {
-                name: Arc::from(product.name.as_str()),
-                source,
-                runtime_inputs: Vec::new(),
-                declaration: Some(OrdinaryRecipe::Open(product)),
-            }
-            .admit(&mut positions, &mut self.pending)?;
+            let name = product.name.clone();
+            roster.generated(source, &name, OrdinaryRecipe::Open(product), Vec::new())?;
         }
+        self.pending = roster.pending;
         Ok(refusals)
     }
 

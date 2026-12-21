@@ -690,7 +690,6 @@ fn lower_test_module(
         &mut inventories,
         &mut crate::program_entries::no_emitted_frames(),
         &[],
-        false,
         Some(request.products.clone()),
         witnesses,
         Some(&request.report),

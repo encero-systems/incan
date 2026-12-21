@@ -2,23 +2,30 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use incan_mir_plan_native::{AdmittedFunction, AdmittedPlacement, FunctionSlot, UnitNominals};
-use incan_semantics_core::body_ir::Body;
+use incan_mir_plan_native::{
+    AdmittedFunction, AdmittedPlacement, EnumDeclaration, ExternalFunction, Function, FunctionSlot, UnitNominals,
+};
+use incan_semantics_core::body_ir::{Body, BodyIrModule};
 
-use super::{FrameAddress, OrdinaryDeclarationTables, OrdinaryRecipe, PreparedOrdinaryFrames};
-use crate::LoweringError;
+use super::{
+    FrameAddress, FrameProduct, FrameScope, OrdinaryDeclarationTables, OrdinaryRecipe, PreparedOrdinaryFrames,
+};
 use crate::function_frames::LoweredFrame;
-use crate::instance_products::restore_requests;
+use crate::instance_products::{encode_requests, restore_requests};
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::nominal_records::{product_nominal_table, sync_carriers};
 use crate::plan_modules::{AdmittedProduct, PlanAdmissions, PlanModuleSelection, report_admitted};
 use crate::plan_product_inputs::{
     ProductInputs, linked_crates, ordinary_product_inputs, positioned_frame, producer_generation,
 };
+use crate::program_context::ProgramContext;
 use crate::program_entries::{ProductWriter, RecordOwner, record_lowered_ordinary};
 use crate::scalar_store::{
-    event_nodes, event_reference, report_retained_scalar, restore_keyed_product, retained_module_scalar,
+    KeyedCapture, RetainedProduct, event_nodes, event_reference, report_retained_scalar, restore_keyed_product,
+    retained_module_scalar,
 };
+use crate::type_parameters::Instance;
+use crate::{LoweringError, SourceInputs};
 
 #[path = "prepared_positioned_modules.rs"]
 mod positioned;
@@ -56,16 +63,15 @@ impl PreparedOrdinaryFrames {
         };
         let mut pending = Vec::new();
         for (position, slot) in self.pending.iter().enumerate() {
-            let Some(OrdinaryRecipe::Checked(address @ FrameAddress::Callable(_), Ok(_))) = slot.declaration.as_ref()
-            else {
+            let Some(OrdinaryRecipe::Checked(FrameAddress::Callable(body))) = &slot.declaration else {
                 continue;
             };
             if products.positioned.contains(position) {
                 continue;
             }
-            let frame = self.frame(*address, slot.source)?;
-            if self.checked_witnesses.contains_key(&frame.body.direct_call_id)
-                && positioned_frame(&self.program.recorded, frame.body)?.is_some()
+            let body = &self.context.bodies[*body];
+            if self.checked_witnesses.contains_key(&body.direct_call_id)
+                && positioned_frame(&self.program.recorded, body)?.is_some()
             {
                 pending.push(position);
             }
@@ -85,51 +91,86 @@ impl PreparedOrdinaryFrames {
         Ok(Some(product))
     }
 
-    /// Reuse a positioned ordinary product before requesting its executable, or publish the new product once.
-    pub(super) fn lower_keyed_owner(
+    /// Reuse the published product of an ordinary callable, or lower the frame and publish its new product.
+    pub(super) fn lower_owner(
         &mut self,
+        position: usize,
+        demand: NamespaceBodyDemand,
+    ) -> Result<LoweredFrame, LoweringError> {
+        let Some(mut products) = self.products.take() else {
+            return self.lower_checked(position, demand);
+        };
+        let product = self.lower_keyed_owner(position, demand, &mut products);
+        self.products = Some(products);
+        product
+    }
+
+    /// Read a keyed product under the same inputs that publication records for this frame.
+    fn lower_keyed_owner(
+        &self,
         position: usize,
         demand: NamespaceBodyDemand,
         products: &mut OrdinaryProducts,
     ) -> Result<LoweredFrame, LoweringError> {
-        let pending = self.pending.get(position).ok_or("missing keyed ordinary owner")?;
-        let Some(OrdinaryRecipe::Checked(address @ FrameAddress::Callable(_), Ok(_))) = pending.declaration.as_ref()
-        else {
-            return self.lower_owner(position, demand);
+        let Some((body, inputs)) = self.keyed_owner(position, products)? else {
+            return self.lower_checked(position, demand);
         };
-        let address = *address;
-        let source = pending.source;
-        let frame = self.frame(address, source)?;
-        // The shared lease keeps the admitted positions alive without copying them across the executable request.
-        let recorded = std::sync::Arc::clone(&self.program.recorded);
-        if positioned_frame(&recorded, frame.body)?.is_none() {
-            return self.lower_owner(position, demand);
-        }
-        let (directory, report, generation) = products.request();
-        let inputs = ordinary_product_inputs(
-            &self.context,
-            frame.body,
-            "",
-            frame.file,
-            self.program.overflow_checks,
-            Some(directory),
-            &self.checked_witnesses,
-            true,
-            Some(generation),
-            None,
-            &recorded,
-        )?;
-        let owner = RecordOwner::of(&self.context, frame.body, Some(report), inputs.is_some())?;
+        let owner = RecordOwner::of(&self.context, body, Some(&products.report), inputs.is_some())?;
         if let Some(inputs) = &inputs
             && let Some(product) = products.restore(self, position, &owner, inputs)?
         {
-            self.pending[position].declaration.take();
             return Ok(product);
         }
-        let product = self.lower_owner(position, demand)?;
-        let frame = self.frame(address, source)?;
-        products.retain(self, frame.body, &owner, &product, inputs.as_ref())?;
+        let product = self.lower_checked(position, demand)?;
+        let (function, externals, requests, helpers) = &product;
+        let requests = encode_requests(requests, &self.context, &self.program);
+        products.retain(
+            self.scope(),
+            body,
+            &owner,
+            (function, externals, helpers),
+            requests,
+            inputs.as_ref(),
+        )?;
         Ok(product)
+    }
+
+    /// Record the product this build lowered at declaration, once its owner is claimed.
+    pub(super) fn publish_staged(&mut self, position: usize, product: &FrameProduct) -> Result<(), String> {
+        let (Some(requests), Some(mut products)) = (&product.requests, self.products.take()) else {
+            return Ok(());
+        };
+        let helpers = self.pending[position]
+            .helpers
+            .iter()
+            .map(|&helper| {
+                let extent = self.pending[helper]
+                    .product
+                    .as_ref()
+                    .ok_or("staged frame shares a function that no build staged")?;
+                self.staged.read(extent).map(|product| product.function)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some((body, inputs)) = self.keyed_owner(position, &products)? {
+            let owner = RecordOwner::of(&self.context, body, Some(&products.report), inputs.is_some())?;
+            let product = (&product.function, product.externals.as_slice(), helpers.as_slice());
+            products.retain(self.scope(), body, &owner, product, requests.clone(), inputs.as_ref())?;
+        }
+        self.products = Some(products);
+        Ok(())
+    }
+
+    /// Select the body and key inputs of an ordinary callable whose positioned frame can have a keyed product.
+    fn keyed_owner(
+        &self,
+        position: usize,
+        products: &OrdinaryProducts,
+    ) -> Result<Option<(&Body, Option<ProductInputs<'_>>)>, String> {
+        let selected = &self.pending[position];
+        let Some(OrdinaryRecipe::Checked(FrameAddress::Callable(body))) = &selected.declaration else {
+            return Ok(None);
+        };
+        products.inputs(self.scope(), *body, selected.source)
     }
 }
 
@@ -170,17 +211,17 @@ impl OrdinaryProducts {
 
     /// Begin the keyed route only when a caller selected both the producer profile and its report.
     pub(super) fn select(
-        prepared: &mut PreparedOrdinaryFrames,
-        directory: Option<String>,
-        report: Option<String>,
-        mut linked: BTreeSet<String>,
+        program: &mut ProgramContext,
+        context: &BodyIrModule,
+        intrinsics: &[EnumDeclaration],
+        inputs: &SourceInputs,
     ) -> Option<Self> {
-        let directory = directory?;
-        let report = report?;
+        let directory = inputs.scalar_products.clone()?;
+        let report = inputs.record_report.clone()?;
         let generation = producer_generation(Some(&directory))?;
-        let nominals = product_nominal_table(&mut prepared.program, &prepared.intrinsics, Some(&directory));
-        let checked_links = linked_crates(&prepared.context);
-        linked.extend(checked_links.iter().cloned());
+        let nominals = product_nominal_table(program, intrinsics, Some(&directory));
+        let checked_links = linked_crates(context);
+        let linked = inputs.linked_native_crates.union(&checked_links).cloned().collect();
         Some(Self {
             directory,
             report,
@@ -194,13 +235,72 @@ impl OrdinaryProducts {
         })
     }
 
-    /// Lend the immutable producer context used to project a per-body key.
-    pub(super) fn request(&self) -> (&str, &str, &str) {
-        (&self.directory, &self.report, &self.generation)
+    /// Select the key inputs of one ordinary callable. Without a positioned frame it has no keyed product, and
+    /// without a witness its product has no key.
+    fn inputs<'a>(
+        &self,
+        scope: FrameScope<'a>,
+        position: usize,
+        source: usize,
+    ) -> Result<Option<(&'a Body, Option<ProductInputs<'a>>)>, String> {
+        let body = &scope.context.bodies[position];
+        if positioned_frame(&scope.program.recorded, body)?.is_none() {
+            return Ok(None);
+        }
+        let inputs = ordinary_product_inputs(
+            scope.context,
+            body,
+            "",
+            &scope.files[source],
+            scope.program.overflow_checks,
+            Some(&self.directory),
+            scope.witnesses,
+            true,
+            Some(&self.generation),
+            None,
+            &scope.program.recorded,
+        )?;
+        Ok(Some((body, inputs)))
+    }
+
+    /// Read the published product that already declares this callable. Its reuse is reported when it is claimed.
+    pub(super) fn published(
+        &mut self,
+        scope: FrameScope<'_>,
+        position: usize,
+        source: usize,
+    ) -> Result<Option<LoweredFrame>, String> {
+        let Some((_, Some(inputs))) = self.inputs(scope, position, source)? else {
+            return Ok(None);
+        };
+        sync_carriers(&mut self.nominals, scope.intrinsics);
+        Ok(self
+            .read(scope, &inputs)
+            .map(|((function, externals, _, helpers, _), _, requests)| (function, externals, requests, helpers)))
+    }
+
+    /// Reopen a keyed product whose declarations and requests all still resolve in this unit.
+    fn read<'a>(
+        &'a self,
+        scope: FrameScope<'_>,
+        inputs: &'a ProductInputs<'_>,
+    ) -> Option<(RetainedProduct, KeyedCapture<'a>, Vec<Instance>)> {
+        let (product, capture) = restore_keyed_product(
+            &self.directory,
+            &inputs.key,
+            &self.nominals,
+            &self.linked,
+            Some(scope.context),
+            Some(&inputs.span),
+            &inputs.positions,
+        )
+        .ok()?;
+        let requests = restore_requests(&product.4, scope.context, Some(scope.program))?;
+        Some((product, capture, requests))
     }
 
     /// Reopen the ordinary product under its exact checked, positioned and declaration inputs.
-    pub(super) fn restore(
+    fn restore(
         &mut self,
         prepared: &PreparedOrdinaryFrames,
         position: usize,
@@ -211,18 +311,9 @@ impl OrdinaryProducts {
         if let Some(product) = self.restore_module_member(prepared, position, owner, inputs)? {
             return Ok(Some(product));
         }
-        let Ok(((function, runtime, references, helpers, encoded), capture)) = restore_keyed_product(
-            &self.directory,
-            &inputs.key,
-            &self.nominals,
-            &self.linked,
-            Some(&prepared.context),
-            Some(&inputs.span),
-            &inputs.positions,
-        ) else {
-            return Ok(None);
-        };
-        let Some(instances) = restore_requests(&encoded, &prepared.context, Some(&prepared.program)) else {
+        let Some(((function, runtime, references, helpers, _), capture, instances)) =
+            self.read(prepared.scope(), inputs)
+        else {
             return Ok(None);
         };
         if prepared.unadmitted_instance(&instances).is_some() {
@@ -319,12 +410,13 @@ impl OrdinaryProducts {
     }
 
     /// Report a newly evaluated keyed function through the ordinary product publisher.
-    pub(super) fn retain(
+    fn retain(
         &mut self,
-        prepared: &PreparedOrdinaryFrames,
+        scope: FrameScope<'_>,
         body: &Body,
         owner: &RecordOwner,
-        product: &LoweredFrame,
+        product: (&Function, &[ExternalFunction], &[Function]),
+        requests: Result<Vec<Vec<u8>>, String>,
         inputs: Option<&ProductInputs<'_>>,
     ) -> Result<(), String> {
         let writer = ProductWriter {
@@ -332,15 +424,6 @@ impl OrdinaryProducts {
             report: Some(&self.report),
             nominals: &mut self.nominals,
         };
-        record_lowered_ordinary(
-            body,
-            product,
-            &prepared.intrinsics,
-            writer,
-            owner,
-            inputs,
-            (&prepared.context, &prepared.program),
-            None,
-        )
+        record_lowered_ordinary(body, product, requests, scope.intrinsics, writer, owner, inputs, None)
     }
 }

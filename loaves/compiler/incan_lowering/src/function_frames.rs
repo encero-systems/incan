@@ -36,6 +36,7 @@ use crate::redo_counts::record_lowering;
 use crate::result_requirements::validate_result_requirements;
 use crate::signature_lifetimes::{NominalSignatureKey, SignatureLoans, signature_lifetimes};
 use crate::statements::{is_nominal_type, is_owned_callable, lower_block};
+use crate::trace_channel::{emit, traced};
 use crate::traits::append_default_type_bindings;
 use crate::type_parameters::{Instance, substitute};
 use crate::unions::retain_body_unions;
@@ -156,6 +157,9 @@ struct FrameStart<'a> {
     text_loops: Option<Arc<[internal_models_native::namespace_nominal_records::TextLoopFacts]>>,
 }
 
+/// The former variable of the trace category that counts lowered bodies.
+const LOWERING_TRACE: &str = "INCAN_TRACE_LOWERING";
+
 /// Build a concrete frame and retain its instance requests and lifted functions.
 ///
 /// 1. Validate its decorator role and declared ABI.
@@ -232,7 +236,7 @@ impl<'a> FrameSelection<'a> {
     }
 
     /// Close eager declarations through the same inputs as prepared frames before opening the executable.
-    fn prepare_eager(
+    pub(crate) fn prepare_eager(
         self,
         starts: Arc<[i64]>,
         intrinsics: &'a [EnumDeclaration],
@@ -373,11 +377,6 @@ impl OpenFrame<'_> {
 }
 
 impl FrameDeclaration {
-    /// Lend the checked effects that can be restored under this sealed operation owner.
-    pub(crate) fn checked_header_effects(&self) -> Option<crate::NativeFrameEffects<'_>> {
-        self.operation_table.as_ref().map(|_| self.effect_view())
-    }
-
     /// Select the single ordered declaration view shared with the executable's typed targets.
     fn effect_view(&self) -> crate::NativeFrameEffects<'_> {
         crate::NativeFrameEffects {
@@ -392,31 +391,6 @@ impl FrameDeclaration {
             return Ok(());
         };
         crate::operation_recipes::compact_native_effects(table, &mut self.native_effects)
-    }
-
-    /// Restore the checked table only when its shared declarations fit the paired control segment.
-    pub(crate) fn attach_operations(
-        &mut self,
-        table: incan_mir_plan_native::operation_recipe::FrameOperationTable,
-    ) -> Result<(), String> {
-        crate::operation_recipes::verify_native_effects(&table, self.native_effects.len())?;
-        self.operation_table = Some(table);
-        Ok(())
-    }
-
-    /// Lend the line index once per source when encoding the body's prepared recipe.
-    pub(crate) fn source_lines(&self) -> &Arc<[i64]> {
-        &self.line_starts
-    }
-
-    /// Rejoin the source's shared line index after admitting the recipe receipt.
-    pub(crate) fn attach_source_lines(&mut self, lines: &Arc<[i64]>) {
-        self.line_starts = Arc::clone(lines);
-    }
-
-    /// Transfer each declared helper to the unit roster before granting the owning frame a body lease.
-    pub(crate) fn take_lifted_declarations(&mut self) -> Vec<LiftedDeclaration> {
-        std::mem::take(&mut self.helpers)
     }
 
     /// Apply checked generic loan provenance to the exact ABI shared by the declaration and body readers.
@@ -436,11 +410,6 @@ impl FrameDeclaration {
             .ok()
             .and_then(Option::as_ref)
             .map_or(self.selected_name.as_str(), |producer| &producer.name)
-    }
-
-    /// Transfer the exact callable applications selected by this frame's declarations to the unit roster.
-    pub(crate) fn take_required_callables(&mut self) -> Vec<crate::frame_method_arguments::CheckedCallableRequest> {
-        std::mem::take(&mut self.required_callables)
     }
 
     /// Lend the checked callable declaration without coupling the consumer to its body.
@@ -468,11 +437,6 @@ impl FrameDeclaration {
     /// Whether this callable declares a separate producer and lazy wrapper.
     pub(crate) fn has_generator_constructor(&self) -> bool {
         self.producer.as_ref().is_ok_and(Option::is_some)
-    }
-
-    /// Transfer the separately selected process entry to the declaration roster before requesting the evaluator.
-    pub(crate) fn take_integer_entry(&mut self) -> Option<IntegerEntry> {
-        self.integer_entry.take()
     }
 
     /// Declare the entry setup and exact float ingress in their frame order, before any body is opened.
@@ -720,6 +684,11 @@ fn lower_frame_body(
     } = abi;
     // ---- Executable locals and blocks ----
     record_lowering(program.observe_work, body, &selected_name, type_arguments, file);
+    if traced(LOWERING_TRACE) {
+        let owner = module_identity.as_deref().unwrap_or_default();
+        let line = format!("lowering: body {owner} {} {}", body.name, body.span.start);
+        emit("lowering", LOWERING_TRACE, &line);
+    }
     let generator = !matches!(&producer, Ok(None));
     let start = FrameStart {
         line_starts,

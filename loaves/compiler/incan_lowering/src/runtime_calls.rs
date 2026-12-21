@@ -233,10 +233,10 @@ pub fn runtime_redirects() -> RuntimeRedirects {
 }
 
 /// Collect only declarations demanded by the external calls and deferred coroutines already lowered for a unit.
-pub fn selected_runtime_requirements(
+pub fn selected_runtime_requirements<'a>(
     module: &BodyIrModule,
     program: &ProgramContext,
-    externals: &[ExternalFunction],
+    externals: impl IntoIterator<Item = &'a ExternalFunction>,
     functions: &[FunctionSlot],
 ) -> Result<Vec<RuntimeRequirement>, String> {
     if module.runtime_binding_scopes.is_empty() && module.runtime_callable_bindings.is_empty() {
@@ -343,10 +343,10 @@ fn settled_native(redirects: &RuntimeRedirects, external: &ExternalFunction) -> 
 }
 
 /// Demand only selected external calls and deferred coroutine callees, before mutating their frame inventories.
-fn defer_missing_runtime(
+fn defer_missing_runtime<'a>(
     module: &BodyIrModule,
     program: &ProgramContext,
-    externals: &[ExternalFunction],
+    externals: impl IntoIterator<Item = &'a ExternalFunction>,
     functions: &[FunctionSlot],
     redirects: &mut RuntimeRedirects,
 ) -> Result<(), String> {

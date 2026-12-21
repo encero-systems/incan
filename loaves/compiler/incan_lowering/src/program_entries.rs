@@ -107,7 +107,6 @@ pub fn lower_ordinary_bodies(
     inventories: &mut Inventories,
     emitted_frames: &mut EmittedFrames,
     unions: &[IncanType],
-    trace: bool,
     scalar_products: Option<String>,
     scalar_bodies: &BTreeMap<CompilerNodeId, String>,
     record_report: Option<&str>,
@@ -153,7 +152,6 @@ pub fn lower_ordinary_bodies(
             inventories,
             emitted_frames,
             unions,
-            trace,
             layout.as_mut(),
             &mut keyed,
             &mut names,
@@ -223,7 +221,6 @@ fn lower_ordinary_module_frames(
     program: &ProgramContext,
     positions: &[usize],
     frame: &FrameSource<'_>,
-    owner: &str,
     kind: &str,
     is_entry_module: bool,
     tests: &HashSet<&str>,
@@ -231,7 +228,6 @@ fn lower_ordinary_module_frames(
     inventories: &mut Inventories,
     emitted_frames: &mut EmittedFrames,
     unions: &[IncanType],
-    trace: bool,
     keyed: &mut KeyedProducts<'_>,
     admission: &mut ModuleAdmission<'_>,
     names: &mut FunctionNames,
@@ -243,20 +239,11 @@ fn lower_ordinary_module_frames(
             continue;
         }
         ordinary += 1;
-        let restored_before = admission.restored.len();
         let wrappers = AsyncWrapperSelection::new(context, body, kind, is_entry_module, tests);
         let (function, runtime, pending, synthesized, prepared) = lower_ordinary_frame(
             context, program, body, unions, frame, intrinsics, keyed, admission, &wrappers,
         )
         .map_err(|refusal| refusal.in_frame(&body.name, frame.file))?;
-        // Only a body that took the keyed route was lowered or looked up; a restored body is not traced.
-        if trace && admission.restored.len() == restored_before {
-            emit(
-                "lowering",
-                "INCAN_TRACE_LOWERING",
-                &format!("lowering: body {owner} {} {}", body.name, body.span.start),
-            );
-        }
         merge_instance_requests(&mut inventories.instances, pending);
         if let Some(&existing) = named_functions(names, &inventories.functions, &function.name).first() {
             return Err(frame_name_collision(&inventories.functions[existing], &function).into());
@@ -661,11 +648,12 @@ fn lower_fresh_ordinary_frame(
     let wrapper_declarations = prepared
         .async_evaluator()
         .map(|evaluator| wrappers.prepare(evaluator, intrinsics));
-    let lowered = prepared.open(demand)?.lower()?;
+    let (function, runtime, pending, synthesized) = prepared.open(demand)?.lower()?;
     finish_producer(attempt, "produced");
     record_lowered_ordinary(
         body,
-        &lowered,
+        (&function, &runtime, &synthesized),
+        encode_requests(&pending, context, program),
         intrinsics,
         ProductWriter {
             directory: keyed.directory,
@@ -674,27 +662,24 @@ fn lower_fresh_ordinary_frame(
         },
         owner,
         inputs,
-        (context, program),
         effects,
     )?;
-    let (function, runtime, pending, synthesized) = lowered;
     Ok((function.into(), runtime, pending, synthesized, wrapper_declarations))
 }
 
 /// Retain the keyed product of a fresh ordinary frame and report its disposition.
 pub(crate) fn record_lowered_ordinary(
     body: &Body,
-    lowered: &LoweredFrame,
+    (function, runtime, synthesized): (&Function, &[ExternalFunction], &[Function]),
+    requests: Result<Vec<Vec<u8>>, String>,
     intrinsics: &[EnumDeclaration],
     writer: ProductWriter<'_>,
     owner: &RecordOwner,
     inputs: Option<&ProductInputs<'_>>,
-    (context, program): (&BodyIrModule, &ProgramContext),
     effects: Option<&mut modules::ModuleEffects>,
 ) -> Result<(), String> {
-    let (function, runtime, pending, synthesized) = lowered;
     let mut kept = false;
-    match encode_requests(pending, context, program) {
+    match requests {
         Ok(requests) => {
             if let Some(inputs) = inputs
                 && (writer.directory.is_some() || writer.report.is_some())

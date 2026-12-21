@@ -1,7 +1,7 @@
 //! A checked ordinary roster that can lower one executable without opening its siblings.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -19,28 +19,20 @@ use super::{
     UnitContinuation, prepared_lowering, refresh_runtime_inventory, selected_runtime_modules,
     validate_conversion_placement, validate_program_entry_selection,
 };
-use crate::async_::{BoxedFutureDeclaration, declare_async_entry, evaluator_name};
-use crate::checked_values::SourcePositions;
-use crate::closure_evaluator::LiftedDeclaration;
+use crate::async_::{AsyncEvaluator, BoxedFutureDeclaration, declare_async_entry};
 use crate::computed_statics::{ModuleInitializer, static_owner};
 use crate::decls::publish_local_layouts;
-use crate::decorator_caches::{CachedBindingFrame, DecoratorFrame};
-use crate::entry_frames::{AsyncRunner, IntegerEntry};
-use crate::frame_instances::ExternalBatch;
+use crate::decorator_caches::{BindingFrame, CachedBinding, CachedBindingFrame};
+use crate::entry_frames::AsyncRunner;
+use crate::frame_instances::{ExternalBatch, frame_name_collision};
 use crate::frame_runtime_bindings::declare_compiled_runtime_frames;
-use crate::function_frames::{FrameDeclaration, FrameSelection};
 use crate::generators::{GeneratorConstructor, declare_generator_constructor};
-use crate::method_refusals::FrameRefusal;
-use crate::native_type_identity::ConstructorIndex;
-use crate::nominal_frames::ClosedCallable;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
-use crate::program_entries::{
-    PlanEntries, TestEntryAbi, async_entry_name, async_export_name, no_emitted_frames, ordinary_body,
-};
+use crate::program_entries::{PlanEntries, TestEntryAbi, async_entry_name, async_export_name, no_emitted_frames};
 use crate::runtime_calls::{
-    DeclaredRuntimeUse, RuntimeRedirects, module_original_positions, ordinary_runtime_requirements,
-    ordinary_runtime_uses, selected_runtime_requirements,
+    DeclaredRuntimeUse, RuntimeRedirects, ordinary_runtime_requirements, ordinary_runtime_uses,
+    selected_runtime_requirements,
 };
 use crate::runtime_frames::RuntimeAdapter;
 use crate::runtime_layouts::runtime_zip_carriers;
@@ -50,13 +42,16 @@ use crate::{LoweringError, RuntimeInputs, RuntimeRequirement, SourceInputs};
 
 #[path = "prepared_closed_instances.rs"]
 mod closed_instances;
-#[path = "prepared_guarded_methods.rs"]
-mod guarded_methods;
 use closed_instances::{ClosedInstanceFrame, DeclaredInstances};
 
-#[path = "prepared_helper_frames.rs"]
-mod helpers;
-use helpers::LiftedProducts;
+#[path = "prepared_frame_headers.rs"]
+mod headers;
+use headers::{DeclaredFrame, FrameHeader, FrameProduct, ProductExtent, StagedProducts};
+
+#[path = "prepared_frame_lowering.rs"]
+mod settling;
+pub use settling::NativeFrameStores;
+use settling::{FrameScope, SettledFrames, SettledInstance, SourceLines, UnitSelection, computed_statics};
 
 #[path = "prepared_ordinary_products.rs"]
 mod products;
@@ -71,10 +66,6 @@ mod demand;
 
 #[path = "prepared_ordinary_receipt.rs"]
 mod receipt;
-
-#[path = "prepared_operation_extent.rs"]
-mod operation_extent;
-pub use operation_extent::NativeRecipeExtent;
 
 /// A checked frame's declaration inputs, lent without granting executable reads.
 pub struct OrdinaryFrameSignature<'a> {
@@ -108,7 +99,7 @@ pub struct OrdinaryFrameSignature<'a> {
     pub future_callee: Option<&'a Callee>,
 }
 
-/// Ordered effects of the callable's declaration, including targets shared with its executable recipes.
+/// Ordered effects of the callable's declaration.
 #[derive(Clone, Copy, Default)]
 pub struct NativeFrameEffects<'a> {
     pub(crate) legacy: &'a [Callee],
@@ -185,6 +176,7 @@ pub struct CheckedDeclarationContinuation {
     options: SourceInputs,
     pending: PendingDeclarations,
     runtime_uses: RuntimeUsePrefix,
+    frames: SettledFrames,
     entry: usize,
     original_owners: usize,
     kind: String,
@@ -235,6 +227,7 @@ impl CheckedDeclarationContinuation {
             mut options,
             mut pending,
             runtime_uses,
+            frames,
             entry,
             original_owners,
             kind,
@@ -278,6 +271,7 @@ impl CheckedDeclarationContinuation {
             Cow::Owned(state.sources),
             pending,
             runtime_uses,
+            frames,
             original_owners,
             &kind,
         )
@@ -294,9 +288,15 @@ pub struct PreparedOrdinaryFrames {
     unions: Vec<IncanType>,
     files: Vec<String>,
     checked_witnesses: BTreeMap<CompilerNodeId, String>,
+    /// The line starts of every source that declares a checked frame.
+    lines: BTreeMap<usize, SourceLines>,
     instances: DeclaredInstances,
+    /// The products this build lowered while it declared their frames.
     #[serde(skip)]
-    lifted: LiftedProducts,
+    staged: StagedProducts,
+    /// Products lowered on demand together with the one rustc asked for, until rustc asks for them too.
+    #[serde(skip)]
+    late: BTreeMap<usize, FrameProduct>,
     runtime: RuntimeRedirects,
     pending: Vec<PendingFrame>,
     products: Option<OrdinaryProducts>,
@@ -304,7 +304,7 @@ pub struct PreparedOrdinaryFrames {
     open_scope: Option<OpenLayoutScope>,
 }
 
-/// Placement lookups needed to settle root declarations before releasing the roster builder.
+/// What the placed roster gives the unit's linkage tables.
 struct DeclaredFrames {
     positions: BTreeMap<Arc<str>, usize>,
     statics: Vec<StaticCell>,
@@ -312,14 +312,119 @@ struct DeclaredFrames {
     static_exports: Vec<PlanExport>,
 }
 
-/// Ordinary frame positions and recipes passed to the later declaration phases.
-struct PendingRoster {
-    frame_positions: BTreeMap<Arc<str>, usize>,
+/// The unit's native frames in declaration order, and each name's position among them.
+#[derive(Default)]
+struct Roster {
+    positions: BTreeMap<Arc<str>, usize>,
     pending: Vec<PendingFrame>,
-    selected_bodies: Vec<usize>,
 }
 
-/// One ordinary declaration in its source scope, still waiting for its executable reader.
+impl Roster {
+    /// Continue a placed roster by name.
+    fn reopen(pending: Vec<PendingFrame>) -> Self {
+        let positions = pending.iter().map(|frame| Arc::clone(&frame.name)).zip(0..).collect();
+        Self { positions, pending }
+    }
+
+    /// Give one frame the next position, refusing a second declaration under its name.
+    fn admit(&mut self, frame: PendingFrame) -> Result<usize, String> {
+        let position = self.pending.len();
+        if let Some(&declared) = self.positions.get(&frame.name) {
+            return Err(match (&self.pending[declared].header, &frame.header) {
+                (Some(first), Some(second)) => frame_name_collision(first.declaration(), second.declaration()),
+                _ => format!("ordinary frame roster declares {} twice", frame.name),
+            });
+        }
+        self.positions.insert(Arc::clone(&frame.name), position);
+        self.pending.push(frame);
+        Ok(position)
+    }
+
+    /// Place a lowered frame, then the functions its lowering synthesized. Frames that synthesize the same function
+    /// share its first declaration, and must agree on it.
+    fn place(
+        &mut self,
+        source: usize,
+        recipe: OrdinaryRecipe,
+        frame: DeclaredFrame,
+        runtime_inputs: Vec<CalleeKind>,
+    ) -> Result<usize, String> {
+        let owner = self.admit(PendingFrame {
+            name: Arc::from(frame.function.name()),
+            source,
+            runtime_inputs,
+            declaration: Some(recipe),
+            header: Some(frame.function.header),
+            product: frame.function.product,
+            helpers: Vec::new(),
+        })?;
+        let mut positions = Vec::with_capacity(frame.helpers.len());
+        for helper in frame.helpers {
+            if let Some(&shared) = self.positions.get(helper.name())
+                && let PendingFrame {
+                    declaration: Some(OrdinaryRecipe::Lifted { .. }),
+                    header: Some(header),
+                    product,
+                    ..
+                } = &self.pending[shared]
+            {
+                let same = match (product, &helper.product) {
+                    (Some(first), Some(second)) => first.holds(second),
+                    _ => header.declaration() == helper.header.declaration(),
+                };
+                if !same {
+                    return Err(format!(
+                        "invalid Body IR synthesized function collision {}",
+                        helper.name()
+                    ));
+                }
+                positions.push(shared);
+                continue;
+            }
+            positions.push(self.admit(PendingFrame {
+                name: Arc::from(helper.name()),
+                source,
+                runtime_inputs: Vec::new(),
+                declaration: Some(OrdinaryRecipe::Lifted { owner }),
+                header: Some(helper.header),
+                product: helper.product,
+                helpers: Vec::new(),
+            })?);
+        }
+        self.pending[owner].helpers = positions;
+        Ok(owner)
+    }
+
+    /// Place a frame generated entirely from its declaration.
+    fn generated(
+        &mut self,
+        source: usize,
+        name: &str,
+        recipe: OrdinaryRecipe,
+        runtime_inputs: Vec<CalleeKind>,
+    ) -> Result<(), String> {
+        self.admit(PendingFrame {
+            name: Arc::from(name),
+            source,
+            runtime_inputs,
+            declaration: Some(recipe),
+            header: None,
+            product: None,
+            helpers: Vec::new(),
+        })
+        .map(|_| ())
+    }
+
+    /// Lend what a placed frame was lowered to.
+    fn header(&self, position: usize) -> Result<&FrameHeader, String> {
+        self.pending[position]
+            .header
+            .as_ref()
+            .ok_or_else(|| "generated frame has no lowered declaration".into())
+    }
+}
+
+/// One declared frame in its source scope, still waiting for its executable reader.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PendingFrame {
     #[serde(with = "crate::receipt_fields")]
@@ -327,19 +432,25 @@ struct PendingFrame {
     source: usize,
     runtime_inputs: Vec<CalleeKind>,
     declaration: Option<OrdinaryRecipe>,
+    /// What the frame's product declares. The native roster carries it to a detached worker.
+    #[serde(skip)]
+    header: Option<FrameHeader>,
+    /// The frame's staged product, absent when the declaration came from an earlier product.
+    product: Option<ProductExtent>,
+    /// Positions of the functions this frame's lowering synthesizes, in product order.
+    helpers: Vec<usize>,
 }
 
 /// One selected checked body or an independent wrapper generated entirely from its declaration.
 #[derive(serde::Serialize, serde::Deserialize)]
 enum OrdinaryRecipe {
-    Checked(FrameAddress, Result<FrameDeclaration, FrameRefusal>),
+    Checked(FrameAddress),
     Instance(Box<ClosedInstanceFrame>),
-    Open(incan_mir_plan_native::FunctionSlot),
+    /// A function synthesized by the lowering of the frame at `owner`.
     Lifted {
         owner: usize,
-        #[serde(with = "crate::receipt_fields")]
-        declaration: Arc<LiftedDeclaration>,
     },
+    Open(incan_mir_plan_native::FunctionSlot),
     RuntimeAdapter(RuntimeAdapter),
     Generated(GeneratedRoot),
     BoxedFuture(BoxedFutureDeclaration),
@@ -347,13 +458,12 @@ enum OrdinaryRecipe {
     ModuleInitializer(ModuleInitializer),
     LiteralStatic(LiteralStatic),
     ScalarAccessor(ScalarAccessor),
-    IntegerEntry(IntegerEntry),
-    GeneratorConstructor(Result<GeneratorConstructor, String>),
+    GeneratorConstructor(GeneratorConstructor),
     CachedBinding(Box<CachedBindingFrame>),
 }
 
 /// Address one checked frame in the unit's authored or computed-storage roster.
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 enum FrameAddress {
     Callable(usize),
     StaticInitializer(usize),
@@ -406,12 +516,9 @@ impl OrdinaryRecipe {
             }
             Self::LiteralStatic(entry) => return entry.input(module, overflow_checks).map(Some),
             Self::ScalarAccessor(accessor) => return accessor.input(program).map(Some),
-            Self::IntegerEntry(entry) => semantic_digest(&("incan.checked-integer-entry/1", entry, overflow_checks)),
-            Self::GeneratorConstructor(constructor) => semantic_digest(&(
-                "incan.checked-generator-constructor/1",
-                constructor.as_ref().map_err(Clone::clone)?,
-                overflow_checks,
-            )),
+            Self::GeneratorConstructor(constructor) => {
+                semantic_digest(&("incan.checked-generator-constructor/1", constructor, overflow_checks))
+            }
             Self::RuntimeAdapter(adapter) => {
                 semantic_digest(&("incan.checked-runtime-adapter/1", adapter, overflow_checks))
             }
@@ -422,22 +529,10 @@ impl OrdinaryRecipe {
                     .map(|digest| Some(format!("sha256:{}", hex::encode(digest))))
                     .map_err(str::to_owned);
             }
-            Self::Checked(_, _) | Self::Instance(_) | Self::Lifted { .. } => return Ok(None),
+            Self::Checked(_) | Self::Instance(_) | Self::Lifted { .. } => return Ok(None),
             Self::Generated(root) => return root.input(overflow_checks).map(Some),
         };
         digest.map(Some).map_err(|why| why.to_string())
-    }
-}
-
-impl PendingFrame {
-    /// Reserve a single executable slot without replacing a previously admitted owner.
-    fn admit(self, positions: &mut BTreeMap<Arc<str>, usize>, pending: &mut Vec<Self>) -> Result<(), String> {
-        let Entry::Vacant(slot) = positions.entry(Arc::clone(&self.name)) else {
-            return Err("ordinary frame roster repeats a native declaration".into());
-        };
-        slot.insert(pending.len());
-        pending.push(self);
-        Ok(())
     }
 }
 
@@ -483,7 +578,7 @@ impl PreparedOrdinaryFrames {
         kind: &str,
     ) -> Result<CheckedDeclarationAttempt, LoweringError> {
         let sources = Cow::Owned(std::mem::take(&mut inputs.sources));
-        Self::start_with_sources(modules, inputs, sources, entry, kind)
+        Self::start_with_sources(modules, inputs, sources, &NativeFrameStores::default(), entry, kind)
     }
 
     /// Lend the checker's text until its declarations settle. A runtime continuation retains its current input.
@@ -491,17 +586,19 @@ impl PreparedOrdinaryFrames {
         modules: &[BodyIrModule],
         inputs: SourceInputs,
         sources: &[String],
+        stores: &NativeFrameStores,
         entry: i64,
         kind: &str,
     ) -> Result<CheckedDeclarationAttempt, LoweringError> {
-        Self::start_with_sources(modules, inputs, Cow::Borrowed(sources), entry, kind)
+        Self::start_with_sources(modules, inputs, Cow::Borrowed(sources), stores, entry, kind)
     }
 
     /// Prepare one declaration generation using its selected source owner.
     fn start_with_sources(
         modules: &[BodyIrModule],
-        inputs: SourceInputs,
+        mut inputs: SourceInputs,
         sources: Cow<'_, [String]>,
+        stores: &NativeFrameStores,
         entry: i64,
         kind: &str,
     ) -> Result<CheckedDeclarationAttempt, LoweringError> {
@@ -513,12 +610,15 @@ impl PreparedOrdinaryFrames {
         let mut pending = PendingDeclarations::default();
         let prepared = prepared_lowering(modules, &selected, false, Some(&mut pending))?;
         let owner_count = prepared.owners.len();
+        let witnesses = std::mem::take(&mut inputs.scalar_bodies).into_iter().collect();
+        let frames = SettledFrames::beside(stores, witnesses)?;
         Self::settle(
             prepared,
             inputs,
             sources,
             pending,
             RuntimeUsePrefix::default(),
+            frames,
             owner_count,
             kind,
         )
@@ -531,6 +631,7 @@ impl PreparedOrdinaryFrames {
         sources: Cow<'_, [String]>,
         pending: PendingDeclarations,
         mut runtime_uses: RuntimeUsePrefix,
+        mut frames: SettledFrames,
         original_owners: usize,
         kind: &str,
     ) -> Result<CheckedDeclarationAttempt, LoweringError> {
@@ -558,7 +659,16 @@ impl PreparedOrdinaryFrames {
             requirements = ordinary_runtime_requirements(&prepared.context, &prepared.program, &runtime_uses.uses)?;
         }
         if requirements.is_empty() {
-            let ready = Self::declare_prepared(prepared, inputs, &sources, pending, original_owners, kind)?;
+            // The checked uses name most providers before any frame lowers. The products name whatever is left.
+            let selection = UnitSelection {
+                sources: &sources,
+                owners: original_owners,
+                kind,
+            };
+            requirements = frames.settle(&mut prepared, &inputs, selection)?;
+        }
+        if requirements.is_empty() {
+            let ready = Self::declare_prepared(prepared, inputs, &sources, pending, frames, kind)?;
             return Ok(CheckedDeclarationAttempt::Ready(Box::new(ready)));
         }
         let entry = prepared.entry;
@@ -569,6 +679,7 @@ impl PreparedOrdinaryFrames {
                 options: inputs,
                 pending,
                 runtime_uses,
+                frames,
                 entry,
                 original_owners,
                 kind: kind.into(),
@@ -583,7 +694,7 @@ impl PreparedOrdinaryFrames {
         mut inputs: SourceInputs,
         sources: &[String],
         pending: PendingDeclarations,
-        original_owners: usize,
+        frames: SettledFrames,
         kind: &str,
     ) -> Result<(Self, OrdinaryDeclarationTables), LoweringError> {
         let PreparedLowering {
@@ -608,9 +719,11 @@ impl PreparedOrdinaryFrames {
             intrinsics,
             unions,
             files: std::mem::take(&mut inputs.files),
-            checked_witnesses: std::mem::take(&mut inputs.scalar_bodies).into_iter().collect(),
+            checked_witnesses: BTreeMap::new(),
+            lines: BTreeMap::new(),
             instances: DeclaredInstances::default(),
-            lifted: LiftedProducts::default(),
+            staged: StagedProducts::default(),
+            late: BTreeMap::new(),
             runtime: RuntimeRedirects::default(),
             pending: Vec::new(),
             products: None,
@@ -622,15 +735,13 @@ impl PreparedOrdinaryFrames {
             library_bodies,
             static_exports,
         } = prepared.declare(
+            frames,
             &owners,
-            original_owners,
-            entry,
-            kind,
+            (entry, kind),
             &inputs,
             sources,
             &mut inventories.external_declarations(),
-            pending,
-            (&source_context, &template_constructors),
+            pending.roots,
         )?;
         crate::callable_methods::declare_boxed_adopter_bridges(
             &prepared.program,
@@ -693,12 +804,6 @@ impl PreparedOrdinaryFrames {
             (&owners[entry], kind, &inputs.tests),
             &positions,
         )?;
-        prepared.products = OrdinaryProducts::select(
-            &mut prepared,
-            inputs.scalar_products,
-            inputs.record_report,
-            inputs.linked_native_crates,
-        );
         if inputs.open_native_layouts && kind == "library" {
             prepared.open_scope = Some(OpenLayoutScope::new(template_constructors, source_context));
         }
@@ -744,245 +849,59 @@ impl PreparedOrdinaryFrames {
         })
     }
 
-    /// Bind an ordinary owner once using its canonical module order and checked native frame name.
-    #[allow(clippy::too_many_arguments)] // The ordered source and template inventories have distinct owners.
+    /// Place every settled frame with the wrappers, statics and adapters that belong to it, in native order.
+    #[allow(clippy::too_many_arguments)] // Each inventory keeps its own owner while the roster reads them together.
     fn declare(
         &mut self,
+        settled: SettledFrames,
         owners: &[String],
-        original_owners: usize,
-        entry_source: usize,
-        kind: &str,
+        (entry_source, kind): (usize, &str),
         inputs: &SourceInputs,
         sources: &[String],
         externals: &mut ExternalBatch<'_>,
-        declarations: PendingDeclarations,
-        templates: (&BodyIrModule, &ConstructorIndex),
+        roots: Vec<GeneratedRoot>,
     ) -> Result<DeclaredFrames, String> {
-        let locations: Vec<_> = sources.iter().map(|text| SourcePositions::new(text)).collect();
-        let tests: HashSet<_> = inputs.tests.iter().map(String::as_str).collect();
-        let emitted = no_emitted_frames();
-        let mut pending = Vec::new();
-        let mut selected_bodies = Vec::new();
-        let mut frame_positions = BTreeMap::new();
-        for root in declarations.roots {
-            PendingFrame {
-                name: Arc::from(root.signature().name),
-                source: entry_source,
-                runtime_inputs: Vec::new(),
-                declaration: Some(OrdinaryRecipe::Generated(root)),
-            }
-            .admit(&mut frame_positions, &mut pending)?;
-        }
-        let positions = self.program.body_indices.modules()?;
-        for (source, owner) in owners.iter().take(original_owners).enumerate() {
-            let Some(bodies) = positions.get(owner) else {
-                continue;
-            };
-            for &position in bodies {
-                let body = FrameAddress::Callable(position);
-                let selected = self.frame(body, source)?;
-                if !ordinary_body(&self.context, selected.body, &emitted, kind) {
-                    continue;
-                }
-                if kind == "library" {
-                    selected_bodies.push(position);
-                }
-                let (mut declaration, prologue) =
-                    self.declare_body_inputs(&selected, &locations[source], body.role())?;
-                let name: Arc<str> = match &declaration {
-                    Ok(declaration) => Arc::from(declaration.native_owner()),
-                    Err(_) => Arc::from(evaluator_name(&self.context, selected.body)),
-                };
-                let constructor = declaration
-                    .as_ref()
-                    .is_ok_and(FrameDeclaration::has_generator_constructor)
-                    .then(|| {
-                        let constructor = declare_generator_constructor(
-                            &self.program.constructors,
-                            &self.context,
-                            selected.body,
-                            &sources[source],
-                            selected.file,
-                            &self.intrinsics,
-                        );
-                        let name = match &constructor {
-                            Ok(constructor) => Arc::from(constructor.name()),
-                            Err(_) => Arc::from(crate::classes::function_name(&self.context, selected.body)),
-                        };
-                        PendingFrame {
-                            name,
-                            source,
-                            runtime_inputs: Vec::new(),
-                            declaration: Some(OrdinaryRecipe::GeneratorConstructor(constructor)),
-                        }
-                    });
-                let export = declaration
-                    .as_ref()
-                    .ok()
-                    .and_then(FrameDeclaration::async_evaluator)
-                    .and_then(|evaluator| {
-                        async_export_name(&self.context, selected.body, kind)
-                            .map(|name| evaluator.exported_constructor(name))
-                    });
-                let async_entry = declaration
-                    .as_ref()
-                    .ok()
-                    .and_then(FrameDeclaration::async_evaluator)
-                    .and_then(|evaluator| {
-                        async_entry_name(&self.context, selected.body, source == entry_source, &tests)
-                            .map(|name| declare_async_entry(evaluator, &self.intrinsics, &name))
-                    });
-                let entry = declaration.as_mut().ok().and_then(FrameDeclaration::take_integer_entry);
-                let helpers = declaration
-                    .as_mut()
-                    .ok()
-                    .map_or_else(Vec::new, FrameDeclaration::take_lifted_declarations);
-                let owner_position = pending.len();
-                PendingFrame {
-                    name,
-                    source,
-                    runtime_inputs: self.runtime_inputs(&prologue),
-                    declaration: Some(OrdinaryRecipe::Checked(body, declaration)),
-                }
-                .admit(&mut frame_positions, &mut pending)?;
-                self.lifted
-                    .declare(owner_position, source, helpers, &mut frame_positions, &mut pending)?;
-                self.admit_entry_wrappers(
-                    source,
-                    (export, entry, async_entry),
-                    externals,
-                    &mut frame_positions,
-                    &mut pending,
-                )?;
-                externals.merge(prologue)?;
-                if let Some(constructor) = constructor {
-                    constructor.admit(&mut frame_positions, &mut pending)?;
-                }
-            }
-        }
-        self.finish_roster(
-            (owners, &locations, sources),
-            (entry_source, kind, inputs),
-            templates,
-            declarations.callables,
-            externals,
-            PendingRoster {
-                frame_positions,
-                pending,
-                selected_bodies,
-            },
-        )
-    }
-
-    /// Prepare a checked declaration and its prologue demands while its executable body remains unopened.
-    fn declare_body_inputs(
-        &self,
-        selected: &FrameSelection<'_>,
-        locations: &SourcePositions<'_>,
-        role: CheckedBodyRole,
-    ) -> Result<(Result<FrameDeclaration, FrameRefusal>, Vec<ExternalFunction>), String> {
-        let mut declaration = selected.declare(locations.shared(), &self.intrinsics);
-        let prologue = if let Ok(frame) = &mut declaration {
-            let runtime = selected.declare_selected_inputs(&self.intrinsics, role, frame)?;
-            let mut externals = frame.prologue_externals(&self.context, selected.file);
-            externals.extend(runtime);
-            externals
-        } else {
-            Vec::new()
-        };
-        Ok((declaration, prologue))
-    }
-
-    /// Admit the wrappers in their established order and include the runner's selected runtime declaration.
-    fn admit_entry_wrappers(
-        &self,
-        source: usize,
-        (export, entry, async_entry): (
-            Option<BoxedFutureDeclaration>,
-            Option<IntegerEntry>,
-            Option<Result<(AsyncRunner, BoxedFutureDeclaration), String>>,
-        ),
-        externals: &mut ExternalBatch<'_>,
-        positions: &mut BTreeMap<Arc<str>, usize>,
-        pending: &mut Vec<PendingFrame>,
-    ) -> Result<(), String> {
-        if let Some(export) = export {
-            PendingFrame {
-                name: Arc::from(export.signature().name),
-                source,
-                runtime_inputs: Vec::new(),
-                declaration: Some(OrdinaryRecipe::BoxedFuture(export)),
-            }
-            .admit(positions, pending)?;
-        }
-        if let Some(entry) = entry {
-            PendingFrame {
-                name: Arc::from(entry.signature().name),
-                source,
-                runtime_inputs: Vec::new(),
-                declaration: Some(OrdinaryRecipe::IntegerEntry(entry)),
-            }
-            .admit(positions, pending)?;
-        }
-        if let Some(entry) = async_entry {
-            let (runner, constructor) = entry?;
-            let runtime_inputs = self.runtime_inputs(std::slice::from_ref(runner.external()));
-            externals.merge(vec![runner.external().clone()])?;
-            PendingFrame {
-                name: Arc::from(runner.signature().name),
-                source,
-                runtime_inputs,
-                declaration: Some(OrdinaryRecipe::AsyncRunner(runner)),
-            }
-            .admit(positions, pending)?;
-            PendingFrame {
-                name: Arc::from(constructor.signature().name),
-                source,
-                runtime_inputs: Vec::new(),
-                declaration: Some(OrdinaryRecipe::BoxedFuture(constructor)),
-            }
-            .admit(positions, pending)?;
-        }
-        Ok(())
-    }
-
-    /// Settle statics, generic instances, and runtime adapters after ordinary frame positions have been established.
-    fn finish_roster(
-        &mut self,
-        (owners, locations, sources): (&[String], &[SourcePositions<'_>], &[String]),
-        (entry_source, kind, inputs): (usize, &str, &SourceInputs),
-        templates: (&BodyIrModule, &ConstructorIndex),
-        callables: Vec<ClosedCallable>,
-        externals: &mut ExternalBatch<'_>,
-        roster: PendingRoster,
-    ) -> Result<DeclaredFrames, String> {
-        let PendingRoster {
-            mut frame_positions,
-            mut pending,
-            selected_bodies,
-        } = roster;
-        let mut statics = self.declare_statics(owners, locations, externals, &mut frame_positions, &mut pending)?;
-        self.declare_instances(
+        let SettledFrames {
+            staged,
+            lines,
+            keyed,
             callables,
-            owners,
-            locations,
-            sources,
-            templates,
-            externals,
-            &mut frame_positions,
-            &mut pending,
-            &mut statics,
-        )?;
-        self.declare_required_callables(
-            owners,
-            locations,
-            sources,
-            templates,
-            externals,
-            &mut frame_positions,
-            &mut pending,
-            &mut statics,
-        )?;
+            mut checked,
+            declared,
+            instances,
+            witnesses,
+            ..
+        } = settled;
+        self.staged = staged;
+        self.lines = lines;
+        self.products = keyed;
+        self.instances = declared;
+        self.checked_witnesses = Arc::unwrap_or_clone(witnesses);
+        let mut roster = Roster::default();
+        for root in roots {
+            let name = root.signature().name.to_owned();
+            roster.generated(entry_source, &name, OrdinaryRecipe::Generated(root), Vec::new())?;
+        }
+        let tests: HashSet<_> = inputs.tests.iter().map(String::as_str).collect();
+        for &(position, source) in &callables {
+            let address = FrameAddress::Callable(position);
+            let mut frame = checked.remove(&address).ok_or("ordinary callable was never lowered")?;
+            let calls = std::mem::take(&mut frame.externals);
+            let runtime_inputs = self.runtime_inputs(&calls);
+            let owner = roster.place(source, OrdinaryRecipe::Checked(address), frame, runtime_inputs)?;
+            let body = &self.context.bodies[position];
+            let is_entry_module = source == entry_source;
+            // An async entry links its runner ahead of the functions its evaluator calls.
+            self.place_async_wrappers(&mut roster, owner, body, (is_entry_module, kind, &tests), externals)?;
+            externals.merge(calls)?;
+            if self.program.recorded.is_generator(body)? {
+                self.place_generator_constructor(&mut roster, body, source, &sources[source])?;
+            }
+        }
+        let mut statics = self.declare_statics(&mut roster, owners, checked, externals)?;
+        for instance in instances {
+            self.place_instance(&mut roster, instance, sources, externals, &mut statics)?;
+        }
         let mut exports = Vec::new();
         if kind == "library" {
             declare_static_accessors(
@@ -994,35 +913,156 @@ impl PreparedOrdinaryFrames {
                     let calls = accessor.externals(&self.program)?;
                     let runtime_inputs = self.runtime_inputs(&calls);
                     externals.merge(calls)?;
-                    PendingFrame {
-                        name: Arc::from(accessor.signature().name),
-                        source: entry_source,
-                        runtime_inputs,
-                        declaration: Some(OrdinaryRecipe::ScalarAccessor(accessor)),
-                    }
-                    .admit(&mut frame_positions, &mut pending)
+                    let name = accessor.signature().name.to_owned();
+                    let recipe = OrdinaryRecipe::ScalarAccessor(accessor);
+                    roster.generated(entry_source, &name, recipe, runtime_inputs)
                 },
             )?;
         }
         let (runtime, adapters) =
             declare_compiled_runtime_frames(&self.context, &self.program, &self.intrinsics, &self.unions, externals)?;
         for adapter in adapters {
-            PendingFrame {
-                name: Arc::from(adapter.signature().name),
-                source: entry_source,
-                runtime_inputs: Vec::new(),
-                declaration: Some(OrdinaryRecipe::RuntimeAdapter(adapter)),
-            }
-            .admit(&mut frame_positions, &mut pending)?;
+            let name = adapter.signature().name.to_owned();
+            let recipe = OrdinaryRecipe::RuntimeAdapter(adapter);
+            roster.generated(entry_source, &name, recipe, Vec::new())?;
         }
         self.runtime = runtime;
-        self.pending = pending;
+        self.pending = roster.pending;
         Ok(DeclaredFrames {
-            positions: frame_positions,
+            positions: roster.positions,
             statics,
-            library_bodies: selected_bodies,
+            library_bodies: match kind {
+                "library" => callables.into_iter().map(|(position, _)| position).collect(),
+                _ => Vec::new(),
+            },
             static_exports: exports,
         })
+    }
+
+    /// Place one lowered frame and merge the native functions its product calls into the unit's linkage.
+    fn place(
+        &self,
+        roster: &mut Roster,
+        source: usize,
+        recipe: OrdinaryRecipe,
+        mut frame: DeclaredFrame,
+        externals: &mut ExternalBatch<'_>,
+    ) -> Result<usize, String> {
+        let calls = std::mem::take(&mut frame.externals);
+        let runtime_inputs = self.runtime_inputs(&calls);
+        externals.merge(calls)?;
+        roster.place(source, recipe, frame, runtime_inputs)
+    }
+
+    /// Place the boxed-future export and the process or test entry of an async callable.
+    fn place_async_wrappers(
+        &self,
+        roster: &mut Roster,
+        owner: usize,
+        body: &Body,
+        (is_entry_module, kind, tests): (bool, &str, &HashSet<&str>),
+        externals: &mut ExternalBatch<'_>,
+    ) -> Result<(), String> {
+        if !body.is_async {
+            return Ok(());
+        }
+        let source = roster.pending[owner].source;
+        let declared = roster.header(owner)?.declaration();
+        let export = async_export_name(&self.context, body, kind)
+            .map(|name| AsyncEvaluator::from(declared).exported_constructor(name));
+        let entry = async_entry_name(&self.context, body, is_entry_module, tests)
+            .map(|name| declare_async_entry(AsyncEvaluator::from(declared), &self.intrinsics, &name))
+            .transpose()?;
+        if let Some(export) = export {
+            let name = export.signature().name.to_owned();
+            roster.generated(source, &name, OrdinaryRecipe::BoxedFuture(export), Vec::new())?;
+        }
+        if let Some((runner, constructor)) = entry {
+            let runtime_inputs = self.runtime_inputs(std::slice::from_ref(runner.external()));
+            externals.merge(vec![runner.external().clone()])?;
+            let name = runner.signature().name.to_owned();
+            roster.generated(source, &name, OrdinaryRecipe::AsyncRunner(runner), runtime_inputs)?;
+            let name = constructor.signature().name.to_owned();
+            roster.generated(source, &name, OrdinaryRecipe::BoxedFuture(constructor), Vec::new())?;
+        }
+        Ok(())
+    }
+
+    /// Place the lazy constructor of a generator, whose evaluator runs as the producer.
+    fn place_generator_constructor(
+        &self,
+        roster: &mut Roster,
+        body: &Body,
+        source: usize,
+        text: &str,
+    ) -> Result<(), String> {
+        let constructor = declare_generator_constructor(
+            &self.program.constructors,
+            &self.context,
+            body,
+            text,
+            &self.files[source],
+            &self.intrinsics,
+        )?;
+        let name = constructor.name().to_owned();
+        roster.generated(
+            source,
+            &name,
+            OrdinaryRecipe::GeneratorConstructor(constructor),
+            Vec::new(),
+        )
+    }
+
+    /// Place a closed instance, and the original, initializer and cache frames of its decorator when it has one.
+    fn place_instance(
+        &self,
+        roster: &mut Roster,
+        SettledInstance {
+            source,
+            recipe,
+            frame,
+            decorated,
+        }: SettledInstance,
+        sources: &[String],
+        externals: &mut ExternalBatch<'_>,
+        cells: &mut Vec<StaticCell>,
+    ) -> Result<(), String> {
+        let generator = match &recipe {
+            OrdinaryRecipe::Instance(instance) => instance.generator(self.scope())?.cloned(),
+            _ => None,
+        };
+        let wrapper = self.place(roster, source, recipe, frame, externals)?;
+        if let Some((binding, [original, initializer])) = decorated {
+            let original = self.place(roster, source, original.0, original.1, externals)?;
+            let initializer = self.place(roster, source, initializer.0, initializer.1, externals)?;
+            let authored_slots = plan_index(self.program.statics.len());
+            let slot = cells
+                .last()
+                .map_or(authored_slots, |cell| authored_slots.max(cell.slot + 1));
+            let declared = roster.header(wrapper)?.declaration();
+            let cache = Arc::new(CachedBinding::declare(
+                &self.context.decorated_bindings[binding],
+                declared.name.clone(),
+                roster.header(original)?.signature(),
+                roster.header(initializer)?.signature(),
+                slot,
+                declared.span.clone(),
+            )?);
+            cells.push(cache.cell());
+            for role in BindingFrame::ORDER {
+                let frame = CachedBindingFrame::declare(Arc::clone(&cache), role);
+                let calls = frame.externals();
+                let runtime_inputs = self.runtime_inputs(&calls);
+                externals.merge(calls)?;
+                let name = frame.signature().name.to_owned();
+                let recipe = OrdinaryRecipe::CachedBinding(Box::new(frame));
+                roster.generated(source, &name, recipe, runtime_inputs)?;
+            }
+        }
+        if let Some(body) = generator {
+            self.place_generator_constructor(roster, &body, source, &sources[source])?;
+        }
+        Ok(())
     }
 
     /// Remember the exact facade callees whose declarations can change this frame's native executable.
@@ -1030,18 +1070,20 @@ impl PreparedOrdinaryFrames {
         self.program.runtime.compiled_inputs(&self.context, externals)
     }
 
-    /// Declare cells and their initializer recipes without materializing either literal or computed storage.
+    /// Declare every storage cell in slot order, with the frames that initialize it.
     fn declare_statics(
-        &mut self,
+        &self,
+        roster: &mut Roster,
         owners: &[String],
-        locations: &[SourcePositions<'_>],
+        mut checked: BTreeMap<FrameAddress, DeclaredFrame>,
         externals: &mut ExternalBatch<'_>,
-        frame_positions: &mut BTreeMap<Arc<str>, usize>,
-        pending: &mut Vec<PendingFrame>,
     ) -> Result<Vec<StaticCell>, String> {
+        let mut computed: BTreeMap<_, _> = computed_statics(&self.context, owners)?
+            .into_iter()
+            .map(|(slot, source, originals)| (slot, (source, originals)))
+            .collect();
         let mut keys = BTreeSet::new();
         let mut cells = Vec::new();
-        let originals = module_original_positions(&self.context);
         for (slot, storage) in self.context.static_declarations.iter().enumerate() {
             if storage.initial.is_literal_collection() {
                 let source = static_source_position(
@@ -1061,49 +1103,27 @@ impl PreparedOrdinaryFrames {
                 let runtime_inputs = self.runtime_inputs(&calls);
                 externals.merge(calls)?;
                 cells.push(recipe.cell().clone());
-                PendingFrame {
-                    name: Arc::from(recipe.signature().name),
-                    source,
-                    runtime_inputs,
-                    declaration: Some(OrdinaryRecipe::LiteralStatic(recipe)),
-                }
-                .admit(frame_positions, pending)?;
+                let name = recipe.signature().name.to_owned();
+                roster.generated(source, &name, OrdinaryRecipe::LiteralStatic(recipe), runtime_inputs)?;
                 continue;
             }
-            let StaticInitializer::Computed(_) = &storage.initial else {
+            let Some((source, originals)) = computed.remove(&slot) else {
                 continue;
             };
-            let owner = static_owner(storage);
-            let source = static_source_position(
-                owners,
-                &owner,
-                "unsupported Body IR computed static without source provenance",
-            )?;
-            for &position in originals.get(&storage.canonical).into_iter().flatten() {
-                let (original, helpers) =
-                    self.declare_module_original(position, source, locations[source].shared(), externals)?;
-                let owner = pending.len();
-                original.admit(frame_positions, pending)?;
-                self.lifted.declare(owner, source, helpers, frame_positions, pending)?;
+            let mut lowered = |address| checked.remove(&address).ok_or("static frame was never lowered");
+            for binding in originals {
+                let address = FrameAddress::ModuleOriginal(binding);
+                self.place(
+                    roster,
+                    source,
+                    OrdinaryRecipe::Checked(address),
+                    lowered(address)?,
+                    externals,
+                )?;
             }
             let address = FrameAddress::StaticInitializer(slot);
-            let selected = self.frame(address, source)?;
-            let mut declaration = crate::function_frames::prepare_frame_declaration(
-                selected.module,
-                selected.program,
-                selected.body,
-                selected.unions,
-                locations[source].shared(),
-                selected.file,
-                &self.intrinsics,
-                &[],
-                selected.role,
-                false,
-            )
-            .map_err(String::from)?;
-            let runtime = selected.declare_selected_inputs(&self.intrinsics, address.role(), &mut declaration)?;
-            let runtime_inputs = self.runtime_inputs(&runtime);
-            externals.merge(runtime)?;
+            let initializer = lowered(address)?;
+            let owner = static_owner(storage);
             let forced = self.program.initializers.computed_cells(&owner);
             let key = *forced
                 .first()
@@ -1115,9 +1135,9 @@ impl PreparedOrdinaryFrames {
                 &self.intrinsics,
                 slot,
                 key,
-                declaration.span(),
+                &initializer.function.header.declaration().span,
             )?;
-            if declaration.ordinary_signature()?.return_type != &cell.ty {
+            if initializer.function.header.declaration().return_type != cell.ty {
                 return Err("invalid Body IR computed static initializer carrier".into());
             }
             if keys.insert(key) {
@@ -1125,63 +1145,18 @@ impl PreparedOrdinaryFrames {
                 let calls = initializer.externals().to_vec();
                 let runtime_inputs = self.runtime_inputs(&calls);
                 externals.merge(calls)?;
-                PendingFrame {
-                    name: Arc::from(initializer.signature().name),
+                let name = initializer.signature().name.to_owned();
+                roster.generated(
                     source,
+                    &name,
+                    OrdinaryRecipe::ModuleInitializer(initializer),
                     runtime_inputs,
-                    declaration: Some(OrdinaryRecipe::ModuleInitializer(initializer)),
-                }
-                .admit(frame_positions, pending)?;
+                )?;
             }
-            let helpers = declaration.take_lifted_declarations();
-            let owner = pending.len();
-            PendingFrame {
-                name: Arc::from(cell.initializer.as_str()),
-                source,
-                runtime_inputs,
-                declaration: Some(OrdinaryRecipe::Checked(address, Ok(declaration))),
-            }
-            .admit(frame_positions, pending)?;
-            self.lifted.declare(owner, source, helpers, frame_positions, pending)?;
+            self.place(roster, source, OrdinaryRecipe::Checked(address), initializer, externals)?;
             cells.push(cell);
         }
         Ok(cells)
-    }
-
-    /// Declare the original of a module-owned decoration under its independent executable role.
-    fn declare_module_original(
-        &self,
-        position: usize,
-        source: usize,
-        starts: Arc<[i64]>,
-        externals: &mut ExternalBatch<'_>,
-    ) -> Result<(PendingFrame, Vec<LiftedDeclaration>), String> {
-        let address = FrameAddress::ModuleOriginal(position);
-        let selected = self.frame(address, source)?;
-        let mut declaration = selected.declare(starts, &self.intrinsics);
-        let (base, runtime_inputs) = match &mut declaration {
-            Ok(frame) => {
-                let mut calls = frame.prologue_externals(&self.context, selected.file);
-                calls.extend(selected.declare_selected_inputs(&self.intrinsics, address.role(), frame)?);
-                let runtime_inputs = self.runtime_inputs(&calls);
-                externals.merge(calls)?;
-                (frame.native_owner().to_owned(), runtime_inputs)
-            }
-            Err(_) => (evaluator_name(&self.context, selected.body), Vec::new()),
-        };
-        let helpers = declaration
-            .as_mut()
-            .ok()
-            .map_or_else(Vec::new, FrameDeclaration::take_lifted_declarations);
-        Ok((
-            PendingFrame {
-                name: Arc::from(format!("{base}__incan_original")),
-                source,
-                runtime_inputs,
-                declaration: Some(OrdinaryRecipe::Checked(address, declaration)),
-            },
-            helpers,
-        ))
     }
 
     /// Lend the native owner names in the same canonical order used for declaration and body positions.
@@ -1189,66 +1164,47 @@ impl PreparedOrdinaryFrames {
         self.pending.iter().map(|frame| frame.name.as_ref())
     }
 
-    /// Borrow the declaration and placement tables of exactly this frame, before reading its executable.
-    fn frame(&self, body: FrameAddress, source: usize) -> Result<FrameSelection<'_>, String> {
-        Ok(FrameSelection {
-            module: &self.context,
+    /// Lend the declarations and layouts this unit's frames lower against.
+    fn scope(&self) -> FrameScope<'_> {
+        FrameScope {
+            context: &self.context,
             program: &self.program,
-            body: body.body(&self.context)?,
+            intrinsics: &self.intrinsics,
             unions: &self.unions,
-            file: &self.files[source],
-            type_arguments: &[],
-            role: match body {
-                FrameAddress::Callable(_) => DecoratorFrame::Normal,
-                FrameAddress::StaticInitializer(_) => DecoratorFrame::StaticInitializer,
-                FrameAddress::ModuleOriginal(_) => DecoratorFrame::ModuleOriginal,
-            },
-        })
+            files: &self.files,
+            witnesses: &self.checked_witnesses,
+        }
     }
 
     /// Lend a selected ABI before opening its body or consuming the declaration.
     pub fn signature(&self, position: usize) -> Result<OrdinaryFrameSignature<'_>, LoweringError> {
         let frame = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
         match frame.declaration.as_ref().ok_or("ordinary frame was already claimed")? {
-            OrdinaryRecipe::Checked(address, declaration) => {
-                let body = address.body(&self.context)?;
-                let declaration = declaration
-                    .as_ref()
-                    .map_err(|why| why.in_frame(&body.name, &self.files[frame.source]))?;
-                let mut signature = declaration.ordinary_signature()?;
-                signature.name = &frame.name;
-                Ok(signature)
-            }
+            OrdinaryRecipe::Checked(_) | OrdinaryRecipe::Instance(_) | OrdinaryRecipe::Lifted { .. } => frame
+                .header
+                .as_ref()
+                .map(FrameHeader::signature)
+                .ok_or_else(|| "a lowered frame's declaration travels in the native roster".into()),
             OrdinaryRecipe::Open(_) => Err("open functions have a placed callable header".into()),
             OrdinaryRecipe::Generated(root) => Ok(root.signature()),
-            OrdinaryRecipe::Instance(instance) => Ok(instance.declaration.ordinary_signature()?),
-            OrdinaryRecipe::Lifted { declaration, .. } => Ok(declaration.signature()),
             OrdinaryRecipe::RuntimeAdapter(adapter) => Ok(adapter.signature()),
-            OrdinaryRecipe::GeneratorConstructor(constructor) => {
-                Ok(constructor.as_ref().map_err(Clone::clone)?.signature())
-            }
+            OrdinaryRecipe::GeneratorConstructor(constructor) => Ok(constructor.signature()),
             OrdinaryRecipe::BoxedFuture(export) => Ok(export.signature()),
             OrdinaryRecipe::CachedBinding(binding) => Ok(binding.signature()),
             OrdinaryRecipe::AsyncRunner(entry) => Ok(entry.signature()),
-            OrdinaryRecipe::IntegerEntry(entry) => Ok(entry.signature()),
             OrdinaryRecipe::ModuleInitializer(entry) => Ok(entry.signature()),
             OrdinaryRecipe::LiteralStatic(entry) => Ok(entry.signature()),
             OrdinaryRecipe::ScalarAccessor(entry) => Ok(entry.signature()),
         }
     }
 
-    /// Lend the initial checked local carrier order without opening a pending executable.
-    ///
-    /// A generated wrapper declares its storage in its signature. An authored frame can lend more locals from
-    /// its authenticated layout record, before executable lowering creates any additional temporaries.
+    /// Lend every local carrier of a lowered frame, in its product's order. A generated wrapper declares its storage
+    /// in its signature.
     pub fn local_types(&self, position: usize) -> Result<Option<impl Iterator<Item = &PlanType>>, String> {
         let frame = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
-        Ok(
-            match frame.declaration.as_ref().ok_or("ordinary frame was already claimed")? {
-                OrdinaryRecipe::Checked(_, Ok(declaration)) => declaration.local_types(),
-                OrdinaryRecipe::Instance(instance) => instance.declaration.local_types(),
-                _ => None,
-            },
-        )
+        if frame.declaration.is_none() {
+            return Err("ordinary frame was already claimed".into());
+        }
+        Ok(frame.header.as_ref().map(FrameHeader::local_types))
     }
 }

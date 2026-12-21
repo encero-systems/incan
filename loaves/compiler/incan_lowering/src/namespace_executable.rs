@@ -97,6 +97,12 @@ pub trait NamespaceExecutableSource: std::fmt::Debug + Send + Sync {
     /// Materialize a selected callable while keeping its current prepared signature and specialization.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String>;
 
+    /// Drop the decoded templates that generic instances share, once the unit declared every instance. A source that
+    /// can read each implementation only once keeps them.
+    fn release_templates(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Restore the selected source default without requesting the callee's executable statements.
     fn source_default<'a>(&'a self, frame: &'a Body, slot: usize) -> Result<Cow<'a, DefaultComputation>, String>;
 }
@@ -314,6 +320,12 @@ impl<R: Read + Seek + Send> NamespaceExecutableSource for SpooledExecutables<R> 
         Ok(executable.rejoin_template(frame))
     }
 
+    /// The archive can decode a template again, so none outlives the instances that share it.
+    fn release_templates(&self) -> Result<(), String> {
+        self.templates.lock().map_err(|why| why.to_string())?.clear();
+        Ok(())
+    }
+
     /// A spool's declaration roster retains all source default computations independently of body demand.
     fn source_default<'a>(&'a self, frame: &'a Body, slot: usize) -> Result<Cow<'a, DefaultComputation>, String> {
         match frame.params.get(slot).map(|param| &param.default) {
@@ -419,6 +431,15 @@ impl RecordedLayouts {
         }
     }
 
+    /// Drop every selected source's shared templates once no undeclared instance is left.
+    pub(crate) fn release_templates(&self) -> Result<(), String> {
+        self.executables
+            .values()
+            .flat_map(|sources| [&sources.published, &sources.spool])
+            .flatten()
+            .try_for_each(|source| source.release_templates())
+    }
+
     /// Locate the selected suppliers under this frame's checked declaration scope.
     fn executable_sources(&self, body: &Body) -> Result<Option<&NamespaceExecutableSources>, String> {
         if self.executables.is_empty() {
@@ -508,9 +529,10 @@ impl RecordedLayouts {
 
     /// Lend a live checked body, or request exactly the selected executable contribution on a product miss.
     pub(crate) fn executable<'a>(&self, body: &'a Body, demand: NamespaceBodyDemand) -> Result<Cow<'a, Body>, String> {
-        // Old planning records retained computed initializers in their checked cell declaration.
-        let live_initializer = matches!(demand, NamespaceBodyDemand::StaticInitializer)
-            && (!body.block.stmts.is_empty() || !body.scopes.is_empty() || !body.panic_facts.is_empty());
+        // A receiver template that the unit retained from a dependency carries its executable, and so did the computed
+        // initializers of old planning records.
+        let live = !body.block.stmts.is_empty() || !body.scopes.is_empty() || !body.panic_facts.is_empty();
+        let live_initializer = live && matches!(demand, NamespaceBodyDemand::StaticInitializer);
         let Some(sources) = self.executable_sources(body)? else {
             return Ok(Cow::Borrowed(body));
         };
@@ -520,7 +542,7 @@ impl RecordedLayouts {
         let role = demand.role();
         match sources.select(body, role)? {
             Some(source) => source.demand(body, demand).map(Cow::Owned),
-            None if live_initializer => Ok(Cow::Borrowed(body)),
+            None if live => Ok(Cow::Borrowed(body)),
             None => Err(format!(
                 "namespace executable omits its selected frame {}",
                 role.record_owner(&body.direct_call_id)

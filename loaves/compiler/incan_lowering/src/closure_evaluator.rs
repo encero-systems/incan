@@ -334,16 +334,6 @@ impl ClosureEvaluator {
         Ok(())
     }
 
-    /// Attach the typed scope after the worker authenticates its paired header and ownership.
-    pub(crate) fn restore_scope(&mut self, table: FrameOperationTable) -> Result<(), String> {
-        if !self.scope_issued || self.operations.is_some() {
-            return Err("unissued or duplicate checked evaluator scope".into());
-        }
-        crate::operation_recipes::verify_native_effects(&table, self.native_effects.len())?;
-        self.operations = Some(Arc::new(table));
-        Ok(())
-    }
-
     /// Borrow the already placed evaluator scope before allocating any lifted executable storage.
     pub(crate) fn operation_cursor(&self) -> Result<Option<crate::operation_cursor::OperationCursor>, String> {
         match &self.operations {

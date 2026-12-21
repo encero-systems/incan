@@ -1,6 +1,8 @@
 //! Indexed references to the declaration effects of one positioned native frame.
 
-use crate::body::{Callee, CalleeKind, Constant, Operand, OperandKind, RvalueKind, StatementKind, TerminatorKind};
+use crate::body::{
+    Callee, CalleeKind, Constant, Operand, OperandKind, RvalueKind, StatementKind, TerminatorKind, Unwind, block, place,
+};
 use crate::plan::Function;
 
 /// One selected native declaration effect, lent in the order the frame owns it.
@@ -70,6 +72,49 @@ impl NativeBodyUseIndex {
     }
 }
 
+impl Function {
+    /// The declaration this function makes: its complete ABI and local carriers, and one block for each native use
+    /// it selects. [`FunctionSlot::native_uses`](crate::FunctionSlot::native_uses) lends the same uses, in the same
+    /// order, from this declaration and from the whole function.
+    pub fn declaration(&self) -> Self {
+        let blocks = NativeBodyUseIndex::for_body(self)
+            .0
+            .iter()
+            .map(|site| {
+                let source = &self.blocks[site.block];
+                let span = &source.terminator.span;
+                match (site.statement, &source.terminator.kind) {
+                    (Some(position), _) => {
+                        block(vec![source.statements[position].clone()], TerminatorKind::Return, span)
+                    }
+                    (None, TerminatorKind::Call(callee, ..)) => {
+                        let call =
+                            TerminatorKind::Call(callee.clone(), Vec::new(), place(0, span), 0, Unwind::Continue);
+                        block(Vec::new(), call, span)
+                    }
+                    (None, _) => block(Vec::new(), TerminatorKind::Return, span),
+                }
+            })
+            .collect();
+        Self {
+            name: self.name.clone(),
+            parameters: self.parameters.clone(),
+            return_type: self.return_type.clone(),
+            locals: self.locals.clone(),
+            blocks,
+            span: self.span.clone(),
+            is_async: self.is_async,
+            future_callee: self.future_callee.clone(),
+            attributes: self.attributes.clone(),
+            signature_lifetimes: self.signature_lifetimes.clone(),
+            generic_loans: self.generic_loans.clone(),
+            retained_result_source: self.retained_result_source,
+            open_parameters: self.open_parameters.clone(),
+            open_owner: self.open_owner.clone(),
+        }
+    }
+}
+
 /// Read the exact constant path of the assignment responsible for a Rust declaration use.
 fn rust_item(statement: &StatementKind) -> Option<&str> {
     let StatementKind::Assign(_, value) = statement else {
@@ -97,6 +142,7 @@ fn selects_declaration(callee: &CalleeKind, has_parameters: bool, open: bool) ->
         | CalleeKind::SharedCallableBody(_)
         | CalleeKind::FormatValue(..)
         | CalleeKind::FieldMetadata(..)
+        | CalleeKind::ShapeMetadata(..)
         | CalleeKind::InstallPanicHook(_)
         | CalleeKind::Foreign(_)
         | CalleeKind::CloneEnum(..)
@@ -154,5 +200,57 @@ mod tests {
         assert_eq!(changed.native_uses().count(), 1);
         assert_eq!(plan.functions[0].native_uses().count(), 2);
         Ok(())
+    }
+
+    /// A frame's declaration keeps its ABI, its locals and exactly the uses the whole body selects, in body order.
+    #[test]
+    fn a_declaration_selects_the_uses_of_its_body() {
+        let span = source_span("test.incn", 1, 1);
+        let item = Operand {
+            kind: OperandKind::Literal(Constant::RustItem("dep::VALUE".into(), PlanType::Int)),
+            span: span.clone(),
+        };
+        let call = |kind| {
+            let callee = Callee {
+                kind,
+                span: span.clone(),
+            };
+            TerminatorKind::Call(callee, vec![item.clone()], place(0, &span), 1, Unwind::Continue)
+        };
+        let mut body = Function::new(
+            "test".into(),
+            Vec::new(),
+            PlanType::Int,
+            Vec::new(),
+            vec![
+                block(
+                    vec![assign(place(0, &span), RvalueKind::Use(item.clone()), &span)],
+                    call(CalleeKind::StaticLoad(4)),
+                    &span,
+                ),
+                block(Vec::new(), call(CalleeKind::Planned("sibling".into())), &span),
+                block(Vec::new(), TerminatorKind::Return, &span),
+            ],
+            span.clone(),
+        );
+        body.locals = vec![crate::Local {
+            ty: PlanType::Int,
+            span: span.clone(),
+        }];
+        body.retained_result_source = 3;
+        let declared = body.declaration();
+        let uses = |function: &Function| {
+            crate::FunctionSlot::from(function.clone())
+                .native_uses()
+                .map(|used| match used {
+                    NativeBodyUse::RustItem(path) => path.to_owned(),
+                    NativeBodyUse::Call(callee) => format!("{:?}", callee.kind),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(uses(&declared), uses(&body));
+        assert_eq!(uses(&declared).len(), 2);
+        assert!(declared.locals == body.locals && declared.retained_result_source == 3);
+        assert!(declared.blocks.len() == 2 && declared.declaration() == declared);
     }
 }
