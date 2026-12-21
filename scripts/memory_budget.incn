@@ -35,7 +35,7 @@ from check_support import (
     write_stderr,
 )
 from candidate_residents import CandidateResidents
-from oven_tests import LOWERING_RESERVATION_BYTES
+from oven_test_program import LOWERING_RESERVATION_BYTES
 from release_programs import bundle_programs
 from release_residents import ReleaseResidents, compiler_worker_of
 

@@ -20,7 +20,7 @@ from check_support import (
     write,
     write_stderr,
 )
-from oven_tests import (
+from oven_test_program import (
     LOWERING_RESERVATION_BYTES,
     PROJECT_RESERVATION_BYTES as OVEN_PROJECT_RESERVATION_BYTES,
     Invocation,
@@ -382,7 +382,7 @@ pub def oven_test_arguments(
     """Run the stable inventory at `oven_jobs` with the release's timeout applied independently to each invocation."""
     return [
         "run",
-        checkout.joinpath("scripts/oven_tests.incn").0,
+        checkout.joinpath("scripts/oven_test_program.incn").0,
         "--",
         oven.0,
         run.0,

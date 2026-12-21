@@ -8,7 +8,7 @@ from pub::incan_platform.resident_processes import ENGINE_ROLE, engine_store, pr
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import git, io_result, json_result, make_directory, read, repository_from_working_directory, repository_root, write
+from check_support import git, io_result, json_result, make_directory, read, repository_from_working_directory, write
 from memory_budget import (
     MIB,
     Measurement,
@@ -48,7 +48,7 @@ def sampler_fixture(scratch: Path) -> Result[ReleaseResidents, str]:
 
 def check_primed_measurement(residents: ReleaseResidents, scratch: Path) -> Result[None, str]:
     """Use a real compile to prime the home, then build a cold executable through the measurement entry point."""
-    root = repository_root()?
+    root = repository_from_working_directory()?
     source = scratch.joinpath("prime.incn")
     write(source, "def main() -> None:\n    println(\"prime the memory sampler's compiler\")\n")?
     command = MeasurementCommand(name="hello", arguments=[
@@ -127,7 +127,7 @@ def test_candidate_observation_records_the_already_running_engine() -> Result[No
 
 def check_candidate_engine(residents: ReleaseResidents, scratch: Path) -> Result[None, str]:
     """Prime the Bakery, invoke the release observer, then check the recorded scopes by PID."""
-    root = repository_root()?
+    root = repository_from_working_directory()?
     observer = root.joinpath("scripts/memory_budget.incn")
     candidate = scratch.joinpath("candidate")
     make_directory(candidate.joinpath("src"))?

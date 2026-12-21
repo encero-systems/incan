@@ -1,0 +1,106 @@
+"""Capture live Git source changes once for the stable seed projection."""
+
+from rust::std::fs import Permissions, read_link, set_permissions, symlink_metadata
+from rust::std::io import ErrorKind
+from rust::std::os::unix::fs import PermissionsExt
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from bootstrap_io import io_result, make_directory
+from release_git import command_text
+
+
+enum EditContents:
+    """A changed checkout path as it will appear in the projected sources."""
+
+    Deleted
+    Link(str)
+    File(bytes, Permissions)
+
+
+model SourceEdit:
+    """The relative location and captured contents of a live override."""
+
+    relative: str
+    contents: EditContents
+
+
+pub model LiveSources:
+    """The live overrides of the pinned tree, owned until projection admission."""
+
+    edits: list[SourceEdit]
+    pub digest: str
+
+    @staticmethod
+    pub def capture(repo: Path, head: str, paths: list[str]) -> Result[LiveSources, str]:
+        """Capture each selected live path once so the witness and installation use the same bytes."""
+        scope = ["--"] + paths
+        changed = command_text("git", ["-C", repo.0, "diff", "--name-only", "--no-renames", "-z", head] + scope)?
+        added = command_text("git", ["-C", repo.0, "ls-files", "--others", "--exclude-standard", "-z"] + scope)?
+        names = sorted([name for name in set((changed + added).split("\u{0}")) if name != ""])
+        mut edits: list[SourceEdit] = []
+        mut witness = sha256.new()
+        for name in names:
+            if "\u{fffd}" in name:
+                return Err("the seed projection needs UTF-8 Git paths")
+            contents = capture_edit(repo.joinpath(name))?
+            witness.update(f"{len(name)}:{name}".encode())
+            match contents:
+                EditContents.Deleted => witness.update(b"D")
+                EditContents.Link(target) => witness.update(f"L{len(target)}:{target}".encode())
+                EditContents.File(data, permissions) =>
+                    witness.update(f"F{permissions.mode()}:{len(data)}:".encode())
+                    witness.update(data)
+            edits.append(SourceEdit(relative=name, contents=contents))
+        return Ok(LiveSources(edits=edits, digest=hexlify(witness.finalize_bytes())))
+
+    pub def place(self, staged: Path) -> Result[None, str]:
+        """Apply deletions before creations to allow a dirty tree to change a path's kind."""
+        for edit in self.edits:
+            destination = staged.joinpath(edit.relative)
+            if destination.is_symlink() or destination.is_file():
+                io_result(destination.unlink())?
+        for edit in self.edits:
+            place_edit(staged.joinpath(edit.relative), edit.contents)?
+        return Ok(None)
+
+
+def capture_edit(source: Path) -> Result[EditContents, str]:
+    """Capture a file and its permissions, a symlink target, or the absence of a formerly tracked path."""
+    match symlink_metadata(source.0):
+        Err(error) =>
+            if error.kind() in [ErrorKind.NotFound, ErrorKind.NotADirectory]:
+                return Ok(EditContents.Deleted)
+            return Err(f"cannot observe {source.0}: {error}")
+        Ok(info) =>
+            if info.is_symlink():
+                link = read_link(source.0).map_err((error) => f"cannot read {source.0}: {error}")?
+                target = str(link.to_string_lossy())
+                if "\u{fffd}" in target:
+                    return Err(f"the seed projection needs a UTF-8 link target at {source.0}")
+                return Ok(EditContents.Link(target))
+            if info.is_file():
+                return Ok(EditContents.File(io_result(source.read_bytes())?, info.permissions()))
+            if info.is_dir():
+                return Ok(EditContents.Deleted)
+            return Err(f"cannot project {source.0}: expected a regular file or a symbolic link")
+
+
+def place_edit(destination: Path, contents: Borrowed[EditContents]) -> Result[None, str]:
+    """Place a live edit from the retained bytes rather than reopening the checkout."""
+    match contents:
+        EditContents.Deleted => return Ok(None)
+        EditContents.Link(target) =>
+            prepare_destination(destination)?
+            return io_result(destination.symlink_to(Path(target)))
+        EditContents.File(data, permissions) =>
+            prepare_destination(destination)?
+            io_result(destination.write_bytes(data))?
+            return set_permissions(destination.0, permissions.clone()).map_err((error) => str(error))
+
+
+def prepare_destination(destination: Path) -> Result[None, str]:
+    """Replace a directory whose tracked children were deleted by a live file edit."""
+    if destination.is_dir():
+        io_result(destination.remove_tree())?
+    return make_directory(destination.parent())

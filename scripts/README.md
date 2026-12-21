@@ -39,6 +39,13 @@ The release stops the seed home's resident workers after its source-tool builds 
 DEV8_LANE=/path/to/workspace SELFBUILD_HOME=/path/to/home SELFBUILD_OVEN=/path/to/home/bin/incan SELFBUILD_STDLIB=/path/to/checkout/loaves/stdlib INCAN_RELINK_LOG=/path/to/relink.log incan run scripts/relink_driver.incn -- --release --standard
 ```
 
+Release production runs its entry through the same seed source selection. From the repository root, select the installed seed with `INCAN_HOME` and clear any checkout `INCAN_STDLIB` override. For bundles without Platform sources, set `SELFBUILD_SEED_SOURCE` to the full commit from the host's `build-toolchain.comic` pin. The source release checks that the projected commit agrees with its pin.
+
+```sh
+incan run scripts/relink_driver.incn --profile release -- --seed-scripts check scripts/release.incn
+incan run scripts/relink_driver.incn --profile release -- --seed-scripts check scripts/oven_tests.incn
+```
+
 Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--standard` out. `INCAN_RELINK_TRACE=1` prints phase durations; `INCAN_RELINK_LOG` selects the retained build log.
 
 A relink builds the home's next generation in a candidate home beside the installation, as a release builds its own from its seed, and commits it last. It leaves the home's Oven and compiler of one generation:
