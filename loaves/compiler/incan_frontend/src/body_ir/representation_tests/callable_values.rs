@@ -249,9 +249,9 @@ fn thread_bound_facts() -> BTreeMap<String, RustItemMetadata> {
     ])
 }
 
-/// A closure that owns a value which cannot cross threads is still called where it was built, so its environment
-/// promises no auto trait. A capture lent to an immediate callback needs no such mark, and neither does a closure
-/// whose captures can cross threads.
+/// A closure that owns a value which cannot cross threads, here because the local changes while the closure is live, is
+/// still called where it was built, so its environment promises no auto trait. A capture lent to an immediate callback
+/// or to a closure its body only calls needs no such mark, and neither does a closure whose captures can cross threads.
 #[test]
 fn a_closure_owning_a_thread_bound_value_promises_no_auto_trait() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
@@ -263,6 +263,15 @@ def read(shared: Shared, offset: int) -> int:
 def kept(shared: Shared) -> int:
     apply: Callable[(int) -> int] = (offset) => read(shared, offset)
     return apply(1) + apply(2)
+
+def replaced(mut shared: Shared, other: Shared) -> int:
+    apply: Callable[(int) -> int] = (offset) => read(shared, offset)
+    shared = other
+    return apply(1) + read(shared, 2)
+
+async def suspended(shared: Shared) -> int:
+    apply: Callable[(int) -> int] = (offset) => read(shared, offset)
+    return apply(1)
 
 def lent(shared: Shared, step: Result[int, str]) -> Result[int, str]:
     return step.map((offset) => read(shared, offset))
@@ -277,7 +286,13 @@ def plain(base: int) -> int:
         crate::body_ir::ContextModules::default(),
     );
     let promised = Some(incan_semantics_core::body_ir::NativeClosureStorage::default());
-    for (name, expected) in [("kept", promised), ("lent", None), ("plain", None)] {
+    for (name, expected) in [
+        ("replaced", promised.clone()),
+        ("suspended", promised),
+        ("kept", None),
+        ("lent", None),
+        ("plain", None),
+    ] {
         let body = module
             .bodies
             .iter()
@@ -295,7 +310,7 @@ def plain(base: int) -> int:
                 _ => None,
             })
             .ok_or(format!("missing closure in {name}"))?;
-        assert_eq!(storage, &expected, "{name}");
+        assert_eq!(storage, &expected, "{name}: {}", body.render_snapshot());
     }
     Ok(())
 }

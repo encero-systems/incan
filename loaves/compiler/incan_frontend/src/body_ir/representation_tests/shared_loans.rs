@@ -453,9 +453,9 @@ pub(super) fn assert_projected_shared_loans() -> Result<(), Box<dyn std::error::
 }
 
 /// Prove every immutable parameter with a shared executable form borrows at entry unless its body consumes it on any
-/// path, as a store, a return or a capture does. Unrelated aggregates, results, closures and matches do not weaken the
-/// ABI. A result and an optional union input have a shared executable form too: a match over the result, a payload it
-/// returns as a copy of a part, and a read of the narrowed option all borrow it.
+/// path, as a store, a return or the capture of a closure that leaves the body does. Unrelated aggregates, results,
+/// closures and matches do not weaken the ABI. A result and an optional union input have a shared executable form too:
+/// a match over the result, a payload it returns as a copy of a part, and a read of the narrowed option all borrow it.
 pub(super) fn assert_complete_shared_read_shapes() -> Result<(), Box<dyn std::error::Error>> {
     let source = "model Native:\n    value: int\ndef narrowed(value: str | None) -> str:\n    if value is not None:\n        return value.upper()\n    return \"missing\"\ndef discarded(item: Native) -> int:\n    _ = item\n    return 1\ndef formatted(item: Native) -> str:\n    return f\"{item:?}\"\ndef stored(item: Native) -> list[Native]:\n    return [item]\ndef compared(value: str) -> bool:\n    return value == \"chosen\"\ndef returned(value: str) -> str:\n    return value\ndef matched(item: Result[Native, str]) -> int:\n    match item:\n        Ok(_) => return 1\n        Err(_) => return 0\ndef match_take(item: Result[Native, str]) -> Native:\n    match item:\n        Ok(value) => return value\n        Err(_) => return Native(value=0)\ndef indexed(items: list[Native]) -> int:\n    return items[0].value\ndef index_take(items: list[Native]) -> Native:\n    return items[0]\ndef iterated(items: list[Native]) -> int:\n    mut total = 0\n    for item in items:\n        total += item.value\n    return total\ndef loop_take(items: list[Native]) -> Native:\n    for item in items:\n        return item\n    return Native(value=0)\ndef unrelated(item: Native) -> int:\n    values = [1, 2]\n    callback: Callable[(int) -> int] = (value) => value + 1\n    result: Result[int, str] = Ok(callback(values[0]))\n    match result:\n        Ok(_) => pass\n        Err(_) => pass\n    return item.value\ndef captured(item: Native) -> int:\n    callback: Callable[() -> int] = () => item.value\n    return callback()\n";
     let (_, _, mut module) = super::seed::checked_callable_seed(source)?;
@@ -475,7 +475,7 @@ pub(super) fn assert_complete_shared_read_shapes() -> Result<(), Box<dyn std::er
         ("index_take", incan_semantics_core::IncanInputAccess::InferredShared),
         ("discarded", incan_semantics_core::IncanInputAccess::InferredShared),
         ("loop_take", incan_semantics_core::IncanInputAccess::InferredShared),
-        ("captured", incan_semantics_core::IncanInputAccess::Inferred),
+        ("captured", incan_semantics_core::IncanInputAccess::InferredShared),
         ("matched", incan_semantics_core::IncanInputAccess::InferredShared),
         ("match_take", incan_semantics_core::IncanInputAccess::InferredShared),
         ("narrowed", incan_semantics_core::IncanInputAccess::InferredShared),
@@ -620,18 +620,13 @@ fn read_only_string_calls_borrow_the_callers_storage() -> Result<(), Box<dyn std
     };
     assert_eq!(
         indexed.locals[read.place.local_id().ok_or("missing indexed argument local")?.index()].ty,
-        super::IncanType::Primitive(super::IncanPrimitiveType::Str),
+        super::IncanType::Ref(Box::new(super::IncanType::Primitive(super::IncanPrimitiveType::Str))),
         "{indexed:#?}"
-    );
-    let set_contains = named_body(&module, "set_contains", "missing set-key control")?;
-    assert_eq!(
-        set_contains.params[1].input_access,
-        incan_semantics_core::IncanInputAccess::Inferred,
-        "{set_contains:#?}"
     );
     assert_parameter_access(
         &module,
         &[
+            "set_contains",
             "dictionary_key",
             "optional_dictionary_key",
             "registration_lookup",
@@ -657,6 +652,53 @@ fn read_only_string_calls_borrow_the_callers_storage() -> Result<(), Box<dyn std
         super::IncanType::Ref(Box::new(super::IncanType::Primitive(super::IncanPrimitiveType::Str))),
         "{keyed_call:#?}"
     );
+    Ok(())
+}
+
+/// A stored element is selected where its argument is written, ahead of every later argument, so an index out of range
+/// fails before any of them runs. The element is lent unless a later argument changes its list, which gets a copy taken
+/// at the same moment.
+#[test]
+fn an_indexed_argument_is_selected_before_the_later_arguments() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+def both(name: str, count: int) -> int:
+    return len(name) + count
+def counted(values: list[str]) -> int:
+    return len(values)
+def grown(mut values: list[str]) -> int:
+    values.append("c")
+    return len(values)
+def lent(values: list[str]) -> int:
+    return both(values[5], counted(values))
+def copied(mut values: list[str]) -> int:
+    return both(values[5], grown(values))
+"#;
+    let (_, _, mut module) = checked_seed(source)?;
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    let text = super::IncanType::Primitive(super::IncanPrimitiveType::Str);
+    for (name, expected) in [
+        ("lent", super::IncanType::Ref(Box::new(text.clone()))),
+        ("copied", text),
+    ] {
+        let body = named_body(&module, name, "missing indexed argument")?;
+        let Some(bir::ArgumentElement::One(bir::Operand::Place(read))) = first_argument_to(body, "both") else {
+            return Err("missing indexed text argument".into());
+        };
+        let argument = read.place.local_id().ok_or("missing indexed argument local")?;
+        assert_eq!(body.locals[argument.index()].ty, expected, "{body:#?}");
+        let selected = body.block.stmts.iter().position(|statement| {
+            matches!(&statement.kind, bir::StatementKind::Assign { place, .. } if place.local_id() == Some(argument))
+        });
+        let later = body
+            .block
+            .stmts
+            .iter()
+            .position(|statement| matches!(statement.kind, bir::StatementKind::Call { .. }));
+        assert!(selected.is_some() && selected < later, "{body:#?}");
+    }
     Ok(())
 }
 

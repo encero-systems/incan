@@ -1,0 +1,548 @@
+//! A program copies no value it only reads (RFC 164), counted in the native plan of each frame.
+//!
+//! A frame can own a value that it was lent only through a call: rustc refuses to move a value out of a loan. The calls
+//! that answer with an owned value are therefore every copy a frame can make, whichever function makes it, next to the
+//! values the body itself asks for, such as an interpolated text. The rendering of one value for such a text, or for a
+//! missing key's message, is no copy of the value.
+
+use incan_mir_plan_native::{CalleeKind, Plan, PlanType, TerminatorKind, tuple_element_type};
+use incan_semantics_core::IncanInputAccess;
+
+use super::program_tests::verify_checked_program;
+
+/// Each way to look a loop item up, in a closed frame and in a frame instantiated for a text and a tuple.
+const LOOKUPS: &str = r#"
+@derive(Eq, Hash)
+model Key:
+    pub name: str
+
+def closed(keys: list[str], table: dict[str, int], held: set[str], listed: list[str]) -> int:
+    mut found = 0
+    for key in keys:
+        if key in table and key in held and key in listed:
+            found += listed.count(key) + table.get(key).unwrap_or(0) + table[key]
+    return found
+
+def generic[K with (Eq, Hash, Clone)](keys: list[K], table: dict[K, int], held: set[K], listed: list[K]) -> int:
+    mut found = 0
+    for key in keys:
+        if key in table and key in held and key in listed:
+            found += listed.count(key) + table.get(key).unwrap_or(0) + table[key]
+    return found
+
+def fields(keys: list[Key], table: dict[str, int], models: dict[Key, Key]) -> int:
+    mut found = 0
+    for key in keys:
+        if key.name in table and key in models:
+            found += table[key.name] + len(models[key].name)
+    return found
+
+def kept(keys: list[str]) -> list[str]:
+    mut found: list[str] = []
+    for key in keys:
+        found.append(key)
+    return found
+
+def main() -> int:
+    assert closed(["a"], {"a": 1}, {"a"}, ["a"]) == 3
+    assert generic(["a"], {"a": 1}, {"a"}, ["a"]) == 3
+    assert generic([(1, "a")], {(1, "a"): 1}, {(1, "a")}, [(1, "a")]) == 3
+    assert fields([Key(name="a")], {"a": 1}, {Key(name="a"): Key(name="b")}) == 2
+    assert len(kept(["a"])) == 1
+    return 0
+"#;
+
+/// Each loop over a set or a dictionary, with a control that keeps an item.
+const HASHED_LOOPS: &str = r#"
+model Held:
+    pub name: str
+
+def seen[K](value: K) -> int:
+    return 1
+
+def closed(table: dict[str, Held], names: set[str]) -> int:
+    mut found = 0
+    for name in names:
+        found += len(name)
+    for key in table:
+        found += len(key) + len(table[key].name)
+    for key in table.keys():
+        found += len(key)
+    for value in table.values():
+        found += len(value.name)
+    return found
+
+def generic[K with (Eq, Hash), V](table: dict[K, V], items: set[K]) -> int:
+    mut found = 0
+    for item in items:
+        found += seen(item)
+    for key in table:
+        found += seen(key)
+    for value in table.values():
+        found += seen(value)
+    return found
+
+def kept(names: set[str]) -> list[str]:
+    mut found: list[str] = []
+    for name in names:
+        found.append(name)
+    return found
+
+def main() -> int:
+    assert closed({"a": Held(name="bb")}, {"ccc"}) == 9
+    assert generic({"a": Held(name="b")}, {"a", "b"}) == 4
+    assert generic({(1, "a"): ["b"]}, {(1, "a")}) == 3
+    assert kept({"a"}) == ["a"]
+    return 0
+"#;
+
+/// Option and Result methods on an item, a payload, an input and a field, with a control that keeps the answer.
+const CARRIER_METHODS: &str = r#"
+model Held:
+    pub name: str
+
+model Holder:
+    pub slot: Option[Held]
+
+def seen[T](value: T) -> int:
+    return 1
+
+def reads(held: Held) -> int:
+    return len(held.name)
+
+def items(slots: list[Option[str]], other: str) -> int:
+    mut found = 0
+    for slot in slots:
+        if slot.is_some():
+            found += len(slot.unwrap())
+        found += len(slot.unwrap_or(other))
+    return found
+
+def mapped(outcomes: list[Result[int, Held]]) -> int:
+    mut found = 0
+    for outcome in outcomes:
+        if outcome.map_err((held) => reads(held)).is_err():
+            found += 1
+    return found
+
+def generic[T](slots: list[Option[T]], other: T) -> int:
+    mut found = 0
+    for slot in slots:
+        found += seen(slot.unwrap_or(other))
+    return found
+
+def answers(slots: list[Option[list[str]]], other: list[str]) -> int:
+    mut found = 0
+    for slot in slots:
+        for name in slot.unwrap_or(other):
+            found += len(name)
+        found += len(slot.unwrap_or(other)) + len(slot.unwrap_or(other)[0])
+    return found
+
+def deferred(slot: Option[str], other: str) -> int:
+    run = () => len(slot.unwrap_or(other))
+    return run() + run()
+
+def places(whole: Option[Held], nested: Option[Option[str]], holder: Holder, other: str) -> int:
+    match nested:
+        Some(inner) => return reads(whole.unwrap()) + reads(holder.slot.unwrap()) + len(inner.unwrap_or(other))
+        None => return 0
+
+def kept(slots: list[Option[str]], other: str) -> list[str]:
+    mut found: list[str] = []
+    for slot in slots:
+        found.append(slot.unwrap_or(other))
+    return found
+
+def main() -> int:
+    assert items([Some("a"), None], "bb") == 4
+    assert mapped([Err(Held(name="a")), Ok(1)]) == 1
+    assert generic([Some("a"), None], "b") == 2
+    assert generic([Some(["a"]), None], ["b"]) == 2
+    assert answers([Some(["a"]), None], ["bb", "c"]) == 1 + 1 + 1 + 3 + 2 + 2
+    assert deferred(None, "bb") == 4
+    held = Some(Held(name="a"))
+    assert places(held, Some(None), Holder(slot=held), "bb") == 4
+    assert kept([Some("a"), None], "b") == ["a", "b"]
+    return 0
+"#;
+
+/// Values that are no text, formatted from an item and a payload.
+const FORMATS: &str = r#"
+model Held:
+    pub name: str
+
+    def __str__(self) -> str:
+        return "held"
+
+def lists(values: list[list[str]]) -> int:
+    mut found = 0
+    for value in values:
+        found += len(f"{value}")
+    return found
+
+def tuples(values: list[tuple[int, str]]) -> int:
+    mut found = 0
+    for value in values:
+        found += len(f"{value}")
+    return found
+
+def options(values: list[Option[str]]) -> int:
+    mut found = 0
+    for value in values:
+        found += len(f"{value:?}")
+    return found
+
+def models(values: list[Held]) -> int:
+    mut found = 0
+    for value in values:
+        found += len(f"{value}")
+    return found
+
+def payload(slot: Option[Held]) -> int:
+    match slot:
+        Some(held) => return len(f"{held}")
+        None => return 0
+
+def main() -> int:
+    assert lists([["a"]]) == 5
+    assert tuples([(1, "a")]) == 8
+    assert options([Some("a")]) == 9
+    assert models([Held(name="a")]) == 4
+    assert payload(Some(Held(name="a"))) == 4
+    return 0
+"#;
+
+/// Closures that end with their frame and only read an item, a payload, an input or the frame's own value. That value
+/// is the one owned answer here: the frame asks for it.
+const CAPTURES: &str = r#"
+model Held:
+    pub name: str
+
+def seen[K](value: K) -> int:
+    return 1
+
+def reads(held: Held) -> int:
+    return len(held.name)
+
+def applied(run: Callable[(int) -> int]) -> int:
+    return run(1)
+
+def items(values: list[Held], names: list[str]) -> int:
+    mut found = 0
+    for value in values:
+        run = () => reads(value)
+        found += run() + applied((step) => reads(value) + step)
+    for name in names:
+        size = () => len(name)
+        found += size()
+    return found
+
+def generic[T](values: list[T]) -> int:
+    mut found = 0
+    for value in values:
+        run = () => seen(value)
+        found += run()
+    return found
+
+def inputs(names: list[str], table: dict[str, Held], held: set[str], name: str, data: bytes) -> int:
+    run = () => len(names) + len(names[0]) + len(table[name].name) + len(held) + len(name) + len(data)
+    return run() + applied((step) => len(names) + len(table) + len(name) + step)
+
+def built() -> list[str]:
+    return ["a"]
+
+def owned() -> int:
+    kept = built()
+    run = () => len(kept)
+    first = len(kept)
+    return first * 10 + run()
+
+def places(value: Held, slot: Option[Held]) -> int:
+    run = () => reads(value)
+    match slot:
+        Some(held) =>
+            inner = () => reads(held)
+            return run() + inner() + run()
+        None => return 0
+
+def main() -> int:
+    assert items([Held(name="a")], ["bb"]) == 5
+    assert generic([Held(name="a")]) == 1
+    assert generic(["a"]) == 1
+    assert inputs(["a"], {"b": Held(name="cc")}, {"d"}, "b", b"ee") == 8 + 4
+    assert owned() == 11
+    assert places(Held(name="a"), Some(Held(name="bb"))) == 4
+    return 0
+"#;
+
+/// A text item, payload, input or field handed to a reader by a frame without type parameters.
+const TEXT_READERS: &str = r#"
+model Held:
+    pub name: str
+
+    def matches(self, other: str) -> bool:
+        return self.name == other
+
+def seen[K](value: K) -> int:
+    return 1
+
+def size(value: str) -> int:
+    return len(value)
+
+def items(values: list[str], held: Held) -> int:
+    mut found = 0
+    for value in values:
+        found += size(value) + seen(value) + size(value)
+        if held.matches(value):
+            found += 1
+    return found
+
+def places(slot: Option[str], whole: str, held: Held) -> int:
+    match slot:
+        Some(value) => return size(value) + seen(value) + size(whole) + size(held.name)
+        None => return 0
+
+def main() -> int:
+    assert items(["a"], Held(name="a")) == 4
+    assert places(Some("a"), "bb", Held(name="ccc")) == 7
+    return 0
+"#;
+
+/// Whole inputs typed as a generic enum or model over the frame's type parameter, with a control that keeps one.
+const GENERIC_NOMINALS: &str = r#"
+enum Slot[T]:
+    Empty
+    Full(T)
+
+model Bin[T]:
+    pub items: T
+    pub rank: int
+
+def seen[K](value: K) -> int:
+    return 1
+
+def slotted[T](slot: Slot[T]) -> int:
+    match slot:
+        Slot.Full(stored) => return seen(stored)
+        Slot.Empty => return 0
+
+def binned[T](bin: Bin[T]) -> int:
+    return bin.rank + seen(bin.items)
+
+def forwarded[T](bin: Bin[T]) -> int:
+    return binned(bin) + binned(bin)
+
+def kept[T with Clone](bin: Bin[T]) -> list[Bin[T]]:
+    return [bin]
+
+def main() -> int:
+    slot = Slot.Full("a")
+    assert slotted(slot) + slotted(slot) == 2
+    bin = Bin(items="a", rank=1)
+    assert forwarded(bin) + binned(bin) == 6
+    many = Bin(items=[1], rank=1)
+    assert forwarded(many) + binned(many) == 6
+    assert len(kept(bin)) + bin.rank == 2
+    return 0
+"#;
+
+/// The type parameter as the argument of a standard library generic model.
+const STANDARD_MODELS: &str = r#"
+from std.collections import Deque, SortedDict
+
+def waiting[T with (Clone, Eq)](queue: Deque[T]) -> int:
+    return len(queue)
+
+def waits[T with (Clone, Eq)](queue: Deque[T]) -> int:
+    return waiting(queue) + waiting(queue)
+
+def closed(queue: Deque[str]) -> int:
+    return len(queue)
+
+def entries[K with (Clone, Ord), V with Clone](sorted: SortedDict[K, V]) -> int:
+    return len(sorted)
+
+def main() -> int:
+    mut queue = Deque[str]()
+    queue.push_back("a")
+    mut sorted = SortedDict[str, int]()
+    sorted.set("a", 1)
+    return waits(queue) + closed(queue) + entries(sorted) + len(queue) + len(sorted)
+"#;
+
+/// A membership test, a count, a lookup and an entry read borrow the item or the field they look for.
+#[test]
+fn a_lookup_borrows_the_value_it_looks_for() -> Result<(), Box<dyn std::error::Error>> {
+    assert_owned_answers(
+        LOOKUPS,
+        &[("closed", 1, 0), ("generic", 2, 0), ("fields", 1, 0), ("kept", 1, 2)],
+    )
+}
+
+/// A loop walks a set, a dictionary, its keys and its values in place.
+#[test]
+fn a_hashed_loop_lends_its_items() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(HASHED_LOOPS, "lent-hashed-loops")?;
+    assert_owned_answers(HASHED_LOOPS, &[("closed", 1, 0), ("generic", 2, 0), ("kept", 1, 2)])
+}
+
+/// An Option or Result method reads its receiver in place and lends the payload or the default it answers with.
+#[test]
+fn a_carrier_method_lends_what_it_answers_with() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(CARRIER_METHODS, "lent-carrier-methods")?;
+    assert_owned_answers(
+        CARRIER_METHODS,
+        &[
+            ("items", 1, 0),
+            ("mapped", 1, 0),
+            ("generic", 2, 0),
+            ("answers", 1, 0),
+            ("deferred", 1, 0),
+            ("places", 1, 0),
+            ("kept", 1, 3),
+        ],
+    )
+}
+
+/// An interpolation formats its value in place, so its text is the only new value, next to the one a model's authored
+/// `__str__` answers with.
+#[test]
+fn an_interpolation_formats_its_value_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(FORMATS, "lent-formats")?;
+    assert_owned_answers(
+        FORMATS,
+        &[
+            ("lists", 1, 1),
+            ("tuples", 1, 1),
+            ("options", 1, 1),
+            ("models", 1, 2),
+            ("payload", 1, 2),
+        ],
+    )
+}
+
+/// A closure that ends with its frame borrows what it reads.
+#[test]
+fn a_closure_that_ends_with_its_frame_copies_no_capture() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(CAPTURES, "lent-captures")?;
+    assert_owned_answers(
+        CAPTURES,
+        &[
+            ("items", 1, 0),
+            ("generic", 2, 0),
+            ("inputs", 1, 0),
+            ("owned", 1, 1),
+            ("places", 1, 0),
+        ],
+    )
+}
+
+/// A text stays in place in every reader that a frame without type parameters hands it to.
+#[test]
+fn a_closed_frame_lends_its_text_to_readers() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(TEXT_READERS, "lent-text-readers")?;
+    assert_owned_answers(TEXT_READERS, &[("items", 1, 0), ("places", 1, 0)])
+}
+
+/// A generic enum or model over the frame's type parameter is lent whole.
+#[test]
+fn a_generic_nominal_input_is_lent_whole() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(GENERIC_NOMINALS, "lent-generic-nominals")?;
+    assert_owned_answers(
+        GENERIC_NOMINALS,
+        &[("slotted", 1, 0), ("binned", 2, 0), ("forwarded", 2, 0), ("kept", 1, 1)],
+    )
+}
+
+/// A standard library generic model over the frame's type parameter is lent like any other, and its callers keep it.
+#[test]
+fn a_standard_generic_model_input_is_lent() -> Result<(), Box<dyn std::error::Error>> {
+    let module = super::check_fixture(STANDARD_MODELS)?;
+    let mut inputs = 0;
+    for body in &module.bodies {
+        for parameter in &body.params {
+            inputs += 1;
+            assert_eq!(
+                parameter.input_access,
+                IncanInputAccess::InferredShared,
+                "{}",
+                parameter.name
+            );
+        }
+        let snapshot = body.render_snapshot();
+        assert!(!snapshot.contains("clone("), "{snapshot}");
+    }
+    assert_eq!(inputs, 4);
+    Ok(())
+}
+
+/// Whether a value of this type owns storage that a copy has to allocate or count.
+fn owns_storage(plan: &Plan, ty: &PlanType) -> bool {
+    let declared = |index: &i64| usize::try_from(*index).ok();
+    match ty {
+        PlanType::String | PlanType::List(..) | PlanType::Set(_) | PlanType::Dict(..) | PlanType::Boxed(_) => true,
+        PlanType::Tuple(elements) => elements
+            .iter()
+            .any(|element| owns_storage(plan, &tuple_element_type(element))),
+        PlanType::Model(index, _) => declared(index)
+            .and_then(|index| plan.models.get(index))
+            .is_some_and(|model| model.fields.iter().any(|field| owns_storage(plan, &field.ty))),
+        PlanType::Enum(index, _) => declared(index)
+            .and_then(|index| plan.enums.get(index))
+            .is_some_and(|carrier| {
+                let mut fields = carrier.variants.iter().flat_map(|variant| &variant.fields);
+                fields.any(|field| owns_storage(plan, field))
+            }),
+        _ => false,
+    }
+}
+
+/// Require that each named frame of `source`, with its closures, makes exactly the given number of calls that answer
+/// with an owned value, in every instance. A `kept` control answers with the list it starts and with each value it
+/// keeps.
+fn assert_owned_answers(source: &str, expected: &[(&str, usize, usize)]) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let plan = super::eager_fixture_plan(directory.path(), source, "program", &[])?;
+    let lines = source.lines().collect::<Vec<_>>();
+    for &(name, instances, count) in expected {
+        let heading = format!("def {name}");
+        let first = lines
+            .iter()
+            .position(|line| {
+                line.strip_prefix(heading.as_str())
+                    .is_some_and(|rest| rest.starts_with(['(', '[']))
+            })
+            .ok_or("missing frame")?;
+        let last = lines
+            .iter()
+            .skip(first + 1)
+            .position(|line| !line.is_empty() && !line.starts_with(' '))
+            .map_or(lines.len(), |length| first + 1 + length);
+        let body = i64::try_from(first + 1)?..=i64::try_from(last)?;
+        let frames = plan
+            .functions
+            .iter()
+            .filter(|function| body.contains(&function.span.line))
+            .collect::<Vec<_>>();
+        let roots = frames.iter().filter(|function| function.span.line == *body.start());
+        assert_eq!(roots.count(), instances, "instances of {name}");
+        let mut answers = Vec::new();
+        for function in &frames {
+            for block in &function.blocks {
+                let TerminatorKind::Call(callee, _, destination, ..) = &block.terminator.kind else {
+                    continue;
+                };
+                let answer = function
+                    .locals
+                    .get(usize::try_from(destination.local)?)
+                    .ok_or("invalid call destination")?;
+                if owns_storage(&plan, &answer.ty) && !matches!(callee.kind, CalleeKind::FormatValue(..)) {
+                    answers.push(format!("line {}: {:?}", block.terminator.span.line, callee.kind));
+                }
+            }
+        }
+        assert_eq!(answers.len(), count * instances, "{name} copies: {answers:#?}");
+    }
+    Ok(())
+}

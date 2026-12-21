@@ -25,6 +25,7 @@ use crate::frozen_key_probes::{
 use crate::frozen_plan::{frozen_collection_literal, frozen_read_type};
 use crate::generators::{generator_collect, generator_next, generator_shape};
 use crate::hashed_collections::{CollectionPoll, iterable_call};
+use crate::hashed_walks::{start_walk, walk_next};
 use crate::layout_types::{collection_leaf, shared_receiver_type};
 use crate::list_methods::frozen_length;
 use crate::list_methods::{argument_value, call_destination, materialized_receiver, shared_receiver_place};
@@ -355,13 +356,21 @@ fn initialize_cursor(builder: &mut Builder, iterator: &Place, span: &SourceSpan)
     builder.iterators.push((iterator.local, cursor.local));
 }
 
-/// Retain cursor storage for Body IR's borrowed builtin iterable materialization, shared or exclusive.
-fn initialize_list_iterator(builder: &mut Builder, iterator: &Place, source: &SourceOperand, span: &SourceSpan) {
+/// Retain cursor storage for Body IR's borrowed builtin iterable materialization, shared or exclusive: the native
+/// iterator of a hashed collection the loop leaves unchanged, or a position.
+fn initialize_list_iterator(
+    builder: &mut Builder,
+    iterator: &Place,
+    source: &SourceOperand,
+    span: &SourceSpan,
+) -> Result<(), String> {
     if let SourceOperand::Place(read) = source
         && (read.fact == OwnershipFact::Borrow || read.fact == OwnershipFact::MutBorrow)
+        && !start_walk(builder, iterator, span)?
     {
         initialize_cursor(builder, iterator, span);
     }
+    Ok(())
 }
 
 /// Poll a retained builtin collection cursor, branching to the loop exit on exhaustion.
@@ -422,6 +431,10 @@ pub fn list_next(
     let Some(cursor) = cursor else {
         return Err("unsupported Body IR list iterator without retained materialization".into());
     };
+    if matches!(builder.locals[table_position(cursor)].ty, PlanType::HashedIterator(_)) {
+        let target = list_root_place(builder, destination, span)?;
+        return walk_next(builder, &receiver, cursor, target, span);
+    }
     let position = read_place(plan_place(cursor, span), false, span);
     poll_cursor(builder, &receiver, &ty, &position, span)?;
     let target = list_root_place(builder, destination, span)?;
@@ -791,8 +804,7 @@ pub fn iterator_assignment(
         }
         builder.locals[table_position(destination.local)].ty = value_type(builder, &view)?;
         builder.emit(plan_assign(destination.clone(), RvalueKind::Use(view), span));
-        initialize_list_iterator(builder, &destination, value, span);
-        return Ok(());
+        return initialize_list_iterator(builder, &destination, value, span);
     }
     if matches!(
         place_type(&builder.locals, &root),
@@ -817,8 +829,7 @@ pub fn iterator_assignment(
         builder.locals[table_position(destination.local)].ty = value_type(builder, &reference)?;
     }
     builder.emit(plan_assign(destination.clone(), RvalueKind::Use(reference), span));
-    initialize_list_iterator(builder, &destination, value, span);
-    Ok(())
+    initialize_list_iterator(builder, &destination, value, span)
 }
 
 /// Select the iterable storage. Changing items requires the container's checked reborrow. Ordinary reads of a list

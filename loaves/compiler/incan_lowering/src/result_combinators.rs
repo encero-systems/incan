@@ -7,8 +7,8 @@
 
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_mir_plan_native::{
-    CalleeKind, Carrier, EnumDeclaration, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
-    TerminatorKind, assign as plan_assign,
+    CalleeKind, Carrier, EnumDeclaration, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, TerminatorKind,
+    assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, BodyIrModule, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
@@ -20,16 +20,18 @@ use crate::carrier_operands::boundary_plan_operand;
 use crate::checked_values::scalar_place;
 use crate::classes::{frame_type, function_name, parameter_local_index};
 use crate::closures::callable_signature;
-use crate::collections::{collection_owned, collection_reference, is_collection};
+use crate::explicit_arguments::reference_contract;
 use crate::frame::{
-    Builder, drop_owned, forget_owned, place_type, read_place, temporary, track_rvalue_moves, value_type,
+    Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, track_rvalue_moves,
+    value_type,
 };
-use crate::layout_types::native_source_type;
-use crate::list_values::list_borrow;
+use crate::layout_types::{native_source_type, shared_receiver_type};
 use crate::options::{
-    assign_carrier, carrier_layout, carrier_payload_value, replace_owned_destination, variant_condition,
+    assign_carrier, carrier_layout, carrier_payload_place, carrier_payload_value, replace_owned_destination,
+    variant_condition,
 };
 use crate::plan_indices::table_position;
+use crate::static_observations::borrow_observed_place;
 use crate::trait_links::contains;
 
 /// What a combinator does with the selected payload's callback result.
@@ -66,7 +68,9 @@ pub fn result_combinator(method: ResultMethodId) -> Option<Combinator> {
     Some(Combinator { slot, effect })
 }
 
-/// Take the receiver as an owned carrier, then branch on its active variant and call the callback on one side.
+/// Take the receiver, then branch on its active variant and call the callback on one side. A lent receiver keeps both
+/// payloads where they are, so the callback reads its side in place when it only reads, and the result copies the
+/// other.
 pub fn lower_result_combinator(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -78,7 +82,12 @@ pub fn lower_result_combinator(
     if arguments.len() != 2 {
         return Err("invalid Body IR Result combinator arity".into());
     }
-    let source = owned_receiver(builder, &arguments[0], span)?;
+    let lent = lent_receiver(builder, &arguments[0], span)?;
+    let owned = lent.is_none();
+    let source = match lent {
+        Some(place) => place,
+        None => owned_receiver(builder, &arguments[0], span)?,
+    };
     let (_, input) = carrier_layout(builder, &place_type(&builder.locals, &source))?;
     if input.carrier != Carrier::Result {
         return Err("unsupported Body IR Result combinator on another carrier".into());
@@ -95,6 +104,7 @@ pub fn lower_result_combinator(
     let selection = Selection {
         input: &input,
         source,
+        owned,
         callback,
         output,
     };
@@ -109,12 +119,35 @@ pub fn lower_result_combinator(
     Ok(())
 }
 
-/// The receiver's carrier layout, its owned temporary, the callback and the result's destination.
+/// The receiver's carrier layout and storage, the callback and the result's destination.
 struct Selection<'a> {
     input: &'a EnumDeclaration,
     source: Place,
+    /// `source` is this call's own temporary, whose payloads it moves out. Otherwise the receiver is lent.
+    owned: bool,
     callback: Place,
     output: Place,
+}
+
+/// The carrier behind a receiver that is a shared reference, such as a lent loop item. Any other receiver is owned.
+fn lent_receiver(
+    builder: &mut Builder,
+    argument: &ArgumentElement,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    let Some(SourceOperand::Place(read)) = argument.as_one() else {
+        return Ok(None);
+    };
+    let Some(local) = read.place.local_id().filter(|_| read.place.projection.is_empty()) else {
+        return Ok(None);
+    };
+    let storage = plan_place(builder.plan_local(local), span);
+    let ty = place_type(&builder.locals, &storage);
+    if !matches!(ty, PlanType::EnumRef(..)) {
+        return Ok(None);
+    }
+    let (referent, _) = reference_contract(&ty)?;
+    dereferenced_place(&storage, referent, span).map(Some)
 }
 
 /// Hold the receiver in a fresh owned temporary.
@@ -169,10 +202,10 @@ fn callback_place(
     }
 }
 
-/// Call the callback with a copy of the selected payload, then return the receiver unchanged.
+/// Call the callback with the selected payload, then return the receiver unchanged.
 ///
-/// Legacy hands the callback a borrow of the payload. A callback cannot change or keep its parameter, so a copy, or a
-/// clone of an owned payload, is observed identically.
+/// Legacy hands the callback a borrow of the payload. A callback cannot change or keep its parameter, so one that takes
+/// its parameter by value observes a copy identically.
 fn observe(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -183,6 +216,7 @@ fn observe(
     let Selection {
         input,
         source,
+        owned,
         callback,
         output,
     } = selection;
@@ -193,12 +227,10 @@ fn observe(
     let condition = variant_condition(builder, &source, slot, span);
     builder.finish(TerminatorKind::SwitchBool(condition, join, selected), span);
     builder.select(selected);
-    let payload = Place {
-        local: source.local,
-        projection: Projection::VariantField(slot, 0, payload_type.clone()),
-        span: span.clone(),
+    let argument = Payload {
+        place: carrier_payload_place(&source, slot, payload_type.clone(), span)?,
+        moves: false,
     };
-    let argument = carrier_payload_value(builder, payload, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
     let call = Callback {
         callback,
@@ -211,12 +243,19 @@ fn observe(
     builder.finish(TerminatorKind::Goto(join), span);
     builder.select(join);
     builder.owned = owners;
-    forget_owned(builder, source.local);
-    replace_owned_destination(builder, output, RvalueKind::Use(read_place(source, true, span)), span);
+    let kept = if owned {
+        forget_owned(builder, source.local);
+        read_place(source, true, span)
+    } else {
+        carrier_payload_value(builder, source, span)?
+    };
+    track_rvalue_moves(builder, &RvalueKind::Use(kept.clone()));
+    replace_owned_destination(builder, output, RvalueKind::Use(kept), span);
     Ok(())
 }
 
-/// Move the active payload out of the receiver: the selected side goes to the callback, the other side is rewrapped.
+/// Hand on the active payload of the receiver: the selected side goes to the callback, the other side is rewrapped.
+/// Both move out of an owned receiver, and a lent one keeps them.
 ///
 /// `Wrap` rewraps the callback's result in the selected variant; `Chain` returns the callback's Result as it is. The
 /// untouched payload crosses its checked source boundary, so native borrowed text becomes owned text when required.
@@ -230,6 +269,7 @@ fn transform(
     let Selection {
         input,
         source,
+        owned,
         callback,
         output,
     } = selection;
@@ -250,19 +290,22 @@ fn transform(
     let join = builder.new_block(span);
     let condition = variant_condition(builder, &source, slot, span);
     builder.finish(TerminatorKind::SwitchBool(condition, other, selected), span);
-    // The carrier has one active payload. Both edges move it, so neither drops the emptied carrier.
-    forget_owned(builder, source.local);
+    if owned {
+        // The carrier has one active payload. Both edges move it, so neither drops the emptied carrier.
+        forget_owned(builder, source.local);
+    }
     let owners = builder.owned.clone();
     builder.select(other);
     let kept_slot = 1 - slot;
     let kept_type = input.variants[table_position(kept_slot)].fields[0].clone();
-    let kept = Place {
-        local: source.local,
-        projection: Projection::VariantField(kept_slot, 0, kept_type),
-        span: span.clone(),
+    let kept = carrier_payload_place(&source, kept_slot, kept_type, span)?;
+    let kept = if owned {
+        read_place(kept, true, span)
+    } else {
+        carrier_payload_value(builder, kept, span)?
     };
     let kept_target = result.variants[table_position(kept_slot)].fields[0].clone();
-    let converted = boundary_plan_operand(builder, read_place(kept, true, span), &kept_target, span)?;
+    let converted = boundary_plan_operand(builder, kept, &kept_target, span)?;
     if value_type(builder, &converted)? != kept_target {
         return Err("unsupported Body IR Result combinator changing the untouched side".into());
     }
@@ -271,12 +314,10 @@ fn transform(
     builder.finish(TerminatorKind::Goto(join), span);
     builder.select(selected);
     builder.owned = owners;
-    let payload = Place {
-        local: source.local,
-        projection: Projection::VariantField(slot, 0, payload_type.clone()),
-        span: span.clone(),
+    let argument = Payload {
+        place: carrier_payload_place(&source, slot, payload_type.clone(), span)?,
+        moves: owned,
     };
-    let argument = read_place(payload, true, span);
     if combinator.effect == Effect::Wrap {
         let value = temporary(builder, callback_result.clone(), span);
         let call = Callback {
@@ -304,10 +345,16 @@ fn transform(
     Ok(())
 }
 
+/// The payload a callback is called with, and whether the call takes it out of the receiver.
+struct Payload {
+    place: Place,
+    moves: bool,
+}
+
 /// One callback call: the held callback, its argument with the payload's type, and where its result goes.
 struct Callback {
     callback: Place,
-    argument: Operand,
+    argument: Payload,
     payload: PlanType,
     output: Place,
     result: PlanType,
@@ -345,40 +392,39 @@ fn call_callback(
     Ok(())
 }
 
-/// Borrow an owned builtin collection for a view parameter, keeping consumed payload storage alive until return.
+/// Hand the payload to a parameter that takes it by value, or lend it to one that only reads it, keeping a payload that
+/// left its receiver alive until the callback returns.
 fn callback_argument(
     builder: &mut Builder,
-    argument: Operand,
+    argument: Payload,
     payload: &PlanType,
     parameter: &PlanType,
     span: &SourceSpan,
 ) -> Result<(Operand, Option<i64>), String> {
+    let Payload { place, moves } = argument;
     if parameter == payload {
-        return Ok((argument, None));
+        let value = if moves {
+            read_place(place, true, span)
+        } else {
+            carrier_payload_value(builder, place, span)?
+        };
+        return Ok((value, None));
     }
-    if !shared_callback_parameter(payload, parameter) {
+    if !shared_receiver_type(payload.clone()).is_ok_and(|reference| reference == *parameter) {
         return Err("unsupported Body IR Result combinator callback signature".into());
     }
-    match &argument.kind {
-        OperandKind::Copy(source) => Ok((list_borrow(builder, source.clone(), false, span)?, None)),
-        OperandKind::Move(_) => {
-            let held = temporary(builder, payload.clone(), span);
-            replace_owned_destination(builder, held.clone(), RvalueKind::Use(argument), span);
-            let local = held.local;
-            Ok((list_borrow(builder, held, false, span)?, Some(local)))
-        }
-        _ => Err("unsupported Body IR borrowed Result callback payload without storage".into()),
+    if !moves {
+        return Ok((borrow_observed_place(builder, place, span)?, None));
     }
-}
-
-/// Require an exact implicit shared list, set or dictionary view, never a new element layout or exclusive loan.
-fn shared_callback_parameter(payload: &PlanType, parameter: &PlanType) -> bool {
-    if let PlanType::List(leaf, depth) = payload {
-        return *parameter == PlanType::ListRef(leaf.clone(), *depth);
-    }
-    is_collection(payload)
-        && collection_owned(payload) == *payload
-        && *parameter == collection_reference(payload, false)
+    let held = temporary(builder, payload.clone(), span);
+    let local = held.local;
+    replace_owned_destination(
+        builder,
+        held.clone(),
+        RvalueKind::Use(read_place(place, true, span)),
+        span,
+    );
+    Ok((borrow_observed_place(builder, held, span)?, Some(local)))
 }
 
 /// Release the consumed payload after the callback returns; its call's unwind cleanup retains the same owner.

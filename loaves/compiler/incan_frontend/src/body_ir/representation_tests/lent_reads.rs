@@ -1,0 +1,784 @@
+//! Reads that lend: a body that only reads an input, a loop item, a match payload or a captured value copies none of
+//! it (RFC 164), and a closure that ends with its frame borrows what it captures (RFC 154).
+
+use super::{bir, shared_reads};
+use incan_lang::lang::builtins::BuiltinFnId;
+use incan_lang::lang::surface::dict_methods::DictMethodId;
+use incan_lang::lang::types::collections::CollectionTypeId;
+use incan_semantics_core::IncanInputAccess;
+
+/// Settle every shared read of `source`.
+fn settled(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>> {
+    let (_, _, mut module) = super::seed::checked_callable_seed(source)?;
+    shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    Ok(module)
+}
+
+/// The body named `name`.
+fn body<'module>(module: &'module bir::BodyIrModule, name: &str) -> Result<&'module bir::Body, String> {
+    module
+        .bodies
+        .iter()
+        .find(|body| body.name == name)
+        .ok_or_else(|| format!("missing body {name}"))
+}
+
+/// How many reads of a body and its closures copy a value: a clone, an owned temporary that takes a part of its source,
+/// or an owned loop item. A builtin operation reads its inputs in place, so the ownership its call names for them
+/// copies nothing.
+fn copies(body: &bir::Body) -> usize {
+    let mut statements = body.block.stmts.to_vec();
+    let mut copies = 0;
+    let owns = |place: &bir::Place| {
+        place
+            .local_id()
+            .and_then(|local| body.locals.get(local.index()))
+            .is_some_and(|local| {
+                !local.inferred_loan
+                    && !matches!(local.ty, super::IncanType::Ref(_))
+                    && !local.ty.abi_v0_facts().ownership.is_trivially_copy()
+            })
+    };
+    shared_reads::walk_calls_mut(&mut statements, &mut |statement| {
+        copies += usize::from(match &statement.kind {
+            bir::StatementKind::Assign {
+                place,
+                rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
+            } => read.fact == bir::OwnershipFact::Borrow && !read.place.projection.is_empty() && owns(place),
+            bir::StatementKind::IterNext { destination, .. } => owns(destination),
+            _ => false,
+        });
+        if let bir::StatementKind::Call { callee, .. } = &statement.kind
+            && match callee {
+                bir::Callee::Helper(_) | bir::Callee::Method(_) => true,
+                bir::Callee::Function(bir::CallableTarget::Named(target)) => target.builtin == Some(BuiltinFnId::Len),
+                _ => false,
+            }
+        {
+            return;
+        }
+        let mut operands = Vec::new();
+        crate::body_ir::liveness::own_operands(&mut statement.kind, &mut operands);
+        copies += operands
+            .into_iter()
+            .filter(|operand| matches!(operand, bir::Operand::Place(read) if read.fact == bir::OwnershipFact::Clone))
+            .count();
+    });
+    copies
+}
+
+/// Assert how many values each named body of `source` copies.
+fn assert_copies(source: &str, expected: &[(&str, usize)]) -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(source)?;
+    for (name, count) in expected {
+        let body = body(&module, name)?;
+        assert_eq!(copies(body), *count, "{name}: {}", body.render_snapshot());
+    }
+    Ok(())
+}
+
+/// Every closure capture of a body, in construction order.
+fn captures(body: &bir::Body) -> Vec<bir::OwnershipFact> {
+    let mut facts = Vec::new();
+    shared_reads::walk(&body.block.stmts, &mut |statement| {
+        if let bir::StatementKind::Assign {
+            rvalue: bir::Rvalue::Closure { captured_operands, .. },
+            ..
+        } = &statement.kind
+        {
+            facts.extend(captured_operands.iter().filter_map(|operand| match operand {
+                bir::Operand::Place(read) => Some(read.fact),
+                bir::Operand::Constant(_) => None,
+            }));
+        }
+    });
+    facts
+}
+
+/// An instantiated generic model or enum is lent to a callable that only reads it, as a plain one is, and one the body
+/// stores is still taken by value.
+#[test]
+fn a_generic_model_input_is_lent_to_a_body_that_only_reads_it() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+enum Slot[T]:
+    Empty
+    Full(T)
+
+model Bin[T]:
+    pub items: T
+    pub rank: int
+
+def seen[K](value: K) -> int:
+    return 1
+
+def slotted[T](slot: Slot[T]) -> int:
+    match slot:
+        Slot.Full(stored) => return seen(stored)
+        Slot.Empty => return 0
+
+def binned[T](bin: Bin[T]) -> int:
+    return bin.rank + seen(bin.items)
+
+def twice[T](bin: Bin[T]) -> int:
+    return binned(bin) + binned(bin)
+
+def closed(bin: Bin[str]) -> int:
+    return bin.rank + twice(bin)
+
+def kept[T](bin: Bin[T]) -> list[Bin[T]]:
+    return [bin]
+"#;
+    let module = settled(source)?;
+    for name in ["slotted", "binned", "twice", "closed"] {
+        let body = body(&module, name)?;
+        assert_eq!(body.params[0].input_access, IncanInputAccess::InferredShared, "{name}");
+        assert_eq!(copies(body), 0, "{name}: {}", body.render_snapshot());
+    }
+    assert_eq!(
+        body(&module, "kept")?.params[0].input_access,
+        IncanInputAccess::Inferred
+    );
+    Ok(())
+}
+
+/// A text item, payload or field that a body hands to a reader, or reads through a text operation, stays in place in a
+/// closed frame as in a generic one. A text the body stores is copied once.
+#[test]
+fn a_text_is_lent_to_the_readers_it_is_handed_to() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Held:
+    pub name: str
+
+    def matches(self, other: str) -> bool:
+        return self.name == other
+
+def seen[K](value: K) -> int:
+    return 1
+
+def size(value: str) -> int:
+    return len(value)
+
+def items(values: list[str], held: Held) -> int:
+    mut found = 0
+    for value in values:
+        found += size(value) + size(value) + seen(value)
+        if held.matches(value):
+            found += 1
+    return found
+
+def payload(slot: Option[str]) -> int:
+    match slot:
+        Some(value) => return size(value) + seen(value)
+        None => return 0
+
+def fields(values: list[Held], pairs: list[tuple[int, str]], name: str) -> int:
+    mut found = 0
+    for value in values:
+        found += size(value.name) + len(value.name)
+        if value.name == name:
+            found += 1
+    for pair in pairs:
+        found += len(pair.1)
+    return found
+
+def owned_field() -> int:
+    held = Held(name="ab")
+    if held.name == "ab":
+        return len(held.name)
+    return 0
+
+def methods(values: list[str], whole: str) -> int:
+    mut found = 0
+    for value in values:
+        if value.startswith("a") and value in whole:
+            found += len(value.upper()) + len(value.split(","))
+    return found
+
+def stored(values: list[Held]) -> list[str]:
+    mut names: list[str] = []
+    for value in values:
+        names.append(value.name)
+    return names
+"#;
+    assert_copies(
+        source,
+        &[
+            ("matches", 0),
+            ("items", 0),
+            ("payload", 0),
+            ("fields", 0),
+            ("owned_field", 0),
+            ("methods", 0),
+            ("stored", 1),
+        ],
+    )
+}
+
+/// A membership test, a count and a lookup only observe their probe, and a variant test only observes its carrier, so
+/// neither copies the item or payload it reads. A lookup's default is returned, so it stays owned.
+#[test]
+fn a_collection_query_observes_its_probe() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Held:
+    pub name: str
+
+    def listed(self, table: dict[str, int]) -> bool:
+        return self.name in table
+
+def tested(keys: list[str], table: dict[str, int], names: set[str], order: list[str]) -> int:
+    mut found = 0
+    for key in keys:
+        if key in table and key in names and key in order:
+            found += 1
+        if key not in table or key not in names:
+            found += 1
+    return found
+
+def counted(keys: list[str], order: list[str]) -> int:
+    mut found = 0
+    for key in keys:
+        found += order.count(key)
+    return found
+
+def indexed(keys: list[str], table: dict[str, int]) -> int:
+    mut found = 0
+    for key in keys:
+        found += table[key]
+    return found
+
+def looked_up(keys: list[str], table: dict[str, int]) -> int:
+    mut found = 0
+    for key in keys:
+        match table.get(key):
+            Some(value) => found += value
+            None => pass
+    return found
+
+def pairs(keys: list[tuple[str, int]], table: dict[tuple[str, int], int]) -> int:
+    mut found = 0
+    for key in keys:
+        if key in table:
+            found += 1
+    return found
+
+def generic[T with (Clone, Eq, Hash)](keys: list[T], table: dict[T, int], names: set[T]) -> int:
+    mut found = 0
+    for key in keys:
+        if key in table and key in names:
+            found += 1
+    return found
+
+def carriers(slots: list[Option[str]], outcomes: list[Result[str, str]]) -> int:
+    mut found = 0
+    for slot in slots:
+        if slot.is_some() or slot.is_none():
+            found += 1
+    for outcome in outcomes:
+        if outcome.is_ok() or outcome.is_err():
+            found += 1
+    return found
+"#;
+    assert_copies(
+        source,
+        &[
+            ("listed", 0),
+            ("tested", 0),
+            ("counted", 0),
+            ("indexed", 0),
+            ("looked_up", 0),
+            ("pairs", 0),
+            ("generic", 0),
+            ("carriers", 0),
+        ],
+    )
+}
+
+/// An Option or Result method reads a lent carrier in place, hands its callback the payload in place and answers with a
+/// loan when the answer is only read. An answer the body stores is copied once.
+#[test]
+fn a_carrier_method_reads_its_receiver_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Held:
+    pub name: str
+
+def reads(held: Held) -> int:
+    return len(held.name)
+
+def seen[K](value: K) -> int:
+    return 1
+
+def defaulted(slots: list[Option[str]], other: str) -> int:
+    mut found = 0
+    for slot in slots:
+        found += len(slot.unwrap_or(other))
+    return found
+
+def unwrapped(slots: list[Option[Held]]) -> int:
+    mut found = 0
+    for slot in slots:
+        found += reads(slot.unwrap())
+    return found
+
+def generic[T](slots: list[Option[T]], other: T) -> int:
+    mut found = 0
+    for slot in slots:
+        found += seen(slot.unwrap_or(other)) + seen(slot.unwrap())
+    return found
+
+def mapped(slots: list[Result[Held, str]]) -> int:
+    mut found = 0
+    for slot in slots:
+        found += slot.map((held) => len(held.name)).unwrap_or(0)
+    return found
+
+def refused(slots: list[Result[int, Held]]) -> int:
+    mut found = 0
+    for slot in slots:
+        if slot.map_err(reads).is_err():
+            found += 1
+    return found
+
+def input(slot: Option[str]) -> int:
+    return len(slot.unwrap_or("b"))
+
+def built() -> Option[str]:
+    return Some("a")
+
+def owned(other: str) -> int:
+    return len(built().unwrap_or(other)) + len(other)
+
+def looped(slots: list[Option[list[str]]], other: list[str]) -> int:
+    mut found = 0
+    for slot in slots:
+        for name in slot.unwrap_or(other):
+            found += len(name)
+        found += len(slot.unwrap_or(other)[0])
+    return found
+
+def deferred(slot: Option[str], other: str) -> int:
+    run = () => len(slot.unwrap_or(other))
+    return run()
+
+def names() -> Option[list[str]]:
+    return Some(["a"])
+
+def collected(other: list[str]) -> list[str]:
+    mut found: list[str] = []
+    for name in names().unwrap_or(other):
+        found.append(name)
+    return found
+
+def stored(slots: list[Option[str]]) -> list[str]:
+    mut found: list[str] = []
+    for slot in slots:
+        found.append(slot.unwrap_or("b"))
+    return found
+"#;
+    assert_copies(
+        source,
+        &[
+            ("defaulted", 0),
+            ("unwrapped", 0),
+            ("generic", 0),
+            ("mapped", 0),
+            ("refused", 0),
+            ("input", 0),
+            ("owned", 0),
+            ("looped", 0),
+            ("deferred", 0),
+            ("stored", 1),
+        ],
+    )?;
+    let module = settled(source)?;
+    // A loop that keeps its items takes them out of the answer it owns.
+    let collected = body(&module, "collected")?;
+    assert!(
+        !collected
+            .locals
+            .iter()
+            .any(|local| matches!(local.ty, super::IncanType::Ref(_))),
+        "{}",
+        collected.render_snapshot()
+    );
+    for name in ["input", "owned", "deferred"] {
+        assert_eq!(
+            body(&module, name)?.params[0].input_access,
+            IncanInputAccess::InferredShared,
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+/// Bodies that loop over a set, a dictionary, its keys and its values, with the controls that change or keep an item.
+const HASHED_LOOP_SOURCE: &str = r#"
+@derive(Eq, Hash)
+model Key:
+    pub name: str
+
+def seen[K](value: K) -> int:
+    return 1
+
+def names(values: set[str]) -> int:
+    mut found = 0
+    for value in values:
+        found += len(value)
+    return found
+
+def table_keys(table: dict[Key, int]) -> int:
+    mut found = 0
+    for key in table:
+        found += len(key.name) + table[key]
+    return found
+
+def key_view(table: dict[str, int]) -> int:
+    mut found = 0
+    for key in table.keys():
+        found += len(key)
+    return found
+
+def value_view(table: dict[Key, Key]) -> int:
+    mut found = 0
+    for value in table.values():
+        found += len(value.name)
+    return found
+
+def generic[K with (Eq, Hash), V](table: dict[K, V], values: set[K]) -> int:
+    mut found = 0
+    for key in table:
+        found += seen(key)
+    for key in table.keys():
+        found += seen(key)
+    for value in table.values():
+        found += seen(value)
+    for value in values:
+        found += seen(value)
+    return found
+
+def nested(tables: list[dict[str, set[str]]]) -> int:
+    mut found = 0
+    for table in tables:
+        for group in table.values():
+            for value in group:
+                found += len(value)
+    return found
+
+def kept(values: set[str]) -> list[str]:
+    mut found: list[str] = []
+    for value in values:
+        found.append(value)
+    return found
+
+def grown(mut table: dict[str, int]) -> int:
+    for key in table.keys():
+        table[key + "x"] = 1
+    return len(table)
+
+def replaced(mut table: dict[str, int]) -> int:
+    for key in table:
+        table[key] = 2
+    return len(table)
+"#;
+
+/// The collections a body's loops walk with one native iterator, in local order.
+fn walked(body: &bir::Body) -> Vec<String> {
+    body.locals
+        .iter()
+        .filter_map(|local| match &local.ty {
+            super::IncanType::Ref(owner)
+                if local.origin == bir::LocalOrigin::Temporary
+                    && matches!(
+                        owner.collection(),
+                        Some((CollectionTypeId::Set | CollectionTypeId::Dict, _))
+                    ) =>
+            {
+                Some(owner.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A loop that leaves its set or dictionary unchanged walks it in place and copies no item, and a loop over the keys
+/// builds no list of them.
+#[test]
+fn a_loop_walks_an_unchanged_hashed_collection_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(HASHED_LOOP_SOURCE)?;
+    for (name, loops) in [
+        ("names", 1),
+        ("table_keys", 1),
+        ("key_view", 1),
+        ("value_view", 1),
+        ("generic", 4),
+        ("nested", 2),
+    ] {
+        let body = body(&module, name)?;
+        assert_eq!(copies(body), 0, "{name}: {}", body.render_snapshot());
+        assert_eq!(walked(body).len(), loops, "{name}: {}", body.render_snapshot());
+        assert_eq!(key_lists(body), 0, "{name}: {}", body.render_snapshot());
+    }
+    let kept = body(&module, "kept")?;
+    assert_eq!(copies(kept), 1, "{}", kept.render_snapshot());
+    assert_eq!(walked(kept).len(), 1, "{}", kept.render_snapshot());
+    Ok(())
+}
+
+/// A loop whose body changes its dictionary visits the keys it started with: those of the list `keys()` built, or the
+/// ones it polls by position.
+#[test]
+fn a_loop_that_changes_its_dictionary_keeps_its_own_keys() -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(HASHED_LOOP_SOURCE)?;
+    let grown = body(&module, "grown")?;
+    assert_eq!(key_lists(grown), 1, "{}", grown.render_snapshot());
+    for name in ["grown", "replaced"] {
+        let body = body(&module, name)?;
+        assert!(walked(body).is_empty(), "{name}: {}", body.render_snapshot());
+    }
+    Ok(())
+}
+
+/// How many lists of dictionary keys a body builds.
+fn key_lists(body: &bir::Body) -> usize {
+    let mut lists = 0;
+    shared_reads::walk(&body.block.stmts, &mut |statement| {
+        lists += usize::from(matches!(
+            &statement.kind,
+            bir::StatementKind::Call { callee: bir::Callee::Method(target), .. }
+                if target.builtin_dict() == Some(DictMethodId::Keys)
+        ));
+    });
+    lists
+}
+
+/// A dictionary entry read borrows its key, whether it is an input, a loop item or a field of one. A store keeps its
+/// key, so it copies the lent one.
+#[test]
+fn a_dictionary_entry_read_observes_its_key() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+@derive(Eq, Hash)
+model Key:
+    pub name: str
+
+def input(table: dict[Key, int], key: Key) -> int:
+    return table[key]
+
+def field(table: dict[str, int], key: Key) -> int:
+    return table[key.name]
+
+def text(table: dict[str, int], key: str) -> int:
+    return len(key) + table[key]
+
+def items(table: dict[Key, int], keys: list[Key]) -> int:
+    mut found = 0
+    for key in keys:
+        found += len(key.name) + table[key]
+    return found
+
+def generic[K with (Eq, Hash)](table: dict[K, int], key: K) -> int:
+    return table[key]
+
+def stored(mut table: dict[Key, int], key: Key) -> int:
+    table[key] = 1
+    return 0
+"#;
+    let module = settled(source)?;
+    for name in ["input", "field", "text", "items", "generic"] {
+        assert_eq!(
+            body(&module, name)?.params[1].input_access,
+            IncanInputAccess::InferredShared,
+            "{name}"
+        );
+    }
+    let items = body(&module, "items")?;
+    assert!(
+        items
+            .locals
+            .iter()
+            .any(|local| local.name.as_deref() == Some("key") && local.inferred_loan),
+        "{}",
+        items.render_snapshot()
+    );
+    let stored = body(&module, "stored")?;
+    let kept = stored.block.stmts.iter().find_map(|statement| match &statement.kind {
+        bir::StatementKind::Assign { place, .. } => match place.projection.as_slice() {
+            [bir::PlaceElem::Index(key)] => Some(key.as_ref()),
+            _ => None,
+        },
+        _ => None,
+    });
+    assert!(
+        matches!(kept, Some(bir::Operand::Place(read)) if read.fact == bir::OwnershipFact::Clone),
+        "{}",
+        stored.render_snapshot()
+    );
+    Ok(())
+}
+
+/// Bodies whose closure ends with its frame, and the controls whose closure leaves it or outlives a change.
+const CAPTURE_SOURCE: &str = r#"
+model Held:
+    pub name: str
+
+model Handler:
+    pub run: Callable[() -> int]
+
+def reads(held: Held) -> int:
+    return len(held.name)
+
+def applied(run: Callable[(int) -> int]) -> int:
+    return run(1)
+
+def item(values: list[Held]) -> int:
+    mut found = 0
+    for value in values:
+        run = () => reads(value) + len(value.name)
+        found += run() + run()
+    return found
+
+def payload(slot: Option[Held]) -> int:
+    match slot:
+        Some(value) =>
+            run = () => reads(value)
+            return run()
+        None => return 0
+
+def input(value: Held) -> int:
+    run: Callable[(int) -> int] = (step) => reads(value) + step
+    first = run(2)
+    return first + applied(run)
+
+def owned() -> int:
+    value = Held(name="ab")
+    run = () => reads(value)
+    first = reads(value)
+    return first + run()
+
+def kept_list() -> int:
+    names = ["ab"]
+    size = () => len(names) + len(names[0])
+    first = len(names)
+    return first + size()
+
+def kept_text() -> int:
+    word = "ab"
+    size = () => len(word)
+    return size() + len(word)
+
+def rebuilt() -> int:
+    mut value = Held(name="ab")
+    value = Held(name="abc")
+    run = () => reads(value)
+    return run() + reads(value)
+
+def changed() -> int:
+    mut names = ["a"]
+    run = () => len(names)
+    names.append("b")
+    return run() * 10 + len(names)
+
+def replaced(mut value: Held, other: Held) -> int:
+    run = () => reads(value)
+    value = other
+    return run() * 10 + reads(value)
+
+def renamed() -> int:
+    mut value = Held(name="ab")
+    run = () => reads(value)
+    value.name = "abc"
+    return run() * 10 + reads(value)
+
+def handed_over() -> int:
+    value = Held(name="ab")
+    run = () => reads(value)
+    kept = [value]
+    return run() * 10 + len(kept)
+
+def returned(value: Held) -> Callable[() -> int]:
+    return () => reads(value)
+
+def bound_then_returned(value: Held) -> Callable[() -> int]:
+    run = () => reads(value)
+    return run
+
+def listed(value: Held) -> list[Callable[() -> int]]:
+    return [() => reads(value)]
+
+def fielded(value: Held) -> Handler:
+    return Handler(run=() => reads(value))
+"#;
+
+/// A closure its frame only calls borrows the item, payload, input or local it reads, for as long as it lives: the
+/// frame drops an owned local only after the closure's last call.
+#[test]
+fn a_closure_that_ends_with_its_frame_borrows_its_captures() -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(CAPTURE_SOURCE)?;
+    for name in ["item", "payload", "input", "owned", "kept_list", "kept_text", "rebuilt"] {
+        let body = body(&module, name)?;
+        assert_eq!(
+            captures(body),
+            vec![bir::OwnershipFact::Borrow],
+            "{name}: {}",
+            body.render_snapshot()
+        );
+        assert_eq!(copies(body), 0, "{name}: {}", body.render_snapshot());
+    }
+    let owned = body(&module, "owned")?;
+    let statements = &owned.block.stmts;
+    let source = owned
+        .locals
+        .iter()
+        .position(|local| local.name.as_deref() == Some("value"))
+        .ok_or("missing captured local")?;
+    let dropped = statements
+        .iter()
+        .position(|statement| matches!(statement.kind, bir::StatementKind::Drop { local } if local.index() == source));
+    let called = statements.iter().rposition(|statement| {
+        matches!(
+            statement.kind,
+            bir::StatementKind::Call {
+                callee: bir::Callee::Function(bir::CallableTarget::Local(_)),
+                ..
+            }
+        )
+    });
+    assert!(dropped > called && called.is_some(), "{}", owned.render_snapshot());
+    Ok(())
+}
+
+/// A closure that is returned, or stored in a list or a field, outlives its frame and owns what it captures: the
+/// capture moves in when nothing else reads the value.
+#[test]
+fn a_closure_that_leaves_its_frame_owns_its_captures() -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(CAPTURE_SOURCE)?;
+    for name in ["returned", "bound_then_returned", "listed", "fielded"] {
+        let body = body(&module, name)?;
+        assert_eq!(
+            captures(body),
+            vec![bir::OwnershipFact::Move],
+            "{name}: {}",
+            body.render_snapshot()
+        );
+        assert_eq!(body.params[0].input_access, IncanInputAccess::Inferred, "{name}");
+    }
+    Ok(())
+}
+
+/// A local that is changed or handed over while its closure can still run is never lent to that closure, so the closure
+/// keeps the value it was built with.
+#[test]
+fn a_capture_of_a_value_that_changes_is_not_a_loan() -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(CAPTURE_SOURCE)?;
+    for name in ["changed", "replaced", "renamed", "handed_over"] {
+        let body = body(&module, name)?;
+        assert_eq!(
+            captures(body),
+            vec![bir::OwnershipFact::Clone],
+            "{name}: {}",
+            body.render_snapshot()
+        );
+    }
+    Ok(())
+}

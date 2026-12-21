@@ -86,6 +86,7 @@ pub(super) fn retain_cursors(
             signatures,
             field_types,
             candidates,
+            closures: &HashSet::new(),
             local,
             cursor: true,
             derived: false,

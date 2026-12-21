@@ -5,7 +5,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::{Candidate, FieldTypes, ReadContext, Signatures, bir, closure_reads, readonly};
+use super::closure_reads::{self, FrameClosures};
+use super::{Candidate, FieldTypes, ReadContext, Signatures, bir, readonly};
 
 /// Settle the base's decreasing fixed point over `candidates`: an input stays shared only when its body reads it, and
 /// a callee input that loses shared access refuses every candidate that forwards to it.
@@ -13,6 +14,7 @@ pub(super) fn read_only_parameters(
     modules: &[bir::BodyIrModule],
     signatures: &Signatures,
     field_types: &FieldTypes,
+    closures: &FrameClosures,
     mut candidates: HashSet<Candidate>,
 ) -> HashSet<Candidate> {
     let mut dependents: HashMap<Candidate, HashSet<Candidate>> = HashMap::new();
@@ -27,6 +29,7 @@ pub(super) fn read_only_parameters(
             signatures,
             field_types,
             candidates: &candidates,
+            closures: closures.of(candidate.0, candidate.1),
             local,
             cursor: false,
             derived: false,

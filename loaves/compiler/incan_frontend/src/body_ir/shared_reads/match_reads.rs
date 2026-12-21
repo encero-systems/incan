@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::call_proofs::{Checks, Proof};
 use super::read_rules::readonly_proof;
 use super::{
-    Candidate, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir, borrowed,
-    retain_shared_temporaries, scalar_projection, uses, walk, walk_mut,
+    Candidate, FieldTypes, HashSet, IncanType, ReadContext, Signatures, bir, borrowed, retain_shared_temporaries,
+    scalar_projection, uses, walk, walk_mut,
 };
 use crate::body_ir::SemanticSourceTargetKind;
 use crate::body_ir::match_::visit_pattern_bindings;
@@ -95,6 +95,7 @@ pub(super) fn retain_borrowed_payload_bindings(
     signatures: &Signatures,
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
+    closures: &HashSet<bir::LocalId>,
 ) {
     // A loan must not be held across a suspension, and a lowering-derived instance has already settled its loans.
     let lend_payloads = body.nominal_instantiation.is_empty()
@@ -119,6 +120,7 @@ pub(super) fn retain_borrowed_payload_bindings(
             signatures,
             field_types,
             candidates,
+            closures,
             local,
             cursor: false,
             derived: false,
@@ -137,10 +139,7 @@ pub(super) fn retain_borrowed_payload_bindings(
             }
             let bindings = lendable_arm_bindings(&arm.pattern, &body.locals, &body.named_type_identities);
             for local in bindings {
-                if !lent.contains(&local)
-                    && arm_only_reads(arm, &context(local))
-                    && !arm_formats_reference(arm, local, &body.locals)
-                {
+                if !lent.contains(&local) && arm_only_reads(arm, &context(local)) {
                     lent.push(local);
                 }
             }
@@ -325,33 +324,4 @@ pub(super) fn lend_locals(
             local.ty = IncanType::Ref(Box::new(local.ty.clone()));
         }
     }
-}
-
-/// Whether an arm's guard or body formats `local` other than as whole text displayed.
-fn arm_formats_reference(arm: &bir::MatchArm, local: bir::LocalId, locals: &[bir::LocalDecl]) -> bool {
-    formats_reference(&arm.guard_stmts, local, locals) || formats_reference(&arm.body_stmts, local, locals)
-}
-
-/// Whether an interpolation reads `local` other than as whole text displayed. Lowering formats a reference local by
-/// another route than an owned one, and that route admits no other style or projection yet, so such a local keeps
-/// its owned copy.
-pub(super) fn formats_reference(statements: &[bir::Statement], local: bir::LocalId, locals: &[bir::LocalDecl]) -> bool {
-    let text = locals
-        .get(local.index())
-        .is_some_and(|declaration| declaration.ty == IncanType::Primitive(IncanPrimitiveType::Str));
-    let mut found = false;
-    walk(statements, &mut |statement| {
-        if let bir::StatementKind::Assign {
-            rvalue: bir::Rvalue::Format(parts),
-            ..
-        } = &statement.kind
-        {
-            found |= parts.iter().any(|part| {
-                matches!(part, bir::FormatPart::Expr { operand, style } if matches!(operand.as_ref(), bir::Operand::Place(read) if read.place.root == bir::PlaceRoot::Local(local))
-                    && !(text && *style == bir::FormatStyle::Display
-                        && matches!(operand.as_ref(), bir::Operand::Place(read) if read.place.projection.is_empty())))
-            });
-        }
-    });
-    found
 }

@@ -268,7 +268,7 @@ fn verify_collection_runtime_calls(
         "incan_native_runtime::slice_text",
         "incan_std_primitives::strings::str_index",
         "incan_std_primitives::collections::dict_get_with_key_text",
-        "incan_native_runtime::borrow_mut_dict_with_key_text",
+        "incan_std_primitives::collections::dict_get_mut_with_key_text",
         "incan_native_runtime::borrow_list_mut",
         "incan_native_runtime::validate_encoder_label",
         "incan_stdlib_primitives::encode_utf8",
