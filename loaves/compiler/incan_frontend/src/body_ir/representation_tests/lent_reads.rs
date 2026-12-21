@@ -286,6 +286,70 @@ def carriers(slots: list[Option[str]], outcomes: list[Result[str, str]]) -> int:
     )
 }
 
+/// A dictionary entry read borrows its key, whether it is an input, a loop item or a field of one. A store keeps its
+/// key, so it copies the lent one.
+#[test]
+fn a_dictionary_entry_read_observes_its_key() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+@derive(Eq, Hash)
+model Key:
+    pub name: str
+
+def input(table: dict[Key, int], key: Key) -> int:
+    return table[key]
+
+def field(table: dict[str, int], key: Key) -> int:
+    return table[key.name]
+
+def text(table: dict[str, int], key: str) -> int:
+    return len(key) + table[key]
+
+def items(table: dict[Key, int], keys: list[Key]) -> int:
+    mut found = 0
+    for key in keys:
+        found += len(key.name) + table[key]
+    return found
+
+def generic[K with (Eq, Hash)](table: dict[K, int], key: K) -> int:
+    return table[key]
+
+def stored(mut table: dict[Key, int], key: Key) -> int:
+    table[key] = 1
+    return 0
+"#;
+    let module = settled(source)?;
+    for name in ["input", "field", "text", "items", "generic"] {
+        assert_eq!(
+            body(&module, name)?.params[1].input_access,
+            IncanInputAccess::InferredShared,
+            "{name}"
+        );
+    }
+    let items = body(&module, "items")?;
+    assert!(
+        items
+            .locals
+            .iter()
+            .any(|local| local.name.as_deref() == Some("key") && local.inferred_loan),
+        "{}",
+        items.render_snapshot()
+    );
+    let stored = body(&module, "stored")?;
+    let kept = stored.block.stmts.iter().find_map(|statement| match &statement.kind {
+        bir::StatementKind::Assign { place, .. } => match place.projection.as_slice() {
+            [bir::PlaceElem::Index(key)] => Some(key.as_ref()),
+            _ => None,
+        },
+        _ => None,
+    });
+    assert!(
+        matches!(kept, Some(bir::Operand::Place(read)) if read.fact == bir::OwnershipFact::Clone),
+        "{}",
+        stored.render_snapshot()
+    );
+    Ok(())
+}
+
 /// Bodies whose closure ends with its frame, and the controls whose closure leaves it or outlives a change.
 const CAPTURE_SOURCE: &str = r#"
 model Held:

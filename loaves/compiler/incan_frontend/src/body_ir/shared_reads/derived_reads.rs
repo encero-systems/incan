@@ -6,9 +6,8 @@ use super::call_proofs::{Checks, Conjunction, Proof};
 use super::place_reads::independent_value;
 use super::read_rules::statement_proof;
 use super::{
-    Candidate, CollectionTypeId, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures,
-    argument_uses, bir, borrowed_temporary, operand_type, place_type, place_uses, projection_uses, shared_statement,
-    uses, walk, walk_calls_mut,
+    Candidate, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, argument_uses, bir,
+    borrowed_temporary, operand_type, place_type, shared_statement, uses, walk, walk_calls_mut,
 };
 
 /// Check derived temporaries against a settled call hypothesis before retaining loop item loans.
@@ -52,8 +51,8 @@ pub(super) fn derived_temporaries_proof(
 /// Publish the reference carrier for compiler temporaries that observe a lent source: its whole text, or a text field
 /// of the lent value. The source remains the owner named by its type, and nothing writes or transfers it while it is
 /// lent. A temporary initialized by a checked borrow of the whole text is already a loan; every other one becomes a
-/// loan only when its complete use is read-only, where reading a dictionary entry by that key observes it. The
-/// remaining temporaries keep their owned value, which lowering copies from the lent text at that initialization.
+/// loan only when its complete use is read-only. The remaining temporaries keep their owned value, which lowering
+/// copies from the lent text at that initialization.
 pub(super) fn retain_shared_temporaries(
     body: &mut bir::Body,
     source: bir::LocalId,
@@ -130,7 +129,7 @@ pub(super) fn observing_temporaries(
             cursor: false,
             derived: true,
         };
-        *loan || temporary_is_read_only(statements, &context, true)
+        *loan || temporary_is_read_only(statements, &context)
     });
     retained.into_iter().map(|(local, _)| local).collect()
 }
@@ -162,12 +161,7 @@ pub(super) fn lend_temporaries(
 
 /// Prove a compiler temporary's complete use while exempting its one checked initialization. A caller may retain
 /// that temporary as a reference only when every subsequent operation is already valid for a shared parameter.
-/// With `lookup_keys`, reading a dictionary entry by the whole temporary is such an operation too.
-pub(super) fn temporary_is_read_only(
-    statements: &[bir::Statement],
-    context: &ReadContext<'_>,
-    lookup_keys: bool,
-) -> bool {
+pub(super) fn temporary_is_read_only(statements: &[bir::Statement], context: &ReadContext<'_>) -> bool {
     let mut initializations = 0;
     let mut accepted = true;
     walk(statements, &mut |statement| match &statement.kind {
@@ -177,91 +171,9 @@ pub(super) fn temporary_is_read_only(
         } if place.local_id() == Some(context.local) && place.projection.is_empty() => initializations += 1,
         bir::StatementKind::Assign { place, .. } if place.local_id() == Some(context.local) => accepted = false,
         bir::StatementKind::Drop { local } if *local == context.local => {}
-        _ => accepted &= (lookup_keys && keyed_lookup(statement, context)) || shared_statement(statement, context),
+        _ => accepted &= shared_statement(statement, context),
     });
     accepted && initializations == 1
-}
-
-/// Admit a statement that reads the temporary only as the key of dictionary entry reads. A store's key, a slice bound
-/// and every other operand position stay with the ordinary proof.
-fn keyed_lookup(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
-    let unrelated = |value: &bir::Operand| !uses(value, context) && !projection_uses(value, context);
-    let observed = |value: &bir::Operand| unrelated(value) || lookup_read(value, context);
-    let kept = |place: &bir::Place| !context.reaches(place) && !place_uses(place, context);
-    match &statement.kind {
-        bir::StatementKind::Return { value: Some(value) } | bir::StatementKind::Expr { value } => {
-            lookup_read(value, context)
-        }
-        bir::StatementKind::Assign {
-            place,
-            rvalue: bir::Rvalue::Use(value),
-        } => kept(place) && lookup_read(value, context),
-        bir::StatementKind::Assign {
-            place,
-            rvalue: bir::Rvalue::Match { scrutinee, arms },
-        } => {
-            kept(place)
-                && lookup_read(scrutinee, context)
-                && arms
-                    .iter()
-                    .all(|arm| arm.guard.as_ref().is_none_or(unrelated) && unrelated(&arm.result))
-        }
-        bir::StatementKind::Call { destination, args, .. } => {
-            destination.as_ref().is_none_or(kept)
-                && args
-                    .iter()
-                    .any(|argument| argument.as_one().is_some_and(|value| lookup_read(value, context)))
-                && args.iter().all(|argument| match argument {
-                    bir::ArgumentElement::One(value) => observed(value),
-                    _ => !argument_uses(argument, context),
-                })
-        }
-        _ => false,
-    }
-}
-
-/// A read rooted elsewhere whose every projection naming the temporary indexes a dictionary by the whole temporary.
-fn lookup_read(value: &bir::Operand, context: &ReadContext<'_>) -> bool {
-    let bir::Operand::Place(read) = value else {
-        return false;
-    };
-    let unrelated = |value: &bir::Operand| !uses(value, context) && !projection_uses(value, context);
-    !context.reaches(&read.place)
-        && place_uses(&read.place, context)
-        && read
-            .place
-            .projection
-            .iter()
-            .enumerate()
-            .all(|(depth, step)| match step {
-                bir::PlaceElem::Index(index) if uses(index, context) => {
-                    matches!(index.as_ref(), bir::Operand::Place(key) if key.place.projection.is_empty())
-                        && dictionary_prefix(&read.place, depth, context)
-                }
-                bir::PlaceElem::Index(index) => unrelated(index),
-                bir::PlaceElem::Slice { start, end, step } => {
-                    [start, end, step].into_iter().flatten().all(|bound| unrelated(bound))
-                }
-                _ => true,
-            })
-}
-
-/// Whether the projection prefix before `depth` selects a dictionary.
-fn dictionary_prefix(place: &bir::Place, depth: usize, context: &ReadContext<'_>) -> bool {
-    let prefix = bir::Place {
-        root: place.root.clone(),
-        projection: place.projection[..depth].to_vec(),
-    };
-    let Some(mut ty) = place_type(&prefix, context.locals, context.field_types) else {
-        return false;
-    };
-    while let IncanType::Ref(inner) | IncanType::RefMut(inner) = ty {
-        ty = *inner;
-    }
-    matches!(
-        ty.collection(),
-        Some((CollectionTypeId::Dict | CollectionTypeId::FrozenDict, _))
-    )
 }
 
 /// Prove one derived temporary and every item it yields without counting the temporary initialization or item

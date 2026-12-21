@@ -2,8 +2,7 @@
 
 use incan_lang::lang::types::collections::{self as collection_types, CollectionTypeId};
 use incan_mir_plan_native::{
-    ExternalFunction, FieldProjection, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
-    assign as plan_assign, place as plan_place,
+    ExternalFunction, FieldProjection, Operand, OperandKind, Place, PlanType, SourceSpan, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace, PlaceElem,
@@ -16,14 +15,14 @@ use crate::element_borrows::shared_list_element;
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{Builder, appended_field, dereferenced_place, place_type, read_place, temporary, value_type};
 use crate::frozen_key_probes::{borrow_dictionary_value, borrow_frozen_receiver, needs_key_predicate};
+use crate::hashed_lookups::KeyProbe;
 use crate::layout_types::shared_receiver_type;
-use crate::list_values::value_operand;
 use crate::lists::{is_list, list_element, require_list_shape};
 use crate::models::field_steps;
 use crate::operand_borrows::{borrow_str_operand, borrow_text_operand, string_reference_slice};
 use crate::plan_indices::plan_index;
 use crate::slice_inputs::slice_element;
-use crate::static_observations::{StaticObservation, borrow_observed_place};
+use crate::static_observations::StaticObservation;
 
 /// One storage step, with its source index preserved until the caller evaluates the lookup arguments.
 enum SharedStep<'a> {
@@ -258,17 +257,9 @@ fn dictionary_probe(
         }
         return Ok((PlanType::StrRef, borrow_str_operand(builder, index, span)?));
     }
-    let value = value_operand(builder, index, span)?;
-    let place = match value.kind {
-        OperandKind::Copy(place) | OperandKind::Move(place) => place,
-        _ => {
-            let place = temporary(builder, key.clone(), span);
-            builder.emit(plan_assign(place.clone(), RvalueKind::Use(value), span));
-            place
-        }
-    };
-    let operand = borrow_observed_place(builder, place, span)?;
-    Ok((value_type(builder, &operand)?, operand))
+    let probe = KeyProbe::stored(key)?;
+    let operand = probe.lend(builder, index, span)?;
+    Ok((probe.reference, operand))
 }
 
 /// Select a borrowed list element through the existing signed-index behavior, including baked lists.

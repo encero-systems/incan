@@ -620,7 +620,7 @@ fn read_only_string_calls_borrow_the_callers_storage() -> Result<(), Box<dyn std
     };
     assert_eq!(
         indexed.locals[read.place.local_id().ok_or("missing indexed argument local")?.index()].ty,
-        super::IncanType::Primitive(super::IncanPrimitiveType::Str),
+        super::IncanType::Ref(Box::new(super::IncanType::Primitive(super::IncanPrimitiveType::Str))),
         "{indexed:#?}"
     );
     assert_parameter_access(
@@ -652,6 +652,53 @@ fn read_only_string_calls_borrow_the_callers_storage() -> Result<(), Box<dyn std
         super::IncanType::Ref(Box::new(super::IncanType::Primitive(super::IncanPrimitiveType::Str))),
         "{keyed_call:#?}"
     );
+    Ok(())
+}
+
+/// A stored element is selected where its argument is written, ahead of every later argument, so an index out of range
+/// fails before any of them runs. The element is lent unless a later argument changes its list, which gets a copy taken
+/// at the same moment.
+#[test]
+fn an_indexed_argument_is_selected_before_the_later_arguments() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+def both(name: str, count: int) -> int:
+    return len(name) + count
+def counted(values: list[str]) -> int:
+    return len(values)
+def grown(mut values: list[str]) -> int:
+    values.append("c")
+    return len(values)
+def lent(values: list[str]) -> int:
+    return both(values[5], counted(values))
+def copied(mut values: list[str]) -> int:
+    return both(values[5], grown(values))
+"#;
+    let (_, _, mut module) = checked_seed(source)?;
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    let text = super::IncanType::Primitive(super::IncanPrimitiveType::Str);
+    for (name, expected) in [
+        ("lent", super::IncanType::Ref(Box::new(text.clone()))),
+        ("copied", text),
+    ] {
+        let body = named_body(&module, name, "missing indexed argument")?;
+        let Some(bir::ArgumentElement::One(bir::Operand::Place(read))) = first_argument_to(body, "both") else {
+            return Err("missing indexed text argument".into());
+        };
+        let argument = read.place.local_id().ok_or("missing indexed argument local")?;
+        assert_eq!(body.locals[argument.index()].ty, expected, "{body:#?}");
+        let selected = body.block.stmts.iter().position(|statement| {
+            matches!(&statement.kind, bir::StatementKind::Assign { place, .. } if place.local_id() == Some(argument))
+        });
+        let later = body
+            .block
+            .stmts
+            .iter()
+            .position(|statement| matches!(statement.kind, bir::StatementKind::Call { .. }));
+        assert!(selected.is_some() && selected < later, "{body:#?}");
+    }
     Ok(())
 }
 

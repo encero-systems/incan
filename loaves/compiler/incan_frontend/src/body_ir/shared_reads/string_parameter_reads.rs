@@ -1,9 +1,12 @@
+//! Loans for the text and nominal arguments a caller prepares for a call that only reads them.
+
 use std::sync::Arc;
 
+use super::place_reads::indexed_collection;
 use super::{
-    Candidate, FieldTypes, HashMap, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, argument_type,
-    argument_uses, bir, call_argument_slot, call_input, lend_temporaries, read_only_callee, temporary_is_read_only,
-    walk,
+    Candidate, CollectionTypeId, FieldTypes, HashMap, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures,
+    argument_type, argument_uses, bir, call_argument_slot, call_input, lend_temporaries, read_only_callee,
+    temporary_is_read_only, walk,
 };
 use crate::typechecker::TypeCheckInfo;
 
@@ -46,7 +49,7 @@ pub(super) fn retain_shared_call_temporaries(
             cursor: false,
             derived: true,
         };
-        if temporary_is_read_only(&body.block.stmts, &context, false)
+        if temporary_is_read_only(&body.block.stmts, &context)
             && has_retainable_initializer(&body.block.stmts, &context, &shared_parameters, facts)
         {
             retained.insert(local);
@@ -62,12 +65,13 @@ fn lendable_carrier(ty: &IncanType) -> bool {
     matches!(ty, IncanType::Primitive(IncanPrimitiveType::Str) | IncanType::Named(_))
 }
 
-/// Require the temporary's owned value to come from storage that lowering can lend directly. Index, slice and
-/// narrowed-payload reads materialize values rather than stable places, so their temporary must stay owned even when
-/// its only subsequent use is a shared call. A nominal temporary is retained only from a copy of its source: one that
-/// took the source by a move owns it and must still drop it. A move out of an inferred-shared parameter transfers
-/// nothing, so it does not end the loan. Later argument evaluation may transfer the backing storage through an
-/// aggregate construction or an owning call, before the call that consumes the temporary.
+/// Require the temporary's owned value to come from storage that lowering can lend directly: a field path, which can
+/// pass through the stored elements of a list or a dictionary. Slice and narrowed-payload reads materialize values
+/// rather than stable places, so their temporary must stay owned even when its only subsequent use is a shared call. A
+/// nominal temporary is retained only from a copy of its source: one that took the source by a move owns it and must
+/// still drop it. A move out of an inferred-shared parameter transfers nothing, so it does not end the loan. Later
+/// argument evaluation may transfer the backing storage through an aggregate construction or an owning call, before the
+/// call that consumes the temporary.
 fn has_retainable_initializer(
     statements: &[bir::Statement],
     context: &ReadContext<'_>,
@@ -97,7 +101,15 @@ fn has_retainable_initializer(
                     .place
                     .projection
                     .iter()
-                    .all(|step| matches!(step, bir::PlaceElem::Field { .. }));
+                    .enumerate()
+                    .all(|(depth, step)| match step {
+                        bir::PlaceElem::Field { .. } => true,
+                        bir::PlaceElem::Index(_) => matches!(
+                            indexed_collection(&read.place, depth, context),
+                            Some(CollectionTypeId::List | CollectionTypeId::Dict)
+                        ),
+                        _ => false,
+                    });
             source = Some(read.place.clone());
             live = true;
             return;
