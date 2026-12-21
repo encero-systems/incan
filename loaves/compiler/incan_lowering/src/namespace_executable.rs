@@ -11,7 +11,8 @@ use incan_semantics_core::body_ir::{
     Block, Body, BodyIrModule, CallableParamDefault, DefaultComputation, PanicFact, ScopeInfo, SharedIdentities,
 };
 use incan_semantics_core::executable_representation::{
-    CheckedBodyRole, CheckedBodySpool, CheckedBodySpoolLease, SpooledBody, write_checked_body_roles,
+    CheckedBodyRole, CheckedBodySpool, CheckedBodySpoolLease, EncodedBody, ExecutableRepresentationError, SpooledBody,
+    write_checked_body_roles,
 };
 use serde::{Deserialize, Serialize};
 
@@ -231,11 +232,8 @@ impl<R: Read + Seek> SpooledExecutables<R> {
             .ok_or_else(|| format!("checked spool omits its selected frame {}", frame.direct_call_id))
     }
 
-    /// Read the verified original encoding of one compiled callable for the Loaf archive.
-    pub fn encoded_callable(
-        &self,
-        frame: &Body,
-    ) -> Result<Option<Vec<u8>>, incan_semantics_core::executable_representation::ExecutableRepresentationError> {
+    /// Read the verified original encoding of one compiled callable, with its digest, for the Loaf archive.
+    pub fn encoded_callable(&self, frame: &Body) -> Result<Option<EncodedBody>, ExecutableRepresentationError> {
         self.spool.select(frame)?.map(|selected| selected.encoded()).transpose()
     }
 

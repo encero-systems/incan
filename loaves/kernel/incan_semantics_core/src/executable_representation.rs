@@ -28,7 +28,7 @@ mod surface_build;
 mod surface_reading;
 
 pub use checked_bodies::{
-    CheckedBodyRole, CheckedBodySpool, CheckedBodySpoolLease, PublishedBodyRange, SpooledBody,
+    CheckedBodyRole, CheckedBodySpool, CheckedBodySpoolLease, EncodedBody, PublishedBodyRange, SpooledBody,
     write_checked_body_roles, write_checked_body_spool,
 };
 pub use class_receivers::{ClassReceiverBodies, ClassReceiverMembers};
