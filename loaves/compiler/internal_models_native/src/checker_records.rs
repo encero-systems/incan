@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 pub const CHECKER_SCHEMA: &str = "incan.checker-fields/13";
 /// A checked row containing independently selected typed reflection facts.
 pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/14";
-pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/27";
+pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/29";
 pub(crate) const MAX_FIELDS: usize = 4096;
 const CHECKER_SELECTOR: &[u8] = b"checkr\x00";
 const CHECKER_REFLECTION_SELECTOR: &[u8] = b"chkref\x00";

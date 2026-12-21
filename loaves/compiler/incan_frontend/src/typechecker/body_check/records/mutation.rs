@@ -1,14 +1,15 @@
 //! Completed mutation facts as primitive rows: known bodies, direct changes, reassigned locals, forwarded parameters,
 //! the arguments whose refusal waits for the module's effects and the `mut` markers of the callables the body names.
 
+use super::imported_members::package_method_parameters;
 use super::input_flow::Reader;
 use super::{NodeBindingError, Positions, Rows, span_of};
 use crate::diagnostics::errors::MutArgumentPlace;
 use crate::typechecker::body_check::BodyLocal;
 use crate::typechecker::ownership_contracts::mutation::{
-    ArgumentPlace, MarkedCallees, MutParamForward, PendingMutArgument, RecordedMutation,
+    ArgumentPlace, MarkedCallees, MutParamForward, PendingMutArgument, RecordedMutation, marked_parameters,
 };
-use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Keep deterministic owner membership, changed-parameter inventories, reassigned local declarations, forwarded
@@ -85,6 +86,11 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Row
 }
 
 /// The current markers of every callable a body's references, forwarded parameters and undecided arguments name.
+///
+/// The markers decide which arguments the body's check looks at, so they are inputs of the body although another
+/// declaration owns them: a record keeps them, and a restored body with other markers is checked again. A package's
+/// method comes with the type or trait that declares it, whose layout carries the markers. A method another module's
+/// interface publishes needs none, because its key carries its signature.
 pub(super) fn marked_callees(positions: &Positions, local: &BodyLocal, mutation: &RecordedMutation) -> MarkedCallees {
     let references = &local.references;
     let mut named: BTreeMap<_, _> = mutation.callees().map(|callee| (callee, None)).collect();
@@ -93,7 +99,24 @@ pub(super) fn marked_callees(positions: &Positions, local: &BodyLocal, mutation:
         let known = named.entry(callee).or_default();
         *known = known.or(owner.map(|context| &context.owner));
     }
-    positions.checker.marked_callees(named)
+    let checker = positions.checker;
+    let callable = |callee: &CanonicalSymbolId| {
+        matches!(
+            callee.kind,
+            SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
+        )
+    };
+    named
+        .into_iter()
+        .filter(|(callee, _)| callable(callee))
+        .filter_map(|(callee, owner)| {
+            let marked = checker.declared_markers(callee).or_else(|| match owner {
+                Some(owner) => Some(marked_parameters(&package_method_parameters(checker, owner, callee)?)),
+                None => Some(marked_parameters(&checker.symbols.record_function(callee)?.params)),
+            })?;
+            (!marked.is_empty()).then(|| (callee.clone(), marked))
+        })
+        .collect()
 }
 
 /// Read the markers a record holds.

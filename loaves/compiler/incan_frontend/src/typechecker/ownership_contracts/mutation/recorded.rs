@@ -6,15 +6,26 @@ use crate::ast::Span;
 use incan_semantics_core::CanonicalSymbolId;
 
 use super::{
-    CallableParam, MutParamForward, MutationLocal, MutationSource, PendingMutArgument, SemanticSourceTargetKind,
-    TypeChecker, callable_param_is_marked,
+    CallableParam, MutParamForward, MutationLocal, MutationSource, PendingMutArgument, TypeChecker,
+    callable_param_is_marked,
 };
-use crate::typechecker::body_check::records::imported_members::package_method_parameters;
 use crate::typechecker::ownership_contracts::{InputFlow, flow};
 use crate::typechecker::type_info::{ExpressionArtifacts, ProtocolArtifacts};
 
-/// Each callable with `mut` parameters whose changes reach the caller, with the position and name of each.
-pub(in crate::typechecker) type MarkedCallees = BTreeMap<CanonicalSymbolId, Vec<(usize, String)>>;
+/// The position and name of each `mut` parameter of a callable whose changes reach the caller.
+pub(in crate::typechecker) type MarkedParameters = Vec<(usize, String)>;
+
+/// Each callable that marks a parameter `mut`, with its marked parameters.
+pub(in crate::typechecker) type MarkedCallees = BTreeMap<CanonicalSymbolId, MarkedParameters>;
+
+/// The parameters that a checked signature marks `mut`.
+pub(in crate::typechecker) fn marked_parameters(params: &[CallableParam]) -> MarkedParameters {
+    let params = params.iter().enumerate();
+    params
+        .filter(|(_, param)| callable_param_is_marked(param))
+        .map(|(position, param)| (position, param.name.clone().unwrap_or_default()))
+        .collect()
+}
 
 /// Deterministically ordered, completed mutation facts accepted by the checker record adapter.
 /// Empty changed-parameter sets remain explicit owner entries. Canonical owners and source spans still belong to
@@ -143,50 +154,16 @@ impl MutationLocal {
 }
 
 impl TypeChecker {
-    /// The callables a body names whose declarations mark a parameter `mut`, with each marked parameter's position and
-    /// name.
-    ///
-    /// The markers decide which arguments the body's check looks at, so they are inputs of the body although another
-    /// declaration owns them: a record keeps them, and a restored body with other markers is checked again. A package's
-    /// method comes with the type or trait that declares it, whose layout carries the markers. A method another
-    /// module's interface publishes needs none, because its key carries its signature.
-    pub(in crate::typechecker) fn marked_callees<'a>(
-        &self,
-        callees: impl IntoIterator<Item = (&'a CanonicalSymbolId, Option<&'a CanonicalSymbolId>)>,
-    ) -> MarkedCallees {
-        let marked = |params: &[CallableParam]| {
-            let params = params.iter().enumerate();
-            params
-                .filter(|(_, param)| callable_param_is_marked(param))
-                .map(|(position, param)| (position, param.name.clone().unwrap_or_default()))
-                .collect::<Vec<_>>()
-        };
-        callees
-            .into_iter()
-            .filter(|(callee, _)| {
-                matches!(
-                    callee.kind,
-                    SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
-                )
-            })
-            .collect::<BTreeMap<_, _>>()
-            .into_iter()
-            .filter_map(|(callee, owner)| {
-                let marked = if let Some(slots) = self.mutation.declared.get(callee) {
-                    slots
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, slot)| slot.shows_changes_to_caller)
-                        .map(|(position, slot)| (position, slot.name.clone()))
-                        .collect()
-                } else if let Some(owner) = owner {
-                    marked(&package_method_parameters(self, owner, callee)?)
-                } else {
-                    marked(&self.symbols.record_function(callee)?.params)
-                };
-                (!marked.is_empty()).then(|| (callee.clone(), marked))
-            })
-            .collect()
+    /// The marked parameters of a callable this module declares, or `None` for a callable that no declaration here
+    /// marks.
+    pub(in crate::typechecker) fn declared_markers(&self, callee: &CanonicalSymbolId) -> Option<MarkedParameters> {
+        let slots = self.mutation.declared.get(callee)?.iter().enumerate();
+        Some(
+            slots
+                .filter(|(_, slot)| slot.shows_changes_to_caller)
+                .map(|(position, slot)| (position, slot.name.clone()))
+                .collect(),
+        )
     }
 
     /// Whether the types of a restored body's undecided arguments can still be copied, or not, as its record says.

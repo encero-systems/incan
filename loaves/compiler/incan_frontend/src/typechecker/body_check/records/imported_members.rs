@@ -221,7 +221,7 @@ fn package_layouts<'a>(
 }
 
 /// The parameters of a method of the package nominal `owner`, as the layout this check reads declares them.
-pub(in crate::typechecker) fn package_method_parameters(
+pub(super) fn package_method_parameters(
     checker: &TypeChecker,
     owner: &CanonicalSymbolId,
     method: &CanonicalSymbolId,
