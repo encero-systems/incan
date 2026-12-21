@@ -171,6 +171,7 @@ fn restore_type_fact(
                 "assignment" => &mut local.expressions.assignment_binding_types,
                 "destination" => &mut local.expressions.value_destination_types,
                 "nominal-callable" => &mut local.expressions.nominal_callable_projections,
+                "numeric-conversion" => &mut local.expressions.numeric_conversion_destinations,
                 _ => return Err(NodeBindingError::MissingNode),
             };
             if map.insert(span, ty).is_some() {

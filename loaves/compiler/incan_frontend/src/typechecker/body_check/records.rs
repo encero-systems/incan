@@ -43,7 +43,7 @@ mod fixtures;
 mod projections;
 
 #[cfg(test)]
-use fixtures::fixture;
+use fixtures::{admitted_row, fixture};
 use fixtures::{default_writers, local_fields};
 pub(crate) use fixtures::{
     fixture_record, produce_closed_declaration, produce_final_record, produce_local_record, verify_fixture,

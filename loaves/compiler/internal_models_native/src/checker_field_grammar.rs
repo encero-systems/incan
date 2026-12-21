@@ -193,7 +193,7 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
         "type" => {
             match selector {
                 "expr" | "body-expr" | "assignment" | "destination" => {}
-                "vocabulary-expr" | "nominal-callable" if node => {}
+                "vocabulary-expr" | "nominal-callable" | "numeric-conversion" if node => {}
                 _ => return unsupported(selector),
             }
             type_end(values, 0, 0)

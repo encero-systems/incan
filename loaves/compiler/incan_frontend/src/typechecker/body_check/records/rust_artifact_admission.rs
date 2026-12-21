@@ -10,9 +10,11 @@ use std::collections::{BTreeMap, HashMap};
 const RUST_ARTIFACT: &str = "artifact-rust";
 const CHECKED_CALLS: &str = "checked_calls";
 
-/// Project checked Rust calls at their exact source call sites.
+/// Project one checked Rust call per source site: the calls themselves, or the conversion of each element of a list
+/// argument.
 pub(super) fn project_checked_calls(
     positions: &Positions,
+    selector: &str,
     values: &HashMap<Span, RustCheckedCall>,
     fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
@@ -20,10 +22,49 @@ pub(super) fn project_checked_calls(
         let mut row = vec![
             RUST_ARTIFACT.into(),
             positions.nodes.anchor(*span)?.path,
-            CHECKED_CALLS.into(),
+            selector.into(),
         ];
         rust_call_fields(positions, value, &mut row, 0)?;
         fields.push(row);
+    }
+    Ok(())
+}
+
+/// Project the ordered Rust calls that adapt one argument, or reach one native field, at its expression.
+pub(super) fn project_call_lists(
+    positions: &Positions,
+    selector: &str,
+    values: &HashMap<Span, Vec<RustCheckedCall>>,
+    fields: &mut Rows,
+) -> Result<(), NodeBindingError> {
+    for (span, calls) in values {
+        let mut row = vec![
+            RUST_ARTIFACT.into(),
+            positions.nodes.anchor(*span)?.path,
+            selector.into(),
+            calls.len().to_string(),
+        ];
+        for call in calls {
+            rust_call_fields(positions, call, &mut row, 0)?;
+        }
+        fields.push(row);
+    }
+    Ok(())
+}
+
+/// Restore the ordered Rust calls of one adapted argument or field.
+pub(super) fn restore_call_list(
+    positions: &Positions,
+    target: &mut HashMap<Span, Vec<RustCheckedCall>>,
+    span: Span,
+    values: &mut std::slice::Iter<'_, String>,
+) -> Result<(), NodeBindingError> {
+    let count = read_number(values)?;
+    let calls = (0..count)
+        .map(|_| read_rust_call(positions, values, 0))
+        .collect::<Result<Vec<_>, _>>()?;
+    if target.insert(span, calls).is_some() {
+        return Err(NodeBindingError::MissingNode);
     }
     Ok(())
 }

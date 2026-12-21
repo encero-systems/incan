@@ -315,6 +315,7 @@ pub(super) fn project_expressions(
         ("assignment", &expressions.assignment_binding_types),
         ("destination", &expressions.value_destination_types),
         ("nominal-callable", &expressions.nominal_callable_projections),
+        ("numeric-conversion", &expressions.numeric_conversion_destinations),
     ] {
         for (span, ty) in values {
             let selector = if selector == "expr" && expressions.unchecked_vocabulary_spans.contains(span) {

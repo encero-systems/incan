@@ -51,6 +51,19 @@ pub(crate) fn verify_fixture_with_loaves(
     verify_checked_fixture(source, &mut fields, program, checker, owner)
 }
 
+/// Admit one projected row as the record schema does when a build publishes it.
+#[cfg(test)]
+pub(super) fn admitted_row(row: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let field = internal_models_native::CanonicalField {
+        family: row[0].clone(),
+        node: row[1].clone(),
+        selector: row[2].clone(),
+        values: row[3..].to_vec(),
+    };
+    internal_models_native::validate_field(&field)
+        .map_err(|fault| format!("{} {} is refused: {fault:?}", row[0], row[2]).into())
+}
+
 /// Reconstruct one independently checked owner and compare every native field with its cold checked value.
 fn verify_checked_fixture(
     source: &str,
