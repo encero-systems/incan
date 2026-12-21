@@ -117,6 +117,10 @@ const FORMS: &[Form] = &[
         source: "from shapes import Label, Titled, label\n\ndef use(text: str) -> str:\n    return label(text).title()\n",
     },
     Form {
+        name: "calls inside a comprehension and inside each other",
+        source: "from shapes import size\n\ndef use(texts: list[str]) -> list[int]:\n    return [size(str(size(text))) for text in texts if size(text) > 1]\n",
+    },
+    Form {
         name: "a guarded match on a borrowed value",
         source: "from shapes import Shape\n\ndef use(shape: Borrowed[Shape], limit: int) -> int:\n    match shape:\n        Shape.Sized(label, size) if size > limit => return len(label.text)\n        _ => return 0\n",
     },
