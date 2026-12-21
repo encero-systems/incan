@@ -876,22 +876,41 @@ impl PlanReader {
         let Some(path) = incan_driver::invocation_inputs::setting("INCAN_NATIVE_FINGERPRINT_REPORT") else {
             return Ok(());
         };
-        let mut rows = self
-            .function_inputs
-            .iter()
-            .map(|(name, input)| {
-                format!(
-                    "{}\t{}\t{}\t{}",
-                    input.identity(),
-                    name,
-                    input.fingerprint(),
-                    input.partition()
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut rows = match &self.declarations {
+            ReaderDeclarations::Checked { .. } => self.checked_fingerprint_rows().map_err(DriverError::Invocation)?,
+            ReaderDeclarations::Positioned { .. } => self
+                .function_inputs
+                .iter()
+                .map(|(name, input)| {
+                    format!(
+                        "{}\t{}\t{}\t{}",
+                        input.identity(),
+                        name,
+                        input.fingerprint(),
+                        input.partition()
+                    )
+                })
+                .collect::<Vec<_>>(),
+        };
         rows.sort();
         std::fs::write(path, format!("{}\n", rows.join("\n")))
             .map_err(|error| DriverError::Invocation(format!("cannot write native fingerprint report: {error}")))
+    }
+
+    /// Report each executable checked owner under its native name, with the leased checked body input its tracked
+    /// rustc input carries and the codegen unit its name selects.
+    fn checked_fingerprint_rows(&self) -> Result<Vec<String>, String> {
+        let mut rows = Vec::new();
+        for (position, owner) in self.query_owners.iter().enumerate() {
+            if !owner.has_executable(self.injected_bodies.get(&owner.name)) {
+                continue;
+            }
+            if let Some(input) = self.checked_body_input(position, &owner.name)? {
+                let partition = stable_partition(&owner.name);
+                rows.push(format!("{}\t{}\t{input}\t{partition}", owner.name, owner.name));
+            }
+        }
+        Ok(rows)
     }
 }
 
