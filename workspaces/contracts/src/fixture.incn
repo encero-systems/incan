@@ -334,8 +334,11 @@ pub def fixture_files(fixture: Fixture) -> Result[Dict[str, bytes], str]:
 
 
 def test_authority(fixture: Fixture) -> str:
-    """Declare file and environment grants only for the existing cases that operate on their staged fixtures."""
+    """Select the launch policy for cases that access staged files or invoke the installed toolchain."""
     name = fixture.case_name()
+    if name == "testing/outcomes/test_compiler_lock_identity":
+        # The child Oven builds and tests a project through the installed compiler, linker, and Bakery.
+        return "\n[tool.incan.authority.environments.test]\nmode = \"observe\"\n"
     scratch = name == BUILTIN_SCRATCH_CASE
     filesystem = name in ["testing/std/test_file_lock", "testing/std/test_file_mapping"]
     if not scratch and not filesystem:

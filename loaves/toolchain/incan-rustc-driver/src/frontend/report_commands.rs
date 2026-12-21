@@ -21,6 +21,7 @@ pub(crate) fn publish_checked_program(
         dependencies.graph_body_output,
         false,
         None,
+        None,
     )?;
     checked_program::return_retained_namespaces(&mut program, &dependencies.graph_body_records);
     dependencies.graph_body_records.settle_namespace_retention();
@@ -52,6 +53,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         dependencies.graph_body_records(),
         dependencies.graph_body_output,
         dependencies.collect_codegraph,
+        None,
         None,
     )?;
     let linked_static_exports = prepare_native_executable_surface(&program)?

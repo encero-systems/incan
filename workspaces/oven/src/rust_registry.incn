@@ -17,10 +17,10 @@ from std.json import JsonValue
 from bakery import bakery, claim
 from files import read_json
 from json_fields import array_value, field, required_flag, required_items, required_text, string_value, strings
-from intake import ManifestReader, resolved_lock_text
+from intake import ManifestReader, selected_lock
 from home import standard_artifact_dir, standard_library_dir
 from home_paths import TOOLCHAIN
-from lock_format import OvenLock, lock_path, read_lock, read_lock_text, recorded_bindings
+from lock_format import OvenLock, lock_path, read_lock, recorded_bindings
 from loaf_local_graph import LocalFacet
 from native_closure_input import NativeClosureInput, native_bindings
 from native_references import closure_reference, native_anchors
@@ -196,10 +196,7 @@ def selected_project_lock(path: Path, reader: ManifestReader) -> Result[Option[O
     reconciliation names it, else the root's lock file, else nothing.
     """
     match path.parent().resolve():
-        Ok(root) =>
-            match resolved_lock_text(reader, lock_path(root).0):
-                Some(text) => return Ok(Some(read_lock_text(text, path.0)?))
-                None => pass
+        Ok(root) => return selected_lock(reader, lock_path(root))
         # A root that does not resolve was never reconciled in memory; its lock file, if any, is read below.
         Err(_) => pass
     if not path.is_file():
@@ -217,18 +214,23 @@ pub def project_registry(
     if not use_project_lock or project == "" or not Path(project).joinpath("loaf.toml").is_file():
         return Ok(registry)
     path = lock_path(Path(project))
-    # A missing or stale lock file is never rewritten here: a closure this process resolved in memory selects instead,
-    # and a lock another toolchain wrote pins nothing.
+    # A closure this process resolved in memory selects first. A committed lock can constrain this version's
+    # selection across builds when its exact producers are available.
     lock = match selected_project_lock(path, reader)?:
         Some(value) => value
         None => return Ok(registry)
-    toolchain = load_toolchain()?
-    identity = compiler_fingerprint(toolchain)?
-    if lock.toolchain.version != TOOLCHAIN or lock.toolchain.identity != identity:
-        trace(f"lock stale {path.0}: toolchain {lock.toolchain.version} ({lock.toolchain.identity}), not {TOOLCHAIN} ({identity})")
+    if lock.toolchain.version != TOOLCHAIN:
+        trace(f"lock stale {path.0}: toolchain {lock.toolchain.version} -> {TOOLCHAIN}")
         return Ok(registry)
+    bindings = match recorded_bindings(lock, registry.units):
+        Ok(found) => found
+        Err(reason) =>
+            if lock.toolchain.identity == compiler_fingerprint(load_toolchain()?)?:
+                return Err(reason)
+            trace(f"lock stale {path.0}: {reason}")
+            return Ok(registry)
     mut selected = registry.clone()
-    selected.recorded_bindings = recorded_bindings(lock, registry.units)?
+    selected.recorded_bindings = bindings
     selected.installation_bindings = []
     selected.resolution_mode = lock.mode
     return Ok(selected)
@@ -363,27 +365,23 @@ pub def selected_registry(
 
 pub def selected_source_registry(
     registry: RegistryUnits,
-    root: Path,
     facets: list[LocalFacet],
     profile: str,
     readings: NativeClosureInput,
 ) -> Result[RegistryUnits, str]:
     """Resolve and import source registry inputs after binding the selected standard generation."""
     mut source_registry = registry.clone()
-    bind_installed_standard_registry(source_registry, root, facets, readings)?
+    bind_installed_standard_registry(source_registry, facets, readings)?
     return selected_registry(source_registry, facets, profile)
 
 
 pub def bind_installed_standard_registry(
     mut registry: BorrowedMut[RegistryUnits],
-    root: Path,
     facets: Borrowed[list[LocalFacet]],
     readings: NativeClosureInput,
 ) -> Result[None, str]:
-    """Use installed registry bindings for a source graph rooted at a selected standard Loaf."""
-    if not standard_source_root(root)?:
-        return Ok(None)
-    return bind_standard_registry_facets(registry, root.parent(), facets, readings)
+    """Keep every reached standard producer's installed registry bindings, regardless of the consumer root."""
+    return bind_standard_registry_facets(registry, physical_standard_library()?, facets, readings)
 
 
 pub def bind_standard_registry_facets(
@@ -393,7 +391,8 @@ pub def bind_standard_registry_facets(
     readings: NativeClosureInput,
 ) -> Result[None, str]:
     """
-    Keep the installed producer's exact registry edges when rebuilding a standard source Loaf.
+    Keep the installed producer's exact registry edges when rebuilding a standard source Loaf. Facets name their
+    projects by physical path, so `stdlib` is the physical standard-library directory.
 
     1. Find the installed standard providers for the selected source graph.
     2. Bind their declared registry aliases to the exact catalog entries recorded at publication.
@@ -442,7 +441,15 @@ pub def bind_standard_registry_facets(
 
 pub def standard_source_root(root: Path) -> Result[bool, str]:
     """Whether a resolved source project is a child of the selected standard-library directory."""
-    return Ok(root.parent().0 == standard_library_dir()?.0)
+    return Ok(root.parent().0 == physical_standard_library()?.0)
+
+
+def physical_standard_library() -> Result[Path, str]:
+    """
+    The selected standard-library directory by its physical path, as resolved source projects name their parent, also
+    when the toolchain directory is reached through a link.
+    """
+    return standard_library_dir()?.resolve().map_err((error) => f"cannot {error.message()}")
 
 
 pub def resolve_registry(

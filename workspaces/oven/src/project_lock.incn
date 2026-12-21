@@ -17,6 +17,7 @@ from intake import (
     read_digests,
     read_manifest_snapshot,
     read_project,
+    project_lock_file,
     remember_resolved_lock,
     restrict_git_pins,
 )
@@ -31,8 +32,6 @@ from lock_format import (
     OvenLock,
     graph_identity,
     lock_path,
-    lock_text,
-    read_lock,
     validate_mode,
     write_lock,
 )
@@ -58,7 +57,7 @@ from rust_registry import (
 from store_path_conversion import ClientStoreAdmission
 from target_selection import cross_target
 from rust_target import target_configuration
-from toolchain import load_toolchain, rust_compiler
+from toolchain import Toolchain, load_toolchain, rust_compiler
 from unit import discovered_project
 from unit_freshness import compiler_fingerprint
 from error_text import intake_result
@@ -68,7 +67,7 @@ const SETTLED_LOCK: str = "incan.oven.settled-lock/2"
 
 
 pub model LockResult:
-    """The root identity and mode of a resolved lock, and whether this command published it."""
+    """The root identity, mode, and first difference from the recorded lock."""
 
     pub name: str
     pub version: str
@@ -81,6 +80,7 @@ pub model LockResult:
     # A changed resolution's closure and the first lock dimension it changed, when this command did not publish it.
     pub resolved: Option[OvenLock] = None
     pub difference: str = ""
+    pub build_only: bool = false
     # One line for each local Loaf this lock admitted by copy from its directory.
     pub admitted: list[str] = []
     # A source query needs today's selection even if the existing lock already agrees with it.
@@ -111,23 +111,30 @@ pub def resolve_source_lock(
         None => return Err("source lock resolution returned no selection")
 
 
-pub def locked_report(result: LockResult) -> list[str]:
-    """What `oven lock` prints: each local Loaf it admitted, `locked NAME VERSION (MODE)`, then untested bounds."""
-    return result.admitted + [f"locked {result.name} {result.version} ({result.mode})"] + result.untested
+pub def locked_report(result: LockResult, check: bool = false) -> list[str]:
+    """Report the selected project, any build-only refresh, and untested bounds."""
+    project = f"{result.name} {result.version} ({result.mode})"
+    if check:
+        return result.admitted + [f"lock {project} is current"] + result.untested
+    mut lines = result.admitted + [f"locked {project}"]
+    if result.build_only:
+        lines.append(result.difference)
+    return lines + result.untested
 
 
 pub model LockCommand:
-    """The path and optional version mode accepted by `oven lock`, and the pins `oven update` moves."""
+    """The root path, version mode, and write policy for `oven lock`, with pins `oven update` moves."""
 
     pub path: str
     pub mode: str = ""
+    pub check: bool = false
     # The Git revisions, keyed as `GitRequest.key` keys them, and the admitted local Loaves, keyed by `local_key`,
     # that resolve or are admitted again instead of keeping their lock pins.
     pub moving: list[str] = []
 
 
 pub def parse_lock_command(arguments: list[str]) -> Result[LockCommand, str]:
-    """Parse `oven lock [--versions MODE] PATH`, defaulting PATH to the current directory."""
+    """Parse `oven lock [--check] [--versions MODE] [PATH]`, defaulting PATH to the current directory."""
     mut command = LockCommand(path=".")
     mut path_seen = false
     mut index = 0
@@ -138,6 +145,10 @@ pub def parse_lock_command(arguments: list[str]) -> Result[LockCommand, str]:
                 return Err("`--versions` needs a value")
             command.mode = validate_mode(arguments[index + 1])?
             index += 2
+            continue
+        if argument == "--check":
+            command.check = true
+            index += 1
             continue
         if argument.startswith("-"):
             return Err(refused_option(argument))
@@ -150,16 +161,30 @@ pub def parse_lock_command(arguments: list[str]) -> Result[LockCommand, str]:
 
 
 pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
-    """Resolve and publish the explicit root project, reporting its selected sticky mode."""
+    """Compare the explicit root's lock against today's resolution, publishing only in write mode."""
     mut admission = ClientStoreAdmission()
     match root_project(Path(command.path))?:
         None => return Err(f"{command.path}: no root loaf.toml")
         Some(root) =>
             reader = ManifestReader()
             restrict_git_pins(reader, false, command.moving)
-            mut result = reconcile(root, "debug", FeatureRequest(), {}, reader, command.mode, false, true, admission)?
+            mut result = reconcile(
+                root, "debug", FeatureRequest(), {}, reader, command.mode, false, not command.check, admission,
+                check=command.check,
+            )?
             result.admitted = admission_lines(reader)
             return Ok(result)
+
+
+pub def reconcile_source_lock(
+    path: Path, existing: Option[OvenLock], mut generated: BorrowedMut[OvenLock], identity: str,
+    check: bool,
+) -> Result[bool, str]:
+    """Seal a source lock for the active compiler, or report the same exact-build difference without writing."""
+    change, _ = compare_resolution(existing, generated, identity, true, check=check)?
+    if check:
+        require_current_lock(path, existing is None, change)?
+    return Ok(change != "")
 
 
 pub def ensure_project_lock(
@@ -189,10 +214,12 @@ pub def ensure_project_lock_with_admission(
 
     Only `oven lock`, `oven add` and `oven update` write oven.lock. Here a missing or stale lock keeps its file as it
     is: the command selects the closure resolved in memory, and a stale lock is reported as one notice naming
-    `oven lock`, which this returns.
+    `oven lock`, which this returns. A compiler-only change selects the active build in memory without a stale notice;
+    locked execution still requires the recorded compiler.
 
     1. A lock last reconciled to no change, under the same question, is not resolved again while it and the one
-       manifest that reconciliation read keep the identities they had.
+       manifest that reconciliation read keep the identities they had. A settled lock from another build of this
+       version still selects its closure sealed for the active build, as its reconciliation did.
     2. Otherwise reconcile without publishing, and retain a no-change result for the next command.
     3. A changed resolution is selected in memory; a lock file it differs from is stale.
     """
@@ -200,14 +227,16 @@ pub def ensure_project_lock_with_admission(
         None => return Ok(None)
         Some(root) =>
             # 1. An edit to a source changes nothing a lock is resolved from.
-            mut question = settled_question(profile, request, substitutes, locked)?
+            toolchain = load_toolchain()?
+            identity = compiler_fingerprint(toolchain)?
+            mut question = settled_question(toolchain, identity, profile, request, substitutes, locked)?
             mut lock = ""
             if lock_path(root).is_file():
                 lock = content_identity(lock_path(root))?
                 if standard_source_root(root)?:
                     question += "\ninstalled-standard-registry"
             if settled(root, question, lock)?:
-                return Ok(None)
+                return select_active_build(root, identity, reader)
             # 2. Only a no-change result is retained, for the lock bytes it compared against.
             result = reconcile(root, profile, request, substitutes, reader, "", locked, false, admission)?
             if not result.changed and result.interop == 0:
@@ -216,8 +245,8 @@ pub def ensure_project_lock_with_admission(
             match result.resolved:
                 None => return Ok(None)
                 Some(resolved) =>
-                    remember_resolved_lock(reader, lock_path(root).0, lock_text(resolved)?)
-                    if lock == "":
+                    remember_resolved_lock(reader, lock_path(root).0, resolved)
+                    if lock == "" or result.build_only:
                         return Ok(None)
                     return Ok(
                         Some(
@@ -227,18 +256,19 @@ pub def ensure_project_lock_with_admission(
 
 
 def settled_question(
+    toolchain: Toolchain,
+    identity: str,
     profile: str,
     request: FeatureRequest,
     substitutes: Dict[str, str],
     locked: bool,
 ) -> Result[str, str]:
     """
-    Everything a root's lock is resolved from besides its own manifest and lock: the request, the toolchain and the
-    registry closure it ships, as one selection.
+    Everything a root's lock is resolved from besides its own manifest and lock: the request, the toolchain with its
+    compiler build `identity` and the registry closure it ships, as one selection.
     """
-    toolchain = load_toolchain()?
     closure = observe(Path(toolchain.registry_units))?
-    mut parts = [SETTLED_LOCK, TOOLCHAIN, compiler_fingerprint(toolchain)?, toolchain.registry_units_identity]
+    mut parts = [SETTLED_LOCK, TOOLCHAIN, identity, toolchain.registry_units_identity]
     parts.append(closure.stamp)
     parts.append(profile)
     target = cross_target()
@@ -254,6 +284,27 @@ def settled_question(
 def content_identity(path: Path) -> Result[str, str]:
     """A file's identity by its bytes alone; a restored modification time or an unchanged size hides no edit."""
     return Ok(f"sha256:{file_digest(path)?}")
+
+
+def select_active_build(root: Path, identity: str, reader: ManifestReader) -> Result[Option[str], str]:
+    """
+    Select a settled lock's closure for this command, parsing its file once for every reader of the preparation. A lock
+    of the active compiler build is selected from its file; one from another build of this version selects the same
+    producers sealed for the active build.
+    """
+    path = lock_path(root)
+    if let Some(mut known) = project_lock_file(reader, path)?:
+        if known.toolchain.identity != identity:
+            _ = seal_for_build(known, identity)?
+            remember_resolved_lock(reader, path.0, known)
+    return Ok(None)
+
+
+def seal_for_build(mut lock: BorrowedMut[OvenLock], identity: str) -> Result[str, str]:
+    """Seal the lock's producer graph for the compiler build `identity` and return that seal."""
+    lock.toolchain.identity = identity
+    lock.graph = graph_identity(lock)?
+    return Ok(lock.graph.clone())
 
 
 def settled(root: Path, question: str, lock: str) -> Result[bool, str]:
@@ -332,6 +383,7 @@ def reconcile(
     write: bool,
     mut admission: BorrowedMut[ClientStoreAdmission],
     sources: bool = false,
+    check: bool = false,
 ) -> Result[LockResult, str]:
     """
     Resolve today's local and shipped-unit graph, retain valid pins, then compare or publish the generated lock.
@@ -339,13 +391,12 @@ def reconcile(
     1. Read and authenticate an existing lock before it can constrain selection.
     2. Choose the explicit mode, else the one the existing lock records under any toolchain, else the default.
     3. Resolve with valid existing producer pins and construct the complete format-1 graph.
-    4. Refuse a locked change; publish a changed lock only when `write`, else return its closure for memory.
+    4. Refuse a change in check or locked mode. Publish changes in write mode or return the closure for memory.
     """
     path = lock_path(root)
     mut existing: Option[OvenLock] = None
-    if path.is_file():
-        existing = Some(read_lock(path)?)
-    if locked and existing is None:
+    existing = project_lock_file(reader, path)?
+    if (locked or check) and existing is None:
         return Err(f"{path.0} is missing; run `oven lock`")
     toolchain = load_toolchain()?
     identity = compiler_fingerprint(toolchain)?
@@ -353,10 +404,11 @@ def reconcile(
         # A locked command reads every Git revision at the commit the lock pins and resolves none.
         restrict_git_pins(reader, true, [])
         if let Some(known) = existing:
-            if known.toolchain.version != TOOLCHAIN or known.toolchain.identity != identity:
-                return Err(
-                    f"{path.0} records toolchain {known.toolchain.version} ({known.toolchain.identity}), not {TOOLCHAIN} ({identity}); run `oven lock`",
-                )
+            if known.toolchain.version != TOOLCHAIN:
+                return Err(f"{path.0} records toolchain {known.toolchain.version}, active {TOOLCHAIN}; run `oven lock`")
+            if known.toolchain.identity != identity:
+                change = build_identity_change(known.toolchain.identity, identity)
+                return Err(f"{path.0} differs in {change}; run `oven lock`")
     mode = selected_mode(existing, requested_mode)
     rustc = rust_compiler(toolchain)
     configuration = target_configuration(rustc)?
@@ -374,45 +426,41 @@ def reconcile(
     if let Some(known) = existing:
         if keeps_existing(known, requested_mode, mode):
             registry.recorded_bindings = retained_bindings(known, facets, registry.units)?
-    bind_installed_standard_registry(registry, root, facets, toolchain.native_closures)?
+    bind_installed_standard_registry(registry, facets, toolchain.native_closures)?
     selected = resolve_registry(registry, facets, profile, root.0)?
     mut generated = resolved_lock(root, mode, identity, configuration.triple, facets, selected, reader)?
     projects = [("", root.0)] + [(facet_package(facet), facet.project) for facet in facets]
     generated.interop = local_interop(root.0, projects, reader)?
-    generated.graph = graph_identity(generated)?
+    change, build_only = compare_resolution(existing, generated, identity, write or sources or check, check=check)?
+    if check:
+        require_current_lock(path, false, change)?
     root_entry = root_loaf(generated)?
-    changed = existing is None or not same_resolution(existing, generated)
-    if locked and changed:
-        return Err(f"{path.0} would change at {difference(existing, generated)}; run `oven lock`")
+    if locked and change != "":
+        return Err(f"{path.0} would change at {change}; run `oven lock`")
     if sources:
         return Ok(
             LockResult(
-                name=root_entry.name, version=root_entry.version, mode=mode, changed=changed,
+                name=root_entry.name, version=root_entry.version, mode=mode, changed=change != "",
                 sources=Some(SourceLock(lock=generated, local=[facet.project for facet in facets])),
             ),
         )
-    mut resolved: Option[OvenLock] = None
-    mut changed_at = ""
-    if changed:
-        changed_at = difference(existing, generated)
-        if write:
-            write_lock(path, generated)?
-            trace(f"lock refreshed {path.0} graph={generated.graph}")
-        else:
-            resolved = Some(generated.clone())
-            trace(f"lock resolved in memory {path.0} graph={generated.graph}")
-    return Ok(
-        LockResult(
-            name=root_entry.name,
-            version=root_entry.version,
-            mode=mode,
-            changed=changed,
-            interop=len(generated.interop),
-            untested=untested_bounds(facets, registry.units, selected)?,
-            resolved=resolved,
-            difference=changed_at,
-        ),
+    mut result = LockResult(
+        name=root_entry.name,
+        version=root_entry.version,
+        mode=mode,
+        changed=change != "",
+        interop=len(generated.interop),
+        untested=untested_bounds(facets, registry.units, selected)?,
+        difference=change,
+        build_only=build_only,
     )
+    if change != "" and write:
+        write_lock(path, generated)?
+        trace(f"lock refreshed {path.0} graph={generated.graph}")
+    elif change != "" or build_only:
+        trace(f"lock resolved in memory {path.0} graph={generated.graph}")
+        result.resolved = Some(generated)
+    return Ok(result)
 
 
 def refuse_unmanaged_providers(projects: list[str], reader: ManifestReader) -> Result[None, str]:
@@ -559,7 +607,7 @@ def resolved_lock(
     registry: RegistryUnits,
     reader: ManifestReader,
 ) -> Result[OvenLock, str]:
-    """Project the selected local and compiled registry graph into format 1, then seal its semantic identity."""
+    """Project the selected local and compiled registry graph into format 1, before adding interop facts and sealing its semantic identity."""
     placement = editor_placement(reader)
     original = match placement:
         Some(overlay) => overlay.original_path(root)
@@ -584,15 +632,15 @@ def resolved_lock(
     refuse_two_commits(loaves)?
     for unit in registry.units:
         loaves.append(toolchain_entry(unit, registry.units, facets, registry.bindings, target)?)
-    mut lock = OvenLock(
-        format=1,
-        mode=mode,
-        graph="",
-        toolchain=LockToolchain(version=TOOLCHAIN, identity=identity),
-        loaves=loaves,
+    return Ok(
+        OvenLock(
+            format=1,
+            mode=mode,
+            graph="",
+            toolchain=LockToolchain(version=TOOLCHAIN, identity=identity),
+            loaves=loaves,
+        ),
     )
-    lock.graph = graph_identity(lock)?
-    return Ok(lock)
 
 
 def local_entry(
@@ -813,29 +861,67 @@ def root_loaf(lock: OvenLock) -> Result[LockLoaf, str]:
     return Err("resolved lock has no root Loaf")
 
 
-def same_resolution(existing: Option[OvenLock], generated: OvenLock) -> bool:
-    """Compare semantic graph, mode and format independently of generated table order."""
+def compare_resolution(
+    existing: Option[OvenLock], mut generated: BorrowedMut[OvenLock], identity: str, current_build: bool,
+    check: bool = false,
+) -> Result[tuple[str, bool], str]:
+    """
+    Compare producer selection under the recorded stamp, then seal the generated lock for the active compiler.
+
+    Read-only ordinary commands select a compiler-only change in memory without reporting a stale dependency graph.
+    Explicit refresh, source resolution and check mode also surface the compiler change to their callers.
+    """
+    # Keep the short active seal while comparing a different compiler's selected producer graph.
+    active_graph = seal_for_build(generated, identity)?
+    mut change = "the missing lock"
+    mut build_only = false
     if let Some(known) = existing:
-        return known.format == generated.format and known.mode == generated.mode and known.graph == generated.graph
-    return false
+        if (
+            known.toolchain.version == generated.toolchain.version and known.toolchain.identity != identity
+            and known.graph != active_graph
+        ):
+            generated.toolchain.identity = known.toolchain.identity
+            generated.graph = graph_identity(generated)?
+        change = difference(known, generated)
+        if change == "" and known.toolchain.identity != identity:
+            build_only = true
+            if current_build:
+                change = build_identity_change(known.toolchain.identity, identity)
+    if check:
+        return Ok((change, build_only))
+    generated.toolchain.identity = identity
+    generated.graph = active_graph
+    return Ok((change, build_only))
 
 
-def difference(existing: Option[OvenLock], generated: OvenLock) -> str:
-    """Name the first user-actionable lock dimension that changed."""
-    if let Some(known) = existing:
-        if known.toolchain != generated.toolchain:
-            return f"toolchain {known.toolchain.version} -> {generated.toolchain.version}"
-        if known.mode != generated.mode:
-            return f"version mode {known.mode} -> {generated.mode}"
-        known_root = root_loaf(known)
-        generated_root = root_loaf(generated)
-        interop = interop_difference(known.interop, generated.interop)
-        if interop != "":
-            return interop
-        if known_root != generated_root:
-            return "the root Loaf or one of its dependency edges"
-        return "the resolved dependency graph"
-    return "the missing lock"
+def require_current_lock(path: Path, missing: bool, change: str) -> Result[None, str]:
+    """Report a missing or stale lock without requesting a generated replacement."""
+    if missing:
+        return Err(f"{path.0} is missing; run `oven lock`")
+    if change != "":
+        return Err(f"{path.0} is stale ({change}); run `oven lock` to update it")
+    return Ok(None)
+
+
+def difference(known: OvenLock, generated: OvenLock) -> str:
+    """Name the first changed resolution fact, or return an empty string for equal resolutions."""
+    if known.toolchain.version != generated.toolchain.version:
+        return f"toolchain {known.toolchain.version} -> {generated.toolchain.version}"
+    if known.mode != generated.mode:
+        return f"version mode {known.mode} -> {generated.mode}"
+    if known.graph == generated.graph:
+        return ""
+    interop = interop_difference(known.interop, generated.interop)
+    if interop != "":
+        return interop
+    if root_loaf(known) != root_loaf(generated):
+        return "the root Loaf or one of its dependency edges"
+    return "the resolved dependency graph"
+
+
+def build_identity_change(known: str, active: str) -> str:
+    """Spell a build-only difference without repeating the version shared by both builds."""
+    return f"toolchain build identity ({known} -> {active})"
 
 
 def facet_package(facet: LocalFacet) -> str:

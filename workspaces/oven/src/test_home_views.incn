@@ -3,7 +3,7 @@
 from std.fs import Path
 from home_paths import BAKERY_OVERRIDE, BakeryLocation
 from engine_client import admitted_installation, project_view_name, record_installation
-from home_views import bind_home_view
+from home_views import REBIND_COMMAND, bind_home_view, rebind_home_view
 from pub::incan_platform.store import HOME_VIEW, begin, commit, get, put
 from store_path_conversion import snapshot
 from scratch import scratch_directory
@@ -37,6 +37,36 @@ pub def test_each_home_binds_its_own_view_of_its_configured_bakery() -> Result[N
         Some(view) => return Err(f"an invocation's INCAN_BAKERY was bound to the home as {view}")
         None => pass
     assert not third.joinpath("bakery.view").exists()
+    return Ok(None)
+
+
+pub def test_a_replaced_bakery_is_refused_with_its_recovery_and_rebind_binds_the_new_one() -> Result[None, str]:
+    """
+    Another bakery at a home's configured place is refused with the cause and `oven bakery rebind`; rebinding draws a
+    view of the new bakery that later builds keep, a second rebind keeps it, and an `INCAN_BAKERY` bakery is refused.
+    """
+    scratch = scratch_directory()?
+    shared = scratch.path().joinpath("shared")
+    home = scratch.path().joinpath("home")
+    io_result(home.mkdir(true, true))?
+    configured = BakeryLocation(path=shared, source="config")
+    first_view = bound(bind_home_view(home, configured)?)?
+    _ = io_result(shared.rename(scratch.path().joinpath("replaced")))?
+    match bind_home_view(home, configured):
+        Ok(view) => return Err(f"a replaced bakery kept the view {view}")
+        Err(reason) =>
+            assert "the bakery was replaced" in reason, reason
+            assert f"run `{REBIND_COMMAND}`" in reason, reason
+    rebound, created = rebind_home_view(home, configured)?
+    assert created, "rebinding a replaced bakery kept the old view"
+    assert rebound != first_view, "rebinding reused the replaced bakery's view"
+    assert bound(bind_home_view(home, configured)?)? == rebound, "a build after rebinding drew another view"
+    assert rebind_home_view(home, configured)? == (rebound, false), "a second rebind replaced a current binding"
+    override = BakeryLocation(path=shared, source=BAKERY_OVERRIDE)
+    match rebind_home_view(home, override):
+        Ok(_) => return Err("an invocation's INCAN_BAKERY was bound to the home")
+        Err(reason) => assert BAKERY_OVERRIDE in reason, reason
+    assert field(home, "home_view")? == rebound
     return Ok(None)
 
 

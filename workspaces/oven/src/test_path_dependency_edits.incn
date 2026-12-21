@@ -11,6 +11,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.store import keys_with_prefix
+from benchmark_graph_frames import require_graph_read_budget
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import decode_record_key
 from compiler_source_projection import SourceFamily
@@ -166,8 +167,9 @@ def value_call_shape_modules(store: Path) -> Result[list[str], str]:
 pub def test_an_edit_after_a_dependency_declaration_leaves_its_reader_checked() -> Result[None, str]:
     """
     A longer body after the declaration a program calls leaves that declaration in place, so the program's checked
-    body is reused and the program prints what it printed before. An unchanged helper calling a dependency enum's
-    generated member also remains reusable when a different consumer module changes.
+    body is reused and the program prints what it printed before, reading only the frames its graph demands select.
+    An unchanged helper calling a dependency enum's generated member also remains reusable when a different consumer
+    module changes.
     """
     scratch = scratch_directory()?
     app = path_dependency_fixture(scratch.path(), "greeting", "greeting()")?
@@ -188,6 +190,8 @@ pub def test_an_edit_after_a_dependency_declaration_leaves_its_reader_checked() 
     counters = ["body_evaluations", "lowering_demand_evaluations", "plan_function_evaluations", "native_bakes"]
     counts = [proof_count(edited.report, counter)? for counter in counters]
     assert counts == [2, 1, 2, 1], f"dependency edit evaluations {counts:?}, expected [2, 1, 2, 1]"
+    # Every frame the edit reads, in the Bakery and the installation catalog, is one its graph demands select.
+    require_graph_read_budget(edited.report, store, "debug")?
     stop_example_engine(binary, store)?
     return check_generated_enum_member_after_edit(binary, scratch.path().joinpath("generated-enum"))
 

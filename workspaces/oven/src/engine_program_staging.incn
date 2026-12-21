@@ -1,14 +1,18 @@
 """Select and stage the records that accompany a keyed native program."""
 
 from std.fs import Path
+from rust::std::mem import take
 from std.json import JsonValue
 from std.primitives.text import copy_frozen_bytes
 from bakery import fact_file
 from bakery_records import Fact
 from compiler_body_fallbacks import plan_module_origins
-from compiler_body_publication import PreparedCompiledBodies, PreparedSourceInputs, prepare_compiled_bodies, source_origin
+from compiler_body_publication import (
+    BodyPublicationSelection, CompiledBodyInputs, PreparedCompiledBodies, PreparedSourceInputs,
+    prepare_compiled_bodies, source_origin,
+)
 from compiler_body_values import (
-    CoveredBodyOwners, ReachedBodyOwners, SelectedBodyPage, SelectedBodyRecord, encode_body_inventory,
+    ReachedBodyOwners, SelectedBodyPage, encode_body_inventory,
     reached_namespaces, select_body_inventory_except, select_namespace_inventory_except,
 )
 from compiler_graph_records import EditCutoff, EditReaders, PlanImportReach, ReceiptProjectionCache
@@ -16,7 +20,7 @@ from compiler_plan_reads import PlanReads
 from compiler_native_interface import SelectedInterface
 from compiler_plan_modules import PlanModuleAdmissions, plan_module_admissions
 from compiler_plan_values import (
-    AdmittedPlanModule, SelectedPlanModule, plan_reads_changed, select_plan_inventory_except,
+    SelectedPlanModule, plan_reads_changed, select_plan_inventory_except,
     select_plan_modules, stage_plan_selection,
 )
 from compiler_ranked_build import RankedBuildInputs
@@ -73,16 +77,13 @@ pub model SelectedProgramRecords:
     """The pinned inputs carried from selection into native execution and checked-record publication."""
 
     pub origin: str
-    pub bodies: list[SelectedBodyRecord]
+    pub body_selection: BodyPublicationSelection
     pub pages: list[SelectedBodyPage]
     pub checker_page_count: int
     pub ranked: Option[RankedBuildInputs]
-    pub covered: CoveredBodyOwners
-    pub plan_records: list[AdmittedPlanModule]
     pub kept_plans: list[SelectedPlanModule]
     pub kept_plans_unchanged: bool = false
     pub plan_selection: Option[str]
-    pub plan_reads: PlanReads
     pub interface: SelectedInterface
     pub runtime_key: str
     pub previous_link: Option[PreviousLinkMember]
@@ -185,11 +186,15 @@ pub def select_program_records(
     interface = SelectedInterface.select(graph, origin, ready)?
     selected_bodies.extend(interface.inputs(graph, plan_frames)?)
     return Ok(SelectedProgramRecords(
-        origin=origin, bodies=retained_bodies, pages=selected_bodies, checker_page_count=checker_page_count, ranked=checking,
-        covered=covered, plan_records=plan_modules.records, kept_plans=plan_modules.kept,
+        origin=origin, pages=selected_bodies, checker_page_count=checker_page_count, ranked=checking,
+        body_selection=BodyPublicationSelection(
+            selected=Some(graph.clone()), retained=retained_bodies, plan_modules=plan_modules.records, covered=covered,
+            plan_reads=plan_frames,
+        ),
+        kept_plans=plan_modules.kept,
         kept_plans_unchanged=plan_modules.kept_unchanged,
         plan_selection=expected_plan_selection,
-        interface=interface, runtime_key=runtime_key, previous_link=previous_link, plan_reads=plan_frames,
+        interface=interface, runtime_key=runtime_key, previous_link=previous_link,
     ))
 
 
@@ -212,8 +217,10 @@ pub def read_completed_plan_report(
 
 
 pub def stage_program_bodies(
-    request: Borrowed[RecordProgramRequest], produced: Borrowed[Made], transaction: Transaction, graph: Borrowed[Snapshot],
-    projected: Borrowed[PreparedSourceInputs], mut captured_sources: Dict[str, SourceProjection], cutoff: EditCutoff,
+    request: Borrowed[RecordProgramRequest], mut produced: BorrowedMut[Made],
+    transaction: Transaction, graph: Borrowed[Snapshot],
+    mut projected: BorrowedMut[PreparedSourceInputs], mut captured_sources: Dict[str, SourceProjection],
+    cutoff: EditCutoff,
     selected: Borrowed[SelectedProgramRecords], body_output: Path, records: Path, plan_report: Path,
     completed_plan_events: Option[CompletedPlanEvents], provider_shapes: ProviderCallShapeSelection,
     documents: SignatureDocSelection,
@@ -249,30 +256,16 @@ pub def stage_program_bodies(
         checker_record_report_path(output).0,
         reading_checker_sidecar,
     )
-    bodies = prepare_compiled_bodies(
-        request_transaction,
-        ready,
-        output,
-        plan_output,
-        Some(graph),
-        selected.bodies,
-        checker_counts.restored,
-        selected.plan_records,
-        checker_counts.restored_body_ir,
-        selected.covered,
-        projected.keys,
-        projected.positioned,
-        notes,
-        selected.plan_reads,
-        cutoff,
-        request.record_writer,
-        captured_sources,
-        plan_admissions=admissions,
-        completed_plan_events=completed_plan_events,
+    bodies = prepare_compiled_bodies(request_transaction, ready, output, CompiledBodyInputs(
+        plan_output=plan_output, restored=checker_counts.restored, restored_body_ir=checker_counts.restored_body_ir,
+        changed_sources=projected.keys, captured_positions=take(projected.positioned), admission_report=notes,
+        cutoff=cutoff, compiler=request.record_writer,
+        captured_sources=take(captured_sources),
+        plan_admissions=admissions, completed_plan_events=completed_plan_events,
         report_roots=produced.native_bakes == 1 and request.report_lowering, provider_shapes=provider_shapes,
-        ranked_methods=produced.ranked_methods, ranked_rust_witnesses=produced.ranked_rust_witnesses,
+        ranked_methods=take(produced.ranked_methods), ranked_rust_witnesses=take(produced.ranked_rust_witnesses),
         documentation=documents,
-    )?
+    ), selected.body_selection)?
     return Ok((bodies, checker_counts, plan_module_reuses))
 
 
@@ -300,7 +293,9 @@ def admit_program_plans(
     if dispatched is not None and dispatched != selected.plan_selection:
         return Err("successful Plan dispatch differs from the selected module authority")
     admissions = match dispatched:
-        Some(digest) => plan_module_admissions(admission_report, Some(graph), selected.plan_records, Some(digest))?
+        Some(digest) => plan_module_admissions(
+            admission_report, Some(graph), selected.body_selection.plan_modules, Some(digest),
+        )?
         None => plan_module_admissions(admission_report, None, [], None)?
     record_work(Operation.EngineSidecarAuthentication, admission_report.0, reading)
     return Ok(admissions)

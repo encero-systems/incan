@@ -19,7 +19,8 @@ from retained_readings import library_publication_reading
 from retained_reading_records import NATIVE_REVISION, PUBLIC_RUST_SURFACE
 from rust_library_item_paths import linked_record_paths
 from toolchain import NativeCrate, Toolchain
-from unit import CheckedProductRefusal, GRAPH_RUST_RECORDS, UnitDescription, UnitLoaf
+from unit import CheckedInterfaces, CheckedProductRefusal, GRAPH_RUST_RECORDS, UnitDescription, UnitLoaf
+from unit_publication import published_facts
 from unit_sources import SourceGraph
 from unit_freshness import (
     ArtifactIdentities,
@@ -52,6 +53,7 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
         trace(f"{unit.package}: checked-source reuse refused for executable vocabulary or C headers")
         mut refused = unit.clone()
         refused.checked_context = None
+        refused.checked_interfaces = None
         refused.lowering_context = None
         refused.checked_products = None
         refused.checked_product_refusal = Some(reason)
@@ -111,6 +113,7 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
             ],
         )?
     selected.checked_context = Some(context)
+    selected.checked_interfaces = Some(Rc.new(interfaces.selected))
     selected.checked_product_refusal = None
     selected.checked_products = Some(
         loaf_build_dir(unit.project_root, unit.package).joinpath(".products").joinpath(context).0,
@@ -205,6 +208,7 @@ model InterfaceInputs:
     public_abi: list[str] = []
     imported_abi: list[str] = []
     editable_public: bool = false
+    selected: CheckedInterfaces = CheckedInterfaces()
 
 
 def interface_inputs(
@@ -221,6 +225,7 @@ def interface_inputs(
         inputs.complete.extend([loaf.key, loaf.name])
         directory = Path(loaf.dir)
         stem = artifact_stem(loaf.name)
+        mut captured_interface = "absent"
         for extension in ["incnlib", "incnbody"]:
             path = directory.joinpath(f"{stem}.{extension}")
             inputs.complete.append(extension)
@@ -231,9 +236,22 @@ def interface_inputs(
                     if path.is_file():
                         identity = ledger.digest(path)?
             inputs.complete.append(identity)
+            if extension == "incnlib":
+                captured_interface = identity
         manifest = directory.joinpath(f"{stem}.incnlib")
         frozen = frozen_observation(manifest).is_some()
         if frozen or manifest.is_file():
+            if captured_interface == "absent":
+                return Err(f"selected interface appeared during capture: {manifest.0}")
+            # Published semantic facts keep documentation-only changes out of checked records. An unpublished
+            # interface uses the exact digest already captured above; a Rust-only facade has no interface slot.
+            interface = match published_facts(manifest)?:
+                Some(facts) => "facts " + facts
+                None => "interface " + captured_interface
+            if loaf.name in inputs.selected.packages and inputs.selected.packages[loaf.name] != interface:
+                return Err(f"selected interfaces disagree about package {loaf.name}")
+            inputs.selected.packages[loaf.name] = interface
+            inputs.selected.bindings.append(f"{loaf.key}={loaf.name} {interface}")
             fields = library_publication_reading(manifest)?.fields
             revision = text(fields, NATIVE_REVISION)
             if revision != "":
@@ -243,6 +261,7 @@ def interface_inputs(
                 else:
                     inputs.imported_abi.extend([loaf.key, revision])
         inputs.complete.extend(closure_inputs(loaf, unit, identities, locations, anchors, closures)?)
+    inputs.selected.bindings = sorted(inputs.selected.bindings)
     return Ok(inputs)
 
 

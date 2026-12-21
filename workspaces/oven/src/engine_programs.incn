@@ -1,6 +1,6 @@
 """The E1a unit-record producer: obtain today's whole native unit and select its exact payload in a project view."""
 
-from pub::incan_platform.store import stage_put
+from pub::incan_platform.store import stage_delete, stage_put
 from pub::incan_platform.ipc import session_id
 from std.encoding.hex import hexlify
 from std.fs import Path
@@ -11,6 +11,7 @@ from rust::std::mem import drop, take
 from engine_body_selection import body_graph_view, body_reading, select_bodies, trust_mark_key
 from engine_capture import BuildEpoch, InputRole, SelectedHome
 from bakery_records import Fact
+from bakery_selection_roots import displaced_standalone_selectors
 from check_pages import check_page_directory, keep_check_pages
 from compiler_body_publication import LoweringDemandWork, PreparedSourceInputs, source_origin
 from compiler_body_values import reached_body_owners
@@ -31,16 +32,19 @@ pub from engine_native_results import restore_program
 from engine_native_results import executable_payload, stored_program
 from loaf.runtime_source_positions import library_position_sources
 from engine_program_records import (
-    RestoredProgramSelection, SELECTION_KEY, STANDALONE_PROGRAM_PREFIX, decode_standalone_index, encode_selection,
-    program_key, program_view,
+    RestoredProgramSelection, SELECTION_KEY, STANDALONE_PROGRAM_PREFIX, decode_standalone_index,
+    encode_selection, program_key, program_view,
     selected_program_handle,
 )
-from home import StandardPackage, configured_stdlib, dependency_artifact_dir
+from selection_owners import OWNER_KEY, encode_owner, stored_owner
+from engine_view_names import PROJECT_PREFIX
+from home import StandardPackage, configured_stdlib
 from resident_endpoints import prepare_directory
 from incan_units import (
     Made, check_prepared, executable_view, obtain_executable, place_executable, prepare_project_library, program_binary,
 )
-from project_library import planned_program
+from engine_library_records import LinkedLibrary, library_archive, recorded_library
+from project_library import RootUnit, planned_program, root_library, without_project_library
 from provider_body_work import ProviderBodyTotal, ProviderBodyWork
 from selected_provider_call_shapes import ProviderCallShapeSelection
 from pub::incan_platform.store import (
@@ -57,11 +61,10 @@ from unit_compiler import (
     CheckerRecordCounts,
     CompletedPlanEvents,
     PlanRecordCounts,
-    crate_name,
     graph_body_output_path,
     plan_record_report_path,
 )
-from unit_rust import compile_library_unit, prepare_native
+from unit_rust import compile_library_unit, keyed_library_is_sealed, prepare_native
 from unit_transport import CompilerSourceCapture
 from callable_products import desugared_by_a_dependency, select_graph_rust_facts
 from compiler_rust_records import bind_program_rust_records, needs_program_rust_records, supports_rust_records
@@ -69,6 +72,7 @@ from unit_freshness import Key, descriptor_digest, fingerprint, unit_key_and_rea
 from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
 from shared_link import development_link, linkage_key
+from rust_activation import ActivationPurpose
 from rust_freshness import RELAXED_MACRO_REFUSAL
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
@@ -300,9 +304,13 @@ pub def obtain(
     prepared: Option[PreparedProgram] = None,
     report_lowering: bool = false,
     for_execution: bool = false,
+    root: RootUnit = RootUnit.Own,
+    linked: LinkedLibrary = LinkedLibrary(),
 ) -> Result[ProgramOutcome, str]:
     """
-    Ask for a unit record, using the existing RFC 124 producer on a miss.
+    Ask for a unit record, using the existing RFC 124 producer on a miss. `root` can select the shared library that
+    the root source links (`root_library`), which selects no program; `linked` is what compiling it left for the
+    program that links it.
 
     1. Restore an already settled native selection without preparing frozen inputs again.
     2. Otherwise read the captured epoch, bind the program's shared provider and finalize its RFC 124 identity.
@@ -311,6 +319,7 @@ pub def obtain(
     5. A unit baked here is returned unviewed: the caller commits the request and then calls `view_sealed`.
     """
     listing_refusals = get_or("OVEN_BODY_REFUSALS", "default") == "list"
+    library_only = root != RootUnit.Own
     request_view = program_view(handle)?
     # The project descriptor, standalone index and checked graph select their own current view in this request.
     # Refusal diagnosis must reach the checker: an earlier successful descriptor contains no refusal evidence.
@@ -318,7 +327,7 @@ pub def obtain(
     # sources, as a Clove's C sources do, and its bakery key, not the capture, proves it unchanged.
     mut previous_view: Option[Snapshot] = None
     mut view_retry: Option[NativeUnit] = None
-    if not listing_refusals and unit_options == "":
+    if not listing_refusals and unit_options == "" and not library_only:
         selected = store_result(admission.open(request_view))?
         match selected_program(selected, handle)?:
             Some(unit) =>
@@ -346,10 +355,10 @@ pub def obtain(
         return Err("unit records require exactly one program root")
     # The standalone index names a unit by its inputs alone; a unit with options is found by its own view's handle.
     mut selector: Option[str] = None
-    if unit_options == "":
+    if unit_options == "" and not library_only:
         selector = standalone_selector(epoch, producer)?
     mut indexed_retry: Option[NativeUnit] = None
-    if not listing_refusals:
+    if not listing_refusals and not library_only:
         if let Some((unit, entry_only)) = indexed_program(epoch, selector, admission)?:
             # A miss in the held request view cannot be replaced by another variant of that same Unit.
             if (
@@ -364,8 +373,10 @@ pub def obtain(
         Some(found) => found
         None => prepare_program(
             store, epoch, request_view, console, selected_home, unit_options, scheduled_origin, source_readings,
-            count_providers=report_lowering,
+            count_providers=report_lowering, root=root, linked=linked,
         )?
+    if root == RootUnit.ProgramLibrary and left_to_program(store, preparation)?:
+        return Ok(ProgramOutcome(code=0, library=true, console=console, whole_unit=preparation.whole))
     ready = preparation.unit
     toolchain = preparation.toolchain
     if preparation.whole != "":
@@ -373,6 +384,7 @@ pub def obtain(
             store, selector, ready, toolchain, console, preparation.whole, epoch_reads, view_retry, indexed_retry,
             report_lowering, for_execution,
         )?
+        linked.add_to(outcome)
         return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
     compiled_key = match preparation.key:
         Some(key) => key
@@ -385,7 +397,21 @@ pub def obtain(
         rust_graph=preparation.rust_graph,
     )
     mut outcome = retried_record_program(request, epoch, admission, previous_view, view_retry, indexed_retry, receipts)?
+    linked.add_to(outcome)
     return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
+
+
+def left_to_program(store: Path, library: Borrowed[PreparedProgram]) -> Result[bool, str]:
+    """
+    Whether a program's shared library needs no records request of its own: it is compiled whole, or its Fact is
+    already sealed. The program's own preparation then obtains it.
+    """
+    if library.whole != "":
+        return Ok(true)
+    let prepared: Borrowed[Option[Key]] = library.key
+    match prepared:
+        Some(key) => return keyed_library_is_sealed(store, library.unit, key)
+        None => return Ok(true)
 
 
 def finish_prepared_program(
@@ -449,7 +475,10 @@ def obtain_record_program(
     if not shared_link:
         held_view = None
     key = linkage_key(native_key, shared_link)?
-    binary = program_binary(ready)
+    library = ready.kind == "library"
+    binary = match library:
+        true => library_archive(ready)
+        false => program_binary(ready)?
     # 3. The native producer owns the payload claim. Checked records follow the graph that authorized them.
     documents = SignatureDocSelection()
     mut selection = select_bodies(
@@ -493,16 +522,22 @@ def obtain_record_program(
     recompile = projected.changes_plan_inputs(source_origin(ready))?
     drop(take(projected.moved))
     drop(take(projected.dependency_modules))
-    produced = obtain_executable(
-        ready, toolchain, binary, native_key, true, Some(request.store), true, Some(selected_bodies), checking, Some(records),
-        report_directory=Some(plan_report),
-        retry=program_retry(view_retry, indexed_retry, key.digest),
-        checker_page_count=selected.checker_page_count,
-        recheck_provider_callers=recheck_provider_callers,
-        recompile=recompile,
-        plan_reads=selected.plan_reads,
-        for_execution=request.for_execution, documentation=documents,
-    )?
+    mut produced = match library:
+        true => recorded_library(
+            request, binary, native_key, selected_bodies, checking, records, plan_report, recompile,
+            selected.body_selection.plan_reads, documents,
+        )?
+        false => obtain_executable(
+            ready, toolchain, binary, native_key, true, Some(request.store), true, Some(selected_bodies), checking,
+            Some(records),
+            report_directory=Some(plan_report),
+            retry=program_retry(view_retry, indexed_retry, key.digest),
+            checker_page_count=selected.checker_page_count,
+            recheck_provider_callers=recheck_provider_callers,
+            recompile=recompile,
+            plan_reads=selected.body_selection.plan_reads,
+            for_execution=request.for_execution, documentation=documents,
+        )?
     plan_counts, completed_plan_events = read_completed_plan_report(produced, plan_report, request.report_lowering)?
     if produced.code != 0:
         return Ok(
@@ -510,7 +545,7 @@ def obtain_record_program(
                 code=produced.code,
                 evaluations=produced.evaluations,
                 body_evaluations=invalid_count,
-                body_page_writes=len(selected.bodies),
+                body_page_writes=len(selected.body_selection.retained),
                 console=request.console,
                 epoch_reads=request.epoch_reads,
                 plan_function_evaluations=plan_counts.plan_evaluations,
@@ -533,10 +568,11 @@ def obtain_record_program(
 
 def settle_record_program(
     request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch],
-    graph: Snapshot, projected: PreparedSourceInputs,
+    graph: Snapshot, mut projected: PreparedSourceInputs,
     mut captured_sources: Dict[str, SourceProjection], reached: EditReaders, unmarked: bool,
     mut selected: SelectedProgramRecords,
-    produced: Made, key: Key, binary: Path, body_output: Path, records: Path, plan_report: Path, plan_counts: PlanRecordCounts,
+    mut produced: Made, key: Key, binary: Path, body_output: Path, records: Path, plan_report: Path,
+    plan_counts: PlanRecordCounts,
     completed_plan_events: Option[CompletedPlanEvents], provider_shapes: ProviderCallShapeSelection,
     documents: SignatureDocSelection,
 ) -> Result[ProgramOutcome, str]:
@@ -586,29 +622,24 @@ def settle_record_program(
     retire_compiler_versions(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
-    supersede_outputs(graph, request_transaction, selected.plan_reads)?
-    kept_bodies = [body.identity for body in selected.bodies]
+    supersede_outputs(graph, request_transaction, selected.body_selection.plan_reads)?
+    kept_bodies = [body.identity for body in selected.body_selection.retained]
     reconciliation = reconcile_staged_graph(graph, request_transaction, reached.direct, set(kept_bodies))?
     mut validations = 0
     if unmarked:
         stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
         validations = 1
-    fact = produced_fact(produced.fact)?
-    unit = NativeUnit(
-        identity=key.digest, payload=executable_payload(fact, binary.name())?, binary=binary.0, warnings=produced.warnings,
-        position_sources=library_position_sources(request.unit, request.toolchain),
-    )
-    indexed, view_records, sealed = index_baked_program(
-        request, produced, key, unit, fact, binary, request_transaction, native, shared_graph,
-    )?
+    indexed = index_settled_unit(request, produced, key, binary, request_transaction, native, shared_graph)?
     return Ok(
         ProgramOutcome(
             code=0,
-            unit=Some(unit),
+            unit=indexed.unit,
+            library=request.unit.kind == "library",
+            retained=indexed.retained,
             evaluations=produced.evaluations,
             body_evaluations=body_evaluations,
             body_reuses=body_reuses,
-            body_page_writes=len(selected.bodies),
+            body_page_writes=len(selected.body_selection.retained),
             body_ir_evaluations=body_ir_evaluations,
             native_bakes=produced.native_bakes,
             plan_function_evaluations=plan_counts.plan_evaluations,
@@ -626,20 +657,57 @@ def settle_record_program(
             artifact_refusals=checker_counts.artifact_refusals, lowering_work=lowering_work,
             console=request.console,
             epoch_reads=request.epoch_reads,
-            transaction=indexed,
-            view_transaction=view_records,
+            transaction=indexed.transaction,
+            view_transaction=indexed.view_transaction,
             claim=produced.claim,
             registration=produced.registration,
             prepared_warnings=produced.prepared_warnings,
             stale_readers_retired=reconciliation.retired,
             unit_validations=validations,
             graph_base=reconciliation.base,
-            changed_records=projected.keys.clone(),
+            changed_records=take(projected.keys),
             kept_bodies=kept_bodies,
             graph_readers=reconciliation.readers,
-            sealed=sealed,
+            sealed=indexed.sealed,
         ),
     )
+
+
+model IndexedUnit:
+    """What a settled program publishes: its native unit or its library, and the transactions that hold the records."""
+
+    unit: Option[NativeUnit] = None
+    transaction: Option[Transaction] = None
+    view_transaction: Option[Transaction] = None
+    sealed: Option[SealedProgram] = None
+    retained: list[str] = []
+
+
+def index_settled_unit(
+    request: Borrowed[RecordProgramRequest], produced: Borrowed[Made], key: Key, binary: Path,
+    request_transaction: Transaction, native: Option[Transaction], shared_graph: bool,
+) -> Result[IndexedUnit, str]:
+    """Place the compiler records in the views that own them, with a descriptor when the program is an executable."""
+    fact = produced_fact(produced.fact)?
+    if request.unit.kind == "library":
+        # A library selects no native descriptor. Its records commit with the request; its Fact is viewed after.
+        shared, view_records = graph_transactions(request_transaction, native, shared_graph)
+        mut retained = [produced.identity.clone()]
+        if produced.warnings != "":
+            retained.append(produced.warnings.clone())
+        return Ok(IndexedUnit(
+            transaction=shared, view_transaction=view_records, retained=retained,
+            sealed=Some(SealedProgram(fact=fact, binary=binary.0, shared=false)),
+        ))
+    program = NativeUnit(
+        identity=key.digest, payload=executable_payload(fact, binary.name())?, binary=binary.0,
+        warnings=produced.warnings.clone(),
+        position_sources=library_position_sources(request.unit, request.toolchain),
+    )
+    indexed, view_records, sealed = index_baked_program(
+        request, produced, key, program, fact, binary, request_transaction, native, shared_graph,
+    )?
+    return Ok(IndexedUnit(unit=Some(program), transaction=indexed, view_transaction=view_records, sealed=sealed))
 
 
 def verify_captured_program(request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch]) -> Result[None, str]:
@@ -666,40 +734,63 @@ def index_baked_program(
             fact=fact, binary=binary.0, shared=development_link(request.unit, true), positions=unit.position_sources,
         ))
     # Content-addressed native results and the finalized-unit index stay where every build finds them.
-    mut shared = Some(request_transaction)
-    mut view_records: Option[Transaction] = None
-    if not shared_graph:
-        shared = native
-        view_records = Some(request_transaction)
+    shared, view_records = graph_transactions(request_transaction, native, shared_graph)
     indexing = begin_work()
     indexed = index_program(request.store, request.selector, unit, shared, request.entry_only)?
     record_work(Operation.EngineProgramIndex, key.digest, indexing)
     return Ok((indexed, view_records, sealed))
 
 
+def graph_transactions(
+    request_transaction: Transaction, native: Option[Transaction], shared_graph: bool,
+) -> tuple[Option[Transaction], Option[Transaction]]:
+    """
+    The transaction the home graph's view commits, and the records a view of its own commits: in the home graph's own
+    view both are one transaction.
+    """
+    if shared_graph:
+        return (Some(request_transaction), None)
+    return (native, Some(request_transaction))
+
+
 pub def prepare_program(
     store: Path, epoch: Borrowed[BuildEpoch], view: str, console: str, selected_home: Option[SelectedHome],
     unit_options: str, scheduled_origin: str, source_readings: Option[Rc[Dict[str, SourceReading]]],
-    count_providers: bool = false,
+    count_providers: bool = false, root: RootUnit = RootUnit.Own, linked: LinkedLibrary = LinkedLibrary(),
 ) -> Result[PreparedProgram, str]:
-    """Prepare the unit once against the request store, pinned compiler and private source lease."""
+    """
+    Prepare the unit once against the request store, pinned compiler and private source lease. `root` selects the
+    root's own unit or the shared library it links. A program whose library was refused (`linked`) links none.
+    """
     preparing = begin_work()
     home = program_home(selected_home)?
     mut toolchain = home.toolchain.clone()
     toolchain.console = console
-    mut asked = requested_unit(Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard)?
+    purpose = match root:
+        RootUnit.TestLibrary => ActivationPurpose.Test
+        _ => ActivationPurpose.Normal
+    mut asked = requested_unit(
+        Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard, purpose,
+    )?
     asked.source_readings = source_readings
     sources = CompilerSourceCapture.stage(toolchain, source_readings)?
     toolchain.captured_source_directory = sources.path
     verify_scheduled_origin(asked, scheduled_origin)?
     asked.unattended = is_editor_view(view)
-    planned = match epoch.project_sources(asked.source_root):
-        Some(files) => planned_program(asked, false, Some(files))?
-        None => asked
+    captured = epoch.project_sources(asked.source_root)
+    mut planned = match root:
+        RootUnit.Own => match captured:
+            Some(files) => planned_program(asked, false, Some(files))?
+            None => asked
+        _ => root_library(asked, root, captured)?
     shared = planned.project_library is not None
+    if linked.refused:
+        planned = without_project_library(planned)
     work = match count_providers:
         true => Some(ProviderBodyWork(supported=toolchain.supports_provider_body_count))
         false => None
+    if let Some(providers) = work:
+        linked.record(providers)
     preparation_console = f"{console}.preparation"
     toolchain.request_console = Some(console)
     toolchain.console = preparation_console
@@ -772,10 +863,12 @@ def requested_unit(
     unit_options: str,
     toolchain: Toolchain,
     standard: Option[list[StandardPackage]],
+    purpose: ActivationPurpose = ActivationPurpose.Normal,
 ) -> Result[UnitDescription, str]:
     """
     Describe the unit a request asks for: the root's unit with the features, program
-    entries and interop target its caller parsed (`unit_options`), and a `lib.incn` root as a library.
+    entries and interop target its caller parsed (`unit_options`), and a `lib.incn` root as a library. A test root is
+    described for the Test purpose, as `oven test` describes it.
     """
     options = decode_unit_options(unit_options)?
     # A Clove is compiled the way the caller's environment says, never the engine's own.
@@ -786,6 +879,7 @@ def requested_unit(
         options.request,
         selected_toolchain=Some(toolchain),
         selected_standard=standard,
+        purpose=purpose,
     )?
     described.program_entries = options.program_entries
     described = with_c_abi_target(described, options.interop_target)?
@@ -799,7 +893,9 @@ pub def whole_unit_reason(ready: UnitDescription, toolchain: Toolchain, unit_opt
     Why the records producer cannot give this unit per-declaration records, or empty when it can. Each reason is a gap
     the producer has yet to close; until it does, the engine compiles the unit whole, keyed by its full inputs.
     """
-    if ready.kind != "program":
+    # A project's shared library takes the program's records; one that publishes a surface keeps its own census.
+    recorded_library = ready.kind == "library" and ready.program_checks and ready.publication_profile() is None
+    if ready.kind != "program" and not recorded_library:
         return Ok(f"{ready.kind} unit")
     if ready.mixed_rust is not None:
         return Ok("shared Incan and Rust declarations")
@@ -848,8 +944,7 @@ def whole_unit_program(
     trace(f"unit {ready.package} {ready.kind}: whole-unit compile ({whole})")
     summary = "whole-unit: " + whole
     if ready.kind == "library":
-        directory = dependency_artifact_dir(ready.project_root, ready.package, ready.profile)
-        built = compile_library_unit(ready, toolchain, directory.joinpath(f"lib{crate_name(ready)}.rlib"))?
+        built = compile_library_unit(ready, toolchain, library_archive(ready))?
         return Ok(
             ProgramOutcome(
                 code=built,
@@ -874,7 +969,7 @@ def whole_unit_program(
     identity = match transient:
         true => launch_identity
         false => key.digest
-    binary = program_binary(ready)
+    binary = program_binary(ready)?
     report_attempt = whole_plan_report(ready, toolchain, compiled_key, report_lowering)?
     let report_lease: Borrowed[Option[TemporaryDirectory]] = report_attempt
     report_directory = match report_lease:
@@ -1007,9 +1102,12 @@ pub def select_program(store: Path, view: str, unit: NativeUnit, handle: str) ->
 
 pub def prepare_selection(
     mut admission: SnapshotAdmission, view: str, unit: NativeUnit, handle: str,
-    restored: Option[RestoredProgramSelection] = None,
+    restored: Option[RestoredProgramSelection] = None, owner: str = "",
 ) -> Result[NativeSelection, str]:
-    """Stage the descriptor and its caller selection, reusing a validated restore in the same immutable view."""
+    """
+    Stage the descriptor and its caller selection, reusing a validated restore in the same immutable view. A changed
+    selection publishes its project `owner` beside it, which collection reads instead of the view's capture history.
+    """
     if program_view(handle)? != view:
         return Err("native descriptor belongs to a different project view")
     selected = store_result(admission.open(view))?
@@ -1026,6 +1124,8 @@ pub def prepare_selection(
         transaction = put(transaction, key, unit.encoded(key)?)
     if not current:
         transaction = put(transaction, SELECTION_KEY, encode_selection(view, handle)?)
+    if owner != "" and view.startswith(PROJECT_PREFIX) and stored_owner(selected)? != Some(owner):
+        transaction = put(transaction, OWNER_KEY, encode_owner(owner)?)
     return Ok(NativeSelection(snapshot=selected, transaction=Some(transaction)))
 
 
@@ -1169,16 +1269,20 @@ pub def index_program(
     """
     Add a path-independent finalized-unit index to the same atomic request, never a second publication. The index names
     the unit's sealed record, so it is written under the record's own expectation: a unit linked again to different
-    bytes replaces its record, and its index with it. An entry-only graph adds its reach witness to that row.
+    bytes replaces its record, and its index with it. An entry-only graph adds its reach witness to that row. The same
+    request removes the indexes beyond the Bakery's bound, the ones used longest ago, as collection would.
     """
     match selector:
         None => return Ok(native)
         Some(key) =>
+            current = store_result(snapshot(store))?
             mut transaction = match native:
                 Some(prepared) => prepared
-                None => begin(store_result(snapshot(store))?)
+                None => begin(current)
             descriptor = NativeUnit(
                 identity=unit.identity, payload=unit.payload, binary=Path(unit.binary).name(), warnings=unit.warnings,
             )
             stage_put(transaction, key, descriptor.encoded(key, entry_only=entry_only)?, EXPECT_REPAIR)
+            for overflow in displaced_standalone_selectors(current, store, key)?:
+                stage_delete(transaction, overflow)
             return Ok(Some(transaction))

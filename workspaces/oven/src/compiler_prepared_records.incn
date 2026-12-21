@@ -6,8 +6,9 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from rust::std::rc import Rc
 from std.primitives.hash import sha256
-from pub::internal_models import CompiledNamespaceValue, ProducerRank, ProducerStage
-from pub::incan_platform.store import Snapshot, Transaction, get, locate_value, stage_put
+from pub::internal_models import CompiledNamespaceValue, NamespaceOrder, ProducerRank, ProducerStage, checking_basis_key
+from pub::internal_models.namespace_order import encode_checking_basis
+from pub::incan_platform.store import Snapshot, Transaction, get, locate_value, stage_delete, stage_put
 from pub::incan_mir_plan import CHECKED_MEMBER_INSTANCE, LoweringEvent, decode_plan_function_record
 from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
 from pub::internal_models.record_scope import MAX_CHECKER_ROW_BYTES, checked_row_family, checked_row_request
@@ -84,15 +85,18 @@ pub class PreparedBodyRecordSource with RecordSource:
     # The unit's compiler generation record: every receipt this source authenticates also reads it, so a checked
     # record is reused only under the compiler that wrote it.
     compiler: Option[RecordKey] = None
+    # Shared package slots, so a different consumer changing an interface retires this namespace too.
+    interfaces: list[RecordKey] = []
 
     @staticmethod
     pub def open(scope: ReadScope) -> PreparedBodyRecordSource:
         """Create an empty source bound to one compiler profile and publication preparation."""
         return PreparedBodyRecordSource(scope=scope)
 
-    pub def bind_compiler(mut self, key: RecordKey) -> None:
+    pub def bind_compiler(mut self, key: RecordKey, interfaces: list[RecordKey] = []) -> None:
         """Make every later receipt read this staged compiler generation record."""
         self.compiler = Some(key)
+        self.interfaces = interfaces
 
     pub def add(mut self, key: str, value: bytes) -> None:
         """Make one exact pending value available to later producers in the same transaction."""
@@ -207,12 +211,47 @@ pub class PreparedBodyRecordSource with RecordSource:
         """Bind the same staged values to the next producer profile without weakening its read-scope check."""
         scope = ReadScope(snapshot=self.scope.snapshot, profile=profile)
         return PreparedBodyRecordSource(scope=scope, values=self.values, absent=self.absent, compiler=self.compiler,
+            interfaces=self.interfaces,
             rust_records=self.rust_records, rust_snapshot=self.rust_snapshot, rust_origin=self.rust_origin,
             rust_replay=self.rust_replay, rust_observed=self.rust_observed, rust_bound=self.rust_bound,
             rust_owner_reads=self.rust_owner_reads,
             positioned_bodies=self.positioned_bodies,
             executable_scope_digests=self.executable_scope_digests,
             selected_namespace_digests=self.selected_namespace_digests)
+
+    pub def stage_checker_value(
+        mut self, mut transaction: Transaction, scope: ReadScope, key: RecordKey, label: str, value: bytes,
+        reads: list[RecordRequest], position: Borrowed[NamespaceOrder], dependency: int, independent: bool,
+    ) -> Result[None, str]:
+        """Stage a checked phase and retain its standalone checking basis only when independently witnessed."""
+        receipt = self.receipt(scope, key, reads, position.evidence)?
+        evaluation = prepare_evaluation(
+            transaction, label,
+            ProducerRank(namespace=position.rank, stage=ProducerStage.CheckBody, dependency=dependency),
+            value, receipt,
+        )?
+        basis = checking_basis_key(key)?
+        if independent:
+            stage_put(transaction, basis, encode_checking_basis(key, evaluation.receipt_root)?)
+        else:
+            stage_delete(transaction, basis)
+        self.add(encode_record_key(key)?, value)
+        return Ok(None)
+
+    pub def stage_body_ir_value(
+        mut self, mut transaction: Transaction, scope: ReadScope, key: RecordKey, label: str, frame: bytes,
+        reads: list[RecordRequest], position: Borrowed[NamespaceOrder], restored: bool,
+    ) -> Result[None, str]:
+        """Stage the positioned Body IR and carry its authenticated frame into lowering."""
+        receipt = self.receipt(scope, key, reads, position.evidence)?
+        _ = prepare_evaluation(
+            transaction, label, ProducerRank(namespace=position.rank, stage=ProducerStage.BodyIr, dependency=0),
+            frame, receipt,
+        )?
+        if restored:
+            return self.add_positioned_body(key, frame)
+        self.add(encode_record_key(key)?, frame)
+        return Ok(None)
 
     pub def receipt(
         self,
@@ -234,6 +273,10 @@ pub class PreparedBodyRecordSource with RecordSource:
         if let Some(generation) = self.compiler:
             if reads_compiler_generation(output.family):
                 with_generation.append(prepared_product_request(generation))
+        # A namespace restores nominal tables selected under the shared provider environment. Its semantic
+        # companions read the namespace-inputs basis; independent callable records keep their own exact context.
+        if output.family in ["namespace", "namespace-inputs"]:
+            with_generation.extend([prepared_product_request(key) for key in self.interfaces])
         for request in with_generation:
             encoded_key = encode_record_key(request.key)?
             mut item = request.clone()

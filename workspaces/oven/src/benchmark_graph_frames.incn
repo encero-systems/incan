@@ -15,7 +15,8 @@ from compiler_graph_rows import read_evaluation
 from compiler_graph_records import evaluation_record_key
 from decimal_text import digits_only
 from files import read_bytes, parse_json
-from json_fields import required_int, required_items, required_text
+from home_paths import installation_catalog
+from json_fields import array_value, required_int, required_items, required_text, string_value
 from store_path_conversion import store_path
 from pub::incan_platform.error_text import store_result
 
@@ -35,7 +36,8 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
     """
     Derive required frame identities and widths without consulting the measured read inventory.
 
-    Read each demand's pinned view, then resolve only the frame or typed request it selects.
+    Read each demand's pinned view in its own store, the work Bakery or the home's installation catalog, then resolve
+    only the frame or typed request it selects.
     """
     mut result = GraphFrames()
     mut snapshots: Dict[str, Snapshot] = {}
@@ -59,6 +61,7 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
         if role not in [
             "capture-mode", "program-handle", "standalone-selector", "baked-unit", "bakery-name", "output-slot",
             "reverse-edge", "evaluation", "evaluation-digest", "evaluation-frame", "evaluation-value", "receipt-frame",
+            "retained-evaluation",
             "witness", "retired-outgoing-edge", "bakery-staging-estimate", "cutoff-trust", "namespace-order",
             "source-documentation", "source-feature", "source-header", "source-tree", "source-positions",
             "source-capture", "carried-source-positions", "source-census", "source-member", "source-projection",
@@ -70,9 +73,13 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
             "native-interface-index",
             "native-interface-part",
             "native-selection",
+            "retired-profile",
+            "installation-page",
+            "installation-record",
         ]:
             return Err(f"unknown graph selector {role}")
-        if directory != store.0:
+        # The installed toolchain's selection lives in the home's catalog; every other selection is in the work Bakery.
+        if not selected_store(role, directory, store)?:
             result.unknown.append(f"independent store root required for {directory}: {role} {key}")
             continue
         result.roots.append(f"{role}\t{generation}\t{manifest}\t{view}\t{key}")
@@ -81,9 +88,9 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
             continue
         if generation <= 0 or len(manifest) != 64:
             return Err("incomplete graph snapshot identity")
-        witness = manifest + "/" + view
+        witness = f"{directory}\n{manifest}/{view}"
         if witness not in snapshots:
-            snapshots[witness] = store_result(read_manifest(store_path(store), generation, manifest, view))?
+            snapshots[witness] = store_result(read_manifest(store_path(Path(directory)), generation, manifest, view))?
         selected = snapshots[witness]
         if selected.generation != generation:
             return Err("graph selector generation differs from its selected snapshot")
@@ -92,6 +99,59 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
     if reported != 1:
         return Err(f"request records {reported} capture roots")
     return Ok(result)
+
+
+def selected_store(role: str, directory: str, store: Path) -> Result[bool, str]:
+    """Whether a demand names the store its role selects from, found independently of the measured report."""
+    if role in ["installation-page", "installation-record"]:
+        return Ok(directory == installation_catalog()?.0)
+    return Ok(directory == store.0)
+
+
+pub def require_graph_read_budget(report: JsonValue, store: Path, profile: str) -> Result[None, str]:
+    """
+    Require the request's measured Bakery reads to be exactly the frames its graph demands select.
+
+    Each selected frame is read once at its selected width; the totals match and no other frame is read.
+    """
+    required = required_graph_frames(report, store)?
+    if required.unknown != []:
+        return Err(f"{profile}: unresolved graph reads: {required.unknown}")
+    mut needed: set[str] = set()
+    mut bytes = 0
+    for identity in required.lengths.keys():
+        if identity not in required.installed:
+            needed.add(identity)
+            bytes += required.lengths[identity]
+    frames = len(needed)
+    if frames == 0:
+        return Err(f"{profile}: no Bakery frames selected")
+    read_frames = required_int(report, "store_frames_read")?
+    read_bytes = required_int(report, "store_frame_bytes")?
+    totals = f"{profile}: needed {frames} frames/{bytes} bytes, observed {read_frames} frames/{read_bytes} bytes"
+    mut observed: set[str] = set()
+    mut unexpected: list[str] = []
+    for frame in required_items(report, "store_reads")?:
+        identity = required_text(frame, "revision")? + "\t" + required_text(frame, "key")?
+        if identity in required.installed:
+            continue
+        if identity not in needed or identity in observed:
+            unexpected.append(identity)
+            continue
+        if required_int(frame, "reads")? != 1:
+            return Err(f"{profile}: repeated graph read {identity}")
+        if required_int(frame, "frame_bytes")? != required.lengths[identity]:
+            return Err(f"{profile}: wrong width {identity}")
+        observed.add(identity)
+    if len(unexpected) > 0:
+        return Err(f"{totals}; read without a demand: {", ".join(unexpected)}")
+    missing = sorted([identity for identity in needed if identity not in observed])
+    if len(missing) > 0:
+        return Err(f"{totals}; demanded but not read: {", ".join(missing)}")
+    if frames != read_frames or bytes != read_bytes:
+        return Err(f"{totals}; the measured totals count reads the listed frames do not")
+    println(totals)
+    return Ok(None)
 
 
 class InstalledFrames:
@@ -124,17 +184,17 @@ def installed_members(root: Path, pin: str) -> Result[Dict[str, str], str]:
         return Err("installed compiler manifest differs from the requested pin")
     text = manifest.decode("utf-8").map_err((error) => str(error))?
     document = parse_json(text)?
-    fields = document.expect_array().map_err((error) => error.message())?
+    fields = array_value(document)?
     if len(fields) != 10:
         return Err("invalid installed compiler manifest")
     mut members: Dict[str, str] = {}
-    for member in fields[5].expect_array().map_err((error) => error.message())?:
-        row = member.expect_array().map_err((error) => error.message())?
+    for member in array_value(fields[5])?:
+        row = array_value(member)?
         if len(row) != 6:
             return Err("invalid installed compiler membership row")
-        key = row[0].expect_str().map_err((error) => error.message())?
-        revision = row[1].expect_str().map_err((error) => error.message())?
-        value = row[2].expect_str().map_err((error) => error.message())?
+        key = string_value(row[0])?
+        revision = string_value(row[1])?
+        value = string_value(row[2])?
         if key in members or revision != value:
             return Err(f"ambiguous installed compiler member {key}")
         members[key] = revision

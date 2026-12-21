@@ -4,6 +4,7 @@ once per project and profile. Each test unit and each program unit of the projec
 unit's project-local imports of those modules as imports of the library, so the unit compiles only its own modules.
 """
 
+from rust::incan_semantics_core::source_modules import is_incan_source_name
 from std.fs import Path
 from files import make_directory, read
 from home import dependency_artifact_dir, standard_packages
@@ -20,6 +21,17 @@ pub const LIBRARY_SUFFIX: str = "_project_library"
 const ROOT_TEXT: str = "\"\"\"A project's shared library: its source-root modules but its tests.\"\"\"\n"
 # A source root's own entry files, which no shared library holds.
 const ROOT_ENTRIES: FrozenList[str] = ["main.incn", "lib.incn"]
+
+
+pub enum RootUnit:
+    """Which unit a records request compiles for the one source it names."""
+
+    # The source's own program or library.
+    Own
+    # The shared library that the test module it names links.
+    TestLibrary
+    # The shared library that the program it names links, compiled before that program.
+    ProgramLibrary
 
 
 pub def with_project_library(unit: UnitDescription, captured: Option[list[str]] = None) -> Result[UnitDescription, str]:
@@ -81,19 +93,58 @@ pub def selects_shared_executable(root: Path, source: str, scripts: list[str]) -
         return false
     mut programs: set[str] = set()
     for script in scripts:
-        path = root.joinpath(script)
-        if path.0.endswith(".incn") and path.is_file():
-            if let Ok(resolved) = path.resolve():
-                # The conventional library can be named by a tolerated legacy script or reached through an alias.
-                if resolved.name() != "lib.incn":
-                    if let Some(owner) = project_root_of(resolved):
-                        if owner.0 == root.0:
-                            programs.add(resolved.0)
+        if let Some(program) = declared_program(root, script):
+            programs.add(program)
     if len(programs) < 2:
         return false
     if let Ok(entry) = Path(source).resolve():
         return entry.0 in programs
     return false
+
+
+pub def program_executable_name(unit: UnitDescription) -> Result[Option[str], str]:
+    """
+    The executable name a program's `[project.scripts]` declaration gives it in a project that declares more than one
+    executable source, so no two of its programs share one executable; None keeps the package's name. The `main`
+    declaration keeps it, as do an undeclared entry, a project with one program and a source outside any project. A
+    source declared under several names takes the first of them in byte order.
+    """
+    if unit.kind != "program":
+        return Ok(None)
+    root = Path(unit.project_root)
+    if not root.joinpath("loaf.toml").is_file():
+        return Ok(None)
+    entry = match Path(unit.source).resolve():
+        Ok(found) => found.0
+        Err(_) => return Ok(None)
+    scripts = intake_result(read_project(root, unit.manifests))?.intent.scripts
+    mut programs: set[str] = set()
+    mut names: list[str] = []
+    for name in scripts.keys():
+        if let Some(program) = declared_program(root, scripts[name]):
+            programs.add(program)
+            if program == entry:
+                names.append(name)
+    if len(programs) < 2 or len(names) == 0 or "main" in names:
+        return Ok(None)
+    return Ok(Some(sorted(names)[0]))
+
+
+def declared_program(root: Path, script: str) -> Option[str]:
+    """The resolved executable source a script declaration of the project at `root` names, if it names one."""
+    path = root.joinpath(script)
+    if not path.0.endswith(".incn") or not path.is_file():
+        return None
+    resolved = match path.resolve():
+        Ok(found) => found
+        Err(_) => return None
+    # The conventional library can be named by a tolerated legacy script or reached through an alias.
+    if resolved.name() == "lib.incn":
+        return None
+    if let Some(owner) = project_root_of(resolved):
+        if owner.0 == root.0:
+            return Some(resolved.0)
+    return None
 
 
 pub def library_key(package: str) -> str:
@@ -130,6 +181,31 @@ pub def shared_library(unit: UnitDescription, key: str) -> Result[UnitDescriptio
     library.active_features = [feature for feature in unit.active_features if feature not in unit.testing_features]
     library.testing_features = []
     return Ok(library)
+
+
+pub def root_library(
+    unit: UnitDescription, root: RootUnit, captured: Option[list[str]] = None,
+) -> Result[UnitDescription, str]:
+    """
+    The shared library that `unit`, a program or a test module, links, described as that unit describes it when it is
+    compiled itself, so the records engine compiles exactly the library the unit then reuses. A test module is
+    described for the Test purpose; `captured` lists the project's captured sources.
+    """
+    mut linking = unit.clone()
+    if root == RootUnit.TestLibrary:
+        linking.kind = "test"
+    linked = with_project_library(linking, captured)?
+    match linked.project_library:
+        Some(key) => return shared_library(linked, key)
+        None => return Err(f"{unit.source} links no shared project library")
+
+
+pub def without_project_library(unit: UnitDescription) -> UnitDescription:
+    """A program whose shared library is refused: it compiles its own source reach and reports what that reaches."""
+    mut own = unit.clone()
+    own.project_library = None
+    own.excluded_sources = []
+    return own
 
 
 pub def library_output(unit: UnitDescription, key: str, native_name: str) -> Path:
@@ -188,7 +264,7 @@ pub def source_modules(
             if entry.is_dir():
                 if entered(entry):
                     pending.append(entry)
-            elif name.endswith(".incn"):
+            elif is_incan_source_name(name):
                 files.append(entry.0)
     return Ok(partition_sources(source_root, files))
 
@@ -210,7 +286,7 @@ def partition_sources(root: Path, files: list[str]) -> tuple[list[str], list[str
 
 pub def provides_source(relative: str) -> bool:
     """Whether a source-root relative module is eligible for ownership by the project's shared library."""
-    if relative in ROOT_ENTRIES or not relative.endswith(".incn") or is_test_module(Path(relative).name()):
+    if relative in ROOT_ENTRIES or not is_incan_source_name(relative) or is_test_module(Path(relative).name()):
         return false
     for part in relative.split("/"):
         if skipped_directory(part):

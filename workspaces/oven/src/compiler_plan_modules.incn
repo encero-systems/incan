@@ -240,7 +240,7 @@ def current_positioned_admission(
 
 pub def staged_plan(
     file: str,
-    event: LoweringEvent,
+    mut event: LoweringEvent,
     identity: str,
     symbol: str,
     function: str,
@@ -253,9 +253,8 @@ pub def staged_plan(
     generic instance names none and joins no module. The recorded event always says `reused`, so a module's record is
     the same bytes whether its functions were evaluated or reused by the request that folds it.
     """
-    mut retained = event.clone()
-    retained.reused = true
-    return describe_staged_plan(file, retained, identity, symbol, function, key, plan, order)
+    event.reused = true
+    return describe_staged_plan(file, event, identity, symbol, function, key, plan, order)
 
 
 def describe_staged_plan(

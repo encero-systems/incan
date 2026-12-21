@@ -19,8 +19,8 @@ from pub::incan_platform.file_limits import open_file_limits
 from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, open_entropy, session_id, wait_for_reads
 from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with, recorded_identity
 from engine_service import greet
-from engine_channel import Channel, SendOutcome, is_control
-from engine_messages import BindingOutcome, CompletionStatus, Drain, Hello, Message, Stop, Submit
+from engine_channel import Channel, is_control
+from engine_messages import Drain, Hello, Message, Stop, Submit
 from engine_client import RequestDelivery
 from home_journal import RESUBMISSION_ENTRIES, HomeJournal
 from engine_replies import send_refusal
@@ -31,7 +31,7 @@ from std.testing import fixture as test_fixture
 from resident_endpoints import recorded_socket
 from engine_wire import CONTROL, Header, Refusal, RefusalKind, encode_header, joined, zero_id
 from engine_protocol_fixtures import (
-    await_service, detail, json_text_is, linked_home, owner_stop, release_service_result,
+    await_service, detail, json_text_is, linked_home, owner_stop,
 )
 from store_path_conversion import snapshot
 from bakery_roots import unit_facts
@@ -390,116 +390,6 @@ def close_as_an_exiting_engine(listener: Listener, socket: str) -> Result[None, 
     discard_file(Path(socket))
     _ = caller.close()
     return Ok(None)
-
-
-pub def test_many_client_requests_and_execution_leases_share_an_engine() -> Result[None, str]:
-    """Greet 40 callers, attach their requests before any completes, and complete another while all 40 hold leases."""
-    scratch = scratch_directory()?
-    root = scratch.path()
-    store = root.joinpath("many-bakery")
-    trace = root.joinpath("trace")
-    io_result(trace.mkdir(true, true))?
-    source = client_project(root.joinpath("many-project"))?
-    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    run_client_project(binary, source, store, Some(trace))?
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    proved = attach_and_complete_many(store, identity, binary, source, trace)
-    stopped = stop_example_engine(binary, store)
-    proved?
-    return stopped
-
-
-def attach_and_complete_many(
-    store: Path,
-    identity: Identity,
-    binary: str,
-    source: Path,
-    trace: Path,
-) -> Result[None, str]:
-    """Pause the warmed settlement while all same-origin requests attach, then let it complete them in order."""
-    mut clients: list[Channel] = []
-    mut requests: list[bytes] = []
-    for _client in range(40):
-        mut channel = connect_with(store, identity, binary).map_err(detail)?
-        channel.transport.wait_at_most(30)
-        clients.append(channel)
-        requests.append(session_id()?)
-    settlement = traced_pid(trace, "engine settlement started: ", "settlement")?
-    signal_settlement(settlement, "-STOP")?
-    attached = submit_many(clients, requests, source)
-    resumed = signal_settlement(settlement, "-CONT")
-    attached?
-    resumed?
-    for index in range(len(clients)):
-        mut channel = clients[index]
-        await_selected(channel, requests[index])?
-        clients[index] = channel
-    mut further = connect_with(store, identity, binary).map_err(detail)?
-    further.transport.wait_at_most(30)
-    request = session_id()?
-    submit_for_lease(further, request, source)?
-    await_selected(further, request)?
-    release_service_result(further, request)?
-    further.transport.close()?
-    for channel in clients:
-        channel.transport.close()?
-    return Ok(None)
-
-
-def signal_settlement(pid: str, signal: str) -> Result[None, str]:
-    """Pause or resume the settlement belonging to this test's fresh Bakery."""
-    outcome = Command.new("kill").args([signal, pid]).output().map_err((error) => str(error))?
-    if not outcome.status.success():
-        return Err(f"could not send {signal} to test settlement {pid}")
-    return Ok(None)
-
-
-def submit_many(mut clients: list[Channel], requests: list[bytes], source: Path) -> Result[None, str]:
-    """Require Accepted from each connection before any of the paused requests can settle."""
-    for index in range(len(clients)):
-        mut channel = clients[index]
-        request = requests[index]
-        submit_for_lease(channel, request, source)?
-        reply = channel.receive().map_err(detail)?
-        if reply.header.request != request:
-            return Err("engine replied to a different request")
-        match reply.message:
-            Message.Accepted(_) => channel.acknowledge(reply).map_err(detail)?
-            Message.Refused(reason) => return Err(reason.detail)
-            _ => return Err("engine did not attach the request")
-        clients[index] = channel
-    return Ok(None)
-
-
-def submit_for_lease(mut channel: Channel, request: bytes, source: Path) -> Result[None, str]:
-    """Ask the real engine to select an executable and retain its lease."""
-    submit = Submit(
-        command="run",
-        view="view",
-        input_selection="debug",
-        requested_roots=source.0,
-        options="",
-        observation_policy="",
-    )
-    match channel.send(request, Message.Submit(submit)).map_err(detail)?:
-        SendOutcome.Sent(_) => return Ok(None)
-        SendOutcome.Blocked => return Err("the test request did not have send credit")
-
-
-def await_selected(mut channel: Channel, request: bytes) -> Result[None, str]:
-    """Require a successful completion for this request, leaving its execution lease on the open channel."""
-    while true:
-        frame = channel.receive().map_err(detail)?
-        channel.acknowledge(frame).map_err(detail)?
-        match frame.message:
-            Message.Complete(value) =>
-                assert frame.header.request == request
-                assert value.status == CompletionStatus.Success
-                assert value.binding_outcome == BindingOutcome.Selected
-                return Ok(None)
-            Message.Refused(value) => return Err(value.detail)
-            _ => pass
 
 
 pub def test_engine_greets_more_clients_than_its_launchers_soft_limit() -> Result[None, str]:

@@ -38,6 +38,7 @@ struct Selection<'a> {
     replay: Option<Replay<'a>>,
     cached: Option<&'a Path>,
     own: Option<&'a str>,
+    exact_demand: Option<&'a Path>,
 }
 
 impl<'a> Selection<'a> {
@@ -55,6 +56,10 @@ impl<'a> Selection<'a> {
                 }
                 [flag, cache, options @ ..] if flag == "--reuse-rust-extraction" => {
                     selected.cached = Some(Path::new(cache));
+                    rest = options;
+                }
+                [flag, demand, options @ ..] if flag == "--rust-exact-test-demand" => {
+                    selected.exact_demand = Some(Path::new(demand));
                     rest = options;
                 }
                 [flag, native, options @ ..] if flag == "--own-rust-facet" => {
@@ -101,6 +106,7 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             sysroot,
             directory,
             selection.own,
+            selection.exact_demand,
             &mut index,
         )?;
         if let Some(own) = own {
@@ -128,10 +134,18 @@ fn extract(
     sysroot: &str,
     directory: &Path,
     own: Option<&str>,
+    exact_demand: Option<&Path>,
     index: &mut Arc<LoafIndex>,
 ) -> Result<Option<BTreeSet<String>>, Box<dyn std::error::Error>> {
-    let modules = collect_source_modules(unit, session).map_err(|error| error.render_human())?;
-    let paths = rust_paths(unit, session, &modules)?;
+    let paths = if let Some(demand) = exact_demand {
+        if unit.kind != UnitKind::Test {
+            return Err("exact test demand requires a test unit".into());
+        }
+        serde_json::from_reader(io::BufReader::new(std::fs::File::open(demand)?))?
+    } else {
+        let modules = collect_source_modules(unit, session).map_err(|error| error.render_human())?;
+        rust_paths(unit, session, &modules, None)?
+    };
     let published = session.loaves().published_rust_record_paths()?;
     let mut uncovered = session.uncovered_rust_paths(&paths).map_err(|error| error.message)?;
     uncovered.extend(uncovered_signature_paths(
@@ -383,15 +397,23 @@ fn rust_paths(
     unit: &UnitDescription,
     session: &CompilationSession,
     modules: &[ParsedModule],
+    staged: Option<&crate::test_unit::TestLayout>,
 ) -> Result<BTreeSet<String>, String> {
     let mut paths = incan_driver::session::imported_rust_paths(modules);
     if unit.kind == UnitKind::Test {
         let entry = unit.source.canonicalize().map_err(|error| error.to_string())?;
-        let collected = crate::test_unit::collect(unit, session)?;
-        if collected.sources.iter().any(|(path, _)| path == &entry) {
-            let generated = crate::frontend::checked_program::collect_test_entries(&entry, collected.sources, session)
+        let local;
+        let layout = match staged {
+            Some(layout) => layout,
+            None => {
+                local = crate::test_unit::TestLayout::from(crate::test_unit::collect(unit, session)?);
+                &local
+            }
+        };
+        if layout.sources.contains_key(&entry) {
+            let modules = crate::frontend::checked_program::collect_test_entries(&entry, &layout.sources, session)
                 .map_err(|error| error.render_human())?;
-            paths.extend(incan_driver::session::imported_rust_paths(&generated));
+            paths.extend(incan_driver::session::imported_rust_paths(&modules));
         }
     }
     Ok(paths)
@@ -406,7 +428,9 @@ pub(crate) fn demand(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
     let unit = UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
     let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
     let paths = match collect_source_modules(&unit, &session) {
-        Ok(modules) => Some(rust_paths(&unit, &session, &modules)?),
+        Ok(modules) => Some(crate::test_planning::with_demand(&unit, |layout| {
+            rust_paths(&unit, &session, &modules, layout)
+        })?),
         Err(failure) if failure.reproducible() => None,
         Err(failure) => return Err(failure.render_human().into()),
     };

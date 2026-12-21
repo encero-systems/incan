@@ -118,6 +118,7 @@ pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
     assert warm.sources(root, true)? == [source.0]
     assert warm.digest(source)? == digest and warm.code_digest(source)? == code
     assert warm.listed == 0 and warm.hashed == 0
+    verify_upgraded_source_membership(scratch.path().joinpath("suffixes"))?
     mut foreign = load_ledger(named, ".rs")
     assert len(foreign.sources(root, true)?) == 0 and foreign.listed == 1
     io_result(named.write_bytes(encoded[:12]))?
@@ -128,6 +129,32 @@ pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
     mut edited = load_ledger(named)
     assert edited.digest(source)? != digest and edited.hashed == 1
     return verify_unproved_receipt(source, named)
+
+
+def verify_upgraded_source_membership(root: Path) -> Result[None, str]:
+    """Refresh a single-suffix inventory while retaining its proven file digests."""
+    members = root.joinpath("src")
+    make_directory(members)?
+    short = members.joinpath("a.incn")
+    long = members.joinpath("b.incan")
+    write(short, "def a() -> int:\n    return 1\n")?
+    write(long, "def b() -> int:\n    return 2\n")?
+    wait_past_ticks([short, long, members])?
+    receipt = root.joinpath("observations.crumb")
+    mut old = load_ledger(receipt, ".incn")
+    assert old.sources(members, true)? == [short.0]
+    digest = old.digest(short)?
+    old.save()?
+    mut upgraded = load_ledger(receipt)
+    assert upgraded.sources(members, true)? == [short.0, long.0]
+    assert upgraded.digest(short)? == digest
+    assert upgraded.listed == 1 and upgraded.hashed == 0
+    upgraded.save()?
+    mut warm = load_ledger(receipt)
+    assert warm.sources(members, true)? == [short.0, long.0]
+    assert warm.digest(short)? == digest
+    assert warm.listed == 0 and warm.hashed == 0
+    return Ok(None)
 
 
 def verify_captured_reading(source: Path, text: str, digest: str, root: Path) -> Result[None, str]:

@@ -1,0 +1,145 @@
+# behavior: Equivalent toolchain builds keep ordinary commands quiet and are reported by exact lock commands (#3611).
+# expect-stdout-contains:
+#   test_compiler_lock_identity.incn::test_compiler_identity_only PASSED
+
+"""Check build-only lock drift through the installed command surfaces."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import EnvironError, get, get_optional
+from std.fs import Path
+from std.runtime import CapabilityDenied
+from std.tempfile import TemporaryDirectory
+
+
+const MAIN: str = "src/main.incn"
+const MANIFEST: str = '[project]\nname = "lock_probe"\nversion = "0.1.0"\n'
+
+
+model Outcome:
+    """The exit status and streams of one toolchain command."""
+
+    status: Option[i32]
+    output: str
+    errors: str
+
+
+def test_compiler_identity_only() -> Result[None, str]:
+    """
+    Reconcile a lock from another build of this exact toolchain version.
+
+    1. Check a missing lock, generate it, and change only the recorded build identity.
+    2. Run, build and test with the modified lock.
+    3. Check and refresh the lock, then change the resolution and check again.
+    """
+    # 1. Use the same launcher the outer Oven selected. A root-only lock excludes the stamp from its graph hash.
+    incan = installed_incan()?
+    oven = incan.parent().joinpath("oven")
+    scratch = TemporaryDirectory.try_new_with("lock-probe-", "", Some(Path("."))).map_err(
+        (error) => error.message(),
+    )?
+    root = scratch.path()
+    project(root)?
+    path = root.joinpath("oven.lock")
+    missing = command(oven, root, ["lock", "--check"])?
+    expect_refusal(missing, "oven.lock is missing; run `oven lock`")
+    assert not path.exists(), "the missing check created a lock"
+    locked = command(oven, root, ["lock"])?
+    assert locked.status == Some(0i32) and locked.errors == "", locked.errors
+    assert locked.output == "locked lock_probe 0.1.0 (lowest)\n", locked.output
+    before = lock_bytes(path)?
+    current = command(oven, root, ["lock", "--check"])?
+    assert current.status == Some(0i32) and current.errors == "", current.errors
+    assert current.output == "lock lock_probe 0.1.0 (lowest) is current\n", current.output
+    assert lock_bytes(path)? == before, "the current check rewrote the lock"
+    text = from_utf8(before).map_err((error) => str(error))?
+    identity = compiler_identity(str(text))?
+    prior = "different-build-of-the-same-version"
+    change = f"toolchain build identity ({prior} -> {identity})"
+    changed = str(text).replace(f'identity = "{identity}"', f'identity = "{prior}"')
+    assert changed != str(text), "the lock identity edit did not change the file"
+    write(path, changed)?
+    changed_bytes = changed.encode("utf-8")
+
+    # 2. Ordinary commands succeed silently about the lock and keep its bytes after each invocation.
+    for arguments, expected in [
+        (["run", MAIN], "ready\n"),
+        (["build", MAIN], ""),
+        (["test", "tests/test_ready.incn", "--fail-on-empty"], "test_ready.incn::test_ready PASSED\n"),
+    ]:
+        outcome = command(incan, root, arguments)?
+        assert outcome.status == Some(0i32), outcome.errors
+        assert outcome.output == expected, outcome.output
+        assert "oven.lock" not in outcome.errors, outcome.errors
+        assert lock_bytes(path)? == changed_bytes, f"{arguments[0]} rewrote the lock"
+
+    # 3. Both exact checks refuse the same build change, and an explicit write restores the original bytes.
+    refusal = command(incan, root, ["run", MAIN, "--locked"])?
+    expect_refusal(refusal, f"oven.lock differs in {change}; run `oven lock`")
+    assert lock_bytes(path)? == changed_bytes, "--locked rewrote the lock"
+    difference = command(oven, root, ["lock", "--check"])?
+    expect_refusal(difference, f"oven.lock is stale ({change}); run `oven lock` to update it")
+    assert lock_bytes(path)? == changed_bytes, "the stale check rewrote the lock"
+    refreshed = command(oven, root, ["lock"])?
+    assert refreshed.status == Some(0i32) and refreshed.errors == "", refreshed.errors
+    assert refreshed.output == f"locked lock_probe 0.1.0 (lowest)\n{change}\n", refreshed.output
+    assert lock_bytes(path)? == before, "the refresh did not restore the original lock bytes"
+    write(root.joinpath("loaf.toml"), MANIFEST.replace("0.1.0", "0.2.0"))?
+    stale = command(oven, root, ["lock", "--check"])?
+    expect_refusal(stale, "oven.lock is stale (the root Loaf or one of its dependency edges)")
+    assert lock_bytes(path)? == before, "the resolution check rewrote the lock"
+    return Ok(None)
+
+
+def installed_incan() -> Result[Path, str]:
+    """Use the selected launcher when it is supplied, otherwise use the installed home's entry point."""
+    if let Some(binary) = get_optional("OVEN_ENGINE_BINARY"):
+        if binary != "":
+            return Ok(Path(binary))
+    match get("INCAN_HOME"):
+        Ok(home) => return Ok(Path(home).joinpath("bin/incan"))
+        Err(CapabilityDenied(denied)) => return Err(denied.message())
+        Err(EnvironError(error)) => return Err(error.message())
+
+
+def project(root: Path) -> Result[None, str]:
+    """Write a dependency-free project with an executable and a test."""
+    root.joinpath("src").mkdir(false, false).map_err((error) => error.message())?
+    root.joinpath("tests").mkdir(false, false).map_err((error) => error.message())?
+    write(root.joinpath("loaf.toml"), MANIFEST)?
+    write(root.joinpath(MAIN), 'def main() -> None:\n    println("ready")\n')?
+    return write(root.joinpath("tests/test_ready.incn"), "def test_ready() -> None:\n    assert true\n")
+
+
+def compiler_identity(lock: str) -> Result[str, str]:
+    """Read the compiler build identity from the generated, dependency-free lock."""
+    for line in lock.split("\n"):
+        if line.startswith('identity = "'):
+            return Ok(line[12:-1])
+    return Err("oven lock did not record the compiler identity")
+
+
+def command(binary: Path, root: Path, arguments: list[str]) -> Result[Outcome, str]:
+    """Capture one toolchain command from the test project."""
+    child = Command.new(binary.0).current_dir(root.0).args(arguments).output()
+    outcome = child.map_err((error) => f"{binary.0} {arguments[0]}: {error}")?
+    output = from_utf8(outcome.stdout).map_err((error) => str(error))?
+    errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
+    return Ok(Outcome(status=outcome.status.code(), output=str(output), errors=str(errors)))
+
+
+def expect_refusal(outcome: Outcome, diagnostic: str) -> None:
+    """Require a lock refusal on stderr and a normal exit with status 1."""
+    assert outcome.status == Some(1i32), outcome.errors
+    assert outcome.output == "", outcome.output
+    assert diagnostic in outcome.errors, outcome.errors
+
+
+def lock_bytes(path: Path) -> Result[bytes, str]:
+    """Read the generated lock unchanged for byte-for-byte assertions."""
+    return path.read_bytes().map_err((error) => error.message())
+
+
+def write(path: Path, source: str) -> Result[None, str]:
+    """Write a test project input as UTF-8."""
+    return path.write_text(source, "utf-8", "strict", None).map_err((error) => error.message())

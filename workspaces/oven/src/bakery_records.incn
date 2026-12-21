@@ -63,6 +63,11 @@ pub def record_key(identity: str) -> str:
     return f"incan.bakery.unit\t{identity}"
 
 
+pub def name_key(name: str) -> str:
+    """The full store key of the record naming the latest identity of a unit name."""
+    return f"incan.bakery.name\t{name}"
+
+
 pub def store_failure(error: StoreError) -> str:
     """A store error as an Oven message."""
     return error.message()
@@ -325,6 +330,16 @@ def fact_file_entry(entry: JsonValue) -> Result[FactFile, str]:
 pub def claim_file(store: Path, identity: str) -> Path:
     """The lock file whose exclusive lock is the claim of `identity`."""
     return store.joinpath("claims").joinpath(hexlify(sha256.digest(record_key(identity).encode("utf-8"))))
+
+
+pub def layout_directory(store: Path, layout: str) -> Path:
+    """Where one library layout keeps its filename bindings, and the authored archive its consumer views link."""
+    return store.joinpath("libraries").joinpath(layout)
+
+
+pub def layout_claim(layout: str) -> str:
+    """The claim that orders the binders, archive publishers and collection of one library layout."""
+    return f"library-layout/{layout}"
 
 
 pub def staging_root(store: Path) -> Path:

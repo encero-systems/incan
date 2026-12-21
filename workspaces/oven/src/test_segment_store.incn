@@ -755,15 +755,13 @@ def publish_peer_replacements(root: Path) -> Result[None, str]:
     reads = observed_work.get("store_manifest_read", 0) - before
     observe_work(WorkObserver())
     selected = published.snapshot
-    following = Path(manifest_path(selected.root, selected.generation, selected.digest).value)
-    new_bytes = io_result(io_result(following.stat())?.size())?
     assert published.pin is not None
     assert selected.generation > home.generation and text(lookup(selected, "key")) == "home-new"
-    # The new manifest is opened once to audit the execution pin before CURRENT is switched.
-    manifest_bytes = old_bytes * (reads - 1) + new_bytes
+    # Only the prior manifest is opened: the execution pin reuses the digest that the writer proved for the new one.
+    manifest_bytes = old_bytes * reads
     println(f"publication: {reads} manifest opens, {manifest_bytes} manifest bytes")
     _ = store_result(collect_layouts(root))?
-    assert reads == 2, f"publication opened {reads} manifests for one prior and one new generation"
+    assert reads == 1, f"publication opened {reads} manifests although it wrote the new one itself"
     return Ok(None)
 
 
@@ -902,6 +900,7 @@ pub def test_injected_128_bit_locator_collision_resolves_by_full_key() -> Result
                                 length=location.length,
                                 digest=location.digest,
                                 tombstone=location.tombstone,
+                                inline_value=location.inline_value,
                             ),
                         ),
                     ),

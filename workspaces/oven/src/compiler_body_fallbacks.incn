@@ -3,6 +3,8 @@
 from pub::internal_models import CompiledBodyFallback
 from rust::incan_authority import SymbolNamespace, SymbolOrigin
 from rust::incan_semantics_core import decode_checked_declaration_identity
+from rust::incan_semantics_core::source_modules import is_incan_source_name
+from std.fs import Path
 from cfg_predicate import identifier
 from unit import UnitDescription
 
@@ -18,7 +20,7 @@ pub def fallback_lowering_event(
     identity: str,
 ) -> Result[bool, str]:
     """Whether a self-describing lowering event names an explicit full-source fallback owner."""
-    owner = match event_owner(identity)?:
+    owner = match event_owner(unit, identity)?:
         None => return Ok(false)
         Some(value) => value
 
@@ -35,7 +37,7 @@ pub def retained_namespace_event(unit: UnitDescription, rechecked: list[str], id
     The compiler restores the module from its namespace record. A scalar without a separate checker record needs
     the checked namespace authority its lowering inputs selected.
     """
-    owner = match event_owner(identity)?:
+    owner = match event_owner(unit, identity)?:
         None => return Ok(false)
         Some(value) => value
 
@@ -52,8 +54,11 @@ model EventOwner:
     name: str
 
 
-def event_owner(identity: str) -> Result[Option[EventOwner], str]:
-    """Read the project module and declaration from a canonical event identity; any other origin names no owner."""
+def event_owner(unit: UnitDescription, identity: str) -> Result[Option[EventOwner], str]:
+    """
+    Read the module and declaration of `unit` that a canonical event identity names. A program names its modules
+    alone, and a library names them under its own package. Any other origin names no owner.
+    """
     decoded = decode_checked_declaration_identity(identity).map_err((error) => str(error))?
     selected = match decoded:
         None => return Ok(None)
@@ -61,13 +66,17 @@ def event_owner(identity: str) -> Result[Option[EventOwner], str]:
 
     match selected.origin:
         SymbolOrigin.Module(path) => return Ok(Some(EventOwner(module="/".join(path), name=selected.declaration_name)))
+        SymbolOrigin.Package(library=library, module_path=path) =>
+            if library != unit.package:
+                return Ok(None)
+            return Ok(Some(EventOwner(module="/".join(path), name=selected.declaration_name)))
         _ => return Ok(None)
 
 
 def source_module_of(unit: UnitDescription, module: str) -> Option[str]:
     """Name a project-relative source as the compiler does, retaining the authored path under the source root."""
     if let Some(relative) = source_root_relative(unit, module):
-        return Some(source_module(relative))
+        return Some(source_module(source_components(relative)))
     return None
 
 
@@ -87,29 +96,32 @@ pub def plan_module_origins(unit: UnitDescription, modules: list[str]) -> Option
         relative = match source_root_relative(unit, module):
             Some(path) => path
             None => return None
-        if not relative.endswith(".incn"):
+        if not is_incan_source_name(relative):
             return None
+        parts = source_components(relative)
         # For these components, the compiler's file-stem normalization leaves the directory names intact.
-        for part in relative[:len(relative) - 5].split("/"):
+        for part in parts:
             if not identifier(part):
                 return None
-        name = source_module(relative)
+        name = source_module(parts)
         if name == "":
             return None
         names.add(name.replace("/", "::"))
     return Some(names)
 
 
-def source_module(relative: str) -> str:
-    """Name a source-root-relative module the same way a canonical module origin does."""
-    mut without_extension = relative.clone()
-    if without_extension.endswith(".incn"):
-        without_extension = without_extension[:len(without_extension) - len(".incn")]
-    mut parts = without_extension.split("/")
-    if len(parts) > 0 and parts[len(parts) - 1] in ["mod", "__init__"]:
-        parts = parts[:len(parts) - 1]
-    elif len(parts) > 1 and parts[len(parts) - 1] == "prelude":
-        parts = parts[:len(parts) - 1]
+def source_components(relative: str) -> list[str]:
+    """Separate an authored module's path components without its source suffix."""
+    if is_incan_source_name(relative):
+        return relative[:len(relative) - len(Path(relative).suffix())].split("/")
+    return relative.split("/")
+
+
+def source_module(parts: list[str]) -> str:
+    """Name a source-root-relative module from its nonempty list of path components."""
+    last = parts[len(parts) - 1]
+    if last in ["mod", "__init__"] or (len(parts) > 1 and last == "prelude"):
+        return "/".join(parts[:len(parts) - 1])
     return "/".join(parts)
 
 
@@ -136,7 +148,7 @@ pub def member_namespace(unit: UnitDescription, namespaces: list[str], identity:
     The module, among those this request staged a namespace record for, whose namespace record carries the Body IR of
     the member a lowering event names. None when the member's module staged no namespace record.
     """
-    owner = match event_owner(identity)?:
+    owner = match event_owner(unit, identity)?:
         None => return Ok(None)
         Some(value) => value
 

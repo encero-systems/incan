@@ -43,6 +43,7 @@ from std.json import JsonValue
 from pub::internal_models.unit_document import unit_schema, unit_schema_fields
 from files import read_json
 from home_paths import TOOLCHAIN, home, release_directory_at, toolchain_directory as selected_toolchain_directory
+pub from home_paths import located
 from target_selection import cross_target
 from observation import observe
 from json_fields import array, field, strings, text_field, required_items, required_text
@@ -411,25 +412,6 @@ def admit_registry(document: JsonValue, directory: Path) -> Result[list[Path], s
                     import_payload(physical, identity, expected)?
         paths.append(artifact)
     return Ok(paths)
-
-
-pub def located(directory: Path, path: str) -> str:
-    """
-    A manifest path as a usable one: relative to the toolchain `directory`, or as written when absolute.
-
-    A relative path is joined lexically with `.` and `..` collapsed, so one artifact named from different documents has
-    one spelling and equal artifacts compare equal.
-    """
-    if path.startswith("/"):
-        return path
-    mut parts = directory.0.split("/")
-    for part in path.split("/"):
-        if part == "..":
-            if len(parts) > 1:
-                parts = parts[:len(parts) - 1]
-        elif part != "." and part != "":
-            parts.append(part)
-    return "/".join(parts)
 
 
 def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list[str]]:

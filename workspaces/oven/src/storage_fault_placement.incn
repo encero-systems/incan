@@ -1,5 +1,6 @@
 """A test-owned placement that records disk mutations or ends its process after a selected operation."""
 
+from pub::incan_platform.error_text import store_io_result
 from rust::std::mem import take
 from rust::std::process import exit, id
 from std.primitives.fs import MappedFile
@@ -202,7 +203,7 @@ def written(path: str) -> Result[None, str]:
     mut contents = ""
     if TRACE.records():
         target = TRACE.next_payload()
-        target.parent().store_mkdir(false, true).map_err((error) => error.message())?
+        store_io_result(target.parent().store_mkdir(false, true))?
         _ = disk_root(path).store_copy(target, false, false).map_err(
             (error) => f"record {path} at {target.value}: {error.detail}",
         )?

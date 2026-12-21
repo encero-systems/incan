@@ -10,7 +10,7 @@ from observation import Observation, file_digest, matches_recorded_digest, obser
 from publication import publish, publish_binary
 from pub::internal_models_bindings.unit_admission import encode_unit_admission, decode_unit_admission
 from pub::internal_models.library_fact_archive import published_archive_semantic_facts
-from home_paths import home
+from home_paths import home, located
 from payload_types import PayloadAdmission
 from frozen_inputs import payload as frozen_payload
 from frozen_inputs import admit_registry_stores, cached_registry_store, read as frozen_document, registry_selection
@@ -43,31 +43,22 @@ def registry_store_admitted(entries: str) -> Result[bool, str]:
     return Ok(entries in stores)
 
 
-def located(directory: Path, path: str) -> str:
-    """Locate one closure artifact lexically, so deriving registry authority performs no filesystem observation."""
-    if path.startswith("/"):
-        return path
-    mut parts = directory.0.split("/")
-    for part in path.split("/"):
-        if part == "..":
-            if len(parts) > 1:
-                parts = parts[:len(parts) - 1]
-        elif part != "." and part != "":
-            parts.append(part)
-    return "/".join(parts)
-
-
 pub def verified_payload(path: Path) -> Result[PayloadAdmission, str]:
     """
     Capture an admitted payload's proof before publishing its containing installation by rename.
 
     An entry of the selected closure's registry is frozen with its installation, whose admission validated it: its
-    proof is read from that admission and the artifact is not observed. Any other payload must still be the file
-    generation its record names.
+    proof is read from that admission and the artifact is not observed. An artifact of another admitted registry
+    store that has no producer record is admitted under its entry's identity the first time it is named. Any other
+    payload must still be the file generation its record names.
     """
     if let Some(proof) = frozen_payload(path)?:
         return Ok(proof)
-    location = available_record(path)?
+    mut location = available_record(path)?
+    if not location.is_file():
+        if let Some(entry) = admitted_registry_identity(path)?:
+            import_payload_at(path, entry, "")?
+            location = available_record(path)?
     mut record = match read_evidence(location, path):
         Ok(value) => value
         Err(reason) =>

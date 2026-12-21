@@ -55,6 +55,7 @@ from rust_argument_borrow_return_fixture import (
     verify_rust_argument_borrow_return,
     verify_rust_source_edit_rebuild,
 )
+from engine_program_records import STANDALONE_PROGRAM_PREFIX
 from store_path_conversion import snapshot as store_snapshot
 from pub::incan_mir_plan import AdmittedFunction, AdmittedModule, encode_module_note
 from pub::incan_mir_plan import ADMITTED_MODULE_NOTE, PARTIAL_MODULE_NOTE, PLAN_MODULE_FAMILY, decode_plan_module
@@ -592,9 +593,11 @@ pub def test_body_edits_keep_one_indexed_output_per_slot() -> Result[None, str]:
 pub def test_twenty_body_edits_in_a_row_hold_a_flat_median() -> Result[None, str]:
     """
     Twenty body edits in a row do the same work: every edit leaves one indexed output per slot, and the medians of
-    edits 16-20 list no more keys, and read no more index pages per level of the index, than those of edits 2-6. The
-    index deepening by a level as the store grows adds one page to each lookup; a cost that grows with every edit, a
-    leak, fails it. Wall time is left to the proofs: it follows the load.
+    edits 16-20 list no more keys besides the standalone program indexes, and read no more index pages per level of
+    the index, than those of edits 2-6. Writing a standalone index lists the others to keep them within the Bakery's
+    bound, so that listing grows by one per edit up to the bound. The index deepening by a level as the store grows
+    adds one page to each lookup; any other cost that grows with every edit, a leak, fails it. Wall time is left to
+    the proofs: it follows the load.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -604,22 +607,36 @@ pub def test_twenty_body_edits_in_a_row_hold_a_flat_median() -> Result[None, str
     mut pages: list[int] = []
     mut levels: list[int] = []
     mut listed: list[int] = []
+    mut standalone: list[int] = []
     mut crowded: list[int] = []
     for edit in range(20):
         write(source, f"def main() -> None:\n    println(\"edit {edit}\")\n")?
         levels.append(index_levels(store)?)
+        standalone.append(standalone_indexes(store)?)
         proof = lowering_example_run(binary, source, store, f"edit {edit}")?
         pages.append(proof_count(proof, "index_pages")?)
         listed.append(proof_count(proof, "keys_listed")?)
         crowded.append(most_outputs_in_one_slot(store)?)
     stop_example_engine(binary, store)?
-    println(f"per edit: index pages {pages}, index levels {levels}, keys listed {listed}, most outputs {crowded}")
+    println(
+        f"per edit: index pages {pages}, index levels {levels}, keys listed {listed}, standalone indexes {standalone}, "
+        + f"most outputs {crowded}",
+    )
     assert crowded == [1 for _ in range(20)], f"most indexed outputs in one slot, per edit: {crowded}"
-    assert sorted(listed[15:20])[2] <= sorted(listed[1:6])[2], f"keys listed per edit: {listed}"
+    other = [listed[edit] - standalone[edit] for edit in range(20)]
+    assert sorted(other[15:20])[2] <= sorted(other[1:6])[2], f"keys listed per edit {listed}, standalone {standalone}"
     per_level = [pages[edit] * 100 // max([levels[edit], 1]) for edit in range(20)]
     early = sorted(per_level[1:6])[2]
     assert sorted(per_level[15:20])[2] * 4 <= early * 5, f"index pages per edit {pages} at index levels {levels}"
     return Ok(None)
+
+
+def standalone_indexes(store: Path) -> Result[int, str]:
+    """How many standalone program indexes the store holds; none before the first commit."""
+    if not store.joinpath("CURRENT").is_file():
+        return Ok(0)
+    latest = store_result(store_snapshot(store))?
+    return Ok(len(store_result(keys_with_prefix(latest, STANDALONE_PROGRAM_PREFIX))?))
 
 
 def index_levels(store: Path) -> Result[int, str]:

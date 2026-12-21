@@ -61,7 +61,7 @@ from compiler_refusals import (
     PreparedWarnings, check_or_replay, ordinary_compilation, retain_checked_warnings, warning_identity,
 )
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
-from compiler_worker import relay_console
+from compiler_worker import TestWorker, relay_console
 from core_process import wait_for_command
 from exit_status import waited_status
 from engine_overlay import EDITOR_DOCUMENT_SCHEMA
@@ -70,7 +70,9 @@ from compiler_signature_documentation import (
     SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
 )
 from observation import file_digest, trace, trace_launch
-from project_library import library_loaf, library_output, shared_library
+from project_library import (
+    library_loaf, library_output, program_executable_name, shared_library, without_project_library,
+)
 from provider_body_work import ProviderBodyWork
 from scratch import scratch_directory
 from verification_execution_layout import execution_file, require_short_test_path, verification_execution_root
@@ -80,6 +82,7 @@ from unit_compiler import (
     CheckedBodyCounts,
     checked_body_counts,
     PreparedUnitCompletion,
+    UnitCompileOptions,
     check_executable_records,
     compile_prepared_unit_completion,
     crate_name,
@@ -242,6 +245,8 @@ pub model Made:
     pub warnings: str = ""
     # A deferred warning receipt keeps its own producer claim and payload until the request publishes.
     pub prepared_warnings: Option[PreparedWarnings] = None
+    # Authored reach of a successful shared project library.
+    pub shared_provider_paths: Option[set[str]] = None
 
 
 pub def compile_unit(
@@ -261,6 +266,7 @@ pub def make_unit(
     development: bool = false,
     provider_body_work: Option[ProviderBodyWork] = None,
     for_execution: bool = false,
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[Made, str]:
     """
     Compile the described program, library or test unit to `output`, and name the file that starts it.
@@ -282,9 +288,11 @@ pub def make_unit(
         built = obtain_library_unit(ready, toolchain, output)?
         return Ok(Made(
             code=built.code, launch=output, fact=built.library_fact, rejection=built.rejection,
+            shared_provider_paths=built.shared_provider_paths,
         ))
     return obtain_executable(
-        ready, toolchain, output, unit_key(ready, toolchain)?, development, for_execution=for_execution,
+        ready, toolchain, output, unit_key(ready, toolchain)?, development,
+        for_execution=for_execution, test_worker=test_worker,
     )
 
 
@@ -310,9 +318,11 @@ pub def prepare_project_library(
             if let Some(fact) = built.fact:
                 loaf.dir = bind_library_fact(bakery()?, fact)?.0
             described.loaves.append(loaf)
+            if let Some(paths) = built.shared_provider_paths:
+                described.shared_provider_paths = Some(paths)
+                described.excluded_sources = [path for path in unit.excluded_sources if path not in paths]
         elif program:
-            described.project_library = None
-            described.excluded_sources = []
+            described = without_project_library(described)
         else:
             _ = record_compiler_refusal(
                 unit.preparation, PreparationCause.DependencyLibrary,
@@ -379,6 +389,7 @@ pub def obtain_executable(
     for_execution: bool = false,
     launch_identity: str = "",
     documentation: SignatureDocSelection = SignatureDocSelection(),
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[Made, str]:
     """
     Obtain the executable of `key` from the home bakery and make `output` a view of it.
@@ -409,7 +420,7 @@ pub def obtain_executable(
             scratch = Some(directory)
         completed = compile_staged(
             unit, toolchain, local, key, key.refusal, shared, graph_body_records, records_directory,
-            report_directory=report_directory,
+            report_directory=report_directory, test_worker=test_worker,
         )?
         return Ok(Made(code=completed.code, launch=local, evaluations=1, scratch=scratch,
             plan_module_selection_digest=completed.plan_module_selection_digest))
@@ -422,6 +433,7 @@ pub def obtain_executable(
         return bake_executable(
             store, launch_identity, output, unit, toolchain, key, "", shared, defer_publication, ranked,
             graph_body_records, records_directory, report_directory, held, plan_reads, for_execution,
+            test_worker=test_worker,
         )
     selected = linkage_key(key, shared)?
     identity = unit_identity(selected)
@@ -431,11 +443,22 @@ pub def obtain_executable(
         warnings = warning_identity(key)?
         retained.append(warnings)
     registration = Registration.start(store, unit.project_root, registration_label(unit, shared)?, retained)?
-    mut made = obtain_registered_executable(
-        store, identity, output, unit, toolchain, key, warnings, shared, defer_publication,
-        ranked, graph_body_records, records_directory, report_directory, retry, checker_page_count,
-        recheck_provider_callers, recompile, plan_reads, for_execution, documentation,
-    )?
+    admission = obtain_registered_executable(store, identity, output, unit, retry, recompile, documentation)?
+    # A test executable the Bakery lacks goes to the runner's store when the runner owns its lifetime.
+    runner = runner_store(unit.kind, for_execution)
+    mut made = match (admission, runner):
+        (ExecutableAdmission.Reused(fact), _) => reuse_executable(
+            store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
+            graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution,
+        )?
+        (ExecutableAdmission.Held(_), Some(owned)) => runner_executable(
+            owned, output, unit, toolchain, key, shared, test_worker,
+        )?
+        (ExecutableAdmission.Held(held), None) => bake_executable(
+            store, identity, output, unit, toolchain, key, warnings, shared, defer_publication, ranked,
+            graph_body_records, records_directory, report_directory, held, plan_reads, for_execution,
+            documentation, test_worker,
+        )?
     if made.code == 0 and made.runner is None:
         if defer_publication:
             made.registration = Some(Rc.new(registration))
@@ -444,38 +467,82 @@ pub def obtain_executable(
     return Ok(made)
 
 
+enum ExecutableAdmission:
+    """The selected executable or the exclusive claim to fill a registered miss."""
+
+    Reused(Fact)
+    Held(LockGuard)
+
+
 def obtain_registered_executable(
-    store: Path, identity: str, output: Path, unit: UnitDescription, toolchain: Toolchain, key: Key,
-    warnings: str, shared: bool, defer_publication: bool, ranked: Option[RankedBuildInputs],
-    graph_body_records: Option[list[SelectedBodyPage]], records_directory: Option[Path],
-    report_directory: Option[Path], retry: Option[NativeUnit], checker_page_count: int,
-    recheck_provider_callers: bool, recompile: bool, plan_reads: PlanReads, for_execution: bool,
-    documentation: SignatureDocSelection,
-) -> Result[Made, str]:
-    """Reuse or bake the executable while its pending registration leases it and its closure."""
+    store: Path, identity: str, output: Path, unit: UnitDescription, retry: Option[NativeUnit],
+    recompile: bool, documentation: SignatureDocSelection,
+) -> Result[ExecutableAdmission, str]:
+    """Resolve reuse before and after the producer claim, while the pending registration leases the unit."""
     label = f"unit {crate_name(unit)} {unit.kind}"
-    # 1. An admitted retry keeps its payload only for this exact executable identity.
     payload = retry_payload(retry, identity, output.name())?
     foreign_retry = retry is not None and payload is None
     if let Some(fact) = reusable_executable(
         store, identity, output, payload, recompile, foreign_retry, unit, documentation,
     )?:
-        made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
-            graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution)?
         trace(f"{label}: reused")
-        return Ok(made)
-    # 2. A concurrent build waits here, and then finds the fact it needs. The claim is held until this returns.
+        return Ok(ExecutableAdmission.Reused(fact))
     held = claim(store, identity)?
-    # 3. A bake another command finished while this one waited is used, not repeated.
     if let Some(fact) = reusable_executable(
         store, identity, output, payload, recompile, foreign_retry, unit, documentation,
     )?:
-        made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
-            graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution)?
         trace(f"{label}: reused (built meanwhile by another command)")
-        return Ok(made)
-    return bake_executable(store, identity, output, unit, toolchain, key, warnings, shared, defer_publication,
-        ranked, graph_body_records, records_directory, report_directory, held, plan_reads, for_execution, documentation)
+        return Ok(ExecutableAdmission.Reused(fact))
+    return Ok(ExecutableAdmission.Held(held))
+
+
+def runner_executable(
+    store: Path, output: Path, unit: UnitDescription, toolchain: Toolchain, key: Key, shared: bool,
+    test_worker: Option[Rc[TestWorker]],
+) -> Result[Made, str]:
+    """
+    Compile a test executable the runner owns in a private directory, publish its files to the runner's store, and
+    run its tests from a private view of the stored files. The compiled directory goes when this returns.
+    """
+    compiled = private_executable_directory(output)?
+    local = compiled.path().joinpath(output.name())
+    completed = compile_staged(
+        unit, toolchain, local, key, "the test runner owns this executable", shared, test_worker=test_worker,
+    )?
+    if completed.code != 0:
+        return Ok(Made(code=completed.code, launch=local, evaluations=1,
+            plan_module_selection_digest=completed.plan_module_selection_digest))
+    view = private_executable_directory(output)?
+    names = compiled_files(unit.kind, local, shared)?
+    published = publish_runner_executable(store, compiled.path(), names, view.path())?
+    return Ok(Made(code=0, launch=view.path().joinpath(output.name()), evaluations=1, scratch=Some(view),
+        runner=Some(published), plan_module_selection_digest=completed.plan_module_selection_digest))
+
+
+def compiled_files(kind: str, local: Path, shared: bool) -> Result[list[str], str]:
+    """The names, in the compiled directory, of every file `view_executable` would place beside this executable."""
+    mut names: list[str] = []
+    for path in executable_outputs(kind, local, shared) + [catalog_path(local)]:
+        if path.is_file():
+            names.append(path.name())
+    if local.name() not in names:
+        return Err(f"the compiler left no executable at {local.0}")
+    bundle = bundle_path(local)
+    if bundle.is_dir():
+        names.extend(files_below(bundle, bundle.name())?)
+    return Ok(names)
+
+
+def files_below(directory: Path, prefix: str) -> Result[list[str], str]:
+    """Every file below `directory`, named from the directory that holds it."""
+    mut names: list[str] = []
+    for child in io_result(directory.iterdir())?:
+        name = f"{prefix}/{child.name()}"
+        if child.is_dir():
+            names.extend(files_below(child, name)?)
+        else:
+            names.append(name)
+    return Ok(names)
 
 
 def private_executable_directory(output: Path) -> Result[TemporaryDirectory, str]:
@@ -494,6 +561,7 @@ def bake_executable(
     graph_body_records: Option[list[SelectedBodyPage]], records_directory: Option[Path],
     report_directory: Option[Path], held: LockGuard, plan_reads: PlanReads, for_execution: bool,
     documentation: SignatureDocSelection = SignatureDocSelection(),
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[Made, str]:
     """Compile a missing executable and preserve its producer claim through publication."""
     # 4. A failed bake publishes nothing; its staging directory goes with it.
@@ -520,6 +588,7 @@ def bake_executable(
         records_directory,
         staged_warnings,
         report_directory,
+        test_worker,
     )?
     if completed.code != 0:
         _ = staged.remove_tree()
@@ -696,11 +765,15 @@ def compile_staged(
     records_directory: Option[Path] = None,
     checked_warnings: Option[Path] = None,
     report_directory: Option[Path] = None,
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[PreparedUnitCompletion, str]:
     """Compile a unit to its staged name and retain its successful dispatch authority."""
     return compile_prepared_unit_completion(
-        unit, toolchain, staged, Some(key), reason, shared, graph_body_records, records_directory, checked_warnings,
-        report_directory,
+        unit, toolchain, staged, Some(key), UnitCompileOptions(
+            reason=reason, development=shared, graph_body_records=graph_body_records,
+            records_directory=records_directory, checked_warnings=checked_warnings,
+            report_directory=report_directory, test_worker=test_worker,
+        ),
     )
 
 
@@ -919,7 +992,7 @@ pub class ProgramLaunch:
         match self.authority:
             Some(selected) =>
                 if selected.contained:
-                    physical = Path(self.program).resolve().map_err((error) => error.message())?
+                    physical = io_result(Path(self.program).resolve())?
                     return start_governed(
                         physical.0, command, selected, self.loader_files, stdin, stdout, stderr, cases, temporary,
                     )
@@ -976,9 +1049,14 @@ pub class ProgramLaunch:
             trace(f"execution pin cleanup: {reason}")
 
 
-pub def program_binary(unit: UnitDescription) -> Path:
-    """Where a program unit's executable is stored in its project."""
-    return stored_executable(unit, "bin")
+pub def program_binary(unit: UnitDescription) -> Result[Path, str]:
+    """
+    Where a program unit's executable is stored in its project: `target/incan/<profile>/bin/<crate>`, or under its
+    declaration's name when the project declares more than one program (see `program_executable_name`).
+    """
+    match program_executable_name(unit)?:
+        Some(name) => return Ok(executable_view(Path(unit.project_root), unit.profile, "bin", name))
+        None => return Ok(stored_executable(unit, "bin"))
 
 
 pub def stored_executable(unit: UnitDescription, directory: str) -> Path:

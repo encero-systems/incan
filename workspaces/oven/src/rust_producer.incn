@@ -29,9 +29,21 @@ from rust_macro_files import macro_receipt_name, place_macro_receipt
 from rust_manifest import RustFacet
 from rust_publisher_inputs import publisher_paths
 from toolchain import Toolchain
+from unit_freshness import Key
 
 
-pub def compile_rust_producer(
+pub model ScannedLibrary:
+    """A Rust library whose current inputs rustc has listed, with the identity they name, before it is compiled."""
+
+    # Where the compile writes; a macro host's own scratch is removed with this scan.
+    pub output: Path
+    pub scratch: Option[TemporaryDirectory]
+    pub invocation: list[str]
+    pub dependencies: Path
+    pub key: Key
+
+
+pub def scan_rust_producer(
     facet: LocalFacet,
     declared: RustFacet,
     directory: Path,
@@ -39,16 +51,12 @@ pub def compile_rust_producer(
     environment: Dict[str, str],
     request: RustBuild,
     toolchain: Toolchain,
-) -> Result[Path, str]:
+) -> Result[ScannedLibrary, str]:
     """
-    Compile a Rust library and its graph, confining a macro host's writes to its producer-owned scratch.
-
-    1. Discover the native inputs in their original working directory.
-    2. Compile with the same input selection, checking movement of the source and artifact evidence.
-    3. Admit only the complete library, dependency file, graph and compiler receipt into the selected view.
+    List a library's current inputs with rustc, without generating code, and name the identity they give. A macro
+    host writes only to its producer-owned scratch.
     """
     forget_view(directory)?
-    linked = publisher_paths(extern_artifacts(arguments), request.publisher)
     mut scratch: Option[TemporaryDirectory] = None
     mut output = directory.clone()
     mut invocation = arguments.clone()
@@ -63,15 +71,43 @@ pub def compile_rust_producer(
         facet.project, declared.source_root, request.rustc, discovered, environment, declared.library_unstable(),
         declared.crate_name, toolchain,
     )?
+    key = rust_library_producer_key(
+        facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
+        dep_info=Some(dependencies),
+    )?
+    return Ok(ScannedLibrary(
+        output=output, scratch=scratch, invocation=invocation, dependencies=dependencies, key=key,
+    ))
+
+
+pub def compile_rust_producer(
+    facet: LocalFacet,
+    declared: RustFacet,
+    directory: Path,
+    arguments: list[str],
+    environment: Dict[str, str],
+    request: RustBuild,
+    toolchain: Toolchain,
+    scanned: ScannedLibrary,
+) -> Result[Path, str]:
+    """
+    Compile a scanned Rust library and its graph.
+
+    1. Observe the listed inputs before the compiler reads them.
+    2. Compile with the same input selection, checking movement of the source and artifact evidence.
+    3. Admit only the complete library, dependency file, graph and compiler receipt into the selected view.
+    """
+    # 1. The identity below is checked again after the compile, so an edit since the scan is refused.
+    linked = publisher_paths(extern_artifacts(arguments), request.publisher)
+    output = scanned.output.clone()
+    dependencies = scanned.dependencies.clone()
+    identified = scanned.key.clone()
     sources, variables = dependency_inputs(read(dependencies)?)?
     observations = compilation_observations(
         Path(facet.project), dependencies, arguments, linked, toolchain, Some(sources),
     )?
-    identified = rust_library_producer_key(
-        facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
-        dep_info=Some(dependencies),
-    )?
     trace(f"unit {declared.crate_name} rust: compiled identity={identified.digest} (not baked) {identified.refusal}")
+    # 2. The compile and its checks.
     context = artifact_context(facet, declared, request.profile)?
     # A previous verifier read can leave a borrowed archive where rustc will write.
     if let Some(previous) = library_artifact(output, declared.crate_name, context, declared.kind)?:
@@ -83,7 +119,7 @@ pub def compile_rust_producer(
     scope = source_scope_arguments(declared.source_root)
     graph_arguments = ["--rust-compile-codegraph", pending.0, facet.project] + scope + session + [
         "--sysroot", toolchain.sysroot,
-    ] + incremental + materialized_arguments(invocation, identified)
+    ] + incremental + materialized_arguments(scanned.invocation, identified)
     receipt = output.joinpath(macro_receipt_name())
     invoke_rustc(
         toolchain.driver, graph_arguments, environment, declared.library_unstable(),
@@ -100,10 +136,11 @@ pub def compile_rust_producer(
     artifact = match library_artifact(output, declared.crate_name, context, declared.kind)?:
         None => return Err(f"rustc wrote no library for {declared.crate_name} into {output.0}")
         Some(path) => path
+    # 3. Only now does the selected view receive the outputs.
     relocate_dependencies(dependencies, Path(facet.project))?
     graph = directory.joinpath(f"{declared.crate_name}.incngraph")
     publish_rust_graph(pending, graph)?
-    if scratch is not None:
+    if scanned.scratch is not None:
         place(dependencies, directory.joinpath(dependencies.name()))?
         place(artifact, directory.joinpath(artifact.name()))?
         place_macro_receipt(receipt, directory)?

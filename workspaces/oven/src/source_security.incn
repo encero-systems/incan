@@ -1,31 +1,47 @@
 """Native-source admission shared by every Oven Rust and C compilation path."""
 
+from rust::std::str import from_utf8 as borrowed_text
 from std.fs import Path
-from loaf_local_graph import LocalFacet
-from observation import ObservationClock, file_metadata
-
-# Native sources this process found free of raw bidirectional controls, by path, with the settled metadata they were
-# scanned at: a resident engine scans a source again only after it changes.
-static admitted_sources: Dict[str, str] = {}
-# How many times this process read each native source to scan it.
-static source_reads: Dict[str, int] = {}
+from files import read
+from observation import ObservationClock, PassReads, hash_file_bytes, observed_metadata
+from native_source_admissions import NativeAdmissionSelection, NativeSourceAdmission
+from pub::incan_platform.trace import Operation
+from jec import begin, record
 
 
 pub class NativeSourceScanner:
-    """Scan each selected project once without following links or entering generated-output directories."""
+    """Scan selected projects once and own the physical admission until its consumers take the digest."""
 
+    readings: PassReads
     seen: set[str] = set()
     clock: ObservationClock = ObservationClock()
+    retained: NativeAdmissionSelection = NativeAdmissionSelection()
+    current: set[str] = set()
 
-    pub def validate(mut self, facets: list[LocalFacet]) -> Result[None, str]:
-        """Refuse the first raw bidirectional control in any selected local Rust or C source tree."""
-        for facet in facets:
-            self.scan(Path(facet.project))?
+    @staticmethod
+    pub def for_pass(readings: PassReads) -> NativeSourceScanner:
+        """Share the admission pass that native graph activation and producer identity consume."""
+        return NativeSourceScanner(readings=readings)
+
+    @staticmethod
+    pub def validate(projects: list[str], readings: PassReads) -> Result[None, str]:
+        """Check each selected root, then publish the admissions and its completed selection."""
+        mut scanner = NativeSourceScanner(readings=readings)
+        scanned = scanner.scan_projects(projects)
+        stored = scanner.retained.publish()
+        scanned?
+        return stored
+
+    def scan_projects(mut self, projects: list[str]) -> Result[None, str]:
+        """Bind each fully walked project to the settled observations it selected."""
+        for project in projects:
+            path = Path(project)
+            if path.0 in self.seen:
+                continue
+            self.current = set()
+            self.scan(path)?
+            self.retained.select_project(project, self.current)
         return Ok(None)
-
-    pub def validate_project(mut self, project: str) -> Result[None, str]:
-        """Apply the same admission at a direct native compilation boundary that has no complete facet list."""
-        return self.scan(Path(project))
 
     def scan(mut self, path: Path) -> Result[None, str]:
         """Walk authored files once, avoiding output directories, hidden trees and symbolic-link escapes."""
@@ -33,7 +49,7 @@ pub class NativeSourceScanner:
             return Ok(None)
         if path.is_file():
             if native_source(path.name()):
-                self.scan_file(path)?
+                _ = self.admit_file(path)?
             return Ok(None)
         if not path.is_dir():
             return Ok(None)
@@ -47,58 +63,111 @@ pub class NativeSourceScanner:
             self.scan(child)?
         return Ok(None)
 
-    def scan_file(mut self, path: Path) -> Result[None, str]:
+    pub def caller_probe(mut self, root: Path, path: Path) -> Result[bool, str]:
+        """Select the lexical prefilter on the admitted bytes before the compiler projects caller references."""
+        if not within_scan(root, path):
+            return Ok(caller_candidate(read(path)?))
+        entry = self.admit_file(path)?
+        if entry.utf8_error != "":
+            return Err(f"cannot read {path.0}: {entry.utf8_error}")
+        return Ok(entry.caller_candidate)
+
+    def admit_file(mut self, path: Path) -> Result[NativeSourceAdmission, str]:
         """
-        Report an exact byte position, Unicode name and visible replacement for the first unsafe scalar. A source this
-        process already found clean is scanned again only after its settled metadata change.
+        1. Reuse an admission for this generation if the pass or Bakery has one.
+        2. Otherwise read and scan exact bytes, checking for a concurrent source change.
+        3. Share the result with later identity consumers and retain the settled verdict.
         """
-        observed = file_metadata(path)?
-        mut stamp = ""
-        if let Some(info) = observed:
-            stamp = info.stamp()
-            if admitted_sources.get(path.0, "") == stamp:
-                return Ok(None)
-            if not self.clock.proves(path, info):
-                stamp = ""
+        # 1. Caller activation and the completed native graph share the same admission.
+        metadata = observed_metadata(path)?
+        stamp = metadata.stamp()
+        key = self.retained.key(stamp)?
+        if let Some(prior) = self.readings.admitted_native(path, stamp)?:
+            entry, settled, retained = prior
+            if settled:
+                self.current.add(key)
+                if not retained:
+                    self.retained.record(key, entry)
+            return Ok(entry)
+        if let Some(entry) = self.retained.recall(key, stamp)?:
+            self.current.add(key)
+            entry.check(path)?
+            self.readings.admit_native(path.0, entry, true, true)
+            return Ok(entry)
+        # 2. Only observations proved before opening the source may survive the pass.
+        settled = self.clock.proves(path, metadata)
+        reading = begin()
         data = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
-        source_reads[path.0] = source_reads.get(path.0, 0) + 1
-        mut index = 0
-        while index < len(data):
-            # Every refused control's UTF-8 encoding starts with byte 0xD8 or 0xE2.
-            octet = int(data[index])
-            if octet == 216 or octet == 226:
-                if let Some(control) = control_at(data, index):
-                    escape, name = control
-                    mut line = 1
-                    mut column = 1
-                    mut before = 0
-                    while before < index:
-                        prior = int(data[before])
-                        if prior == 10:
-                            line += 1
-                            column = 1
-                        elif prior < 128 or prior > 191:
-                            column += 1
-                        before += 1
-                    return Err(
-                        f"error[INCAN-P0101]: raw bidirectional control {name} at {path.0}:{line}:{column}; write `{escape}` instead",
-                    )
-            index += 1
-        if stamp != "":
-            admitted_sources[path.0] = stamp
-        return Ok(None)
+        record(Operation.FileRead, path.0, reading, len(data))
+        entry = scan_bytes(data, stamp, hash_file_bytes(path, data))
+        if observed_metadata(path)? != metadata:
+            return Err(f"{path.0}: native source changed while admitting it")
+        # 3. Retain refusals as well as clean admissions, and never pass a refused digest to a producer.
+        if settled:
+            self.current.add(key)
+            self.retained.record(key, entry)
+        entry.check(path)?
+        self.readings.admit_native(path.0, entry, settled, false)
+        return Ok(entry)
 
 
-pub def validate_native_sources(facets: list[LocalFacet]) -> Result[None, str]:
+pub def validate_native_sources(projects: list[str], readings: PassReads) -> Result[None, str]:
     """Validate a complete selected native graph before any unit in that graph compiles."""
-    mut scanner = NativeSourceScanner()
-    return scanner.validate(facets)
+    return NativeSourceScanner.validate(projects, readings)
 
 
-pub def validate_native_project(project: str) -> Result[None, str]:
+pub def validate_native_project(project: str, readings: PassReads = PassReads()) -> Result[None, str]:
     """Validate one direct native project at compilation entry points that do not own a graph."""
-    mut scanner = NativeSourceScanner()
-    return scanner.validate_project(project)
+    return NativeSourceScanner.validate([project], readings)
+
+
+def scan_bytes(data: Borrowed[bytes], stamp: str, digest: str) -> NativeSourceAdmission:
+    """Find the first control forbidden by RFC 175 and retain its exact position and replacement."""
+    mut index = 0
+    while index < len(data):
+        if int(data[index]) == 226:
+            if let Some(control) = control_at(data, index):
+                escape, name = control
+                return NativeSourceAdmission(
+                    observation=stamp, digest=digest, diagnostic_position=coordinate(data, index),
+                    diagnostic_control=name, diagnostic_escape=escape,
+                )
+        index += 1
+    match borrowed_text(data):
+        Ok(text) =>
+            return NativeSourceAdmission(observation=stamp, digest=digest, caller_candidate=caller_candidate(text))
+        Err(error) =>
+            return NativeSourceAdmission(observation=stamp, digest=digest, utf8_error=str(error))
+
+
+def caller_candidate(text: Borrowed[str]) -> bool:
+    """Ask the driver's lexical projection only where the existing caller markers occur."""
+    return ("incan" in text and ("caller" in text or "std" in text)) or ("caller" in text and "blocking" in text)
+
+
+def within_scan(root: Path, path: Path) -> bool:
+    """Apply the same directory exclusions to a canonical source selected by caller activation."""
+    prefix = root.0 + "/"
+    if not path.0.startswith(prefix) or not native_source(path.name()):
+        return false
+    for part in path.0[len(prefix):].split("/")[:-1]:
+        if skipped_directory(part):
+            return false
+    return true
+
+
+def coordinate(data: Borrowed[bytes], stop: int) -> str:
+    """Count UTF-8 scalar columns before the rejected control without decoding the rest of the source."""
+    mut line = 1
+    mut column = 1
+    for index in range(stop):
+        octet = int(data[index])
+        if octet == 10:
+            line += 1
+            column = 1
+        elif octet < 128 or octet > 191:
+            column += 1
+    return f"{line}:{column}"
 
 
 def native_source(name: str) -> bool:
@@ -145,8 +214,3 @@ def triple(data: Borrowed[bytes], index: int, first: int, second: int, third: in
 def hex_digit(value: int) -> str:
     """Spell the one hexadecimal digit used by the U+202A through U+202E controls."""
     return "0123456789abcdef"[value:value + 1]
-
-
-pub def source_reads_of(path: str) -> int:
-    """How many times this process read the native source at `path` to scan it."""
-    return source_reads.get(path, 0)

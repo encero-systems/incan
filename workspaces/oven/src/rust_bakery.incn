@@ -8,8 +8,10 @@ yet views that unit's evidence first, keys the unit from it, and finds the unit 
 
 from std.fs import Path
 from std.primitives.locking import LockGuard
-from bakery import bakery, claim, fact_member, find, lookup, prior_size, reached, seal, staging, view, view_directory
-from bakery import selected_library_directory
+from bakery import (
+    bakery, claim, fact_member, find, lookup, prior_size, reached, seal, select_stored, selected_library_directory,
+    staging, view, view_directory,
+)
 from bakery_records import Fact
 from bakery_registration import Registration, lease_unit
 from files import make_directory
@@ -132,8 +134,18 @@ pub def seal_rust(
 
     Each output's producer record, naming the native producer identity, goes with it, so consumers name it by that
     identity wherever it is viewed.
+
+    A unit the store already holds stays as it is, and `directory` becomes its view: another writer baked the identity
+    first. The compiler receipt and producer records of two bakes differ, so replacing the unit would give its library a
+    second layout while the units built against it still name the first.
     """
     registration = Registration.start(store, project, name, [identity])?
+    if let Some(stored) = find(store, identity)?:
+        select_stored(store, name, identity)?
+        place_rust_view(store, stored, directory, private_test_view)?
+        registration.commit([identity])?
+        trace(f"bakery {identity[:12]}: kept the stored rust {name}")
+        return Ok(stored)
     staged = staging(store, identity, prior_size(store, name), rust_claim(name)?)?
     for output in outputs:
         record_payload(output, producer, provenance)?

@@ -3,6 +3,7 @@
 from rust::std::cell import RefCell
 from bakery_records import Fact
 from preparation_evidence import CompilerRejection
+from pub::incan_platform.store import Transaction
 from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
 
@@ -23,6 +24,10 @@ pub model PreparedUnitCompletion:
     pub provider_body_count: ProviderBodyCount = ProviderBodyCount()
     # The exact library selected by preparation, independent of the project's editable view.
     pub library_fact: Option[Fact] = None
+    # A deferred library bake's Fact is only prepared; its caller publishes this transaction before viewing it.
+    pub library_transaction: Option[Transaction] = None
+    # Absolute authored paths of the selected shared provider.
+    pub shared_provider_paths: Option[set[str]] = None
 
 
 pub model ProviderBodyTotal:

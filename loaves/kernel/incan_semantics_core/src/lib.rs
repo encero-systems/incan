@@ -45,6 +45,8 @@ pub mod receipts;
 pub mod record_identity;
 pub mod registry_value_types;
 pub mod semantic_digest;
+/// Authored source module filenames in language resolution order.
+pub mod source_modules;
 pub mod stable_identity;
 #[cfg(test)]
 mod test_rows;

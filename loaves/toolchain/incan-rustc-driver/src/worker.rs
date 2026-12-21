@@ -90,6 +90,7 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
                 incan_worker_host_native::complete_record(&mut host, reply, footprint(), live_heap());
             }
             WorkerActivation::Idle => {
+                crate::test_planning::release_abandoned();
                 release_idle();
                 host.refresh_idle_footprint(footprint());
             }
@@ -147,6 +148,7 @@ fn run(
         WorkerCommand::Check => crate::check(arguments, true)?,
         WorkerCommand::Format => crate::format(arguments)?,
         WorkerCommand::SourceFiles => crate::source_files(arguments)?,
+        WorkerCommand::TestPlan => crate::test_planning::request(arguments).map(|()| 0)?,
         WorkerCommand::RustImports => crate::rust_imports::export(arguments, true).map(|()| 0)?,
     };
     Ok(ActivationOutcome::Exited(status.into()))

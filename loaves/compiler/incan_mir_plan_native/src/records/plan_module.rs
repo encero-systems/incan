@@ -551,9 +551,10 @@ pub fn decode_staged_plan_module_selection(
     encoded: &[u8],
     mut page_at: impl FnMut(usize) -> Result<Vec<u8>, String>,
 ) -> Result<PlanModuleSelectionRecord, String> {
-    let Ok(fields) = decode_graph_row(encoded, PLAN_MODULE_ROSTER_SELECTOR, &PLAN_MODULE_ROSTER_SCHEMA, 3) else {
+    if references_format(encoded, PLAN_MODULE_SELECTION_SELECTOR) {
         return decode_plan_module_selection(encoded);
-    };
+    }
+    let fields = decode_graph_row(encoded, PLAN_MODULE_ROSTER_SELECTOR, &PLAN_MODULE_ROSTER_SCHEMA, 3)?;
     let count = usize::try_from(number(&fields[0].value)?).map_err(|error| error.to_string())?;
     let expected = text(&fields[1].value)?;
     if count == 0 || !canonical_digest(&expected) {
@@ -824,6 +825,15 @@ mod tests {
             }))
             .is_err()
         );
+        let damaged = &header[..header.len() - 1];
+        assert!(super::references_format(damaged, PLAN_MODULE_ROSTER_SELECTOR));
+        let current = super::decode_graph_row(damaged, PLAN_MODULE_ROSTER_SELECTOR, &PLAN_MODULE_ROSTER_SCHEMA, 3)
+            .err()
+            .ok_or("damaged roster must refuse")?;
+        assert!(matches!(
+            decode_staged_plan_module_selection(damaged, |_| Err("unexpected page".into())),
+            Err(error) if error == current
+        ));
         Ok(())
     }
 

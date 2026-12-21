@@ -5,7 +5,7 @@ from pub::internal_models.library_fact_archive import FactSetReceipt
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.rust_std_dispatch import DISPATCH_DIGEST, DISPATCH_LIBRARY
 from archive_decompression import plain_archive
-from bakery_views import FILE_VIEW_SUFFIX, VIEW_RECORD
+from bakery_views import FILE_VIEW_SUFFIX, LEGACY_VIEW, VIEW_RECORD
 from rust::std::env::consts import OS
 from rust::std::fs import create_dir, remove_dir_all, rename
 from rust::std::mem import drop
@@ -564,7 +564,7 @@ pub class ToolchainStage:
         make_directory(destination)?
         for name in sorted([entry.name() for entry in io_result(source.iterdir())?]):
             entry = source.joinpath(name)
-            if name in OBSERVATION_CACHES or name.endswith(RESTATED_RECORD_SUFFIX) or not entry.is_file():
+            if not portable_artifact(entry):
                 continue
             if name == "native.json" or name.endswith(".native.json"):
                 self.native_document(entry, destination.joinpath(name), prefix)?
@@ -895,10 +895,17 @@ def standard_archive_member(artifact: Path) -> bool:
     """Keep shipped standard members and receipts while leaving local view proofs and producer diagnostics behind."""
     name = artifact.name()
     return (
-        artifact.is_file() and name != "build.log" and ".unit.json" not in name and ".unit.crumb" not in name
-        and name != macro_receipt_name() and name != VIEW_RECORD
-        and name != macro_sdk_receipt(Path(macro_receipt_name())).name()
-        and not name.endswith(RESTATED_RECORD_SUFFIX) and not name.endswith(FILE_VIEW_SUFFIX)
+        portable_artifact(artifact) and name != "build.log" and ".unit.json" not in name and ".unit.crumb" not in name
+        and name != macro_receipt_name() and name != macro_sdk_receipt(Path(macro_receipt_name())).name()
+    )
+
+
+def portable_artifact(artifact: Path) -> bool:
+    """Leave builder-local views, observation caches, and the receipts of restated documents with the builder."""
+    name = artifact.name()
+    return (
+        name not in OBSERVATION_CACHES and name != VIEW_RECORD and name != LEGACY_VIEW
+        and not name.endswith(FILE_VIEW_SUFFIX) and not name.endswith(RESTATED_RECORD_SUFFIX) and artifact.is_file()
     )
 
 

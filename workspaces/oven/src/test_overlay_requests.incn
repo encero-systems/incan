@@ -156,7 +156,7 @@ pub def test_a_hover_reads_a_callable_from_a_compiled_path_dependency() -> Resul
         member_text = json_text(member)?
         assert required_flag(member, "ok").map_err((error) => f"{error}: {member_text}")?, member_text
         assert required_int(member, "version")? == 7, member_text
-        document = member.require("document").map_err((error) => error.message())?
+        document = json_result(member.require("document"))?
         assert required_text(document, "state")? == "checked"
     return Ok(None)
 

@@ -9,7 +9,7 @@ from compiler_runtime import compiler_executables
 from core_process import CompilerGrant, capture_compiler
 from files import make_directory, read, write
 from native_macro_session import MacroSession
-from native_products import publish_native_product
+from native_products import publish_native_product, publish_native_report
 from scratch import scratch_directory
 
 
@@ -86,6 +86,21 @@ pub def test_a_published_product_has_no_name_its_macro_can_still_reach() -> Resu
     assert read(published.joinpath("stage/rust/library"))? == "admitted", "a macro changed a published product"
     after = metadata(published.joinpath("program").0).map_err((error) => str(error))?.ino()
     assert after == before, "a product with one name was copied"
+    report = products.joinpath("report")
+    destination = published.joinpath("report")
+    make_directory(report.joinpath("admissions"))?
+    make_directory(destination.joinpath("admissions"))?
+    write(destination.joinpath("admissions/retained"), "previous admission")?
+    # The native compiler withdraws a note it no longer admits, as when a module's complete note becomes partial.
+    write(destination.joinpath("admissions/withdrawn"), "withdrawn admission")?
+    write(report.joinpath("admissions/retained"), "completed admission")?
+    write(report.joinpath("admissions/added"), "new admission")?
+    write(report.joinpath("native-interface"), "completed interface")?
+    publish_native_report(report, destination)?
+    assert read(destination.joinpath("admissions/retained"))? == "completed admission"
+    assert read(destination.joinpath("admissions/added"))? == "new admission"
+    assert not destination.joinpath("admissions/withdrawn").exists(), "a withdrawn admission note stayed published"
+    assert read(destination.joinpath("native-interface"))? == "completed interface"
     return Ok(None)
 
 

@@ -1,0 +1,163 @@
+"""The coordinator routes independent callers and owns their releases and console spools."""
+
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.ipc import session_id
+from engine_channel import Channel, SendOutcome
+from engine_client import service_generation, service_identity
+from engine_client_fixtures import client_project, run_client_project, traced_pid
+from engine_endpoint import connect_with
+from engine_messages import BindingOutcome, CompletionStatus, Message, Submit
+from engine_protocol_fixtures import detail, release_service_result
+from engine_state import Identity
+from files import write
+from lowering_record_fixtures import stop_example_engine
+from scratch import scratch_directory
+
+
+pub def test_many_client_requests_and_execution_leases_share_an_engine() -> Result[None, str]:
+    """Greet 40 callers, attach their requests before any completes, and complete another while all 40 hold leases."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("many-bakery")
+    trace = root.joinpath("trace")
+    io_result(trace.mkdir(true, true))?
+    source = client_project(root.joinpath("many-project"))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    run_client_project(binary, source, store, Some(trace))?
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    proved = attach_and_complete_many(store, identity, binary, source, trace)
+    spool: Result[str, str] = match proved:
+        Ok(_) => abandoned_check_console(store, identity, binary, source)
+        Err(reason) => Err(reason)
+    stopped = stop_example_engine(binary, store)
+    prefix = spool?
+    stopped?
+    for stream in ["out", "err"]:
+        assert not Path(f"{prefix}.{stream}").exists(), "the disconnected caller left an ordinary console spool"
+    return Ok(None)
+
+
+def abandoned_check_console(store: Path, identity: Identity, binary: str, source: Path) -> Result[str, str]:
+    """Receive a real compiler diagnostic and disconnect before acknowledging its ordinary console frame."""
+    write(source, "def main() -> int:\n    return \"wrong type\"\n")?
+    mut channel = connect_with(store, identity, binary).map_err(detail)?
+    channel.transport.wait_at_most(30)
+    request = session_id()?
+    submit = Submit(
+        command="check", view="view", input_selection="debug", requested_roots=source.0,
+        options="text", observation_policy="",
+    )
+    match channel.send(request, Message.Submit(submit)).map_err(detail)?:
+        SendOutcome.Sent(_) => pass
+        SendOutcome.Blocked => return Err("the check did not have send credit")
+    loop:
+        frame = channel.receive().map_err(detail)?
+        match frame.message:
+            Message.Event(event) =>
+                if event.status == "Console":
+                    prefix = event.trace_handle
+                    assert Path(f"{prefix}.err").is_file() or Path(f"{prefix}.out").is_file(), (
+                        "the compiler did not spool a check diagnostic"
+                    )
+                    channel.transport.close()?
+                    return Ok(prefix)
+            Message.Refused(reason) => return Err(reason.detail)
+            Message.Complete(_) => return Err("a failed check completed without its diagnostic console")
+            _ => pass
+        channel.acknowledge(frame).map_err(detail)?
+
+
+def attach_and_complete_many(
+    store: Path,
+    identity: Identity,
+    binary: str,
+    source: Path,
+    trace: Path,
+) -> Result[None, str]:
+    """Pause the warmed settlement while all same-origin requests attach, then let it complete them in order."""
+    mut clients: list[Channel] = []
+    mut requests: list[bytes] = []
+    for _client in range(40):
+        mut channel = connect_with(store, identity, binary).map_err(detail)?
+        channel.transport.wait_at_most(30)
+        clients.append(channel)
+        requests.append(session_id()?)
+    settlement = traced_pid(trace, "engine settlement started: ", "settlement")?
+    signal_settlement(settlement, "-STOP")?
+    attached = submit_many(clients, requests, source)
+    resumed = signal_settlement(settlement, "-CONT")
+    attached?
+    resumed?
+    for index in range(len(clients)):
+        mut channel = clients[index]
+        await_selected(channel, requests[index])?
+        clients[index] = channel
+    mut further = connect_with(store, identity, binary).map_err(detail)?
+    further.transport.wait_at_most(30)
+    request = session_id()?
+    submit_for_lease(further, request, source)?
+    await_selected(further, request)?
+    release_service_result(further, request)?
+    further.transport.close()?
+    for channel in clients:
+        channel.transport.close()?
+    return Ok(None)
+
+
+def signal_settlement(pid: str, signal: str) -> Result[None, str]:
+    """Pause or resume the settlement belonging to this test's fresh Bakery."""
+    outcome = Command.new("kill").args([signal, pid]).output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(f"could not send {signal} to test settlement {pid}")
+    return Ok(None)
+
+
+def submit_many(mut clients: list[Channel], requests: list[bytes], source: Path) -> Result[None, str]:
+    """Require Accepted from each connection before any of the paused requests can settle."""
+    for index in range(len(clients)):
+        mut channel = clients[index]
+        request = requests[index]
+        submit_for_lease(channel, request, source)?
+        reply = channel.receive().map_err(detail)?
+        if reply.header.request != request:
+            return Err("engine replied to a different request")
+        match reply.message:
+            Message.Accepted(_) => channel.acknowledge(reply).map_err(detail)?
+            Message.Refused(reason) => return Err(reason.detail)
+            _ => return Err("engine did not attach the request")
+        clients[index] = channel
+    return Ok(None)
+
+
+def submit_for_lease(mut channel: Channel, request: bytes, source: Path) -> Result[None, str]:
+    """Ask the real engine to select an executable and retain its lease."""
+    submit = Submit(
+        command="run",
+        view="view",
+        input_selection="debug",
+        requested_roots=source.0,
+        options="",
+        observation_policy="",
+    )
+    match channel.send(request, Message.Submit(submit)).map_err(detail)?:
+        SendOutcome.Sent(_) => return Ok(None)
+        SendOutcome.Blocked => return Err("the test request did not have send credit")
+
+
+def await_selected(mut channel: Channel, request: bytes) -> Result[None, str]:
+    """Require a successful completion for this request, leaving its execution lease on the open channel."""
+    while true:
+        frame = channel.receive().map_err(detail)?
+        channel.acknowledge(frame).map_err(detail)?
+        match frame.message:
+            Message.Complete(value) =>
+                assert frame.header.request == request
+                assert value.status == CompletionStatus.Success
+                assert value.binding_outcome == BindingOutcome.Selected
+                return Ok(None)
+            Message.Refused(value) => return Err(value.detail)
+            _ => pass

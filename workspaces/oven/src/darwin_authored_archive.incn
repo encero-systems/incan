@@ -1,0 +1,249 @@
+"""Stream the debugger-facing archive using the Darwin layout of ar_archive_writer 0.5.3."""
+
+from rust::object import File as ObjectFile, Object, ObjectSymbol, SymbolKind
+from rust::object::read::archive import ArchiveFile
+from rust::std::fs import File, OpenOptions
+from rust::std::io import Read, Seek, SeekFrom, Write
+from rust::std::str import from_utf8
+from rust::std::vec import Vec
+from std.fs import Path
+from std.io import BytesIO, Endian, _BytesIO
+from std.primitives.views import MappedView
+from pub::incan_platform.error_text import io_result
+
+const MEMBER_HEADER: int = 60
+const ALIGNMENT: int = 8
+const WIDE_INDEX_THRESHOLD: int = 4294967296
+const INDEX_BUFFER: int = 65536
+const MOVE_CHUNK: int = 1048576
+# ar stores permissions as octal digits in an ASCII field.
+const MEMBER_MODE_DIGITS: int = 644
+
+
+pub model DarwinArchiveMember:
+    """One position in the input archive, including its initial mapped extent and ordered symbol range."""
+
+    pub name: str
+    pub content: MappedView
+    pub timestamp: int
+    pub symbols: list[int]
+
+
+pub class DarwinArchive:
+    """The compact input roster and the output positions needed to finish its archive index."""
+
+    pub members: list[DarwinArchiveMember]
+    names: bytes
+    symbol_count: int
+    position: int
+    headers: list[int] = []
+
+    @staticmethod
+    pub def open(raw: MappedView, mut output: BorrowedMut[File]) -> Result[DarwinArchive, str]:
+        """
+        1. Collect input extents and symbols in archive order.
+        2. Reserve the exact Darwin32 prefix in the private output.
+        """
+        # 1. The input mapping outlives each member transformation.
+        members, names, count = inventory(raw)?
+        # 2. Both index widths end on the same alignment, so widening preserves all member padding.
+        start = prefix_size(count, len(names), 4)
+        seek(output, start)?
+        return Ok(DarwinArchive(members=members, names=names, symbol_count=count, position=start))
+
+    pub def write_member(
+        mut self, ordinal: int, content: MappedView, mut output: BorrowedMut[File],
+    ) -> Result[None, str]:
+        """Emit one completed member while its transformed extent is still owned by the caller."""
+        let member: Borrowed[DarwinArchiveMember] = self.members[ordinal]
+        padding = padding_for(content.len())
+        header, name_padding = member_header(
+            member.name, member.timestamp, MEMBER_MODE_DIGITS, content.len() + padding,
+        )?
+        self.headers.append(self.position)
+        output.write_all(header).map_err((error) => str(error))?
+        output.write_all(b"\x00\x00\x00\x00\x00\x00\x00"[:name_padding]).map_err((error) => str(error))?
+        output.write_all(content.0.as_bytes()).map_err((error) => str(error))?
+        output.write_all(b"\n\n\n\n\n\n\n"[:padding]).map_err((error) => str(error))?
+        self.position += len(header) + name_padding + content.len() + padding
+        return Ok(None)
+
+    pub def finish(self, mut output: BorrowedMut[File]) -> Result[None, str]:
+        """
+        1. Widen the index only if a Darwin32 entry cannot address the last member's header.
+        2. Fill the reserved index using the final member positions.
+        """
+        # 1. The last member may end past 4 GiB without needing a wider index.
+        narrow = prefix_size(self.symbol_count, len(self.names), 4)
+        last = match len(self.headers) > 0:
+            true => self.headers[-1]
+            false => narrow
+        width = index_width(last - narrow, narrow)
+        shift = prefix_size(self.symbol_count, len(self.names), width) - narrow
+        if shift > 0:
+            move_members(output, narrow, self.position, shift)?
+        # 2. Symbols keep their input order, including duplicates.
+        seek(output, 0)?
+        output.write_all(b"!<arch>\n").map_err((error) => str(error))?
+        return self.write_index(output, width, shift)
+
+    def write_index(self, mut output: BorrowedMut[File], width: int, shift: int) -> Result[None, str]:
+        """Serialize the ranlib entries and string table in the pinned writer's little-endian format."""
+        size = index_size(self.symbol_count, len(self.names), width)
+        header, name_padding = member_header(index_name(width), 0, 0, size)?
+        mut index = BytesIO(b"")
+        _ = io_result(index.write_bytes(header))?
+        _ = io_result(index.write_bytes(b"\x00\x00\x00\x00\x00\x00\x00"[:name_padding]))?
+        index_word(index, 2 * width * self.symbol_count, width)?
+        for ordinal in range(len(self.members)):
+            let member: Borrowed[DarwinArchiveMember] = self.members[ordinal]
+            for name_offset in member.symbols:
+                index_word(index, name_offset, width)?
+                index_word(index, self.headers[ordinal] + shift, width)?
+                if index.tell() >= INDEX_BUFFER:
+                    output.write_all(index.getvalue()).map_err((error) => str(error))?
+                    index = BytesIO(b"")
+        index_word(index, len(self.names), width)?
+        output.write_all(index.getvalue()).map_err((error) => str(error))?
+        output.write_all(self.names).map_err((error) => str(error))?
+        padding = size - ((2 * self.symbol_count + 2) * width + len(self.names))
+        return output.write_all(b"\x00\x00\x00\x00\x00\x00\x00"[:padding]).map_err((error) => str(error))
+
+
+pub def open_darwin_output(target: Path) -> Result[File, str]:
+    """Create the private output with read access available for the rare width promotion."""
+    mut options = OpenOptions.new()
+    options.read(true).write(true).create_new(true)
+    return options.open(target.0).map_err((error) => str(error))
+
+
+def inventory(raw: MappedView) -> Result[tuple[list[DarwinArchiveMember], bytes, int], str]:
+    """Record the original member order and the exact names selected by the native object symbol predicate."""
+    archive = ArchiveFile.parse(raw.0.as_bytes()).map_err((error) => str(error))?
+    if archive.is_thin():
+        return Err("authored archive requires a bounded non-thin native archive")
+    mut inputs = archive.members()
+    mut pending: list[DarwinArchiveMember] = []
+    mut frequencies: Dict[str, int] = {}
+    mut names: Vec[u8] = Vec.new()
+    mut symbol_count = 0
+    while let Some(input) = inputs.next():
+        member = input.map_err((error) => str(error))?
+        name = str(from_utf8(member.name()).map_err((error) => str(error))?)
+        start, size = member.file_range()
+        content = match raw.slice(int(start), int(size)):
+            Some(view) => view
+            None => return Err("authored archive member extends outside its native input")
+        ordinal = frequencies.get(name, 0)
+        frequencies[name] = ordinal + 1
+        symbols = collect_symbols(content, names)?
+        symbol_count += len(symbols)
+        pending.append(DarwinArchiveMember(name=name, content=content, timestamp=ordinal, symbols=symbols))
+    # A nonempty archive without symbols uses three empty string bytes even on Darwin.
+    if len(pending) > 0 and names.is_empty():
+        names.extend_from_slice(b"\x00\x00\x00")
+    for index in range(len(pending)):
+        if frequencies[pending[index].name] > 1:
+            pending[index].timestamp += 1
+    return Ok((pending, names, symbol_count))
+
+
+def collect_symbols(content: MappedView, mut names: BorrowedMut[Vec[u8]]) -> Result[list[int], str]:
+    """Match the pinned native reader's archive symbol predicate for native object members."""
+    mut offsets: list[int] = []
+    if let Ok(object) = ObjectFile.parse(content.0.as_bytes()):
+        mut symbols = object.symbols()
+        while let Some(symbol) = symbols.next():
+            kind = symbol.kind()
+            if kind == SymbolKind.File or kind == SymbolKind.Section or not symbol.is_global() or symbol.is_undefined():
+                continue
+            name = symbol.name_bytes().map_err((error) => str(error))?
+            offsets.append(int(names.len()))
+            names.extend_from_slice(name)
+            names.push(0u8)
+    return Ok(offsets)
+
+
+pub def index_width(last_member: int, narrow_prefix: int) -> int:
+    """Match the pinned writer's test against the last member header relative to the Darwin32 prefix."""
+    if last_member >= WIDE_INDEX_THRESHOLD - narrow_prefix:
+        return 8
+    return 4
+
+
+def prefix_size(symbols: int, names: int, width: int) -> int:
+    """Measure the archive magic, extended symbol member header and aligned index payload."""
+    header = 8 + MEMBER_HEADER + len(index_name(width))
+    return header + padding_for(header) + index_size(symbols, names, width)
+
+
+def index_name(width: int) -> str:
+    """Select the pinned Darwin symbol member name for this word width."""
+    return match width:
+        8 => "__.SYMDEF_64"
+        _ => "__.SYMDEF"
+
+
+def index_size(symbols: int, names: int, width: int) -> int:
+    """Measure the pair table, its byte count, and the length-prefixed string table."""
+    size = (2 * symbols + 2) * width + names
+    return size + padding_for(size)
+
+
+def member_header(name: str, timestamp: int, permissions: int, size: int) -> Result[tuple[bytes, int], str]:
+    """Encode the fixed header and extended name, returning the remaining NUL name padding."""
+    encoded = name.encode("utf-8")
+    padding = padding_for(MEMBER_HEADER + len(encoded))
+    name_size = len(encoded) + padding
+    total = size + name_size
+    if total > 9999999999:
+        return Err(f"Archive member {name} is too big")
+    fields = ("#1/" + field(name_size, 13) + field(timestamp, 12) + "0     0     "
+              + field(permissions, 8) + field(total, 10) + "`\n")
+    return Ok(((fields + name).encode("utf-8"), padding))
+
+
+def field(value: int, width: int) -> str:
+    """Pad an archive header number on the right with ASCII spaces."""
+    text = str(value)
+    return text + "             "[:width - len(text)]
+
+
+def padding_for(length: int) -> int:
+    """Return the number of bytes needed to end at the next eight-byte boundary."""
+    return (ALIGNMENT - length % ALIGNMENT) % ALIGNMENT
+
+
+def index_word(index: _BytesIO, value: int, width: int) -> Result[None, str]:
+    """Write a checked little-endian ranlib word of the selected width."""
+    if width == 4:
+        word32: Option[u32] = value.try_resize()
+        match word32:
+            Some(word) => _ = io_result(index.write(word, Endian.Little))?
+            None => return Err("Darwin archive index word exceeds 32 bits")
+    else:
+        word: u64 = value.wrapping_resize()
+        _ = io_result(index.write(word, Endian.Little))?
+    return Ok(None)
+
+
+def seek(mut output: BorrowedMut[File], offset: int) -> Result[None, str]:
+    """Seek to a computed nonnegative archive position."""
+    position: u64 = offset.wrapping_resize()
+    _ = output.seek(SeekFrom.Start(position)).map_err((error) => str(error))?
+    return Ok(None)
+
+
+def move_members(mut output: BorrowedMut[File], first: int, end: int, shift: int) -> Result[None, str]:
+    """Make room for a wider index, moving each member byte once without overwriting unread input."""
+    mut chunk: Vec[u8] = Vec.new()
+    mut stop = end.clone()
+    while stop > first:
+        start = max([first, stop - MOVE_CHUNK])
+        chunk.resize((stop - start).saturating_resize[usize](), 0u8)
+        seek(output, start)?
+        output.read_exact(chunk.as_mut_slice()).map_err((error) => str(error))?
+        seek(output, start + shift)?
+        output.write_all(chunk.as_slice()).map_err((error) => str(error))?
+        stop = start
+    return Ok(None)

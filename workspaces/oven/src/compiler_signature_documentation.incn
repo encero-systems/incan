@@ -163,7 +163,7 @@ pub def read_signature_documentation(path: Path) -> Result[Dict[str, list[Signat
     """Read the optional bounded proof. A unit that never queried a published docstring has none."""
     if not path.is_file():
         return Ok({})
-    size = path.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+    size = io_result(io_result(path.stat())?.size())?
     if size <= 0 or size > 67108864:
         return Err(f"invalid signature documentation proof length {size}")
     data = io_result(path.read_bytes())?

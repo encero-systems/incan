@@ -1,0 +1,279 @@
+"""
+Where a compiler evaluation whose slot moved on can still be read: the committed generation that held it when its slot
+moved on, or the current view while another slot's current evaluation still reads its record.
+"""
+
+from rust::std::mem import drop
+from compiler_graph_readers import (
+    REVERSE_EDGE, current_reader, decode_record_key, record_slot, required_value, reverse_prefix, slot_index_key,
+)
+from compiler_graph_rows import read_evaluation, read_incoming, read_pointer
+from compiler_receipt_projections import receipt_record_key
+from graph_read_demands import note_graph_demand
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Snapshot, Transaction, begin, get, keys_with_prefix, stage_delete, stage_put
+from pub::incan_platform.store import view_snapshot
+from pub::incan_platform.store.codec import KIND_TOMBSTONE, Write
+from pub::incan_platform.store.historical_views import historical_view
+from pub::incan_platform.store.history_index import history_int, history_integer
+from pub::incan_platform.store.record_rows import StoreRow
+from std.primitives.crumb.values import Value
+
+
+const HISTORY_PREFIX: str = "incan.engine.evaluation-history/1\t"
+# The generation that still holds an evaluation which left the current view, keyed by its evaluation key.
+pub const RETAINED_PREFIX: str = "incan.engine.evaluation-history/1\tretained\t"
+# An evaluation the current view keeps because another slot's current evaluation reads its record.
+pub const READ_PREFIX: str = "incan.engine.evaluation-history/1\tread\t"
+
+
+pub model SupersededOutput:
+    """One evaluation that a transaction's slot changes leave behind: its record, profile and receipt."""
+
+    pub output: str
+    pub profile: str
+    pub evaluation_key: str
+    pub receipt_key: str
+
+
+def retained_shape() -> StoreRow:
+    """Name the committed generation, its manifest and the view that still hold one evaluation."""
+    return StoreRow.define(b"evhret\x00", "incan.engine.retained-evaluation/1", [
+        ("generation", "i64"), ("manifest", "string"), ("view", "string"),
+    ])
+
+
+def read_shape() -> StoreRow:
+    """Name the record and profile of an evaluation the current view keeps for its readers."""
+    return StoreRow.define(b"evhred\x00", "incan.engine.read-evaluation/1", [
+        ("profile", "string"), ("output", "string"),
+    ])
+
+
+pub def stage_superseded(
+    selected: Snapshot, mut transaction: Transaction, superseded: Borrowed[list[SupersededOutput]],
+) -> Result[None, str]:
+    """
+    Move each evaluation the transaction's slot changes leave behind out of the current view.
+
+    1. Find what the transaction leaves at each key: its last write wins.
+    2. An evaluation the transaction publishes again stays.
+    3. An evaluation another slot's current evaluation still reads stays, marked for collection to settle.
+    4. Any other leaves with its value and receipt, and one retained row names `selected`'s generation, which still
+       holds all three.
+    """
+    if len(superseded) == 0:
+        return Ok(None)
+    # 1. The writes staged so far, before this step adds its own.
+    staged = last_writes(transaction)
+    edges = staged_edges(transaction, staged)
+    retained = retained_shape()
+    marked = read_shape()
+    for prior in superseded:
+        # 2. A slot that names the same record again keeps it.
+        if publishes(transaction, staged, prior.output):
+            continue
+        # 3. A reader's witness names the exact record, so the record stays where that witness is checked.
+        if has_current_reader(selected, transaction, staged, edges, prior.output)?:
+            key = READ_PREFIX + prior.evaluation_key
+            cells = [Value.Text(prior.profile), Value.Text(prior.output)]
+            stage_put(transaction, key, store_result(marked.encode(key, cells))?)
+            continue
+        # 4. The generation the transaction is based on is the last one in which the evaluation was current.
+        for record in [prior.output, prior.evaluation_key, prior.receipt_key]:
+            if not publishes(transaction, staged, record):
+                stage_delete(transaction, record)
+        key = RETAINED_PREFIX + prior.evaluation_key
+        cells = [history_integer(selected.generation), Value.Text(selected.digest), Value.Text(selected.view)]
+        stage_put(transaction, key, store_result(retained.encode(key, cells))?)
+    return Ok(None)
+
+
+pub def retained_evaluation(selected: Snapshot, evaluation_key: str) -> Result[Option[Snapshot], str]:
+    """
+    The committed generation that still holds an evaluation which left `selected`, leased so collection keeps it
+    while the caller reads. None when the view names no such generation or collection no longer retains it.
+    """
+    key = RETAINED_PREFIX + evaluation_key
+    note_graph_demand("retained-evaluation", selected, key)
+    data = match store_result(get(selected, key))?:
+        Some(found) => found
+        None => return Ok(None)
+    generation, manifest, view = retained_coordinates(key, data)?
+    # A forked view carries its source's rows; only its own generations are its history.
+    if view != selected.view:
+        return Ok(None)
+    if generation >= selected.generation:
+        return Err("a retained compiler evaluation names a generation that is not earlier than its view")
+    return store_result(historical_view(selected.root, generation, manifest, view))
+
+
+def retained_coordinates(key: str, data: bytes) -> Result[tuple[int, str, str], str]:
+    """Admit one retained row's generation, manifest digest and view."""
+    cells = store_result(retained_shape().decode(key, data))?
+    generation = store_result(history_int(key, cells[0]))?
+    match (cells[1], cells[2]):
+        (Value.Text(manifest), Value.Text(view)) => return Ok((generation, manifest, view))
+        _ => return Err(f"invalid retained compiler evaluation {key}")
+
+
+pub def settle_evaluation_history(current: Snapshot, mut home: Transaction) -> Result[list[Transaction], str]:
+    """
+    Stage, for the collector's expiry publication, the evaluation history that no view needs any more. The rows of
+    `current`'s own view go into `home`; each other view that changes gets its own transaction.
+    """
+    settle_view_history(current, home)?
+    mut others: list[Transaction] = []
+    for entry in current.views.as_ref():
+        if entry.root == "" or entry.view == current.view:
+            continue
+        selected = store_result(view_snapshot(current, entry.view))?
+        mut transaction = begin(selected)
+        settle_view_history(selected, transaction)?
+        if len(transaction.writes) > 0:
+            others.append(transaction)
+    return Ok(others)
+
+
+pub def settle_view_history(selected: Snapshot, mut transaction: Transaction) -> Result[None, str]:
+    """
+    Settle one view's evaluation history at collection.
+
+    1. A retained row whose generation collection has expired leaves: nothing can read that evaluation again.
+    2. A kept evaluation whose slot names it again, or that has left the view, needs its mark no longer.
+    3. A kept evaluation that no current evaluation reads any more leaves with its value and receipt. Collection keeps
+       no generation by age, so the one that holds it expires in the same collection, and no retained row follows.
+    """
+    rows = store_result(keys_with_prefix(selected, HISTORY_PREFIX))?
+    if len(rows) == 0:
+        return Ok(None)
+    # One retention check per generation, however many evaluations it holds.
+    mut expired: Dict[str, bool] = {}
+    staged = last_writes(transaction)
+    for key in rows:
+        if key.startswith(RETAINED_PREFIX):
+            if retained_expired(selected, key, expired)?:
+                stage_delete(transaction, key)
+        elif key.startswith(READ_PREFIX):
+            settle_kept(selected, transaction, staged, key)?
+    return Ok(None)
+
+
+def retained_expired(selected: Snapshot, key: str, mut expired: Dict[str, bool]) -> Result[bool, str]:
+    """Whether collection no longer retains the generation one retained row names."""
+    generation, manifest, view = retained_coordinates(key, required_value(selected, key)?)?
+    coordinates = f"{generation}\t{manifest}\t{view}"
+    if coordinates not in expired:
+        # Admitting the generation is the store's own retention check; the lease it takes ends here.
+        match store_result(historical_view(selected.root, generation, manifest, view))?:
+            Some(held) =>
+                drop(held)
+                expired[coordinates] = false
+            None => expired[coordinates] = true
+    return Ok(expired[coordinates])
+
+
+def settle_kept(
+    selected: Snapshot, mut transaction: Transaction, staged: Borrowed[Dict[str, int]], key: str,
+) -> Result[None, str]:
+    """Release one evaluation the current view kept for its readers once none of them reads it."""
+    cells = store_result(read_shape().decode(key, required_value(selected, key)?))?
+    profile, output = match (cells[0], cells[1]):
+        (Value.Text(profile), Value.Text(output)) => (profile, output)
+        _ => return Err(f"invalid kept compiler evaluation {key}")
+    evaluation_key = key[len(READ_PREFIX):]
+    note_graph_demand("evaluation", selected, evaluation_key)
+    encoded = match store_result(get(selected, evaluation_key))?:
+        Some(found) => found
+        None =>
+            stage_delete(transaction, key)
+            return Ok(None)
+    slot = slot_index_key(profile, record_slot(output)?)
+    note_graph_demand("output-slot", selected, slot)
+    if let Some(pointer) = store_result(get(selected, slot))?:
+        if read_pointer(pointer)? == output:
+            stage_delete(transaction, key)
+            return Ok(None)
+    # Collection stages no reverse entry, so only the indexed ones can still read.
+    unstaged: Dict[str, list[str]] = {}
+    if has_current_reader(selected, transaction, staged, unstaged, output)?:
+        return Ok(None)
+    evaluation = read_evaluation(encoded)?
+    if evaluation.output != output or evaluation.profile != profile:
+        return Err("a kept compiler evaluation has mismatched authority")
+    for record in [output, evaluation_key, receipt_record_key(evaluation.receipt_root), key]:
+        stage_delete(transaction, record)
+    return Ok(None)
+
+
+def has_current_reader(
+    selected: Snapshot, transaction: Borrowed[Transaction], staged: Borrowed[Dict[str, int]],
+    edges: Borrowed[Dict[str, list[str]]], output: str,
+) -> Result[bool, str]:
+    """
+    Whether a current evaluation of another slot reads the exact record `output`. Reverse entries are keyed by the
+    record's slot, so the entries of its other contexts are read too. An entry the transaction removes no longer
+    reads; one it writes, listed in `edges` by target slot, is read from the transaction, and a reader whose slot it
+    withdraws is no longer current.
+    """
+    slot = record_slot(output)?
+    context = decode_record_key(output)?.context
+    mut entries = store_result(keys_with_prefix(selected, reverse_prefix(slot)))?
+    listed = set(entries)
+    entries.extend([key for key in edges.get(slot).unwrap_or([]) if key not in listed])
+    for indexed in entries:
+        encoded = match entry_value(selected, transaction, staged, indexed)?:
+            Some(found) => found
+            None => continue
+        edge = read_incoming(encoded, slot)?
+        if edge.context != context:
+            continue
+        match staged.get(slot_index_key(edge.profile, edge.reader)):
+            Some(position) =>
+                if transaction.writes[position].as_ref().kind != KIND_TOMBSTONE:
+                    return Ok(true)
+            None =>
+                if current_reader(selected, edge.profile, edge.reader)? is not None:
+                    return Ok(true)
+    return Ok(false)
+
+
+def entry_value(
+    selected: Snapshot, transaction: Borrowed[Transaction], staged: Borrowed[Dict[str, int]], indexed: str,
+) -> Result[Option[bytes], str]:
+    """The bytes the transaction leaves at one reverse entry: its own write, else the indexed one; None once removed."""
+    if let Some(position) = staged.get(indexed):
+        let write: Borrowed[Write] = transaction.writes[position].as_ref()
+        if write.kind == KIND_TOMBSTONE:
+            return Ok(None)
+        return Ok(Some(write.copy_payload()))
+    note_graph_demand("reverse-edge", selected, indexed)
+    return Ok(Some(required_value(selected, indexed)?))
+
+
+def staged_edges(transaction: Borrowed[Transaction], staged: Borrowed[Dict[str, int]]) -> Dict[str, list[str]]:
+    """The reverse entries the transaction writes, by the slot of the record each one reads."""
+    mut edges: Dict[str, list[str]] = {}
+    for key in staged.keys():
+        if key.startswith(REVERSE_EDGE + "\t") and publishes(transaction, staged, key):
+            # The five fields after the prefix name the slot whose record the entry reads.
+            slot = "\t".join(key.split("\t")[1:6])
+            if slot not in edges:
+                edges[slot] = []
+            edges[slot].append(key)
+    return edges
+
+
+def last_writes(transaction: Borrowed[Transaction]) -> Dict[str, int]:
+    """The position of each key's last staged write, which is the one publication applies."""
+    mut positions: Dict[str, int] = {}
+    for index in range(len(transaction.writes)):
+        positions[transaction.writes[index].as_ref().key] = index
+    return positions
+
+
+def publishes(transaction: Borrowed[Transaction], staged: Borrowed[Dict[str, int]], key: str) -> bool:
+    """Whether the transaction leaves a value at `key`."""
+    match staged.get(key):
+        Some(position) => return transaction.writes[position].as_ref().kind != KIND_TOMBSTONE
+        None => return false

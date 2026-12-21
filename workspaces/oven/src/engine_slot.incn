@@ -79,6 +79,8 @@ pub class Slot:
     pub charge: Option[str] = None
     # When a retiring process that has not exited on its own is ended, in milliseconds of the coordinator's clock.
     pub retire_by: int = 0
+    # The refusal a retiring process still owes once it releases its reservations and pins.
+    pub retirement: Option[Refusal] = None
 
     @staticmethod
     pub def start(program: SettlementProgram, store: Path, producer: str, records: str) -> Result[Slot, Refusal]:
