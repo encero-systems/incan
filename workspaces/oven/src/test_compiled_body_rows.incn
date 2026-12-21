@@ -10,6 +10,8 @@ from pub::internal_models import (
     CompiledBodyValue,
     encode_compiled_body_rows,
 )
+from pub::internal_models.checker_records import CheckedFamily
+from checker_record_fixtures import empty_checker_record, executable_owner
 from compiler_body_rows import read_compiled_body_outputs
 from publication import publish_binary
 from scratch import scratch_directory
@@ -48,10 +50,16 @@ pub def test_a_compiled_output_past_the_former_row_bound_is_written_and_read() -
 pub def test_a_fallback_row_cannot_name_an_owner_with_a_value_row() -> Result[None, str]:
     """An owner has either a value or a fallback. The same identity in another module is another owner."""
     scratch = scratch_directory()?
-    value = match body_output():
-        CompiledBodyOutput.Value(row) => row
-        _ => return Err("expected a value row")
-
+    value = CompiledBodyValue(
+        module="src/main.incn",
+        name="main",
+        identity="main",
+        declaration=empty_checker_record("main", CheckedFamily.Declaration)?,
+        local=empty_checker_record("main", CheckedFamily.Local)?,
+        final=empty_checker_record("main", CheckedFamily.Final)?,
+        body_ir=executable_owner("src/main.incn", "main", "main")?,
+        dependency_reads=[],
+    )
     for module, refused in [("src/main.incn", true), ("src/other.incn", false)]:
         output = scratch.path().joinpath(f"rows-{refused}")
         io_result(output.mkdir(true, true))?

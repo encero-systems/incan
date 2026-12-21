@@ -356,6 +356,7 @@ pub(super) fn retain_modules_with_namespaces(
             if let Some(receiver) = shared_receiver(body) {
                 retain_shared_temporaries(body, receiver, &signatures, &field_types, &candidates);
             }
+            match_reads::settle_input_payloads(body, &signatures, &field_types, &candidates, closures);
             carrier_reads::lend_results(body, &signatures, &field_types, &candidates);
             match_reads::retain_borrowed_payload_bindings(body, &signatures, &field_types, &candidates, closures);
             loop_reads::retain_borrowed_loop_items(body, &signatures, &field_types, &candidates, closures);

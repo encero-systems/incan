@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use super::call_proofs::{Checks, Proof};
-use super::loop_reads;
 use super::read_rules::readonly_proof;
 use super::{
     Candidate, FieldTypes, HashSet, IncanType, ReadContext, Signatures, bir, borrowed, retain_shared_temporaries,
-    scalar_projection, uses, walk, walk_mut,
+    scalar_projection, uses, walk, walk_calls_mut, walk_mut, walk_neighbors,
 };
+use super::{consumed_reads, loop_reads};
 use crate::body_ir::SemanticSourceTargetKind;
 use crate::body_ir::match_::visit_pattern_bindings;
 use incan_semantics_core::{HirSourceSpan, SymbolOrigin};
@@ -252,6 +252,119 @@ fn whole_match(statement: &bir::Statement) -> Option<(bir::LocalId, &[bir::Match
         return None;
     };
     (read.place.projection.is_empty()).then_some((read.place.local_id()?, arms.as_slice()))
+}
+
+/// The whole local a match reads and the payloads its arms bind while nothing reads that local afterward. Such a
+/// payload leaves its carrier when the frame owns the carrier.
+pub(super) fn leaving_payloads(statement: &bir::Statement) -> Option<(bir::LocalId, Vec<bir::LocalId>)> {
+    let (carrier, arms) = whole_match(statement)?;
+    let mut payloads = Vec::new();
+    for arm in arms {
+        visit_pattern_bindings(&arm.pattern, &mut |binding| {
+            if may_leave(binding) {
+                payloads.push(binding.local);
+            }
+        });
+    }
+    Some((carrier, payloads))
+}
+
+/// Whether liveness found that this binding's payload may leave an input, whose access the settlement decides.
+fn may_leave(binding: &bir::PatternBinding) -> bool {
+    binding.last_use && matches!(binding.fact, bir::OwnershipFact::Borrow | bir::OwnershipFact::Clone)
+}
+
+/// Settle the payloads that may leave an input ([`leaving_payloads`]). A payload of an input that the frame takes by
+/// value moves out of it. A payload of a lent input stays there: its arm reads it in place or copies it. The input of a
+/// closure is lent only later, and never when the closure consumes it.
+pub(super) fn settle_input_payloads(
+    body: &mut bir::Body,
+    signatures: &Signatures,
+    field_types: &FieldTypes,
+    candidates: &HashSet<Candidate>,
+    closures: &HashSet<bir::LocalId>,
+) {
+    let mut moved = HashSet::new();
+    let mut found = false;
+    let mut frames = vec![(body.block.stmts.as_slice(), true)];
+    while let Some((statements, outer)) = frames.pop() {
+        let mut inputs = Vec::new();
+        walk_neighbors(statements, &mut |statement, _next| {
+            if let bir::StatementKind::Assign {
+                rvalue: bir::Rvalue::Closure { body: closure, .. },
+                ..
+            } = &statement.kind
+            {
+                frames.push((&closure.stmts, false));
+            }
+            if let Some((carrier, payloads)) = leaving_payloads(statement)
+                && !payloads.is_empty()
+            {
+                inputs.push((carrier, payloads));
+            }
+        });
+        if inputs.is_empty() {
+            continue;
+        }
+        found = true;
+        let carriers = inputs.iter().map(|&(carrier, _)| carrier).collect::<Vec<_>>();
+        let consumed = if outer {
+            carriers
+                .into_iter()
+                .filter(|carrier| {
+                    !body
+                        .params
+                        .iter()
+                        .any(|input| input.local == *carrier && input.input_access.is_shared())
+                })
+                .collect()
+        } else {
+            consumed_reads::consumed_inputs(
+                statements,
+                &body.locals,
+                signatures,
+                field_types,
+                candidates,
+                closures,
+                &carriers,
+            )
+        };
+        for (carrier, payloads) in inputs {
+            if consumed.contains(&carrier) {
+                moved.extend(payloads);
+            }
+        }
+    }
+    if !found {
+        return;
+    }
+    walk_calls_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
+        if let bir::StatementKind::Assign {
+            rvalue: bir::Rvalue::Match { arms, .. },
+            ..
+        } = &mut statement.kind
+        {
+            for arm in arms {
+                settle_leaving_bindings(&mut arm.pattern, &moved);
+            }
+        }
+    });
+}
+
+/// Give each payload that may leave its input the ownership its settled input allows.
+fn settle_leaving_bindings(pattern: &mut bir::Pattern, moved: &HashSet<bir::LocalId>) {
+    let (bir::Pattern::Result { fields, .. } | bir::Pattern::Enum { fields, .. }) = pattern else {
+        return;
+    };
+    if let [bir::Pattern::Var(binding)] = fields.as_mut_slice()
+        && may_leave(binding)
+    {
+        if moved.contains(&binding.local) {
+            binding.fact = bir::OwnershipFact::Move;
+        } else {
+            binding.last_use = false;
+        }
+    }
 }
 
 /// The payloads an arm's pattern takes out of its subject.

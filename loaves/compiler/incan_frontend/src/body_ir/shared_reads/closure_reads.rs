@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use super::call_proofs::{Checks, Proof};
 use super::carrier_reads;
+use super::consumed_reads::keeps_carrier_proof;
 use super::read_rules;
 use super::{
     Candidate, FieldTypes, IncanType, ReadContext, Signatures, bir, call_parameter, derived_temporaries_are_read_only,
@@ -559,13 +560,34 @@ fn lent_payload(
     let bir::StatementKind::Call { callee, .. } = &next?.kind else {
         return None;
     };
+    let (input, reads) = payload_reads(params, closure, context, Checks::current(context.candidates))?;
+    (carrier_reads::takes_callback(callee) && reads.holds(context.candidates)).then_some(input)
+}
+
+/// The one input of a callback for a Result method, when a payload of its type can be lent to it, and the proof that
+/// the callback leaves what that input receives where it is.
+pub(super) fn payload_reads(
+    params: &[bir::CallableParam],
+    closure: &bir::ClosureBody,
+    context: &ReadContext<'_>,
+    checks: Checks<'_>,
+) -> Option<(bir::LocalId, Proof)> {
     let [input] = params else { return None };
-    (carrier_reads::takes_callback(callee)
-        && input.input_access == incan_semantics_core::IncanInputAccess::Inferred
-        && !input.mutable
-        && input.ty.lends_in_place()
-        && capture_is_read_only(closure, input.local, context))
-    .then_some(input.local)
+    if input.input_access != incan_semantics_core::IncanInputAccess::Inferred
+        || input.mutable
+        || !input.ty.lends_in_place()
+    {
+        return None;
+    }
+    let read = ReadContext {
+        local: input.local,
+        cursor: false,
+        derived: false,
+        ..*context
+    };
+    let reads =
+        capture_proof(closure, input.local, context, checks).and(|| keeps_carrier_proof(&closure.stmts, &read, checks));
+    Some((input.local, reads))
 }
 
 /// The inputs that a closure only reads and that its callable type lends, because a caller keeps the value it calls the

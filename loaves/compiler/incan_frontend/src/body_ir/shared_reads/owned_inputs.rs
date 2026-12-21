@@ -74,7 +74,8 @@ pub(super) fn retain_owned_inputs(
             }
             let locals = owned.iter().map(|&(_, local)| local).collect::<Vec<_>>();
             let consumed = consumed_reads::consumed_inputs(
-                body,
+                &body.block.stmts,
+                &body.locals,
                 signatures,
                 field_types,
                 lent,

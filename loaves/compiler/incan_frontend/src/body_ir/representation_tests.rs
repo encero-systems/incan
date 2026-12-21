@@ -23,6 +23,7 @@ mod class_inheritance;
 
 mod comparison;
 mod construction_order;
+mod consumed_payloads;
 mod equality;
 mod field_hand_over;
 mod index_order;

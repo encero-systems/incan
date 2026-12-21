@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::plan::{Function, OpenBound, OpenOwner, OpenParameter, Plan};
+use crate::plan::{Function, OpenBound, OpenForwarder, OpenOwner, OpenParameter, Plan};
 use crate::wire::{Wire, boolean_value, list, number, optional, read_list, read_optional, text, tuple_items};
 
 use super::interface_tables::{read_generic_type, wire_generic_type};
@@ -40,17 +40,15 @@ pub(super) fn wire_open_headers(plan: &Plan) -> Result<Vec<Wire>, String> {
                 ]))
             })?;
             let owner = optional(&function.open_owner, |owner| {
-                let mut fields = vec![
+                Ok(Wire::Tuple(vec![
                     Wire::Text(owner.item.clone()),
                     Wire::Text(owner.method.clone()),
                     Wire::integer(i64::try_from(owner.binders).map_err(|error| error.to_string())?),
                     Wire::Boolean(owner.receiver),
                     Wire::Boolean(owner.public),
-                ];
-                if !owner.default_docs.is_empty() {
-                    fields.push(list(&owner.default_docs, |doc| Ok(Wire::Text(doc.clone())))?);
-                }
-                Ok(Wire::Tuple(fields))
+                    list(&owner.default_docs, |doc| Ok(Wire::Text(doc.clone())))?,
+                    optional(&owner.forwarder, wire_forwarder)?,
+                ]))
             })?;
             Ok(Wire::Tuple(vec![
                 Wire::integer(i64::try_from(slot).map_err(|error| error.to_string())?),
@@ -59,6 +57,33 @@ pub(super) fn wire_open_headers(plan: &Plan) -> Result<Vec<Wire>, String> {
             ]))
         })
         .collect()
+}
+
+/// Keep the public method beside the private body that it lends its inputs to.
+fn wire_forwarder(forwarder: &OpenForwarder) -> Result<Wire, String> {
+    Ok(Wire::Tuple(vec![
+        Wire::Text(forwarder.method.clone()),
+        list(&forwarder.owned, |input| {
+            Ok(Wire::integer(i64::try_from(*input).map_err(|error| error.to_string())?))
+        })?,
+    ]))
+}
+
+/// Restore the public method. One that takes no input by value would only repeat its body.
+fn read_forwarder(wire: &Wire) -> Result<OpenForwarder, String> {
+    let [method, owned] = tuple_items(wire, 2)? else {
+        return Err("invalid open method forwarder".into());
+    };
+    let forwarder = OpenForwarder {
+        method: text(method)?,
+        owned: read_list(owned, |input| {
+            usize::try_from(number(input)?).map_err(|error| error.to_string())
+        })?,
+    };
+    if forwarder.method.is_empty() || forwarder.owned.is_empty() {
+        return Err("open method forwarder has no name or no input by value".into());
+    }
+    Ok(forwarder)
 }
 
 /// Restore the declaration scope only onto its authenticated native function slot.
@@ -100,15 +125,8 @@ fn read_header(wire: &Wire) -> Result<(usize, Vec<OpenParameter>, Option<OpenOwn
         return Err("open header has an invalid native binder table".into());
     }
     let owner = read_optional(owner, |child| {
-        let Wire::Tuple(fields) = &child[0] else {
+        let [item, method, binders, receiver, public, docs, forwarder] = tuple_items(&child[0], 7)? else {
             return Err("invalid open method owner".into());
-        };
-        let (item, method, binders, receiver, public, default_docs) = match fields.as_slice() {
-            [item, method, binders, receiver, public] => (item, method, binders, receiver, public, Vec::new()),
-            [item, method, binders, receiver, public, docs] => {
-                (item, method, binders, receiver, public, read_list(docs, text)?)
-            }
-            _ => return Err("invalid open method owner".into()),
         };
         let binders = usize::try_from(number(binders)?).map_err(|error| error.to_string())?;
         let item = text(item)?;
@@ -122,7 +140,8 @@ fn read_header(wire: &Wire) -> Result<(usize, Vec<OpenParameter>, Option<OpenOwn
             binders,
             receiver: boolean_value(receiver)?,
             public: boolean_value(public)?,
-            default_docs,
+            default_docs: read_list(docs, text)?,
+            forwarder: read_optional(forwarder, |child| read_forwarder(&child[0]))?,
         })
     })?;
     Ok((index, parameters, owner))
