@@ -832,3 +832,72 @@ pub(super) fn assert_lent_and_moved_read() -> Result<(), Box<dyn std::error::Err
     );
     Ok(())
 }
+
+const GENERIC_READS_SOURCE: &str = r#"
+model Held:
+    label: str
+
+model Shelf[T with (Clone, Ord)]:
+    items: list[T]
+
+    def count_below(self, target: T) -> int:
+        mut count = 0
+        for item in self.items:
+            if item < target:
+                count += 1
+        return count
+
+    def keep(mut self, item: T) -> None:
+        self.items.append(item)
+
+def index_less[T with (Clone, Ord)](values: list[T], index: int, target: T) -> bool:
+    return values[index] < target
+
+def same[T with Eq](left: T, right: T) -> bool:
+    return left == right
+
+def forwarded[T with Eq](left: T, right: T) -> bool:
+    return same(left, right)
+
+def kept[T with Clone](value: T) -> list[T]:
+    return [value]
+
+def labeled[T with Eq](value: T, name: str, held: Held) -> int:
+    if value == value:
+        return len(name) + len(held.label)
+    return 0
+
+def forward[F with Callable[(int) -> int]](run: F) -> int:
+    return run(2)
+"#;
+
+/// A plain input of a generic function or a generic model's method is lent when its body only reads it: compared,
+/// tested for equality, or handed on to another such input. An input the body stores, and a type parameter it calls as
+/// a Callable, keep their by-value passing.
+#[test]
+fn a_generic_frame_lends_the_plain_inputs_it_only_reads() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_semantics_core::IncanInputAccess;
+    let (_, _, mut module) = super::seed::checked_callable_seed(GENERIC_READS_SOURCE)?;
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    let access = |name: &str| -> Result<Vec<IncanInputAccess>, String> {
+        let body = module
+            .bodies
+            .iter()
+            .find(|body| body.name == name)
+            .ok_or_else(|| format!("missing body {name}"))?;
+        Ok(body.params.iter().map(|parameter| parameter.input_access).collect())
+    };
+    let (shared, inferred) = (IncanInputAccess::InferredShared, IncanInputAccess::Inferred);
+    assert_eq!(access("index_less")?.last(), Some(&shared));
+    assert_eq!(access("same")?, vec![shared, shared]);
+    assert_eq!(access("forwarded")?, vec![shared, shared]);
+    assert_eq!(access("kept")?, vec![inferred]);
+    assert_eq!(access("labeled")?, vec![shared, shared, shared]);
+    assert_eq!(access("count_below")?.last(), Some(&shared));
+    assert_eq!(access("keep")?.last(), Some(&inferred));
+    assert_eq!(access("forward")?, vec![inferred]);
+    Ok(())
+}

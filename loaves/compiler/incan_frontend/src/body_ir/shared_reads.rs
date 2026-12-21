@@ -375,8 +375,9 @@ fn retain_shared_parameter(
 /// selects every eligible callable's inputs for the read-only fixed point (`published_reads`); the never-consumed rule
 /// selects them too, published or not, since an explicit ownership contract is the only override. Such a frame receives
 /// shared storage because the binding is immutable; a move, store, return or owned call inside it materializes the
-/// independent value at that operation, unless the body consumes the input on any path (`consumed_reads`). Generic
-/// frames and frames whose passing is fixed elsewhere ([`FixedFrames`]) keep their authored ABI.
+/// independent value at that operation, unless the body consumes the input on any path (`consumed_reads`). Frames
+/// whose passing is fixed elsewhere ([`FixedFrames`]) keep their authored ABI. A generic frame follows the same rules:
+/// its plain `T` input is duckborrowed like any other plain input (RFC 164).
 fn candidate_parameters(
     modules: &[bir::BodyIrModule],
     fixed: &[FixedFrames],
@@ -391,10 +392,7 @@ fn candidate_parameters(
             continue;
         }
         for (body_index, body) in module.bodies.iter().enumerate() {
-            if super::body_is_selected(body, selected)
-                || !body.type_parameters.is_empty()
-                || !fixed.chooses_inputs(body)
-            {
+            if super::body_is_selected(body, selected) || !fixed.chooses_inputs(body) {
                 continue;
             }
             for (parameter_index, parameter) in body.params.iter().enumerate() {
@@ -549,13 +547,14 @@ pub(super) fn published_body(modules: &[bir::BodyIrModule], module_index: usize,
 }
 
 /// Keep receivers, rest packs, defaults, explicit modes, mutable inputs and Copy values (scalars, and the nominals in
-/// `copy_nominals`) on their established passing rules. Under the base rule every other type except an explicit
-/// reference carrier, callable storage and an open type parameter may borrow. Under the never-consumed rule only a
-/// checked type that lowering gives a shared executable form (`IncanType::has_shared_executable_form`) may, because
-/// lowering materializes its owned uses. A stored shared callable can also lend when the checked call graph proves
-/// that it never transfers out of its caller's storage. A callable used directly as a nonescaping callback already has
-/// a borrowed calling convention and needs no additional loan. Defaults need a retained invocation owner before they
-/// can publish a borrowed parameter contract.
+/// `copy_nominals`) and type parameters the body calls (`called_type_parameter`) on their established passing rules.
+/// Under the base rule every other type except an explicit reference carrier and callable storage may borrow. Under
+/// the never-consumed rule only a checked type that lowering gives a shared executable form
+/// (`IncanType::has_shared_executable_form`) may, because lowering materializes its owned uses, and a type parameter,
+/// which each instantiation lends in its argument's shared form. A stored shared callable can also lend when the
+/// checked call graph proves that it never transfers out of its caller's storage. A callable used directly as a
+/// nonescaping callback already has a borrowed calling convention and needs no additional loan. Defaults need a
+/// retained invocation owner before they can publish a borrowed parameter contract.
 fn parameter_is_candidate(
     body: &bir::Body,
     parameter: &bir::CallableParam,
@@ -567,14 +566,11 @@ fn parameter_is_candidate(
     let shareable = match rule {
         InputRule::Base => !matches!(
             ty.callable_view_signature(),
-            IncanType::Ref(_)
-                | IncanType::RefMut(_)
-                | IncanType::Function { .. }
-                | IncanType::TypeVar(_)
-                | IncanType::SelfType
+            IncanType::Ref(_) | IncanType::RefMut(_) | IncanType::Function { .. } | IncanType::SelfType
         ),
         InputRule::NeverConsumed => {
             ty.has_shared_executable_form()
+                || matches!(ty, IncanType::TypeVar(_))
                 || (matches!(ty, IncanType::Generic { base, .. } if base == incan_semantics_core::OWNED_CALLABLE_STORAGE)
                     && !only_called_parameter(body, parameter))
                 || (comparison_operand && matches!(ty, IncanType::Generic { .. }))
@@ -592,10 +588,21 @@ fn parameter_is_candidate(
         && !ty.abi_v0_facts().ownership.is_trivially_copy()
         && !is_copy_nominal(body, ty, copy_nominals)
         && shareable
+        && !called_type_parameter(body, parameter)
         && !body
             .locals
             .get(parameter.local.index())
             .is_some_and(|local| matches!(local.origin, bir::LocalOrigin::Receiver { .. }))
+}
+
+/// Whether `parameter` is a type parameter its body calls as a Callable. Its arguments are callable storage, which
+/// each instantiation passes by value, and an omitted argument's default is selected through that by-value slot.
+fn called_type_parameter(body: &bir::Body, parameter: &bir::CallableParam) -> bool {
+    matches!(parameter.ty, IncanType::TypeVar(_))
+        && body
+            .callable_representation
+            .as_ref()
+            .is_some_and(|representation| representation.closure_holding_parameters.contains(&parameter.local))
 }
 
 /// Finalize only this body's call-loan operands from selected final signatures, including its lexical closures and

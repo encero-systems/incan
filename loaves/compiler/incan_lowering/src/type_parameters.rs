@@ -417,21 +417,33 @@ pub fn close_result_requirements(body: &mut Body, names: &[String], arguments: &
     Ok(())
 }
 
-/// Close a callable parameter with its frame's checked arguments and preserve its generic value ABI.
+/// Close a callable parameter with its frame's checked arguments and preserve its generic value ABI. A lent `T` input
+/// stays lent where its argument has a shared form ([`lends_instantiated_input`]) and is passed by value otherwise.
 pub fn instantiate_parameter(
     parameter: &CallableParam,
     names: &[String],
     arguments: &[IncanType],
 ) -> Result<CallableParam, String> {
+    use incan_semantics_core::IncanInputAccess::{Inferred, InferredShared};
     let concrete = substitute(&parameter.ty, names, arguments)?;
     let mut result = parameter.clone();
     result.ty = concrete.clone();
-    if parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred
-        && owns_instantiated_collection(&parameter.ty, parameter.mutable, &concrete)
-    {
+    if parameter.input_access == InferredShared && !lends_instantiated_input(&parameter.ty, &concrete) {
+        result.input_access = Inferred;
+    }
+    if result.input_access == Inferred && owns_instantiated_collection(&parameter.ty, parameter.mutable, &concrete) {
         result.native_owned = true;
     }
     Ok(result)
+}
+
+/// Whether a lent input whose type names a type parameter keeps its loan at `concrete`: a type still open, or one
+/// with a shared executable form that is not Copy. A Copy scalar or tuple is cheaper by value, and every other type
+/// (callable storage, an iterator, a reference, a frozen carrier) keeps the by-value input a nongeneric frame gives it.
+fn lends_instantiated_input(formal: &IncanType, concrete: &IncanType) -> bool {
+    formal == concrete
+        || !crate::nominal_frames::closed_type(concrete)
+        || (concrete.has_shared_executable_form() && !concrete.abi_v0_facts().ownership.is_trivially_copy())
 }
 
 /// Keep a generic value's owned ABI after substitution; written collection parameters retain source borrowing.

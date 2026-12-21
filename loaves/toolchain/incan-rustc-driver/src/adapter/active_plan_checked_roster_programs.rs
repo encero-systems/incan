@@ -213,16 +213,48 @@ const C_SPANS: &str = concat!(
     "    return 0\n",
 );
 
-/// A generic lookup closed with integer keys compares a lent list's elements with the key.
+/// A generic lookup closed with integer keys compares a lent list's elements with the key. Closed with a model or
+/// text, a generic function and a generic model's method are lent the inputs they only read, and the caller keeps
+/// them.
 const GENERIC_ELEMENT_COMPARISON: &str = concat!(
+    "from std.derives.comparison import Eq\n\n",
+    "model Key with Eq:\n",
+    "    pub rank: int\n",
+    "    pub label: str\n\n",
+    "    def __eq__(self, other: Self) -> bool:\n",
+    "        return self.rank == other.rank\n\n",
+    "model Shelf[K with (Clone, Eq)]:\n",
+    "    pub items: list[K]\n\n",
+    "    def holds(self, key: K) -> bool:\n",
+    "        for index in range(len(self.items)):\n",
+    "            if same(self.items[index], key):\n",
+    "                return true\n",
+    "        return false\n\n",
     "def shadowed[K with Eq](visible: list[K], shown: int, key: K) -> bool:\n",
     "    for index in range(shown):\n",
     "        if visible[index] == key:\n",
     "            return true\n",
     "    return false\n\n",
+    "def forwarded[K with Eq](visible: list[K], key: K) -> bool:\n",
+    "    return shadowed(visible, len(visible), key)\n\n",
+    "def same[K with Eq](left: K, right: K) -> bool:\n",
+    "    return left == right\n\n",
+    "def equal_text[T with Eq](left: T, right: T) -> bool:\n",
+    "    return left == right\n\n",
     "def main() -> int:\n",
     "    assert shadowed([1, 2, 3], 2, 2)\n",
     "    assert not shadowed([1, 2, 3], 2, 3)\n",
+    "    assert forwarded([1, 2, 3], 3)\n",
+    "    keys = [Key(rank=1, label=\"a\"), Key(rank=2, label=\"b\"), Key(rank=3, label=\"c\")]\n",
+    "    probe = Key(rank=2, label=\"probe\")\n",
+    "    assert same(keys[1], probe)\n",
+    "    shelf = Shelf[Key](items=keys)\n",
+    "    assert shelf.holds(probe)\n",
+    "    assert not shelf.holds(Key(rank=4, label=\"d\"))\n",
+    "    assert probe.label == \"probe\"\n",
+    "    name = probe.label + \"!\"\n",
+    "    assert equal_text(name, \"probe!\")\n",
+    "    assert name == \"probe!\"\n",
     "    return 0\n",
 );
 

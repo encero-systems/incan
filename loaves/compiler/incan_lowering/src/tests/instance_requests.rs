@@ -46,12 +46,14 @@ fn instance(body: incan_semantics_core::body_ir::Body) -> Instance {
 
 /// A generic model's method closed by the model's collection argument keeps a value parameter owned, as a generic
 /// callable's own collection argument does, so the argument it stores moves in. A `mut` parameter keeps borrowing the
-/// caller's collection, and a scalar argument changes nothing.
+/// caller's collection, and a scalar argument changes nothing. A lent `V` stays lent at a collection or a model and is
+/// passed by value at a Copy scalar.
 #[test]
 fn owner_collection_arguments_keep_value_parameters_owned() -> Result<(), String> {
+    use IncanInputAccess::{Inferred, InferredShared};
     let mut body = empty_body("set");
     let span = body.span;
-    let parameter = |local: u32, name: &str, mutable: bool| CallableParam {
+    let parameter = |local: u32, name: &str, mutable: bool, input_access| CallableParam {
         local: LocalId(local),
         name: name.into(),
         ty: IncanType::TypeVar("V".into()),
@@ -61,16 +63,25 @@ fn owner_collection_arguments_keep_value_parameters_owned() -> Result<(), String
         mutable,
         native_owned: false,
         native_vector: false,
-        input_access: IncanInputAccess::Inferred,
+        input_access,
     };
-    body.params = vec![parameter(0, "value", false), parameter(1, "slot", true)];
+    body.params = vec![
+        parameter(0, "value", false, Inferred),
+        parameter(1, "slot", true, Inferred),
+        parameter(2, "probe", false, InferredShared),
+    ];
     let list = generic("List".into(), vec![IncanType::Primitive(IncanPrimitiveType::Int)]);
     let closed = close_owner_body_at(&body, &["V".into()], std::slice::from_ref(&list))?;
     assert_eq!(closed.params[0].ty, list);
     assert!(closed.params[0].native_owned);
     assert!(!closed.params[1].native_owned);
+    assert_eq!(closed.params[2].input_access, InferredShared);
+    assert!(!closed.params[2].native_owned);
     let scalar = close_owner_body_at(&body, &["V".into()], &[IncanType::Primitive(IncanPrimitiveType::Int)])?;
     assert!(!scalar.params[0].native_owned);
+    assert_eq!(scalar.params[2].input_access, Inferred);
+    let model = close_owner_body_at(&body, &["V".into()], &[IncanType::Named("Held".into())])?;
+    assert_eq!(model.params[2].input_access, InferredShared);
     Ok(())
 }
 
