@@ -6,6 +6,7 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, natural
 from loaf.store.manifest import check_view_key
 from loaf.store.history_index import advance_history, history_due
+from loaf.store.index import PageWriter, installed_reference
 pub from loaf.store.history_policy import HistoricalRevision, HistoryPolicy, ViewHistory, available, time_left
 from loaf.store.path import StorePath as Path
 
@@ -37,9 +38,12 @@ pub def check_policy(policy: HistoryPolicy) -> Result[None, StoreError]:
 
 pub def with_commits(
     known: Borrowed[dict[str, ViewHistory]], changed: list[str], defaults: dict[str, HistoryPolicy],
-    generation: int, digest: str, root: Path,
+    generation: int, digest: str, root: Path, pages: PageWriter,
 ) -> Result[dict[str, ViewHistory], StoreError]:
-    """Replace only changed view heads and release newly unprotected history in the next manifest."""
+    """
+    Replace only changed view heads and release newly unprotected history in the next manifest. New index pages join
+    the commit's own `pages`; `with_installed_roots` names their roots once that pack is installed.
+    """
     mut histories: dict[str, ViewHistory] = {}
     if len(known) == 0 and len(defaults) == 0:
         return Ok(histories)
@@ -62,16 +66,26 @@ pub def with_commits(
             state.last_replaced_at = age
         state.head = generation + 1
         state.published_at = now
-        histories[name] = advance_history(root, state, addition, now)?
+        histories[name] = advance_history(root, state, addition, now, Some(pages))?
     changed_names = set(changed)
     for name in known.keys():
         if name not in changed_names:
             prior = known[name]
             if history_due(prior, now):
-                histories[name] = advance_history(root, prior, None, now)?
+                histories[name] = advance_history(root, prior, None, now, Some(pages))?
             else:
                 histories[name] = prior
     return Ok(histories)
+
+
+pub def with_installed_roots(histories: Borrowed[dict[str, ViewHistory]], pack: str) -> dict[str, ViewHistory]:
+    """Name each history index absolutely after the pack that holds a commit's new pages was installed."""
+    mut installed: dict[str, ViewHistory] = {}
+    for name in histories.keys():
+        mut state = histories[name].clone()
+        state.index_root = installed_reference(state.index_root, pack)
+        installed[name] = state
+    return installed
 
 
 pub def add_history_line(
