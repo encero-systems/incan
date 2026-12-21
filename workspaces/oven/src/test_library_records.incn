@@ -1,0 +1,91 @@
+"""A project's shared library is a records unit, compiled with the records selected for it."""
+
+from std.fs import Path
+from std.primitives.text import copy_frozen_bytes
+from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
+from pub::internal_models.namespace_order import LIBRARY_OWNER_OUTPUT_SUFFIX
+from compiler_body_values import SelectedBodyPage
+from compiler_plan_reads import PlanReads
+from compiler_signature_documentation import SignatureDocSelection
+from features import FeatureRequest
+from files import make_directory, read, write
+from freshness_fixtures import make_executable
+from scratch import scratch_directory
+from toolchain import load_toolchain
+from unit import describe
+from unit_freshness import unit_key
+from unit_rust import LibraryRecords, obtain_recorded_library, prepare_native
+
+# Records each unit compile's arguments and refuses it; every other request reaches the installed driver.
+const REFUSING_DRIVER: str = """#!/bin/sh
+case "$1" in
+    --unit) printf '%s\\n' "$@" > "$(dirname "$0")/arguments"; exit 1 ;;
+    --resident) exit 1 ;;
+esac
+IFS= read -r driver < "$(dirname "$0")/driver-path" || exit 2
+exec "$driver" "$@"
+"""
+
+
+def write_project(root: Path) -> Result[None, str]:
+    """A program whose one module its test module reads, so its tests link a shared library."""
+    make_directory(root.joinpath("src"))?
+    write(
+        root.joinpath("loaf.toml"),
+        "[project]\nname = \"records-app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
+    )?
+    write(root.joinpath("src/main.incn"), "from reader import total\n\n\ndef main() -> None:\n    println(total())\n")?
+    write(root.joinpath("src/reader.incn"), "pub def total() -> int:\n    return 1\n")?
+    return write(
+        root.joinpath("src/test_total.incn"),
+        "from reader import total\n\n\ndef test_total() -> None:\n    assert total() == 1\n",
+    )
+
+
+pub def test_a_library_compile_carries_its_selected_records() -> Result[None, str]:
+    """
+    A library obtained through the records route gives the compiler its selected records and its request's products and
+    report directories, and asks for the ranked graph output a program writes, never a library's owner census.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    write_project(root)?
+    write(root.joinpath("src/lib.incn"), "pub from reader import total\n")?
+    toolchain = load_toolchain()?
+    write(root.joinpath("driver-path"), toolchain.driver + "\n")?
+    driver = root.joinpath("refusing-driver")
+    write(driver, REFUSING_DRIVER)?
+    make_executable(driver)?
+    mut receiving = toolchain.clone()
+    receiving.driver = driver.0
+    receiving.console = root.joinpath("console").0
+    mut library = describe(root.joinpath("src/lib.incn"), "debug", FeatureRequest())?
+    library.kind = "library"
+    library.program_checks = true
+    ready = prepare_native(library, toolchain)?
+    products = root.joinpath("products")
+    report = root.joinpath("report")
+    marker = SelectedBodyPage(key=EXECUTABLE_GRAPH_INPUT, value=copy_frozen_bytes(EXECUTABLE_GRAPH_FORMAT))
+    key = unit_key(ready, toolchain)?
+    obtained = obtain_recorded_library(
+        root.joinpath("store"), ready, receiving, root.joinpath("librecords_app.rlib"), key,
+        LibraryRecords(pages=[marker], products=products, report=report), None, PlanReads(), false,
+        SignatureDocSelection(),
+    )?
+    assert obtained.completion.code == 1 and not obtained.baked, "the refusing driver compiled a library"
+    arguments = read(root.joinpath("arguments"))?.split("\n")
+    assert value_after(arguments, "--graph-body-records") == Some(products.0), f"{arguments}"
+    assert value_after(arguments, "--plan-record-products") == Some(products.0), f"{arguments}"
+    assert value_after(arguments, "--plan-record-report") == Some(report.0), f"{arguments}"
+    match value_after(arguments, "--graph-body-output"):
+        Some(output) => assert not output.endswith(LIBRARY_OWNER_OUTPUT_SUFFIX), f"{output} is a library census"
+        None => return Err("a library compiled with records asked for no graph output")
+    return Ok(None)
+
+
+def value_after(arguments: list[str], option: str) -> Option[str]:
+    """The operand that follows `option`, or none where the compiler was not given it."""
+    for index in range(len(arguments) - 1):
+        if arguments[index] == option:
+            return Some(arguments[index + 1])
+    return None

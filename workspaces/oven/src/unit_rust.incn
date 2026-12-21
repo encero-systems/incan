@@ -17,6 +17,7 @@ from pub::internal_models.executable_body_wire import executable_graph_output_ma
 from bakery import (
     bakery,
     claim,
+    prepare_seal,
     fact_bytes,
     fact_member,
     find,
@@ -34,6 +35,12 @@ from bakery import (
 from bakery_records import Fact
 from loaf.store_path_conversion import payload_path
 from bakery_registration import Registration
+from compiler_body_values import SelectedBodyPage
+from compiler_plan_reads import PlanReads
+from compiler_ranked_build import RankedBuildInputs, ranked_build_pages
+from pub::incan_platform.store import Transaction
+from pub::internal_models.overload_members import MethodLookup
+from std.primitives.locking import LockGuard
 from unit_registration import registration_label
 from compiler_signature_documentation import (
     SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
@@ -87,6 +94,8 @@ from compile_time_trust import MissingTrust, combine as combine_trust, decide, d
 
 
 const NATIVE_LIBRARY_INPUTS: str = ".native-library-inputs"
+# Follows a reuse report when the Fact was sealed after this command first looked for it.
+const BUILT_MEANWHILE: str = " (built meanwhile by another command)"
 pub const NATIVE_LIBRARY_CODE_GENERATED: str = "native library code generation: "
 pub const NATIVE_LIBRARY_WORK_UNAVAILABLE: str = "native library work unavailable for "
 
@@ -317,10 +326,10 @@ def select_cold_caller_library(
         warnings = match ordinary_compilation():
             true => warning_identity(selected)?
             false => ""
-        if let Some(fact) = find(store, identity)?:
-            if SignatureDocSelection().matches_fact(library, store, fact)?:
-                trace(f"unit {library.package} library: reused (built meanwhile by another command)")
-                return retained_library(library, toolchain, store, fact, warnings)
+        if let Some(reused) = reused_library(
+            store, identity, library, toolchain, warnings, SignatureDocSelection(), BUILT_MEANWHILE,
+        )?:
+            return Ok(reused)
         if opened:
             mut projected = library.clone()
             projected.open_native_callables = true
@@ -358,24 +367,35 @@ def keyed_library_result(
     if key.refusal != "":
         return compile_unbaked(library, toolchain, output, key, provider_counts)
     store = bakery()?
-    identity = unit_identity(key)
-    mut retained = [identity]
-    mut warnings = ""
-    if ordinary_compilation():
-        warnings = warning_identity(key)?
-        retained.append(warnings)
+    identity, warnings, retained = library_identities(key)?
     registration = Registration.start(store, library.project_root, registration_label(library)?, retained)?
     completed = select_library(store, identity, library, toolchain, output, key, provider_counts, warnings)?
     # Drop this request's input holds and producer claim before waiting on the output view.
     drop(library)
     if let Some(fact) = completed.library_fact:
         if project_view:
-            if verification_library_view(directory)?:
-                _ = view_test_dependencies(store, fact, directory)?
-            else:
-                _ = view_directory(store, fact, directory)?
+            view_library(store, fact, directory)?
         registration.commit(retained)?
     return Ok(completed)
+
+
+pub def view_library(store: Path, fact: Fact, directory: Path) -> Result[None, str]:
+    """Make `directory` a view of a sealed library, or a verification run's view of its test dependencies."""
+    if verification_library_view(directory)?:
+        _ = view_test_dependencies(store, fact, directory)?
+    else:
+        _ = view_directory(store, fact, directory)?
+    return Ok(None)
+
+
+def library_identities(key: Key) -> Result[tuple[str, str, list[str]], str]:
+    """A library's Bakery identity, its warning receipt's (empty when warnings are not kept), and both to retain."""
+    identity = unit_identity(key)
+    if not ordinary_compilation():
+        return Ok((identity, "", [identity]))
+    warnings = warning_identity(key)?
+    return Ok((identity, warnings, [identity, warnings]))
+
 
 def select_library(
     store: Path,
@@ -384,28 +404,126 @@ def select_library(
     warnings: str,
 ) -> Result[PreparedUnitCompletion, str]:
     """Find or seal a complete fact. The producer claim ends before the caller publishes a view."""
-    label = f"unit {library.package} library"
     documents = SignatureDocSelection()
-    if let Some(fact) = find(store, identity)?:
-        if documents.matches_fact(library, store, fact)?:
-            trace(f"{label}: reused")
-            return retained_library(library, toolchain, store, fact, warnings)
+    if let Some(reused) = reused_library(store, identity, library, toolchain, warnings, documents, "")?:
+        return Ok(reused)
     directory = output.parent()
     prior = previous_native_library(store, directory, library, toolchain)?
     held = claim(store, identity)?
+    if let Some(reused) = reused_library(store, identity, library, toolchain, warnings, documents, BUILT_MEANWHILE)?:
+        return Ok(reused)
+    return bake_library(store, identity, library, toolchain, output, key, provider_counts, warnings, prior)
+
+
+def reused_library(
+    store: Path, identity: str, library: UnitDescription, toolchain: Toolchain, warnings: str,
+    documents: SignatureDocSelection, note: str,
+) -> Result[Option[PreparedUnitCompletion], str]:
+    """Deliver the library's current sealed Fact, with its warnings."""
+    if let Some(fact) = current_library_fact(store, identity, library, documents)?:
+        trace(f"unit {library.package} library: reused{note}")
+        return Ok(Some(retained_library(library, toolchain, store, fact, warnings)?))
+    return Ok(None)
+
+
+def current_library_fact(
+    store: Path, identity: str, library: UnitDescription, documents: SignatureDocSelection,
+) -> Result[Option[Fact], str]:
+    """The sealed Fact of `identity`, when its signature documentation is the library's current one."""
     if let Some(fact) = find(store, identity)?:
         if documents.matches_fact(library, store, fact)?:
-            trace(f"{label}: reused (built meanwhile by another command)")
-            return retained_library(library, toolchain, store, fact, warnings)
-    return bake_library(store, identity, library, toolchain, output, key, provider_counts, warnings, prior)
+            return Ok(Some(fact))
+    return Ok(None)
+
+
+pub model LibraryRecords:
+    """The records a library is compiled with: its selected pages, and the request's products and report directories."""
+
+    pub pages: list[SelectedBodyPage]
+    pub products: Path
+    pub report: Path
+
+
+pub model RecordedLibrary:
+    """
+    A library obtained through the records route. A bake's Fact is prepared, not sealed: `completion` carries it with
+    its transaction, and the producer claim and registration are held until the caller commits that transaction.
+    """
+
+    pub completion: PreparedUnitCompletion
+    pub baked: bool = false
+    pub identity: str
+    pub warnings: str = ""
+    pub claim: Option[Rc[LockGuard]] = None
+    pub registration: Rc[Registration]
+    pub ranked_methods: Dict[str, list[MethodLookup]] = {}
+    pub ranked_rust_witnesses: str = ""
+
+
+pub def obtain_recorded_library(
+    store: Path, library: UnitDescription, toolchain: Toolchain, output: Path, key: Key, records: LibraryRecords,
+    ranked: Option[RankedBuildInputs], plan_reads: PlanReads, recompile: bool, documents: SignatureDocSelection,
+) -> Result[RecordedLibrary, str]:
+    """
+    Obtain a library through the records route, under the same identity and Fact as an ordinary library compile
+    (`select_library`), so a later ordinary compile of the same library reuses what this one sealed.
+
+    1. Register the identity and reuse its sealed Fact, unless the capture changed what the retained records were
+       made from (`recompile`).
+    2. Otherwise claim it and compile it with the selected records and the ranked pages of its changed owners.
+    3. Prepare the Fact without sealing it: the caller's commit publishes it with the library's records, then views
+       it (`view_library`) and commits the registration.
+    """
+    # 1. The identity and its warning receipt are leased for the project before any reuse.
+    identity, warnings, retained = library_identities(key)?
+    registration = Rc.new(Registration.start(store, library.project_root, registration_label(library)?, retained)?)
+    if not recompile:
+        if let Some(reused) = reused_library(store, identity, library, toolchain, warnings, documents, "")?:
+            return Ok(RecordedLibrary(
+                completion=reused, identity=identity, warnings=warnings, registration=registration,
+            ))
+    # 2. One bake of the identity at a time; a Fact another command sealed meanwhile is reused.
+    prior = previous_native_library(store, output.parent(), library, toolchain)?
+    held = claim(store, identity)?
+    if not recompile:
+        if let Some(reused) = reused_library(
+            store, identity, library, toolchain, warnings, documents, BUILT_MEANWHILE,
+        )?:
+            return Ok(RecordedLibrary(
+                completion=reused, identity=identity, warnings=warnings, registration=registration,
+            ))
+    mut pages = records.pages.clone()
+    mut methods: Dict[str, list[MethodLookup]] = {}
+    mut witnesses = ""
+    let ranked_inputs: Borrowed[Option[RankedBuildInputs]] = ranked
+    if let Some(inputs) = ranked_inputs:
+        products = ranked_build_pages(store, inputs, toolchain, library, key, pages, plan_reads)?
+        pages.extend(products.pages)
+        methods = products.methods
+        witnesses = products.rust_witnesses
+    selected = LibraryRecords(pages=pages, products=records.products, report=records.report)
+    # 3. The bake prepares its Fact for the caller's commit.
+    completed = bake_library(
+        store, identity, library, toolchain, output, key, None, warnings, prior, records=Some(selected),
+        defer_publication=true,
+    )?
+    return Ok(RecordedLibrary(
+        completion=completed, baked=completed.code == 0, identity=identity, warnings=warnings,
+        claim=Some(Rc.new(held)), registration=registration, ranked_methods=methods, ranked_rust_witnesses=witnesses,
+    ))
 
 
 def bake_library(
     store: Path, identity: str, library: UnitDescription, toolchain: Toolchain, output: Path,
     base: Key, provider_counts: Option[bool], warning: str, prior: tuple[Option[Fact], int],
-    activation: Option[CallerActivation] = None,
+    activation: Option[CallerActivation] = None, records: Option[LibraryRecords] = None,
+    defer_publication: bool = false,
 ) -> Result[PreparedUnitCompletion, str]:
-    """Compile under the caller's claim and seal only the full artifact set for the selected mode."""
+    """
+    Compile under the caller's claim and seal only the full artifact set for the selected mode. With `records` the
+    compiler restores the selected checked bodies and plans and writes the records of what it checked and lowered.
+    With `defer_publication` the Fact is prepared for the caller's commit instead of sealed.
+    """
     directory = output.parent()
     # 3. A failed compilation publishes nothing.
     previous, estimate = prior
@@ -434,19 +552,20 @@ def bake_library(
     prior_native_key = match native_reuse:
         Some(reuse) => Some(reuse.prior_key_digest)
         None => None
+    mut options = UnitCompileOptions(
+        reason=library_reason(store, library),
+        checked_warnings=warning_companion,
+        library_checked_output=rows,
+        provider_counts=provider_counts,
+        caller_activation=activation.clone(),
+        native_library_reuse=native_reuse,
+    )
+    if let Some(selected) = records:
+        options.graph_body_records = Some(selected.pages)
+        options.records_directory = Some(selected.products)
+        options.report_directory = Some(selected.report)
     compiled = compile_prepared_unit_completion(
-        checked,
-        toolchain,
-        staged.joinpath(output.name()),
-        Some(base),
-        UnitCompileOptions(
-            reason=library_reason(store, library),
-            checked_warnings=warning_companion,
-            library_checked_output=rows,
-            provider_counts=provider_counts,
-            caller_activation=activation.clone(),
-            native_library_reuse=native_reuse,
-        ),
+        checked, toolchain, staged.joinpath(output.name()), Some(base), options,
     )?
     if compiled.code != 0:
         _ = staged.remove_tree()
@@ -461,18 +580,24 @@ def bake_library(
             "" => ""
             _ => warning_identity(selected)?
         completed = seal_library(
-            store, library, staged, directory, selected, warnings, rows, compiled, prior_native_key,
+            store, library, staged, directory, selected, warnings, rows, compiled, prior_native_key, defer_publication,
         )?
         retain_caller_items(library, base, inventory)
         return Ok(completed)
-    return seal_library(store, library, staged, directory, base, warning, rows, compiled, prior_native_key)
+    return seal_library(
+        store, library, staged, directory, base, warning, rows, compiled, prior_native_key, defer_publication,
+    )
 
 
 def seal_library(
     store: Path, library: UnitDescription, staged: Path, directory: Path, key: Key,
     warnings: str, rows: Option[Path], compiled: PreparedUnitCompletion, prior_native_key: Option[str],
+    defer_publication: bool = false,
 ) -> Result[PreparedUnitCompletion, str]:
-    """Admit all required artifacts and retain their exact producer and dependency reach."""
+    """
+    Admit all required artifacts and retain their exact producer and dependency reach. With `defer_publication` the
+    Fact is prepared and its transaction returned for the caller's commit.
+    """
     # 4. Publication can add an indexed Rust ABI cache, and the new manifest decides whether a vocabulary worker
     #    belongs to the completed set; a partial set is never sealed.
     artifacts = published_artifact_files(staged, library.package)?
@@ -492,7 +617,7 @@ def seal_library(
         record_payload(staged.joinpath(PROVIDER_CALL_SHAPES), key.digest, key.provenance)?
     _ = retain_checked_warnings(store, warnings, library, staged.joinpath(".checked-warnings"), false)?
     reaches = reached(store, [loaf.dir for loaf in library.loaves])?
-    fact = seal(store, unit_identity(key), staged, "library", unit_name(library), reaches, f"incan library {library.profile}")?
+    fact, transaction = library_fact_of(store, key, staged, library, reaches, defer_publication)?
     if reasoning_traced():
         if let Some(prior_digest) = prior_native_key:
             trace_native_library_completion(fact, library.package, prior_digest)
@@ -501,7 +626,20 @@ def seal_library(
         plan_module_selection_digest=compiled.plan_module_selection_digest,
         provider_body_count=compiled.provider_body_count,
         library_fact=Some(fact),
+        library_transaction=transaction,
     ))
+
+
+def library_fact_of(
+    store: Path, key: Key, staged: Path, library: UnitDescription, reaches: list[str], defer_publication: bool,
+) -> Result[tuple[Fact, Option[Transaction]], str]:
+    """Seal a library's staged artifacts, or prepare their Fact and return the transaction the caller commits."""
+    provenance = f"incan library {library.profile}"
+    if defer_publication:
+        prepared = prepare_seal(store, unit_identity(key), staged, "library", unit_name(library), reaches, provenance)?
+        return Ok((prepared.fact, Some(prepared.transaction)))
+    fact = seal(store, unit_identity(key), staged, "library", unit_name(library), reaches, provenance)?
+    return Ok((fact, None))
 
 
 def trace_native_library_completion(fact: Fact, package: str, prior_digest: str) -> None:

@@ -2,6 +2,7 @@
 
 from rust::incan_semantics_core::source_modules import is_incan_source_name
 from bakery_registration import Registration
+from unit_rust import view_library
 from std.fs import Path
 from request_environment import get_or
 from std.primitives.locking import LockGuard
@@ -142,13 +143,15 @@ def settled_request(
         produced.graph_view_validations = attempts.validations
         # 2. Return library builds or failed programs without selecting a native descriptor.
         if produced.library and produced.code == 0:
-            return settled_library(store, pending, run, counters, produced)
-        match take(produced.unit):
-            None => return settled_failure(store, run, counters, produced, pending.proofs)
-            Some(unit) =>
-                selected = selected_program(store, admission, pending, run, counters, produced, unit, attempts)?
-                if let Some(ready) = selected:
-                    return Ok(ready)
+            if let Some(ready) = settled_library(store, admission, pending, run, counters, produced, attempts)?:
+                return Ok(ready)
+        else:
+            match take(produced.unit):
+                None => return settled_failure(store, run, counters, produced, pending.proofs)
+                Some(unit) =>
+                    selected = selected_program(store, admission, pending, run, counters, produced, unit, attempts)?
+                    if let Some(ready) = selected:
+                        return Ok(ready)
         discard_file(Path(f"{console}.out"))
         discard_file(Path(f"{console}.err"))
         attempts.reruns += 1
@@ -211,15 +214,7 @@ def selected_program(
         admission, pending.view, unit, handle, restored=take(produced.restored_selection),
         owner=capture_owner(pending.capture.epoch),
     )?
-    mut group: list[Transaction] = []
-    if let Some(transaction) = take(captured.transaction):
-        group.append(transaction)
-    mut graph = -1
-    if let Some(transaction) = take(produced.transaction):
-        graph = len(group)
-        group.append(transaction)
-    if let Some(transaction) = take(produced.view_transaction):
-        group.append(transaction)
+    mut group, graph = request_group(captured, produced)
     if let Some(transaction) = take(selection.transaction):
         group.append(transaction)
     mut warning_claim: Option[LockGuard] = None
@@ -267,6 +262,26 @@ def selected_program(
     )
     incomplete = produced.incomplete_provider_proof
     return Ok(Some(Ready(message=complete, console=produced.console, pin=Some(pin), incomplete_proof=incomplete)))
+
+
+def request_group(
+    mut captured: BorrowedMut[CapturedRequest], mut produced: BorrowedMut[ProgramOutcome],
+) -> tuple[list[Transaction], int]:
+    """
+    The transactions a completed request publishes together: its capture's, then the ones its unit staged. The second
+    result is the place of the home graph's transaction, or -1 when the unit staged nothing there: a unit that reused a
+    sealed Fact for a view of its own stages records for that view alone.
+    """
+    mut group: list[Transaction] = []
+    if let Some(transaction) = take(captured.transaction):
+        group.append(transaction)
+    mut graph = -1
+    if let Some(transaction) = take(produced.transaction):
+        graph = len(group)
+        group.append(transaction)
+    if let Some(transaction) = take(produced.view_transaction):
+        group.append(transaction)
+    return (group, graph)
 
 
 def published_program(
@@ -440,24 +455,44 @@ def announce_capture(pending: Borrowed[Pending], mut channel: BorrowedMut[Channe
 
 
 def settled_library(
-    store: Path,
-    pending: Pending,
-    run: str,
-    counters: CaptureCounters,
-    produced: ProgramOutcome,
-) -> Result[Ready, str]:
-    """A built library selects no native descriptor: publish its capture and complete successfully without a lease."""
-    captured = after_projection(pending.capture)?
+    store: Path, mut admission: SnapshotAdmission, pending: Borrowed[Pending], run: str, counters: CaptureCounters,
+    mut produced: ProgramOutcome, mut attempts: BorrowedMut[GraphAttempts],
+) -> Result[Option[Ready], str]:
+    """
+    A built library selects no native descriptor: publish its capture and complete successfully without a lease. A
+    library compiled with records publishes them, and the Fact it prepared if it was baked, in the same commit. It then
+    views its Fact and retains its Bakery identities, as it does when it reused a sealed one. It returns nothing, to
+    run again, when a record it read changed in the shared view.
+    """
+    mut captured = after_projection(pending.capture)?
     mut snapshot = captured.snapshot.digest.clone()
-    if let Some(transaction) = captured.transaction:
-        snapshot = store_result(commit(transaction))?.digest
+    mut group, graph = request_group(captured, produced)
+    mut warning_claim: Option[LockGuard] = None
+    if let Some(warnings) = take(produced.prepared_warnings):
+        warning_claim = Some(warnings.claim)
+        group.append(warnings.transaction)
+    if len(group) > 0:
+        published = match published_program(
+            admission, group, graph, pending.view, false, run, counters, produced, attempts,
+        )?:
+            Some(found) => found
+            None => return Ok(None)
+        observe_release_maintenance(published)
+        snapshot = published.snapshot.digest
+    drop(warning_claim)
+    # The commit flushed a baked Fact's payloads; only now may the library's artifact directory view it.
+    if let Some(sealed) = take(produced.sealed):
+        view_library(store, sealed.fact, Path(sealed.binary).parent())?
+    if let Some(registration) = take(produced.registration):
+        let committed: Borrowed[Registration] = registration.as_ref()
+        committed.commit(produced.retained)?
     mut observation = ""
     mut incomplete = ""
     if pending.proofs:
         match retain(store, run, counters, produced):
             Ok(handle) => observation = handle
             Err(reason) => incomplete = reason
-    return Ok(
+    return Ok(Some(
         Ready(
             message=Complete(
                 snapshot=snapshot,
@@ -470,7 +505,7 @@ def settled_library(
             console=produced.console,
             incomplete_proof=incomplete,
         ),
-    )
+    ))
 
 
 def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pending, console: str) -> Result[Ready, str]:
