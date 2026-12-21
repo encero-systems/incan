@@ -365,7 +365,9 @@ impl<'a> CallerSurface<'a> {
             .identity_graph
             .canonical_for_public_name(name)
             .ok_or("generic type has no canonical native declaration")?;
-        let native = incan_semantics_core::encode_incan_symbol_identity(&canonical);
+        let stable = incan_semantics_core::stable_identity::StableDeclarationId::from_canonical(&canonical, None, None)
+            .ok_or("generic type has no stable native declaration")?;
+        let native = incan_semantics_core::encode_emitted_symbol(&stable);
         Ok(format!("::{CALLEE_CRATE}::{native}"))
     }
 

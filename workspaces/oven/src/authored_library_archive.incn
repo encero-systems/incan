@@ -1,0 +1,183 @@
+"""Publish the archive a debugger opens from the Loaf view's selected authored source map."""
+
+from rust::ar_archive_writer @ "0.5.3" import (
+    ArchiveKind,
+    DEFAULT_OBJECT_READER,
+    NewArchiveMember,
+    write_archive_to_stream,
+)
+from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::object::read::archive import ArchiveFile
+from rust::std::fs import OpenOptions
+from rust::std::io import Write
+from rust::std::str import from_utf8
+from rust::std::string import String as RustString
+from rust::std::vec import Vec
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.primitives.views import MappedFile, MappedView
+from pub::incan_platform.store.index import view_digest
+from pub::incan_platform.error_text import io_result
+from pub::internal_models.library_fact_archive import published_runtime_positions
+from loaf.bakery import fact_member
+from loaf.bakery_records import Fact, FactFile
+from loaf.codegen import SOURCE_PREFIX
+from loaf.dwarf_line_program import LineAnchor, line_positions
+from loaf.elf_debug_positions import write_authored_elf_positions
+from loaf.native_caller_positions import bind_caller_positions
+from loaf.scratch import scratch_directory
+from loaf.macho_debug_object import authored_debug_object
+from loaf.target_selection import targets_apple, targets_linux
+from loaf.unit_freshness import fingerprint
+from loaf.unit_publication import record_path, record_payload, verified_payload
+
+const DEBUG_ARCHIVE_DOMAIN: str = "incan.authored-native-archive/2"
+# The four ELF header bytes read as a little-endian word.
+const ELF_OBJECT_MAGIC: u32 = 1179403647u32
+
+
+pub model AuthoredLibraryArchive:
+    """Canonical native input, authenticated source records, and the independent archive view identity."""
+
+    pub archive: FactFile
+    pub manifest: FactFile
+    pub identity: str
+    pub source_prefix: str
+    pub format: str
+    pub debug: bool
+
+    pub def replaces(self, member: FactFile) -> bool:
+        """The derived archive owns its own publication receipt."""
+        return member.path == self.archive.path or member.path == record_path(Path(self.archive.path)).name()
+
+    pub def current(self, directory: Path) -> bool:
+        """Reuse only a verified authored archive of the current native input and map."""
+        match verified_payload(directory.joinpath(self.archive.path)):
+            Ok(found) => return found.identity == self.identity
+            Err(_) => return false
+
+    pub def publish(self, native: Path, source: Path, destination: Path) -> Result[None, str]:
+        """
+        Write the debugger-facing archive from the selected input and position records.
+
+        1. Authenticate the native bytes and declaration publication under the held Loaf view.
+        2. Rewrite the selected objects without changing the original link input.
+        3. Record the derived artifact's own payload and identity.
+        """
+        # 1. The source manifest and its compiler records have been materialized from this exact fact.
+        raw = archive_image(native)?
+        if hexlify(view_digest(raw)) != self.archive.digest:
+            return Err("native archive differs from its selected payload digest")
+        manifest_path = source.joinpath(self.manifest.path)
+        rows = published_runtime_positions(manifest_path.0, self.manifest.digest, self.source_prefix)?
+        # 2. The archive index is generated from the same native symbols as the input.
+        positions = line_positions(rows)?
+        scratch = scratch_directory()?
+        target = destination.joinpath(self.archive.path)
+        self.write_archive(raw, scratch.path(), target, positions)?
+        # 3. The caller publishes this private directory under the same view hold as the manifest.
+        return record_payload(target, self.identity, [self.archive.digest, self.manifest.digest])
+
+    def write_archive(
+        self, raw: MappedView, staged: Path, target: Path, positions: Dict[str, list[LineAnchor]],
+    ) -> Result[None, str]:
+        """Index the authored members while the caller owns the temporary file's directory."""
+        archive = ArchiveFile.parse(raw.0.as_bytes()).map_err((error) => error.to_string())?
+        if archive.is_thin():
+            return Err("authored archive requires a bounded non-thin native archive")
+        mut members = Vec.new()
+        mut inputs = archive.members()
+        mut ordinal = 0
+        while let Some(input) = inputs.next():
+            member = input.map_err((error) => error.to_string())?
+            name = str(from_utf8(member.name()).map_err((error) => str(error))?)
+            offset, length = member.file_range()
+            view = match raw.slice(int(offset), int(length)):
+                Some(found) => found
+                None => return Err("authored archive member extends outside its native input")
+            content = self.authored_member(view, name, staged.joinpath(f"member-{ordinal}.o"), positions)?
+            members.push(NewArchiveMember.new(content.0, DEFAULT_OBJECT_READER, RustString.from(name)))
+            ordinal += 1
+        mut options = OpenOptions.new()
+        options.write(true).create_new(true)
+        mut output = options.open(target.0).map_err((error) => error.to_string())?
+        kind = match self.format:
+            "macho" => ArchiveKind.Darwin
+            _ => ArchiveKind.Gnu
+        return write_archive_to_stream(output, members.as_slice(), kind, false, None).map_err(
+            (error) => error.to_string(),
+        )
+
+
+    def authored_member(
+        self, content: MappedView, name: str, staged: Path, positions: Dict[str, list[LineAnchor]],
+    ) -> Result[MappedView, str]:
+        """Keep the input extent or retain the rewritten object's exact backing."""
+        caller = name.endswith(".incan-caller-locations.o")
+        elf = self.format == "elf" and content.read_u32_le(0) == Some(ELF_OBJECT_MAGIC)
+        if caller or (elf and self.debug):
+            write_extent(staged, content)?
+            if caller:
+                bind_caller_positions(staged, positions, true)?
+            if elf and self.debug:
+                _ = write_authored_elf_positions(staged, positions)?
+            return archive_image(staged)
+        if self.format == "macho" and self.debug:
+            if let Some(authored) = authored_debug_object(content.to_bytes(), positions)?:
+                return complete_extent(MappedFile.owned(authored)?, name)
+        return Ok(content)
+
+
+def archive_image(path: Path) -> Result[MappedView, str]:
+    """Hold the complete immutable file while the writer borrows its ordered extents."""
+    return complete_extent(io_result(path.map_read())?, path.0)
+
+
+def complete_extent(mapped: MappedFile, name: str) -> Result[MappedView, str]:
+    """Retain one complete mapped or owned object for the archive writer."""
+    match mapped.view(0, mapped.len()):
+        Some(content) => return Ok(content)
+        None => return Err(f"{name}: no complete archive extent")
+
+
+def write_extent(path: Path, content: MappedView) -> Result[None, str]:
+    """Stage one native object directly from the original archive's extent."""
+    mut options = OpenOptions.new()
+    options.write(true).create_new(true)
+    mut output = options.open(path.0).map_err((error) => error.to_string())?
+    return output.write_all(content.0.as_bytes()).map_err((error) => error.to_string())
+
+
+pub def authored_library_archive(fact: Fact) -> Result[Option[AuthoredLibraryArchive], str]:
+    """Select an authored project archive from the installed platform's complete native Loaf fact."""
+    darwin = targets_apple()
+    if fact.kind != "library" or (not darwin and not targets_linux()):
+        return Ok(None)
+    name = fact.name.split("\t")
+    if len(name) != 5 or name[2] != "library":
+        return Ok(None)
+    format = match darwin:
+        true => "macho"
+        false => "elf"
+    debug = name[3] == "debug"
+    package = name[0]
+    archive_path = f"lib{native_crate_name(package)}.rlib"
+    stem = artifact_stem(package)
+    members = (
+        fact_member(fact, archive_path), fact_member(fact, f"{stem}.incnlib"), fact_member(fact, f"{stem}.incnrecords"),
+    )
+    match members:
+        (Some(archive), Some(manifest), Some(records)) =>
+            identity = fingerprint([
+                DEBUG_ARCHIVE_DOMAIN,
+                format,
+                name[3],
+                archive.digest,
+                manifest.digest,
+                records.digest,
+            ])?
+            return Ok(Some(AuthoredLibraryArchive(
+                archive=archive, manifest=manifest, identity=identity, format=format, debug=debug,
+                source_prefix=f"{SOURCE_PREFIX}/loaves/{native_crate_name(package)}",
+            )))
+        _ => return Err(f"{package}: Loaf is missing its native archive or source publication")

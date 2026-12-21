@@ -108,6 +108,7 @@ pub(crate) fn declare_static_accessors(
 /// Publish the exact recorded native name as an alias of an item declared by this unit.
 fn export(exports: &mut Vec<PlanExport>, public: &str, local: &str) {
     exports.push(PlanExport {
+        declaration: None,
         name: public.into(),
         path: format!("crate::{local}"),
     });

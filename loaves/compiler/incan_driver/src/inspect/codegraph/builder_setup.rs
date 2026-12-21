@@ -190,6 +190,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                     path_segments: self.fallback_module_segments(path),
                     file_path: path.to_path_buf(),
                     physical_import_path: None,
+                    native_trivia: Vec::new(),
                     source_positions,
                     source,
                     ast,

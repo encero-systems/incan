@@ -44,3 +44,12 @@ pub def require_short_test_path(path: Path) -> Result[Path, str]:
     if len(path.0.encode()) > EXECUTABLE_PATH_LIMIT:
         return Err(f"installed verification executable path exceeds {EXECUTABLE_PATH_LIMIT} bytes: {path.0}")
     return Ok(path)
+
+
+pub def execution_file(output: Path, identity: str, digest: str) -> Result[Path, str]:
+    """Name an entry's exact payload, even when two entries link the same bytes."""
+    if let Some(root) = verification_execution_root()?:
+        selected = selected_test_directory(root, [output.0, identity, digest])?
+        return require_short_test_path(selected.joinpath(output.name()))
+    selected = output.parent().joinpath(".selected").joinpath(identity).joinpath(digest)
+    return Ok(selected.joinpath(output.name()))

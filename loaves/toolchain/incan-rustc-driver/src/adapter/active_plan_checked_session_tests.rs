@@ -79,6 +79,7 @@ impl SessionInputs {
             shared_store: None,
             installed: &self.installed,
             kind: UnitKind::Library,
+            archive_reuse: None,
             overflow_checks: false,
             library_facades: Default::default(),
             plan_record_report: report,

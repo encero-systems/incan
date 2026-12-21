@@ -661,6 +661,51 @@ pub fn published_documentation_revisions(
         .collect()
 }
 
+/// Render the selected Loaf's position records for the native panic reporter. This reader is invoked only to
+/// prepare a program launch, after native selection, and does not participate in unit identity.
+pub fn published_runtime_positions(manifest: &str, digest: &str, prefix: &str) -> Result<String, String> {
+    use std::fmt::Write as _;
+
+    #[derive(Deserialize)]
+    struct PositionRecord {
+        file: String,
+        positions: incan_semantics_core::native_positions::NativePositionMap,
+    }
+
+    let (mut set, _) =
+        PublishedFactSet::open_for_read(Path::new(manifest), digest.strip_prefix("sha256:").unwrap_or(digest))?;
+    let family = crate::library_fact_families::RecordFamily::SourcePosition.as_str();
+    let mut rows = String::new();
+    for index in 0..set.entries.len() {
+        let entry = &set.entries[index];
+        if entry.key.split('/').next() != Some(family) {
+            continue;
+        }
+        let bytes = set.read_slot(index).map_err(|error| error.to_string())?;
+        let record: PositionRecord = crate::library_fact_values::decode(&bytes)?;
+        if record.file.contains(['\t', '\n', '\r']) || prefix.contains(['\t', '\n', '\r']) {
+            return Err("runtime position file binding is malformed".into());
+        }
+        for [start, end, native_start, native_end] in record.positions.anchors() {
+            writeln!(
+                rows,
+                "{prefix}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                record.file,
+                start.line,
+                start.column,
+                end.line,
+                end.column,
+                native_start.line,
+                native_start.column,
+                native_end.line,
+                native_end.column,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(rows)
+}
+
 /// The provider key and exact checked documentation value consumed by one signature query.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct SignatureDocumentationRead {

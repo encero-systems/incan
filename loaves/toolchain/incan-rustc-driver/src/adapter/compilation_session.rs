@@ -37,12 +37,22 @@ pub(crate) struct CompilationSession<'a> {
     pub(crate) shared_store: Option<&'a Path>,
     pub(crate) installed: &'a InstalledNative,
     pub(crate) kind: UnitKind,
+    /// The authenticated archive choice, transferred with its native publication when it defers.
+    pub(crate) archive_reuse: Option<NativeArchiveReuse<'a>>,
     pub(crate) overflow_checks: bool,
     pub(crate) library_facades: Arc<Vec<LibraryFacade>>,
     pub(crate) plan_record_report: Option<&'a Path>,
     pub(crate) previous_link_locator: Option<&'a Path>,
     pub(crate) captured: crate::spans::CapturedSourceInput,
     pub(crate) project_root: &'a Path,
+    /// The installed toolchain generation Oven names with `--toolchain-root`, when it names one.
+    pub(crate) toolchain_root: Option<&'a Path>,
+}
+
+/// Connect the incoming archive choice to the caller's publication lease.
+pub(crate) struct NativeArchiveReuse<'a> {
+    pub(crate) request: crate::library_native_reuse::Request,
+    pub(crate) prepared: &'a mut Option<crate::library_native_reuse::Prepared>,
 }
 
 /// Placement of a checked native session and the carriers admitted by its process owner.
@@ -124,25 +134,6 @@ impl CompilationSession<'_> {
         placement: NativePlacement<'_>,
         prepare_reader: impl FnOnce() -> Result<PlanReader, DriverError>,
     ) -> Result<Option<NativeMacroReach>, DriverError> {
-        let Self {
-            crate_name,
-            output,
-            identity,
-            externs,
-            dependency_search_paths,
-            rustc_args,
-            access,
-            shared_store,
-            installed,
-            kind,
-            overflow_checks,
-            library_facades,
-            plan_record_report,
-            previous_link_locator,
-            captured,
-            project_root,
-        } = self;
-
         // ---- Optional shared native dependencies ----
         let mut compilation = COMPILATION.lock().map_err(|_| DriverError::State)?;
         if self.shared_store.is_some() && self.kind == UnitKind::Library {
@@ -171,33 +162,17 @@ impl CompilationSession<'_> {
         timing.mark("shared_dependencies");
 
         // ---- Fresh rustc session and planned MIR ----
-        let _capture = crate::spans::captured_source_scope(captured, crate::spans::CapturedSourceNames::Files)
-            .map_err(DriverError::Invocation)?;
         let reader = prepare_reader()?;
         reader.write_fingerprint_report()?;
         *FAILURE.lock().map_err(|_| DriverError::State)? = None;
-        let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
-        let mut args = compilation_arguments(
-            crate_name,
-            output,
-            identity,
-            kind,
-            overflow_checks,
-            &all,
-            "2024",
-            SYNTHETIC_SOURCE_NAME,
-        );
-        let search = crate::native_search::dependencies(&all, dependency_search_paths);
-        let links_sysroot = access.links_sysroot() && kind != UnitKind::Library;
-        append_native_linkage(&mut args, &shared, identity, shared_store, links_sysroot)?;
-        let additional_options = args.len();
-        args.extend_from_slice(rustc_args);
-        if kind == UnitKind::Library {
-            crate::native_plan_report::library_metadata(&identity.target, &mut args[additional_options..], || {
-                reader.library_digest(project_root)
-            })
-            .map_err(DriverError::Invocation)?;
+        let all = self.externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
+        let search = crate::native_search::dependencies(&all, self.dependency_search_paths);
+        let (mut args, additional_options) = self.native_arguments(&all, &shared)?;
+        if self.kind == UnitKind::Library && self.reuse_library(&reader, &mut args[additional_options..])? {
+            return Ok(None);
         }
+        let _capture = crate::spans::captured_source_scope(self.captured, crate::spans::CapturedSourceNames::Files)
+            .map_err(DriverError::Invocation)?;
         let private = match self.plan_record_report {
             Some(report)
                 if NATIVE_INCREMENTAL_QUALIFIED
@@ -243,6 +218,7 @@ impl CompilationSession<'_> {
             external_verification: std::mem::take(&mut *compilation),
             macro_selection: select_macros.then(|| MacroSelection {
                 retire,
+                toolchain: self.toolchain_root.map(Path::to_path_buf),
                 externs: all,
                 search: self.dependency_search_paths.to_vec(),
                 sysroot: self.identity.sysroot.clone(),
@@ -263,6 +239,8 @@ impl CompilationSession<'_> {
             return Ok(Some(reach));
         }
 
+        super::record_native_codegen(self.crate_name, self.kind);
+
         // ---- Completed loader witnesses ----
         if let Some(held) = &private {
             // A development link on Darwin has already stored every unit object by its content.
@@ -276,5 +254,112 @@ impl CompilationSession<'_> {
         }
         callbacks.timing.mark("loader_witness");
         Ok(None)
+    }
+
+    /// Select only the shared carriers this placement can use before or after governed macro admission.
+    fn shared_carriers(
+        &self,
+        requirements: &NativeRequirements,
+        retire: bool,
+        contained: bool,
+        select_macros: bool,
+        admitted_carriers: Option<Vec<(String, PathBuf)>>,
+    ) -> Result<Vec<(String, PathBuf)>, DriverError> {
+        let shared = match self.shared_store {
+            // The retiring process stops before expansion. The session that runs codegen owns the carrier products.
+            Some(_) if retire => Vec::new(),
+            Some(_) if contained => admitted_carriers.ok_or_else(|| {
+                DriverError::Invocation("governed development compile has no selected carriers".into())
+            })?,
+            Some(store) => {
+                let mut roots: BTreeSet<_> = requirements.roots().collect();
+                if self.kind == UnitKind::Test {
+                    roots.insert("test");
+                }
+                let governed = select_macros
+                    && !NativeMacroReach::select(
+                        self.externs
+                            .iter()
+                            .filter(|(name, _)| roots.contains(name.as_str()))
+                            .map(|(_, path)| path.clone()),
+                        self.externs,
+                        self.dependency_search_paths,
+                        &self.identity.sysroot,
+                        &self.identity.target,
+                    )
+                    .map_err(DriverError::Invocation)?
+                    .for_registration(self.toolchain_root)
+                    .macros
+                    .is_empty();
+                if !governed {
+                    crate::native_shared::libraries(
+                        roots,
+                        self.externs,
+                        self.dependency_search_paths,
+                        self.identity,
+                        store,
+                        self.installed,
+                    )?
+                } else {
+                    Vec::new()
+                }
+            }
+            None => Vec::new(),
+        };
+        Ok(shared)
+    }
+
+    /// Build rustc's arguments and retain the beginning of the caller's options for library metadata.
+    fn native_arguments(
+        &self,
+        all: &[(String, PathBuf)],
+        shared: &[(String, PathBuf)],
+    ) -> Result<(Vec<String>, usize), DriverError> {
+        let mut args = compilation_arguments(
+            self.crate_name,
+            self.output,
+            self.identity,
+            self.kind,
+            self.overflow_checks,
+            all,
+            "2024",
+            SYNTHETIC_SOURCE_NAME,
+        );
+        let links_sysroot = self.access.links_sysroot() && self.kind != UnitKind::Library;
+        append_native_linkage(&mut args, shared, self.identity, self.shared_store, links_sysroot)?;
+        let additional_options = args.len();
+        args.extend_from_slice(self.rustc_args);
+        Ok((args, additional_options))
+    }
+
+    /// Admit or prepare a library archive using the metadata bound to this reader's authored projection.
+    fn reuse_library(&mut self, reader: &PlanReader, options: &mut [String]) -> Result<bool, DriverError> {
+        let metadata = crate::native_plan_report::library_metadata(&self.identity.target, options, || {
+            incan_mir_plan_native::with_native_positions(&self.captured.documentation, || {
+                reader.library_digest(self.project_root)
+            })
+        })
+        .map_err(DriverError::Invocation)?;
+        if let Some(reuse) = self.archive_reuse.take()
+            && let Some(metadata) = metadata
+        {
+            let prepared = reuse
+                .request
+                .prepare(
+                    self.output,
+                    self.project_root,
+                    &options[metadata],
+                    &self.library_facades,
+                    &self.captured.texts,
+                    &self.captured.documentation,
+                )
+                .map_err(DriverError::Invocation)?;
+            let reused = prepared.reused;
+            *reuse.prepared = Some(prepared);
+            if reused {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

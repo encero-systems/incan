@@ -414,6 +414,7 @@ def capture(
         installed.supports_paged_plan_module_selection = profiles.paged_plan_selection
         installed.supports_library_checked_local = profiles.library_local
         installed.supports_provider_body_count = profiles.provider_body_count
+        installed.supports_native_library_reuse = profiles.native_library_reuse
         documents.append(document)
     if let Some(verified) = runtime:
         documents.append(runtime_document(directory, alias, verified)?)

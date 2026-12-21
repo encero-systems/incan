@@ -87,7 +87,7 @@ impl SettledCallInputs {
                 let body = callable.declaration_frame()?;
                 (demanded.contains(id)
                     || retained.contains(contract_key(id).as_str())
-                    || retained.contains(encode_incan_symbol_identity(id).as_str()))
+                    || retained.contains(encode_checked_declaration_identity(id).as_str()))
                 .then_some((id, body))
             })
         });
@@ -192,7 +192,7 @@ impl SettledCallInputs {
                 .strip_prefix(keywords::as_str(KeywordId::Pub))
                 .is_some_and(|path| path.starts_with("::"));
         }
-        matches!(decode_incan_symbol_identity(target), Ok(Some(id)) if matches!(id.origin, SymbolOrigin::Package { .. }))
+        matches!(decode_checked_declaration_identity(target), Ok(Some(id)) if matches!(id.origin, SymbolOrigin::Package { .. }))
     }
 
     /// The settled reads each executable role makes, deduplicated and sorted by its owner and the called declaration.
@@ -245,7 +245,7 @@ impl SettledCallInputs {
 fn contract_key(id: &CanonicalSymbolId) -> String {
     StableDeclarationId::from_canonical(id, None, None)
         .map(|stable| stable.render_compact())
-        .unwrap_or_else(|| encode_incan_symbol_identity(id))
+        .unwrap_or_else(|| encode_checked_declaration_identity(id))
 }
 
 /// Before any per-owner read witness has been staged, a partial restore can still keep a body

@@ -26,6 +26,7 @@ pub(super) fn install(
     config: &mut Config,
     handoff: Option<(File, BTreeMap<String, PreviousObject>)>,
     development: bool,
+    retire_inputs: bool,
 ) {
     let selected = config.make_codegen_backend.take();
     config.make_codegen_backend = Some(Box::new(move |session| {
@@ -41,6 +42,7 @@ pub(super) fn install(
         Box::new(NativeCodegen {
             backend,
             development,
+            retire_inputs,
             allocator: Mutex::new(Vec::new()),
             handoff: Mutex::new(handoff.map(|(file, previous)| PendingLink {
                 file,
@@ -55,6 +57,7 @@ pub(super) fn install(
 struct NativeCodegen {
     backend: Box<dyn CodegenBackend>,
     development: bool,
+    retire_inputs: bool,
     allocator: Mutex<Vec<NativeLib>>,
     handoff: Mutex<Option<PendingLink>>,
 }
@@ -147,16 +150,21 @@ impl CodegenBackend for NativeCodegen {
         outputs: &OutputFilenames,
         crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
-        if let Err(error) = super::rustc_queries::retire_active_plan() {
-            session.dcx().fatal(error.to_string());
+        if self.retire_inputs {
+            if let Err(error) = super::rustc_queries::retire_active_plan() {
+                session.dcx().fatal(error.to_string());
+            }
+            crate::native_crates::release_extern_crates();
+            if let Err(error) = crate::spans::release_captured_sources() {
+                session.dcx().fatal(error);
+            }
+            incan_platform_clock::release_free_heap();
+            tracing::trace!(target: "incan::invocation", "native plan heap retired");
         }
-        crate::native_crates::release_extern_crates();
-        if let Err(error) = crate::spans::release_captured_sources() {
+        let (mut modules, products) = self.backend.join_codegen(ongoing, session, outputs, crate_info);
+        if let Err(error) = super::native_caller_locations::append_object(session, &mut modules) {
             session.dcx().fatal(error);
         }
-        incan_platform_clock::release_free_heap();
-        tracing::trace!(target: "incan::invocation", "native plan heap retired");
-        let (modules, products) = self.backend.join_codegen(ongoing, session, outputs, crate_info);
         if let Ok(mut output) = self.handoff.lock()
             && let Some(pending) = output.as_mut()
         {

@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use incan_mir_plan_native::record_types::CheckedType;
 use incan_mir_plan_native::{
     CHECKED_MEMBER_INSTANCE, CallableDefaultInstanceRecord, ExternalFunction, Function, UnitNominals,
     decode_callable_default_instance, decode_instance_request, encode_callable_default_instance,
@@ -17,13 +18,14 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::{
-    CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
-    decode_incan_symbol_identity, encode_incan_symbol_identity,
+    CanonicalSymbolId, CompilerNodeId, IncanType, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
+    decode_checked_declaration_identity, encode_checked_declaration_identity,
 };
 use internal_models_native::compiler_records::RUNTIME_INSTANCE_IDENTITY;
 use sha2::{Digest, Sha256};
 
 use crate::compiler_record_adapters::{checked_type, checked_type_matches_native, native_checked_type};
+use crate::function_frames::FrameRequests;
 use crate::generic_callable_defaults::{current_default_requests, encode_supplier, restore_supplier};
 use crate::nominal_frames::closed_type;
 use crate::nominal_records::retain_named_scalar;
@@ -41,6 +43,8 @@ const INSTANCE_FUNCTION: &str = "incan.instance-function/2";
 const MEMBER_REQUEST: &str = "incan.member-instance-request/1:";
 /// An already authenticated dependency's exact member and checked receiver.
 const DEPENDENCY_MEMBER_REQUEST: &str = "incan.dependency-member-instance-request/1:";
+/// A carrier that a product's callbacks return.
+const CARRIER_REQUEST: &str = "incan.callback-carrier-request/1";
 /// The toolchain Loaf whose generics lowering instantiates for list and copy operations.
 const RUNTIME_LIBRARY: &str = "incan_native_runtime";
 /// Stands in for a checker witness in a runtime generic's instance key; its checked meaning is keyed beside it.
@@ -63,7 +67,7 @@ pub struct InstanceProduct {
     pub function: Function,
     pub runtime: Vec<ExternalFunction>,
     pub frames: Vec<Function>,
-    pub requests: Vec<Instance>,
+    pub requests: FrameRequests,
 }
 
 /// The source frame a closed instance lowers in.
@@ -73,7 +77,7 @@ pub struct InstanceSource<'a> {
 }
 
 /// A freshly lowered closed instance: its function, runtime demand, synthesized frames and its own requests.
-pub type LoweredInstance<'a> = (&'a Function, &'a [ExternalFunction], &'a [Function], &'a [Instance]);
+pub type LoweredInstance<'a> = (&'a Function, &'a [ExternalFunction], &'a [Function], &'a FrameRequests);
 
 /// A located instance product and the exact declaration identity used for its event.
 pub struct InstanceKey<'a> {
@@ -96,16 +100,43 @@ pub fn request_identity(request: &Instance) -> Result<Vec<u8>, String> {
     encode_named_request(request, &stable.render_compact())
 }
 
+impl FrameRequests {
+    /// Encode everything a product asks of its unit, its instances first.
+    pub(crate) fn encode(&self, context: &BodyIrModule, program: &ProgramContext) -> Result<Vec<Vec<u8>>, String> {
+        let mut rows = encode_requests(&self.instances, context, program)?;
+        for carrier in &self.carriers {
+            rows.push(encode_instance_request(
+                CARRIER_REQUEST,
+                &[checked_argument(carrier)?],
+                &[],
+                false,
+            )?);
+        }
+        Ok(rows)
+    }
+
+    /// Read what a stored product asks of its unit. An instance the unit no longer has refuses them all.
+    pub(crate) fn restore(encoded: &[Vec<u8>], context: &BodyIrModule, program: &ProgramContext) -> Option<Self> {
+        read_requests(encoded, context, Some(program))
+    }
+}
+
+/// Give a type its checked form, or refuse one that wouldn't return as itself.
+fn checked_argument(native: &IncanType) -> Result<CheckedType, String> {
+    let argument = checked_type(native, "", "");
+    if !checked_type_matches_native(&argument, native)? {
+        return Err("generic instance argument differs from its native checked type".into());
+    }
+    Ok(argument)
+}
+
 /// Encode the checked declaration together with the method's own closed type arguments and execution role.
 fn encode_named_request(request: &Instance, declaration: &str) -> Result<Vec<u8>, String> {
-    let mut arguments = Vec::with_capacity(request.arguments.len());
-    for native in &request.arguments {
-        let argument = checked_type(native, "", "");
-        if !checked_type_matches_native(&argument, native)? {
-            return Err("generic instance argument differs from its native checked type".into());
-        }
-        arguments.push(argument);
-    }
+    let arguments = request
+        .arguments
+        .iter()
+        .map(checked_argument)
+        .collect::<Result<Vec<_>, _>>()?;
     if request.callable_defaults.is_empty() {
         return encode_instance_request(
             declaration,
@@ -167,7 +198,7 @@ fn encode_selected_request(
             request,
             &format!(
                 "{DEPENDENCY_MEMBER_REQUEST}{}|{frame}",
-                encode_incan_symbol_identity(id)
+                encode_checked_declaration_identity(id)
             ),
         );
     }
@@ -278,13 +309,22 @@ fn member_position(context: &BodyIrModule, program: &ProgramContext, owner: &str
     matches.next().is_none().then_some(position)
 }
 
-/// Rebuild product requests from the current checked names, refusing missing or ambiguous frames.
+/// Rebuild a product's instances from the current checked names, refusing missing or ambiguous frames.
 pub fn restore_requests(
     encoded: &[Vec<u8>],
     context: &BodyIrModule,
     program: Option<&ProgramContext>,
 ) -> Option<Vec<Instance>> {
-    let mut restored = Vec::new();
+    read_requests(encoded, context, program).map(|requests| requests.instances)
+}
+
+/// Rebuild everything a product asks of its unit from the current checked names.
+fn read_requests(
+    encoded: &[Vec<u8>],
+    context: &BodyIrModule,
+    program: Option<&ProgramContext>,
+) -> Option<FrameRequests> {
+    let mut restored = FrameRequests::default();
     for row in encoded {
         let (declaration, authored, slots, original, defaults) = match decode_instance_request(row) {
             Ok((declaration, authored, slots, original)) => (declaration, authored, slots, original, Vec::new()),
@@ -307,9 +347,17 @@ pub fn restore_requests(
                 )
             }
         };
+        let mut arguments = Vec::with_capacity(authored.len());
+        for ty in &authored {
+            arguments.push(native_checked_type(ty).ok()?);
+        }
+        if declaration == CARRIER_REQUEST {
+            restored.carriers.append(&mut arguments);
+            continue;
+        }
         let position = if let Some(member) = declaration.strip_prefix(DEPENDENCY_MEMBER_REQUEST) {
             let (identity, frame) = member.rsplit_once('|')?;
-            let identity = decode_incan_symbol_identity(identity).ok()??;
+            let identity = decode_checked_declaration_identity(identity).ok()??;
             dependency_member_position(context, program?, &identity, frame)?
         } else if let Some(member) = declaration.strip_prefix(MEMBER_REQUEST) {
             let (owner, frame) = member.rsplit_once('|')?;
@@ -317,10 +365,6 @@ pub fn restore_requests(
         } else {
             template_position(context, program, &declaration)?
         };
-        let mut arguments = Vec::with_capacity(authored.len());
-        for ty in &authored {
-            arguments.push(native_checked_type(ty).ok()?);
-        }
         let body = &context.bodies[position];
         if !defaults.is_empty() {
             let fresh_indices;
@@ -334,7 +378,7 @@ pub fn restore_requests(
                 return None;
             }
         }
-        request_instance_with_defaults(&mut restored, body, arguments, slots, original, defaults);
+        request_instance_with_defaults(&mut restored.instances, body, arguments, slots, original, defaults);
     }
     Some(restored)
 }
@@ -365,7 +409,7 @@ pub fn reused_instance(
     ) else {
         return Ok(None);
     };
-    let Some(requests) = restore_requests(&encoded, context, Some(program)) else {
+    let Some(requests) = FrameRequests::restore(&encoded, context, program) else {
         return Ok(None);
     };
     // Only the first pass that reads the product counts it.
@@ -409,7 +453,7 @@ pub fn retain_instance_product(
         Err(reason) => return report_scalar_refusal(report, "", &function.name, reason),
     };
     frame_product("lowered", "instance", &function.name);
-    let encoded = match encode_requests(pending, context, program) {
+    let encoded = match pending.encode(context, program) {
         Ok(encoded) => encoded,
         Err(reason) => return report_scalar_refusal(report, identity, &function.name, &reason),
     };
@@ -458,7 +502,7 @@ pub fn instance_key<'a>(
         return Ok(Err("generic instance template has no checked identity".into()));
     };
     let witness = dependency_witness(&request.body, program)?;
-    let symbol = encode_incan_symbol_identity(canonical);
+    let symbol = encode_checked_declaration_identity(canonical);
     let identity = if witness.is_some() {
         format!("{RUNTIME_INSTANCE_IDENTITY}{symbol}")
     } else {

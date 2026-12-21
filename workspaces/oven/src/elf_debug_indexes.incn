@@ -1,0 +1,56 @@
+"""Retarget ELF debugger indexes that select authored compilation units and DIEs."""
+
+from std.io import BytesIO, _BytesIO
+from loaf.dwarf_line_program import Reader
+from loaf.elf_dwarf_attributes import ElfDebugUnit, selected_debug_unit, translated_die, write_offset
+
+
+const DWARF64: int = 4294967295
+
+
+pub def authored_debug_index(
+    data: bytes, units: list[ElfDebugUnit], name: str,
+) -> Result[bytes, str]:
+    """Keep address ranges and names while rebasing their compilation-unit and DIE selections."""
+    output = BytesIO(data)
+    mut reader = Reader(data=data)
+    while reader.offset < len(data):
+        start = reader.offset.clone()
+        size = reader.word(4)?
+        end = start + 4 + size
+        if size == DWARF64 or size < 6 or end > len(data):
+            return Err(f"ELF {name} has an invalid DWARF32 contribution")
+        _version = reader.word(2)?
+        field = reader.offset.clone()
+        reference = reader.word(4)?
+        unit = selected_debug_unit(units, reference)?
+        if reference != unit.original:
+            return Err(f"ELF {name} does not name a compilation-unit boundary")
+        write_offset(output, field, unit.authored, 4)?
+        if name != ".debug_aranges":
+            rebase_public_entries(reader, output, units, unit, end, name.startswith(".debug_gnu_"))?
+        reader.offset = end
+    return Ok(output.getvalue())
+
+
+def rebase_public_entries(
+    mut reader: Reader, output: _BytesIO, units: list[ElfDebugUnit], unit: ElfDebugUnit,
+    end: int, gnu: bool,
+) -> Result[None, str]:
+    """Rebase each public name within its own contribution without changing the displayed name."""
+    field = reader.offset.clone()
+    _length = reader.word(4)?
+    write_offset(output, field, unit.authored_size, 4)?
+    while reader.offset < end:
+        entry = reader.offset.clone()
+        target = reader.word(4)?
+        if target == 0:
+            return Ok(None)
+        relocated = translated_die(units, unit.original + target)?
+        write_offset(output, entry, relocated - unit.authored, 4)?
+        if gnu:
+            _ = reader.byte()?
+        _ = reader.cstring()?
+        if reader.offset >= end:
+            return Err("ELF public name extends outside its debug contribution")
+    return Err("ELF public names contribution has no terminator")

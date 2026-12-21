@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod active_plan;
+mod authored_diagnostics;
 mod callbacks;
 mod compilation_session;
 mod completed_codegen;
@@ -34,7 +35,9 @@ mod late_closure;
 mod late_hir;
 mod library_inlining;
 mod library_verification;
+mod location_object;
 mod mixed;
+mod native_caller_locations;
 #[cfg(test)]
 mod native_frames;
 mod native_object_products;
@@ -45,7 +48,7 @@ pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
 pub(crate) use active_plan::checked_frames::{CheckedNativeCompilation, CheckedNativeInputs, CheckedNativeReceipt};
-pub(crate) use compilation_session::{CompilationSession, NativePlacement};
+pub(crate) use compilation_session::{CompilationSession, NativeArchiveReuse, NativePlacement};
 pub(crate) use external_verification::{VerifiedExternals, verify_signature};
 pub(crate) use late_hir::active as mixed_active;
 pub(crate) use late_hir::is_incan as mixed_incan_definition;
@@ -54,7 +57,7 @@ use library_verification::{
     native_static_items, verify_library_argument_profiles, verify_library_enum, verify_library_layouts,
     verify_planned_clone_bounds,
 };
-pub(crate) use mixed::{MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs, MixedRustSource};
+pub(crate) use mixed::{MixedArchive, MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs, MixedRustSource};
 pub(crate) use native_object_products::PREDECESSOR_LOCATOR;
 pub(crate) use query_inputs::ExternalSite;
 pub(crate) use rustc_queries::{active_plan, mixed_layout_type, recover};
@@ -192,6 +195,14 @@ fn validate_compile_plan(
     validate_crate_name(crate_name)
 }
 
+/// Observe one completed native unit on the request thread that owns the invocation trace.
+fn record_native_codegen(crate_name: &str, kind: UnitKind) {
+    let _completed = tracing::trace_span!(
+        target: "incan::invocation", "incan_rustc_driver::native_codegen_completed", crate_name, ?kind
+    )
+    .entered();
+}
+
 /// Check the crate spelling before it becomes part of rustc arguments or native artifact names.
 fn validate_crate_name(crate_name: &str) -> Result<(), DriverError> {
     if crate_name.is_empty() || !crate_name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
@@ -243,6 +254,7 @@ fn write_validation_report(
 /// Discovery-only macro handoffs end before code generation; their teardown belongs to the discovery phase.
 fn run_plan_compiler(args: &[String], callbacks: &mut Callbacks) -> Result<(), DriverError> {
     let capture = crate::native_timing::Capture::begin();
+    let _locations = native_caller_locations::Scope::begin();
     crate::native_crates::release_extern_crates();
     let result = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(args, callbacks));
     crate::native_crates::release_extern_crates();

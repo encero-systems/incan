@@ -10,7 +10,7 @@ use crate::types::{IncanCallableParam, IncanCallableParamKind, IncanInputAccess,
 pub const SOURCE_SIGNATURE_PROFILE: &str = "incan.source-signature/2";
 
 /// Checked source types retain nominal declaration authority separately from structural spelling.
-#[derive(Serialize)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
 enum SourceType {
     /// A checked nominal reference, excluding its diagnostic coordinates.
     Nominal(StableDeclarationId),
@@ -33,7 +33,7 @@ enum SourceType {
 }
 
 /// Source parameter contract without a binding name or executable ownership decision.
-#[derive(Serialize)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct SourceParameter {
     /// Fixed or rest argument shape.
     kind: IncanCallableParamKind,
@@ -150,15 +150,23 @@ impl SourceSignatureContext<'_> {
         None
     }
 
-    /// Recursively project checked source shape without invoking Body IR's representation rewrite.
+    /// Project the checked source shape, reading through Body IR storage for callable values.
     fn ty(&self, ty: &IncanType) -> Option<SourceType> {
-        Some(match ty {
+        Some(match ty.callable_view_signature() {
             IncanType::Named(name) => return self.named(name),
             IncanType::TypeVar(name) => SourceType::Parameter(self.binders.iter().rposition(|binder| binder == name)?),
-            IncanType::Generic { base, args } => SourceType::Apply(
-                Box::new(self.named(base)?),
-                args.iter().map(|argument| self.ty(argument)).collect::<Option<_>>()?,
-            ),
+            IncanType::Generic { base, args } => {
+                let mut args = args
+                    .iter()
+                    .map(|argument| self.ty(argument))
+                    .collect::<Option<Vec<_>>>()?;
+                // Checking orders a union's members by source name and a lowered body by carrier name. Neither order
+                // is part of the type, so the members take the order of their checked identities.
+                if ty.is_union() {
+                    args.sort();
+                }
+                SourceType::Apply(Box::new(self.named(base)?), args)
+            }
             IncanType::Function { params, return_type } => {
                 SourceType::Callable(self.parameters(params)?, Box::new(self.ty(return_type)?))
             }

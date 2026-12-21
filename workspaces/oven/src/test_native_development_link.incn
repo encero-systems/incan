@@ -9,6 +9,8 @@ from std.json import JsonValue
 from files import parse_json, read, read_bytes, write
 from observation import file_digest
 from engine_protocol_fixtures import json_text_is
+from dwarf_line_program import LineAnchor
+from macho_debug_object import authored_debug_object
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
@@ -56,6 +58,68 @@ pub def test_development_link_does_not_rehash_an_unchanged_regular_object() -> R
         stop_example_engine(binary, root.joinpath("bakery"))?
     outcome?
     return exercise_query_edits(root, binary)
+
+
+pub def test_a_c_object_keeps_its_own_debug_version() -> Result[None, str]:
+    """
+    A C member of a native archive passes through the debug rewrite unchanged, whatever DWARF version it carries.
+
+    Apple's C compiler writes DWARF 5 by default, so blake3, zstd and lzma objects do not match the compiler's own units.
+    """
+    if OS != "macos":
+        return Ok(None)
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    source = root.joinpath("member.c")
+    write(source, "int member(int value) { return value + 1; }\n")?
+    positions: Dict[str, list[LineAnchor]] = {"source/main.incn": []}
+    for version in ["4", "5"]:
+        object = root.joinpath(f"member-{version}.o")
+        arguments = ["clang", f"-gdwarf-{version}", "-c", source.0, "-o", object.0]
+        built = Command.new("/usr/bin/xcrun").args(arguments).output().map_err((error) => str(error))?
+        if not built.status.success():
+            return Err(f"clang could not compile the DWARF {version} member")
+        if let Some(_) = authored_debug_object(read_bytes(object)?, positions)?:
+            return Err(f"the DWARF {version} member was rewritten")
+    return Ok(None)
+
+
+pub def test_joined_line_units_pass_unless_one_is_authored() -> Result[None, str]:
+    """
+    An object with several line units passes through unchanged, as the members of Rust's runtime library do.
+
+    One of those units naming an authored file is refused, because its rows would otherwise keep their compiler positions.
+    """
+    if OS != "macos":
+        return Ok(None)
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    positions: Dict[str, list[LineAnchor]] = {"source/main.incn": []}
+    runtime = joined_line_units(root, "runtime", ["one.rs", "two.rs"])?
+    if let Some(_) = authored_debug_object(runtime, positions)?:
+        return Err("an object of joined runtime units was rewritten")
+    authored = joined_line_units(root, "authored", ["one.rs", "source/main.incn"])?
+    match authored_debug_object(authored, positions):
+        Ok(_) => return Err("an authored line unit joined with another was accepted")
+        Err(message) => assert "authored line unit of source/main.incn" in message, message
+    return Ok(None)
+
+
+def joined_line_units(root: Path, name: str, files: list[str]) -> Result[bytes, str]:
+    """Assemble one object whose line section holds an empty version 4 unit for each file."""
+    mut rows = [".section __DWARF,__debug_line,regular,debug"]
+    for file in files:
+        header = 24 + len(file)
+        rows.append(f".long {header + 6}\n.short 4\n.long {header}\n.byte 1, 1, 1, -5, 14, 13")
+        rows.append(f".byte 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0\n.asciz \"{file}\"\n.byte 0, 0, 0, 0")
+    source = root.joinpath(f"{name}.s")
+    write(source, "\n".join(rows) + "\n")?
+    object = root.joinpath(f"{name}.o")
+    arguments = ["clang", "-c", source.0, "-o", object.0]
+    built = Command.new("/usr/bin/xcrun").args(arguments).output().map_err((error) => str(error))?
+    if not built.status.success():
+        return Err(f"clang could not assemble {name}")
+    return read_bytes(object)
 
 
 def exercise_development_link(root: Path, binary: str) -> Result[None, str]:

@@ -107,6 +107,7 @@ mod instance_products;
 mod iterator_methods;
 mod json_builtins;
 mod layout_types;
+mod library_exports;
 mod library_methods;
 mod library_model_arguments;
 mod list_iteration;

@@ -53,7 +53,7 @@ use incan_semantics_core::authority::CapabilityGrantDeclaration;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::body_ir::NativeUnionDeclaration;
 use incan_semantics_core::executable_representation::{
-    CompiledSurfaceBodies, EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, PublicationSource, SurfaceFragments,
+    EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, PreparedSurface, PublicationSource, SurfaceFragments,
     SurfaceReader, prepare_surface_fragments,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
@@ -582,9 +582,9 @@ pub fn prepare_executable_surface(
     let mut encoded = surface.encode(
         manifest,
         native_storage,
-        |_| false,
+        |_| None,
         &BTreeMap::new(),
-        CompiledSurfaceBodies::from_modules(bodies),
+        bodies,
         &mut archive,
     )?;
     encoded.checked_bodies = archive;
@@ -599,22 +599,29 @@ pub struct LoafSurfaceFragments {
 }
 
 impl LoafSurfaceFragments {
-    /// Encode checked fragments and write checked bodies to the caller's archive sink. A generic newtype keeps an
-    /// exact native item only when the plan exports it.
-    pub fn encode(
+    /// Encode checked fragments with their emitted items, and stream the checked bodies that `bodies` holds to the
+    /// caller's archive sink.
+    pub fn encode<'native>(
         self,
         manifest: &LibraryManifest,
         native_storage: bool,
-        native_export: impl Fn(&CanonicalSymbolId) -> bool,
+        native_export: impl Fn(&CanonicalSymbolId) -> Option<&'native str>,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
-        bodies: CompiledSurfaceBodies<'_>,
+        bodies: &[BodyIrModule],
         checked_archive: &mut dyn std::io::Write,
     ) -> CliResult<PreparedSurface> {
-        let linked_layout = |fragment: &mut incan_semantics_core::executable_representation::ExecutableDeclaration| {
+        let linked_layout = |fragment: &mut ExecutableDeclaration| {
+            if let ExecutableDeclaration::CompiledCallableFrame {
+                frame, native_symbol, ..
+            } = fragment
+            {
+                *native_symbol = frame.canonical.as_ref().and_then(&native_export).map(str::to_owned);
+                return None;
+            }
             if let Some(model) = fragment.nominal_mut()
                 && model.canonical.kind == SemanticSourceTargetKind::Newtype
                 && !model.type_parameters.is_empty()
-                && native_export(&model.canonical)
+                && native_export(&model.canonical).is_some()
                 && let Some(path) = incan_semantics_core::body_ir::loaf_item_path(&model.canonical)
             {
                 model.native_item = path;
@@ -728,6 +735,8 @@ pub fn prepare_loaf_publication(
     anchors: &NativeAnchors,
     graph: Option<Vec<u8>>,
     install: Option<&LoafInstallRecord>,
+    mut position_records: Vec<incan_frontend::library_manifest::compiler_records::CompilerRecord>,
+    authored_sources: Option<&incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources>,
 ) -> CliResult<PreparedLoafPublication> {
     let name = manifest.name.clone();
     let PreparedSurface {
@@ -762,6 +771,7 @@ pub fn prepare_loaf_publication(
         .prepare_native_records()
         .map_err(|error| CliError::failure(error.to_string()))?;
     let has_rust = !rust_records.is_empty();
+    position_records.extend(rust_records);
 
     // ---- Native closure and manifest ----
     let published = closure
@@ -770,19 +780,22 @@ pub fn prepare_loaf_publication(
     let closure = serde_json::to_vec_pretty(&published)
         .map_err(|error| CliError::failure(format!("cannot encode the native closure of {name}: {error}")))?;
     let install = install
-        .map(|install| manifest.prepare_install_record(install, index_reexports && has_rust))
+        .map(|install| {
+            manifest.prepare_install_record_with_sources(install, index_reexports && has_rust, authored_sources)
+        })
         .transpose()
         .map_err(|error| CliError::failure(format!("cannot encode the install record of {name}: {error}")))?;
     let encoded = manifest
         .publication_header()
         .map_err(|error| CliError::failure(format!("invalid library publication for {name}: {error}")))?;
     let facts = manifest
-        .prepare_loaf_publication_facts(
+        .prepare_loaf_publication_facts_with_sources(
             &encoded,
             install,
             Some(&surface),
             Some(&declaration_facts),
-            rust_records,
+            position_records,
+            authored_sources,
         )
         .map_err(|error| CliError::failure(format!("cannot encode the facts of {name}: {error}")))?;
     let host_catalog = (manifest.name == incan_lang::lang::stdlib::HOST_AUTHORITY_PACKAGE)
@@ -819,6 +832,8 @@ pub fn write_loaf(
         closure,
         anchors,
         graph.map(<[u8]>::to_vec),
+        None,
+        Vec::new(),
         None,
     )?
     .write(dir)

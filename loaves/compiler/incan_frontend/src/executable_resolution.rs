@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, StaticInitializer};
 use incan_semantics_core::executable_representation::{
     AdmittedLayoutFrame, CoverageReason, DeclarationCoverage, ExecutableDeclaration, ExecutableDiagnosticFacts,
-    ExecutableRepresentationError, LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES, PublishedDeclaration,
-    SurfaceIndex, read_surface_index,
+    ExecutableRepresentationError, LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES, PublishedBodyRange,
+    PublishedDeclaration, SurfaceIndex, read_surface_index,
 };
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin, canonical_module_identity};
 
@@ -35,7 +35,8 @@ mod published_callable;
 
 pub use published_callable::{PublishedCallableLease, PublishedCallableRanges};
 
-use incan_semantics_core::executable_representation::PublishedBodyRange;
+mod native_symbols;
+pub use native_symbols::resolve_loaf_native_symbols;
 
 /// Bound temporary storage while verifying the selected executable artifact's content digest.
 const CONTENT_DIGEST_BUFFER_BYTES: usize = 64 * 1024;
@@ -695,9 +696,16 @@ fn retain_declaration(module: &mut BodyIrModule, declaration: ExecutableDeclarat
         ExecutableDeclaration::Body(body) => {
             module.bodies.push(*body);
         }
-        ExecutableDeclaration::CompiledCallableFrame { mut frame, callables } => {
+        ExecutableDeclaration::CompiledCallableFrame {
+            mut frame,
+            callables,
+            native_symbol,
+        } => {
             crate::body_ir::retain_published_frame(&mut frame);
-            if let Some(callable) = incan_semantics_core::body_ir::LoafCallable::from_owned_frame(frame) {
+            if let Some(symbol) = native_symbol
+                && let Some(callable) =
+                    incan_semantics_core::body_ir::LoafCallable::from_published_frame(frame, &symbol)
+            {
                 module.loaf_callables.push(callable);
             }
             retain_native_callables(module, callables);
@@ -1047,7 +1055,7 @@ impl OpenSurface {
         }
         tracing::trace!(
             target: "incan::invocation", phase = "body_fragment_read", path = %self.path.display(),
-            loaf = %package.surface.name, identity = %incan_semantics_core::encode_incan_symbol_identity(identity),
+            loaf = %package.surface.name, identity = %incan_semantics_core::encode_checked_declaration_identity(identity),
             offset, absolute_offset = absolute, bytes = length, range_authenticated = package.range_head.is_some(),
             fragment_digest = sealed_digest.unwrap_or(""),
         );

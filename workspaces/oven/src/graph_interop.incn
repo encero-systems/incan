@@ -7,6 +7,7 @@ from bakery_records import Fact
 from bakery_views import read_view
 from files import json_text, read_json
 from json_fields import required_text
+from loaf.runtime_source_positions import library_position_sources, positioned_file, runtime_positions
 from observation import file_metadata
 from publication import publish
 from rust_activation import DependencyDomain
@@ -15,7 +16,7 @@ from target_selection import selected_target, toolchain_host
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_freshness import fingerprint, unit_key
-from unit_publication import record_path
+from unit_publication import record_path, verified_payload
 
 const PROGRAM_ORIGIN: str = "interop-program.json"
 const PROGRAM_ORIGIN_SCHEMA: str = "incan.oven.interop-program/1"
@@ -73,29 +74,51 @@ pub def program_product(unit: UnitDescription, toolchain: Toolchain, output: Pat
         return Ok(None)
     store = bakery()?
     if let Some(fact) = find(store, key.digest)?:
-        return selected_program_product(store, fact, unit.profile, output.name())
+        return selected_program_product(store, fact, unit, toolchain, output)
     return Ok(None)
 
 
-pub def selected_program_product(store: Path, fact: Fact, profile: str, output: str) -> Result[Option[JsonValue], str]:
-    """Read the entry and output together from a single verified Bakery receipt."""
+pub def selected_program_product(
+    store: Path, fact: Fact, unit: UnitDescription, toolchain: Toolchain, output: Path,
+) -> Result[Option[JsonValue], str]:
+    """Read the entry from its verified Bakery receipt, and the output from the executable a build placed for it."""
     if let Some(origin) = fact_file(store, fact, PROGRAM_ORIGIN):
-        if let Some(member) = fact_member(fact, output):
+        if let Some(member) = fact_member(fact, output.name()):
             input = read_json(origin)?
             if required_text(input, "schema")? != PROGRAM_ORIGIN_SCHEMA or not member.program:
                 return Err("invalid Oven interop program receipt")
+            payload = match placed_payload(output, fact.identity, member.digest, unit, toolchain)?:
+                Some(digest) => digest
+                None => return Ok(None)
             mut proof = publication(
                 required_text(input, "plan")?,
                 fact.identity,
                 member.path,
-                member.digest,
-                profile,
+                payload,
+                unit.profile,
                 required_text(input, "target")?,
             )?
             proof["features"] = input.get("features").unwrap_or(JsonValue.array([]))
             source = JsonValue.string(required_text(input, "source")?)
             product = JsonValue.object({"source": source, "publication": JsonValue.object(proof)})
             return Ok(Some(product))
+    return Ok(None)
+
+
+def placed_payload(
+    output: Path, identity: str, code: str, unit: UnitDescription, toolchain: Toolchain,
+) -> Result[Option[str], str]:
+    """
+    Digest the executable a build placed for `output`, when its receipt still names the file's bytes.
+
+    A placed image carries the positions of its Loaves' sources, so its bytes differ from the baked code and it has a
+    receipt of its own.
+    """
+    rows = runtime_positions(library_position_sources(unit, toolchain))?
+    if rows == "":
+        return Ok(Some(code))
+    if let Ok(placed) = verified_payload(positioned_file(output, identity, code, rows)?):
+        return Ok(Some(placed.payload))
     return Ok(None)
 
 

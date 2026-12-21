@@ -994,6 +994,7 @@ mod tests {
             sources: Vec::new(),
             files: Vec::new(),
             captured_source_paths: Default::default(),
+            authored_declaration_sources: Default::default(),
             reached_loaves: Default::default(),
             manifest: None,
             graph: None,
