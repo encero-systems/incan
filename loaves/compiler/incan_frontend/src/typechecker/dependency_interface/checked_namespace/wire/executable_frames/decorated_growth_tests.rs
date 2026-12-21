@@ -170,14 +170,15 @@ fn verify_indexed_rows(module: &BodyIrModule, records: &Records) -> Result<(), S
         assert_eq!(rows.body(position, body, |digest| records.scope(digest))?, *body);
     }
     let scope_positions = static_initializer_scope_range(module, records.scopes.slots.len())?;
-    let computed = module
-        .static_declarations
-        .iter()
-        .enumerate()
-        .filter_map(|(position, declaration)| match &declaration.initial {
-            StaticInitializer::Computed(body) => Some((position, body.as_ref())),
-            _ => None,
-        });
+    let computed =
+        module
+            .static_declarations
+            .iter()
+            .enumerate()
+            .filter_map(|(position, declaration)| match &declaration.initial {
+                StaticInitializer::Computed(body) => Some((position, body.as_ref())),
+                _ => None,
+            });
     for ((position, body), scope) in computed.zip(scope_positions) {
         let restored = rows.static_initializer(position, body, scope, |digest| records.scope(digest))?;
         assert_eq!(restored, *body);

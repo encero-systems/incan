@@ -58,7 +58,8 @@ impl DecoratedBindingRow {
     pub(in super::super) fn rebuild(&self, original: &Body) -> Result<RebuiltBinding, String> {
         let projected = self.application.block.stmts.is_empty();
         let initializer = self.application.clone().initializer(original);
-        let storage = replacement_storage(original, initializer).ok_or("decorated original has no canonical identity")?;
+        let storage =
+            replacement_storage(original, initializer).ok_or("decorated original has no canonical identity")?;
         let mut wrapper = decorated_wrapper(original, &storage).ok_or("decorated replacement is not callable")?;
         if projected {
             wrapper.take_statement_block();
@@ -89,10 +90,18 @@ impl DecoratedLayout {
             return Ok(layout);
         }
         let frames = by_identity(module.bodies.iter().map(|body| body.canonical.as_ref()));
-        let statics = by_identity(module.static_declarations.iter().map(|declaration| Some(&declaration.canonical)));
+        let statics = by_identity(
+            module
+                .static_declarations
+                .iter()
+                .map(|declaration| Some(&declaration.canonical)),
+        );
         for binding in &module.decorated_bindings {
             let original = &binding.original_body;
-            let identity = original.canonical.as_ref().ok_or("decorated original has no canonical identity")?;
+            let identity = original
+                .canonical
+                .as_ref()
+                .ok_or("decorated original has no canonical identity")?;
             let (storage, initializer) = match (&binding.initialization, &binding.initializer) {
                 (DecoratedInitialization::PerInstantiation, Some(initializer)) => (None, initializer.as_ref()),
                 (DecoratedInitialization::ModuleStorage, None) => {
