@@ -30,6 +30,7 @@ from exit_status import status_code
 from mixed_macro_compiler import capture_mixed_compiler, mixed_macro_process
 from mixed_rust_inputs import mixed_rust_arguments, verify_mixed_rust
 from native_macro_handoff import capture_native_macro_handoff, submitted_handoff
+from rust_caller_demand import CallerActivation, retain_caller_items
 from pub::incan_platform.children import ChildTerminal
 from publication import publish_binary
 from preparation_evidence import CompilerRejection
@@ -91,6 +92,7 @@ pub def compile_or_replay_status(
     reason: str,
     checked_warnings: Option[Path] = None,
     selected_rust: str = "",
+    caller_activation: Option[CallerActivation] = None,
 ) -> Result[CompilationStatus, str]:
     """
     Preserve compiler outcomes and retain only certified, normally exited refusals of unchanged inputs.
@@ -128,8 +130,8 @@ pub def compile_or_replay_status(
     # 3. Publish a certified refusal only if the complete input identity is still unchanged.
     is_refusal = (cacheable or requested) and refusal.exited and refusal.code == 1
     verified = is_refusal and certified(certificate, REFUSAL_RECEIPT)
-    if cacheable and verified and still_keyed(unit, toolchain, key):
-        _ = retain_outcome(store, refused, "refusal", outcome_name(unit, ""), refusal, unit)
+    if cacheable and verified:
+        _ = retain_unit_refusal(store, unit, toolchain, key, refused, selected_rust, refusal, caller_activation)?
     withdraw(certificate)
     if let Some(destination) = checked_warnings:
         if refusal.exited and refusal.code == 0 and companion.is_file():
@@ -149,6 +151,28 @@ def compilation_status(
             code=code, rejection=Some(CompilerRejection(diagnostic=decoded(outcome.error), certified=certified)),
         ))
     return Ok(CompilationStatus(code=code))
+
+
+def retain_unit_refusal(
+    store: Path, unit: UnitDescription, toolchain: Toolchain, key: Key,
+    identity: str, selected_rust: str, refusal: Completion, caller_activation: Option[CallerActivation],
+) -> Result[None, str]:
+    """Keep a certified refusal under the native mode reached by that checking attempt."""
+    if let Some(activation) = caller_activation:
+        if activation.receipt.is_file():
+            selected, inventory = activation.selected(key)?
+            mut completed = unit.clone()
+            completed.open_native_callables = selected.digest != key.digest
+            if still_keyed(completed, toolchain, selected):
+                retain_caller_items(unit, key, inventory)
+                _ = retain_outcome(
+                    store, refusal_identity(selected, selected_rust)?, "refusal",
+                    outcome_name(completed, ""), refusal, completed,
+                )
+            return Ok(None)
+    if still_keyed(unit, toolchain, key):
+        _ = retain_outcome(store, identity, "refusal", outcome_name(unit, ""), refusal, unit)
+    return Ok(None)
 
 
 pub def warning_identity(key: Key) -> Result[str, str]:

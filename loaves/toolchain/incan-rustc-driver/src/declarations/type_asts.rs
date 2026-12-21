@@ -132,6 +132,9 @@ pub(super) fn scalar_reference_ast(elements: &[PlanType], mutable: bool, span: S
 
 /// Construct an admitted native AST value type without generating or parsing Rust source.
 pub(crate) fn ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
+    if let Some(carrier) = open_carrier_ast(kind, span) {
+        return carrier;
+    }
     if let Some(ty) = static_reference_ty(kind, span) {
         return ty;
     }
@@ -199,6 +202,34 @@ pub(crate) fn ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
     })
 }
 
+/// Rust must see a scoped Option or Result's actual type arguments where their binders are declared.
+fn open_carrier_ast(kind: &PlanType, span: Span) -> Option<Box<ast::Ty>> {
+    let (slot, name) = match kind {
+        PlanType::Enum(slot, name) | PlanType::EnumRef(slot, name) | PlanType::EnumMutRef(slot, name)
+            if name.starts_with(incan_mir_plan_native::OPEN_CARRIER_PREFIX) =>
+        {
+            (*slot, name)
+        }
+        _ => return None,
+    };
+    let plan = crate::adapter::active_plan().ok()?;
+    let layout = plan.enums.get(usize::try_from(slot).ok()?)?;
+    if layout.name != *name || layout.carrier == Carrier::Declared {
+        return None;
+    }
+    let carrier = carried_output_ty(layout, span);
+    if matches!(kind, PlanType::Enum(..)) {
+        return Some(carrier);
+    }
+    let carrier = reference_ast(carrier, matches!(kind, PlanType::EnumMutRef(..)));
+    Some(Box::new(ast::Ty {
+        id: ast::DUMMY_NODE_ID,
+        kind: carrier,
+        span,
+        tokens: None,
+    }))
+}
+
 /// Construct the value type after static, pointer, and specialized carrier signatures have been admitted.
 pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind {
     match kind {
@@ -208,6 +239,11 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
             let name = arguments.first().map(crate::futures::alias_name).unwrap_or_default();
             ast::TyKind::Path(None, ast::Path::from_ident(ident(&name, span)))
         }
+        PlanType::Parameter(_, name) => ast::TyKind::Path(None, ast::Path::from_ident(ident(name, span))),
+        PlanType::Applied(path, args) => ast::TyKind::Path(
+            None,
+            crate::generic_layouts::applied_path(path, args.iter().map(|arg| ty(arg, span)), span),
+        ),
         PlanType::String => ast::TyKind::Path(None, standard_path(&["string", "String"], span)),
         PlanType::NativeStr => ast::TyKind::Path(None, ast::Path::from_ident(ident("str", span))),
         PlanType::StrRef => reference_ast(ty(&PlanType::NativeStr, span), false),
@@ -626,6 +662,9 @@ pub(super) fn native_object_ast(path: &str, send: bool, sync: bool, span: Span) 
 /// The reusable alias lets rustc lower bound-input lifetimes. Consuming environments never acquire its clone ABI.
 pub(crate) fn callable_object_ast(signature: &[PlanType], span: Span, consumes_environment: bool) -> Box<ast::Ty> {
     if !consumes_environment {
+        if signature.iter().any(PlanType::uses_open_parameter) {
+            return crate::cloneable_closures::object_ty(signature, false, span);
+        }
         let mut path = ast::Path::from_ident(ident("crate", span));
         path.segments.push(ast::PathSegment::from_ident(ident(
             &crate::cloneable_closures::alias_name(signature),

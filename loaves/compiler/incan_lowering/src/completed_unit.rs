@@ -23,6 +23,7 @@ struct LibrarySource {
     template_constructors: Arc<ConstructorIndex>,
     source_context: Arc<BodyIrModule>,
     template_references: Vec<String>,
+    open_native_callables: bool,
     body_positions: Vec<usize>,
     retained_program: ProgramContext,
 }
@@ -69,6 +70,7 @@ fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<Un
         template_constructors,
         source_context,
         template_references,
+        open_native_callables: false,
         body_positions: emitted_frames.body_positions,
         retained_program,
     });
@@ -93,6 +95,40 @@ fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<Un
 }
 
 impl ReadyUnit {
+    /// Retain the defining Loaf's open native layouts even when the selected nominal has no methods.
+    pub fn enable_open_native_layouts(&mut self) {
+        if let Some(publication) = &mut self.publication {
+            publication.open_native_callables = true;
+        }
+    }
+
+    /// Append the defining Loaf's checked open frames before folding its native layout tables.
+    pub fn publish_open_callables(
+        &mut self,
+        declarations: &BTreeMap<CanonicalSymbolId, crate::OpenDeclaration>,
+        source_traits: &BTreeMap<CanonicalSymbolId, crate::OpenSourceTrait>,
+        modules: &[BodyIrModule],
+        sources: &[String],
+        files: &[String],
+    ) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
+        let Some(publication) = &self.publication else {
+            return Ok(BTreeMap::new());
+        };
+        crate::open_callables::publish(
+            declarations,
+            source_traits,
+            &publication.template_constructors,
+            modules,
+            &publication.source_context,
+            &self.context,
+            &publication.retained_program,
+            sources,
+            files,
+            &mut self.intrinsics,
+            &mut self.inventories,
+        )
+    }
+
     /// Complete layouts and publish native exports from the owned frame results and layout facts.
     pub fn finish(
         self,
@@ -167,6 +203,7 @@ impl ReadyUnit {
                 template_constructors,
                 source_context,
                 template_references,
+                open_native_callables,
                 body_positions,
                 retained_program,
             }) => {
@@ -177,6 +214,7 @@ impl ReadyUnit {
                     source_context,
                     context,
                     template_references,
+                    open_native_callables,
                     retained_nominals,
                     retained_program,
                     body_positions,
@@ -259,6 +297,7 @@ struct LibraryPublication<'a> {
     source_context: Arc<BodyIrModule>,
     context: Arc<BodyIrModule>,
     template_references: Vec<String>,
+    open_native_callables: bool,
     retained_nominals: Vec<NominalInstance>,
     retained_program: ProgramContext,
     body_positions: Vec<usize>,
@@ -287,6 +326,7 @@ impl LibraryPublication<'_> {
             &self.source_context,
             &self.template_references,
             &self.retained_nominals,
+            self.open_native_callables,
             self.entry_file,
         )?;
         drop((self.template_references, self.retained_nominals));
@@ -306,6 +346,7 @@ impl LibraryPublication<'_> {
             &templates,
             &enum_templates,
         );
+        exports.append(&mut inventories.open_exports);
         drop((self.body_positions, self.source_context));
         publish_static_accessors(
             &self.retained_program,

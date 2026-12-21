@@ -315,6 +315,14 @@ impl<'a> UnitIntake<'a> {
 impl CheckedUnit<'_> {
     /// Lower the checked program and select its publication inputs while source diagnostics are still available.
     fn lower(&mut self) -> Result<LoweredUnit, Box<dyn std::error::Error>> {
+        if let Some(activation) = self.dependencies.caller_activation.take() {
+            let manifest = self
+                .program
+                .manifest
+                .as_ref()
+                .ok_or("caller activation requires checked declarations")?;
+            self.dependencies.open_native_callables = activation.select(manifest, self.mixed_name.is_some())?;
+        }
         let program = &mut self.program;
         let mut recorded_layouts = match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
             (Some(pages), Some(output)) => tracing::trace_span!(
@@ -344,6 +352,10 @@ impl CheckedUnit<'_> {
         let mut published_unions = Vec::new();
         let mut runtime_records = RuntimePlanRecords::read(self.dependencies.plan_products());
         let mut plan_admissions = PlanAdmissions::with_selection(self.selection.take());
+        let mut open_callables = crate::rust_caller_open::OpenCallables::select(
+            program.manifest.as_ref(),
+            self.dependencies.open_native_callables,
+        );
         let plan = lower_compilation_plan(
             program,
             self.kind,
@@ -363,7 +375,17 @@ impl CheckedUnit<'_> {
             &mut plan_admissions,
             &self.dependencies.graph_body_records,
             &self.dependencies.externs,
+            &mut open_callables,
         )?;
+        open_callables.finish(program.manifest.as_mut());
+        if self.dependencies.open_native_callables
+            && let Some(manifest) = &program.manifest
+        {
+            tracing::debug!(target: "incan::invocation",
+                library = %manifest.name, release = !self.overflow_checks,
+                functions = plan.functions.iter().filter(|frame| !frame.open_parameters.is_empty()).count(),
+                traits = plan.open_traits.len(), "open native publication");
+        }
         let surface = if let (Some(surface), Some(manifest)) = (fragments, program.manifest.as_ref()) {
             // The Plan has consumed the provider modules. The archive reads only authored implementations.
             let authored = std::mem::take(&mut program.modules).split_off(program.own);

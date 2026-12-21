@@ -1,0 +1,37 @@
+from std.async import sleep
+
+
+pub def evaluate(requested: int, amount: int = 1) -> int:
+    """Return the permitted quantity."""
+    return requested + amount
+
+
+@derive(Eq, Hash)
+pub model Grant:
+    """Use the declared comparison and hashing traits as a Rust key."""
+
+    pub score: int
+
+
+@derive(Hash)
+pub enum Status:
+    Accepted
+    Refused
+
+
+pub def default_quantity() -> int:
+    """Use the declaring Incan function's default amount."""
+    return evaluate(19)
+
+
+pub def blocking() -> int:
+    """Keep a public Incan spelling that matches the generated module."""
+    return 7
+
+
+pub async def evaluate_remote(requested: int) -> Result[int, str]:
+    """Wait for the remote decision and report its domain outcome."""
+    await sleep(0.001)
+    if requested == 19:
+        return Err("denied")
+    return Ok(requested)

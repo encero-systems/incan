@@ -167,6 +167,7 @@ nav:
           - Working with UUIDs: language/how-to/working_with_uuids.md
           - Performance: language/how-to/performance.md
           - Rust interop: language/how-to/rust_interop.md
+          - Call Incan from Rust: language/how-to/rust_caller.md
           - Checked C bindings (experimental): language/how-to/checked_c_bindings.md
           - Rust types (coming from Python): language/how-to/rust_types_for_python_devs.md
       - Reference:

@@ -310,6 +310,7 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
                 | PlanType::ModelMutRef(..)
                 | PlanType::ModelRef(..)
                 | PlanType::EnumMutRef(..)
+                | PlanType::Parameter(..)
                 | PlanType::Closure(_) => {}
                 _ => {
                     return Err(
@@ -325,7 +326,7 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
         && !is_owned_collection(result)
         && !is_generator_type(result)
         && !owned_nominal_value(result)
-        && !matches!(result, PlanType::Closure(_))
+        && !matches!(result, PlanType::Closure(_) | PlanType::Parameter(..))
     {
         return Err(
             "unsupported Body IR closure result outside scalars, owned text, collections and retained nominal values"

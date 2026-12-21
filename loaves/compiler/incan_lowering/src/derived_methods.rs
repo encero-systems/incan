@@ -72,6 +72,9 @@ fn clone_place(
         PlanType::ModelRef(owner, name) => Some(PlanType::Model(*owner, name.clone())),
         PlanType::EnumRef(owner, name) => Some(PlanType::Enum(*owner, name.clone())),
         PlanType::ValidationErrorRef => Some(PlanType::ValidationError),
+        PlanType::ScalarRef(elements) if matches!(elements.as_slice(), [PlanType::Parameter(..)]) => {
+            elements.first().cloned()
+        }
         _ => None,
     };
     if let Some(referent) = referent {

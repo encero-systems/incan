@@ -595,6 +595,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             );
         }
+        if name == "__name__" && matches!(self.resolve_ty(base.span), IncanType::TypeVar(_)) {
+            return self.unsupported_operand(
+                "reflection `__name__` requires a declared trait method supplying the source declaration name"
+                    .to_owned(),
+                scope,
+                span,
+                out,
+            );
+        }
         if self.is_module_namespace_span(base.span)
             && self
                 .type_info

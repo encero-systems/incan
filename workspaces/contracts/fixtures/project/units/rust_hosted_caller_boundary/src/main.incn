@@ -1,0 +1,9 @@
+# behavior: A Rust host receives native domain values, typed runtime and capability errors, and a host-polled async result (RFC 097)
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   oven test app --profile release -k checked_boundary --fail-on-empty
+# expect-stdout-contains:
+#   bin-caller_boundary-tests::checked_boundary PASSED
+# expect-stderr:

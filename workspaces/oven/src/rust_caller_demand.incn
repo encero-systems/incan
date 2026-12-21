@@ -1,0 +1,90 @@
+"""Resolve the Rust caller paths against the exact provider's checked declarations."""
+
+from rust::incan_loaf_names import artifact_stem
+from std.fs import Path
+from std.json import JsonValue
+from bakery import bind_library_fact, find, unit_identity
+from files import json_text, parse_json, read_json
+from json_fields import array_value, required_flag, string_value
+from retained_reading_records import ReadingKind
+from retained_readings import recall, retain_content
+from rust_caller_graph import caller_driver
+from toolchain import Toolchain
+from unit import UnitDescription
+from unit_freshness import Key, open_caller_key
+
+const DEMAND: str = "caller-open-demand/1"
+
+
+pub def caller_open_mode(
+    store: Path, library: UnitDescription, toolchain: Toolchain, key: Key, names: list[str],
+) -> Result[Option[bool], str]:
+    """
+    1. Reuse classification for the entire checked surface at the selected source and dependency identity.
+    2. On a miss, borrow declarations from a publication of this exact generation if one exists.
+    3. Intersect the checked inventory with the graph's syntactic path union.
+    """
+    source = Path(library.source)
+    if let Some(result) = recall(source, DEMAND, key.digest, ReadingKind.ProjectLock):
+        return Ok(Some(selected_items(result, names)?))
+    if let Some(items) = published_items(store, library, toolchain, key)?:
+        opened = selected_items(items, names)?
+        retain_content(source, DEMAND, key.digest, items)
+        return Ok(Some(opened))
+    return Ok(None)
+
+
+def published_items(
+    store: Path, library: UnitDescription, toolchain: Toolchain, key: Key,
+) -> Result[Option[JsonValue], str]:
+    """Borrow the same checked declarations from either existing native variant."""
+    closed = find(store, unit_identity(key))?
+    fact = match closed:
+        Some(found) => Some(found)
+        None => find(store, unit_identity(open_caller_key(key)?))?
+    if let Some(found) = fact:
+        directory = bind_library_fact(store, found)?
+        manifest = directory.joinpath(f"{artifact_stem(library.package)}.incnlib")
+        return Ok(Some(parse_json(caller_driver(toolchain, ["--rust-caller-open-demand", manifest.0])?)?))
+    return Ok(None)
+
+
+pub model CallerActivation:
+    """Keep the unresolved native key and the request-local receipt together until the driver selects a variant."""
+
+    pub names: list[str]
+    pub opened: Key
+    pub receipt: Path
+
+    pub def argument(self) -> Result[str, str]:
+        """Send checked selection inputs to the same driver invocation that will produce the library."""
+        return json_text(JsonValue.object({
+            "names": JsonValue.array([JsonValue.string(name) for name in self.names]),
+            "receipt": JsonValue.string(self.receipt.0),
+        }))
+
+    pub def selected(self, key: Key) -> Result[tuple[Key, JsonValue], str]:
+        """Authenticate the completed checker's native selection and borrow its inventory for publication."""
+        resolution = read_json(self.receipt)?
+        inventory = match resolution.get("inventory"):
+            Some(found) => found
+            None => return Err("compiler caller activation has no checked inventory")
+        opened = required_flag(resolution, "open")?
+        if opened != selected_items(inventory, self.names)?:
+            return Err("compiler caller activation selected a different native mode")
+        if opened:
+            return Ok((self.opened, inventory))
+        return Ok((key, inventory))
+
+
+pub def retain_caller_items(library: UnitDescription, key: Key, inventory: JsonValue) -> None:
+    """Reuse the checked inventory across both native identities for the admitted source generation."""
+    retain_content(Path(library.source), DEMAND, key.digest, inventory)
+
+
+def selected_items(items: JsonValue, names: list[str]) -> Result[bool, str]:
+    """Enable publication whenever a source-selected path can reach an open declaration."""
+    for item in array_value(items)?:
+        if string_value(item)? in names:
+            return Ok(true)
+    return Ok(false)

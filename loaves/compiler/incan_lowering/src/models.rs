@@ -40,6 +40,20 @@ pub fn model_type(
         return result;
     }
     match ty {
+        IncanType::TypeVar(name) if !constructors.binders.is_empty() => {
+            if let Some(argument) = constructors.layout_arguments.get(name) {
+                return Ok(argument.clone());
+            }
+            let slot = constructors
+                .binders
+                .iter()
+                .position(|binder| binder == name)
+                .ok_or_else(|| format!("unbound native type parameter {name}"))?;
+            Ok(PlanType::Parameter(
+                u32::try_from(slot).map_err(|error| error.to_string())?,
+                name.clone(),
+            ))
+        }
         IncanType::Never => Ok(PlanType::Never),
         IncanType::RustInteropPath(path) => Err(format!("unsupported Body IR type RustInteropPath {path}")),
         IncanType::Named(name) => named_model_type(declarations, name),
@@ -260,6 +274,15 @@ pub fn model_prefix(
         })
     };
     let slot_type = &locals[table_position(index + offset)].ty;
+    if let Some((prefix, primitive)) = primitive_receiver_payload(tables.constructors, slot_type, value)
+        && count == prefix
+    {
+        return place(if slot_type == primitive {
+            Projection::Whole
+        } else {
+            Projection::Deref(primitive.clone())
+        });
+    }
     // RFC 164: a projection of what a reference-valued local borrows (`(*x).field`) is a projection of the local,
     // which reaches its referent's fields itself.
     if count > 1 && matches!(value.projection.first(), Some(PlaceElem::Deref)) {
@@ -325,6 +348,26 @@ pub fn model_prefix(
         return place(Projection::Field(field.slot, field.ty));
     }
     place(Projection::Fields(fields))
+}
+
+/// Match the authenticated adapter's receiver field, which is stored directly in the native primitive borrow.
+pub(crate) fn primitive_receiver_payload<'a>(
+    constructors: &'a ConstructorIndex,
+    root: &PlanType,
+    source: &SourcePlace,
+) -> Option<(usize, &'a PlanType)> {
+    let (payload, primitive) = constructors.open_primitive_receiver.as_ref()?;
+    let projections = source.projection.as_slice();
+    let position = usize::from(matches!(projections.first(), Some(PlaceElem::Deref)));
+    let PlaceElem::Field {
+        canonical: Some(field), ..
+    } = projections.get(position)?
+    else {
+        return None;
+    };
+    let same_storage = root == primitive
+        || crate::explicit_arguments::reference_contract(root).is_ok_and(|(referent, _)| &referent == primitive);
+    (field == payload && same_storage).then_some((position + 1, primitive))
 }
 
 /// Resolve ordered checked carrier payloads and canonical fields; indices and slices keep their separate lowering.
@@ -456,6 +499,12 @@ fn field_projection(
             )?;
             Ok(FieldProjection::new(plan_index(slot), ty))
         }
+        PlanType::Applied(path, arguments) => {
+            let declaration = open_layout_declaration(tables.constructors, path)?;
+            let slot = field_slot(projection, declaration)?;
+            let ty = open_field_type(tables, declaration, arguments, slot)?;
+            Ok(FieldProjection::new(plan_index(slot), ty))
+        }
         PlanType::Tuple(elements) => {
             let slot = tuple_slot(projection, plan_index(elements.len()))?;
             Ok(FieldProjection::new(
@@ -468,6 +517,56 @@ fn field_projection(
             "unsupported Body IR model index or slice projection at root {root:?}; projection {projection:?}"
         )),
     }
+}
+
+/// Open fields are authenticated by the template declaration that supplied the exact native item.
+pub(crate) fn open_layout_declaration<'a>(
+    constructors: &'a ConstructorIndex,
+    path: &str,
+) -> Result<&'a NominalDeclaration, String> {
+    let templates = constructors
+        .open_templates
+        .as_ref()
+        .ok_or("no open nominal layout inventory")?;
+    let position = constructors
+        .open_layout_positions
+        .get(path)
+        .ok_or("no checked declaration of the applied nominal")?
+        .ok_or("applied native nominal has more than one checked declaration")?;
+    templates
+        .nominal_declarations
+        .get(position)
+        .ok_or_else(|| "open nominal layout index is invalid".into())
+}
+
+/// Substitute the applied nominal's arguments in declaration order, then use its ordinary field layout.
+pub(crate) fn open_field_type(
+    tables: PlaceTables<'_>,
+    declaration: &NominalDeclaration,
+    arguments: &[PlanType],
+    slot: usize,
+) -> Result<PlanType, String> {
+    if declaration.type_parameters.len() != arguments.len() {
+        return Err("invalid checked open layout arity".into());
+    }
+    let mut constructors = tables.constructors.clone();
+    constructors.layout_arguments = std::sync::Arc::new(
+        declaration
+            .type_parameters
+            .iter()
+            .cloned()
+            .zip(arguments.iter().cloned())
+            .collect(),
+    );
+    stored_field_type(
+        &constructors,
+        tables.declarations,
+        tables.enums,
+        tables.unions,
+        declaration,
+        slot,
+        tables.intrinsics,
+    )
 }
 
 /// Retain each reference layer traversed before a canonical field, including references stored in tuple slots. A

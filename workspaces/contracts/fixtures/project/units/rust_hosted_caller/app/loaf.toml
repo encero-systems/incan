@@ -1,0 +1,11 @@
+[project]
+name = "caller_case"
+version = "1.0.0"
+
+[[rust.bin]]
+name = "caller_case"
+path = "src/main.rs"
+
+[dependencies]
+caller_case_policy = { path = "../policy" }
+tokio = { loaf = "crates-io/tokio", version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

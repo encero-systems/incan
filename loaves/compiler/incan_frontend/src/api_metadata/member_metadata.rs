@@ -67,6 +67,7 @@ pub(super) fn methods(
             docstring,
             decorators: decorators_metadata(&method.node.decorators, checker, Some(&callable)),
             type_params: callable.type_params,
+            owner_type_param_bounds: type_params(&checked.owner_type_param_bounds),
             receiver: callable.receiver,
             params: callable.params,
             return_type: callable.return_type,
@@ -142,6 +143,7 @@ fn method_without_source_body(
         docstring_sections: None,
         decorators: Vec::new(),
         type_params: type_params(&checked.type_params),
+        owner_type_param_bounds: type_params(&checked.owner_type_param_bounds),
         receiver: checked.receiver.map(|receiver| match receiver {
             crate::ast::Receiver::Immutable => ReceiverExport::Immutable,
             crate::ast::Receiver::Mutable => ReceiverExport::Mutable,

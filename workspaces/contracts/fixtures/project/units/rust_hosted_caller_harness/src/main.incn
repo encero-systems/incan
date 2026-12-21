@@ -1,0 +1,9 @@
+# behavior: A Rust integration harness infers the caller edge for a checked Incan import alias and preserves its declaration identity (RFC 097)
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   oven test app --profile release -k inferred_caller_integration_harness --fail-on-empty
+# expect-stdout-contains:
+#   integration-use_policy-tests::inferred_caller_integration_harness PASSED
+# expect-stderr:

@@ -1,0 +1,11 @@
+# behavior: Oven identifies a Rust-only workspace member as ineligible for an Incan caller facet (RFC 097)
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   oven build app --profile release
+# expect-exit: 1
+# expect-stderr-contains:
+#   caller_case_policy::caller::incan is ineligible
+#   has no checked Incan library facet
+

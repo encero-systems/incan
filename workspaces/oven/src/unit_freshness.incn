@@ -207,6 +207,18 @@ pub def unit_key(unit: UnitDescription, toolchain: Toolchain, compiler: str = ""
     return Ok(key)
 
 
+pub def open_caller_key(base: Key) -> Result[Key, str]:
+    """Derive the on variant from the complete native key without observing its source or dependencies again."""
+    mode = "incan.open-native-callables/1"
+    mut key = base.clone()
+    key.digest = "sha256:" + fingerprint([key.digest, mode])?
+    key.descriptor = fingerprint([key.descriptor, mode])?
+    if key.replay != "":
+        key.replay = "sha256:" + fingerprint([key.replay, mode])?
+    key.parts.append("open-native-callables")
+    return Ok(key)
+
+
 pub def descriptor_digest(unit: UnitDescription) -> Result[str, str]:
     """Witness the exact published invocation, including facts that do not alter its portable compilation key."""
     return fingerprint([json_text(unit.to_json())?])
@@ -222,7 +234,10 @@ pub def unit_key_and_reach(
             descriptor=descriptor_digest(unit)?,
         ), None))
     match identified_unit(unit, toolchain, compiler):
-        Ok(resolved) => return Ok(resolved)
+        Ok((key, graph)) =>
+            if unit.open_native_callables:
+                return Ok((open_caller_key(key)?, graph))
+            return Ok((key, graph))
         Err(reason) =>
             if "unit identity refused:" in reason:
                 return Ok(

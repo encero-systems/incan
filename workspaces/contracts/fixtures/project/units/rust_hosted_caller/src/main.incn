@@ -1,0 +1,9 @@
+# behavior: Rust executes blocking Incan calls, passes full argument lists, and uses Incan derives (RFC 097)
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   oven test app --profile release -k synchronous_binary_calls_incan --fail-on-empty --nocapture
+# expect-stdout-contains:
+#   bin-caller_case-tests::synchronous_binary_calls_incan PASSED
+# expect-stderr:

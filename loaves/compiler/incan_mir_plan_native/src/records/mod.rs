@@ -11,6 +11,8 @@ pub mod lowering_events;
 mod module_bytes;
 mod module_codec;
 mod module_schema;
+mod open_headers;
+mod open_traits;
 pub mod plan_function;
 pub mod plan_module;
 pub(super) mod plan_module_reuse;
@@ -27,6 +29,7 @@ mod wire_layout_type_records;
 mod wire_nominal_identities;
 pub(crate) mod wire_schema;
 mod wire_shape_metadata;
+mod wire_sized_numeric;
 
 /// Everything the profile's shape projections name.
 mod prelude {

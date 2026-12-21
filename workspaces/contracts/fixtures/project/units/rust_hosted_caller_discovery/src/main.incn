@@ -1,0 +1,12 @@
+# behavior: Show unused eligible Rust caller exports and name unsupported parameter types and trait bounds (RFC 097)
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   inspect caller src/lib.incn
+# expect-stdout-contains:
+#   {
+#       "unused": {
+#       "hidden_function_type": "parameter `callback`: Incan callable values have no public Rust boundary representation",
+#       "read_hostless": "bound `Hostless` has no Rust trait the host can name"
+# expect-stderr:

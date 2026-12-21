@@ -1,6 +1,8 @@
 //! Native nominal representation identities retain physical callable inputs without source binding metadata.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use incan_lang::lang::types::collections::from_str as collection_type;
 use incan_semantics_core::body_ir::{NOMINAL_CARRIER_KEY_PREFIX, NominalDeclaration};
@@ -20,6 +22,33 @@ pub use incan_semantics_core::OWNED_CALLABLE_STORAGE;
 /// site. `count` is the inventory length indexed so far.
 #[derive(Clone, Debug, Default)]
 pub struct ConstructorIndex {
+    tables: Arc<ConstructorTables>,
+    /// Checked type binders in scope while lowering an open native frame.
+    pub(crate) binders: Arc<[String]>,
+    /// Generic layouts and Self selected by this open frame, separate from the closed nominal tables.
+    pub(crate) open_layouts: Arc<BTreeMap<String, String>>,
+    /// Positions in the source-owned layout table, ambiguous names carry no position.
+    pub(crate) open_layout_positions: Arc<BTreeMap<String, Option<usize>>>,
+    pub(crate) open_self: Option<incan_mir_plan_native::PlanType>,
+    /// Exact declaration paths an open frame can call without requesting a closed instance.
+    pub(crate) open_callees: Arc<BTreeMap<CanonicalSymbolId, String>>,
+    /// Checked declaration headers for inherent calls, independent of closed-specialization pruning.
+    pub(crate) open_method_headers: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_method_calls::Header>>>,
+    /// Source-trait dispatch authorized by the checked slot identities in the defining library.
+    pub(crate) open_trait_slots: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceSlot>>>,
+    /// Checked field requirements admitted in the current source default with its own Self binder.
+    pub(crate) open_trait_fields: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceField>>>,
+    /// Exact checked primitive adapter payload and the borrow its implementation can use in place.
+    pub(crate) open_primitive_receiver: Option<(CanonicalSymbolId, incan_mir_plan_native::PlanType)>,
+    /// Original nominal field declarations shared by all applied layouts in the open unit.
+    pub(crate) open_templates: Option<Arc<incan_semantics_core::body_ir::BodyIrModule>>,
+    /// Actual native arguments while projecting one field of a generic nominal.
+    pub(crate) layout_arguments: Arc<BTreeMap<String, incan_mir_plan_native::PlanType>>,
+}
+
+/// Nominal identity tables shared by closed frames and by each open frame's binder scope.
+#[derive(Clone, Debug, Default)]
+pub struct ConstructorTables {
     pub owners: HashMap<String, usize>,
     pub generic_owners: HashMap<String, usize>,
     pub generic_arities: HashMap<String, usize>,
@@ -28,6 +57,22 @@ pub struct ConstructorIndex {
     pub package_versions: BTreeMap<String, String>,
     pub validated_constructors: BTreeSet<CanonicalSymbolId>,
     pub count: usize,
+}
+
+impl Deref for ConstructorIndex {
+    type Target = ConstructorTables;
+
+    /// Share the same layout positions across native frames.
+    fn deref(&self) -> &Self::Target {
+        &self.tables
+    }
+}
+
+impl DerefMut for ConstructorIndex {
+    /// Fork layout tables only when the unit appends to a shared generation.
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.tables)
+    }
 }
 
 /// Index each retained constructor once, preserving independent all-row and generic-row first-match order.

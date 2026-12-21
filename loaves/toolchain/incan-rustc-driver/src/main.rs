@@ -72,10 +72,22 @@ mod native_search;
 mod native_shared;
 mod native_timing;
 mod native_trait_bridges;
+mod open_methods;
+mod open_traits;
 mod panic_hooks;
 mod plan;
 mod program_entries;
 mod retained_result_loans;
+mod rust_caller;
+mod rust_caller_blocking;
+mod rust_caller_callback;
+mod rust_caller_defaults;
+mod rust_caller_demand;
+mod rust_caller_open;
+mod rust_caller_references;
+mod rust_caller_result;
+mod rust_caller_standard;
+mod rust_caller_traits;
 mod rust_codegraph;
 mod rust_facts;
 mod rust_graph_bodies;
@@ -214,6 +226,11 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--read-codegraph-origins") => codegraph::read_origins(&args[1..]),
         Some("--reencode-codegraph") => codegraph::reencode(&args[1..]),
         Some("--rust-codegraph") => rust_codegraph::export(&args[1..]),
+        Some("--rust-caller-references") => rust_caller::references(&args[1..]),
+        Some("--rust-caller-exports") => rust_caller::exports(&args[1..]),
+        Some("--rust-caller-eligibility") => rust_caller::eligibility(&args[1..]),
+        Some("--rust-caller-open-demand") => rust_caller_demand::inventory(&args[1..]),
+        Some("--rust-caller-standard") => rust_caller_standard::projection(&args[1..]),
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
         Some("--rust-scoped") => rust_codegraph::compile_scoped(&args[1..]),
         Some("--rust-abi") => rust_facts_output(&args[1..], RustFactsOutput::Cache),

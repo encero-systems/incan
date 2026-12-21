@@ -159,6 +159,14 @@ pub fn boundary_plan_operand(
     }
     // A borrowed source model that reaches a destination owning one was admitted by the checker there, so it is cloned.
     match (&source, target) {
+        (PlanType::ScalarRef(types) | PlanType::ScalarMutRef(types), _)
+            if (target.uses_open_parameter() || matches!(target, PlanType::Applied(..)))
+                && types.as_slice() == std::slice::from_ref(target)
+                && let OperandKind::Copy(place) | OperandKind::Move(place) = value.kind =>
+        {
+            let referent = dereferenced_place(&place, target.clone(), span)?;
+            return crate::options::carrier_payload_value(builder, referent, span);
+        }
         (PlanType::TupleRef(from) | PlanType::TupleMutRef(from), PlanType::Tuple(to))
             if let OperandKind::Copy(place) | OperandKind::Move(place) = value.kind =>
         {
@@ -311,7 +319,7 @@ fn owned_union_member(
     }
 }
 
-/// Copy a signature-borrowed scalar through its native reference when the checked boundary expects its referent.
+/// Copy a signature-borrowed concrete scalar. Open storage has its own checked ownership boundary.
 pub(crate) fn copied_native_scalar_referent(
     value: &Operand,
     source: &PlanType,
@@ -321,7 +329,11 @@ pub(crate) fn copied_native_scalar_referent(
     let (PlanType::ScalarRef(elements) | PlanType::ScalarMutRef(elements)) = source else {
         return Ok(None);
     };
-    if elements.len() != 1 || elements[0] != *target {
+    if elements.len() != 1
+        || elements[0] != *target
+        || target.uses_open_parameter()
+        || matches!(target, PlanType::Applied(..))
+    {
         return Ok(None);
     }
     match &value.kind {
@@ -729,6 +741,9 @@ pub fn lower_union_isinstance(
     let constant = |flag: bool| RvalueKind::Use(literal(Constant::Bool(flag), span));
     let text = |ty: &PlanType| matches!(ty, PlanType::String | PlanType::FrozenStr);
     match &source_ty {
+        PlanType::Parameter(..) => {
+            return Err("open `isinstance` requires a declared trait method supplying the instance query".into());
+        }
         PlanType::Int | PlanType::Float | PlanType::Bool => return Ok(constant(source_ty == member)),
         PlanType::String | PlanType::FrozenStr => return Ok(constant(text(&member))),
         PlanType::Model(owner, _) => {
