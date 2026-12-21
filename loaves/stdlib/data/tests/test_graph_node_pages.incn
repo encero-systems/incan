@@ -1,7 +1,7 @@
-"""Memory graph node pages follow live handles across allocation gaps."""
+"""A memory graph pages through its live entries and keeps nothing of the ones that were removed."""
 
 from rust::std::rc import Rc
-from loaf.graph import GraphPageBudget, GraphReadError, MemoryGraphFailure, RelationGraph
+from loaf.graph import DiGraph, GraphPageBudget, GraphReadError, MemoryGraphFailure, RelationGraph
 
 
 def test_node_pages_skip_deleted_slots() -> Result[None, GraphReadError[MemoryGraphFailure]]:
@@ -27,4 +27,41 @@ def test_node_pages_skip_deleted_slots() -> Result[None, GraphReadError[MemoryGr
     assert rest.values == [last]
     assert rest.counters.node_slots_examined == 1
     assert rest.next.is_none()
+    return Ok(None)
+
+
+def test_removed_edges_release_their_payloads_and_leave_the_others_in_place() -> Result[None, str]:
+    """
+    An edge's payload ends with the edge, whether it is removed itself or with either endpoint. The remaining edges
+    keep their own payloads and their order, and a pair whose edge was removed can be connected again.
+    """
+    mut graph = RelationGraph[str, Rc[str]]()
+    hub = graph.add_node("hub")
+    kept = graph.add_node("kept")
+    payload = Rc.new("retired")
+    first = graph.add_edge(hub, kept, Rc.new("first")).map_err((error) => error.message())?
+    for _ in range(40):
+        spoke = graph.add_node("spoke")
+        parallel = graph.add_edge(hub, kept, payload.clone()).map_err((error) => error.message())?
+        for ends in [(hub, spoke), (spoke, hub), (spoke, spoke)]:
+            _ = graph.add_edge(ends.0, ends.1, payload.clone()).map_err((error) => error.message())?
+        graph.remove_edge(parallel).map_err((error) => error.message())?
+        assert graph.remove_edge(parallel).is_err()
+        graph.remove_node(spoke).map_err((error) => error.message())?
+    last = graph.add_edge(kept, hub, Rc.new("last")).map_err((error) => error.message())?
+    assert Rc.strong_count(payload) == 1usize
+    assert graph.edge_value(first).map_err((error) => error.message())? == Rc.new("first")
+    assert graph.edge_value(last).map_err((error) => error.message())? == Rc.new("last")
+
+    mut simple = DiGraph[str]()
+    source = simple.add_node("source")
+    target = simple.add_node("target")
+    other = simple.add_node("other")
+    simple.add_edge(source, target).map_err((error) => error.message())?
+    simple.add_edge(source, other).map_err((error) => error.message())?
+    simple.remove_edge(source, target).map_err((error) => error.message())?
+    assert not simple.contains_edge(source, target)
+    simple.add_edge(source, target).map_err((error) => error.message())?
+    assert [edge.to_int() for edge in simple.active_edge_ids()] == [1, 2], "a removed edge's identity was reused"
+    assert simple.add_edge(source, target).is_err()
     return Ok(None)

@@ -20,23 +20,33 @@ const MEMINFO_UNIT_WORD: int = 2
 
 
 class ReadyRustUnits:
-    """Two ordered readiness ranges, one per declared memory reservation."""
+    """Two ordered readiness ranges, one per memory reservation that this budget gives a facet."""
 
+    ordinary_bytes: int
+    lowering_bytes: int
     ordinary: BTreeSet[int] = BTreeSet.new()
     lowering: BTreeSet[int] = BTreeSet.new()
 
+    @staticmethod
+    pub def within(memory: int) -> ReadyRustUnits:
+        """Empty ranges whose reservations are at most the whole budget."""
+        return ReadyRustUnits(
+            ordinary_bytes=min([UNIT_RESERVATION_BYTES, memory]),
+            lowering_bytes=min([LOWERING_RESERVATION_BYTES, memory]),
+        )
+
     pub def add(mut self, position: int, reservation: int) -> None:
         """Place an ordinal in the range of its exact reservation."""
-        if reservation == LOWERING_RESERVATION_BYTES:
+        if reservation == self.lowering_bytes:
             _ = self.lowering.insert(position)
         else:
             _ = self.ordinary.insert(position)
 
     pub def take(mut self, available: int) -> Option[int]:
         """Take the earliest ready ordinal among the reservation sizes that fit."""
-        if available < UNIT_RESERVATION_BYTES:
+        if available < self.ordinary_bytes:
             return None
-        if available < LOWERING_RESERVATION_BYTES:
+        if available < self.lowering_bytes:
             return self.ordinary.pop_first()
         match self.lowering.first():
             None => return self.ordinary.pop_first()
@@ -60,33 +70,27 @@ pub class RustUnitSchedule:
     prerequisites: list[int]
     dependents: list[list[int]]
     reservations: list[int]
-    ready: ReadyRustUnits = ReadyRustUnits()
+    ready: ReadyRustUnits
     active: BTreeSet[int] = BTreeSet.new()
     held: int = 0
     jobs: int
     memory: int
 
     @staticmethod
-    pub def start(facets: list[LocalFacet], jobs: int = 0, memory: int = -1) -> Result[RustUnitSchedule, str]:
+    pub def start(facets: list[LocalFacet], jobs: int = 0, memory: int = -1) -> RustUnitSchedule:
         """
-        1. Select the execution bounds and check that each facet can fit by itself.
+        1. Select the execution bounds and what each facet reserves of them.
         2. Index the graph's prerequisite counts and reverse edges.
         3. Admit initially independent facets to the readiness ranges.
         """
-        # 1. Reject a demand that can never fit before starting any worker.
+        # 1. A facet that needs more than the whole budget reserves all of it, so it runs with nothing beside it.
         mut selected_jobs = jobs.clone()
         if selected_jobs <= 0:
             selected_jobs = scheduler_jobs()
         mut selected_memory = memory.clone()
         if selected_memory < 0:
             selected_memory = scheduler_memory()
-        reservations = [unit_reservation(facet) for facet in facets]
-        for position in range(len(facets)):
-            if reservations[position] > selected_memory:
-                facet = facets[position]
-                return Err(
-                    f"Rust unit {facet.key()} needs {reservations[position]} bytes, above the {selected_memory}-byte budget",
-                )
+        reservations = [min([unit_reservation(facet), selected_memory]) for facet in facets]
         # 2. A completed facet only visits the edges that name it.
         positions = {facets[position].key(): position for position in range(len(facets))}
         mut dependents: list[list[int]] = [[] for _ in facets]
@@ -96,14 +100,14 @@ pub class RustUnitSchedule:
                     dependents[prerequisite].append(position)
         # 3. Every other facet enters the readiness ranges when its last prerequisite finishes.
         prerequisites = [len(facet.local) for facet in facets]
-        mut ready = ReadyRustUnits()
+        mut ready = ReadyRustUnits.within(selected_memory)
         for position in range(len(prerequisites)):
             if prerequisites[position] == 0:
                 ready.add(position, reservations[position])
-        return Ok(RustUnitSchedule(
+        return RustUnitSchedule(
             remaining=len(facets), prerequisites=prerequisites, dependents=dependents, reservations=reservations,
             ready=ready, jobs=selected_jobs, memory=selected_memory,
-        ))
+        )
 
     pub def admit(mut self) -> list[int]:
         """Move ready positions into the active partition until either resource bound is reached."""

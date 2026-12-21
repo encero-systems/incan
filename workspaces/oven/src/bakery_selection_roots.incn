@@ -2,7 +2,7 @@
 
 from std.fs import Path
 from pub::incan_platform.error_text import io_result, store_result
-from pub::incan_platform.store import Snapshot, get, keys_with_prefix, view_snapshot
+from pub::incan_platform.store import Snapshot, get, keys_with_prefix, select_manifest_root, view_snapshot
 from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
 from pub::incan_platform.store.view_layers import drop_compared_views
 from engine_epoch_records import read_epoch, read_head
@@ -10,6 +10,7 @@ from engine_program_records import (
     STANDALONE_CACHE_LIMIT, STANDALONE_PROGRAM_PREFIX, decode_program, program_key, selected_program_handle,
 )
 from engine_view_names import PROJECT_PREFIX
+from bakery_registration import unit_uses
 from selection_owners import capture_owner, stored_owner
 
 
@@ -17,21 +18,30 @@ const CAPTURE_HEAD_PREFIX: str = "incan.engine.capture-head\t"
 const EPOCH_PREFIX: str = "incan.engine.build-epoch\t"
 
 
-pub def native_selection_roots(current: Snapshot, excluded: set[str] = set()) -> Result[list[str], str]:
-    """Read the current project selections from the same manifest as the registrations."""
+pub def native_selection_roots(
+    current: Snapshot, excluded: set[str] = set(), publishing: bool = false,
+) -> Result[list[str], str]:
+    """
+    Read the current project selections from the same manifest as the registrations. A caller that is `publishing`
+    holds the lock that keeps collection out, so its reads need no lease of their own on each view.
+    """
     begin_segment_reads()
-    roots = selected_roots(current, excluded)
+    roots = selected_roots(current, excluded, publishing)
     end_segment_reads()
     return roots
 
 
-def selected_roots(current: Snapshot, excluded: Borrowed[set[str]]) -> Result[list[str], str]:
+def selected_roots(
+    current: Snapshot, excluded: Borrowed[set[str]], publishing: bool,
+) -> Result[list[str], str]:
     """Keep finalized selections and their warning units while their selectors are live."""
     mut roots: set[str] = set()
     for entry in current.views.as_ref():
         if entry.root == "" or entry.view in excluded:
             continue
-        selected = store_result(view_snapshot(current, entry.view))?
+        selected = match publishing:
+            true => select_manifest_root(current, entry.view, entry.root)
+            false => store_result(view_snapshot(current, entry.view))?
         if let Some(handle) = selected_program_handle(selected)?:
             keep_descriptor(selected, program_key(handle), roots)?
     return Ok(sorted([identity for identity in roots]))
@@ -98,24 +108,42 @@ def owner_exists(owner: str, mut exists: dict[str, bool]) -> Result[bool, str]:
 
 
 pub def stale_standalone_selectors(
-    current: Snapshot, live: Borrowed[set[str]], expired: Borrowed[dict[str, bool]],
+    current: Snapshot, live: Borrowed[set[str]], expired: Borrowed[dict[str, bool]], uses: Borrowed[dict[str, int]],
 ) -> Result[list[str], str]:
     """
-    Keep up to the cache limit of standalone selectors whose primary unit is still reachable and whose warning unit,
-    when one was stored, is not expiring. A selector can name the warning unit a later request will look for before
-    any is stored.
+    Keep the standalone selectors used last, up to the cache limit, whose primary unit is still reachable and whose
+    warning unit, when one was stored, is not expiring. A selector can name the warning unit a later request will look
+    for before any is stored.
     """
-    mut retained = 0
     mut stale: list[str] = []
+    mut reachable: list[tuple[int, str]] = []
     for key in store_result(keys_with_prefix(current, STANDALONE_PROGRAM_PREFIX))?:
-        if retained < STANDALONE_CACHE_LIMIT:
-            if let Some(data) = store_result(get(current, key))?:
-                unit = decode_program(key, data)?
-                if unit.identity in live and unit.warnings not in expired:
-                    retained += 1
-                    continue
+        if let Some(data) = store_result(get(current, key))?:
+            unit = decode_program(key, data)?
+            if unit.identity in live and unit.warnings not in expired:
+                reachable.append((uses.get(unit.identity, 0), key))
+                continue
         stale.append(key)
-    return Ok(stale)
+    return Ok(stale + beyond_latest(reachable, STANDALONE_CACHE_LIMIT))
+
+
+pub def displaced_standalone_selectors(current: Snapshot, store: Path, added: str) -> Result[list[str], str]:
+    """The selectors a new one displaces from a full cache, by the same order as collection."""
+    others = [key for key in store_result(keys_with_prefix(current, STANDALONE_PROGRAM_PREFIX))? if key != added]
+    if len(others) < STANDALONE_CACHE_LIMIT:
+        return Ok([])
+    uses = unit_uses(store)?
+    mut dated: list[tuple[int, str]] = []
+    for key in others:
+        if let Some(data) = store_result(get(current, key))?:
+            dated.append((uses.get(decode_program(key, data)?.identity, 0), key))
+    return Ok(beyond_latest(dated, STANDALONE_CACHE_LIMIT - 1))
+
+
+def beyond_latest(dated: list[tuple[int, str]], limit: int) -> list[str]:
+    """The selectors that are left out when the latest `limit` are kept; equally old ones are kept in key order."""
+    latest = sorted([(-used, key) for used, key in dated])
+    return [key for _, key in latest[limit:]]
 
 
 def keep_descriptor(selected: Snapshot, key: str, mut roots: set[str]) -> Result[None, str]:

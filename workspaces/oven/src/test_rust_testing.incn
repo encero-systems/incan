@@ -226,7 +226,7 @@ def verify_scheduler_policy() -> Result[None, str]:
         [left, right, dependent],
         jobs=2,
         memory=2 * UNIT_RESERVATION_BYTES,
-    )?
+    )
     assert schedule.admit() == [0, 1]
     schedule.finish(0)?
     assert schedule.admit() == [2], "a newly ready unit waited for an unrelated active unit"
@@ -236,16 +236,21 @@ def verify_scheduler_policy() -> Result[None, str]:
 
     lowering = scheduling_facet("incan_lowering")
     ordinary = scheduling_facet("ordinary")
-    oversized = RustUnitSchedule.start([lowering, ordinary], jobs=2, memory=UNIT_RESERVATION_BYTES)
-    match oversized:
-        Ok(_) => return Err("a lowering worker was admitted to a two-GiB budget")
-        Err(reason) => assert "above the" in reason and "incan_lowering" in reason, reason
-    mut bounded = RustUnitSchedule.start([lowering, ordinary], jobs=2, memory=LOWERING_RESERVATION_BYTES)?
-    assert bounded.admit() == [0], "lowering shared its six-GiB reservation"
-    bounded.finish(0)?
-    assert bounded.admit() == [1]
-    bounded.finish(1)?
-    assert bounded.done()
+    # A budget below six GiB runs lowering with nothing beside it, as the exact budget does; two of them never overlap.
+    for memory in [UNIT_RESERVATION_BYTES, 2 * UNIT_RESERVATION_BYTES, LOWERING_RESERVATION_BYTES]:
+        mut bounded = RustUnitSchedule.start([lowering, ordinary, lowering], jobs=3, memory=memory)
+        assert bounded.admit() == [0], f"lowering shared a budget of {memory} bytes"
+        bounded.finish(0)?
+        assert bounded.admit() == [1], f"lowering joined an ordinary unit within {memory} bytes"
+        bounded.finish(1)?
+        assert bounded.admit() == [2]
+        bounded.finish(2)?
+        assert bounded.done()
+    # A facet that fits beside it still runs with it.
+    mut roomy = RustUnitSchedule.start(
+        [lowering, ordinary], jobs=2, memory=LOWERING_RESERVATION_BYTES + UNIT_RESERVATION_BYTES,
+    )
+    assert roomy.admit() == [0, 1], "an ordinary unit waited although it fits beside lowering"
     return Ok(None)
 
 

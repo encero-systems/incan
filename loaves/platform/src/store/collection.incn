@@ -35,7 +35,7 @@ from loaf.store.files import (
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.history import HistorySelection, current_revision, settle_all, settle_history
 from loaf.store.history_policy import HistoryPolicy, ViewHistory
-from loaf.store.history_index import HistoryCursor, historical_revision
+from loaf.store.history_index import RetainedGenerations, historical_revision
 from loaf.store.index import IndexCursor, Location, page_directory, page_file, page_working_bytes, read_transient_page
 from loaf.store.payloads import lock_payload_registrations, payload_lease_directory
 from loaf.store.repacking import Repacking
@@ -322,14 +322,12 @@ def collect_scoped(
     for entry in latest.views.as_ref():
         selected = select_manifest_root(latest, entry.view, entry.root)
         mark_snapshot(marked, selected, marking)?
-    let histories: Borrowed[dict[str, ViewHistory]] = latest.histories.as_ref()
-    for name in histories.keys():
-        state = histories[name].clone()
-        mut revisions = HistoryCursor.open(root, state.index_root, state.previous)
-        while let Some(revision) = revisions.next()?:
-            selected, bytes = read_marked_manifest(root, revision.generation, revision.digest, name, work)?
-            mark_snapshot(marked, selected, marking)?
-            work.release(bytes)?
+    mut retained = RetainedGenerations.open(root, latest.histories.as_ref())?
+    while let Some(group) = retained.next()?:
+        manifest, bytes = read_marked_manifest(root, group.generation, group.digest, HOME_VIEW, work)?
+        for name in group.views:
+            mark_snapshot(marked, admitted_view(manifest, name)?, marking)?
+        work.release(bytes)?
     # 2. New pins can register during traversal; readers themselves never take publication's lock.
     for _attempt in range(8):
         pending = collect_handshake(root, latest, marked)?
@@ -781,6 +779,11 @@ def read_marked_manifest(
     return Ok((read_manifest(root, generation, digest, view)?, bytes))
 
 
+def admitted_view(manifest: Snapshot, name: str) -> Result[Snapshot, StoreError]:
+    """Select one view of a decoded manifest without reading the manifest again."""
+    return admit_manifest(manifest.root, manifest.generation, manifest.digest, name, Some(manifest))
+
+
 def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed, StoreError]:
     """Unlink only unmarked immutable layouts after descriptor expiry; deletion errors preserve an honest failure."""
     mut result = Reclaimed()
@@ -885,16 +888,15 @@ pub def inspect_payloads(
         selected = select_manifest_root(latest, entry.view, entry.root)
         retain_name(work, seen.roots, lease_token(selected))?
         read_payload_references(retained, selected, prefixes, expiring_home_keys, references, false, work)?
-    let histories: Borrowed[dict[str, ViewHistory]] = latest.histories.as_ref()
-    for name in histories.keys():
-        state = histories[name].clone()
-        mut revisions = HistoryCursor.open(root, state.index_root, state.previous)
-        while let Some(revision) = revisions.next()?:
-            selected, bytes = read_marked_manifest(root, revision.generation, revision.digest, name, work)?
+    mut generations = RetainedGenerations.open(root, latest.histories.as_ref())?
+    while let Some(group) = generations.next()?:
+        manifest, bytes = read_marked_manifest(root, group.generation, group.digest, HOME_VIEW, work)?
+        for name in group.views:
+            selected = admitted_view(manifest, name)?
             retain_name(work, seen.roots, lease_token(selected))?
             read_payload_references(retained, selected, prefixes, expiring_home_keys, references, true, work)?
             read_historical_parent(retained, selected, prefixes, expiring_home_keys, references, work)?
-            work.release(bytes)?
+        work.release(bytes)?
     for selected in live_snapshots(root, seen)?:
         read_payload_references(retained, selected, prefixes, expiring_home_keys, references, true, work)?
         read_historical_parent(retained, selected, prefixes, expiring_home_keys, references, work)?

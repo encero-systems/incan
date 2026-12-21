@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets
+from observation import PassReads
 from rust_activation import ActivationPurpose, DependencyDomain
 from rust_units import build_dependencies
 from rust_binaries import BuiltBinary, compile_binary
@@ -29,8 +30,11 @@ pub def build_rust_test_units(request: RustBuild, execute: bool = true) -> Resul
     1. Select the root's test environment and producer domain while dependencies retain their normal environments.
     2. Build the selected production and test dependency closure once.
     3. Compile library, binary and integration harnesses with distinct executable reuse proofs.
+
+    Each call reads the sources in a pass of its own, so the same request builds again after an edit.
     """
     mut prepared = prepared_build(request)?
+    prepared.source_pass = PassReads()
     prepared.rust_facet_dependencies = true
     root = Path(prepared.project).resolve().map_err((error) => f"cannot {error.message()}")?
     prepared.project = root.0

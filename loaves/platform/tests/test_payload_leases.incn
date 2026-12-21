@@ -1,6 +1,7 @@
 """A payload preparation survives concurrent adoption and leaves reclaimable registrations on interruption."""
 
 from rust::std::env import current_exe
+from rust::std::fs import hard_link
 from rust::std::mem import drop
 from rust::std::process import Command, exit
 from rust::std::thread import sleep
@@ -13,8 +14,8 @@ from loaf.store.disk import root as disk_root
 from loaf.store.memory import root as memory_root
 from loaf.store.path import StorePath
 from loaf.store.payloads import (
-    PayloadGeneration, PayloadInput, lock_payload_registrations, payload_lease_directory, payload_path,
-    payload_registration_gate, pin_payload, prepare_payloads,
+    PayloadGeneration, PayloadInput, PayloadWork, lock_payload_registrations, payload_lease_directory, payload_path,
+    payload_registration_gate, payload_work, pin_payload, prepare_payloads,
 )
 from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
 
@@ -170,6 +171,58 @@ def verify_source_generation(root: StorePath) -> Result[None, str]:
     else:
         return Err("test filesystem did not supply a source generation")
     return Ok(None)
+
+
+pub def test_a_handed_over_batch_moves_into_the_store_under_one_lease() -> Result[None, str]:
+    """
+    A producer's finished files are read once and never written again, also when the store already holds them. One
+    lease covers their private names. A file that keeps another name is copied, so that name cannot change the store.
+    """
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(directory.path().joinpath("store").0)
+    staged = disk_root(directory.path().joinpath("staged").0)
+    store_io_result(staged.store_mkdir(true, true))?
+    contents = [b"first artifact", b"second artifact", b"third artifact"]
+    size = sum([len(content) for content in contents])
+
+    work, digests = hand_over(root, staged, contents)?
+    assert (work.read_bytes, work.written_bytes) == (size, 0)
+    # One lock and lease for the private names, then one lock for the content names that the transaction keeps.
+    assert (work.registrations, work.leases) == (2, 1 + len(contents))
+
+    repeated, again = hand_over(root, staged, contents)?
+    assert again == digests
+    # The store reads what it already holds, so a damaged payload is not taken for the same content.
+    assert (repeated.read_bytes, repeated.written_bytes) == (2 * size, 0)
+
+    source = staged.joinpath("shared")
+    other = staged.joinpath("other-name")
+    store_io_result(source.store_write_bytes(b"shared artifact"))?
+    hard_link(source.value, other.value).map_err((error) => str(error))?
+    held = store_result(prepare_payloads(root, [PayloadInput(path=source, consumed=true)]))?
+    store_io_result(other.store_write_bytes(b"later contents!"))?
+    assert store_io_result(payload_path(root, held[0].digest).store_read_bytes())? == b"shared artifact"
+    return Ok(None)
+
+
+def hand_over(root: StorePath, staged: StorePath, contents: list[bytes]) -> Result[tuple[PayloadWork, list[str]], str]:
+    """Write a producer's files, hand them to the store as one batch, and return its work and the content names."""
+    sources = [staged.joinpath(f"artifact-{position}") for position in range(len(contents))]
+    for position in range(len(contents)):
+        store_io_result(sources[position].store_write_bytes(contents[position]))?
+    before = payload_work()
+    prepared = store_result(prepare_payloads(root, [PayloadInput(path=source, consumed=true) for source in sources]))?
+    after = payload_work()
+    for position in range(len(contents)):
+        assert not sources[position].exists(), "the store left a second copy with the producer"
+        assert store_io_result(payload_path(root, prepared[position].digest).store_read_bytes())? == contents[position]
+    work = PayloadWork(
+        read_bytes=after.read_bytes - before.read_bytes,
+        written_bytes=after.written_bytes - before.written_bytes,
+        registrations=after.registrations - before.registrations,
+        leases=after.leases - before.leases,
+    )
+    return Ok((work, [entry.digest for entry in prepared]))
 
 
 def await_file(path: StorePath) -> Result[None, str]:

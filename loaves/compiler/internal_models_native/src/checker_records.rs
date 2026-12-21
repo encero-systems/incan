@@ -491,6 +491,11 @@ fn native_rows(rows: &[Vec<String>]) -> Result<Vec<CanonicalField>, CodecFault> 
 
 /// Convert native field primitives into the schema; this boundary never accepts native dump bytes.
 pub fn from_native_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFault> {
+    from_headed_fields(rows, Vec::new())
+}
+
+/// Read rows whose header names their family, with the reflections that travel beside them, and validate them once.
+fn from_headed_fields(rows: &[Vec<String>], reflections: Vec<CheckedReflection>) -> Result<CheckedRecord, CodecFault> {
     let Some(header) = rows.first() else {
         return Err(Malformed);
     };
@@ -504,7 +509,7 @@ pub fn from_native_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFa
         root: header[2].clone(),
         family: read_family(&header[3])?,
         fields,
-        reflections: Vec::new(),
+        reflections,
     };
     validate(&record)?;
     Ok(record)
@@ -512,16 +517,20 @@ pub fn from_native_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFa
 
 /// Assign the schema-owned pending family to native owner/root/profile metadata and canonical field primitives.
 pub fn from_native_local_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFault> {
-    from_family_fields(rows, CheckedFamily::Local)
+    from_family_fields(rows, CheckedFamily::Local, Vec::new())
 }
 
 /// Assign the schema-owned settled family to native owner/root/profile metadata and canonical field primitives.
 pub fn from_native_final_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFault> {
-    from_family_fields(rows, CheckedFamily::Final)
+    from_family_fields(rows, CheckedFamily::Final, Vec::new())
 }
 
 /// Attach or verify one family on fresh producer rows or a decoded graph value retained for re-publication.
-fn from_family_fields(rows: &[Vec<String>], family: CheckedFamily) -> Result<CheckedRecord, CodecFault> {
+fn from_family_fields(
+    rows: &[Vec<String>],
+    family: CheckedFamily,
+    reflections: Vec<CheckedReflection>,
+) -> Result<CheckedRecord, CodecFault> {
     let Some(header) = rows.first() else {
         return Err(Malformed);
     };
@@ -540,7 +549,7 @@ fn from_family_fields(rows: &[Vec<String>], family: CheckedFamily) -> Result<Che
         root: header[2].clone(),
         family,
         fields,
-        reflections: Vec::new(),
+        reflections,
     };
     validate(&record)?;
     Ok(record)
@@ -548,8 +557,7 @@ fn from_family_fields(rows: &[Vec<String>], family: CheckedFamily) -> Result<Che
 
 /// Project a record's positional fields as rows, retaining every field and ordered value. Its typed reflections
 /// travel beside the rows in [`checker_fields`].
-fn native_fields(record: &CheckedRecord) -> Result<Vec<Vec<String>>, CodecFault> {
-    validate(record)?;
+fn native_fields(record: &CheckedRecord) -> Vec<Vec<String>> {
     let mut rows = vec![vec![
         "header".to_owned(),
         record.owner.clone(),
@@ -562,30 +570,35 @@ fn native_fields(record: &CheckedRecord) -> Result<Vec<Vec<String>>, CodecFault>
         row.extend(field.values.iter().cloned());
         rows.push(row);
     }
-    Ok(rows)
+    rows
 }
 
 /// Convert one checker record's transient native form into the schema for its family. The rows say every positional
 /// field; the typed reflections travel beside them unchanged.
 pub fn from_checker_fields(fields: &CheckerFields, family: CheckedFamily) -> Result<CheckedRecord, CodecFault> {
-    let mut record = match family {
-        CheckedFamily::Declaration => from_native_fields(&fields.rows)?,
-        CheckedFamily::Local | CheckedFamily::Final => from_family_fields(&fields.rows, family)?,
+    let reflections = fields.reflections.clone();
+    let record = match family {
+        CheckedFamily::Declaration => from_headed_fields(&fields.rows, reflections)?,
+        CheckedFamily::Local | CheckedFamily::Final => from_family_fields(&fields.rows, family, reflections)?,
     };
     if record.family != family {
         return Err(Malformed);
     }
-    record.reflections.clone_from(&fields.reflections);
-    validate(&record)?;
     Ok(record)
 }
 
-/// Project one decoded record into its transient native form: its positional rows and its typed reflections.
+/// Validate one record, then project it into its transient native form: its positional rows and typed reflections.
 pub fn checker_fields(record: &CheckedRecord) -> Result<CheckerFields, CodecFault> {
-    Ok(CheckerFields {
-        rows: native_fields(record)?,
+    validate(record)?;
+    Ok(decoded_checker_fields(record))
+}
+
+/// Project a record that one of this codec's decoders returned, which validated it already.
+pub fn decoded_checker_fields(record: &CheckedRecord) -> CheckerFields {
+    CheckerFields {
+        rows: native_fields(record),
         reflections: record.reflections.clone(),
-    })
+    }
 }
 
 /// Restore the scalar capture producer's original implicit local/final header after validating its typed family.
@@ -661,8 +674,8 @@ pub fn decode_graph_checking_inputs(encoded: &[u8]) -> Result<Vec<GraphBodyField
     )?;
     Ok(vec![GraphBodyFields {
         identity,
-        local: checker_fields(&local)?,
-        final_fields: checker_fields(&settled)?,
+        local: decoded_checker_fields(&local),
+        final_fields: decoded_checker_fields(&settled),
         body_ir: Vec::new(),
     }])
 }
@@ -718,8 +731,8 @@ pub fn decode_graph_body_page(
     let [pending, settled] = checked_pair(identity, local, r#final)?;
     Ok(GraphBodyFields {
         identity: identity.to_owned(),
-        local: checker_fields(&pending)?,
-        final_fields: checker_fields(&settled)?,
+        local: decoded_checker_fields(&pending),
+        final_fields: decoded_checker_fields(&settled),
         body_ir: body_ir.to_vec(),
     })
 }

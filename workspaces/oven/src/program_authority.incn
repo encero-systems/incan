@@ -101,7 +101,7 @@ pub def start_governed(
 ) -> Result[Child, str]:
     """
     Apply the selected policy through the shared native platform before any authored code can run. A test launch's
-    private `temporary` directory is its `TMPDIR` and its only write beyond the policy's, for its directory fixtures.
+    private `temporary` directory is its `TMPDIR`, which it may read and write beyond the policy, for its fixtures.
     The command's own environment changes, such as a test runner's removed executable store, apply before the grant.
     """
     for path in loader_files:
@@ -123,7 +123,7 @@ pub def start_governed(
         environment.append((OsString.from("TMPDIR"), OsString.from(directory)))
         private = [directory]
     return start_contained_program(
-        command, program, authority.read + loader_files, authority.write + private, authority.execute,
+        command, program, authority.read + loader_files + private, authority.write + private, authority.execute,
         environment, stdin, stdout, stderr,
     ).map_err(
         (error) => f"cannot launch governed program: {error}",

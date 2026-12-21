@@ -78,7 +78,7 @@ pub from loaf.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT
 from loaf.store.history import current_revision
 from loaf.store.history_manifest import manifest_layout_protocol, persist_history_roots
 from loaf.store.history_policy import HistoryPolicy, ViewHistory
-from loaf.store.history_state import with_commits
+from loaf.store.history_state import with_commits, with_installed_roots
 from loaf.store.manifest import (
     ManifestProof, check_view_key, checked_manifest, manifest_document,
 )
@@ -1040,6 +1040,12 @@ def stage_and_switch(
         current, remaining = change
         let observed: Borrowed[RecordObservations] = observations[name]
         staged_roots[name] = stage_view(root, current, remaining, observed, directory, writer)?
+    mut histories = latest.histories.clone()
+    if len(histories.as_ref()) > 0 or len(defaults) > 0:
+        changed_views = [name for name in staged_roots.keys()]
+        histories = Rc.new(with_commits(
+            histories.as_ref(), changed_views, defaults, latest.generation, latest.digest, root, writer,
+        )?)
     installing = begin_work()
     pages = staged.joinpath("pages")
     ensure_directory(page_directory(root))?
@@ -1051,11 +1057,7 @@ def stage_and_switch(
     for name in staged_roots.keys():
         roots[name] = installed_reference(staged_roots[name], pack)
     views = with_views(latest.views.as_ref(), roots)
-    mut histories = latest.histories.clone()
-    if len(histories.as_ref()) > 0 or len(defaults) > 0:
-        changed_views = [name for name in staged_roots.keys()]
-        updated = with_commits(histories.as_ref(), changed_views, defaults, latest.generation, latest.digest, root)?
-        histories = Rc.new(updated)
+    histories = Rc.new(with_installed_roots(histories.as_ref(), pack))
     return latest.publish_views(views, transaction_id, execution_view, histories)
 
 

@@ -47,6 +47,59 @@ pub class HistoryCursor:
         return Ok(None)
 
 
+pub model RetainedGeneration:
+    """One retained generation and every view whose history selects it."""
+
+    pub generation: int
+    pub digest: str
+    pub views: list[str]
+
+
+pub class RetainedGenerations:
+    """
+    Merge the ordered histories of all views by generation, holding one revision of each view. A commit of several views
+    retains one generation for all of them, so its manifest is decoded once for the whole group.
+    """
+
+    names: list[str] = []
+    histories: list[HistoryCursor] = []
+    waiting: list[Option[HistoricalRevision]] = []
+
+    @staticmethod
+    pub def open(
+        root: StorePath, histories: Borrowed[dict[str, ViewHistory]],
+    ) -> Result[RetainedGenerations, StoreError]:
+        """Read the oldest retained revision of every view."""
+        mut merged = RetainedGenerations()
+        for name in sorted([name for name in histories.keys()]):
+            state = histories[name].clone()
+            mut cursor = HistoryCursor.open(root, state.index_root, state.previous)
+            merged.waiting.append(cursor.next()?)
+            merged.histories.append(cursor)
+            merged.names.append(name)
+        return Ok(merged)
+
+    pub def next(mut self) -> Result[Option[RetainedGeneration], StoreError]:
+        """Return the oldest waiting generation, and advance only the views that select it."""
+        mut oldest: Option[HistoricalRevision] = None
+        for position in range(len(self.waiting)):
+            if let Some(revision) = self.waiting[position].clone():
+                earlier = match oldest:
+                    None => true
+                    Some(found) => revision.generation < found.generation
+                if earlier:
+                    oldest = Some(revision)
+        if let Some(selected) = oldest:
+            mut views: list[str] = []
+            for position in range(len(self.names)):
+                if let Some(revision) = self.waiting[position].clone():
+                    if revision.generation == selected.generation and revision.digest == selected.digest:
+                        views.append(self.names[position])
+                        self.waiting[position] = self.histories[position].next()?
+            return Ok(Some(RetainedGeneration(generation=selected.generation, digest=selected.digest, views=views)))
+        return Ok(None)
+
+
 pub def historical_revision(
     root: StorePath, index_root: str, legacy: list[HistoricalRevision], revision: int,
 ) -> Result[Option[HistoricalRevision], StoreError]:
@@ -89,14 +142,18 @@ pub def persist_legacy_history(root: StorePath, state: ViewHistory) -> Result[Vi
 
 pub def advance_history(
     root: StorePath, state: ViewHistory, addition: Option[HistoricalRevision], now: int,
+    pages: Option[PageWriter] = None,
 ) -> Result[ViewHistory, StoreError]:
-    """Append the replaced head and remove only the expired prefix of this view's index."""
+    """
+    Append the replaced head and remove only the expired prefix of this view's index. A commit passes the `pages` of its
+    own pack, and names the returned index root absolutely once that pack is installed.
+    """
     if state.index_root == "":
         mut legacy = state.clone()
         if let Some(revision) = addition:
             legacy.previous.append(revision)
         retained = available(legacy, now)
-        return install_history(root, state, [], retained, None, 0)
+        return install_history(root, state, [], retained, None, 0, pages)
 
     mut added: list[HistoricalRevision] = []
     if let Some(revision) = addition:
@@ -115,7 +172,7 @@ pub def advance_history(
                     break
                 removed.append(Entry(key=revision_key(revision.revision), location=None, child=""))
                 remaining -= 1
-    return install_history(root, state, removed, added, oldest, remaining)
+    return install_history(root, state, removed, added, oldest, remaining, pages)
 
 
 def keeps(policy: HistoryPolicy, revision: HistoricalRevision, remaining: int, now: int) -> bool:
@@ -129,7 +186,7 @@ def keeps(policy: HistoryPolicy, revision: HistoricalRevision, remaining: int, n
 
 def install_history(
     root: StorePath, state: ViewHistory, dropped: list[Entry], added: list[HistoricalRevision],
-    oldest: Option[HistoricalRevision], remaining: int,
+    oldest: Option[HistoricalRevision], remaining: int, pages: Option[PageWriter] = None,
 ) -> Result[ViewHistory, StoreError]:
     """Install a delta to the view's index and update its expiry boundary."""
     mut first = oldest.clone()
@@ -141,7 +198,7 @@ def install_history(
     mut index = state.index_root.clone()
     if len(dropped) > 0 or len(added) > 0:
         staged = publication_staging(root).joinpath(f"history-{id()}")
-        written = write_history_index(root, index, dropped, added, staged)
+        written = write_history_index(root, index, dropped, added, staged, pages)
         remove_tree(staged)
         index = written?
     return Ok(ViewHistory(
@@ -152,8 +209,12 @@ def install_history(
 
 def write_history_index(
     root: StorePath, index: str, dropped: list[Entry], added: list[HistoricalRevision], staged: StorePath,
+    pages: Option[PageWriter],
 ) -> Result[str, StoreError]:
-    """Install only the new revision records and touched index pages before selecting their root."""
+    """
+    Write only the new revision records and touched index pages. The pages join the caller's pack, or are installed as
+    a pack of their own.
+    """
     mut changes: list[Entry] = []
     changes.extend(dropped)
     if len(added) > 0:
@@ -162,6 +223,8 @@ def write_history_index(
         data, frames = encoded_frames(writes)?
         segment = install_segment(root, staged.joinpath("revisions.seg"), data)?
         changes.extend(leaf_entries(frames, segment))
+    if let Some(shared) = pages:
+        return insert(root, index, shared, changes).map_err(index_failure)
     writer = PageWriter()
     revised = insert(root, index, writer, changes).map_err(index_failure)?
     ensure_directory(page_directory(root))?

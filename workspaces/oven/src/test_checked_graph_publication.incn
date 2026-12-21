@@ -14,7 +14,7 @@ from graph_store import ROWS_ENTRY, claim_owner, open_rows, owner_view, selected
 from home_paths import BAKERY_OVERRIDE
 from scratch import scratch_directory
 from store_path_conversion import snapshot
-from toolchain import Toolchain, load_toolchain
+from toolchain import load_toolchain
 from unit_freshness import fingerprint
 
 
@@ -22,7 +22,6 @@ const CUT_ROOT: str = "INCAN_CHECKED_GRAPH_CUT_ROOT"
 const CUT_GRAPH: str = "INCAN_CHECKED_GRAPH_CUT_ARTIFACT"
 const CUT_IDENTITY: str = "INCAN_CHECKED_GRAPH_CUT_IDENTITY"
 const EXPORT_OWNER: str = "atomic fixture owner"
-const DEVELOPMENT_DRIVER: str = "OVEN_TEST_CHECKED_GRAPH_DRIVER"
 
 
 pub def test_checked_graph_rows_follow_the_sealed_export(mut env: TestEnv) -> Result[None, str]:
@@ -72,7 +71,7 @@ def verify_same_payload_selection(entry: Path, root: Path, graph: Path, identity
     held = claim_owner(EXPORT_OWNER)?
     export = claim(root.joinpath("bakery"), second_identity)?
     staged = stage_graph_fixture(root, graph, second_identity)?
-    later = publish_checked_rows(second_identity, staged, EXPORT_OWNER, fixture_toolchain()?)?
+    later = publish_checked_rows(second_identity, staged, EXPORT_OWNER, load_toolchain()?)?
     assert open_rows(later)?.index != first.index
     assert open_rows(entry)?.index == first.index, "the older handle selected the newer graph view"
     return Ok(None)
@@ -85,7 +84,7 @@ def publish_until_durable(mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
     identity = get_or(CUT_IDENTITY, "")
     held = claim_owner(EXPORT_OWNER)?
     export = claim(store, identity)?
-    toolchain = fixture_toolchain()?
+    toolchain = load_toolchain()?
     staged = stage_graph_fixture(root, Path(get_or(CUT_GRAPH, "")), identity)?
     env.set("INCAN_STORE_CRASH_AFTER", "current-durable")
     _ = publish_checked_rows(identity, staged, EXPORT_OWNER, toolchain)?
@@ -94,19 +93,10 @@ def publish_until_durable(mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
 
 def prepared_graph_payload(source: Path) -> Result[Path, str]:
     """Use a genuine checked graph while keeping the fixture's owner independent of this request's owner."""
-    entry = inspect_incan(source, "release", fixture_toolchain()?)?
+    entry = inspect_incan(source, "release", load_toolchain()?)?
     if entry.name() == ROWS_ENTRY:
         return portable_artifact(entry)
     return Err("checked inspection did not bind portable graph rows")
-
-
-def fixture_toolchain() -> Result[Toolchain, str]:
-    """Keep installed support providers while selecting the checkout driver for development verification."""
-    mut toolchain = load_toolchain()?
-    driver = get_or(DEVELOPMENT_DRIVER, "")
-    if driver != "":
-        toolchain.driver = driver
-    return Ok(toolchain)
 
 
 def stage_graph_fixture(root: Path, graph: Path, identity: str) -> Result[Path, str]:
