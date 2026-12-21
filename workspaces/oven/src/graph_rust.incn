@@ -222,14 +222,14 @@ def checked_mixed_graph(unit: UnitDescription, toolchain: Toolchain, include_inc
     mut product: Option[JsonValue] = None
     if key.refusal == "":
         if let Some(fact) = find(store, key.digest)?:
-            filename = match unit.kind:
-                "library" => f"lib{crate_name(unit)}.rlib"
-                _ => program_binary(unit)?.name()
-            native = baked_mixed_graph(store, fact, unit, filename)?
+            output = match unit.kind:
+                "library" => Path(f"lib{crate_name(unit)}.rlib")
+                _ => program_binary(unit)?
+            native = baked_mixed_graph(store, fact, unit, output.name())?
             if let Some(graph) = native:
                 if not include_incan:
                     return Ok([graph])
-                product = selected_program_product(store, fact, unit.profile, filename)?
+                product = selected_program_product(store, fact, unit, toolchain, output)?
     observed = mixed_observation(unit, root, key.digest, store, toolchain)?
     if is_unchecked(observed):
         return Ok([GraphUnit(path=observed, root=root, source_root=root.0)])
