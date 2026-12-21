@@ -239,8 +239,6 @@ const GENERIC_ELEMENT_COMPARISON: &str = concat!(
     "    return shadowed(visible, len(visible), key)\n\n",
     "def same[K with Eq](left: K, right: K) -> bool:\n",
     "    return left == right\n\n",
-    "def equal_text[T with Eq](left: T, right: T) -> bool:\n",
-    "    return left == right\n\n",
     "def main() -> int:\n",
     "    assert shadowed([1, 2, 3], 2, 2)\n",
     "    assert not shadowed([1, 2, 3], 2, 3)\n",
@@ -253,7 +251,7 @@ const GENERIC_ELEMENT_COMPARISON: &str = concat!(
     "    assert not shelf.holds(Key(rank=4, label=\"d\"))\n",
     "    assert probe.label == \"probe\"\n",
     "    name = probe.label + \"!\"\n",
-    "    assert equal_text(name, \"probe!\")\n",
+    "    assert same(name, \"probe!\")\n",
     "    assert name == \"probe!\"\n",
     "    return 0\n",
 );

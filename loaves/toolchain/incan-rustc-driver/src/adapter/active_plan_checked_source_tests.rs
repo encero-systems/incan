@@ -21,7 +21,7 @@ use incan_lowering::{
     unit_plan,
 };
 use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, fold_native_frame, source_span};
-use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation, IdentityScope};
+use incan_semantics_core::body_ir::{Block, Body, BodyIrModule, DefaultComputation, IdentityScope};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
@@ -73,11 +73,17 @@ struct CheckedFixtureReceipt {
 
 type CheckedScope = Weak<IdentityScope>;
 
+/// One checked role of one owner.
+type CheckedOwner = (CheckedBodyRole, CompilerNodeId);
+
 /// Observe only allocations the real checked reader materializes. Weak references leave ownership with the reader.
+/// A template that several generic instances share is decoded once, so its statements are kept to prove that a
+/// repeated instance demand reads the same decoded template.
 #[derive(Debug)]
 struct ObservedSpool {
     source: Arc<SpooledExecutables<File>>,
-    scopes: Mutex<BTreeMap<(CheckedBodyRole, CompilerNodeId), CheckedScope>>,
+    scopes: Mutex<BTreeMap<CheckedOwner, CheckedScope>>,
+    templates: Mutex<BTreeMap<CheckedOwner, Weak<Block>>>,
 }
 
 impl NamespaceExecutableSource for ObservedSpool {
@@ -100,16 +106,26 @@ impl NamespaceExecutableSource for ObservedSpool {
         self.source.identity_for_role(body, role)
     }
 
-    /// Register the actual checked scope of the demanded frame while its executable is still owned.
+    /// Register the actual checked scope of the demanded frame while its executable is still owned. Each owner is
+    /// opened once: a repeated demand is admitted only for an instance of a shared template, and only when the source
+    /// lends the statements it decoded for the first instance.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let body = self.source.demand(frame, demand)?;
-        let observed = self.scopes.lock().map_err(|why| why.to_string())?.insert(
-            (demand.role(), body.direct_call_id.clone()),
-            Arc::downgrade(&body.named_type_identities),
-        );
-        if observed.is_some() {
-            return Err("fixture opened a checked owner twice".into());
+        let owner = (demand.role(), body.direct_call_id.clone());
+        let shared = demand.shares_template(frame);
+        let mut templates = self.templates.lock().map_err(|why| why.to_string())?;
+        let mut scopes = self.scopes.lock().map_err(|why| why.to_string())?;
+        if scopes.contains_key(&owner) {
+            let decoded = templates.get(&owner).and_then(Weak::upgrade);
+            if !shared || !decoded.is_some_and(|block| Arc::ptr_eq(&block, &body.block)) {
+                return Err("fixture opened a checked owner twice".into());
+            }
+            return Ok(body);
         }
+        if shared {
+            templates.insert(owner.clone(), Arc::downgrade(&body.block));
+        }
+        scopes.insert(owner, Arc::downgrade(&body.named_type_identities));
         Ok(body)
     }
 
@@ -274,6 +290,7 @@ fn fixture_layouts(
     let spool = Arc::new(ObservedSpool {
         source,
         scopes: Mutex::default(),
+        templates: Mutex::default(),
     });
     layouts.select_executable(module.module_id.path().into(), spool.clone())?;
     Ok((module, Arc::new(layouts), spool))
