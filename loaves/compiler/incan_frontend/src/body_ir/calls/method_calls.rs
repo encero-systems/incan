@@ -33,9 +33,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return None;
         };
         let owner = super::parameter_types::retained_nominal_identity(&owner_name, self.type_info)?;
-        self.local_nominal_declarations
-            .values()
-            .find(|declaration| &declaration.canonical == owner && declaration.type_parameters.is_empty())?;
+        self.declarations
+            .nominal(owner)
+            .filter(|declaration| declaration.type_parameters.is_empty())?;
         let selected = collect::checked_slot_method_name(self.type_info, owner, name);
         let mut candidates = self
             .local_receiver_methods

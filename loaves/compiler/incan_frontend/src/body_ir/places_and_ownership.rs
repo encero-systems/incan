@@ -112,7 +112,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// cannot authorize a global place.
     pub(super) fn global_place(&self, identity: CanonicalSymbolId, ty: IncanType) -> Option<bir::GlobalPlace> {
         let ty = if self.retain_nominal_carriers {
-            match self.selected_declarations.storage(&identity) {
+            match self.declarations.storage(&identity) {
                 Some(Some(retained)) => retained.clone(),
                 Some(None) => return None,
                 None => ty,
@@ -273,12 +273,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let Some(identity) = parameter_types::retained_nominal_identity(name, self.type_info) else {
             return false;
         };
-        self.local_nominal_declarations
-            .values()
-            .any(|declaration| declaration.canonical == *identity && derives_copy(&declaration.derives))
+        self.declarations
+            .nominal(identity)
+            .is_some_and(|declaration| derives_copy(&declaration.derives))
             || self
-                .local_enum_declarations
-                .get(identity)
+                .declarations
+                .enumeration(identity)
                 .is_some_and(|declaration| derives_copy(&declaration.derives))
     }
 

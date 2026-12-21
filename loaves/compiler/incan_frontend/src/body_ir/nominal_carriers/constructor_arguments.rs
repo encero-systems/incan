@@ -3,7 +3,7 @@
 use super::{
     CanonicalSymbolId, Identities, IncanType, bir, retain_declared_return_type, retain_return_type_identities,
 };
-use crate::body_ir::context_declarations::ContextDeclarations;
+use crate::body_ir::declaration_index::ContextIndex;
 use incan_semantics_core::CompilerNodeId;
 use incan_semantics_core::body_ir::NominalLookup;
 use std::collections::BTreeMap;
@@ -42,7 +42,7 @@ impl ConstructorCarrier {
 /// The constructors of a module's own nominal types and of those its context declares, by checked identity.
 pub(super) struct ConstructorCarriers<'a> {
     own: BTreeMap<CanonicalSymbolId, ConstructorCarrier>,
-    context: &'a ContextDeclarations<'a>,
+    context: ContextIndex<'a>,
 }
 
 impl ConstructorCarriers<'_> {
@@ -53,7 +53,7 @@ impl ConstructorCarriers<'_> {
 }
 
 /// Snapshot the module's declarations before frame qualification changes their carrier names.
-pub(super) fn collect<'a>(module: &bir::BodyIrModule, context: &'a ContextDeclarations<'a>) -> ConstructorCarriers<'a> {
+pub(super) fn collect<'a>(module: &bir::BodyIrModule, context: ContextIndex<'a>) -> ConstructorCarriers<'a> {
     let own = module
         .nominal_declarations
         .iter()

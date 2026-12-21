@@ -8,7 +8,7 @@ use super::{
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Borrow the providing declaration's closed return when published under this exact identity.
     pub(super) fn published_callable_return(&self, identity: &CanonicalSymbolId) -> Option<&IncanType> {
-        self.selected_declarations.callable(identity)?.return_type
+        self.declarations.published_return(identity)
     }
 
     /// Start a fresh builder for one function body, with no locals, scopes, or accumulated facts yet.
@@ -17,8 +17,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             lowering_facts: *lowering_facts,
             native_enum_payload_bindings: HashSet::new(),
             model_constants: lowering_facts.model_constants,
-            local_enum_declarations: lowering_facts.local_enum_declarations,
-            selected_declarations: lowering_facts.selected_declarations,
+            declarations: lowering_facts.declarations,
             type_info: lowering_facts.type_info,
             input_body: Ok(None),
             input_transfer_subjects: std::collections::BTreeSet::new(),
@@ -43,10 +42,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             local_nongeneric_functions: lowering_facts.local_nongeneric_functions,
             local_receiver_methods: lowering_facts.local_receiver_methods,
             local_trait_partials: lowering_facts.local_trait_partials,
-            local_nominal_declarations: lowering_facts.local_nominal_declarations,
-            local_fieldless_enum_declarations: lowering_facts.local_fieldless_enum_declarations,
-            local_value_enum_declarations: lowering_facts.local_value_enum_declarations,
-            published_constants: lowering_facts.published_constants,
             module_identity: lowering_facts.module_identity,
             registry_package: lowering_facts.registry_package,
             provider_operations: lowering_facts.provider_operations,

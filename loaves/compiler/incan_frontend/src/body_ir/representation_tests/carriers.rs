@@ -102,9 +102,10 @@ pub(super) fn assert_independently_retained_newtype_return() -> Result<(), Box<d
     assert!(layouts.is_well_formed_nominal_declaration(&owner));
     let facts = super::TypeCheckInfo::default();
     let method_layout = |loaded: &[bir::BodyIrModule], authored: &[&bir::BodyIrModule]| {
-        let dependencies = super::super::DependencyCallTargets::new(loaded);
-        let (base, authored) = super::super::seed_facts::SeedFacts::select(dependencies.seed_context(authored));
-        super::super::seed_facts::SelectedDeclarations::new(base, &authored, &facts)
+        let context = crate::body_ir::ContextModules::new(loaded, authored);
+        let index = context.unshared_index();
+        let context = context.declarations(index.as_ref());
+        super::super::visible_declarations::VisibleDeclarations::new(context, Default::default(), &facts)
             .newtype_return(&method)
             .map(|result| result.is_some_and(|returned| returned.declaration == &owner))
     };
@@ -130,36 +131,15 @@ pub(super) fn assert_nominal_carrier_maps_stay_shared() -> Result<(), Box<dyn st
     let (program, facts, mut module) = checked_seed(source)?;
     let opaque_carriers = super::opaque_returns::collect(&module, &facts);
     let selected = std::collections::HashSet::new();
-    super::trait_values::retain_inputs(
-        &mut module,
-        &program,
-        &facts,
-        &crate::body_ir::context_declarations::ContextDeclarations::default(),
-        &selected,
-    );
-    super::trait_returns::retain_returns(
-        &mut module,
-        &program,
-        &facts,
-        &crate::body_ir::context_declarations::ContextDeclarations::default(),
-        &selected,
-    );
+    super::trait_values::retain_inputs(&mut module, &program, &facts, Default::default(), &selected);
+    super::trait_returns::retain_returns(&mut module, &program, &facts, Default::default(), &selected);
     super::opaque_returns::retain(&mut module, &opaque_carriers, &selected);
     assert!(
         super::nominal_carriers::return_index_keeps_identity_maps_borrowed(&module),
         "the return index retained a whole canonical map per callable"
     );
-    super::nominal_carriers::retain_return_owners(
-        &mut module,
-        &crate::body_ir::context_declarations::ContextDeclarations::default(),
-        &selected,
-    );
-    super::nominal_carriers::retain(
-        &mut module,
-        &facts,
-        &crate::body_ir::context_declarations::ContextDeclarations::default(),
-        &selected,
-    );
+    super::nominal_carriers::retain_return_owners(&mut module, Default::default(), &selected);
+    super::nominal_carriers::retain(&mut module, &facts, Default::default(), &selected);
     // Keep the original maps shared throughout a second pass that has no new identities to add.
     let identities = module
         .bodies
@@ -172,12 +152,7 @@ pub(super) fn assert_nominal_carrier_maps_stay_shared() -> Result<(), Box<dyn st
         })
         .collect::<Result<std::collections::BTreeMap<_, _>, &'static str>>()?;
 
-    super::nominal_carriers::retain(
-        &mut module,
-        &facts,
-        &crate::body_ir::context_declarations::ContextDeclarations::default(),
-        &selected,
-    );
+    super::nominal_carriers::retain(&mut module, &facts, Default::default(), &selected);
 
     for body in &module.bodies {
         let canonical = body.canonical.as_ref().ok_or("missing retained callable identity")?;
@@ -258,17 +233,57 @@ pub(super) fn assert_package_provider_declaration_retains_own_carrier() -> Resul
         stored_callable_contracts: None,
     };
     let consumer = super::build_body_ir_module(&consumer_program, &consumer_path, &consumer_facts, &consumer_context);
-    // A unit's shared index of its loaded Loaves and a visible source module supply the same declarations.
-    let visible = [&provider];
-    for (loaded, visible) in [(provider_modules.as_slice(), &[][..]), (&[], visible.as_slice())] {
-        let dependencies = crate::body_ir::DependencyCallTargets::new(loaded);
+    // A unit's shared indexes supply the same declarations from a loaded Loaf, an imported source module, and a
+    // completed or following member of an import cycle.
+    let source_modules = || {
+        let mut modules = crate::body_ir::SourceModules::default();
+        modules.add(4, &provider);
+        modules.index_declarations();
+        modules
+    };
+    let members = source_modules();
+    let loaded = crate::body_ir::UnitDeclarations::new(&provider_modules);
+    let mut sources = crate::body_ir::UnitDeclarations::new(&[]);
+    *sources.sources_mut() = source_modules();
+    let none = crate::body_ir::SourceContext::default();
+    let imports = crate::body_ir::SourceContext { imports: &[4], ..none };
+    let completed = crate::body_ir::SourceContext {
+        completed: Some(&members),
+        ..none
+    };
+    let following = crate::body_ir::SourceContext {
+        following: Some((&members, 3)),
+        ..none
+    };
+    let contexts = [
+        loaded.context(none),
+        sources.context(imports),
+        sources.context(completed),
+        sources.context(following),
+    ];
+    for modules in contexts {
+        assert_eq!(modules.declarations(None).nominal(&owner.canonical), Some(owner));
         let context = BodyIrContext {
-            modules: dependencies.seed_context(visible),
+            modules,
             ..consumer_context
         };
         let indexed = super::build_body_ir_module(&consumer_program, &consumer_path, &consumer_facts, &context);
         super::assert_same_module(&consumer, &indexed)?;
     }
+    let unread = [
+        sources.context(none),
+        sources.context(crate::body_ir::SourceContext {
+            imports: &[3, 5],
+            following: Some((&members, 4)),
+            ..none
+        }),
+    ];
+    assert!(
+        unread
+            .iter()
+            .all(|modules| modules.declarations(None).nominal(&owner.canonical).is_none()),
+        "a module read a source module that it does not import"
+    );
     let field = consumer
         .nominal_declarations
         .iter()
@@ -360,7 +375,7 @@ fn assert_conflicting_carrier_owner_is_kept(
     super::nominal_carriers::retain(
         &mut conflict,
         provider_facts,
-        &crate::body_ir::context_declarations::ContextDeclarations::default(),
+        Default::default(),
         &std::collections::HashSet::new(),
     );
     let refused = conflict
@@ -423,7 +438,7 @@ pub(super) fn assert_module_bodies_share_one_identity_map() -> Result<(), Box<dy
     super::nominal_carriers::retain(
         &mut arguments,
         &scope,
-        &crate::body_ir::context_declarations::ContextDeclarations::default(),
+        Default::default(),
         &std::collections::HashSet::new(),
     );
     let mut extra_maps = 0;

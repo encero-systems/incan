@@ -3,7 +3,7 @@
 //! Source names remain diagnostics. Carrier keys encode a checked nominal identity and are accompanied by that
 //! identity in each frame's existing type map. Legacy checker tables and generated source are never changed.
 
-use crate::body_ir::context_declarations::ContextDeclarations;
+use crate::body_ir::declaration_index::ContextIndex;
 use constructor_arguments::ConstructorCarriers;
 use incan_semantics_core::body_ir::NominalLookup;
 use std::collections::{BTreeMap, HashSet};
@@ -68,7 +68,7 @@ pub(super) fn retain_declared_type(ty: &mut IncanType, identities: &dyn NominalL
 pub(super) fn retain(
     module: &mut bir::BodyIrModule,
     facts: &TypeCheckInfo,
-    context: &ContextDeclarations<'_>,
+    context: ContextIndex<'_>,
     selected: &HashSet<CanonicalSymbolId>,
 ) {
     retain_return_owners(module, context, selected);
@@ -890,7 +890,7 @@ fn retain_pattern(pattern: &mut bir::Pattern, identities: &dyn NominalLookup) {
 /// declaration-owned identities; final carrier qualification still runs after return witnesses have settled.
 pub(super) fn retain_return_owners(
     module: &mut bir::BodyIrModule,
-    context: &ContextDeclarations<'_>,
+    context: ContextIndex<'_>,
     selected: &HashSet<CanonicalSymbolId>,
 ) {
     let returns = return_carriers(module, context);

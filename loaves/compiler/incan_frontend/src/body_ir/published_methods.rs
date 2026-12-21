@@ -33,11 +33,11 @@ impl BorrowedMethod<'_> {
     }
 }
 
-/// Index receiver-only immutable method frames by their exact retained owner.
+/// Visit the immutable method frames that take only their receiver, each with its exact retained owner.
 /// An accepted frame must agree with the declaration anchor, origin and checked receiver type.
 pub(super) fn collect_module<'a>(
     module: &'a bir::BodyIrModule,
-    methods: &mut std::collections::HashMap<&'a CanonicalSymbolId, Vec<BorrowedMethod<'a>>>,
+    mut add: impl FnMut(&'a CanonicalSymbolId, BorrowedMethod<'a>),
 ) {
     let owners: std::collections::HashSet<_> = module.nominal_declarations.iter().map(|item| &item.canonical).collect();
     for body in module.callable_declaration_frames() {
@@ -64,11 +64,14 @@ pub(super) fn collect_module<'a>(
         {
             continue;
         }
-        methods.entry(owner).or_default().push(BorrowedMethod {
+        add(
             owner,
-            canonical: identity,
-            return_type: &body.return_type,
-        });
+            BorrowedMethod {
+                owner,
+                canonical: identity,
+                return_type: &body.return_type,
+            },
+        );
     }
 }
 
@@ -100,8 +103,8 @@ impl BodyBuilder<'_, '_> {
         };
         let owner = super::parameter_types::retained_nominal_identity(&carrier, self.type_info)?;
         let mut candidates = self
-            .selected_declarations
-            .methods(owner)
+            .declarations
+            .receiver_methods(owner)
             .filter(|method| method.canonical.declaration_name == name);
         let selected = candidates.next()?;
         if candidates.any(|candidate| candidate != selected) {

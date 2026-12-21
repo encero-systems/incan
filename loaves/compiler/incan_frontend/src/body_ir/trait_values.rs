@@ -4,7 +4,7 @@
 //! identity, and each checked call retains the concrete carrier occupying that input's declaration slot.
 
 use super::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir};
-use crate::body_ir::context_declarations::ContextDeclarations;
+use crate::body_ir::declaration_index::ContextIndex;
 use incan_semantics_core::body_ir::NominalLookup;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -29,7 +29,7 @@ impl TraitInputs {
 /// The trait inputs of a module's own functions and of the callables its context declares.
 struct InputSignatures<'a> {
     own: HashMap<CanonicalSymbolId, TraitInputs>,
-    context: &'a ContextDeclarations<'a>,
+    context: ContextIndex<'a>,
 }
 
 impl InputSignatures<'_> {
@@ -45,7 +45,7 @@ pub(super) fn retain_inputs(
     module: &mut bir::BodyIrModule,
     program: &ast::Program,
     facts: &TypeCheckInfo,
-    context: &ContextDeclarations<'_>,
+    context: ContextIndex<'_>,
     selected: &HashSet<CanonicalSymbolId>,
 ) {
     let adoptions = super::collect::collect_trait_argument_witnesses(program, facts, &module.nominal_declarations);

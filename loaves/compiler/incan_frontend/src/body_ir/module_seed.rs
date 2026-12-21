@@ -2,7 +2,8 @@
 
 use std::{borrow::Cow, sync::Arc};
 
-use super::seed_facts::{LayeredFacts, SeedFacts, SelectedDeclarations};
+use super::declaration_index::{ContextIndex, DeclarationIndex};
+use super::visible_declarations::VisibleDeclarations;
 use super::{
     BodyIrContext, BodyIrLoweringFacts, CanonicalSymbolId, CompilerNodeId, ContextModules, HashSet, IncanType,
     RetainedTypeLeaf, TypeCheckInfo, ast, bir, body_ir_module_identity, body_is_selected, collect,
@@ -65,72 +66,41 @@ pub(super) fn build_module_seed_observed(
     if let Some(contracts) = stored_callable_contracts {
         contracts.retain_field_storage(&mut nominal_declarations);
     }
+    let unshared = context.unshared_index();
+    let context = context.declarations(unshared.as_ref());
     super::class_inheritance::include_provider_members(&mut nominal_declarations, context);
-    let (base, authored) = SeedFacts::select(context);
-    let selected_declarations = SelectedDeclarations::new(base, &authored, type_info);
-    let enums = enum_declarations
-        .iter()
-        .map(|declaration| (declaration.canonical.clone(), Cow::Borrowed(declaration)))
-        .collect();
-    let local_enum_declarations =
-        LayeredFacts::new([Some(&authored.enums), base.map(|facts| &facts.enums), Some(&enums)]);
     let local_receiver_methods = collect_local_receiver_methods(program, type_info);
     // Immutable values bind to retained layout skeletons before deferred defaults are attached.
-    let imports = LayeredFacts::new([Some(&authored.constants), base.map(|facts| &facts.constants), None]);
-    let constant_declarations = collect::collect_constants(program, type_info, &nominal_declarations, &imports);
-    let constants = local_constants(&constant_declarations);
-    let published_constants = LayeredFacts::new([
-        Some(&constants),
-        Some(&authored.constants),
-        base.map(|facts| &facts.constants),
-    ]);
-    // The local nominal lookup keeps its pre-default skeleton while the module attaches defaults to its output.
-    let nominals = nominal_declarations
-        .iter()
-        .map(|declaration| (declaration.name.clone(), Cow::Owned(declaration.clone())))
-        .collect();
-    let fieldless = fieldless_enum_declarations
-        .iter()
-        .map(|declaration| (declaration.name.clone(), Cow::Borrowed(declaration)))
-        .collect();
-    let values = value_enum_declarations
-        .iter()
-        .map(|declaration| (declaration.name.clone(), Cow::Borrowed(declaration)))
-        .collect();
-    let local_nominal_declarations = LayeredFacts::new([
-        Some(&authored.nominals),
-        base.map(|facts| &facts.nominals),
-        Some(&nominals),
-    ]);
-    let local_fieldless_enum_declarations = LayeredFacts::new([
-        Some(&authored.fieldless_enums),
-        base.map(|facts| &facts.fieldless_enums),
-        Some(&fieldless),
-    ]);
-    let local_value_enum_declarations = LayeredFacts::new([
-        Some(&authored.value_enums),
-        base.map(|facts| &facts.value_enums),
-        Some(&values),
-    ]);
+    let constant_declarations = collect::collect_constants(program, type_info, &nominal_declarations, context);
+    // Bodies read the module's own nominal layouts as they are before defaults are attached to its output.
+    let skeletons = nominal_declarations.clone();
+    let mut own = DeclarationIndex::default();
+    own.add_nominals(0, &skeletons);
+    own.add_enums(
+        0,
+        &enum_declarations,
+        &fieldless_enum_declarations,
+        &value_enum_declarations,
+    );
+    own.add_constants(
+        0,
+        constant_declarations.iter().filter(|constant| reads_as_value(constant)),
+    );
+    let declarations = VisibleDeclarations::new(context, ContextIndex::all(&own), type_info);
     let local_trait_partials = trait_partials::collect(program, type_info);
-    let model_constants = model_constants::collect(program, type_info, &local_nominal_declarations);
+    let model_constants = model_constants::collect(program, type_info, &skeletons);
     let signature_docstrings = signature_reflection::source_docstrings(program, type_info);
     let lowering_facts = BodyIrLoweringFacts {
         stored_callable_contracts,
         model_constants: &model_constants,
         signature_docstrings: &signature_docstrings,
-        local_enum_declarations: &local_enum_declarations,
-        published_constants: &published_constants,
-        selected_declarations: &selected_declarations,
+        declarations: &declarations,
         type_info,
         function_default_sources: &function_default_sources,
         local_function_declarations: &local_function_declarations,
         local_nongeneric_functions: &local_nongeneric_functions,
         local_receiver_methods: &local_receiver_methods,
         local_trait_partials: &local_trait_partials,
-        local_nominal_declarations: &local_nominal_declarations,
-        local_fieldless_enum_declarations: &local_fieldless_enum_declarations,
-        local_value_enum_declarations: &local_value_enum_declarations,
         retain_nominal_carriers,
         module_identity: &module_identity,
         registry_package,
@@ -263,7 +233,7 @@ pub(super) fn build_cycle_declarations(
         program,
         type_info,
         &module.nominal_declarations,
-        &LayeredFacts::default(),
+        ContextIndex::default(),
     );
     module.fieldless_enum_declarations = skeletons.fieldless_enum_declarations;
     module.value_enum_declarations = skeletons.value_enum_declarations;
@@ -283,6 +253,21 @@ pub(super) fn collect_source_storage(
     declarations
 }
 
+/// Whether a read of this module's own constant is lowered as the constant's value. Text and bytes keep their place.
+fn reads_as_value(constant: &bir::ConstantDeclaration) -> bool {
+    matches!(
+        constant.value,
+        bir::Constant::Int(_)
+            | bir::Constant::Float(_)
+            | bir::Constant::Bool(_)
+            | bir::Constant::TypedNumeric(_)
+            | bir::Constant::None
+            | bir::Constant::FrozenAggregate(..)
+            | bir::Constant::NumericNewtype(_)
+            | bir::Constant::RustItem(..)
+    )
+}
+
 /// Preserve explicit input-contract refusals before retaining each body's executable representation facts.
 /// These checks run after decoration has added its bodies and before module-wide representation passes.
 pub(super) fn retain_source_body_contracts(
@@ -299,29 +284,6 @@ pub(super) fn retain_source_body_contracts(
         }
         representation_facts::retain(body);
     }
-}
-
-/// Expose local values whose carrier is already available before building defaults and bodies.
-fn local_constants(
-    local: &[bir::ConstantDeclaration],
-) -> super::seed_facts::Facts<'_, CanonicalSymbolId, bir::Constant> {
-    local
-        .iter()
-        .filter(|declaration| {
-            matches!(
-                declaration.value,
-                bir::Constant::Int(_)
-                    | bir::Constant::Float(_)
-                    | bir::Constant::Bool(_)
-                    | bir::Constant::TypedNumeric(_)
-                    | bir::Constant::None
-                    | bir::Constant::FrozenAggregate(..)
-                    | bir::Constant::NumericNewtype(_)
-                    | bir::Constant::RustItem(..)
-            )
-        })
-        .map(|declaration| (declaration.canonical.clone(), Cow::Borrowed(&declaration.value)))
-        .collect()
 }
 
 /// Lower executable declarations in source order using the module's already collected checked facts. Inline test
@@ -418,7 +380,8 @@ pub(super) fn retain_module_representations(
     retain_checked_standard_dispatch(module, type_info);
     source_comparison::retain_equality_witnesses(module, declared_slots);
     let opaque_carriers = opaque_returns::collect(module, type_info);
-    let context = &super::context_declarations::ContextDeclarations::select(context);
+    let unshared = context.unshared_index();
+    let context = context.declarations(unshared.as_ref());
     // Retain source trait annotations before local opaque propagation replaces return types with model witnesses.
     trait_values::retain_inputs(module, program, type_info, context, selected);
     trait_returns::retain_returns(module, program, type_info, context, selected);

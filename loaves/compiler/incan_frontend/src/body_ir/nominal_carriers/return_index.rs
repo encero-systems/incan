@@ -1,6 +1,6 @@
 //! Index the checked result carriers of declarations before mutating their consumers.
 
-use super::{BTreeMap, CanonicalSymbolId, ContextDeclarations, Identities, IncanType, NominalLookup, bir};
+use super::{BTreeMap, CanonicalSymbolId, ContextIndex, Identities, IncanType, NominalLookup, bir};
 
 /// One declaring frame's checked result and only the canonical bindings needed to interpret that result.
 pub(in crate::body_ir) struct ReturnCarrier {
@@ -27,7 +27,7 @@ impl ReturnCarrier {
 /// The results of a module's own callables and of the callables its context declares.
 pub(super) struct ReturnCarriers<'a> {
     own: BTreeMap<CanonicalSymbolId, ReturnCarrier>,
-    context: &'a ContextDeclarations<'a>,
+    context: ContextIndex<'a>,
 }
 
 impl ReturnCarriers<'_> {
@@ -42,10 +42,7 @@ impl ReturnCarriers<'_> {
 /// A callable's complete canonical map can contain thousands of unrelated bindings. Keeping its `Arc` here makes the
 /// later per-body `Arc::make_mut` copy that whole map. The return type needs only its own nominal leaves, so the index
 /// owns that bounded projection and leaves the frame's canonical map uniquely owned.
-pub(super) fn return_carriers<'a>(
-    module: &bir::BodyIrModule,
-    context: &'a ContextDeclarations<'a>,
-) -> ReturnCarriers<'a> {
+pub(super) fn return_carriers<'a>(module: &bir::BodyIrModule, context: ContextIndex<'a>) -> ReturnCarriers<'a> {
     let own = module
         .callable_declaration_frames()
         .filter_map(|body| Some((body.canonical.clone()?, ReturnCarrier::of(body))))
@@ -104,8 +101,7 @@ pub(in crate::body_ir) fn return_index_keeps_identity_maps_borrowed(module: &bir
         .iter()
         .map(|body| std::sync::Arc::strong_count(&body.named_type_identities))
         .collect::<Vec<_>>();
-    let context = ContextDeclarations::default();
-    let returns = return_carriers(module, &context);
+    let returns = return_carriers(module, ContextIndex::default());
     let borrowed = module
         .bodies
         .iter()

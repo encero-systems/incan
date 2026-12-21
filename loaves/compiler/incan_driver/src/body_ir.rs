@@ -4,7 +4,8 @@ use crate::session::{CompilationAnalysis, CompilationSession, DeferredNamespace,
 use crate::unit::UnitKind;
 use crate::{diagnostics::CliDiagnosticFailure, error::CliError};
 use incan_frontend::body_ir::{
-    CallRebindings, DependencyCallTargets, ProviderCatalogError, ProviderOperationCatalog, apply_body_call_rebindings,
+    CallRebindings, ProviderCatalogError, ProviderOperationCatalog, SourceContext, SourceModules, UnitDeclarations,
+    apply_body_call_rebindings,
 };
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::parsed_module::ParsedModule;
@@ -14,7 +15,7 @@ use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 mod callable_inputs;
@@ -166,7 +167,6 @@ fn lower_with_namespaces(
     mut namespace_bodies: Vec<Option<RetainedNamespace>>,
 ) -> Result<CompilationNamespacePlan, BodyIrError> {
     let authored_start = bodies.len();
-    let dependency_calls = DependencyCallTargets::new(bodies);
     let restored = namespace_bodies.iter().map(Option::is_some).collect::<Vec<_>>();
     let mut provider_operations = ProviderOperationCatalog::from_loaves(session.loaves())?;
     let unit = session.unit();
@@ -186,17 +186,27 @@ fn lower_with_namespaces(
             *remaining_readers.entry(module.file_path.as_path()).or_insert(0usize) += 1;
         }
     }
-    let mut authored = (0..modules.len()).map(|_| None).collect::<Vec<Option<BodyIrModule>>>();
+    // Completed modules stay in place, so the unit's index of them grows with each wave.
+    let authored = (0..modules.len())
+        .map(|_| OnceLock::new())
+        .collect::<Vec<OnceLock<BodyIrModule>>>();
+    let mut declarations = UnitDeclarations::new(bodies);
     let mut plan = CompilationNamespacePlan::default();
     for wave in waves {
+        for &component in &wave {
+            require_completed_imports(&components[component], &authored)?;
+        }
+        let mut members = wave.iter().flat_map(|&component| &components[component].members);
+        if members.any(|&member| namespace_bodies[member].is_none()) {
+            declarations.sources_mut().index_declarations();
+        }
         let lowered = lower_component_wave(
             &wave,
             &components,
             modules,
             analysis.get(),
             &mut namespace_bodies,
-            &dependency_calls,
-            &authored,
+            &declarations,
             &provider_operations,
             &unit.package,
             library_package,
@@ -226,9 +236,11 @@ fn lower_with_namespaces(
             if !restored[index] {
                 incan_semantics_core::body_ir::share_equal_identity_maps(&mut module.bodies);
             }
-            if authored[index].replace(module).is_some() {
+            if authored[index].set(module).is_err() {
                 return Err(BodyIrError::DuplicateModule);
             }
+            let completed = authored[index].get().ok_or(BodyIrError::OmittedModule)?;
+            declarations.sources_mut().add(index, completed);
             if let BodyIrAnalysis::Retiring(analysis) = &mut analysis {
                 let path = modules[index].file_path.as_path();
                 if let Some(remaining) = remaining_readers.get_mut(path) {
@@ -240,11 +252,11 @@ fn lower_with_namespaces(
             }
         }
     }
+    drop(declarations);
     let lowered = authored
         .into_iter()
-        .map(|module| module.ok_or(BodyIrError::OmittedModule))
+        .map(|module| module.into_inner().ok_or(BodyIrError::OmittedModule))
         .collect::<Result<Vec<_>, _>>()?;
-    drop(dependency_calls);
     bodies.extend(lowered);
     let analysis = analysis.get();
     let type_infos = checked_facts(modules, analysis)?;
@@ -359,7 +371,10 @@ fn component_waves(components: &[AuthoredComponent<'_>], module_count: usize) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthoredComponent, BodyIrError, BodyIrModule, Cow, component_waves, imported_modules};
+    use super::{
+        AuthoredComponent, BodyIrError, BodyIrModule, Cow, OnceLock, SourceContext, UnitDeclarations, component_waves,
+        require_completed_imports,
+    };
 
     #[test]
     fn component_waves_do_not_require_dependencies_to_precede_consumers() -> Result<(), String> {
@@ -379,17 +394,24 @@ mod tests {
 
     #[test]
     fn a_component_reads_the_modules_it_imports_where_they_are_kept() -> Result<(), String> {
-        let authored = vec![
-            Some(BodyIrModule::declarations_only("pub::app::models".to_string())),
-            None,
+        let authored = [
+            OnceLock::from(BodyIrModule::declarations_only("pub::app::models".to_string())),
+            OnceLock::new(),
         ];
         let component = AuthoredComponent {
             members: vec![1],
             dependencies: Cow::Borrowed(&[0]),
         };
-        let imported = imported_modules(&component, &authored)?;
-        let read: &BodyIrModule = &imported[0];
-        let kept = authored[0].as_ref().ok_or("the imported module is missing")?;
+        require_completed_imports(&component, &authored)?;
+        let kept = authored[0].get().ok_or("the imported module is missing")?;
+        let mut declarations = UnitDeclarations::new(&[]);
+        declarations.sources_mut().add(0, kept);
+        declarations.sources_mut().index_declarations();
+        let context = declarations.context(SourceContext {
+            imports: &component.dependencies,
+            ..SourceContext::default()
+        });
+        let read = context.iter().next().ok_or("the component read no module")?;
         assert!(
             std::ptr::eq(read, kept),
             "a component must read an imported module in place, not a copy of it"
@@ -416,9 +438,21 @@ mod tests {
             matches!(error, BodyIrError::CyclicComponents)
                 && error.to_string() == "Body IR source component graph remains cyclic after import-cycle grouping"
         }));
-        let imported = imported_modules(&cyclic[0], &[None, None]);
+        let imported = require_completed_imports(&cyclic[0], &[OnceLock::new(), OnceLock::new()]);
         assert!(imported.is_err_and(|error| matches!(error, BodyIrError::IncompleteDependency)));
     }
+}
+
+/// Refuse a component whose imports are not all lowered: their declarations would be missing without a trace.
+fn require_completed_imports(
+    component: &AuthoredComponent<'_>,
+    authored: &[OnceLock<BodyIrModule>],
+) -> Result<(), BodyIrError> {
+    let mut imports = component.dependencies.iter();
+    if imports.any(|&import| authored[import].get().is_none()) {
+        return Err(BodyIrError::IncompleteDependency);
+    }
+    Ok(())
 }
 
 /// An authored module and whether a retained body's imported call locations changed for this activation.
@@ -440,8 +474,7 @@ fn lower_component_wave(
     modules: &[ParsedModule],
     analysis: &CompilationAnalysis,
     namespace_bodies: &mut [Option<RetainedNamespace>],
-    dependency_calls: &DependencyCallTargets<'_>,
-    authored: &[Option<BodyIrModule>],
+    declarations: &UnitDeclarations<'_>,
     provider_operations: &ProviderOperationCatalog,
     registry_package: &str,
     library_package: Option<&str>,
@@ -479,8 +512,7 @@ fn lower_component_wave(
                             modules,
                             analysis,
                             retained,
-                            dependency_calls,
-                            authored,
+                            declarations,
                             provider_operations,
                             registry_package,
                             library_package,
@@ -504,40 +536,39 @@ fn lower_component_wave(
     })
 }
 
-/// Borrow retained cycle peers and prepare declarations only for peers this pass has yet to lower.
-fn cycle_peer_declarations<'a>(
+/// Index the cycle members from `start` on for the members that are lowered before them: a retained member's body, or
+/// the declarations of one that this pass has yet to lower.
+fn index_following_members<'a>(
     members: &[usize],
+    start: usize,
     retained: &'a [Option<RetainedNamespace>],
-    pending: &'a mut [Option<BodyIrModule>],
+    pending: &'a [OnceLock<BodyIrModule>],
     modules: &[ParsedModule],
     analysis: &CompilationAnalysis,
     library_package: Option<&str>,
-) -> Result<Vec<&'a BodyIrModule>, BodyIrError> {
-    members
-        .iter()
-        .zip(retained)
-        .zip(pending)
-        .map(
-            |((&peer, retained), declarations)| -> Result<&BodyIrModule, BodyIrError> {
-                if let Some(retained) = retained {
-                    return Ok(retained.body.as_ref());
-                }
-                if let Some(declarations) = declarations {
-                    return Ok(declarations);
-                }
-                let module = &modules[peer];
-                let checked = analysis
-                    .type_info_for_path(&module.file_path)
-                    .ok_or(BodyIrError::MissingAnalysis)?;
-                Ok(declarations.insert(incan_frontend::body_ir::build_cycle_declarations(
-                    &module.ast,
-                    &module.path_segments,
-                    checked,
-                    library_package,
-                )))
-            },
-        )
-        .collect()
+) -> Result<SourceModules<'a>, BodyIrError> {
+    let mut following = SourceModules::default();
+    for position in start..members.len() {
+        if let Some(retained) = &retained[position] {
+            following.add(position, &retained.body);
+            continue;
+        }
+        let module = &modules[members[position]];
+        let checked = analysis
+            .type_info_for_path(&module.file_path)
+            .ok_or(BodyIrError::MissingAnalysis)?;
+        let declarations = pending[position].get_or_init(|| {
+            incan_frontend::body_ir::build_cycle_declarations(
+                &module.ast,
+                &module.path_segments,
+                checked,
+                library_package,
+            )
+        });
+        following.add(position, declarations);
+    }
+    following.index_declarations();
+    Ok(following)
 }
 
 /// Lower one source component serially against immutable external dependencies, preserving cycle peer declarations.
@@ -550,8 +581,7 @@ fn lower_component(
     modules: &[ParsedModule],
     analysis: &CompilationAnalysis,
     mut retained: Vec<Option<RetainedNamespace>>,
-    dependency_calls: &DependencyCallTargets<'_>,
-    authored: &[Option<BodyIrModule>],
+    declarations: &UnitDeclarations<'_>,
     provider_operations: &ProviderOperationCatalog,
     registry_package: &str,
     library_package: Option<&str>,
@@ -559,114 +589,159 @@ fn lower_component(
     stored_callable_contracts: &incan_frontend::typechecker::StoredCallableContracts,
 ) -> Result<Vec<LoweredSource>, BodyIrError> {
     // The context is read in place: the dependency Loaves' modules, the imported source modules, this component's
-    // completed members and, while a cycle member is lowered, the declarations of the peers that follow it.
-    let imported = imported_modules(component, authored)?;
-    let mut completed: Vec<BodyIrModule> = Vec::with_capacity(component.members.len());
-    let mut changed_calls = Vec::with_capacity(component.members.len());
-    let mut executables = Vec::with_capacity(component.members.len());
-    let mut pending = Vec::with_capacity(component.members.len());
-    pending.resize_with(component.members.len(), || None);
-    for (position, &index) in component.members.iter().enumerate() {
-        let module = &modules[index];
-        pending[position] = None;
-        if let Some(restored) = retained[position].take() {
-            let borrowed = imported.iter().copied().chain(&completed).collect::<Vec<_>>();
-            let (restored_body, changed, executable) =
-                prepare_retained_source(module, restored, dependency_calls, &borrowed);
+    // completed members and, while a cycle member is lowered, the declarations of the members that follow it.
+    let count = component.members.len();
+    let empty_slots = || {
+        (0..count)
+            .map(|_| OnceLock::new())
+            .collect::<Vec<OnceLock<BodyIrModule>>>()
+    };
+    let completed = empty_slots();
+    let mut completed_index = SourceModules::default();
+    let pending = empty_slots();
+    let mut changed_calls = Vec::with_capacity(count);
+    let mut executables = Vec::with_capacity(count);
+    let imports = SourceContext {
+        imports: &component.dependencies,
+        ..SourceContext::default()
+    };
+    while changed_calls.len() < count {
+        let start = changed_calls.len();
+        if let Some(restored) = retained[start].take() {
+            let sources = SourceContext {
+                completed: Some(&completed_index),
+                ..imports
+            };
+            let (restored, changed, executable) =
+                prepare_retained_source(&modules[component.members[start]], restored, declarations, sources);
             changed_calls.push(changed);
-            completed.push(restored_body);
             executables.push(executable);
+            keep_completed(&completed, start, restored, &mut completed_index)?;
             continue;
         }
-        let facts = analysis
-            .type_info_for_path(&module.file_path)
-            .ok_or(BodyIrError::MissingAnalysis)?;
-        let peers = cycle_peer_declarations(
-            &component.members[position + 1..],
-            &retained[position + 1..],
-            &mut pending[position + 1..],
+        // Consecutive members without a retained body share one index of the members that follow them.
+        let end = (start..count)
+            .find(|&member| retained[member].is_some())
+            .unwrap_or(count);
+        let following = index_following_members(
+            &component.members,
+            start + 1,
+            &retained,
+            &pending,
             modules,
             analysis,
             library_package,
         )?;
-        let lowered = {
-            let borrowed = imported
-                .iter()
-                .copied()
-                .chain(&completed)
-                .chain(peers)
-                .collect::<Vec<_>>();
+        for position in start..end {
+            completed_index.index_declarations();
+            let sources = SourceContext {
+                completed: Some(&completed_index),
+                following: Some((&following, position)),
+                ..imports
+            };
             let context = incan_frontend::body_ir::BodyIrContext {
-                modules: dependency_calls.seed_context(&borrowed),
+                modules: declarations.context(sources),
                 provider_operations,
                 registry_package: Some(registry_package),
                 library_package,
                 include_inline_tests,
                 stored_callable_contracts: Some(stored_callable_contracts),
             };
-            if let Some(directory) = std::env::var_os("INCAN_BODY_IR_FREE_BASELINE") {
-                incan_frontend::body_ir::verify_free_function_inputs(
-                    &module.ast,
-                    &module.path_segments,
-                    facts,
-                    &context,
-                    std::path::Path::new(&directory),
-                )
-                .map_err(|error| BodyIrError::FreeFunctionBaseline(error.to_string()))?;
-            }
-            let _invocation = tracing::trace_span!(
-                target: "incan::invocation",
-                "incan_driver::build_body_ir_module",
-                module = index,
-                file = %module.file_path.display(),
-            )
-            .entered();
-            let mut lowered = incan_frontend::body_ir::build_body_ir_module_unsettled(
-                &module.ast,
-                &module.path_segments,
-                facts,
-                &context,
-            );
-            // A changed dependency declaration span can invalidate this namespace while leaving an exact scalar body
-            // reusable. That retained body still carries the dependency's previous edit-local canonical locator, so a
-            // newly assembled module needs the same rebinding as a whole-module restore before native planning.
-            tracing::trace_span!(
-                target: "incan::invocation",
-                "incan_driver::refresh_body_ir_dependency_calls",
-                file = %module.file_path.display(),
-                restored = false,
-            )
-            .in_scope(|| {
-                dependency_calls.refresh(&mut lowered, &borrowed, None);
-            });
-            lowered
-        };
-        completed.push(lowered);
-        changed_calls.push(CallRebindings::new());
-        executables.push(None);
+            let index = component.members[position];
+            let lowered = lower_source_module(index, &modules[index], analysis, &context, |module| {
+                declarations.refresh(module, sources, None);
+            })?;
+            changed_calls.push(CallRebindings::new());
+            executables.push(None);
+            keep_completed(&completed, position, lowered, &mut completed_index)?;
+        }
     }
-    Ok(component
+    drop(completed_index);
+    component
         .members
         .iter()
         .copied()
         .zip(completed)
         .zip(changed_calls)
         .zip(executables)
-        .map(|(((index, module), rebound_calls), executable)| LoweredSource {
-            index,
-            module,
-            rebound_calls,
-            executable,
+        .map(|(((index, module), rebound_calls), executable)| {
+            Ok(LoweredSource {
+                index,
+                module: module.into_inner().ok_or(BodyIrError::OmittedModule)?,
+                rebound_calls,
+                executable,
+            })
         })
-        .collect())
+        .collect()
+}
+
+/// Keep a completed member in its place, where the members after it read it.
+fn keep_completed<'a>(
+    completed: &'a [OnceLock<BodyIrModule>],
+    position: usize,
+    module: BodyIrModule,
+    index: &mut SourceModules<'a>,
+) -> Result<(), BodyIrError> {
+    completed[position]
+        .set(module)
+        .map_err(|_| BodyIrError::DuplicateModule)?;
+    let module = completed[position].get().ok_or(BodyIrError::OmittedModule)?;
+    // A component of one member has no reader after it.
+    if completed.len() > 1 {
+        index.add(position, module);
+    }
+    Ok(())
+}
+
+/// Lower one source module, then point its imported calls at their current locations with `refresh`.
+fn lower_source_module(
+    index: usize,
+    module: &ParsedModule,
+    analysis: &CompilationAnalysis,
+    context: &incan_frontend::body_ir::BodyIrContext<'_>,
+    refresh: impl FnOnce(&mut BodyIrModule),
+) -> Result<BodyIrModule, BodyIrError> {
+    let facts = analysis
+        .type_info_for_path(&module.file_path)
+        .ok_or(BodyIrError::MissingAnalysis)?;
+    if let Some(directory) = std::env::var_os("INCAN_BODY_IR_FREE_BASELINE") {
+        incan_frontend::body_ir::verify_free_function_inputs(
+            &module.ast,
+            &module.path_segments,
+            facts,
+            context,
+            std::path::Path::new(&directory),
+        )
+        .map_err(|error| BodyIrError::FreeFunctionBaseline(error.to_string()))?;
+    }
+    let _invocation = tracing::trace_span!(
+        target: "incan::invocation",
+        "incan_driver::build_body_ir_module",
+        module = index,
+        file = %module.file_path.display(),
+    )
+    .entered();
+    let mut lowered =
+        incan_frontend::body_ir::build_body_ir_module_unsettled(&module.ast, &module.path_segments, facts, context);
+    // A changed dependency declaration span can invalidate this namespace while leaving an exact scalar body
+    // reusable. That retained body still carries the dependency's previous edit-local canonical locator, so a
+    // newly assembled module needs the same rebinding as a whole-module restore before native planning.
+    tracing::trace_span!(
+        target: "incan::invocation",
+        "incan_driver::refresh_body_ir_dependency_calls",
+        file = %module.file_path.display(),
+        restored = false,
+    )
+    .in_scope(|| refresh(&mut lowered));
+    Ok(lowered)
 }
 
 /// Resolve the imported declarations before applying locator changes to available code and declaration defaults.
 fn prepare_retained_source(
     source: &ParsedModule,
     retained: RetainedNamespace,
-    dependencies: &DependencyCallTargets<'_>,
-    authored: &[&BodyIrModule],
+    declarations: &UnitDeclarations<'_>,
+    sources: SourceContext<'_>,
 ) -> (BodyIrModule, CallRebindings, Option<DeferredNamespace>) {
     let mut module = Arc::unwrap_or_clone(retained.body);
     let _trace = tracing::trace_span!(
@@ -675,7 +750,7 @@ fn prepare_retained_source(
     )
     .entered();
     let changes = if retained.executable.is_some() {
-        let changes = dependencies.select(authored, retained.call_targets.as_deref().unwrap_or_default());
+        let changes = declarations.select(sources, retained.call_targets.as_deref().unwrap_or_default());
         if !changes.is_empty() {
             for body in &mut module.bodies {
                 apply_body_call_rebindings(body, &changes, false);
@@ -683,21 +758,9 @@ fn prepare_retained_source(
         }
         changes
     } else {
-        dependencies.refresh(&mut module, authored, retained.call_targets.as_deref())
+        declarations.refresh(&mut module, sources, retained.call_targets.as_deref())
     };
     (module, changes, retained.executable)
-}
-
-/// The completed source modules `component` imports, in import order, read where `authored` keeps them.
-fn imported_modules<'a>(
-    component: &AuthoredComponent<'_>,
-    authored: &'a [Option<BodyIrModule>],
-) -> Result<Vec<&'a BodyIrModule>, BodyIrError> {
-    component
-        .dependencies
-        .iter()
-        .map(|&dependency| authored[dependency].as_ref().ok_or(BodyIrError::IncompleteDependency))
-        .collect()
 }
 
 /// Construct authored source bodies through compilation's sequential module boundary.

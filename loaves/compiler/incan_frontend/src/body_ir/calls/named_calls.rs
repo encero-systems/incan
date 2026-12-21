@@ -1027,7 +1027,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             return true;
         }
-        self.lowering_facts.local_nominal_declarations.values().any(|owner| {
+        self.declarations.field_owners(field).any(|owner| {
             owner
                 .field_identities
                 .iter()

@@ -2,23 +2,18 @@
 
 use incan_semantics_core::body_ir as bir;
 
-use super::seed_facts::SeedFacts;
-
-/// Every module of a [`ContextModules`] view in order: the loaded modules, then the borrowed ones.
-pub type ContextModulesIter<'a> = std::iter::Chain<
-    std::slice::Iter<'a, bir::BodyIrModule>,
-    std::iter::Copied<std::slice::Iter<'a, &'a bir::BodyIrModule>>,
->;
+use super::declaration_index::{ContextIndex, DeclarationIndex};
 
 /// The Body IR modules a module is lowered against: a run of modules kept together, then modules kept elsewhere.
 ///
 /// A compilation lowers each source component against the same dependency Loaves and against the source modules the
-/// component imports. The view reads both where they are kept, so a component never copies the context it reads.
+/// component imports. The view reads both where they are kept, so a component never copies the context it reads. A
+/// lowering pass supplies a view of its shared indexes instead ([`super::UnitDeclarations`]).
 #[derive(Clone, Copy, Default)]
 pub struct ContextModules<'a> {
     loaded: &'a [bir::BodyIrModule],
     borrowed: &'a [&'a bir::BodyIrModule],
-    seed_facts: Option<&'a SeedFacts<'a>>,
+    index: Option<ContextIndex<'a>>,
 }
 
 impl<'a> ContextModules<'a> {
@@ -27,46 +22,36 @@ impl<'a> ContextModules<'a> {
         Self {
             loaded,
             borrowed,
-            seed_facts: None,
+            index: None,
         }
     }
 
-    /// Reuse the unit owner's loaded roster index and admit the authored modules visible to this component.
-    pub(super) fn with_dependency_index(
-        loaded: &'a [bir::BodyIrModule],
-        seed_facts: &'a SeedFacts<'a>,
-        borrowed: &'a [&'a bir::BodyIrModule],
-    ) -> Self {
+    /// View the modules that a lowering pass has indexed.
+    pub(super) fn indexed(index: ContextIndex<'a>) -> Self {
         Self {
-            loaded,
-            borrowed,
-            seed_facts: Some(seed_facts),
+            index: Some(index),
+            ..Self::default()
         }
     }
 
-    /// The loaded roster's reusable fact index, if the caller owns a tracked lowering pass.
-    pub(super) fn dependency_facts(&self) -> Option<&'a SeedFacts<'a>> {
-        self.seed_facts
+    /// Index the modules of a view that no lowering pass has indexed. [`Self::declarations`] reads the result.
+    pub(super) fn unshared_index(self) -> Option<DeclarationIndex<'a>> {
+        self.index.is_none().then(|| DeclarationIndex::of(self.iter()))
     }
 
-    /// The source modules selected by this component and any already checked cycle peers.
-    pub(super) fn borrowed(&self) -> &'a [&'a bir::BodyIrModule] {
-        self.borrowed
+    /// The declarations of these modules, from the shared indexes or else from `unshared`.
+    pub(super) fn declarations(self, unshared: Option<&'a DeclarationIndex<'a>>) -> ContextIndex<'a> {
+        self.index
+            .or_else(|| unshared.map(ContextIndex::all))
+            .unwrap_or_default()
     }
 
     /// Every module in order: the loaded modules, then the borrowed ones.
-    pub fn iter(self) -> ContextModulesIter<'a> {
-        self.loaded.iter().chain(self.borrowed.iter().copied())
-    }
-}
-
-impl<'a> IntoIterator for ContextModules<'a> {
-    type Item = &'a bir::BodyIrModule;
-    type IntoIter = ContextModulesIter<'a>;
-
-    /// Iterate the loaded modules, then the borrowed ones, as `iter` does.
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
+    pub fn iter(self) -> impl Iterator<Item = &'a bir::BodyIrModule> {
+        self.loaded
+            .iter()
+            .chain(self.borrowed.iter().copied())
+            .chain(self.index.unwrap_or_default().modules())
     }
 }
 
