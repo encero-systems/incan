@@ -1,5 +1,7 @@
 //! Resolution of source type annotations and rendering of checked types as Rust arguments.
 
+use crate::ast::Spanned;
+
 use super::{
     CallableParam, CollectionTypeId, ResolvedType, RustImportBindingKind, RustItemInfo, SemanticSourceTargetKind,
     SymbolKind, SymbolTable, Type, UNION_TYPE_NAME, collections, numerics, surface_types, union_ty,
@@ -77,25 +79,19 @@ where
         )
     };
     let value_slot = |annotation: &Type, resolved: ResolvedType, mutable: bool| {
-        if is_callable_view_annotation(annotation, is_callable_annotation) || is_callable_alias_annotation(annotation) {
-            let carrier = if mutable {
-                incan_semantics_core::MUTABLE_CALLABLE_STORAGE
-            } else {
-                incan_semantics_core::OWNED_CALLABLE_STORAGE
-            };
-            ResolvedType::Generic(carrier.to_owned(), vec![resolved])
-        } else {
-            resolved
-        }
+        stored_callable_type(
+            annotation,
+            resolved,
+            mutable,
+            is_callable_annotation,
+            is_callable_alias_annotation,
+        )
     };
     match ty {
         Type::Qualified(segments) => resolve_qualified_rust_type_path(segments, symbols),
         Type::Dotted(segments) => resolve_qualified_type(segments).unwrap_or(ResolvedType::Unknown),
         Type::Simple(name) => resolve_simple_type(name, symbols),
-        Type::ConstrainedPrimitive(name, _) => {
-            let base = Type::Simple(name.clone());
-            resolve(&base)
-        }
+        Type::ConstrainedPrimitive(name, _) => resolve_simple_type(name, symbols),
         Type::Generic(name, args) => {
             if let [argument] = args.as_slice()
                 && is_callable_annotation(name)
@@ -155,27 +151,7 @@ where
             }
         }
         Type::IntLiteral(value) => ResolvedType::TypeVar(value.repr.clone()),
-        Type::Function(params, ret) => {
-            // A `mut`-marked parameter keeps its type and carries the marker on the callable parameter (#1790).
-            let resolved_params: Vec<_> = params
-                .iter()
-                .map(|param| match &param.node {
-                    Type::SignatureParameter(parameter) => CallableParam::named_with_default(
-                        parameter.name.clone(),
-                        value_slot(&parameter.ty.node, resolve(&parameter.ty.node), parameter.is_mut),
-                        parameter.kind,
-                        parameter.omittable,
-                    )
-                    .with_mut(parameter.is_mut),
-                    Type::MutParam(inner) => {
-                        CallableParam::positional(value_slot(&inner.node, resolve(&inner.node), true)).with_mut(true)
-                    }
-                    other => CallableParam::positional(value_slot(other, resolve(other), false)),
-                })
-                .collect();
-            let resolved_ret = value_slot(&ret.node, resolve(&ret.node), false);
-            ResolvedType::Function(resolved_params, Box::new(resolved_ret))
-        }
+        Type::Function(params, ret) => resolve_function_annotation(params, &ret.node, &resolve, &value_slot),
         Type::AsyncFunction(_) => ResolvedType::Unknown,
         Type::SignatureParameter(parameter) => resolve(&parameter.ty.node),
         Type::Ref(inner) => ResolvedType::Ref(Box::new(resolve(&inner.node))),
@@ -194,6 +170,52 @@ where
         Type::SelfType => ResolvedType::SelfType,
         Type::Infer => ResolvedType::CallSiteInfer,
     }
+}
+
+/// Retain an owned or mutable carrier only for a checked callable view or its authenticated alias.
+fn stored_callable_type(
+    annotation: &Type,
+    resolved: ResolvedType,
+    mutable: bool,
+    is_callable_annotation: &impl Fn(&str) -> bool,
+    is_callable_alias_annotation: &impl Fn(&Type) -> bool,
+) -> ResolvedType {
+    if is_callable_view_annotation(annotation, is_callable_annotation) || is_callable_alias_annotation(annotation) {
+        let carrier = if mutable {
+            incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+        } else {
+            incan_semantics_core::OWNED_CALLABLE_STORAGE
+        };
+        ResolvedType::Generic(carrier.to_owned(), vec![resolved])
+    } else {
+        resolved
+    }
+}
+
+/// Preserve the parameter names, defaults, and mutability that belong to a checked callable annotation.
+fn resolve_function_annotation(
+    params: &[Spanned<Type>],
+    ret: &Type,
+    resolve: &impl Fn(&Type) -> ResolvedType,
+    value_slot: &impl Fn(&Type, ResolvedType, bool) -> ResolvedType,
+) -> ResolvedType {
+    let resolved_params = params
+        .iter()
+        .map(|param| match &param.node {
+            Type::SignatureParameter(parameter) => CallableParam::named_with_default(
+                parameter.name.clone(),
+                value_slot(&parameter.ty.node, resolve(&parameter.ty.node), parameter.is_mut),
+                parameter.kind,
+                parameter.omittable,
+            )
+            .with_mut(parameter.is_mut),
+            Type::MutParam(inner) => {
+                CallableParam::positional(value_slot(&inner.node, resolve(&inner.node), true)).with_mut(true)
+            }
+            other => CallableParam::positional(value_slot(other, resolve(other), false)),
+        })
+        .collect();
+    ResolvedType::Function(resolved_params, Box::new(value_slot(ret, resolve(ret), false)))
 }
 
 /// Authenticate the trait constructor at a stored slot; a bare arrow retains its existing pointer representation.
@@ -233,9 +255,7 @@ where
             })
         {
             // Source facades keep their wrapped-field contract; other native containers keep their canonical path.
-            let source_surface =
-                surface_types::from_str(name).is_some_and(surface_types::field_access_reads_wrapped_value);
-            if source_surface {
+            if is_wrapped_field_surface(name) {
                 return ResolvedType::Generic(name.to_owned(), resolved_args);
             }
             for arg in &mut resolved_args {
@@ -252,12 +272,7 @@ where
                     });
                 }
             }
-            let base = if rust_generic_preserves_nominal_ir(info) {
-                name.to_owned()
-            } else {
-                info.path.clone()
-            };
-            return ResolvedType::Generic(base, resolved_args);
+            return ResolvedType::Generic(rust_generic_base(name, info).to_owned(), resolved_args);
         }
         let rendered_args = resolved_args.iter().map(render_rust_arg).collect::<Vec<_>>().join(", ");
         return ResolvedType::RustPath(format!("{}<{rendered_args}>", info.path));
@@ -309,6 +324,21 @@ fn resolve_simple_type(name: &str, symbols: &SymbolTable) -> ResolvedType {
         Some(SymbolKind::Type(_) | SymbolKind::Trait(_)) => ResolvedType::Named(name.to_owned()),
         _ => ResolvedType::TypeVar(name.to_owned()),
     }
+}
+
+/// The base a structured application of the Rust item `info` keeps: the name its import bound for a `Box` or a source
+/// facade, else the item's canonical path.
+pub(crate) fn rust_generic_base<'a>(name: &'a str, info: &'a RustItemInfo) -> &'a str {
+    if rust_generic_preserves_nominal_ir(info) || is_wrapped_field_surface(name) {
+        name
+    } else {
+        &info.path
+    }
+}
+
+/// Whether `name` spells a source facade whose field access reads the value it wraps.
+fn is_wrapped_field_surface(name: &str) -> bool {
+    surface_types::from_str(name).is_some_and(surface_types::field_access_reads_wrapped_value)
 }
 
 /// Return whether one compiler-owned Rust generic keeps its structured semantic IR representation.
@@ -366,6 +396,9 @@ fn render_rust_arg<'a>(
     names: Option<&dyn Fn(&'a str) -> &'a str>,
     preserve_provider: bool,
 ) -> String {
+    if let Some(signature) = ty.stored_callable_signature() {
+        return render_rust_arg(signature, names, preserve_provider);
+    }
     let nested = |ty| render_rust_arg(ty, names, preserve_provider);
     let nominal = |name| names.map_or(name, |spell| spell(name));
     match ty {

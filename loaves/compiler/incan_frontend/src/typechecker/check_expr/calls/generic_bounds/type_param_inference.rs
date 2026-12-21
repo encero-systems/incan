@@ -454,33 +454,14 @@ impl TypeChecker {
             if let Some(details) = bound_details_by_param.get(type_param)
                 && !details.is_empty()
             {
-                // Inferred hash requirements retain the hash-key diagnostic (#1758). A callable can carry either
-                // bound individually when it forwards a written requirement from another source callable.
-                let inferred_hash = details
-                    .iter()
-                    .filter(|bound| bound.inferred && is_hash_key_bound(bound))
-                    .collect::<Vec<_>>();
-                if !inferred_hash.is_empty() {
-                    match self.active_type_param_name(actual_ty) {
-                        Some(placeholder) => self.refuse_type_parameter_without_hash_bounds(
-                            (func_name, project_source),
-                            type_param,
-                            placeholder,
-                            &inferred_hash,
-                            bindings,
-                            call_span,
-                        ),
-                        None => {
-                            let required = inferred_hash
-                                .iter()
-                                .filter_map(|bound| derives::from_str(&bound.name))
-                                .collect::<Vec<_>>();
-                            self.refuse_type_argument_missing_hash_derives(
-                                func_name, type_param, actual_ty, &required, call_span,
-                            );
-                        }
-                    }
-                }
+                self.emit_inferred_hash_bound_errors(
+                    (func_name, project_source),
+                    type_param,
+                    actual_ty,
+                    details,
+                    bindings,
+                    call_span,
+                );
                 for bound in details
                     .iter()
                     .filter(|bound| !(bound.inferred && is_hash_key_bound(bound)))
@@ -580,6 +561,45 @@ impl TypeChecker {
                             )
                         });
                     self.errors.push(self.explain_comparison_bound(error, actual_ty, bound));
+                }
+            }
+        }
+    }
+
+    /// Report inferred hash requirements with their original binder or concrete derive diagnostics.
+    fn emit_inferred_hash_bound_errors(
+        &mut self,
+        (func_name, project_source): (&str, bool),
+        type_param: &str,
+        actual_ty: &ResolvedType,
+        details: &[crate::symbols::TypeBoundInfo],
+        bindings: &std::collections::HashMap<String, ResolvedType>,
+        call_span: Span,
+    ) {
+        // Inferred hash requirements retain the hash-key diagnostic (#1758). A callable can carry either
+        // bound individually when it forwards a written requirement from another source callable.
+        let inferred_hash = details
+            .iter()
+            .filter(|bound| bound.inferred && is_hash_key_bound(bound))
+            .collect::<Vec<_>>();
+        if !inferred_hash.is_empty() {
+            match self.active_type_param_name(actual_ty) {
+                Some(placeholder) => self.refuse_type_parameter_without_hash_bounds(
+                    (func_name, project_source),
+                    type_param,
+                    placeholder,
+                    &inferred_hash,
+                    bindings,
+                    call_span,
+                ),
+                None => {
+                    let required = inferred_hash
+                        .iter()
+                        .filter_map(|bound| derives::from_str(&bound.name))
+                        .collect::<Vec<_>>();
+                    self.refuse_type_argument_missing_hash_derives(
+                        func_name, type_param, actual_ty, &required, call_span,
+                    );
                 }
             }
         }

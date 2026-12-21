@@ -4,9 +4,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use internal_models_native::{CheckedFamily, checker_fields, from_checker_fields};
+
 use super::{
-    CheckedOwnerDependencyRead, CheckedOwnerRecordOutput, GraphBodyRecord, GraphBodyRecords,
-    checked_graph_record_outputs, checked_owner_record_outputs, stable_dependency_contexts,
+    CheckedOwnerRecordOutput, GraphBodyRecord, GraphBodyRecords, checked_graph_record_outputs,
+    checked_owner_record_outputs, stable_dependency_contexts,
 };
 use crate::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
@@ -17,7 +19,9 @@ use crate::library_manifest::LibraryManifest;
 use crate::loaf_index::LoafIndex;
 use crate::typechecker::TypeChecker;
 
+mod call_artifacts;
 mod graph_bodies;
+mod recorded_bodies;
 
 #[test]
 fn scalar_scope_requires_checked_types_and_a_closed_return() -> Result<(), Box<dyn std::error::Error>> {
@@ -63,12 +67,14 @@ fn program(source: &str) -> Result<crate::ast::Program, Box<dyn std::error::Erro
 
 /// Build one checked provider artifact so the consumer reads a real package declaration identity.
 fn provider_index(source: &str) -> Result<(Arc<LoafIndex>, tempfile::TempDir), Box<dyn std::error::Error>> {
-    let (loaves, directory, _) = provider_index_with_identities(source)?;
+    let (loaves, directory, _) = installed_provider("provider", source)?;
     Ok((loaves, directory))
 }
 
-/// Publish the provider's checked declarations and install record so consumers can resolve canonical trait layouts.
-fn provider_index_with_identities(
+/// Publish the checked declarations and install record of `package`, which consumers import as `pub::provider`, so
+/// they can resolve canonical trait layouts.
+fn installed_provider(
+    package: &str,
     source: &str,
 ) -> Result<
     (
@@ -78,7 +84,6 @@ fn provider_index_with_identities(
     ),
     Box<dyn std::error::Error>,
 > {
-    let package = "provider";
     let provider = program(source)?;
     let module_path = vec!["lib".into()];
     let mut checker = TypeChecker::new();
@@ -113,10 +118,12 @@ fn provider_index_with_identities(
     let install = manifest.prepare_install_record(&record, false)?;
     let header = manifest.publication_header()?;
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("provider.incnlib");
+    let path = directory
+        .path()
+        .join(format!("{}.incnlib", incan_loaf_names::artifact_stem(package)));
     manifest.write_test_loaf_facts(&path.with_extension("incnfacts"), &header, Some(install))?;
     std::fs::write(path, header)?;
-    let loaves = LoafIndex::deferred([(package.into(), package.into(), directory.path().to_path_buf(), false)])?;
+    let loaves = LoafIndex::deferred([("provider".into(), package.into(), directory.path().to_path_buf(), false)])?;
     Ok((Arc::new(loaves), directory, identities))
 }
 
@@ -124,7 +131,7 @@ fn provider_index_with_identities(
 #[test]
 fn program_owner_publishes_exact_package_declaration_read() -> Result<(), Box<dyn std::error::Error>> {
     let (loaves, _directory, provider_identities) =
-        provider_index_with_identities("pub def value() -> int:\n    return 41\n")?;
+        installed_provider("provider", "pub def value() -> int:\n    return 41\n")?;
     let source = "from pub::provider import value\n\ndef main() -> int:\n    return value()\n";
     let consumer = program(source)?;
     let mut checker = TypeChecker::new();
@@ -202,16 +209,17 @@ fn program_owner_publishes_exact_package_declaration_read() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Public-package members retain the selected model, including fields bound through a module-qualified constructor.
+/// Public-package members retain their selected nominal, including module-qualified constructors and wrapped slots
+/// read from a returned newtype without importing its declaration.
 #[test]
 fn public_package_member_reads_keep_their_selected_nominal() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = "pub model First:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"first\"\n\npub model Second:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"second\"\n\npub model Constructed:\n    pub pin: int\n";
+    let provider = "pub model First:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"first\"\n\npub model Second:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"second\"\n\npub model Constructed:\n    pub pin: int\n\n\npub type WrappedText = newtype str\n\npub def wrapped_text() -> WrappedText:\n    return WrappedText(\"body\")\n\npub def optional_text() -> Option[WrappedText]:\n    return Some(wrapped_text())\n";
     let (loaves, _directory) = provider_index(provider)?;
     let source = "from pub::provider import First, Second\nimport pub::provider as dep\n\ndef first(value: First) -> Option[int]:\n    return value.pin\n\ndef second(value: Second) -> Option[int]:\n    return value.pin\n\ndef first_message(value: First) -> str:\n    return value.message()\n\ndef second_message(value: Second) -> str:\n    return value.message()\n\ndef construct() -> None:\n    _value = dep.Constructed(pin=1)\n";
     let consumer = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
-    checker.set_loaves(loaves);
+    checker.set_loaves(Arc::clone(&loaves));
     checker
         .check_test_program(&consumer)
         .map_err(|errors| format!("{errors:?}"))?;
@@ -237,6 +245,53 @@ fn public_package_member_reads_keep_their_selected_nominal() -> Result<(), Box<d
             "member/method:pub::provider::lib::message#in(model:pub::provider::lib::Second)[0]",
         ]
     );
+    // A returned newtype is not a lexical import, including after a match extracts its value.
+    let reader = program(concat!(
+        "from pub::provider import wrapped_text, optional_text\n\n",
+        "def direct() -> str:\n    return wrapped_text().0\n\n",
+        "def matched() -> str:\n    match optional_text():\n",
+        "        case Some(view):\n            return view.0\n",
+        "        case None:\n            return \"\"\n",
+    ))?;
+    let mut cold = TypeChecker::new();
+    cold.set_current_module_path(Some(vec!["main".into()]));
+    cold.set_loaves(Arc::clone(&loaves));
+    cold.check_test_program(&reader)
+        .map_err(|errors| format!("{errors:?}"))?;
+    for owner in reader
+        .declarations
+        .iter()
+        .filter(|owner| matches!(owner.node, crate::ast::Declaration::Function(_)))
+    {
+        assert!(
+            cold.available_local_record(owner.span).is_some(),
+            "returned newtype has no local record: {:?}",
+            cold.local_record_refusal(owner.span)
+        );
+    }
+    let mut selected = Vec::new();
+    for output in checked_graph_record_outputs(&reader, &cold, &["main".into()])? {
+        let CheckedOwnerRecordOutput::Value(value) = output else {
+            return Err("a returned newtype reader fell back".into());
+        };
+        selected.push(selected_graph_record(value)?);
+    }
+    let mut warm = TypeChecker::new();
+    warm.set_current_module_path(Some(vec!["main".into()]));
+    warm.set_loaves(loaves);
+    warm.set_graph_body_records(GraphBodyRecords::new(selected)?);
+    warm.check_test_program(&reader)
+        .map_err(|errors| format!("{errors:?}"))?;
+    for owner in reader
+        .declarations
+        .iter()
+        .filter(|owner| matches!(owner.node, crate::ast::Declaration::Function(_)))
+    {
+        assert!(
+            warm.restored_body_record(owner.span),
+            "returned newtype reader was checked again"
+        );
+    }
     Ok(())
 }
 
@@ -374,6 +429,11 @@ def greeting(value: Adopter) -> str:
             "member/variant:engine_messages::Failed#in(enum:engine_messages::CompletionStatus)[0]",
         ]
     );
+    check_sibling_owner_reads(&checker)
+}
+
+/// Check the graph's recorded method and field reads against the same distinct sibling owners.
+fn check_sibling_owner_reads(checker: &TypeChecker) -> Result<(), Box<dyn std::error::Error>> {
     let facts = checker.type_info().semantic_fact_store(&["main".into()]);
     let contexts = stable_dependency_contexts(&facts);
     let (member, context) = contexts
@@ -404,6 +464,160 @@ def greeting(value: Adopter) -> str:
             "member/field:engine_messages::transaction#in(model:engine_messages::Second)[0]",
         ]
     );
+    Ok(())
+}
+
+/// A module of a project library copies a field of a sibling module's model, which it never imports, out of the value
+/// another function returns. The field binds through its sibling layout, as a program module's does, so the body gets
+/// a record of its own instead of falling back to its whole source.
+#[test]
+fn library_bodies_bind_fields_of_an_unimported_sibling_model() -> Result<(), Box<dyn std::error::Error>> {
+    let library = "app_project_library";
+    let provider = program(
+        "pub model Observation:\n    pub stamp: str\n\npub def observe(path: str) -> Result[Observation, str]:\n    return Ok(Observation(stamp=path))\n",
+    )?;
+    let provider_path = vec!["obs".to_owned()];
+    let mut provider_checker = TypeChecker::new();
+    provider_checker.set_current_package_identity(Some(library.into()));
+    provider_checker.set_current_module_path(Some(provider_path.clone()));
+    provider_checker
+        .check_test_program(&provider)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let interface = provider_checker.seal_current_module_dependency_interface(
+        "obs",
+        &provider,
+        Arc::from(crate::module::exported_symbols(&provider)),
+        true,
+    );
+
+    let consumer = program(
+        "from obs import observe\n\ndef admit(path: str) -> Result[str, str]:\n    observed = observe(path)?\n    stamp = observed.stamp\n    return Ok(stamp)\n",
+    )?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_package_identity(Some(library.into()));
+    checker.set_current_module_path(Some(vec!["facts".into()]));
+    checker.register_dependency_module_path_segments("obs", provider_path);
+    checker.select_dependency_interfaces(vec![interface]);
+    checker
+        .check_test_program_with_imports(&consumer, &[("obs", &provider)])
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    let owner = consumer
+        .declarations
+        .iter()
+        .find(|declaration| matches!(declaration.node, crate::ast::Declaration::Function(_)))
+        .ok_or("missing reader")?
+        .span;
+    assert!(
+        checker.available_local_record(owner).is_some(),
+        "the reader has no local record: {:?}",
+        checker.local_record_refusal(owner)
+    );
+    nested_library_field_reader("incan_platform")?;
+    Ok(())
+}
+
+/// Reproduce a library class whose field exposes a reexported sibling model, with and without a consumer package.
+fn nested_library_field_reader(library: &str) -> Result<(), Box<dyn std::error::Error>> {
+    // ---- Provider: sibling model and the class that reexports it ----
+    let ranges = program("pub model QueueRange:\n    pub head: int = 0\n    pub tail: int = 1\n")?;
+    let mut ranges_checker = TypeChecker::new();
+    ranges_checker.set_current_package_identity(Some(library.into()));
+    ranges_checker.set_current_module_path(Some(vec!["ranges".into()]));
+    ranges_checker
+        .check_test_program(&ranges)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let ranges_interface = ranges_checker.seal_current_module_dependency_interface(
+        "ranges",
+        &ranges,
+        Arc::from(crate::module::exported_symbols(&ranges)),
+        true,
+    );
+    let state = program(
+        r#"pub from ranges import QueueRange
+
+pub class ReleaseState:
+    pub positions: QueueRange
+
+    @staticmethod
+    pub def open() -> Result[Self, str]:
+        return Ok(ReleaseState(positions=QueueRange()))
+"#,
+    )?;
+    let mut state_checker = TypeChecker::new();
+    state_checker.set_current_package_identity(Some(library.into()));
+    state_checker.set_current_module_path(Some(vec!["state".into()]));
+    state_checker.register_dependency_module_path_segments("ranges", vec!["ranges".into()]);
+    state_checker.select_dependency_interfaces(vec![Arc::clone(&ranges_interface)]);
+    state_checker
+        .check_test_program_with_imports(&state, &[("ranges", &ranges)])
+        .map_err(|errors| format!("{errors:?}"))?;
+    let state_interface = state_checker.seal_current_module_dependency_interface(
+        "state",
+        &state,
+        Arc::from(crate::module::exported_symbols(&state)),
+        true,
+    );
+    // ---- Consumer: reach model fields through the returned class ----
+    let reader = program(
+        r#"from state import ReleaseState
+
+def advance() -> Result[int, str]:
+    mut graph = ReleaseState.open()?
+    count = graph.positions.tail - graph.positions.head
+    return Ok(count)
+"#,
+    )?;
+    let owner = reader
+        .declarations
+        .iter()
+        .find(|owner| matches!(owner.node, crate::ast::Declaration::Function(_)))
+        .ok_or("missing nested-field reader")?
+        .span;
+    // ---- Records: produce and restore under both consumer identities ----
+    for package in [Some(library), None] {
+        let mut checker = TypeChecker::new();
+        checker.set_current_package_identity(package.map(str::to_owned));
+        checker.set_current_module_path(Some(vec!["reader".into()]));
+        checker.register_dependency_module_path_segments("state", vec!["state".into()]);
+        checker.select_dependency_interfaces(vec![Arc::clone(&state_interface)]);
+        checker
+            .check_test_program_with_imports(&reader, &[("state", &state), ("ranges", &ranges)])
+            .map_err(|errors| format!("{errors:?}"))?;
+        if checker.available_local_record(owner).is_none() {
+            return Err(format!(
+                "nested-field reader ({package:?}) has no local record: {:?}",
+                checker.local_record_refusal(owner)
+            )
+            .into());
+        }
+        if checker.available_final_record(owner).is_none() {
+            return Err(format!(
+                "nested-field reader ({package:?}) has no final record: {:?}",
+                checker.final_record_refusal(owner)
+            )
+            .into());
+        }
+        let records = checked_graph_record_outputs(&reader, &checker, &["reader".into()])?
+            .into_iter()
+            .map(|output| match output {
+                CheckedOwnerRecordOutput::Value(value) => selected_graph_record(value),
+                _ => Err("nested-field reader did not publish its graph record".into()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut warm = TypeChecker::new();
+        warm.set_current_package_identity(package.map(str::to_owned));
+        warm.set_current_module_path(Some(vec!["reader".into()]));
+        warm.register_dependency_module_path_segments("state", vec!["state".into()]);
+        warm.select_dependency_interfaces(vec![Arc::clone(&state_interface)]);
+        warm.set_graph_body_records(GraphBodyRecords::new(records)?);
+        warm.check_test_program_with_imports(&reader, &[("state", &state), ("ranges", &ranges)])
+            .map_err(|errors| format!("{errors:?}"))?;
+        assert!(
+            warm.restored_body_record(owner),
+            "nested-field reader ({package:?}) was checked again"
+        );
+    }
     Ok(())
 }
 
@@ -564,21 +778,22 @@ fn checked_overload_reader_names_the_candidates_it_consulted() -> Result<(), Box
     Ok(())
 }
 
-/// Frame raw producer headers the same way as the Incan codec's native-fields projection.
+/// Pass one owner's rows through the record codec as a build does, so a row the record schema refuses fails here
+/// instead of making every build check that owner again.
 fn selected_graph_record(
-    mut owner: super::CheckedOwnerRecordFields,
+    owner: super::CheckedOwnerRecordFields,
 ) -> Result<super::GraphBodyRecord, Box<dyn std::error::Error>> {
-    for (fields, family) in [(&mut owner.local, "local"), (&mut owner.final_value, "final")] {
-        fields
-            .rows
-            .first_mut()
-            .ok_or("missing checked record header")?
-            .insert(3, family.into());
-    }
+    let refused = |family: &str, fault| format!("{} has a refused {family} record: {fault:?}", owner.name);
+    let local = from_checker_fields(&owner.local, CheckedFamily::Local)
+        .and_then(|record| checker_fields(&record))
+        .map_err(|fault| refused("local", fault))?;
+    let final_value = from_checker_fields(&owner.final_value, CheckedFamily::Final)
+        .and_then(|record| checker_fields(&record))
+        .map_err(|fault| refused("final", fault))?;
     Ok(super::GraphBodyRecord {
         identity: owner.identity,
-        local: owner.local.into(),
-        final_value: owner.final_value.into(),
+        local: local.into(),
+        final_value: final_value.into(),
         body_ir: None,
     })
 }
@@ -977,5 +1192,55 @@ fn restored_module_alias_passes_the_final_type_guard() -> Result<(), Box<dyn std
     assert_eq!(replayed.check_work().function_bodies, 0, "{result:?}");
     assert_eq!(replayed.check_work().body_view_reuses, 1, "{result:?}");
     result.map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}
+
+/// A method that reads an enum's generated `from_value` member reuses its records after its module shifts.
+#[test]
+fn restored_method_keeps_its_generated_enum_member_read() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "enum Kind(str):\n    File = \"file\"\n    Module = \"module\"\n\n",
+        "model Tally:\n    files: int = 0\n    unknown: int = 0\n\n",
+        "    def add(mut self, record: str) -> None:\n",
+        "        match Kind.from_value(record):\n",
+        "            Some(Kind.File) =>\n                self.files += 1\n",
+        "            Some(Kind.Module) =>\n                self.files += 2\n",
+        "            None =>\n                self.unknown += 1\n",
+    );
+    let consumer = program(source)?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(vec!["main".into()]));
+    checker
+        .check_test_program(&consumer)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let mut records = Vec::new();
+    for owner in super::checked_graph_record_outputs(&consumer, &checker, &["main".into()])? {
+        match owner {
+            CheckedOwnerRecordOutput::Value(owner) => records.push(selected_graph_record(owner)?),
+            CheckedOwnerRecordOutput::Fallback(fallback) => {
+                return Err(format!("owner {} fell back: {}", fallback.name, fallback.reason).into());
+            }
+        }
+    }
+    let moved = program(&format!("# shifted declaration\n{source}"))?;
+    let mut selected = TypeChecker::new();
+    selected.set_current_module_path(Some(vec!["main".into()]));
+    selected.set_graph_body_records(super::GraphBodyRecords::new(records)?);
+    selected
+        .check_test_program(&moved)
+        .map_err(|errors| format!("{errors:?}"))?;
+    assert_eq!(selected.check_work().method_bodies, 0);
+    let mut cold = TypeChecker::new();
+    cold.set_current_module_path(Some(vec!["main".into()]));
+    cold.check_test_program(&moved)
+        .map_err(|errors| format!("{errors:?}"))?;
+    assert_eq!(
+        selected.type_info().calls.compiler_generated_member_identities,
+        cold.type_info().calls.compiler_generated_member_identities
+    );
+    assert_eq!(
+        selected.type_info().references.resolved_identities,
+        cold.type_info().references.resolved_identities
+    );
     Ok(())
 }

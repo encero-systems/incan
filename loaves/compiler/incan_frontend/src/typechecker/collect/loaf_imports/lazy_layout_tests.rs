@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::canonical_remapping_tests::{body_ir, checker, parse};
 use super::rust_reexport_chain_tests::{TestResult, installed, published_root};
 use crate::loaf_index::LoafIndex;
+use crate::symbols::ResolvedType;
 use crate::test_rows::{MutRow, run_rows};
 use crate::typechecker::{CheckedNamespaceInterface, DependencyInterfacePreparationCache};
 
@@ -24,7 +25,7 @@ const PROVIDER: &str = "from pub::shapes import Outer\nfrom pub::base import Inn
 const CONSUMER: &str = "from provider import make\n\ndef main() -> int:\n    return make().inner.value\n";
 
 /// The installed `base` and `shapes` Loaves.
-pub(super) fn shapes(root: &Path) -> TestResult<Arc<LoafIndex>> {
+pub(in crate::typechecker) fn shapes(root: &Path) -> TestResult<Arc<LoafIndex>> {
     let base = installed(root, &published_root("base", BASE, LoafIndex::default())?)?;
     let shapes = installed(
         root,
@@ -309,13 +310,14 @@ fn a_loafs_canonical_type_remapping_is_the_one_its_install_record_lists() -> Tes
     record.canonical_types.retain(|row| row.public_name != "Unused");
     let cache = DependencyInterfacePreparationCache::default().with_install_record("shapes", record);
     let mut consumer = checker("consumer", &loaves, &cache);
+    use super::import_aliases::ImportAliases;
     let remapping = consumer.public_library_canonical_type_remapping("shapes");
     assert!(
-        remapping.contains_key("Outer"),
+        remapping.replacement("Outer").is_some(),
         "the record's types are bound: {remapping:?}"
     );
     assert!(
-        !remapping.contains_key("Unused"),
+        remapping.replacement("Unused").is_none(),
         "a type the record does not list is bound: {remapping:?}"
     );
     Ok(())
@@ -359,6 +361,150 @@ fn a_loaf_registers_the_declarations_its_install_record_lists() -> TestResult {
         !consumer.transitive_pub_traits.contains_key(&key),
         "a declaration the record omits is registered under {key}"
     );
+    // Module-qualified trait results hide an adopter; they have no stored nominal layout of their own.
+    let protocols = super::rust_reexport_chain_tests::published_module(
+        "protocols",
+        "json",
+        "pub trait Serialize:\n    pass\n",
+        LoafIndex::default(),
+        Vec::new(),
+    )?;
+    let loaves = Arc::new(LoafIndex::new([installed(root.path(), &protocols)?])?);
+    let mut failures = Vec::new();
+    for (imports, result) in [
+        ("from pub::protocols.json import Serialize", "Serialize"),
+        ("from pub::protocols import json", "json.Serialize"),
+        ("import pub::protocols", "protocols.json.Serialize"),
+    ] {
+        let source = format!("{imports}\ndef make(value: {result}) -> {result}:\n    return value\n");
+        let mut consumer = checker("consumer", &loaves, &DependencyInterfacePreparationCache::default());
+        if let Err(errors) = consumer.check_test_program(&parse(&source)?) {
+            failures.push(format!("{source}: {errors:?}"));
+        }
+        // Only the trait inventory changes here: cached answers must follow its mutation and repeated routes.
+        let key = TypeChecker::declaration_type_key("protocols", &["json".into()], "Serialize");
+        let ty = ResolvedType::Named(key.clone());
+        assert!(!consumer.type_holds_borrow(&ty), "{source}");
+        let mut layouts = consumer
+            .transitive_pub_traits
+            .remove(&key)
+            .ok_or("missing trait layouts")?;
+        assert!(
+            consumer.type_holds_borrow(&ty),
+            "an absent declaration layout remains conservative"
+        );
+        let repeated = layouts.first().ok_or("empty trait layouts")?.clone();
+        layouts.push(repeated);
+        consumer.transitive_pub_traits.insert(key, layouts);
+        assert!(!consumer.type_holds_borrow(&ty), "repeated trait routes hold no borrow");
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// A module that takes several names from a compiled Loaf reads the Loaf's recorded declarations once, however many
+/// names it takes and however many modules were imported before it. The end of an import drops the Loaf's type aliases,
+/// so the next one registers them again.
+#[test]
+fn an_import_reads_a_loafs_recorded_declarations_once() -> TestResult {
+    use super::rust_reexport_chain_tests::published_module;
+
+    let parts = (0..11)
+        .map(|index| format!("pub model Part{index}:\n    pub value: int\n\n"))
+        .collect::<String>()
+        + "pub type Saved = Part0\n";
+    let root = tempfile::tempdir()?;
+    let kit = published_module("kit", "parts", &parts, LoafIndex::default(), Vec::new())?;
+    let loaves = Arc::new(LoafIndex::new([installed(root.path(), &kit)?])?);
+    for count in [10, 20] {
+        let mut consumer = checker("consumer", &loaves, &DependencyInterfacePreparationCache::default());
+        for index in 0..count {
+            let module = parse(&format!(
+                "from pub::kit.parts import Part0, Part1, Part2, Saved\n\npub model Own{index}:\n    pub part: Part{}\n    pub saved: Saved\n",
+                index % 3
+            ))?;
+            let before = consumer.registered_libraries.declarations_read;
+            consumer.import_module(&module, &format!("provider{index}"));
+            assert_eq!(consumer.registered_libraries.declarations_read - before, 12);
+        }
+        assert!(consumer.errors.is_empty(), "{:?}", consumer.errors);
+    }
+    Ok(())
+}
+
+/// A module's interface, sealed or reopened from its namespace record, publishes the compiled type names that the
+/// module itself binds. Its readers install the Loaf and the rest of the module's dependency closure on their own, so a
+/// module at the end of a chain publishes as much as the first one.
+#[test]
+fn an_interface_publishes_only_the_compiled_types_its_module_binds() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let loaves = shapes(root.path())?;
+    let cache = DependencyInterfacePreparationCache::default();
+    let names = ["first", "second", "third"];
+    let mut programs = Vec::new();
+    let mut routes = [Vec::new(), Vec::new()];
+    for (index, name) in names.into_iter().enumerate() {
+        let program = parse(&match index {
+            0 => {
+                "from pub::shapes import Outer as Shape0\n\npub def make0(shape: Shape0) -> Shape0:\n    return shape\n"
+                    .to_owned()
+            }
+            _ => format!(
+                "from {before} import make{last}\nfrom pub::shapes import Outer as Shape{index}\n\npub def make{index}(shape: Shape{index}) -> Shape{index}:\n    return make{last}(shape)\n",
+                before = names[index - 1],
+                last = index - 1,
+            ),
+        })?;
+        let dependencies = programs
+            .iter()
+            .map(|(name, program)| (*name, program))
+            .collect::<Vec<_>>();
+        let mut published = Vec::new();
+        for route in &routes {
+            let mut module = checker(name, &loaves, &cache);
+            module.select_dependency_interfaces(route.clone());
+            module
+                .check_test_program_with_imports(&program, &dependencies)
+                .map_err(|errors| format!("{name}: {errors:?}"))?;
+            published.push(module);
+        }
+        let exports: Arc<[_]> = crate::module::exported_symbols(&program).into();
+        let sealed = published[0].seal_current_module_dependency_interface(name, &program, exports, true);
+        let reopened = CheckedNamespaceInterface::from_checked(name, &[name.to_owned()], &program, &published[1])?
+            .ok_or("the namespace has no record")?
+            .installable()?;
+        for (route, interface) in routes.iter_mut().zip([sealed, reopened]) {
+            let rows = interface
+                .snapshot()
+                .tables
+                .iter()
+                .find(|table| table.name == "public_library_type_identities")
+                .map(|table| table.entries.len());
+            assert_eq!(rows, Some(1), "{name}");
+            route.push(interface);
+        }
+        programs.push((name, program));
+    }
+    let consumer = parse("from third import make2\n\ndef main() -> int:\n    return 0\n")?;
+    let dependencies = programs
+        .iter()
+        .map(|(name, program)| (*name, program))
+        .collect::<Vec<_>>();
+    for route in routes {
+        let mut reader = checker("consumer", &loaves, &cache);
+        reader.select_dependency_interfaces(route);
+        reader
+            .check_test_program_with_imports(&consumer, &dependencies)
+            .map_err(|errors| format!("consumer: {errors:?}"))?;
+        for name in [
+            "pub::shapes::Outer",
+            "pub::shapes::Unused",
+            "pub::base::Inner",
+            "Shape0",
+        ] {
+            assert!(reader.public_library_type_identities.contains_key(name), "{name}");
+        }
+    }
     Ok(())
 }
 
@@ -455,6 +601,11 @@ fn a_loafs_foreign_preparation_starts_from_the_origins_its_install_record_lists(
         .ok_or("missing injected shapes install record")?;
     let remapping = consumer.public_library_foreign_type_remapping("shapes", &record);
     assert!(remapping.is_empty(), "a record without origins reaches {remapping:?}");
+    let reread = consumer.public_library_foreign_type_remapping("shapes", &record);
+    let mut second_consumer = checker("second_consumer", &loaves, &cache);
+    let shared = second_consumer.public_library_foreign_type_remapping("shapes", &record);
+    assert!(Arc::ptr_eq(&remapping, &reread));
+    assert!(Arc::ptr_eq(&remapping, &shared));
     Ok(())
 }
 
@@ -908,3 +1059,101 @@ const LAZY_LAYOUT_TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::
         },
     },
 ];
+
+/// A compiled Loaf publishes what each type's values store, so a private field decides the loan of a caller there as it
+/// does for a caller in the Loaf itself. The consumer's own type of the private type's name changes nothing.
+#[test]
+fn a_loaf_publishes_the_loans_of_its_private_fields() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let source = r#"enum Source:
+    Of(str)
+    Empty
+
+enum View:
+    Of(Borrowed[Reader])
+    Empty
+
+pub class Reader:
+    pub text: str
+
+pub model Backing:
+    pub length: int
+    source: Source
+
+    @staticmethod
+    pub def of(reader: Borrowed[Reader]) -> Backing:
+        return Backing(length=1, source=Source.Of(reader.text))
+
+pub model Viewing:
+    pub length: int
+    view: View
+
+pub model Box[T, U]:
+    kept: T
+
+    @staticmethod
+    pub def of(value: T, other: U) -> Box[T, U]:
+        return Box(kept=value)
+
+pub def opened(reader: Borrowed[Reader]) -> Backing:
+    return Backing.of(reader)
+
+pub def size(value: Borrowed[Backing]) -> int:
+    return value.length
+
+pub def consume(reader: Owned[Reader]) -> int:
+    return len(reader.text)
+"#;
+    let manifest = published_root("base", source, LoafIndex::default())?;
+    // The checker reads the answer from typed records; the source tool's JSON keeps its published shape.
+    assert!(!String::from_utf8(manifest.source_metadata_json()?)?.contains("stored_borrows"));
+    let base = installed(root.path(), &manifest)?;
+    let loaves = Arc::new(LoafIndex::new([base])?);
+    let consumer = parse(
+        "from pub::base import Backing, Box, Reader, Viewing, consume, opened, size\n\nenum Source:\n    Mine(Borrowed[Reader])\n\nenum View:\n    Mine(int)\n\ndef main() -> int:\n    reader = Reader(text=\"a\")\n    kept = opened(reader)\n    gone = consume(reader)\n    return gone + size(kept)\n",
+    )?;
+    let cache = DependencyInterfacePreparationCache::default();
+    let mut checker = checker("consumer", &loaves, &cache);
+    checker
+        .check_test_program(&consumer)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let named = |name: &str| ResolvedType::Named(name.into());
+    let boxed = |kept, other| ResolvedType::Generic("Box".into(), vec![named(kept), named(other)]);
+    for (ty, stored, holds) in [
+        (named("Backing"), false, false),
+        (named("Viewing"), true, true),
+        (boxed("Viewing", "Backing"), true, true),
+        // A type argument that the values don't store is no part of their layout.
+        (boxed("Backing", "Viewing"), false, true),
+        (boxed("Backing", "Reader"), false, false),
+    ] {
+        assert_eq!(checker.direct_nominal_view_type(&ty), stored, "{ty:?}");
+        assert_eq!(checker.type_holds_borrow(&ty), holds, "{ty:?}");
+    }
+    Ok(())
+}
+
+/// A compiled Loaf publishes the derives that each type provides, so a comparison there is refused or accepted as in
+/// the Loaf itself, whether or not the consumer names the type.
+#[test]
+fn a_loaf_publishes_the_derives_of_its_types() -> TestResult {
+    use crate::typechecker::derive_requirements::tests::{PROVIDER, assert_comparison, comparisons, imported_names};
+
+    let root = tempfile::tempdir()?;
+    let manifest = published_root("base", PROVIDER, LoafIndex::default())?;
+    // The checker reads the derives from typed records; the source tool's JSON gets no such key.
+    assert!(!String::from_utf8(manifest.source_metadata_json()?)?.contains("builtin_derives"));
+    let loaves = Arc::new(LoafIndex::new([installed(root.path(), &manifest)?])?);
+    let cache = DependencyInterfacePreparationCache::default();
+    for (comparison, expected) in comparisons() {
+        for names in imported_names() {
+            let consumer = parse(&format!(
+                "from pub::base import {names}\n\ndef main() -> bool:\n    return {comparison}\n"
+            ))?;
+            let errors = checker("consumer", &loaves, &cache).check_test_program(&consumer).err();
+            let context = format!("{comparison}: importing {names}");
+            assert_comparison(&errors.unwrap_or_default(), expected.as_ref(), &context);
+        }
+    }
+    Ok(())
+}

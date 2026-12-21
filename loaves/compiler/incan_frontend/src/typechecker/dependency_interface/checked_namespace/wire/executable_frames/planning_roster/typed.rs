@@ -7,11 +7,11 @@ use incan_semantics_core::body_ir::{BodyIrModule, CallableParamDefault, DefaultC
 use internal_models::{MappedView, PreparedWireReader};
 use internal_models_native::namespace_rows::{IndexedCheckedList, encode_prepared_checked_projection};
 
-use super::super::super::{Cell, Project, restore_executable_module_value, to_atom, to_cell};
+use super::super::super::{Cell, Project, executable_module_value, restore_executable_module_value, to_atom, to_cell};
 use super::super::field;
-use super::{ScopeDirectory, has_deferred_declaration, validate_scope_slots};
+use super::{NamespacePlanningError, ScopeDirectory, has_deferred_declaration, validate_scope_slots};
 
-static WIRE: LazyLock<Result<PreparedWireReader, String>> =
+pub(super) static WIRE: LazyLock<Result<PreparedWireReader, String>> =
     LazyLock::new(internal_models::prepare_namespace_plan_roster_reader);
 
 /// Collect default computations in canonical owner and parameter order before compacting the declarations.
@@ -63,7 +63,7 @@ pub(super) fn encode_roster(
         })
         .collect::<Result<_, String>>()?;
     let row = Cell::Record(vec![
-        (field(b"bodyir"), module.project()),
+        (field(b"bodyir"), executable_module_value(module)?),
         (field(b"deflts"), defaults),
         (field(b"scopes"), Cell::List(digests)),
         (field(b"slots_"), usize::project_list(slots)),
@@ -94,28 +94,9 @@ impl TypedRoster {
     }
 
     /// Read only the fields needed to locate and authorize nominal scopes.
-    pub(super) fn scope_directory(&self, source: &str) -> Result<ScopeDirectory, String> {
-        let owner = String::restore(to_cell(self.0.field(false, b"source")?)?)?;
-        if owner.is_empty() || owner != source {
-            return Err("planning roster belongs to another namespace".into());
-        }
-        let Cell::List(digests) = to_cell(self.0.field(false, b"scopes")?)? else {
-            return Err("planning roster has no scope digests".into());
-        };
-        let scopes = digests
-            .into_iter()
-            .map(|digest| match digest {
-                Cell::None => Ok(None),
-                Cell::Some(value) => match *value {
-                    Cell::Binary(digest) if digest.len() == 32 => Ok(Some(hex::encode(digest))),
-                    _ => Err("invalid planning scope digest"),
-                },
-                _ => Err("invalid planning scope digest"),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let slots = Vec::<usize>::restore(to_cell(self.0.field(false, b"slots_")?)?)?;
-        validate_scope_slots(&scopes, &slots)?;
-        Ok((scopes, slots))
+    pub(super) fn scope_directory(&self, source: &str) -> Result<ScopeDirectory, NamespacePlanningError> {
+        validate_source(&self.0, source)?;
+        read_scope_directory(&self.0).map_err(NamespacePlanningError::Projection)
     }
 
     /// Read only the compact checked module, leaving the defaults' indexed computations unopened.
@@ -139,4 +120,40 @@ impl TypedRoster {
     pub(super) fn default_computation(&self, index: usize) -> Result<DefaultComputation, String> {
         DefaultComputation::restore(to_cell(self.0.item(index)?)?)
     }
+}
+
+/// Bind this admitted planning projection to its selected source before any declaration is exposed.
+pub(super) fn validate_source(rows: &IndexedCheckedList, source: &str) -> Result<(), NamespacePlanningError> {
+    let owner = rows
+        .field(false, b"source")
+        .and_then(|value| to_cell(value).map_err(String::from))
+        .and_then(String::restore)
+        .map_err(NamespacePlanningError::Projection)?;
+    if owner.is_empty() || owner != source {
+        return Err(NamespacePlanningError::Owner(
+            "planning roster belongs to another namespace".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Read the exact scope attachments from the backing already admitted for this consumer.
+pub(super) fn read_scope_directory(rows: &IndexedCheckedList) -> Result<ScopeDirectory, String> {
+    let Cell::List(digests) = to_cell(rows.field(false, b"scopes")?)? else {
+        return Err("planning roster has no scope digests".into());
+    };
+    let scopes = digests
+        .into_iter()
+        .map(|digest| match digest {
+            Cell::None => Ok(None),
+            Cell::Some(value) => match *value {
+                Cell::Binary(digest) if digest.len() == 32 => Ok(Some(hex::encode(digest))),
+                _ => Err("invalid planning scope digest"),
+            },
+            _ => Err("invalid planning scope digest"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let slots = Vec::<usize>::restore(to_cell(rows.field(false, b"slots_")?)?)?;
+    validate_scope_slots(&scopes, &slots)?;
+    Ok((scopes, slots))
 }

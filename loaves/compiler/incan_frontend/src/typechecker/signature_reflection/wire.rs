@@ -229,6 +229,7 @@ fn payload(value: Cell) -> Result<(u64, Cell), String> {
 
 #[cfg(test)]
 mod tests {
+    use incan_lang::lang::surface::constructors::{self, ConstructorId};
     use incan_semantics_core::stable_identity::{StableDeclarationId, StableDeclarationLocation};
     use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
@@ -247,7 +248,7 @@ mod tests {
                 required: true,
                 mutable: false,
             }],
-            returns: ReflectedType::Display("None".into()),
+            returns: ReflectedType::Display(constructors::as_str(ConstructorId::None).into()),
             receiver: Some(ReflectedReceiver {
                 source: "bound".into(),
                 access: "read".into(),

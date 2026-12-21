@@ -195,8 +195,8 @@ impl TypeChecker {
 }
 
 impl TypeChecker {
-    /// Run the frozen pre-split declaration/check sequence for comparisons. This baseline is compiled only into the
-    /// frontend test harness and is never an input or fallback for a record activation.
+    /// Run the pre-split declaration/check sequence with the current source diagnostic rules.
+    /// Only the frontend test harness compiles this baseline.
     pub(in crate::typechecker) fn legacy_check_program(
         &mut self,
         program: &crate::ast::Program,
@@ -205,6 +205,7 @@ impl TypeChecker {
         let preserve_dependencies = std::mem::take(&mut self.dependency_semantics_pending);
         self.reset_program_check(program, preserve_dependencies);
         self.legacy_collect_program_declarations(program);
+        self.record_type_param_declaration_spans(program);
         self.prepare_program_body_facts();
         self.check_program_declaration_bodies(program);
         self.legacy_record_program_lowering_facts(program);
@@ -226,7 +227,6 @@ impl TypeChecker {
         self.resolve_pending_trait_supertraits();
         self.finalize_supertrait_graph();
         self.merge_supertrait_requires_into_traits();
-        self.validate_static_dependencies();
         self.collect_testing_fixture_names(program);
         self.legacy_plan_closure_holding_callables(program);
     }

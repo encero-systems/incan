@@ -2,16 +2,22 @@
 //! these bootstrap adapters expose existing checked values and current native position bindings as field primitives.
 
 use crate::body_ir::{SettledCallError, SettledCallRead};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId, StableDeclarationLocation};
-use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 
+mod namespace_planning;
+mod namespace_planning_error;
 mod owner_records;
 
 pub use crate::typechecker::canonical_nodes::NodeBindingError as RecordAdapterFault;
+pub use namespace_planning::{
+    NamespaceDeclarationUse, NamespacePlanningSource, NamespaceReceiverDemand, NamespaceReceiverRow,
+};
+pub use namespace_planning_error::NamespacePlanningError;
 pub use owner_records::CheckedRecordError;
 use owner_records::checked_callable_record_outputs;
 
@@ -69,30 +75,6 @@ impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
 }
 
 pub use internal_models_native::namespace_layout_records::{NamespacePreparationRecord, NamespaceReceiverCall};
-
-/// Authority to join full nominal bindings to the independently positioned native declarations.
-#[derive(Clone, Copy, Debug)]
-pub enum NamespaceDeclarationUse<'a> {
-    /// Validate the calling contract of an inherited receiver.
-    ReceiverInheritance,
-    /// Supply the native roster, adding full bindings only for the rechecked sources' exact declarations.
-    NativePreparation(&'a HashSet<&'a CanonicalSymbolId>),
-}
-
-/// Independently authenticated namespace facts used before opening executable statements.
-pub trait NamespacePlanningSource: std::fmt::Debug + Send + Sync {
-    /// Return the exact positioned targets of this namespace that may need canonical rebinding.
-    fn read_targets(&self) -> Result<std::sync::Arc<[incan_semantics_core::CanonicalSymbolId]>, String>;
-
-    /// Restore the positioned native declarations and join only the full scopes authorized by this use.
-    fn read_declarations(
-        &self,
-        demand: NamespaceDeclarationUse<'_>,
-    ) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
-
-    /// Lend the positioned calls and exact constructions proved by this namespace.
-    fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String>;
-}
 
 /// Immutable metadata shared by checking and a resident compiler's verified namespace body.
 #[derive(Debug, Clone)]
@@ -1055,8 +1037,8 @@ fn checked_graph_callable_outputs(
         module_path,
         owners.into_iter().filter(|(_, span, _)| {
             demanded.is_none_or(|identity| {
-                crate::typechecker::canonical_nodes::SemanticNodeBindings::declaration(checker, program, *span)
-                    .is_ok_and(|nodes| nodes.owner().render_compact() == identity)
+                crate::typechecker::canonical_nodes::SemanticNodeBindings::identity(checker, program, *span)
+                    .is_ok_and(|owner| owner.render_compact() == identity)
             })
         }),
     )
@@ -1067,29 +1049,41 @@ impl crate::typechecker::TypeChecker {
     fn checked_method_lookups(&self, owner: crate::ast::Span) -> Option<Vec<CheckedMethodLookup>> {
         let body = self.checked_body(owner)?;
         let mut result = BTreeSet::new();
-        for call in body.calls().resolved_method_calls.values() {
+        for (span, call) in &body.calls().resolved_method_calls {
             let lookup = call.lookup.as_ref()?;
             let incan_semantics_core::SymbolOrigin::Module(module) = &lookup.receiver.origin else {
                 return None;
             };
             let mut members = Vec::with_capacity(lookup.candidates.len());
             for candidate in &lookup.candidates {
-                let stable = self.type_info().declarations.source_identities.get(candidate)?;
-                let incan_semantics_core::stable_identity::StableDeclarationLocation::Nested { owner, .. } =
-                    &stable.location
-                else {
-                    return None;
-                };
-                // This graph format witnesses one declared receiver. Inherited implementations require the
-                // source scopes of all their declaring receivers before they can use the same preparation.
-                if owner.origin != lookup.receiver.origin
-                    || owner.declaration_name != lookup.receiver.declaration_name
-                    || owner.kind != lookup.receiver.kind
-                    || stable.signature.is_none()
+                if candidate.origin == lookup.receiver.origin
+                    && lookup.receiver.declaration_span.start <= candidate.declaration_span.start
+                    && candidate.declaration_span.end <= lookup.receiver.declaration_span.end
                 {
+                    // A checked namespace already supplies the exact keys for its own overloads.
+                    let key = self
+                        .type_info()
+                        .declarations
+                        .source_identities
+                        .get(candidate)
+                        .filter(|identity| identity.signature.is_some())
+                        .map(StableDeclarationId::render_compact)
+                        .or_else(|| self.dependency_member_keys.get(candidate).cloned())?;
+                    members.push(key);
+                } else if lookup.candidates.len() == 1
+                    && matches!(candidate.origin, incan_semantics_core::SymbolOrigin::Package { .. })
+                    && body.references().resolved_identities.get(span) == Some(candidate)
+                {
+                    // An admitted package owns the sole adopted method and supplies its separate dependency
+                    // witness. The receiver source guards the adoption and any newly authored override.
+                    let context = body.references().stable_declaration_contexts.get(span)?;
+                    members.push(
+                        self.stable_dependency_identity_with_context(candidate, Some(context))?
+                            .render_compact(),
+                    );
+                } else {
                     return None;
                 }
-                members.push(stable.render_compact());
             }
             members.sort();
             members.dedup();
@@ -1144,20 +1138,7 @@ impl crate::typechecker::TypeChecker {
             identity.signature = indexed.and_then(|previous| previous.signature.clone());
             return Some(identity);
         }
-        let owner = self
-            .symbols
-            .all_symbols()
-            .iter()
-            .enumerate()
-            .find_map(|(index, symbol)| {
-                let crate::symbols::SymbolKind::Type(info) = &symbol.kind else {
-                    return None;
-                };
-                nominal_type_owns_member(info, dependency)
-                    .then(|| self.symbols.identity_of(index))
-                    .flatten()
-            });
-        if let Some(owner) = owner {
+        if let Some(owner) = self.nominal_member_owner(dependency) {
             return stable_member_identity(dependency, owner, 0);
         }
         if let Some(identity) = indexed {
@@ -1228,27 +1209,6 @@ fn stable_dependency_contexts(
                 .flatten()
         })
         .collect()
-}
-
-/// Test canonical member provenance carried by one checked nominal type; spelling is never consulted.
-fn nominal_type_owns_member(
-    info: &crate::symbols::TypeInfo,
-    dependency: &incan_semantics_core::CanonicalSymbolId,
-) -> bool {
-    match info {
-        crate::symbols::TypeInfo::Class(info) => info
-            .fields
-            .values()
-            .any(|field| field.identity.as_ref() == Some(dependency)),
-        crate::symbols::TypeInfo::Model(info) => info
-            .fields
-            .values()
-            .any(|field| field.identity.as_ref() == Some(dependency)),
-        crate::symbols::TypeInfo::Enum(info) => info.variant_identities.values().any(|identity| identity == dependency),
-        crate::symbols::TypeInfo::Builtin
-        | crate::symbols::TypeInfo::TypeAlias
-        | crate::symbols::TypeInfo::Newtype(_) => false,
-    }
 }
 
 /// Name the first missing producer stage using its retained refusal when one was emitted.

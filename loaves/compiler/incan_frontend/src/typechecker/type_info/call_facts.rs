@@ -3,7 +3,7 @@
 use super::{
     BTreeMap, BTreeSet, BodyIrReexportCallInfo, BuiltinFnId, BuiltinMethodId, CallableParam,
     CanonicalStableDeclarationContext, CanonicalSymbolId, CollectionTypeId, ConstructorFieldBinding, HashMap, HashSet,
-    ImplementationTypeParamInfo, ResolvedType, RustFunctionSig, Span,
+    ImplementationTypeParamInfo, OwnedFacts, ResolvedType, RustFunctionSig, Span,
 };
 
 /// Call-site semantic decisions selected by the typechecker.
@@ -240,7 +240,7 @@ pub struct IsInstanceTargetInfo {
 #[derive(Debug, Default, Clone)]
 pub struct ProtocolArtifacts {
     /// Exact selected input contracts of successful calls, including calls from otherwise ordinary bodies.
-    pub(in crate::typechecker) explicit_input_calls: BTreeMap<Span, super::ownership_contracts::InputCall>,
+    pub(in crate::typechecker) explicit_input_calls: OwnedFacts<Span, super::ownership_contracts::InputCall>,
     /// Checked overlapping arguments retained independently of the executable input-flow proof.
     pub(crate) call_input_overlaps: BTreeMap<Span, super::ownership_contracts::CallInputOverlaps>,
     /// The contract each native call's selected Rust signature gives it, keyed by that call's callee identity. Derived
@@ -249,7 +249,8 @@ pub struct ProtocolArtifacts {
         BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>,
     /// Canonically bound local mode requests, captured before lexical shadowing. Native lowering may consume them
     /// only together with the owning body's complete flow proof.
-    pub(in crate::typechecker) explicit_local_modes: BTreeMap<CanonicalSymbolId, super::ownership_contracts::LocalMode>,
+    pub(in crate::typechecker) explicit_local_modes:
+        OwnedFacts<CanonicalSymbolId, super::ownership_contracts::LocalMode>,
     /// Explicit input flow is body-owned. The native executable gate remains closed until the complete projection
     /// and storage contract agree; record profiles without this payload must refuse rather than discard it.
     pub(in crate::typechecker) explicit_input_flow: BTreeMap<CanonicalSymbolId, super::ownership_contracts::InputFlow>,
@@ -260,6 +261,10 @@ pub struct ProtocolArtifacts {
     /// Body-owned decisions from the checker's Copy relation, independent of the flow graph. Exact checked types
     /// select their retained decision; missing evidence never falls back to an ABI or source-name heuristic.
     pub(in crate::typechecker) explicit_input_copy: BTreeMap<CanonicalSymbolId, HashMap<ResolvedType, bool>>,
+    /// The other answers about value types that a body's ownership graph was built from. No later stage reads them; a
+    /// restored body asks the same questions again.
+    pub(in crate::typechecker) explicit_input_type_answers:
+        BTreeMap<CanonicalSymbolId, super::ownership_contracts::type_answers::TypeAnswers>,
     /// Receiver value identities retained only for Body IR before synthetic truthiness dispatch reuses their spans.
     /// The legacy reference at that span still selects `__bool__`; this separate record never changes that table.
     pub(crate) body_ir_truthiness_receivers: HashMap<crate::ast::Span, CanonicalSymbolId>,

@@ -3,13 +3,12 @@
 
 use super::{
     AbiV0RuntimeRequirement, BodyIrContext, BodyIrLoweringFacts, IncanPrimitiveType, IncanType,
-    ProviderOperationCatalog, ast, bir, body_ir_module_identity, build_body_ir_module, build_module_seed, collect,
+    ProviderOperationCatalog, ast, bir, body_ir_module_identity, build_body_ir_module, build_module_seed,
     free_function_baseline, legacy_opaque_returns, legacy_source_comparison, legacy_union_layouts, lower_function_body,
     nominal_carriers, opaque_returns, representation_facts, retain_module_representations, shared_reads,
     source_comparison, trait_returns, trait_values, union_layouts, verify_free_function_inputs,
 };
 use crate::typechecker::{CheckedBodyInputError, TypeCheckInfo, TypeChecker};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod alias_hand_over;
 mod appended_bindings;
@@ -24,16 +23,24 @@ mod class_inheritance;
 mod comparison;
 mod construction_order;
 mod equality;
+mod field_hand_over;
 mod index_order;
 mod metadata;
 mod module_path_newtypes;
+mod named_payloads;
 mod native_defaults;
 mod native_payloads;
 mod never_defaults;
 mod never_operands;
 mod read_patterns;
+mod rest_packs;
 mod seed;
 mod shared_loans;
+mod static_loop_reads;
+mod static_observer_reads;
+mod static_reads;
+mod static_slice_reads;
+mod stored_collection_inputs;
 mod trait_adoptions;
 
 use baselines::{assert_free_function_input_baseline, assert_settled_function_seeds, capture_module_baseline};
@@ -48,7 +55,8 @@ use carriers::{
 use comparison::assert_same_module;
 use equality::assert_equality_contract;
 use read_patterns::assert_declared_record_namespace;
-use seed::{checked_seed, checked_seed_with_standard};
+pub(super) use seed::checked_seed;
+use seed::checked_seed_with_standard;
 use shared_loans::{
     assert_complete_shared_read_shapes, assert_lent_and_moved_read, assert_projected_shared_loans, assert_shared_loans,
 };
@@ -76,13 +84,7 @@ fn local_representation_operations_match_module_passes() -> Result<(), Box<dyn s
     let mut expected = seed.clone();
     super::legacy_trait_values::retain_inputs(&mut expected, &program, &facts, &[]);
     let selected = std::collections::HashSet::new();
-    super::trait_values::retain_inputs(
-        &mut seed,
-        &program,
-        &facts,
-        crate::body_ir::ContextModules::default(),
-        &selected,
-    );
+    super::trait_values::retain_inputs(&mut seed, &program, &facts, Default::default(), &selected);
     assert_same_module(&expected, &seed)?;
     let through = seed
         .bodies
@@ -92,13 +94,7 @@ fn local_representation_operations_match_module_passes() -> Result<(), Box<dyn s
     assert_eq!(through.type_parameters.len(), 1);
     assert!(matches!(through.params[0].ty, super::IncanType::TypeVar(_)));
     super::legacy_trait_returns::retain_returns(&mut expected, &program, &facts, &[]);
-    super::trait_returns::retain_returns(
-        &mut seed,
-        &program,
-        &facts,
-        crate::body_ir::ContextModules::default(),
-        &selected,
-    );
+    super::trait_returns::retain_returns(&mut seed, &program, &facts, Default::default(), &selected);
     assert_same_module(&expected, &seed)?;
     let forward = seed
         .bodies
@@ -187,3 +183,5 @@ fn assert_union_layouts_match(seed: &bir::BodyIrModule) -> Result<(), Box<dyn st
     assert_eq!(independent.len(), 2);
     Ok(())
 }
+
+mod mixed_carriers;

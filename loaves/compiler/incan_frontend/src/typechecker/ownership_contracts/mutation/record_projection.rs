@@ -1,4 +1,5 @@
-//! Completed mutation records retain exact known bodies, empty owner sets and reassigned source identities.
+//! Completed mutation records retain exact known bodies, empty owner sets, reassigned source identities, forwarded
+//! parameters and undecided arguments.
 
 use super::{
     ArgumentPlace, BTreeMap, BTreeSet, CanonicalSymbolId, HashMap, HashSet, MutParamBody, MutParamForward,
@@ -18,13 +19,40 @@ fn owner(name: &str) -> CanonicalSymbolId {
     }
 }
 
-/// Empty changed-owner maps and same-offset generated bindings must survive the canonical projection exactly.
+/// An undecided argument for `callee` that no fact outside its own call describes yet.
+fn pending(order: usize, callee: Option<CanonicalSymbolId>, place: ArgumentPlace) -> PendingMutArgument {
+    PendingMutArgument {
+        order,
+        callee,
+        callee_name: "operation".into(),
+        param: "value".into(),
+        position: 1,
+        place,
+        uncopyable_type: None,
+        shared_native_field: false,
+        span: Span::new(10, 20),
+        through_local: None,
+    }
+}
+
+/// Empty changed-owner maps, same-offset generated bindings, forwards and undecided arguments must survive the
+/// canonical projection exactly. An argument's order counts from the body, not from the module it was checked in.
 #[test]
 fn completed_facts_roundtrip_without_erasing_empty_owners() -> Result<(), Box<dyn std::error::Error>> {
     let empty = owner("a_empty");
     let changing = owner("z_changing");
     let authored = Span::new(30, 40);
     let generated = authored.with_expansion(Some([1; 32]));
+    let forward = MutParamForward {
+        owner: changing.clone(),
+        param: "a".into(),
+        callee: empty.clone(),
+        callee_param: "value".into(),
+        through_local: Some(authored),
+    };
+    let immutable = || ArgumentPlace::Immutable {
+        binding: Some("items".into()),
+    };
     let local = MutationLocal {
         source: MutationSource {
             bodies_checked: HashSet::from([changing.clone(), empty.clone()]),
@@ -32,9 +60,13 @@ fn completed_facts_roundtrip_without_erasing_empty_owners() -> Result<(), Box<dy
                 (changing.clone(), HashSet::from(["z".into(), "a".into()])),
                 (empty.clone(), HashSet::new()),
             ]),
+            forwards: vec![forward.clone()],
             reassigned_locals: HashSet::from([generated, authored]),
-            ..MutationSource::default()
         },
+        pending: vec![
+            pending(9, None, ArgumentPlace::Temporary),
+            pending(7, Some(empty.clone()), immutable()),
+        ],
         ..MutationLocal::default()
     };
     let expected = RecordedMutation {
@@ -44,6 +76,11 @@ fn completed_facts_roundtrip_without_erasing_empty_owners() -> Result<(), Box<dy
             (changing.clone(), BTreeSet::from(["a".into(), "z".into()])),
         ]),
         reassigned: BTreeSet::from([authored, generated]),
+        forwards: vec![forward],
+        arguments: vec![
+            pending(0, Some(empty.clone()), immutable()),
+            pending(1, None, ArgumentPlace::Temporary),
+        ],
     };
     let record = local
         .record_projection()
@@ -64,28 +101,12 @@ fn completed_facts_roundtrip_without_erasing_empty_owners() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Every unrepresented capability independently refuses projection, even when the represented facts are empty.
+/// Every fact of a body still being checked independently refuses projection, even when the recorded facts are empty.
 #[test]
-fn unfinished_or_unrepresented_facts_are_never_discarded() {
+fn unfinished_facts_are_never_discarded() {
     let identity = owner("pending");
     let span = Span::new(10, 20);
     let cases = [
-        (
-            "forwards",
-            MutationLocal {
-                source: MutationSource {
-                    forwards: vec![MutParamForward {
-                        owner: identity.clone(),
-                        param: "value".into(),
-                        callee: identity.clone(),
-                        callee_param: "other".into(),
-                        through_local: None,
-                    }],
-                    ..MutationSource::default()
-                },
-                ..MutationLocal::default()
-            },
-        ),
         (
             "function_values",
             MutationLocal {
@@ -97,24 +118,6 @@ fn unfinished_or_unrepresented_facts_are_never_discarded() {
             "loop_variables",
             MutationLocal {
                 loop_variables: vec![(span, false)],
-                ..MutationLocal::default()
-            },
-        ),
-        (
-            "pending",
-            MutationLocal {
-                pending: vec![PendingMutArgument {
-                    order: 0,
-                    callee: None,
-                    callee_name: "operation".into(),
-                    param: "value".into(),
-                    position: 1,
-                    place: ArgumentPlace::Temporary,
-                    uncopyable_type: None,
-                    shared_native_field: false,
-                    span,
-                    through_local: None,
-                }],
                 ..MutationLocal::default()
             },
         ),

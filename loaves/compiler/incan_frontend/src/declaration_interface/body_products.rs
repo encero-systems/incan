@@ -34,13 +34,37 @@ use crate::vocab_ast_bridge::is_synthetic_span;
 
 /// One accepted module's independently reusable scalar declarations. The private codec retains checked evidence,
 /// never an AST that a consumer could mistake for an accepted declaration environment.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CallableBodyProducts {
     namespace: Vec<(Span, String)>,
     environment: Vec<(Span, String)>,
     interface: CheckedCallableModule,
     entries: Vec<BodyProduct>,
+}
+
+/// Deserialize through the existing admission checks before an immutable product owner can be observed. Derived
+/// deserialization of the public type must obey the same contract as the explicit byte and Crumb readers.
+impl<'de> Deserialize<'de> for CallableBodyProducts {
+    /// Admit the existing transport fields before returning an immutable product set.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            namespace: Vec<(Span, String)>,
+            environment: Vec<(Span, String)>,
+            interface: CheckedCallableModule,
+            entries: Vec<BodyProduct>,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        let products = Self {
+            namespace: fields.namespace,
+            environment: fields.environment,
+            interface: fields.interface,
+            entries: fields.entries,
+        };
+        products.validate().map_err(serde::de::Error::custom)?;
+        Ok(products)
+    }
 }
 
 /// Accepted scalar headers and exact source inputs retained until the ordinary Body IR producer completes.
@@ -86,8 +110,11 @@ struct BodyProduct {
     header_source: String,
     source: String,
     reads: Vec<ReadGuard>,
+    #[serde(with = "internal_models_native::checker_record_transport::declaration")]
     declaration: CheckerFields,
+    #[serde(with = "internal_models_native::checker_record_transport::local")]
     local: CheckerFields,
+    #[serde(with = "internal_models_native::checker_record_transport::final_value")]
     final_value: CheckerFields,
     contexts: Vec<(CanonicalSymbolId, CanonicalSymbolId, u32)>,
     body: Body,
@@ -153,7 +180,6 @@ impl CallableBodyProducts {
         checked_rust: bool,
     ) -> Result<ValidatedCallableBodies, LibraryManifestError> {
         // ---- Admission: retain the complete current namespace and source provenance ----
-        self.validate()?;
         admitted_functions(program)?;
         let headers = signature_inputs(program, source)?;
         let names = headers.keys().cloned().collect::<BTreeSet<_>>();
@@ -237,22 +263,42 @@ impl CallableBodyProducts {
         })
     }
 
-    /// Encode only a complete validated private product set, using the callable codec's checksummed framing.
+    /// Encode legacy scalar test products with the original checksummed framing. Typed holder facts require
+    /// [`Self::crumb_fields`]; refusing them here prevents the legacy serde adapter from dropping ownership facts.
     pub fn to_bytes(&self) -> Result<Vec<u8>, LibraryManifestError> {
-        self.validate()?;
+        if self.entries.iter().any(|entry| {
+            [&entry.declaration, &entry.local, &entry.final_value]
+                .iter()
+                .any(|fields| !fields.held.is_empty())
+        }) {
+            return Err(invalid("value-held dependencies require typed Crumb callable products"));
+        }
         encode_record(&serde_json::to_vec(self).map_err(|error| invalid(&error.to_string()))?)
     }
 
     /// Decode damaged, incomplete or unfamiliar records as a refusal the store owner treats as a cache miss.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, LibraryManifestError> {
-        let products: Self =
-            serde_json::from_slice(decode_record(bytes)?).map_err(|error| invalid(&error.to_string()))?;
-        products.validate()?;
-        Ok(products)
+        serde_json::from_slice(decode_record(bytes)?).map_err(|error| invalid(&error.to_string()))
     }
 
-    /// Require unique locators and the exact interface/body meaning originally accepted by the producer.
+    /// Admit untrusted products once, authenticating the stored fingerprints against their complete bodies.
     fn validate(&self) -> Result<(), LibraryManifestError> {
+        self.validate_structure()?;
+        for entry in &self.entries {
+            if entry.fingerprints
+                != entry
+                    .header
+                    .fingerprints(&mut entry.body.clone(), &entry.projection())?
+            {
+                return Err(invalid("callable product lost its accepted identity or meaning"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check publication structure independently of body digests the fresh producer just computed. Fields remain
+    /// private and immutable once this boundary returns, so later readers reuse those exact stored fingerprints.
+    fn validate_structure(&self) -> Result<(), LibraryManifestError> {
         let reads = self.interface.read_inventory()?;
         let namespace = self
             .namespace
@@ -282,7 +328,7 @@ impl CallableBodyProducts {
             {
                 return Err(invalid("scalar body product has incomplete checker records"));
             }
-            let mut body = entry.body.clone();
+            let body = &entry.body;
             if owner.get_or_insert_with(|| entry.header.identity().origin.clone()) != &entry.header.identity().origin {
                 return Err(invalid("callable products contain multiple producer identities"));
             }
@@ -292,7 +338,6 @@ impl CallableBodyProducts {
                     .reads
                     .iter()
                     .any(|read| reads.get(&read.name) != Some(&read.checked))
-                || entry.fingerprints != entry.header.fingerprints(&mut body, &entry.projection())?
             {
                 return Err(invalid("callable product lost its accepted identity or meaning"));
             }
@@ -483,7 +528,7 @@ impl CallableBodyInputs {
             interface: self.interface,
             entries,
         };
-        products.validate()?;
+        products.validate_structure()?;
         Ok(products)
     }
 }

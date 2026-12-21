@@ -205,10 +205,7 @@ impl TypeChecker {
         self.public_library_type_identities.insert(key.to_owned(), identity);
         let layout = crate::typechecker::TransitiveLayout::ready(info);
         self.cache_retained_nominal_layout(Some(&canonical), &layout);
-        self.transitive_pub_types
-            .entry(key.to_owned())
-            .or_default()
-            .push(layout);
+        self.transitive_type_entry(key.to_owned()).or_default().push(layout);
         Some(())
     }
 }

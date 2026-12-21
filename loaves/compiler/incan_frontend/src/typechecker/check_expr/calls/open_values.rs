@@ -110,16 +110,20 @@ impl TypeChecker {
             })
             .collect();
         let group = self.type_info.expressions.body_ir_open_calls.len();
-        self.type_info.expressions.body_ir_open_calls.push(BodyIrOpenCall {
-            span,
-            target: identity.clone(),
-            parameters: names.to_vec(),
-            result: result.clone(),
-            bindings: executable,
-            checked_parameters,
-            invalidated: false,
-            settled: false,
-        });
+        self.push_candidate_value(
+            |checker| &mut checker.type_info.expressions.body_ir_open_calls,
+            BodyIrOpenCall {
+                span,
+                target: identity.clone(),
+                parameters: names.to_vec(),
+                result: result.clone(),
+                bindings: executable,
+                checked_parameters,
+                invalidated: false,
+                settled: false,
+            },
+        );
+        self.candidate_map_write(|checker| &mut checker.type_info.expressions.body_ir_open_values, &span);
         self.type_info
             .expressions
             .body_ir_open_values
@@ -160,9 +164,21 @@ impl TypeChecker {
         let Some(identity) = self.type_info.resolved_write_identity(target, name).cloned() else {
             return;
         };
+        self.candidate_map_write(
+            |checker| &mut checker.type_info.expressions.body_ir_open_bindings,
+            &identity,
+        );
         if let Some(previous) = self.type_info.expressions.body_ir_open_bindings.remove(&identity) {
+            self.candidate_index_write(
+                |checker| &mut checker.type_info.expressions.body_ir_open_calls,
+                previous.group,
+            );
             self.type_info.expressions.body_ir_open_calls[previous.group].invalidated = true;
             if let Some(value) = &symbolic {
+                self.candidate_index_write(
+                    |checker| &mut checker.type_info.expressions.body_ir_open_calls,
+                    value.group,
+                );
                 self.type_info.expressions.body_ir_open_calls[value.group].invalidated = true;
             }
             return;
@@ -189,6 +205,10 @@ impl TypeChecker {
         };
         if let Some(symbolic) = symbolic {
             let group = symbolic.group;
+            self.candidate_map_write(
+                |checker| &mut checker.type_info.expressions.body_ir_open_values,
+                &expression.span,
+            );
             self.type_info
                 .expressions
                 .body_ir_open_values
@@ -247,6 +267,7 @@ impl TypeChecker {
         };
         if self.type_info.calls.body_ir_async_call_targets.contains_key(&inner) {
             let group = value.group;
+            self.candidate_map_write(|checker| &mut checker.type_info.expressions.body_ir_open_values, &span);
             self.type_info.expressions.body_ir_open_values.insert(span, value);
             self.publish_open_value_group(group);
         }
@@ -363,6 +384,7 @@ impl TypeChecker {
                 &self.diagnostic_type(&actual),
                 span,
             ));
+            self.candidate_index_write(|checker| &mut checker.type_info.expressions.body_ir_open_calls, group);
             self.type_info.expressions.body_ir_open_calls[group].invalidated = true;
             return;
         }
@@ -379,6 +401,7 @@ impl TypeChecker {
                 .then_some(slot)
             })
             .collect();
+        self.candidate_index_write(|checker| &mut checker.type_info.expressions.body_ir_open_calls, group);
         let call = &mut self.type_info.expressions.body_ir_open_calls[group];
         call.checked_parameters = checked;
         call.bindings = bindings;
@@ -396,6 +419,13 @@ impl TypeChecker {
             }
             for (identity, value) in &self.type_info.expressions.body_ir_open_bindings {
                 if value.group == group {
+                    if let Some(edits) = &mut self.candidate_edits {
+                        edits.restore_map_entry(
+                            |checker| &mut checker.type_info.expressions.body_ir_binding_types,
+                            identity,
+                            self.type_info.expressions.body_ir_binding_types.get(identity),
+                        );
+                    }
                     self.type_info.expressions.body_ir_binding_types.remove(identity);
                 }
             }
@@ -430,6 +460,13 @@ impl TypeChecker {
             if value.group == group {
                 let ty = substitute_resolved_type(&value.ty, &call.bindings);
                 if concrete(&ty) || self.factory_type_is_bound(&ty) {
+                    if let Some(edits) = &mut self.candidate_edits {
+                        edits.restore_map_entry(
+                            |checker| &mut checker.type_info.expressions.body_ir_binding_types,
+                            identity,
+                            self.type_info.expressions.body_ir_binding_types.get(identity),
+                        );
+                    }
                     self.type_info
                         .expressions
                         .body_ir_binding_types

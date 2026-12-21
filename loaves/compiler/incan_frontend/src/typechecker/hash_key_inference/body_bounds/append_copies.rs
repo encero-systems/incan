@@ -276,7 +276,7 @@ impl<'source> AppendCopies<'source, '_, '_, '_> {
                 }
             }
             Expr::List(values) => {
-                for (ListEntry::Element(value) | ListEntry::Spread(value)) in values {
+                for ListEntry::Element(value) | ListEntry::Spread(value) in values {
                     self.expression(&value.node);
                 }
             }

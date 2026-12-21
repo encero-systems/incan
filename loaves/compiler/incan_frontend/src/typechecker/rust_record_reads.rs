@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{TypeChecker, canonical_nodes::NodeBindingError};
-use crate::loaf_index::RustLookupWitness;
+use crate::loaf_index::{RustLookupCapture, RustLookupWitness};
 use crate::rust_abi_cache::NativeDeclaration;
 
 /// One selected path. Named declarations retain definition and alias keys, while synthetic and older facts
@@ -28,6 +28,8 @@ pub(super) struct RustRecordReads(BTreeMap<String, Selection>);
 pub(super) struct RustReadMemo<T> {
     answer: T,
     reads: RustRecordReads,
+    candidate_witnesses: Option<RustLookupCapture>,
+    admitted: bool,
 }
 
 impl<T: Clone> RustReadMemo<T> {
@@ -38,7 +40,15 @@ impl<T: Clone> RustReadMemo<T> {
             .rust_record_reads
             .borrow_mut()
             .borrow_reads(&self.reads);
+        if let Some(witnesses) = &self.candidate_witnesses {
+            checker.loaves.replay_candidate_witnesses(witnesses);
+        }
         self.answer.clone()
+    }
+
+    /// Keep a projection only when no candidate demand refused while producing it.
+    pub(super) fn admitted(&self) -> bool {
+        self.admitted
     }
 
     /// Whether this proof reached a native owner's storage selector that the selected facts do not supply.
@@ -55,9 +65,20 @@ impl<T: Clone> RustReadMemo<T> {
         let reads = checker.native_queries.rust_record_reads.take();
         enclosing.borrow_reads(&reads);
         checker.native_queries.rust_record_reads.replace(enclosing);
+        let in_trial = checker.candidate_edits.is_some();
+        let admitted = !in_trial || !checker.loaves.candidate_rust_read_refused();
+        let candidate_witnesses = if in_trial && admitted {
+            checker
+                .loaves
+                .retain_candidate_witnesses(reads.0.keys().map(String::as_str))
+        } else {
+            None
+        };
         let memo = Self {
             answer: answer.clone(),
             reads,
+            candidate_witnesses,
+            admitted,
         };
         (answer, memo)
     }
@@ -67,6 +88,8 @@ impl<T: Clone> RustReadMemo<T> {
         RustReadMemo {
             answer: project(self.answer),
             reads: self.reads,
+            candidate_witnesses: self.candidate_witnesses,
+            admitted: self.admitted,
         }
     }
 }

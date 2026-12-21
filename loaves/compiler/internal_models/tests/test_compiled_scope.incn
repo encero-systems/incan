@@ -1,6 +1,13 @@
 """A compiler output row records exactly which names and executable contracts its owner used."""
 
 from std.hash import sha256
+from std.primitives.hex import hexlify
+from executable_scope import executable_scope_key
+from executable_snapshot import ExecutableSnapshot, select_executable_scope
+from records import encode_record_key
+from pub::incan_platform.store import begin, commit, put, read_counts, snapshot as store_snapshot
+from pub::incan_platform.store.memory import root as memory_root
+from pub::incan_platform.error_text import store_result
 from checker_record_models import SettledCallContract
 from checker_records import (
     CHECKER_PROFILE, CheckedFamily, CheckedRecord, CompiledBodyDependencyRead, CompiledBodyOutputs, CompiledBodyValue,
@@ -91,4 +98,30 @@ pub def test_namespace_wire_carries_the_exact_published_record() -> Result[None,
             value = decode_graph_namespace_value(decoded.published_record).map_err((_) => "read durable namespace")?
             assert value.module == source and value.body_ir == b"lowered body"
         _ => return Err("wrong output kind")
+    scope_value_digest_controls()?
+    return Ok(None)
+
+
+def scope_value_digest_controls() -> Result[None, str]:
+    """Keep the authenticated value digest with its selected bytes and reuse an unchanged frame without reopening it."""
+    payload = b"exact source scope"
+    digest = hexlify(sha256.digest(payload))
+    key = encode_record_key(executable_scope_key("fixture", "src/provider.incn", digest)?)?
+    base = store_result(store_snapshot(memory_root()))?
+    origin = store_result(commit(put(begin(base), key, payload)))?
+    selected = select_executable_scope(ExecutableSnapshot(graph=origin, origin="fixture"),
+        "src/provider.incn", digest, None).map_err((_) => "scope selection refused")?
+    assert selected.value_digest == digest and selected.value is not None
+    edited = store_result(commit(put(begin(origin), "unrelated", b"new")))?
+    before = read_counts()
+    retained = select_executable_scope(ExecutableSnapshot(graph=edited, origin="fixture"),
+        "src/provider.incn", digest, Some(selected.revision.clone())).map_err((_) => "retained scope refused")?
+    after = read_counts()
+    assert retained.value_digest == digest and retained.value is None
+    assert after.records == before.records and after.bytes == before.bytes
+    replaced = store_result(commit(put(begin(edited), key, b"changed scope")))?
+    changed = select_executable_scope(ExecutableSnapshot(graph=replaced, origin="fixture"),
+        "src/provider.incn", digest, Some(selected.revision.clone())).map_err((_) => "changed scope refused")?
+    assert changed.value_digest == hexlify(sha256.digest(b"changed scope"))
+    assert changed.value_digest != digest and changed.value is not None
     return Ok(None)

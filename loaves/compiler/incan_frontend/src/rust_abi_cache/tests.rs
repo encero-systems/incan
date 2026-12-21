@@ -190,6 +190,11 @@ fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
     declaration.signature_digest = Some(declaration.digest_signature(true, &exported.kind)?);
     assert_eq!(lookup.declaration, Some(declaration));
 
+    check_authored_alias_record(facts, key)
+}
+
+/// The authored alias names the same native constant definition the checked reader selected.
+fn check_authored_alias_record(facts: NativeFacts, key: LibraryDeclarationKey) -> Result<(), String> {
     use crate::library_manifest::{AliasExport, LibraryManifest, LibraryRustAbi, RUST_ABI_SCHEMA_VERSION};
     let mut loaf = LibraryManifest::new("authored", "0.1.0");
     loaf.exports.aliases.push(AliasExport {
@@ -441,26 +446,7 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
         ]),
     });
     let native = loaf.prepare_native_records().map_err(|error| error.to_string())?;
-    assert_eq!(
-        native
-            .iter()
-            .filter(|row| row.family.as_str() == "trait-implementation")
-            .count(),
-        1,
-    );
-    assert_eq!(native.iter().filter(|row| row.family.as_str() == "alias").count(), 2);
-    let spelling = native
-        .iter()
-        .find(|row| row.name.starts_with("demo::shared_implementation#spelling-2:"))
-        .ok_or("missing versioned implementation spelling")?;
-    let key = LibraryDeclarationKey {
-        kind: LibraryDeclarationKind::Alias,
-        identity: spelling.name.clone(),
-    };
-    let spelling = internal_models_native::library_declaration_rows::decode_library_declaration(&key, &spelling.value)?;
-    let changes = internal_models_native::library_trait_implementation::decode_spellings(&spelling.signature)?;
-    assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0].1, "std::os::fd::AsFd");
+    check_mixed_publication_records(&native)?;
     let revision = loaf
         .rust_abi
         .as_ref()
@@ -510,6 +496,33 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
     }
 
     check_shared_native_templates(library, path, alias, carrier_path)
+}
+
+/// Check that the mixed publication emits one definition and one versioned alternate spelling.
+fn check_mixed_publication_records(
+    native: &[crate::library_manifest::compiler_records::CompilerRecord],
+) -> Result<(), String> {
+    assert_eq!(
+        native
+            .iter()
+            .filter(|row| row.family.as_str() == "trait-implementation")
+            .count(),
+        1,
+    );
+    assert_eq!(native.iter().filter(|row| row.family.as_str() == "alias").count(), 2);
+    let spelling = native
+        .iter()
+        .find(|row| row.name.starts_with("demo::shared_implementation#spelling-2:"))
+        .ok_or("missing versioned implementation spelling")?;
+    let key = LibraryDeclarationKey {
+        kind: LibraryDeclarationKind::Alias,
+        identity: spelling.name.clone(),
+    };
+    let spelling = internal_models_native::library_declaration_rows::decode_library_declaration(&key, &spelling.value)?;
+    let changes = internal_models_native::library_trait_implementation::decode_spellings(&spelling.signature)?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1, "std::os::fd::AsFd");
+    Ok(())
 }
 
 /// Share a projected implementation through its exact reader until the unit releases its checking facts.

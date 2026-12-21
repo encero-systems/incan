@@ -443,8 +443,9 @@ impl SourceAccesses<'_, '_> {
         Ok(())
     }
 
-    /// A selected equality must keep the original left receiver and its single right operand at slot zero.
-    fn equality_access(
+    /// A selected equality or index operator must keep the original receiver and its single right operand at slot
+    /// zero.
+    fn right_operand_access(
         &mut self,
         span: HirSourceSpan,
         left: &Spanned<Expr>,
@@ -455,13 +456,13 @@ impl SourceAccesses<'_, '_> {
             .graph
             .invocations
             .get(&span)
-            .ok_or("selected equality has no invocation")?;
+            .ok_or("selected operator has no invocation")?;
         let [argument] = invocation.arguments.as_slice() else {
-            return Err("selected equality has no single right operand");
+            return Err("selected operator has no single right operand");
         };
         let loan = invocation.receiver.and_then(|loan| self.proof.graph.loans.get(loan.0));
         if argument.slot != 0 || argument.written_position != 0 || !loan.is_some_and(|loan| loan.span == left.span) {
-            return Err("selected equality operands differ from the checked invocation");
+            return Err("selected operator operands differ from the checked invocation");
         }
         self.fresh_method_receiver(left, invocation)?;
         self.invocation_argument(span, Some(left), argument, right, &[])
@@ -477,6 +478,9 @@ impl SourceAccesses<'_, '_> {
         }
         match &expression.node {
             _ if self.proof.facts.immutable_ownership_value(expression) => {}
+            Expr::Index(base, index) if self.proof.facts.selected_index_input_call(expression.span).is_some() => {
+                self.right_operand_access(expression.span, base, index)?
+            }
             Expr::Ident(_) | Expr::SelfExpr | Expr::Field(_, _) | Expr::Index(_, _) => {
                 self.stored_place_access(expression, consume)?
             }
@@ -502,7 +506,7 @@ impl SourceAccesses<'_, '_> {
             }
             Expr::Binary(left, _, right) => {
                 if self.proof.facts.selected_equality_input_call(expression.span).is_some() {
-                    self.equality_access(expression.span, left, right)?;
+                    self.right_operand_access(expression.span, left, right)?;
                 } else {
                     self.expression(left, false)?;
                     self.expression(right, false)?;
@@ -528,6 +532,22 @@ impl SourceAccesses<'_, '_> {
             Expr::Tuple(elements) => {
                 for value in elements {
                     self.expression(value, false)?;
+                }
+            }
+            Expr::Set(elements) => {
+                for value in elements {
+                    self.retained_source(value, false)?;
+                }
+            }
+            Expr::Dict(entries) => {
+                for entry in entries {
+                    match entry {
+                        crate::ast::DictEntry::Pair(key, value) => {
+                            self.retained_source(key, false)?;
+                            self.retained_source(value, false)?;
+                        }
+                        crate::ast::DictEntry::Spread(value) => self.expression(value, false)?,
+                    }
                 }
             }
             Expr::ListComp(comprehension) => self.comprehension(&comprehension.clauses, &[&comprehension.expr])?,
@@ -576,6 +596,10 @@ impl SourceAccesses<'_, '_> {
                 // An indexed place evaluates its subscript before the retained access to the element.
                 if matches!(expression.node, Expr::Index(..)) {
                     self.place_evaluation(expression)?;
+                }
+                if let Some((place, _)) = self.place(expression)? {
+                    let loans = self.proof.graph.stored_dependencies(&place).to_vec();
+                    self.closure_capture_accesses(expression.span, &loans)?;
                 }
                 let expected = if value_use.kind == flow::ValueUseKind::Read {
                     flow::Access::Read

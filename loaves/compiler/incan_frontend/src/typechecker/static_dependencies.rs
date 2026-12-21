@@ -1,529 +1,245 @@
-//! Static initializer dependency collection and cycle validation.
+//! Propagate checked static reads and assignments through the initializer's selected call graph.
 
-use super::{
-    AssertKind, CallArg, CompileError, ComprehensionClause, Condition, DictEntry, Expr, FStringPart, HashMap, HashSet,
-    IfExpr, ListEntry, MatchArm, MatchBody, RaceForBody, Span, Spanned, Statement, SurfaceExprPayload, TypeChecker,
-    errors,
-};
+use std::collections::{BTreeSet, VecDeque};
+
+use super::static_initializer_effects::{Effect, EffectCollector, LocalEffects};
+use super::{CompileError, Declaration, HashMap, Program, Span, StaticDecl, SymbolOrigin, TypeChecker, errors};
+
+/// The syntax of one actively registered static, in module initialization order.
+struct StaticRoot<'source> {
+    declaration: &'source StaticDecl,
+    span: Span,
+}
+
+/// One checked initializer graph, retaining only reached owners and their effect readers.
+struct StaticGraph<'check, 'source> {
+    checker: &'check TypeChecker,
+    program: &'source Program,
+    origin: SymbolOrigin,
+    statics: HashMap<Span, usize>,
+    callables: HashMap<Span, Option<usize>>,
+    effects: Vec<LocalEffects>,
+    readers: Vec<Vec<usize>>,
+}
+
+impl<'check, 'source> StaticGraph<'check, 'source> {
+    /// Seed the graph with authored initializers. A callable's syntax is opened only if an already reached node
+    /// references its checked identity.
+    fn new(checker: &'check TypeChecker, program: &'source Program, roots: &[StaticRoot<'_>]) -> Self {
+        let mut graph = Self {
+            checker,
+            program,
+            origin: checker.symbols.declaration_origin(),
+            statics: roots
+                .iter()
+                .enumerate()
+                .map(|(index, root)| (root.span, index))
+                .collect(),
+            callables: HashMap::new(),
+            effects: Vec::with_capacity(roots.len()),
+            readers: Vec::new(),
+        };
+        for root in roots {
+            let mut collector = graph.collector();
+            collector.expression(&root.declaration.value);
+            graph.effects.push(collector.effects);
+        }
+        graph.readers.resize_with(graph.effects.len(), Vec::new);
+        graph
+    }
+
+    /// The AST lends syntax, while the finished body or replay supplies the exact binding facts.
+    fn collector(&self) -> EffectCollector<'_> {
+        EffectCollector {
+            info: &self.checker.type_info,
+            origin: &self.origin,
+            statics: &self.statics,
+            effects: LocalEffects::default(),
+        }
+    }
+
+    /// Open each checked source callable once and retain only the reached readers of its effects.
+    fn collect_edges(&mut self) {
+        let mut next = 0;
+        while next < self.effects.len() {
+            for target in std::mem::take(&mut self.effects[next].calls) {
+                if let Some(callee) = self.collect_callable(target) {
+                    self.readers[callee].push(next);
+                }
+            }
+            next += 1;
+        }
+    }
+
+    /// Reuse a previous inventory for shared or recursive callees. Dynamic or external targets do not select local
+    /// syntax. A valid local target is bound to the same callable directory as its checker products.
+    fn collect_callable(&mut self, target: Span) -> Option<usize> {
+        if let Some(&known) = self.callables.get(&target) {
+            return known;
+        }
+        let Some(body) = self.checker.callable_source_body(self.program, target) else {
+            self.callables.insert(target, None);
+            return None;
+        };
+        let mut collector = self.collector();
+        collector.body(body);
+        let index = self.effects.len();
+        self.effects.push(collector.effects);
+        self.readers.push(Vec::new());
+        self.callables.insert(target, Some(index));
+        Some(index)
+    }
+
+    /// Propagate each newly proven effect once to each exact reader, including across recursive calls. Every
+    /// (owner, effect) pair enters the queue only on the first proof, so shared paths cannot duplicate a diagnostic.
+    fn close(mut self, roots: usize) -> Vec<BTreeSet<Effect>> {
+        self.collect_edges();
+        let mut queue: VecDeque<_> = self
+            .effects
+            .iter()
+            .enumerate()
+            .flat_map(|(owner, effects)| effects.direct.iter().map(move |&effect| (owner, effect)))
+            .collect();
+        while let Some((owner, effect)) = queue.pop_front() {
+            for &reader in &self.readers[owner] {
+                if self.effects[reader].direct.insert(effect) {
+                    queue.push_back((reader, effect));
+                }
+            }
+        }
+        self.effects.into_iter().take(roots).map(|local| local.direct).collect()
+    }
+}
 
 impl TypeChecker {
-    /// Validate local static dependencies before declaration checking.
-    ///
-    /// `static` initializers may only reference earlier local statics, and dependency cycles are rejected.
-    pub(super) fn validate_static_dependencies(&mut self) {
-        if self.static_decls.is_empty() {
+    /// Check RFC 052 after the exact binding facts have settled and before publishing the module. Collection alone
+    /// cannot distinguish a shadowing parameter from a static or resolve the overload an initializer invokes.
+    pub(super) fn validate_static_dependencies(&mut self, program: &Program) {
+        if self.local_static_declarations.is_empty() {
             return;
         }
-
-        let mut graph: HashMap<String, Vec<String>> = HashMap::new();
-        let static_spans: HashMap<String, Span> = self
-            .static_decls
+        let roots: Vec<_> = program
+            .declarations
             .iter()
-            .map(|(static_decl, span)| (static_decl.name.clone(), *span))
+            .filter_map(|decl| match &decl.node {
+                Declaration::Static(declaration) if self.local_static_declarations.contains(&decl.span) => {
+                    Some(StaticRoot {
+                        declaration,
+                        span: decl.span,
+                    })
+                }
+                _ => None,
+            })
             .collect();
-
-        for (static_decl, _) in self.static_decls.clone() {
-            let mut deps = HashSet::new();
-            let mut visiting_functions = HashSet::new();
-            self.collect_static_dependencies_from_expr(&static_decl.value.node, &mut deps, &mut visiting_functions);
-            self.collect_static_initializer_static_writes_from_expr(
-                &static_decl.value,
-                &static_decl.name,
-                &mut HashSet::new(),
-            );
-
-            if let Some(current_idx) = self.static_decl_positions.get(&static_decl.name).copied() {
-                for dep in &deps {
-                    if let Some(dep_idx) = self.static_decl_positions.get(dep).copied()
-                        && dep_idx >= current_idx
-                    {
-                        self.errors.push(errors::static_initializer_requires_earlier_static(
-                            dep,
-                            &static_decl.name,
-                            static_decl.value.span,
-                        ));
-                    }
-                }
-            }
-
-            graph.insert(static_decl.name.clone(), deps.into_iter().collect());
-        }
-
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum VisitState {
-            Visiting,
-            Done,
-        }
-
-        /// Walk the static dependency graph depth-first from `name`, reporting a cycle, spelled `a -> b -> a`, at the
-        /// static a walk re-enters while it is still in progress.
-        fn visit(
-            name: &str,
-            graph: &HashMap<String, Vec<String>>,
-            spans: &HashMap<String, Span>,
-            state: &mut HashMap<String, VisitState>,
-            stack: &mut Vec<String>,
-            collected_errors: &mut Vec<CompileError>,
-        ) {
-            match state.get(name).copied() {
-                Some(VisitState::Done) => return,
-                Some(VisitState::Visiting) => {
-                    if let Some(start_idx) = stack.iter().position(|item| item == name) {
-                        let mut cycle = stack[start_idx..].to_vec();
-                        cycle.push(name.to_string());
-                        collected_errors.push(errors::static_dependency_cycle(
-                            &cycle.join(" -> "),
-                            spans.get(name).copied().unwrap_or_default(),
-                        ));
-                    }
-                    return;
-                }
-                None => {}
-            }
-
-            state.insert(name.to_string(), VisitState::Visiting);
-            stack.push(name.to_string());
-            if let Some(deps) = graph.get(name) {
-                for dep in deps {
-                    visit(dep, graph, spans, state, stack, collected_errors);
-                }
-            }
-            stack.pop();
-            state.insert(name.to_string(), VisitState::Done);
-        }
-
-        let mut state: HashMap<String, VisitState> = HashMap::new();
-        let mut stack = Vec::new();
-        for name in graph.keys() {
-            visit(name, &graph, &static_spans, &mut state, &mut stack, &mut self.errors);
-        }
-    }
-
-    /// Recursively collect the names of local static dependencies from `expr` into `deps`.
-    pub(super) fn collect_static_dependencies_from_expr(
-        &self,
-        expr: &Expr,
-        deps: &mut HashSet<String>,
-        visiting_functions: &mut HashSet<String>,
-    ) {
-        match expr {
-            Expr::Ident(name) => {
-                if self.static_decl_positions.contains_key(name) {
-                    deps.insert(name.clone());
-                }
-            }
-            Expr::Literal(_) | Expr::SelfExpr => {}
-            Expr::Binary(left, _, right) | Expr::Index(left, right) => {
-                self.collect_static_dependencies_from_expr(&left.node, deps, visiting_functions);
-                self.collect_static_dependencies_from_expr(&right.node, deps, visiting_functions);
-            }
-            Expr::Unary(_, inner) | Expr::Try(inner) | Expr::Paren(inner) | Expr::Yield(Some(inner)) => {
-                self.collect_static_dependencies_from_expr(&inner.node, deps, visiting_functions);
-            }
-            Expr::Yield(None) => {}
-            Expr::BracketCallee(subscript) => {
-                self.collect_static_dependencies_from_expr(&subscript.node, deps, visiting_functions);
-            }
-            Expr::Call(func, type_args, args) => {
-                let func = match func.bracket_callee() {
-                    Some((_, head))
-                        if !type_args.is_empty()
-                            && matches!(&head.node, Expr::Ident(name) if self.lookup_symbol(name).is_some_and(|symbol| {
-                                matches!(symbol.kind, crate::symbols::SymbolKind::Function(_) | crate::symbols::SymbolKind::FunctionOverloads(_) | crate::symbols::SymbolKind::Type(_))
-                            })) =>
-                    {
-                        head
-                    }
-                    _ => func,
-                };
-                self.collect_static_dependencies_from_expr(&func.node, deps, visiting_functions);
-                self.collect_static_dependencies_from_call_args(args, deps, visiting_functions);
-                self.collect_local_function_static_dependencies(&func.node, deps, visiting_functions);
-            }
-            Expr::Slice(target, slice) => {
-                self.collect_static_dependencies_from_expr(&target.node, deps, visiting_functions);
-                if let Some(start) = &slice.start {
-                    self.collect_static_dependencies_from_expr(&start.node, deps, visiting_functions);
-                }
-                if let Some(end) = &slice.end {
-                    self.collect_static_dependencies_from_expr(&end.node, deps, visiting_functions);
-                }
-                if let Some(step) = &slice.step {
-                    self.collect_static_dependencies_from_expr(&step.node, deps, visiting_functions);
-                }
-            }
-            Expr::Field(object, _) => {
-                self.collect_static_dependencies_from_expr(&object.node, deps, visiting_functions);
-            }
-            Expr::MethodCall(object, _, _type_args, args) => {
-                self.collect_static_dependencies_from_expr(&object.node, deps, visiting_functions);
-                self.collect_static_dependencies_from_call_args(args, deps, visiting_functions);
-            }
-            Expr::Partial(partial) => {
-                self.collect_static_dependencies_from_expr(&partial.target.node, deps, visiting_functions);
-                for arg in &partial.args {
-                    self.collect_static_dependencies_from_expr(&arg.value.node, deps, visiting_functions);
-                }
-            }
-            Expr::Match(scrutinee, arms) => {
-                self.collect_static_dependencies_from_expr(&scrutinee.node, deps, visiting_functions);
-                self.collect_match_static_dependencies(arms, deps, visiting_functions);
-            }
-            Expr::If(if_expr) => {
-                self.collect_if_static_dependencies(if_expr, deps, visiting_functions);
-            }
-            Expr::Loop(loop_expr) => {
-                for stmt in &loop_expr.body {
-                    self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-                }
-            }
-            Expr::Generator(_) | Expr::ListComp(_) | Expr::DictComp(_) => {
-                self.collect_comprehension_static_dependencies(expr, deps, visiting_functions);
-            }
-            Expr::Closure(_, _) => {}
-            Expr::Tuple(items) | Expr::Set(items) => {
-                for item in items {
-                    self.collect_static_dependencies_from_expr(&item.node, deps, visiting_functions);
-                }
-            }
-            Expr::List(items) => {
-                for item in items {
-                    match item {
-                        ListEntry::Element(value) | ListEntry::Spread(value) => {
-                            self.collect_static_dependencies_from_expr(&value.node, deps, visiting_functions);
+        let effects = StaticGraph::new(self, program, &roots).close(roots.len());
+        let mut dependencies = Vec::with_capacity(roots.len());
+        for (index, current) in effects.into_iter().enumerate() {
+            let root = &roots[index].declaration;
+            let mut reads = Vec::new();
+            for effect in current {
+                match effect {
+                    Effect::Read(target) => {
+                        reads.push(target);
+                        if target >= index {
+                            self.errors.push(errors::static_initializer_requires_earlier_static(
+                                &roots[target].declaration.name,
+                                &root.name,
+                                root.value.span,
+                            ));
                         }
                     }
-                }
-            }
-            Expr::Dict(items) => {
-                self.collect_dict_static_dependencies(items, deps, visiting_functions);
-            }
-            Expr::Constructor(_, args) => {
-                self.collect_static_dependencies_from_call_args(args, deps, visiting_functions);
-            }
-            Expr::FString(parts) => {
-                for part in parts {
-                    if let FStringPart::Expr { expr, .. } = part {
-                        self.collect_static_dependencies_from_expr(&expr.node, deps, visiting_functions);
+                    Effect::Write(target, span) => {
+                        self.errors.push(errors::static_initializer_static_write_not_allowed(
+                            &root.name,
+                            &roots[target].declaration.name,
+                            span,
+                        ))
                     }
                 }
             }
-            Expr::Range { start, end, .. } => {
-                self.collect_static_dependencies_from_expr(&start.node, deps, visiting_functions);
-                self.collect_static_dependencies_from_expr(&end.node, deps, visiting_functions);
-            }
-            Expr::Surface(surface) => {
-                self.collect_surface_static_dependencies(&surface.payload, deps, visiting_functions)
-            }
-            Expr::VocabBlock(block) => {
-                for arg in &block.header_args {
-                    self.collect_static_dependencies_from_expr(&arg.node, deps, visiting_functions);
-                }
-                for stmt in &block.body {
-                    self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-                }
-            }
-            // Only expression holes belong to ordinary Incan; the surrounding fragment is DSL-owned (RFC 081).
-            Expr::Embedded(fragment) => {
-                for hole in fragment.holes() {
-                    self.collect_static_dependencies_from_expr(&hole.node, deps, visiting_functions);
-                }
+            dependencies.push(reads);
+        }
+        self.errors.extend(static_cycles(&roots, &dependencies));
+    }
+}
+
+/// Follow static dependency edges in source order. The active path provides cycle coordinates independently of
+/// callable recursion, which has already settled by this point.
+fn static_cycles(roots: &[StaticRoot<'_>], dependencies: &[Vec<usize>]) -> Vec<CompileError> {
+    let mut diagnostics = Vec::new();
+    let mut finished = vec![false; roots.len()];
+    let mut active = vec![None; roots.len()];
+    let mut stack = Vec::<(usize, usize)>::new();
+    for start in 0..roots.len() {
+        if finished[start] {
+            continue;
+        }
+        active[start] = Some(0);
+        stack.push((start, 0));
+        while let Some(&(owner, position)) = stack.last() {
+            let Some(&target) = dependencies[owner].get(position) else {
+                active[owner] = None;
+                finished[owner] = true;
+                stack.pop();
+                continue;
+            };
+            let last = stack.len() - 1;
+            stack[last].1 += 1;
+            if let Some(first) = active[target] {
+                let cycle = stack[first..]
+                    .iter()
+                    .map(|&(member, _)| roots[member].declaration.name.as_str())
+                    .chain(std::iter::once(roots[target].declaration.name.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                diagnostics.push(errors::static_dependency_cycle(&cycle, roots[target].span));
+            } else if !finished[target] {
+                active[target] = Some(stack.len());
+                stack.push((target, 0));
             }
         }
     }
+    diagnostics
+}
 
-    /// Collect match-arm dependencies in guard-before-body order after the scrutinee has been visited.
-    pub(super) fn collect_match_static_dependencies(
-        &self,
-        arms: &[Spanned<MatchArm>],
-        deps: &mut HashSet<String>,
-        visiting_functions: &mut HashSet<String>,
-    ) {
-        for arm in arms {
-            if let Some(guard) = &arm.node.guard {
-                self.collect_static_dependencies_from_expr(&guard.node, deps, visiting_functions);
-            }
-            match &arm.node.body {
-                MatchBody::Expr(expr) => {
-                    self.collect_static_dependencies_from_expr(&expr.node, deps, visiting_functions)
-                }
-                MatchBody::Block(stmts) => {
-                    for stmt in stmts {
-                        self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-                    }
-                }
-            }
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::TypeChecker;
 
-    /// Follow a directly called local helper once on the active stack, leaving closure creation unevaluated.
-    pub(super) fn collect_local_function_static_dependencies(
-        &self,
-        callee: &Expr,
-        deps: &mut HashSet<String>,
-        visiting_functions: &mut HashSet<String>,
-    ) {
-        if let Expr::Ident(name) = callee
-            && let Some(declaration) = self.local_function_decls.get(name)
-            && visiting_functions.insert(name.clone())
-        {
-            for stmt in &declaration.body {
-                self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-            }
-            visiting_functions.remove(name);
-        }
-    }
-
-    /// Collect an if expression's condition and both branch bodies in the original traversal order.
-    pub(super) fn collect_if_static_dependencies(
-        &self,
-        expr: &IfExpr,
-        deps: &mut HashSet<String>,
-        visiting_functions: &mut HashSet<String>,
-    ) {
-        self.collect_static_dependencies_from_expr(&expr.condition.node, deps, visiting_functions);
-        for stmt in &expr.then_body {
-            self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-        }
-        if let Some(body) = &expr.else_body {
-            for stmt in body {
-                self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-            }
-        }
-    }
-
-    /// Collect result, source and filter dependencies for the comprehension forms selected by the expression visitor.
-    pub(super) fn collect_comprehension_static_dependencies(
-        &self,
-        expr: &Expr,
-        deps: &mut HashSet<String>,
-        visiting_functions: &mut HashSet<String>,
-    ) {
-        match expr {
-            Expr::Generator(generator) => {
-                self.collect_static_dependencies_from_expr(&generator.expr.node, deps, visiting_functions);
-                for clause in &generator.clauses {
-                    let expr = match clause {
-                        ComprehensionClause::For { iter, .. } => iter,
-                        ComprehensionClause::If(condition) => condition,
-                    };
-                    self.collect_static_dependencies_from_expr(&expr.node, deps, visiting_functions);
+    /// Checked identity exposes alias calls and selected overloads, and excludes shadowed static spellings.
+    #[test]
+    fn static_effects_follow_selected_callables() -> Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            (
+                "static cell: int = 0\nstatic root: int = forward()\nforward = alias helper\ndef helper() -> int:\n    cell = 1\n    return cell\n",
+                Some("Static initializer for 'root' cannot assign to static 'cell'"),
+            ),
+            (
+                "static root: int = pick(1)\nstatic later: int = 3\ndef pick(value: int) -> int:\n    return later\ndef pick(value: str) -> int:\n    return 0\n",
+                Some("Static 'root' cannot reference 'later' before it is initialized"),
+            ),
+            (
+                "static root: int = helper(1)\nstatic later: int = 3\ndef helper(later: int) -> int:\n    return later\n",
+                None,
+            ),
+            (
+                "static cell: int = 0\nstatic root: int = left() + right()\ndef left() -> int:\n    return finish()\ndef right() -> int:\n    return finish()\ndef finish() -> int:\n    cell = 1\n    return cell\n",
+                Some("Static initializer for 'root' cannot assign to static 'cell'"),
+            ),
+        ];
+        for (source, expected) in cases {
+            let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+            let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+            let result = TypeChecker::new().check_test_program(&program);
+            match expected {
+                Some(message) => {
+                    let errors = result.err().ok_or("expected an initializer diagnostic")?;
+                    let actual: Vec<_> = errors.iter().map(|error| error.message.as_str()).collect();
+                    assert_eq!(actual, [message], "{source}");
                 }
-            }
-            Expr::ListComp(comp) => {
-                self.collect_static_dependencies_from_expr(&comp.expr.node, deps, visiting_functions);
-                self.collect_static_dependencies_from_expr(&comp.iter.node, deps, visiting_functions);
-                if let Some(filter) = &comp.filter {
-                    self.collect_static_dependencies_from_expr(&filter.node, deps, visiting_functions);
-                }
-            }
-            Expr::DictComp(comp) => {
-                self.collect_static_dependencies_from_expr(&comp.key.node, deps, visiting_functions);
-                self.collect_static_dependencies_from_expr(&comp.value.node, deps, visiting_functions);
-                self.collect_static_dependencies_from_expr(&comp.iter.node, deps, visiting_functions);
-                if let Some(filter) = &comp.filter {
-                    self.collect_static_dependencies_from_expr(&filter.node, deps, visiting_functions);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Collect dictionary keys, values and spread dependencies in their written order.
-    pub(super) fn collect_dict_static_dependencies(
-        &self,
-        items: &[DictEntry],
-        deps: &mut HashSet<String>,
-        visiting_functions: &mut HashSet<String>,
-    ) {
-        for item in items {
-            match item {
-                DictEntry::Pair(key, value) => {
-                    self.collect_static_dependencies_from_expr(&key.node, deps, visiting_functions);
-                    self.collect_static_dependencies_from_expr(&value.node, deps, visiting_functions);
-                }
-                DictEntry::Spread(value) => {
-                    self.collect_static_dependencies_from_expr(&value.node, deps, visiting_functions)
-                }
+                None => result.map_err(|errors| format!("{errors:?}"))?,
             }
         }
-    }
-
-    /// Collect ordinary Incan dependencies within surface payloads without visiting DSL-owned syntax.
-    pub(super) fn collect_surface_static_dependencies(
-        &self,
-        payload: &SurfaceExprPayload,
-        deps: &mut HashSet<String>,
-        visiting_functions: &mut HashSet<String>,
-    ) {
-        match payload {
-            SurfaceExprPayload::PrefixUnary(expr) => {
-                self.collect_static_dependencies_from_expr(&expr.node, deps, visiting_functions);
-            }
-            SurfaceExprPayload::RaceFor(race) => {
-                for arm in &race.arms {
-                    self.collect_static_dependencies_from_expr(&arm.awaitable.node, deps, visiting_functions);
-                    match &arm.body {
-                        RaceForBody::Expr(expr) => {
-                            self.collect_static_dependencies_from_expr(&expr.node, deps, visiting_functions);
-                        }
-                        RaceForBody::Block(stmts) => {
-                            for stmt in stmts {
-                                self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-                            }
-                        }
-                    }
-                }
-            }
-            SurfaceExprPayload::LeadingDotPath { .. } => {}
-            SurfaceExprPayload::ScopedGlyph { left, right, .. } => {
-                self.collect_static_dependencies_from_expr(&left.node, deps, visiting_functions);
-                self.collect_static_dependencies_from_expr(&right.node, deps, visiting_functions);
-            }
-            SurfaceExprPayload::ScopedSymbolCall { args, .. } => {
-                self.collect_static_dependencies_from_call_args(args, deps, visiting_functions);
-            }
-        }
-    }
-
-    /// Recursively collect the names of local static dependencies from `args` into `deps`.
-    pub(super) fn collect_static_dependencies_from_call_args(
-        &self,
-        args: &[CallArg],
-        deps: &mut HashSet<String>,
-        visiting_functions: &mut HashSet<String>,
-    ) {
-        for arg in args {
-            match arg {
-                CallArg::Positional(expr)
-                | CallArg::Named(_, expr)
-                | CallArg::PositionalUnpack(expr)
-                | CallArg::KeywordUnpack(expr) => {
-                    self.collect_static_dependencies_from_expr(&expr.node, deps, visiting_functions);
-                }
-            }
-        }
-    }
-
-    /// Recursively collect the names of local static dependencies from `stmt` into `deps`.
-    pub(super) fn collect_static_dependencies_from_statement(
-        &self,
-        stmt: &Statement,
-        deps: &mut HashSet<String>,
-        visiting_functions: &mut HashSet<String>,
-    ) {
-        match stmt {
-            Statement::Assignment(assign) => {
-                self.collect_static_dependencies_from_expr(&assign.value.node, deps, visiting_functions);
-            }
-            Statement::FieldAssignment(assign) => {
-                self.collect_static_dependencies_from_expr(&assign.object.node, deps, visiting_functions);
-                self.collect_static_dependencies_from_expr(&assign.value.node, deps, visiting_functions);
-            }
-            Statement::IndexAssignment(assign) => {
-                self.collect_static_dependencies_from_expr(&assign.object.node, deps, visiting_functions);
-                self.collect_static_dependencies_from_expr(&assign.index.node, deps, visiting_functions);
-                self.collect_static_dependencies_from_expr(&assign.value.node, deps, visiting_functions);
-            }
-            Statement::Return(Some(expr)) | Statement::Expr(expr) => {
-                self.collect_static_dependencies_from_expr(&expr.node, deps, visiting_functions);
-            }
-            Statement::Break(Some(expr)) => {
-                self.collect_static_dependencies_from_expr(&expr.node, deps, visiting_functions);
-            }
-            Statement::Return(None) | Statement::Pass | Statement::Break(None) | Statement::Continue => {}
-            Statement::If(if_stmt) => {
-                self.collect_static_dependencies_from_condition(&if_stmt.condition, deps, visiting_functions);
-                for stmt in &if_stmt.then_body {
-                    self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-                }
-                for (condition, body) in &if_stmt.elif_branches {
-                    self.collect_static_dependencies_from_condition(condition, deps, visiting_functions);
-                    for stmt in body {
-                        self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-                    }
-                }
-                if let Some(else_body) = &if_stmt.else_body {
-                    for stmt in else_body {
-                        self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-                    }
-                }
-            }
-            Statement::Loop(loop_stmt) => {
-                for stmt in &loop_stmt.body {
-                    self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-                }
-            }
-            Statement::While(while_stmt) => {
-                self.collect_static_dependencies_from_condition(&while_stmt.condition, deps, visiting_functions);
-                for stmt in &while_stmt.body {
-                    self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-                }
-            }
-            Statement::For(for_stmt) => {
-                self.collect_static_dependencies_from_expr(&for_stmt.iter.node, deps, visiting_functions);
-                for stmt in &for_stmt.body {
-                    self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-                }
-            }
-            Statement::Unsafe(unsafe_stmt) => {
-                for stmt in &unsafe_stmt.body {
-                    self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
-                }
-            }
-            Statement::CompoundAssignment(assign) => {
-                self.collect_static_dependencies_from_expr(&assign.value.node, deps, visiting_functions);
-            }
-            Statement::TupleUnpack(assign) => {
-                self.collect_static_dependencies_from_expr(&assign.value.node, deps, visiting_functions);
-            }
-            Statement::TupleAssign(assign) => {
-                self.collect_static_dependencies_from_expr(&assign.value.node, deps, visiting_functions);
-                for target in &assign.targets {
-                    self.collect_static_dependencies_from_expr(&target.node, deps, visiting_functions);
-                }
-            }
-            Statement::ChainedAssignment(assign) => {
-                self.collect_static_dependencies_from_expr(&assign.value.node, deps, visiting_functions);
-            }
-            Statement::VocabExpressionItem(item) => {
-                self.collect_static_dependencies_from_expr(&item.expr.node, deps, visiting_functions);
-                for modifier in &item.modifiers {
-                    self.collect_static_dependencies_from_expr(&modifier.value.node, deps, visiting_functions);
-                }
-            }
-            Statement::Assert(assert_stmt) => {
-                match &assert_stmt.kind {
-                    AssertKind::Condition(condition) => {
-                        self.collect_static_dependencies_from_expr(&condition.node, deps, visiting_functions);
-                    }
-                    AssertKind::IsPattern { value, .. } => {
-                        self.collect_static_dependencies_from_expr(&value.node, deps, visiting_functions);
-                    }
-                    AssertKind::Raises { call, .. } => {
-                        self.collect_static_dependencies_from_expr(&call.node, deps, visiting_functions);
-                    }
-                }
-                if let Some(message) = &assert_stmt.message {
-                    self.collect_static_dependencies_from_expr(&message.node, deps, visiting_functions);
-                }
-            }
-            Statement::Surface(_) | Statement::VocabBlock(_) => {}
-        }
-    }
-
-    /// Collect static dependencies referenced by a condition expression.
-    pub(super) fn collect_static_dependencies_from_condition(
-        &self,
-        condition: &Condition,
-        deps: &mut HashSet<String>,
-        visiting_functions: &mut HashSet<String>,
-    ) {
-        match condition {
-            Condition::Expr(expr) => self.collect_static_dependencies_from_expr(&expr.node, deps, visiting_functions),
-            Condition::Let { value, .. } => {
-                self.collect_static_dependencies_from_expr(&value.node, deps, visiting_functions);
-            }
-        }
+        Ok(())
     }
 }

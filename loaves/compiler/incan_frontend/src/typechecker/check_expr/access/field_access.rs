@@ -2,9 +2,9 @@
 
 use super::{
     CallableParam, CanonicalSymbolId, CompileError, EnumInfo, Expr, GenericPartialTarget, IdentKind, ResolvedType,
-    RustItemInfo, RustItemKind, SemanticSourceTargetKind, Span, Spanned, SymbolKind, TypeBoundInfo, TypeChecker,
-    TypeInfo, VariantInfo, Visibility, canonical_public_library_type_name, conventions, errors,
-    substitute_resolved_type, surface_types, type_param_subst_map,
+    RustItemInfo, RustItemKind, Span, Spanned, SymbolKind, TypeBoundInfo, TypeChecker, TypeInfo, VariantInfo,
+    Visibility, canonical_public_library_type_name, conventions, errors, substitute_resolved_type, surface_types,
+    type_param_subst_map,
 };
 use crate::ast::ImportPath;
 use crate::typechecker::ResolvedNamespaceMemberKind;
@@ -144,9 +144,18 @@ impl TypeChecker {
     /// that supplies it. The canonical member must belong to that declaration even when the name is shadowed.
     ///
     /// A source member's own module declares its owner. The receiver's spelling names the owner, which may be an
-    /// import binding or carry the module that declares it, as a type a provider's signature returns does.
+    /// import binding or carry the module that declares it, as a type a provider's signature returns does. A type
+    /// reached through a class field keeps its declaration's scope instead of acquiring a consumer import.
     fn source_member_owner(&self, name: &str, member: &CanonicalSymbolId) -> Option<CanonicalSymbolId> {
         if let Some((_, owner)) = self.declaring_nominal_member(name, member)
+            && encloses_member(owner, member)
+        {
+            return Some(owner.clone());
+        }
+        if let Some(owner) = self
+            .declaration_nominal_scopes
+            .get(member)
+            .and_then(|scope| scope.get(name))
             && encloses_member(owner, member)
         {
             return Some(owner.clone());

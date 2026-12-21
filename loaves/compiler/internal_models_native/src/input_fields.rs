@@ -287,6 +287,40 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// A question about one type whose answer depends on the type's declaration.
+    fn type_question(&mut self) -> Checked<()> {
+        self.tag(&[
+            "copies",
+            "clones",
+            "holds-borrow",
+            "nominal-view",
+            "holds-native-loan",
+            "holds-signature-loan",
+            "holds-storage-loan",
+            "sends",
+            "shares",
+        ])?;
+        self.value_type()
+    }
+
+    /// How one value uses its storage: its type, its effect, the nodes that carry it out with their source roles and
+    /// the access each had when the value was classified, and the `map_err` call and callback that take a call's
+    /// result.
+    fn value_use(&mut self) -> Checked<()> {
+        self.value_type()?;
+        self.tag(&["read", "move", "call-result"])?;
+        for _ in 0..self.count()? {
+            self.node()?;
+            self.tag(&["stored", "match-subject", "match-payload"])?;
+            self.tag(&["read", "write", "move", "replace"])?;
+        }
+        if self.present()? {
+            self.handle()?;
+            self.handle()?;
+        }
+        Ok(())
+    }
+
     /// A closure's destination, its captures, the loan each borrowed capture keeps, the node that reads each copied
     /// capture and the loans that liveness can replace with copies.
     fn closure(&mut self, loans: usize, captures: Captures) -> Checked<()> {
@@ -389,6 +423,10 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
             r.handle()?;
             r.map(Reader::value_type, Reader::flag)?;
         }
+        ("input-copy", "answers") => {
+            r.handle()?;
+            r.map(Reader::type_question, Reader::flag)?;
+        }
         ("input-call", "contract") => {
             r.tag(&["explicit", "ordinary", "indirect"])?;
             if r.present()? {
@@ -411,6 +449,13 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
             r.value_type()?;
         }
         ("input-flow", "graph") => read_input_flow(&mut r, version, captures)?,
+        ("input-flow", "pattern-reads") => {
+            for _ in 0..r.count()? {
+                r.node()?;
+                r.handle()?;
+            }
+        }
+        ("input-flow", "value-uses") => r.map(Reader::handle, Reader::value_use)?,
         _ => return Err(Malformed),
     }
     Ok(r.pos)

@@ -528,22 +528,43 @@ impl TypeChecker {
             );
         }
 
-        let result_sig = Self::rust_function_result_signature(sig, &effective_sig);
-        let ret = self.resolved_rust_call_type_from_sig(result_sig, path, span);
-        let instantiated = self.instantiate_rust_signature_type(&ret, &inference_parameters, &callable_returns);
-        // Inference reads a byte buffer as a list of u8 so it can bind element parameters. With nothing to infer, a
-        // result whose only change would be that reading keeps its Incan bytes, as a field of the same type does.
-        let ret = if inference_parameters.is_empty() && instantiated == byte_buffers_as_element_lists(&ret) {
-            ret
-        } else {
-            instantiated
-        };
+        let ret = self.resolve_instantiated_rust_function_result(
+            sig,
+            &effective_sig,
+            path,
+            &inference_parameters,
+            &callable_returns,
+            span,
+        );
         self.record_rust_return_coercion_from_display(sig.return_type.as_str(), &ret, span);
         if self.errors.len() == errors_before && Self::rust_signature_const_parameters_are_bound(sig, &callable_returns)
         {
             self.retain_checked_rust_function(path, sig, &callable_returns, span);
         }
         self.native_borrowed_source_result(span, ret)
+    }
+
+    /// Resolve the selected Rust return signature while preserving the original byte carrier when no binder uses its
+    /// inference-list representation.
+    fn resolve_instantiated_rust_function_result(
+        &mut self,
+        sig: &RustFunctionSig,
+        effective_sig: &RustFunctionSig,
+        path: &str,
+        inference_parameters: &[String],
+        callable_returns: &HashMap<String, ResolvedType>,
+        span: Span,
+    ) -> ResolvedType {
+        let result_sig = Self::rust_function_result_signature(sig, effective_sig);
+        let ret = self.resolved_rust_call_type_from_sig(result_sig, path, span);
+        let instantiated = self.instantiate_rust_signature_type(&ret, inference_parameters, callable_returns);
+        // Inference reads a byte buffer as a list of u8 so it can bind element parameters. With nothing to infer, a
+        // result whose only change would be that reading keeps its Incan bytes, as a field of the same type does.
+        if inference_parameters.is_empty() && instantiated == byte_buffers_as_element_lists(&ret) {
+            ret
+        } else {
+            instantiated
+        }
     }
 }
 

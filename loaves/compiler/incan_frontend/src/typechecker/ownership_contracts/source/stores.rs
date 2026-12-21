@@ -163,9 +163,6 @@ impl Builder<'_> {
                 reason: "store has unresolved source or destination type".into(),
             });
         }
-        if self.checker.type_holds_borrow(destination) || self.checker.type_holds_source_storage_loan(destination) {
-            return Err(missing_dependencies(value.span));
-        }
         // A selected borrowed result can be materialized into an owned slot. Its source loan ends after the copy,
         // while a carrier that still holds a dependency needs the aggregate destination to retain it.
         if matches!(ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
@@ -286,9 +283,19 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         self.require_operator_call_access(value)?;
-        if self.checker.type_holds_borrow(value_type(ty)) || self.checker.type_holds_source_storage_loan(value_type(ty))
-        {
-            return Err(missing_dependencies(value.span));
+        if let Some(relation) = self.owned_relation(value)?.or(self.call_relation(value)?) {
+            return self
+                .evaluate_view_call(value, relation, incoming)
+                .map(|(incoming, _)| incoming);
+        }
+        if let Some(relation) = self.native_result_relation(value)? {
+            return self
+                .evaluate_native_result(value, &relation, incoming)
+                .map(|(incoming, _)| incoming);
+        }
+        // A selected `__getitem__` stores its call's result, never the indexed place.
+        if self.checker.type_info.selected_index_input_call(value.span).is_some() {
+            return self.expression(value, incoming, false);
         }
         let can_copy = self.source_can_copy(ty);
         let place = self.store_source_place(value, can_copy)?;
@@ -301,9 +308,6 @@ impl Builder<'_> {
     /// Require exact destination provenance for a retained value. Reading a copyable field into an independent
     /// destination uses its owner's loans during evaluation without storing the owner in the destination.
     fn store_source_place(&mut self, value: &Spanned<Expr>, can_copy: bool) -> Result<Option<Path>, Unavailable> {
-        if self.owned_relation(value)?.is_some() || self.generic_result_slot(value).is_some() {
-            return Err(missing_dependencies(value.span));
-        }
         if can_copy
             && (self.graph.dependent_locals.is_empty()
                 || !super::super::place_bindings::checked_place(&self.checker.type_info, value))
@@ -311,12 +315,6 @@ impl Builder<'_> {
             return Ok(None);
         }
         let place = self.optional_place(value)?;
-        if place
-            .as_ref()
-            .is_some_and(|path| self.store_retains_dependencies(path, can_copy))
-        {
-            return Err(missing_dependencies(value.span));
-        }
         Ok(place)
     }
 

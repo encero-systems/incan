@@ -486,6 +486,31 @@ const ENTRY_SLICE: &str = concat!(
     "    return 0\n",
 );
 
+/// A function item that stores its dictionary input is read as a callable value whose type lends the dictionary and
+/// shares its model input: the item's forwarder copies the dictionary once, and the caller keeps its own.
+const STORED_ITEM_INPUT: &str = concat!(
+    "model Config:\n",
+    "    pub triple: str\n\n",
+    "model Graph:\n",
+    "    pub sources: Dict[str, int]\n\n",
+    "def keep(config: Borrowed[Config], label: str, sources: Dict[str, int]) -> Result[Graph, str]:\n",
+    "    if config.triple == \"\":\n",
+    "        return Err(label)\n",
+    "    return Ok(Graph(sources=sources))\n\n",
+    "def run(\n",
+    "    config: Config, activate: Callable[(Borrowed[Config], str, Dict[str, int]) -> Result[Graph, str]],\n",
+    "    sources: Dict[str, int],\n",
+    ") -> int:\n",
+    "    match activate(config, \"root\", sources):\n",
+    "        Ok(graph) => return len(graph.sources)\n",
+    "        Err(_) => return -1\n\n",
+    "def main() -> int:\n",
+    "    sources = {\"a\": 1, \"b\": 2}\n",
+    "    assert run(Config(triple=\"x\"), keep, sources) == 2\n",
+    "    assert len(sources) == 2\n",
+    "    return 0\n",
+);
+
 /// A tuple key reaches its probe, insert and read helpers through the declared roster.
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
@@ -640,4 +665,10 @@ fn checked_json_text_declares_its_writer() -> Result<(), Box<dyn std::error::Err
 #[test]
 fn checked_displayed_elements_are_lent_to_their_formatter() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(ELEMENT_DISPLAY, "element-display")
+}
+
+/// A function item that takes its dictionary owned reaches a callable type that lends it through a declared forwarder.
+#[test]
+fn checked_stored_item_inputs_are_copied_by_their_forwarder() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(STORED_ITEM_INPUT, "stored-item-input")
 }

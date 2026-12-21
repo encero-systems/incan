@@ -191,8 +191,10 @@ fn signature_block_str_encode_fact_tampering_refuses_builtin_route() -> Result<(
             }
             _ => checker.record_expr_type(returned.span, ResolvedType::Str),
         }
-        let unavailable = source::build(&checker, CallableSource::Function(function), declaration.span, &owner)
-            .expect_err("tampered encode facts retained builtin admission");
+        let Err(unavailable) = source::build(&checker, CallableSource::Function(function), declaration.span, &owner)
+        else {
+            return Err("tampered encode facts retained builtin admission".into());
+        };
         assert_eq!(unavailable.reason, "call has no selected explicit input access facts");
         assert_eq!(
             source.get(unavailable.span.start..unavailable.span.end),

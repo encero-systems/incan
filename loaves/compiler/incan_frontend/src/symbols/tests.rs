@@ -25,6 +25,40 @@ fn every_builtin_function_registry_entry_has_a_canonical_identity() -> Result<()
     Ok(())
 }
 
+/// Rebind an import record at the same arena slot when its canonical proof arrives or is cleared.
+#[test]
+fn record_indexes_follow_identity_changes_without_an_arena_append() -> Result<(), String> {
+    use incan_semantics_core::stable_identity::StableDeclarationId;
+
+    let mut table = SymbolTable::new();
+    let mut provider = SymbolTable::new();
+    provider.set_module_path(vec!["provider".into()]);
+    let symbol = Symbol {
+        name: "check".into(),
+        kind: SymbolKind::Variable(VariableInfo {
+            ty: ResolvedType::Int,
+            is_mutable: false,
+            is_used: false,
+        }),
+        span: Span::new(10, 15),
+        scope: 0,
+    };
+    let provider_id = provider.define_with_target_kind(symbol.clone(), SemanticSourceTargetKind::Function);
+    let canonical = provider.identity_of(provider_id).ok_or("missing provider identity")?;
+    let key = StableDeclarationId::from_canonical(canonical, None, None)
+        .ok_or("missing stable provider key")?
+        .render_compact();
+    let id = table.define_import_binding(symbol, None);
+    let arena_size = table.all_symbols().len();
+    assert_eq!(table.record_declaration(&key), None);
+    table.backfill_import_identity("check", canonical);
+    assert_eq!(table.record_declaration(&key), Some(canonical));
+    table.clear_identity(id);
+    assert_eq!(table.record_declaration(&key), None);
+    assert_eq!(table.all_symbols().len(), arena_size);
+    Ok(())
+}
+
 #[test]
 fn compiled_package_declarations_are_minted_in_the_package_origin() -> Result<(), String> {
     let mut table = SymbolTable::new();
@@ -550,3 +584,41 @@ const TESTS_FRESH_SYMBOLS_CASES: &[MutRow<SymbolTable, String>] = &[
         },
     },
 ];
+
+/// Only the selected overload may retain its inferred callback parameter in the lexical arena.
+#[test]
+fn rejected_overload_trials_discard_callback_parameters() -> Result<(), Box<dyn std::error::Error>> {
+    /// Count physical parameter identities retained for the checked callback.
+    fn parameter_count(
+        source: &str,
+        prelude: &std::sync::Arc<crate::loaf_index::LoafIndex>,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = crate::typechecker::TypeChecker::new();
+        checker.set_loaves(std::sync::Arc::clone(prelude));
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        Ok(checker
+            .symbols
+            .nested_declaration_identities()
+            .filter(|(_, identity)| {
+                identity.kind == SemanticSourceTargetKind::Parameter && identity.declaration_name == "value"
+            })
+            .count())
+    }
+
+    let selected = "def choose(callback: Callable[(int) -> int]) -> int:\n    return callback(3)\n\n\ndef caller() -> int:\n    return choose((value) => value - 1)\n\n\ndef main() -> None:\n    println(caller())\n";
+    let mixed = "def choose(callback: Callable[(int) -> int]) -> int:\n    return callback(3)\n\n\ndef choose(callback: Callable[(str) -> int]) -> int:\n    return callback(\"three\")\n\n\ndef caller() -> int:\n    return choose((value) => value - 1)\n\n\ndef main() -> None:\n    println(caller())\n";
+    let directory = tempfile::tempdir()?;
+    let prelude = crate::typechecker::diagnostic_test_support::callable_prelude(directory.path())?;
+    let expected = parameter_count(selected, &prelude)?;
+    assert_eq!(expected, 1, "the direct call retains one callback parameter");
+    assert_eq!(
+        parameter_count(mixed, &prelude)?,
+        expected,
+        "the rejected closure parameter survives"
+    );
+    Ok(())
+}

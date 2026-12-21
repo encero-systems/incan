@@ -1,0 +1,60 @@
+# behavior: A class extends an imported class whose own parent it can't name: it inherits from the whole chain, and an ancestor's method answers with the nearest override (#4021)
+# expect-stdout:
+#   dog Rex says woof
+#   2
+#   puppy says yip
+#   10
+#   pup dog Bo says woof
+#   1
+#   6
+#   4
+#   den
+#   animal 1 says none
+
+from animals import Animal
+from dogs import Dog, Kennel
+
+
+class Puppy extends Dog:
+    def sound(self) -> str:
+        return "yip"
+
+    pub property label -> str:
+        return "puppy"
+
+    pub def feed(self) -> int:
+        return 5
+
+
+class Pup extends Dog:
+    pub def named(self) -> str:
+        return f"pup {self.speak()}"
+
+
+class Runt extends Pup:
+    pub age: int
+
+
+class Den[T] extends Kennel:
+    pub deep: bool
+
+
+class Burrow[T] extends Kennel:
+    pub def size(self) -> int:
+        return self.rooms + 1
+
+
+def main() -> None:
+    dog = Dog(id=1, name="Rex")
+    println(dog.speak())
+    println(dog.twice())
+    puppy = Puppy(id=2, name="Rex")
+    println(puppy.speak())
+    println(puppy.twice())
+    runt = Runt(id=3, name="Bo", age=1)
+    println(runt.named())
+    println(runt.feed())
+    println(Den(held="den", rooms=3, deep=True).doubled())
+    println(Burrow(held="den", rooms=1).doubled())
+    println(Den(held="den", rooms=3, deep=True).read())
+    println(Animal(id=1).speak())

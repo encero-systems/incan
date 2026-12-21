@@ -2,7 +2,7 @@
 //! Only these public shapes cross the worker pipe; compiler AST serialization is never an interchange format.
 
 use incan_vocab::{LEGACY_VOCAB_SYNTAX_VERSION, VOCAB_SYNTAX_VERSION};
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -391,9 +391,9 @@ struct SurfaceExpr {
 #[derive(Deserialize)]
 enum ExprKind {
     /// Accepted descriptor-owned syntax is input only; the worker must replace it with ordinary Incan output.
-    Scoped(Value),
+    Scoped(IgnoredAny),
     /// Owned lexical input; a lowering hook must replace it with ordinary host syntax.
-    Embedded(Value),
+    Embedded(IgnoredAny),
     /// Unit literal.
     NoneLiteral,
     /// Boolean literal.

@@ -44,9 +44,66 @@ def take(node: Node, dictionary: Dictionary) -> str:
         if name == "take" {
             assert_eq!(
                 body.params[0].input_access,
-                incan_semantics_core::IncanInputAccess::InferredShared,
-                "an immutable subject borrows at entry before matching its payload: {body:#?}"
+                incan_semantics_core::IncanInputAccess::Inferred,
+                "transferring the complete non-Copy payload keeps its subject owned: {body:#?}"
             );
+        }
+    }
+    assert_matched_caller_copies()?;
+    Ok(())
+}
+
+/// Compare actual native copies for last-use, retained, loop and field callers. A one-string carrier has no extra
+/// owned data to copy, so taking it saves its dead caller's payload clone without increasing the other callers' data
+/// copies. A wider carrier whose second string stays unused is lent; explicit ownership demonstrates why copying the
+/// whole wider value would cost more. Literal construction is excluded by the native copy counter.
+fn assert_matched_caller_copies() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_semantics_core::IncanInputAccess::{Inferred, InferredShared};
+
+    let source = include_str!("../../../tests/fixtures/ownership/matched_payload_callers.incn");
+    let module = super::lent_reads::settled(source)?;
+    for (name, access) in [("take_node_inferred", Inferred), ("take_wide_inferred", InferredShared)] {
+        let body = super::lent_reads::body(&module, name)?;
+        assert_eq!(body.params[0].input_access, access, "{name}: {body:#?}");
+        assert_eq!(body.params[1].input_access, InferredShared, "{name}: {body:#?}");
+    }
+    let plan = super::borrowed_plans::lowered(source)?;
+    for (mode, counts) in [
+        ("node_inferred", [0, 0, 1, 1, 1]),
+        ("node_shared", [1, 0, 0, 0, 0]),
+        ("wide_inferred", [1, 0, 0, 0, 0]),
+        ("wide_shared", [1, 0, 0, 0, 0]),
+        ("wide_owned", [1, 0, 1, 1, 1]),
+    ] {
+        for (frame, expected) in ["take", "dead", "retained", "loop", "field"].into_iter().zip(counts) {
+            let name = format!("{frame}_{mode}");
+            assert_eq!(
+                super::consumed_payloads::native_clone_calls(&plan, &name)?,
+                expected,
+                "{name}"
+            );
+            let function = plan
+                .functions
+                .iter()
+                .find(|function| function.name == name)
+                .ok_or("missing caller")?;
+            let carrier_copies = function
+                .blocks
+                .iter()
+                .filter(|block| {
+                    matches!(
+                        &block.terminator.kind,
+                        incan_mir_plan_native::TerminatorKind::Call(callee, ..)
+                            if matches!(callee.kind, incan_mir_plan_native::CalleeKind::CloneEnum(..))
+                    )
+                })
+                .count();
+            let carrier_expected = if frame != "take" && matches!(mode, "node_inferred" | "wide_owned") {
+                expected
+            } else {
+                0
+            };
+            assert_eq!(carrier_copies, carrier_expected, "whole carrier: {name}");
         }
     }
     Ok(())

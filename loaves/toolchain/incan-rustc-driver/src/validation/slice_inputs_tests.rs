@@ -137,7 +137,12 @@ pub def entry_copied(entries: list[tuple[bytes, bool]]) -> int:
 /// Every function above plans, and the driver admits the whole plan.
 #[test]
 fn slice_input_plans_pass_validation() -> Result<(), Box<dyn std::error::Error>> {
-    let tokens = lexer::lex(SOURCE).map_err(|errors| format!("{errors:?}"))?;
+    validate_library(SOURCE)
+}
+
+/// Check, build and plan one library module, then run the driver's plan validation over it.
+pub(super) fn validate_library(source: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
     checker
@@ -158,7 +163,7 @@ fn slice_input_plans_pass_validation() -> Result<(), Box<dyn std::error::Error>>
         },
     );
     let inputs = SourceInputs {
-        sources: vec![SOURCE.to_owned()],
+        sources: vec![source.to_owned()],
         files: vec!["lib.incn".to_owned()],
         ..Default::default()
     };
@@ -171,7 +176,7 @@ fn slice_input_plans_pass_validation() -> Result<(), Box<dyn std::error::Error>>
         &mut PlanAdmissions::default(),
     )?
     else {
-        return Err("missing slice input plan".into());
+        return Err("missing library plan".into());
     };
     let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
     let declarations = crate::native_declarations::DeclarationInputs::from_plan(&plan, &indexes);

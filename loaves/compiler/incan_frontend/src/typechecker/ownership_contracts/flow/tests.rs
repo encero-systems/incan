@@ -54,6 +54,7 @@ fn graph(events: Vec<Event>, edges: Vec<Vec<usize>>, loans: Vec<Loan>) -> Graph 
         builtin_store_reads: BTreeSet::new(),
         pattern_reads: BTreeMap::new(),
         dependent_locals: BTreeMap::new(),
+        held: BTreeMap::new(),
         dependent_values: BTreeSet::new(),
         operations: BTreeMap::new(),
         owned_locals: BTreeMap::new(),
@@ -319,5 +320,70 @@ fn transfers_follow_joins_back_edges_and_reinitialization() -> Result<(), String
             .any(|conflict| { conflict.node == 0 && conflict.kind == super::ConflictKind::Permission }),
         "a borrowed input cannot be consumed merely because its body only reads later"
     );
+    held_stores_follow_replacement_and_transfer()?;
+    Ok(())
+}
+
+/// Holding a value keeps its dependencies live, and a replacement releases only the replaced holder's value.
+fn held_stores_follow_replacement_and_transfer() -> Result<(), String> {
+    use super::HeldStore;
+    for (copied, cleared, expected) in [(false, false, true), (false, true, false), (true, true, true)] {
+        let destination = if copied { 3 } else { 2 };
+        let mut held = graph(
+            vec![
+                Event::Borrow(LoanId(0)),
+                Event::Nothing,
+                Event::Nothing,
+                Event::Nothing,
+                access(place(1), Access::Move, None),
+                access(place(destination), Access::Read, None),
+            ],
+            vec![vec![1], vec![2], vec![3], vec![4], vec![5], vec![]],
+            vec![loan(place(1), LoanKind::Shared, None)],
+        );
+        let permission = *held
+            .permissions
+            .get(&place(2).root)
+            .ok_or("missing holder permissions")?;
+        held.permissions.insert(place(3).root, permission);
+        held.held.insert(
+            1,
+            HeldStore {
+                local: identity("value", 2),
+                loans: [LoanId(0)].into(),
+                from: BTreeSet::new(),
+                replaces: true,
+            },
+        );
+        if copied {
+            held.held.insert(
+                2,
+                HeldStore {
+                    local: identity("value", 3),
+                    loans: BTreeSet::new(),
+                    from: [identity("value", 2)].into(),
+                    replaces: true,
+                },
+            );
+        }
+        if cleared {
+            held.held.insert(
+                3,
+                HeldStore {
+                    local: identity("value", 2),
+                    loans: BTreeSet::new(),
+                    from: BTreeSet::new(),
+                    replaces: true,
+                },
+            );
+        }
+        let analysis = analyze(&held).map_err(|error| error.0)?;
+        assert_eq!(
+            analysis.conflicts.iter().any(|conflict| conflict.node == 4),
+            expected,
+            "copied={copied}, cleared={cleared}: {:?}",
+            analysis.conflicts
+        );
+    }
     Ok(())
 }

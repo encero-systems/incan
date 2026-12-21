@@ -111,7 +111,28 @@ fn collect_api(
         }
     }
 
-    for declaration in &mut declarations {
+    attach_checked_alias_projections(&mut declarations, &checked_by_name, checker, &module_path, defaults);
+
+    crate::library_manifest::with_checked_type_origins(
+        CheckedApiMetadata {
+            schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
+            derivable_traits: TypeChecker::derivable_traits_from_program(program),
+            module_path,
+            declarations,
+        },
+        &checker.checked_nominal_type_origins(),
+    )
+}
+
+/// Attach checked alias targets after the source declaration list has been collected.
+fn attach_checked_alias_projections(
+    declarations: &mut [ApiDeclaration],
+    checked_by_name: &HashMap<String, CheckedNamedExport>,
+    checker: &TypeChecker,
+    module_path: &[String],
+    defaults: ParameterDefaults,
+) {
+    for declaration in declarations {
         if let ApiDeclaration::Alias(alias) = declaration
             && let Some(export) = checked_by_name.get(&alias.name)
             && let CheckedExportKind::Alias(checked) = &export.kind
@@ -145,16 +166,6 @@ fn collect_api(
                 .or_else(|| checked_provider_alias_projection(alias, export, checker));
         }
     }
-
-    crate::library_manifest::with_checked_type_origins(
-        CheckedApiMetadata {
-            schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
-            derivable_traits: TypeChecker::derivable_traits_from_program(program),
-            module_path,
-            declarations,
-        },
-        &checker.checked_nominal_type_origins(),
-    )
 }
 
 /// Select a source overload by its checked declaration identity, including any expansion ancestry. Name lookup

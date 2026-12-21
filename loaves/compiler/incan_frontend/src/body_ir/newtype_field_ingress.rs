@@ -79,16 +79,15 @@ impl BodyBuilder<'_, '_> {
         if step.ctor.is_none() || !step.constraints.is_empty() {
             return None;
         }
-        let constructor = self.local_nominal_declarations.values().find(|declaration| {
-            &declaration.canonical == identity
-                && declaration.type_parameters.is_empty()
+        let constructor = self.declarations.nominal(identity).filter(|declaration| {
+            declaration.type_parameters.is_empty()
                 && declaration.fields.len() == field_count
                 && declaration.fields.get(slot) == Some(field_name)
                 && declaration.field_identities.len() == field_count
         })?;
         let wrapper = self
-            .local_nominal_declarations
-            .get(&step.newtype_name)
+            .declarations
+            .nominal(step.owner_identity.as_ref()?)
             .filter(|declaration| {
                 declaration.canonical.kind == SemanticSourceTargetKind::Newtype
                     && declaration.fields == ["0"]

@@ -243,7 +243,8 @@ pub from executable_body_wire import (
     prepare_namespace_plan_roster_reader,
 )
 pub from executable_scope import (
-    EXECUTABLE_SCOPE_DIRECTORY, EXECUTABLE_SCOPE_FAMILY, decode_executable_scope, decode_executable_scope_view,
+    EXECUTABLE_SCOPE_DIRECTORY, EXECUTABLE_SCOPE_FAMILY, ExecutableScopeFault,
+    decode_executable_scope, decode_executable_scope_view,
     encode_executable_scope, executable_scope_key, prepare_executable_scope_reader,
 )
 pub from executable_snapshot import (

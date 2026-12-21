@@ -4,6 +4,7 @@ from namespace_proof import encode_namespace_proof, read_namespace_proof
 from rust::incan_frontend::api_metadata import CHECKED_API_METADATA_SCHEMA_VERSION
 from rust::incan_frontend::typechecker import CheckedNamespaceInterface
 from executable_scope import (
+    ExecutableScopeFault,
     decode_executable_scope,
     encode_executable_scope,
     executable_scope_key,
@@ -222,20 +223,33 @@ pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Re
     base = store_result(store_snapshot(memory_root()))?
     origin = store_result(commit(put(begin(base), scope_key, scope)))?
     initial_snapshot = ExecutableSnapshot(graph=origin, origin="fixture")
-    initial_scope = select_executable_scope(initial_snapshot, "src/provider.incn", digest, None)?
+    initial_scope = select_executable_scope(initial_snapshot, "src/provider.incn", digest, None).map_err(
+        (_error) => "fixture executable scope read failed",
+    )?
     edited = store_result(commit(put(begin(origin), "unrelated", b"new")))?
     before = read_counts()
     edited_snapshot = ExecutableSnapshot(graph=edited, origin="fixture")
     previous_revision = Some(initial_scope.revision.clone())
-    bound = select_executable_scope(edited_snapshot, "src/provider.incn", digest, previous_revision)?
+    bound = select_executable_scope(edited_snapshot, "src/provider.incn", digest, previous_revision).map_err(
+        (_error) => "fixture executable scope read failed",
+    )?
     after = read_counts()
     assert after.records == before.records and after.bytes == before.bytes, "resident scope read its frame again"
     assert bound.revision == initial_scope.revision and bound.value is None
     changed_graph = store_result(commit(put(begin(edited), scope_key, b"changed scope")))?
     changed_snapshot = ExecutableSnapshot(graph=changed_graph, origin="fixture")
-    replaced = select_executable_scope(changed_snapshot, "src/provider.incn", digest, previous_revision)?
+    replaced = select_executable_scope(changed_snapshot, "src/provider.incn", digest, previous_revision).map_err(
+        (_error) => "fixture executable scope read failed",
+    )?
     assert replaced.revision != initial_scope.revision and replaced.value is not None
-    foreign_snapshot = ExecutableSnapshot(graph=changed_graph, origin="other")
-    assert select_executable_scope(foreign_snapshot, "src/provider.incn", digest, previous_revision).is_err()
+    mut foreign_snapshot = ExecutableSnapshot(graph=changed_graph, origin="other")
+    match select_executable_scope(foreign_snapshot, "src/provider.incn", digest, previous_revision):
+        Err(ExecutableScopeFault.Missing) => pass
+        _ => return Err("a missing scope index binding must stay distinct from admission refusal")
+    foreign_snapshot.origin = "fixture"
+    foreign_snapshot.graph.index = "unavailable-index"
+    match select_executable_scope(foreign_snapshot, "src/provider.incn", digest, None):
+        Err(ExecutableScopeFault.Admission(_)) => pass
+        _ => return Err("a refused scope index read must remain an admission error")
     print(f"typed namespace with nested function, schema and canonical declaration identity: {len(encoded)} bytes")
     return Ok(None)

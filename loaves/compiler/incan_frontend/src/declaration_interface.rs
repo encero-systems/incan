@@ -62,6 +62,17 @@ struct InterfaceRecord {
     digest: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BODY_FINGERPRINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count actual body fingerprint computations on this test thread.
+#[cfg(test)]
+fn computed_body_fingerprints() -> usize {
+    BODY_FINGERPRINTS.with(std::cell::Cell::get)
+}
+
 impl CheckedCallableInterface {
     /// Capture one successfully checked free function without making a private declaration public.
     /// The ordinary export encoder owns callable shape; supplemental facts stay outside its public contract.
@@ -272,6 +283,8 @@ impl CheckedCallableInterface {
             ));
         }
         let signature = self.signature_digest(&body.named_type_identities, projection)?;
+        #[cfg(test)]
+        BODY_FINGERPRINTS.with(|count| count.set(count.get() + 1));
         let digest = incan_semantics_core::semantic_digest::body_semantic_digest(body)
             .map_err(|error| invalid(&error.to_string()))?;
         Ok(CheckedDeclarationFingerprints {
@@ -627,12 +640,46 @@ mod tests {
         let source = "def first(value: int) -> int:\n    return value * 2\n\ndef second(value: int) -> int:\n    return value + 3\n\npub def third(value: int) -> int:\n    return value - 4\n";
         let (program, checker) = checked(source, "lib")?;
         let module = scalar_module(&program, &checker);
+        let before = super::computed_body_fingerprints();
         let products = CallableBodyProducts::from_checked(&program, source, &checker, &module)?;
-        let products = CallableBodyProducts::from_bytes(&products.to_bytes()?)?;
+        assert_eq!(
+            super::computed_body_fingerprints() - before,
+            3,
+            "fresh fingerprints belong to their immutable bodies"
+        );
+        let encoded = products.to_bytes()?;
+        assert_eq!(
+            super::computed_body_fingerprints() - before,
+            3,
+            "publication must reuse the producer's digests"
+        );
+        let products = CallableBodyProducts::from_bytes(&encoded)?;
+        assert_eq!(
+            super::computed_body_fingerprints() - before,
+            6,
+            "untrusted input must authenticate each body"
+        );
+        assert_eq!(
+            products.to_bytes()?,
+            encoded,
+            "admission preserves the exact stored bytes and fingerprints"
+        );
+        let admitted = super::computed_body_fingerprints();
         let edited = source.replace("value * 2", "value * 7");
         let (current, cold) = checked(&edited, "lib")?;
         let selection = products.select(&current, &edited, "interface_test", &["lib".to_owned()])?;
         assert_eq!(selection.len(), 2);
+        assert_eq!(
+            super::computed_body_fingerprints(),
+            admitted,
+            "selection reads already authenticated fingerprints"
+        );
+        let mut malformed = serde_json::to_value(&products)?;
+        malformed["entries"][0]["fingerprints"]["body"] = serde_json::Value::String("forged".into());
+        assert!(
+            serde_json::from_value::<CallableBodyProducts>(malformed).is_err(),
+            "direct serde input must authenticate too"
+        );
         let mut warm = TypeChecker::new();
         warm.set_current_module_path(Some(vec!["lib".to_owned()]));
         warm.set_current_package_identity(Some("interface_test".to_owned()));

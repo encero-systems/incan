@@ -87,6 +87,7 @@ fn parameter(slot: u32, ty: IncanType) -> CallableParam {
         default: CallableParamDefault::Required,
         mutable: false,
         native_owned: false,
+        native_vector: false,
         input_access: IncanInputAccess::Inferred,
     }
 }

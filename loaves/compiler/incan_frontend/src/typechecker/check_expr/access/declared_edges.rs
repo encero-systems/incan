@@ -86,7 +86,6 @@ impl TypeChecker {
         self.type_info.rust.declared_conversions.push(RustDeclaredConversion {
             source: input.clone(),
             destination: output.clone(),
-            span: edge.span,
             adapter,
             infallible: edge.node.adapter_kind != InteropAdapterKind::Try,
             call,

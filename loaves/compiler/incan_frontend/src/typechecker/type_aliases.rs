@@ -75,7 +75,7 @@ impl TypeChecker {
         let target = self.callable_value_annotation(target, &alias.target.node, false);
         let mut nominal_identities = std::collections::BTreeMap::new();
         self.retain_alias_nominal_identities(&target, &mut nominal_identities);
-        self.type_aliases.insert(
+        self.set_type_alias_target(
             alias.name.clone(),
             TypeAliasTarget {
                 type_params,
@@ -129,6 +129,54 @@ impl TypeChecker {
         }
     }
 
+    /// Find a transparent alias or a union that may require normalization, borrowing the type as it was written.
+    /// A unary carrier keeps the next child on the traversal path without allocating a worklist entry.
+    pub(super) fn type_requires_alias_normalization(&self, ty: &ResolvedType, include_unions: bool) -> bool {
+        let eligible_alias = |name: &str, arity: usize| {
+            self.type_aliases.get(name).is_some_and(|alias| {
+                alias.type_params.len() == arity
+                    && !self
+                        .symbols
+                        .lookup(name)
+                        .is_some_and(|id| self.symbols.is_generic_binder(id))
+            })
+        };
+        let mut pending = Vec::new();
+        let mut current = Some(ty);
+        while let Some(ty) = current {
+            current = match ty {
+                ResolvedType::Named(name) if eligible_alias(name, 0) => return true,
+                ResolvedType::Generic(name, args)
+                    if (include_unions && name == UNION_TYPE_NAME) || eligible_alias(name, args.len()) =>
+                {
+                    return true;
+                }
+                ResolvedType::Generic(_, args) | ResolvedType::Tuple(args) => {
+                    let first = args.split_first().map(|(first, rest)| {
+                        pending.extend(rest);
+                        first
+                    });
+                    first.or_else(|| pending.pop())
+                }
+                ResolvedType::Function(params, result) => {
+                    pending.extend(params.iter().map(|param| &param.ty));
+                    Some(result)
+                }
+                ResolvedType::FrozenDict(key, value) => {
+                    pending.push(value);
+                    Some(key)
+                }
+                ResolvedType::Ref(inner)
+                | ResolvedType::RefMut(inner)
+                | ResolvedType::TypeToken(inner)
+                | ResolvedType::FrozenList(inner)
+                | ResolvedType::FrozenSet(inner) => Some(inner),
+                _ => pending.pop(),
+            };
+        }
+        false
+    }
+
     /// Expand transparent source type aliases inside a resolved type. A nominal Rust alias keeps its public spelling.
     pub(super) fn expand_type_aliases(&self, ty: ResolvedType) -> ResolvedType {
         let mut expanding = HashSet::new();
@@ -139,14 +187,14 @@ impl TypeChecker {
     pub(super) fn expand_type_aliases_inner(&self, ty: ResolvedType, expanding: &mut HashSet<String>) -> ResolvedType {
         match ty {
             ResolvedType::Named(name) => self
-                .expand_named_type_alias(name.clone(), Vec::new(), expanding)
+                .expand_named_type_alias(&name, &[], expanding)
                 .unwrap_or(ResolvedType::Named(name)),
             ResolvedType::Generic(name, args) => {
                 let expanded_args = args
                     .into_iter()
                     .map(|arg| self.expand_type_aliases_inner(arg, expanding))
                     .collect::<Vec<_>>();
-                self.expand_named_type_alias(name.clone(), expanded_args.clone(), expanding)
+                self.expand_named_type_alias(&name, &expanded_args, expanding)
                     .unwrap_or_else(|| {
                         if name == UNION_TYPE_NAME {
                             union_ty(expanded_args)
@@ -200,20 +248,20 @@ impl TypeChecker {
     /// Expand one named alias reference, applying generic arguments and stopping on alias cycles.
     pub(super) fn expand_named_type_alias(
         &self,
-        name: String,
-        args: Vec<ResolvedType>,
+        name: &str,
+        args: &[ResolvedType],
         expanding: &mut HashSet<String>,
     ) -> Option<ResolvedType> {
-        let alias = self.type_aliases.get(&name)?;
+        let alias = self.type_aliases.get(name)?;
         if self
             .symbols
-            .lookup(&name)
+            .lookup(name)
             .is_some_and(|id| self.symbols.is_generic_binder(id))
             || alias.type_params.len() != args.len()
         {
             return None;
         }
-        if !expanding.insert(name.clone()) {
+        if !expanding.insert(name.to_owned()) {
             return None;
         }
         // Keep the callable view on the alias record. Its use site, like a written Callable annotation,
@@ -222,11 +270,11 @@ impl TypeChecker {
         let target = if alias.type_params.is_empty() {
             signature.clone()
         } else {
-            let subst = type_param_subst_map(&alias.type_params, &args);
+            let subst = type_param_subst_map(&alias.type_params, args);
             substitute_resolved_type(signature, &subst)
         };
         let expanded = self.expand_type_aliases_inner(target, expanding);
-        expanding.remove(&name);
+        expanding.remove(name);
         Some(expanded)
     }
 

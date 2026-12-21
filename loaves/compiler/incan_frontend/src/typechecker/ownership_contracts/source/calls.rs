@@ -26,7 +26,7 @@ mod two_phase;
 mod views;
 
 use evaluation::{CallResultShape, CallSite, empty_invocation};
-use two_phase::{Reservation, ReservedSlot};
+use two_phase::Reservation;
 
 /// A checked argument's written position, expression, and declaration slot.
 type WrittenInput<'a> = (usize, (&'a Spanned<Expr>, Option<usize>));
@@ -295,13 +295,6 @@ impl Builder<'_> {
                 let slot = operation
                     .and_then(|method| builtin_input(method, self.checker.type_info.expr_type(receiver.span), index));
                 let settles_store = matches!(slot, Some(BuiltinInput::Store(_))) && self.builtin_store_owner(value);
-                if !settles_store {
-                    self.require_source_profile(Unavailable {
-                        span: value.span,
-                        reason: "a non-Copy builtin method argument needs checked ownership transfer materialization"
-                            .into(),
-                    })?;
-                }
                 let slot = slot.ok_or(Unavailable {
                     span: value.span,
                     reason: "builtin method store has no checked argument slot".into(),
@@ -320,6 +313,19 @@ impl Builder<'_> {
                 continue;
             }
             incoming = self.expression(value, incoming, false)?;
+        }
+        for (index, argument) in arguments.iter().enumerate() {
+            if matches!(
+                operation.and_then(|method| builtin_input(
+                    method,
+                    self.checker.type_info.expr_type(receiver.span),
+                    index
+                )),
+                Some(BuiltinInput::Store(_) | BuiltinInput::Extend(_))
+            ) && let CallArg::Positional(value) = argument
+            {
+                incoming = self.store_held_value(value, &place.place, false, incoming)?;
+            }
         }
         let access = if writes { Access::Write } else { Access::Read };
         let incoming = self.event(
@@ -672,7 +678,7 @@ impl Builder<'_> {
             let start_node = self.graph.nodes.len();
             incoming = self.event(incoming, Event::Nothing, receiver.span);
             incoming = if self.checker.type_info.native_value_receiver(span) {
-                self.evaluate_native_value_receiver(receiver, span, start_node, incoming, &mut invocation)?
+                self.evaluate_native_value_receiver(receiver, start_node, incoming, &mut invocation)?
             } else {
                 let tracking = (&mut invocation, &mut reservations);
                 self.evaluate_borrowed_receiver(
@@ -711,6 +717,7 @@ impl Builder<'_> {
             });
         }
         incoming = self.complete_invocation(span, invocation, &reservations, incoming)?;
+        incoming = self.retain_mutable_inputs(receiver, arguments, span, incoming)?;
         if selected_result_map_err {
             self.require_retained_map_err(receiver, arguments, span)?;
         }

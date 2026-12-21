@@ -93,6 +93,9 @@ impl CheckedInputBody<'_> {
                 Statement::TupleUnpack(value) => {
                     self.visit_operation_expression(&value.value, parameters, execution, seen)?
                 }
+                Statement::ChainedAssignment(value) => {
+                    self.visit_operation_expression(&value.value, parameters, execution, seen)?
+                }
                 Statement::CompoundAssignment(value) => {
                     self.visit_operation_expression(&value.value, parameters, execution, seen)?
                 }
@@ -242,6 +245,10 @@ impl CheckedInputBody<'_> {
             Expr::Index(base, index) => {
                 self.visit_operation_expression(base, parameters, execution, seen)?;
                 self.visit_operation_expression(index, parameters, execution, seen)?;
+                if self.facts.selected_index_input_call(expression.span).is_some() {
+                    self.authenticate_method_receiver(expression, base)?;
+                    return self.record_invocation(expression.span, &[], Some(index), seen);
+                }
             }
             // Source admission separately proves this is the builtin borrow-free list route. Keep the coverage
             // traversal closed over that route instead of treating a user-selected slice operator as builtin.

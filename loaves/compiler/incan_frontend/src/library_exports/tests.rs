@@ -1,8 +1,9 @@
 use super::{
     CallableParam, CanonicalSymbolId, CheckedAliasExport, CheckedConstExport, CheckedExportIdentity, CheckedExportKind,
-    CheckedFunctionExport, CheckedNamedExport, CheckedPresetValue, DefaultPathContext, Expr, FunctionInfo, HashMap,
-    LibraryExportBindingRegistry, ResolvedType, SemanticSourceTargetKind, SymbolKind, TraitBound, TypeChecker,
-    checked_preset_value, checked_projected_function_export, checked_trait_bound, is_exported_method_name,
+    CheckedFunctionExport, CheckedNamedExport, CheckedParamDefault, CheckedPresetValue, DefaultPathContext, Expr,
+    FunctionInfo, HashMap, LibraryExportBindingRegistry, ResolvedType, SemanticSourceTargetKind, SymbolKind,
+    TraitBound, TypeChecker, checked_preset_value, checked_projected_function_export, checked_trait_bound,
+    is_exported_method_name,
 };
 use crate::ast::{Span, Spanned};
 
@@ -83,7 +84,7 @@ fn projected_callable_alias_retains_provider_default_flags() -> Result<(), Strin
         type_param_bound_details: HashMap::new(),
         emitted_name: None,
     };
-    let projected = checked_projected_function_export("basic_config", &SymbolKind::Function(info))
+    let mut projected = checked_projected_function_export("basic_config", &SymbolKind::Function(info))
         .ok_or_else(|| "expected projected function".to_string())?;
     let manifest = crate::library_manifest::function_export_from_checked(
         "demo",
@@ -92,6 +93,14 @@ fn projected_callable_alias_retains_provider_default_flags() -> Result<(), Strin
     );
     assert_eq!(manifest.params.len(), 1);
     assert!(manifest.params[0].has_default);
+    projected.param_defaults = vec![Some(CheckedParamDefault::Unsupported)];
+    let manifest = crate::library_manifest::function_export_from_checked(
+        "demo",
+        &projected,
+        crate::library_manifest::ParameterDefaults::Public,
+    );
+    assert!(manifest.params[0].has_default);
+
     Ok(())
 }
 

@@ -42,7 +42,7 @@ fn influence_facts_match_fresh_legacy_inference() -> Result<(), Box<dyn std::err
         let (actual, counters) = super::resolve_influences(&influences);
         assert_eq!(actual, legacy, "{source}");
         assert_eq!(counters.body_scans, targets.len(), "{source}");
-        assert!(counters.iterations > 0);
+        assert_eq!(counters.member_visits, targets.len(), "{source}");
         assert_cold_check(source)?;
     }
     assert_cold_check(&crate::read_workspace_fixture(
@@ -61,7 +61,7 @@ fn influence_facts_match_fresh_legacy_inference() -> Result<(), Box<dyn std::err
     assert_environment_matrix()?;
     assert_imported_influences()?;
     assert_check_work_scope()?;
-    measure_influence_scan()?;
+    assert_reverse_chain_influence_work()?;
 
     Ok(())
 }
@@ -220,9 +220,8 @@ fn assert_comparable_check_work(candidate: &TypeChecker, legacy: &TypeChecker, s
     assert_eq!(comparable_work, legacy.check_work(), "{source}");
 }
 
-/// Measure source scanning separately from fact propagation on a reverse-ordered forwarding chain. These samples are
-/// a local transfer benchmark, not record-service edit reuse or native build timings.
-fn measure_influence_scan() -> Result<(), Box<dyn std::error::Error>> {
+/// A caller-first chain visits each member and requirement once and forwards each edge once.
+fn assert_reverse_chain_influence_work() -> Result<(), Box<dyn std::error::Error>> {
     let mut source = String::new();
     let members = 64;
     for member in 0..members {
@@ -241,35 +240,21 @@ fn measure_influence_scan() -> Result<(), Box<dyn std::error::Error>> {
     checker.collect_declarations_for_check(&program.declarations);
     checker.resolve_forward_type_references(&program.declarations);
     let targets = checker.hash_key_scan_targets(&program.declarations);
-    for sample in 0..20 {
-        let started = std::time::Instant::now();
-        let mut legacy = HashMap::<HashKeyCallable, BTreeSet<String>>::new();
-        let mut scans = 0;
-        loop {
-            let mut changed = false;
-            for target in &targets {
-                scans += 1;
-                for parameter in checker.legacy_hashed_type_params(target, &targets, &legacy) {
-                    changed |= legacy.entry(target.callable.clone()).or_default().insert(parameter);
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        let legacy_ns = started.elapsed().as_nanos();
-        let started = std::time::Instant::now();
-        let influences = checker.hash_key_influences(&targets);
-        let (actual, counters) = super::resolve_influences(&influences);
-        let candidate_ns = started.elapsed().as_nanos();
-        assert_eq!(actual, legacy);
-        assert_eq!(counters.body_scans, members);
-        assert_eq!(scans, members * counters.iterations);
-        eprintln!(
-            "hash-influence-sample\t{sample}\t{legacy_ns}\t{candidate_ns}\t{scans}\t{}\t{}\t{}",
-            counters.body_scans, counters.iterations, counters.member_visits
+    let influences = checker.hash_key_influences(&targets);
+    let (actual, counters) = super::resolve_influences(&influences);
+    assert_eq!(actual.len(), members);
+    for member in 0..members {
+        let callable = HashKeyCallable::Function(format!("step{member}"));
+        assert!(
+            actual
+                .get(&callable)
+                .is_some_and(|parameters| parameters.len() == 1 && parameters.contains("T"))
         );
     }
+    assert_eq!(counters.body_scans, members);
+    assert_eq!(counters.member_visits, members);
+    assert_eq!(counters.requirement_visits, members);
+    assert_eq!(counters.forwarding_visits, members - 1);
     Ok(())
 }
 

@@ -64,7 +64,7 @@ impl TypeChecker {
                     span,
                 ));
             } else {
-                self.refuse_operator_only_comparison(&element_ty, DeriveId::PartialEq, &callee, span);
+                self.refuse_operation_without_comparison(&element_ty, DeriveId::PartialEq, &callee, span);
             }
             return Some(ResolvedType::Int);
         }

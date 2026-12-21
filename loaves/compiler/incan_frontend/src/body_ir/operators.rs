@@ -106,10 +106,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }) else {
             return value;
         };
-        let local = self
-            .local_enum_declarations
-            .values()
-            .any(|declaration| declaration.canonical == *identity);
+        let local = self.declarations.enumeration(identity).is_some();
         let loaf = super::is_loaf_identity(identity) && identity.kind == SemanticSourceTargetKind::Enum;
         if !local && !loaf {
             return value;
@@ -134,48 +131,23 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let hir_span_value = hir_span(span);
-        let lhs_ty = self.resolve_ty(lhs.span);
-        let rhs_ty = self.resolve_ty(rhs.span);
         let result_ty = self.resolve_ty(span);
 
-        // Legacy represents membership as a receiver-first method call, negating it for `not in`.
-        if let Some(dispatch) = self.type_info.resolved_operator_call(span)
-            && dispatch.kind == ResolvedOperatorKind::Contains
-        {
-            return self.lower_resolved_membership(&dispatch.method, lhs, op, rhs, result_ty, span, scope, out);
-        }
-
-        // A user-defined operator is a method call, not a primitive operation. The typechecker already resolved
-        // which dunder this spelling dispatches to, so lowering follows that decision rather than falling through
-        // to the primitive operator set -- which would represent `a + b` on two `Vec2` values as machine addition.
-        if let Some(dispatch) = self.type_info.resolved_operator_call(span)
-            && dispatch.kind == ResolvedOperatorKind::Binary
-        {
-            let method = dispatch.method.clone();
-            if op == ast::BinaryOp::Eq
-                && let Some(lowered) = self.bind_checked_operator_input(lhs, rhs, span, scope, out)
-            {
-                return match lowered {
-                    Ok((receiver, mut operands, binding)) => {
-                        operands.insert(0, bir::ArgumentElement::One(receiver));
-                        let mut target = self.checked_operator_target(&method, 1, span);
-                        target.binding = binding;
-                        self.push_call_temp(
-                            bir::Callee::Method(target),
-                            operands,
-                            result_ty,
-                            scope,
-                            hir_span_value,
-                            false,
-                            out,
-                        )
-                    }
-                    Err(reason) => self.unsupported_operand(reason, scope, hir_span_value, out),
-                };
+        if let Some(dispatch) = self.type_info.resolved_operator_call(span) {
+            match dispatch.kind {
+                ResolvedOperatorKind::Contains => {
+                    return self.lower_resolved_membership(&dispatch.method, lhs, op, rhs, result_ty, span, scope, out);
+                }
+                ResolvedOperatorKind::Binary => {
+                    let method = dispatch.method.clone();
+                    return self.lower_resolved_binary(&method, lhs, op, rhs, result_ty, span, scope, out);
+                }
+                _ => {}
             }
-            return self.lower_operator_dispatch(&method, lhs, &[rhs], result_ty, span, scope, out);
         }
 
+        let lhs_ty = self.resolve_ty(lhs.span);
+        let rhs_ty = self.resolve_ty(rhs.span);
         // RFC 164: an operator reads a borrowed operand through its borrow; the operation is on the borrowed values.
         let (lhs_ty, rhs_ty) = (operator_operand_view(op, &lhs_ty), operator_operand_view(op, &rhs_ty));
         if !Self::binary_op_is_supported(op, &lhs_ty, &rhs_ty) {
@@ -213,7 +185,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && self
                 .type_info
                 .resolved_identity(rhs.span)
-                .and_then(|identity| self.published_constants.get(identity))
+                .and_then(|identity| self.declarations.constant(identity))
                 .is_some_and(|constant| matches!(constant, bir::Constant::FrozenAggregate(..)))
         {
             // A baked collection read cannot change the probe's storage between its read and the lookup.
@@ -248,6 +220,44 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             hir_span_value,
             out,
         )
+    }
+
+    /// Materialize a checked binary method's receiver and argument binding before calling it.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_resolved_binary(
+        &mut self,
+        method: &str,
+        lhs: &ast::Spanned<ast::Expr>,
+        op: ast::BinaryOp,
+        rhs: &ast::Spanned<ast::Expr>,
+        result_ty: IncanType,
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let hir_span_value = hir_span(span);
+        if op == ast::BinaryOp::Eq
+            && let Some(lowered) = self.bind_checked_operator_input(lhs, rhs, span, scope, out)
+        {
+            return match lowered {
+                Ok((receiver, mut operands, binding)) => {
+                    operands.insert(0, bir::ArgumentElement::One(receiver));
+                    let mut target = self.checked_operator_target(method, 1, span);
+                    target.binding = binding;
+                    self.push_call_temp(
+                        bir::Callee::Method(target),
+                        operands,
+                        result_ty,
+                        scope,
+                        hir_span_value,
+                        false,
+                        out,
+                    )
+                }
+                Err(reason) => self.unsupported_operand(reason, scope, hir_span_value, out),
+            };
+        }
+        self.lower_operator_dispatch(method, lhs, &[rhs], result_ty, span, scope, out)
     }
 
     /// Call the checked membership method on the right operand, then invert its result for `not in`.

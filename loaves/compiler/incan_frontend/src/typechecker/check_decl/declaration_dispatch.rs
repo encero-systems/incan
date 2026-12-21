@@ -1,11 +1,13 @@
 //! Declaration dispatch, capabilities, type aliases, partials, method partials, and test modules.
 
+use crate::typechecker::diagnostic_values::DiagnosticPositions;
+
 use super::{
     CallArg, CallableMarkerOwner, CanonicalSymbolId, CapabilityDecl, CapabilityDeclarationInfo, CompileError,
     Declaration, DictEntry, Expr, ImportPath, ListEntry, Literal, MethodInfo, MethodPartialDecl, PartialArg,
-    PartialDecl, Program, ScopeKind, SemanticSourceTargetKind, Span, Spanned, Symbol, SymbolKind, TestModuleDecl,
-    TypeAliasDecl, TypeChecker, TypeInfo, TypeParam, UnaryOp, capability_description_text,
-    declarations_may_contain_testing_fixture, dotted_path_segments, errors,
+    PartialDecl, ScopeKind, SemanticSourceTargetKind, Span, Spanned, Symbol, SymbolKind, TestModuleDecl, TypeAliasDecl,
+    TypeChecker, TypeInfo, TypeParam, UnaryOp, capability_description_text, declarations_may_contain_testing_fixture,
+    dotted_path_segments, errors,
 };
 
 impl TypeChecker {
@@ -13,16 +15,16 @@ impl TypeChecker {
     /// ordinary declaration dispatcher remains the authority for every other declaration kind.
     pub(in crate::typechecker) fn check_record_declaration(
         &mut self,
-        program: &Program,
+        positions: &mut DiagnosticPositions<'_>,
         declaration: &Spanned<Declaration>,
     ) {
         let Declaration::Function(function) = &declaration.node else {
-            self.check_declaration_in_program(declaration, Some(program));
+            self.check_declaration_in_program(declaration, Some(positions));
             return;
         };
         self.record_check_work("declaration", "top_level", declaration.span);
         self.validate_protected_type_param_bindings(&function.type_params, declaration.span);
-        self.check_record_function(program, function, declaration.span);
+        self.check_record_function(positions, function, declaration.span);
     }
 
     // ========================================================================
@@ -38,8 +40,12 @@ impl TypeChecker {
     }
 
     /// Dispatch one declaration to the checker for its kind, recording the work for all but imports, aliases and
-    /// docstrings. `program`, when present, gives nominal declarations the whole program to consult.
-    fn check_declaration_in_program(&mut self, decl: &Spanned<Declaration>, program: Option<&Program>) {
+    /// docstrings. Record-aware declarations share the body pass's diagnostic positions.
+    fn check_declaration_in_program(
+        &mut self,
+        decl: &Spanned<Declaration>,
+        positions: Option<&mut DiagnosticPositions<'_>>,
+    ) {
         if !matches!(
             decl.node,
             Declaration::Import(_) | Declaration::Alias(_) | Declaration::Docstring(_)
@@ -54,11 +60,11 @@ impl TypeChecker {
             Declaration::Static(static_decl) => {
                 self.check_declaration_owner(decl.span, |checker| checker.check_static(static_decl, decl.span))
             }
-            Declaration::Model(model) => self.check_model(model, decl.span, program),
-            Declaration::Class(class) => self.check_class(class, decl.span, program),
+            Declaration::Model(model) => self.check_model(model, decl.span, positions),
+            Declaration::Class(class) => self.check_class(class, decl.span, positions),
             Declaration::Trait(tr) => {
                 self.validate_protected_type_param_bindings(&tr.type_params, decl.span);
-                self.check_trait(tr, program);
+                self.check_trait(tr, positions);
             }
             Declaration::Alias(_) => {} // Alias targets are validated during collection.
             Declaration::Partial(partial) => self.check_partial_decl(partial),
@@ -68,12 +74,12 @@ impl TypeChecker {
             }
             Declaration::Newtype(nt) => {
                 self.validate_protected_type_param_bindings(&nt.type_params, decl.span);
-                self.check_newtype(nt, program);
+                self.check_newtype(nt, positions);
                 self.record_declared_display_route(&nt.name, decl.span);
             }
             Declaration::Enum(en) => {
                 self.validate_protected_type_param_bindings(&en.type_params, decl.span);
-                self.check_enum(en, program);
+                self.check_enum(en, positions);
                 self.record_declared_display_route(&en.name, decl.span);
             }
             Declaration::Function(func) => {
@@ -506,6 +512,7 @@ impl TypeChecker {
         self.settle_method_scopes(&test_module.body);
         self.record_local_nominal_type_param_bounds(&test_module.body);
         self.infer_hash_key_type_params(&test_module.body, false);
+        self.settle_newtype_derives(&test_module.body);
         self.validate_source_type_names = previous_validation_state;
         if let Some(span) = declarations_may_contain_testing_fixture(&test_module.body, &self.symbols)
             && let Some(semantics) = self.testing_marker_semantics_on_demand(span)

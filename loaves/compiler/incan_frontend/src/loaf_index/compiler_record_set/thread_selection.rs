@@ -1,43 +1,61 @@
-//! A focused test's installed set, selected for its own thread in place of the one the process's pin names, so a test
-//! can observe which records a whole compiler pass reads of an installed Loaf.
+//! Test-owned installed sets and their read logs. Each selection is scoped to the selecting thread.
 
-use std::cell::{Cell, RefCell};
+use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
 
 use super::RecordSet;
 
+/// The test's own set and the logical records read while its frame is selected.
+struct Frame {
+    set: Arc<RecordSet>,
+    reads: Vec<String>,
+}
+
 thread_local! {
-    static SELECTED: Cell<Option<&'static RecordSet>> = const { Cell::new(None) };
-    static READ: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static SELECTED: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The set this thread's test selected, if any.
-pub(super) fn selected() -> Option<&'static RecordSet> {
-    SELECTED.with(Cell::get)
+/// Lend the innermost test set without tying the consumer to a borrow of the thread-local slot.
+pub(super) fn selected() -> Option<Arc<RecordSet>> {
+    SELECTED.with(|frames| frames.borrow().last().map(|frame| Arc::clone(&frame.set)))
 }
 
-/// Select `set` for this thread until the returned selection drops, with no record read yet.
+/// Select `set` for this thread until the returned guard drops.
 pub(super) fn select(set: RecordSet) -> Selection {
-    let set: &'static RecordSet = Box::leak(Box::new(set));
-    SELECTED.with(|selected| selected.set(Some(set)));
-    READ.with(|read| read.borrow_mut().clear());
-    Selection(set)
+    let set = Arc::new(set);
+    SELECTED.with(|frames| {
+        frames.borrow_mut().push(Frame {
+            set: Arc::clone(&set),
+            reads: Vec::new(),
+        })
+    });
+    Selection(set, PhantomData)
 }
 
-/// Note that this thread read the value of the record `key`.
+/// Note a physical payload read against the currently selected fixture.
 pub(super) fn note_read(key: &str) {
-    READ.with(|read| read.borrow_mut().push(key.to_owned()));
+    SELECTED.with(|frames| {
+        if let Some(frame) = frames.borrow_mut().last_mut() {
+            frame.reads.push(key.to_owned());
+        }
+    });
 }
 
-/// The keys of the records this thread read since its test selected a set, in reading order.
+/// Read evidence from the innermost active fixture in read order.
 pub(super) fn read_keys() -> Vec<String> {
-    READ.with(|read| read.borrow().clone())
+    SELECTED.with(|frames| {
+        frames
+            .borrow()
+            .last()
+            .map_or_else(Vec::new, |frame| frame.reads.clone())
+    })
 }
 
-/// One test's selection; dropping it leaves this thread with the process's own set again.
-pub(super) struct Selection(pub &'static RecordSet);
+/// A fixture guard must stay on the thread whose installed selection it changes.
+pub(super) struct Selection(pub Arc<RecordSet>, PhantomData<Rc<()>>);
 
 impl Drop for Selection {
+    /// Release this frame and expose its enclosing selection, if still active.
     fn drop(&mut self) {
-        SELECTED.with(|selected| selected.set(None));
+        let _ = SELECTED.try_with(|frames| frames.borrow_mut().retain(|frame| !Arc::ptr_eq(&frame.set, &self.0)));
     }
 }

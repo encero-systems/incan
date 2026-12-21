@@ -94,10 +94,7 @@ impl TypeChecker {
                 }
             }
             UnaryOp::Not => {
-                if !self.types_compatible(&operand_ty, &ResolvedType::Bool) {
-                    self.errors
-                        .push(errors::type_mismatch("bool", &self.diagnostic_type(&operand_ty), span));
-                }
+                self.require_truth_value(&operand_ty, operand, span);
                 ResolvedType::Bool
             }
             UnaryOp::Invert => {
@@ -145,8 +142,21 @@ impl TypeChecker {
         Some(ret)
     }
 
+    /// The one rule for a value read as a truth value: by `not`, by either side of `and` and `or`, by `assert`, and
+    /// by a condition whose type has no RFC 068 `__bool__`. It must be a `bool`, whatever holds it, a local or a
+    /// static; a comparison whose method answers another type is named as such. The refusal points at `span`.
+    pub(in crate::typechecker) fn require_truth_value(&mut self, ty: &ResolvedType, value: &Spanned<Expr>, span: Span) {
+        if let Some(error) = self.non_boolean_comparison_condition(ty, value) {
+            self.errors.push(error);
+        } else if !self.types_compatible(ty, &ResolvedType::Bool) && !matches!(ty, ResolvedType::Unknown) {
+            self.errors
+                .push(errors::type_mismatch("bool", &self.diagnostic_type(ty), span));
+        }
+    }
+
     /// Validate a boolean control-flow condition using RFC 068 structural `__bool__` when needed. Preserve its
-    /// receiver's original value identity separately for Body IR; legacy keeps the synthetic method's reference.
+    /// receiver's original value identity separately for Body IR; legacy keeps the synthetic method's reference. Any
+    /// other condition is a truth value (`require_truth_value`).
     pub(in crate::typechecker) fn validate_truthiness_condition(
         &mut self,
         cond_ty: &ResolvedType,
@@ -155,20 +165,12 @@ impl TypeChecker {
         let span = condition.span;
         let key = span;
         self.type_info.protocols.body_ir_truthiness_receivers.remove(&key);
-        if let Some(error) = self.non_boolean_comparison_condition(cond_ty, condition) {
-            self.errors.push(error);
-            return;
-        }
-        if self.types_compatible(cond_ty, &ResolvedType::Bool) || matches!(cond_ty, ResolvedType::Unknown) {
-            return;
-        }
-        if cond_ty.is_option() || cond_ty.is_result() {
-            self.errors
-                .push(errors::type_mismatch("bool", &self.diagnostic_type(cond_ty), span));
-            return;
-        }
-
-        if self.is_user_operator_receiver(cond_ty) {
+        let hooked = self.non_boolean_comparison_condition(cond_ty, condition).is_none()
+            && !self.types_compatible(cond_ty, &ResolvedType::Bool)
+            && !cond_ty.is_option()
+            && !cond_ty.is_result()
+            && self.is_user_operator_receiver(cond_ty);
+        if hooked {
             let receiver_identity = self.type_info.resolved_identity(span).cloned();
             let method = "__bool__";
             let args: Vec<CallArg> = Vec::new();
@@ -195,9 +197,7 @@ impl TypeChecker {
             }
             return;
         }
-
-        self.errors
-            .push(errors::type_mismatch("bool", &self.diagnostic_type(cond_ty), span));
+        self.require_truth_value(cond_ty, condition, span);
     }
 
     /// Require a direct comparison used as a condition to return `bool`. Parentheses retain the inner dispatch
@@ -692,3 +692,7 @@ impl TypeChecker {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "truth_values_tests.rs"]
+mod truth_values_tests;

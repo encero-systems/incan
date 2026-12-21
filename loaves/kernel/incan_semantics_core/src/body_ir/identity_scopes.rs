@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::hash::{Hash, Hasher};
 use std::iter::Peekable;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -45,7 +45,55 @@ pub type SharedIdentities = Arc<IdentityScope>;
 
 /// A checked scope with the same ordered names and values whether or not it shares a native table.
 #[derive(Clone, Debug)]
-pub struct IdentityScope(ScopeStorage);
+pub struct IdentityScope(ScopeStorage, OnceLock<Arc<EncodedIdentityScope>>);
+
+/// The exact source-scoped record that produced immutable checked bindings, retained for byte-identical publication.
+/// Only an authenticated reader or the ordinary scope encoder may attach this proof to its bindings.
+pub struct EncodedIdentityScope {
+    /// Source module whose typed scope record owns these bytes.
+    pub source: String,
+    /// Complete digest computed from these exact encoded bytes.
+    pub digest: String,
+    /// One payload allocation shared between the immutable scope and its publication readers.
+    pub bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+}
+
+impl EncodedIdentityScope {
+    /// Borrow the exact record from its immutable owner, whether encoded here or lent by a mapped store range.
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.as_ref().as_ref()
+    }
+}
+
+impl std::ops::Deref for EncodedIdentityScope {
+    type Target = [u8];
+
+    /// Lend the payload without making its backing placement part of the record contract.
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for EncodedIdentityScope {
+    /// Describe provenance and length without formatting or copying the payload.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EncodedIdentityScope")
+            .field("source", &self.source)
+            .field("digest", &self.digest)
+            .field("bytes", &self.as_slice().len())
+            .finish()
+    }
+}
+
+impl PartialEq for EncodedIdentityScope {
+    /// Compare the same record regardless of how its immutable bytes are retained.
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source && self.digest == other.digest && self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for EncodedIdentityScope {}
 
 /// Native storage points to an unextended checked scope and one native table shared across distinct scopes.
 #[derive(Clone, Debug)]
@@ -68,7 +116,7 @@ impl Default for IdentityScope {
 impl From<Bindings> for IdentityScope {
     /// Move the checked bindings into a flat scope without copying their entries.
     fn from(checked: Bindings) -> Self {
-        Self(ScopeStorage::Checked(CheckedBindings::from(checked)))
+        Self(ScopeStorage::Checked(CheckedBindings::from(checked)), OnceLock::new())
     }
 }
 
@@ -87,7 +135,7 @@ impl IdentityScope {
         let local = checked.checked_bindings();
         let added = native.keys().filter(|name| !local.contains_key(*name)).count();
         let len = local.len() + added;
-        Arc::new(Self(ScopeStorage::WithNative { checked, native, len }))
+        Arc::new(Self(ScopeStorage::WithNative { checked, native, len }, OnceLock::new()))
     }
 
     /// Borrow source-selected checked layers without visiting any native bindings.
@@ -160,24 +208,43 @@ impl IdentityScope {
         }
     }
 
+    /// Lend the original record only for its exact source owner. Extended or modified bindings have no such proof.
+    pub fn encoded_scope(&self, source: &str) -> Option<&Arc<EncodedIdentityScope>> {
+        self.1.get().filter(|record| record.source == source)
+    }
+
+    /// Lend the record to scope interning only after it has proved that the receiving immutable bindings are equal.
+    /// Publication still checks the record's source independently through `encoded_scope`.
+    pub(crate) fn retained_encoded_scope(&self) -> Option<&Arc<EncodedIdentityScope>> {
+        self.1.get()
+    }
+
+    /// Keep a producer's or authenticated reader's exact encoded record with these unchanged bindings.
+    /// A shared scope already belonging to another source keeps that owner; its caller still owns the new record.
+    pub fn retain_encoded_scope(&self, record: Arc<EncodedIdentityScope>) {
+        let _ = self.1.set(record);
+    }
+
     /// Give an actual mutating consumer independent bindings, preserving the effective value it started from.
     pub fn make_mut(&mut self) -> &mut Bindings {
+        self.1.take();
         Self::flatten_mut(&mut self.0)
     }
 
     /// Share a dependency scope and retain only this module's changes. Removed names hide base bindings; local
     /// bindings win over both layers. The caller has already established the complete checked meaning.
     pub fn overlay(base: impl Into<IdentityBase>, local: impl Into<PooledBindings>, removed: BTreeSet<String>) -> Self {
-        Self(ScopeStorage::Checked(CheckedBindings::overlay(
-            base.into(),
-            local.into(),
-            removed,
-        )))
+        Self(
+            ScopeStorage::Checked(CheckedBindings::overlay(base.into(), local.into(), removed)),
+            OnceLock::new(),
+        )
     }
 
     /// Bind one checked name without copying the immutable dependency base or returning an unused prior payload.
-    /// A genuine mutation of a native extension first preserves its effective contents in writable checked storage.
+    /// A write retires the encoded record; a native extension first preserves its effective contents in writable
+    /// checked storage.
     pub fn insert(&mut self, name: String, identity: CanonicalSymbolId) {
+        self.1.take();
         match &mut self.0 {
             ScopeStorage::Checked(checked) => checked.bind(name, identity),
             ScopeStorage::WithNative { .. } => {
@@ -196,12 +263,16 @@ impl IdentityScope {
     }
 
     /// Remove one checked binding, retaining a module-local removal instead of changing the dependency base.
-    /// Return whether the spelling had a visible binding.
+    /// Return whether the spelling had a visible binding, retiring its encoded record after a successful removal.
     pub fn remove(&mut self, name: &str) -> bool {
-        match &mut self.0 {
+        let removed = match &mut self.0 {
             ScopeStorage::Checked(checked) => checked.remove(name),
             ScopeStorage::WithNative { .. } => self.make_mut().remove(name).is_some(),
+        };
+        if removed {
+            self.1.take();
         }
+        removed
     }
 
     /// Restore a writable flat map only when mutation actually reaches a shared or extended scope.

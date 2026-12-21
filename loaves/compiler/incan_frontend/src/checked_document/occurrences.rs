@@ -4,14 +4,14 @@
 //! priorities here keep the order its lookup always used: a resolved reference, then a top-level binding, then a write
 //! target, then a declaration's own name.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 use incan_syntax::editor_document::Occurrence;
 use incan_syntax::lexer::Token;
 use incan_syntax::source_tokens::{DeclarationTokenIndex, first_identifier_span_named, reference_token_span};
 
-use crate::ast::{Declaration, Program, Span, Visibility};
+use crate::ast::Span;
 use crate::parsed_module::ParsedModule;
 use crate::typechecker::TypeCheckInfo;
 
@@ -28,6 +28,8 @@ const DECLARATION: u8 = 3;
 pub fn occurrences(module: &ParsedModule, type_info: &TypeCheckInfo, tokens: &[Token]) -> Vec<Occurrence> {
     let source = module.source.as_str();
     let own_origin = SymbolOrigin::Module(module.path_segments.clone());
+    let declarations = DeclarationTokenIndex::new(&module.ast, tokens);
+    let mut private_tokens = BTreeMap::new();
     let mut found = BTreeSet::new();
     let mut add = |span: Option<Span>, identity: &CanonicalSymbolId, priority: u8| {
         if let Some(span) = span {
@@ -49,8 +51,18 @@ pub fn occurrences(module: &ParsedModule, type_info: &TypeCheckInfo, tokens: &[T
     for (&declaration_span, bindings) in &type_info.declarations.hir_bindings_by_span {
         for binding in bindings {
             if let Some(identity) = &binding.canonical {
-                let span = declaration_binding_span(ast, source, declaration_span, &binding.local_name);
-                add(span, identity, BINDING);
+                let token = declarations.binding(declaration_span, &binding.local_name);
+                add(token.map(|(span, _)| span), identity, BINDING);
+                if let Some((token, true)) = token
+                    && identity.kind == SemanticSourceTargetKind::Function
+                    && identity.namespace == SymbolNamespace::OrdinaryLexical
+                    && identity.scope_discriminant.is_none()
+                    && identity.origin == own_origin
+                    && identity.declaration_span == declaration_span
+                    && identity.declaration_name == binding.local_name
+                {
+                    private_tokens.insert(identity, token);
+                }
             }
         }
     }
@@ -66,7 +78,7 @@ pub fn occurrences(module: &ParsedModule, type_info: &TypeCheckInfo, tokens: &[T
     found
         .into_iter()
         .map(|mut occurrence| {
-            occurrence.private_function = names_private_function(ast, source, type_info, &own_origin, &occurrence);
+            occurrence.private_function = private_tokens.get(&occurrence.identity) == Some(&occurrence.span);
             occurrence
         })
         .collect()
@@ -90,39 +102,4 @@ fn known_identities(type_info: &TypeCheckInfo) -> BTreeSet<&CanonicalSymbolId> {
                 .filter_map(|binding| binding.canonical.as_ref()),
         )
         .collect()
-}
-
-/// Whether an occurrence is the name token of a private top-level function this module declares, which the editor
-/// can say is unused when nothing references it.
-fn names_private_function(
-    ast: &Program,
-    source: &str,
-    type_info: &TypeCheckInfo,
-    own_origin: &SymbolOrigin,
-    occurrence: &Occurrence,
-) -> bool {
-    let identity = &occurrence.identity;
-    if identity.kind != SemanticSourceTargetKind::Function
-        || identity.namespace != SymbolNamespace::OrdinaryLexical
-        || identity.scope_discriminant.is_some()
-        || &identity.origin != own_origin
-    {
-        return false;
-    }
-    let span = identity.declaration_span;
-    let name = &identity.declaration_name;
-    ast.declarations.iter().any(|declaration| {
-        declaration.span == span
-            && matches!(&declaration.node, Declaration::Function(function)
-                if function.visibility == Visibility::Private && &function.name == name)
-    }) && type_info
-        .declarations
-        .hir_bindings_by_span
-        .get(&span)
-        .is_some_and(|bindings| {
-            bindings
-                .iter()
-                .any(|binding| &binding.local_name == name && binding.canonical.as_ref() == Some(identity))
-        })
-        && declaration_binding_span(ast, source, span, name) == Some(occurrence.span)
 }

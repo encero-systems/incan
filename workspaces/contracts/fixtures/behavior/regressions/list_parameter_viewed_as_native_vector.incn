@@ -1,0 +1,28 @@
+# behavior: A list parameter the body views as a native vector receives the caller's vector, so the view keeps the caller's spare capacity, whether the source borrows the list or leaves its passing to inference
+# expect-stdout:
+#   borrowed spare=64
+#   inferred spare=64
+
+"""A list parameter handed to a Rust call as a native vector receives the caller's vector, never a slice or a copy."""
+
+from rust::std::vec import Vec
+
+
+def borrowed_spare(values: Borrowed[list[int]]) -> int:
+    """Return the spare capacity of a borrowed list, viewed as a native vector."""
+    native: Borrowed[Vec[int]] = values
+    return int(native.capacity()) - len(values)
+
+
+def inferred_spare(values: list[int]) -> int:
+    """Return the spare capacity of a list whose passing inference chooses."""
+    native: Borrowed[Vec[int]] = values
+    return int(native.capacity()) - len(values)
+
+
+def main() -> None:
+    """Reserve spare capacity and print what each view sees."""
+    mut items = [1, 2]
+    items.reserve(64)
+    println(f"borrowed spare={borrowed_spare(items)}")
+    println(f"inferred spare={inferred_spare(items)}")

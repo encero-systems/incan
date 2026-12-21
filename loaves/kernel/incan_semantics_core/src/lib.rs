@@ -24,6 +24,7 @@
 
 use incan_lang::lang::decorators::DecoratorId;
 use incan_lang::lang::keywords::KeywordId;
+use incan_lang::lang::surface::scoped_dsl::ScopedDslSurfaceId;
 
 /// Canonical numeric identities shared by the checker and native lowering.
 pub use incan_lang::lang::types::numerics::NumericTypeId;
@@ -68,9 +69,11 @@ pub use hir::{
 pub use types::{
     AbiV0Ownership, AbiV0Representation, AbiV0ReservedFacts, AbiV0RuntimeRequirement, AbiV0TypeFacts,
     AbiV0TypeIdentity, BORROWING_CALLABLE_STORAGE, IncanCallableParam, IncanCallableParamKind, IncanInputAccess,
-    IncanPrimitiveType, IncanType, MUTABLE_CALLABLE_STORAGE, OPTIONAL_CALLABLE_INPUT, OWNED_CALLABLE_STORAGE,
-    RuntimeBuiltinType, RuntimeCarrier, TraitTokenIdentity, function_type, generic, native_array_type,
-    rust_tuple_arity, substitute_type_parameters, write_rust_type_with_nominal_names,
+    IncanPrimitiveType, IncanType, MUTABLE_CALLABLE_STORAGE, NATIVE_LOCAL_CALLABLE_STORAGE,
+    NATIVE_SEND_CALLABLE_STORAGE, NATIVE_SEND_SYNC_CALLABLE_STORAGE, NATIVE_SYNC_CALLABLE_STORAGE,
+    OPTIONAL_CALLABLE_INPUT, OWNED_CALLABLE_STORAGE, RuntimeBuiltinType, RuntimeCarrier, TraitTokenIdentity,
+    function_type, generic, is_callable_storage, native_array_type, native_callable_auto_traits,
+    native_callable_storage, rust_tuple_arity, substitute_type_parameters, write_rust_type_with_nominal_names,
 };
 
 /// Stable feature key used by parser handoff and semantics dispatch.
@@ -82,6 +85,27 @@ pub enum SurfaceFeatureKey {
         dependency_key: String,
         descriptor_key: String,
     },
+}
+
+impl SurfaceFeatureKey {
+    /// The key of a scoped DSL surface the language's surface registry names.
+    pub fn scoped_dsl(surface: ScopedDslSurfaceId) -> Self {
+        Self::ScopedDslSurface {
+            dependency_key: surface.dependency_key.to_owned(),
+            descriptor_key: surface.descriptor_key.to_owned(),
+        }
+    }
+
+    /// Whether this key names the registry's scoped DSL surface `surface`.
+    pub fn is_scoped_dsl(&self, surface: ScopedDslSurfaceId) -> bool {
+        matches!(
+            self,
+            Self::ScopedDslSurface {
+                dependency_key,
+                descriptor_key,
+            } if dependency_key == surface.dependency_key && descriptor_key == surface.descriptor_key
+        )
+    }
 }
 
 /// Canonical decorator-feature identities used by semantics packs.

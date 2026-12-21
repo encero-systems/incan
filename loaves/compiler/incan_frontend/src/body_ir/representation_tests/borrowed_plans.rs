@@ -3,9 +3,7 @@
 //! `mut` local is lent to an exclusive parameter; a local borrow takes a reference to its value. Plans are proven in
 //! the Incan spelling: the Rust spelling is refused before lowering.
 
-use super::{
-    AbiV0RuntimeRequirement, BodyIrContext, IncanType, ProviderOperationCatalog, TypeChecker, bir, checked_seed,
-};
+use super::{AbiV0RuntimeRequirement, BodyIrContext, IncanType, ProviderOperationCatalog, TypeChecker, bir};
 use std::collections::BTreeMap;
 
 /// The native spellings of a shared and an exclusive borrow, padded to the width of the explicit ones.
@@ -395,6 +393,40 @@ def text_length(word: {borrow:str}) -> int:
     Ok(())
 }
 
+/// `len()` of a borrowed model measures the model it borrows through that model's length hook, as calling the hook
+/// does, for a shared and an exclusive borrow.
+#[test]
+fn length_of_a_borrowed_model_calls_its_length_hook() -> Result<(), Box<dyn std::error::Error>> {
+    let template = r#"model Bag:
+    pub items: list[int]
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+def measured(bag: {borrow:Bag}) -> int:
+    return len(bag)
+
+def measured_mut(mut bag: {borrow_mut:Bag}) -> int:
+    return len(bag)
+"#;
+    let plans = planned(&spelled(template, EXPLICIT))?;
+    let hook = "__len__";
+    let encoded = format!(
+        "_method_{}_{}_",
+        hook.len(),
+        hook.bytes().map(|byte| byte.to_string()).collect::<Vec<_>>().join("_")
+    );
+    let hook = plans
+        .keys()
+        .find(|name| name.contains(&encoded))
+        .ok_or("missing planned length hook")?;
+    for name in ["measured", "measured_mut"] {
+        let plan = function(&plans, name)?;
+        assert!(plan.contains(hook.as_str()), "{name}: {plan}");
+    }
+    Ok(())
+}
+
 /// An unannotated local bound to a borrowed collection or byte input names that input's reference, so it plans like
 /// the input itself instead of taking a reference to the reference.
 #[test]
@@ -568,9 +600,9 @@ fn borrowed_text_concatenates_into_owned_text() -> Result<(), Box<dyn std::error
 
 /// A read-only list parameter, inferred or `Borrowed`, is lent as a slice of its caller's list. Length, indexing, a
 /// field of an element, iteration and comprehension, membership, `count` and `index`, equality, `join`, and lending the
-/// slice on to another slice input read it in place; returning, storing or cloning it copies its elements. A caller
-/// lends an owned list, a list field and a stored list element through their slice views. A `mut` list and a byte
-/// string keep their vector reference.
+/// slice on to another slice input read it in place; cloning it copies its elements. A list the body returns or stores
+/// is taken owned instead (`stored_collection_inputs`). A caller lends an owned list, a list field and a stored list
+/// element through their slice views. A `mut` list and a byte string keep their vector reference.
 #[test]
 fn read_only_list_inputs_lend_slices() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
@@ -648,10 +680,15 @@ def measure(data: bytes) -> int:
         );
     }
     assert!(!function(&plans, "forward")?.contains("AsRef"));
-    for name in ["keep", "copied", "packed"] {
+    let copied = function(&plans, "copied")?;
+    assert!(
+        copied.contains("Local(ty=SliceRef([Int])") && copied.contains("[]::to_vec"),
+        "{copied}"
+    );
+    for name in ["keep", "packed"] {
         let plan = function(&plans, name)?;
         assert!(
-            plan.contains("Local(ty=SliceRef([Int])") && plan.contains("[]::to_vec"),
+            !plan.contains("SliceRef") && !plan.contains("[]::to_vec") && !plan.contains("clone_list"),
             "{name}: {plan}"
         );
     }

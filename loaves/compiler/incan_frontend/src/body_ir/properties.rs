@@ -102,6 +102,7 @@ pub(super) fn lower_getter_body(
             mutable: false,
             input_access: incan_semantics_core::IncanInputAccess::Inferred,
             native_owned: false,
+            native_vector: false,
         }],
         param_locals: vec![receiver],
         locals: builder.locals,

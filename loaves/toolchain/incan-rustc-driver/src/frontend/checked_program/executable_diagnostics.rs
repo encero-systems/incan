@@ -38,7 +38,7 @@ pub(super) fn checked_requirement(
         let call = if let Some(record) = analysis.namespace_planning(&module.file_path) {
             match record.read_preparation() {
                 Ok(facts) => call_site(&facts.calls, root),
-                Err(failure) => return failure,
+                Err(failure) => return failure.to_string(),
             }
         } else {
             authored.get(index).and_then(|body| call_in_module(body, root))
@@ -100,7 +100,7 @@ fn retained_executable_requirement(error: &ExecutableResolutionError, program: &
             let call = if let Some(record) = program.namespace_planning.get(Path::new(file)) {
                 match record.read_preparation() {
                     Ok(facts) => call_site(&facts.calls, root),
-                    Err(failure) => return failure,
+                    Err(failure) => return failure.to_string(),
                 }
             } else {
                 call_in_module(&program.modules[index], root)

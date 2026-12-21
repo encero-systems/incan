@@ -38,6 +38,9 @@ model! { ApiClass {
     traits: 0x9e27940861d7,
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
@@ -97,6 +100,9 @@ model! { ApiEnum {
     variant_aliases: 0x39ce615db680,
     methods: 0x3f3867313a9d,
     derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
 } }
 
 model! { ApiEnumVariant {
@@ -158,6 +164,9 @@ model! { ApiModel {
     traits: 0x9e27940861d7,
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
@@ -173,8 +182,10 @@ model! { ApiNewtype {
     traits: 0x9e27940861d7,
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
-    rust_builtin_derives: 0x20a5deab29a0,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
     derive_list_complete: 0xe26e78f29eae,
+    automatic_derives_listed: 0x2909d5c51427,
     is_rusttype: 0x46c9039d0e71,
     underlying: 0x342c8c61e679,
     checked_constructor: 0x9843d55167fc,
@@ -282,6 +293,7 @@ model_with_empty! { CheckedNamespaceInterface {
     identities: 0x13c7351360f0,
     members: 0x17373ca1c763,
     constructor_defaults: 0x6d7c7890aef6,
+    private_borrows: 0xada36c1bf664,
     nominal_scope: 0x043a98799675,
     provider_carriers: 0x81b53d1ac877,
     compiled_libraries: 0x91722588bb63,
@@ -745,6 +757,9 @@ model! { ModelExport {
     traits: 0x9e27940861d7,
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
@@ -757,6 +772,9 @@ model! { ClassExport {
     traits: 0x9e27940861d7,
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
@@ -787,6 +805,9 @@ model! { EnumExport {
     variant_aliases: 0x39ce615db680,
     methods: 0x3f3867313a9d,
     derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
 } }
 
 model! { EnumVariantExport {
@@ -807,8 +828,10 @@ model! { NewtypeExport {
     traits: 0x9e27940861d7,
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
-    rust_builtin_derives: 0x20a5deab29a0,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
     derive_list_complete: 0xe26e78f29eae,
+    automatic_derives_listed: 0x2909d5c51427,
     is_rusttype: 0x46c9039d0e71,
     underlying: 0x342c8c61e679,
     checked_constructor: 0x9843d55167fc,
@@ -864,6 +887,11 @@ model! { SourceAnchor {
 sum! { SourceSlot {
     Parameter = 0xdd066ec1bf1d (arg0: 0xcc1d0de5a773),
     Receiver = 0x86cec081a528,
+} }
+
+model! { StoredBorrows {
+    holds: 0x3b97260d76d3,
+    arguments: 0xb192017da47f,
 } }
 
 sum! { SymbolNamespace {

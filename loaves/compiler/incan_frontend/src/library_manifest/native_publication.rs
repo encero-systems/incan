@@ -491,13 +491,71 @@ pub(crate) struct NativeLibraryReader {
     pub(crate) index_input_bytes: u64,
     records: Mutex<PublishedFactSet>,
     dependencies: Mutex<BTreeMap<String, PublishedFactSet>>,
-    names: OnceLock<Result<Option<Arc<RustTypeNames>>, String>>,
+    names: OnceLock<Result<Option<Arc<TypeNameSlot>>, String>>,
     implementations: ImplementationRows<Metadata>,
     implementation_aliases: ImplementationRows<NativeImplementationAlias>,
 }
 
-type RetainedTypeNames = Mutex<BTreeMap<String, Weak<RustTypeNames>>>;
+type RetainedTypeNames = Mutex<BTreeMap<Arc<str>, Weak<TypeNameSlot>>>;
 static RETAINED_TYPE_NAMES: OnceLock<RetainedTypeNames> = OnceLock::new();
+
+/// One live revision's published type names. Independent archive opens share the first successful decode.
+#[derive(Debug)]
+struct TypeNameSlot {
+    revision: Arc<str>,
+    admission: Mutex<()>,
+    value: OnceLock<RustTypeNames>,
+}
+
+impl TypeNameSlot {
+    /// Select a live revision under the global directory lock, releasing it before opening any payload.
+    fn select(revision: &str) -> Result<Arc<Self>, LibraryManifestError> {
+        let mut retained = RETAINED_TYPE_NAMES
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(|_| invalid("native type names are unavailable"))?;
+        if let Some(slot) = retained.get(revision).and_then(Weak::upgrade) {
+            return Ok(slot);
+        }
+        let slot = Arc::new(Self {
+            revision: Arc::from(revision),
+            admission: Mutex::default(),
+            value: OnceLock::new(),
+        });
+        retained.insert(Arc::clone(&slot.revision), Arc::downgrade(&slot));
+        Ok(slot)
+    }
+
+    /// The first readable archive supplies the shared value. A failed read leaves the revision available to others.
+    fn admit(
+        &self,
+        read: impl FnOnce() -> Result<RustTypeNames, LibraryManifestError>,
+    ) -> Result<(), LibraryManifestError> {
+        if self.value.get().is_none() {
+            let _guard = self
+                .admission
+                .lock()
+                .map_err(|_| invalid("native type-name admission is unavailable"))?;
+            if self.value.get().is_none() {
+                let _ = self.value.set(read()?);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TypeNameSlot {
+    /// Retire the dead directory entry unless another reader already replaced it with a new slot.
+    fn drop(&mut self) {
+        if let Some(mut retained) = RETAINED_TYPE_NAMES.get().and_then(|store| store.lock().ok())
+            && retained
+                .get(self.revision.as_ref())
+                .is_some_and(|slot| std::ptr::eq(slot.as_ptr(), self))
+        {
+            retained.remove(self.revision.as_ref());
+        }
+    }
+}
 
 impl NativeLibraryReader {
     /// Admit the archive's byte ranges and the source spelling index without decoding any declarations.
@@ -575,11 +633,19 @@ impl NativeLibraryReader {
 
     /// Load the optional type routing index once and share it with the library's checked lookups.
     pub(crate) fn type_names(&self) -> Result<Option<&RustTypeNames>, String> {
-        self.names
+        let selected = self
+            .names
             .get_or_init(|| self.read_type_index().map_err(|error| error.to_string()))
             .as_ref()
-            .map(Option::as_deref)
-            .map_err(Clone::clone)
+            .map_err(Clone::clone)?;
+        selected
+            .as_ref()
+            .map(|slot| {
+                slot.value
+                    .get()
+                    .ok_or_else(|| "selected native type-name slot has no value".to_owned())
+            })
+            .transpose()
     }
 
     /// Restore the admitted meaning of one path. An alias follows its exact definition key into the owning set.
@@ -660,7 +726,7 @@ impl NativeLibraryReader {
     }
 
     /// Decode the name routes when type projection first needs them.
-    fn read_type_index(&self) -> Result<Option<Arc<RustTypeNames>>, LibraryManifestError> {
+    fn read_type_index(&self) -> Result<Option<Arc<TypeNameSlot>>, LibraryManifestError> {
         let Some(reference) = self.paths.type_index.as_ref() else {
             return Ok(None);
         };
@@ -670,17 +736,11 @@ impl NativeLibraryReader {
                 .selected_slot(&key, Some(&reference.revision))
                 .map_err(|error| invalid(error.to_string()))?
                 .ok_or_else(|| invalid("native type name index omitted its selected record"))?;
-            let mut retained = RETAINED_TYPE_NAMES
-                .get_or_init(Mutex::default)
-                .lock()
-                .map_err(|_| invalid("native type names are unavailable"))?;
-            retained.retain(|_, names| names.strong_count() > 0);
-            if let Some(names) = retained.get(&reference.revision).and_then(Weak::upgrade) {
-                return Ok(names);
-            }
-            let bytes = records.read_slot(slot).map_err(|error| invalid(error.to_string()))?;
-            let names = Arc::new(decode_type_names(&bytes)?);
-            retained.insert(reference.revision.clone(), Arc::downgrade(&names));
+            let names = TypeNameSlot::select(&reference.revision)?;
+            names.admit(|| {
+                let bytes = records.read_slot(slot).map_err(|error| invalid(error.to_string()))?;
+                decode_type_names(&bytes)
+            })?;
             Ok(names)
         })?;
         Ok(Some(names))

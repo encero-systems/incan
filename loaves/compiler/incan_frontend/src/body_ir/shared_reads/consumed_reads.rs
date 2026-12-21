@@ -1,17 +1,192 @@
 //! Keep the by-value input of a parameter its body consumes on any path. A caller that passes such a value at its
 //! last use moves it into the frame, so lending it would only turn that caller's free transfer into a copy inside the
-//! callee, on the paths that consume it. Only a parameter the body never consumes is shared: a caller then copies
-//! nothing for it, even when it keeps its value. A published callable follows the same rule, and also keeps each input
-//! the base's read-only rule lends (`published_reads`), so no published input that was shared before becomes owned.
+//! callee, on the paths that consume it. A published callable also keeps each input the base's read-only rule lends.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::{
-    Candidate, FieldTypes, ReadContext, Signatures, bir, closure_reads, pattern_is_read_only, walk, walk_neighbors,
-};
+use crate::typechecker::LendingSlot;
 
-/// Refuse shared input to every candidate its body consumes on any path, to a decreasing fixed point. A callee that
-/// loses shared input turns its callers' forwarding moves into consumptions, so those callers are proved again.
+use super::call_proofs::{Checks, Proof};
+use super::{Candidate, FieldTypes, ReadContext, Signatures, bir, closure_reads, pattern_is_read_only, walk_neighbors};
+
+/// A statement can transfer a whole value or consume the payload of a place.
+#[derive(Clone, Copy)]
+enum Use<'a> {
+    Move(&'a bir::Statement, Option<&'a bir::Statement>),
+    Payload,
+}
+
+/// Direct consumption facts gathered once for an executable frame. Ordinary storage is indexed by root, and
+/// checked aliases keep their projected place for the checker's overlap test.
+#[derive(Default)]
+struct FrameMoves<'a> {
+    by_root: HashMap<LendingSlot<'a>, Vec<Use<'a>>>,
+    aliases: HashMap<bir::LocalId, Vec<Use<'a>>>,
+    moved_temporaries: HashMap<bir::LocalId, HashSet<bir::LocalId>>,
+}
+
+impl<'a> FrameMoves<'a> {
+    /// Walk lexical statements once, collecting only transfers and the temporary roots that can carry them.
+    fn collect(body: &'a bir::Body, field_types: &FieldTypes) -> Self {
+        let mut moves = Self::default();
+        let mut alias_roots = HashMap::new();
+        walk_neighbors(&body.block.stmts, &mut |statement, next| {
+            if let Some((source, temporary)) = moved_temporary(statement, &body.locals) {
+                moves.moved_temporaries.entry(source).or_default().insert(temporary);
+            }
+            if let Some(place) = bound_payload(statement) {
+                moves.add(place, Use::Payload, &body.locals, field_types, &mut alias_roots);
+            }
+            statement.kind.visit_storage_accesses(|access| {
+                if let bir::StorageAccess::Operand(bir::Operand::Place(read), bir::OperandAccess::Move) = access {
+                    moves.add(
+                        &read.place,
+                        Use::Move(statement, next),
+                        &body.locals,
+                        field_types,
+                        &mut alias_roots,
+                    );
+                }
+            });
+        });
+        moves
+    }
+
+    /// Keep a move that reaches a checked alias separate from direct local or global storage.
+    fn add(
+        &mut self,
+        place: &'a bir::Place,
+        usage: Use<'a>,
+        locals: &'a [bir::LocalDecl],
+        field_types: &FieldTypes,
+        alias_roots: &mut HashMap<bir::LocalId, bool>,
+    ) {
+        let key = match &place.root {
+            bir::PlaceRoot::Global(global) => LendingSlot::Source(&global.identity),
+            bir::PlaceRoot::Local(local) => {
+                let is_alias = alias_roots.entry(*local).or_insert_with(|| {
+                    locals
+                        .get(local.index())
+                        .is_some_and(|local| field_types.places.alias_has_live_write(local).is_some())
+                });
+                if *is_alias {
+                    self.aliases.entry(*local).or_default().push(usage);
+                    return;
+                }
+                physical_slot(*local, locals)
+            }
+        };
+        self.by_root.entry(key).or_default().push(usage);
+    }
+
+    /// Prove only the recorded statements for this parameter and its direct temporary moves. The checker resolves
+    /// aliases before testing projected overlap. Aliases name lexical bindings, while the owners here are parameters
+    /// and compiler-created temporary storage.
+    fn proofs(&self, context: &ReadContext<'_>, checks: Checks<'_>, mut record: impl FnMut(Proof) -> bool) {
+        let owners = std::iter::once(context.local).chain(
+            self.moved_temporaries
+                .get(&context.local)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&temporary| temporary != context.local),
+        );
+        for owner in owners {
+            let read = ReadContext {
+                local: owner,
+                derived: owner != context.local,
+                ..*context
+            };
+            let direct = self
+                .by_root
+                .get(&physical_slot(owner, context.locals))
+                .into_iter()
+                .flatten()
+                .copied();
+            let aliases = self
+                .aliases
+                .iter()
+                .filter(|(alias, _)| read.reaches(&bir::Place::from_local(**alias)))
+                .flat_map(|(_, sites)| sites.iter().copied());
+            let mut seen = HashSet::new();
+            for usage in direct.chain(aliases) {
+                let proof = match usage {
+                    Use::Payload => false.into(),
+                    Use::Move(statement, next) => {
+                        if !seen.insert(std::ptr::from_ref(statement)) {
+                            continue;
+                        }
+                        closure_reads::statement_proof(statement, next, &read, checks)
+                    }
+                };
+                if !record(proof) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// A direct root uses the same canonical declaration as the checker's overlap rule.
+fn physical_slot(local: bir::LocalId, locals: &[bir::LocalDecl]) -> LendingSlot<'_> {
+    locals
+        .get(local.index())
+        .and_then(|local| local.identity.as_deref())
+        .map_or(LendingSlot::Compiler(local), LendingSlot::Source)
+}
+
+/// Reverse dependencies from a changing signature slot to the exact move proof it can invalidate.
+#[derive(Default)]
+struct Settlement {
+    dependents: HashMap<Candidate, Vec<(Candidate, usize)>>,
+    proofs: Vec<Proof>,
+    refused: VecDeque<Candidate>,
+    pending: HashSet<Candidate>,
+}
+
+impl Settlement {
+    /// Retain the checked move's logical alternatives, or enqueue its owner if they already fail.
+    fn record(&mut self, candidate: Candidate, proof: Proof, candidates: &HashSet<Candidate>) -> bool {
+        if !proof.holds(candidates) {
+            self.refuse(candidate);
+            return false;
+        }
+        if matches!(proof, Proof::Fixed(_)) {
+            return true;
+        }
+        let mut dependencies = HashSet::new();
+        proof.visit_candidates(&mut |dependency| {
+            dependencies.insert(dependency);
+        });
+        let index = self.proofs.len();
+        self.proofs.push(proof);
+        for dependency in dependencies {
+            self.dependents.entry(dependency).or_default().push((candidate, index));
+        }
+        true
+    }
+
+    /// Record a refusal once, even when several move proofs of the same candidate fail together.
+    fn refuse(&mut self, candidate: Candidate) {
+        if self.pending.insert(candidate) {
+            self.refused.push_back(candidate);
+        }
+    }
+
+    /// Evaluate only move proofs with a changed condition. Their static read evidence needs no further traversal.
+    fn settle(mut self, candidates: &mut HashSet<Candidate>) {
+        while let Some(refused) = self.refused.pop_front() {
+            candidates.remove(&refused);
+            for (candidate, index) in self.dependents.remove(&refused).into_iter().flatten() {
+                if !self.pending.contains(&candidate) && !self.proofs[index].holds(candidates) {
+                    self.refuse(candidate);
+                }
+            }
+        }
+    }
+}
+
+/// Settle the fresh never-consumed hypothesis. Published inputs retained by the base proof remain shared.
 pub(super) fn refuse_consumed_parameters(
     modules: &[bir::BodyIrModule],
     signatures: &Signatures,
@@ -19,133 +194,100 @@ pub(super) fn refuse_consumed_parameters(
     kept: &HashSet<Candidate>,
     candidates: &mut HashSet<Candidate>,
 ) {
-    let mut dependents: HashMap<Candidate, HashSet<Candidate>> = HashMap::new();
-    let mut refused = VecDeque::new();
-    for &candidate in candidates.iter() {
-        if consumed(modules, candidate, signatures, field_types, kept, candidates) {
-            refused.push_back(candidate);
-        }
-        for dependency in forwarded_inputs(modules, candidate, signatures, field_types, candidates) {
-            dependents.entry(dependency).or_default().insert(candidate);
-        }
+    let mut frames: HashMap<_, Vec<_>> = HashMap::new();
+    for &candidate in candidates.difference(kept) {
+        frames.entry((candidate.0, candidate.1)).or_default().push(candidate);
     }
-    while let Some(refused_candidate) = refused.pop_front() {
-        if !candidates.remove(&refused_candidate) {
-            continue;
-        }
-        let Some(affected) = dependents.get(&refused_candidate) else {
+    let mut settlement = Settlement::default();
+    let checks = Checks::recording(candidates, kept);
+    for ((module, frame), inputs) in frames {
+        let Some(body) = modules.get(module).and_then(|module| module.bodies.get(frame)) else {
             continue;
         };
-        for &candidate in affected {
-            if candidates.contains(&candidate)
-                && !refused.contains(&candidate)
-                && consumed(modules, candidate, signatures, field_types, kept, candidates)
-            {
-                refused.push_back(candidate);
-            }
+        let moves = FrameMoves::collect(body, field_types);
+        for candidate in inputs {
+            let Some(parameter) = body.params.get(candidate.2) else {
+                continue;
+            };
+            let context = ReadContext {
+                locals: &body.locals,
+                signatures,
+                field_types,
+                candidates,
+                local: parameter.local,
+                cursor: false,
+                derived: false,
+            };
+            moves.proofs(&context, checks, |proof| {
+                settlement.record(candidate, proof, candidates)
+            });
         }
     }
+    settlement.settle(candidates);
 }
 
-/// Resolve one candidate and prove whether its body consumes it under the current hypothesis. An input in `kept`, which
-/// the base's read-only rule lends to a published callable, is never refused.
-fn consumed(
-    modules: &[bir::BodyIrModule],
-    candidate: Candidate,
+/// The inputs among `inputs` that the frame consumes on some path under the settled sharing decisions: a move that is
+/// not proven a loan into a lent slot, or a payload an owned pattern takes.
+pub(super) fn consumed_inputs(
+    body: &bir::Body,
     signatures: &Signatures,
     field_types: &FieldTypes,
-    kept: &HashSet<Candidate>,
     candidates: &HashSet<Candidate>,
-) -> bool {
-    let (module_index, body_index, parameter_index) = candidate;
-    if kept.contains(&candidate) {
-        return false;
-    }
-    let Some(body) = modules
-        .get(module_index)
-        .and_then(|module| module.bodies.get(body_index))
-    else {
-        return false;
-    };
-    let Some(parameter) = body.params.get(parameter_index) else {
-        return false;
-    };
-    let context = ReadContext {
-        locals: &body.locals,
-        signatures,
-        field_types,
-        candidates,
-        local: parameter.local,
-        cursor: false,
-        derived: false,
-    };
-    consumed_on_any_path(&body.block.stmts, &context)
-}
-
-/// Whether the frame moves the parameter, or a text temporary the parameter moved into, to an owned use on any path:
-/// a branch, a loop body and a match arm count as much as the frame's own statements.
-fn consumed_on_any_path(statements: &[bir::Statement], context: &ReadContext<'_>) -> bool {
-    let mut owners = vec![context.local];
-    walk(statements, &mut |statement| {
-        if let Some(temporary) = moved_temporary(statement, context.local, context.locals) {
-            owners.push(temporary);
-        }
-    });
-    let mut consumed = false;
-    walk_neighbors(statements, &mut |statement, next| {
-        consumed |= owners.iter().any(|&owner| {
-            let owner_context = ReadContext {
-                local: owner,
-                derived: owner != context.local,
-                ..*context
-            };
-            (moves(statement, &owner_context) && !closure_reads::shared_statement(statement, next, &owner_context))
-                || binds_payload(statement, &owner_context)
+    inputs: &[bir::LocalId],
+) -> HashSet<bir::LocalId> {
+    let moves = FrameMoves::collect(body, field_types);
+    let checks = Checks::current(candidates);
+    let mut consumed = HashSet::new();
+    for &local in inputs {
+        let context = ReadContext {
+            locals: &body.locals,
+            signatures,
+            field_types,
+            candidates,
+            local,
+            cursor: false,
+            derived: false,
+        };
+        moves.proofs(&context, checks, |proof| {
+            let holds = proof.holds(candidates);
+            if !holds {
+                consumed.insert(local);
+            }
+            holds
         });
-    });
+    }
     consumed
 }
 
-/// Check the common access classification for a transfer out of this subject's storage.
-fn moves(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
-    let mut moves = false;
-    statement.kind.visit_storage_accesses(|access| {
-        if let bir::StorageAccess::Operand(bir::Operand::Place(read), bir::OperandAccess::Move) = access {
-            moves |= context.reaches(&read.place);
-        }
-    });
-    moves
-}
-
-/// Whether a match or pattern test binds a payload of the whole local, or of one of its fields, by value: a moved,
-/// cloned or exclusively borrowed binding takes storage out of the subject, which needs the owned subject. Lowering
-/// cannot move a native enum's payload out of shared storage, and on the base such a match kept the subject owned.
-fn binds_payload(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
-    let subject = |value: &bir::Operand| {
-        matches!(value, bir::Operand::Place(read)
-            if context.reaches(&read.place)
-                && read.place.projection.iter().all(|step| matches!(step, bir::PlaceElem::Field { .. })))
-    };
-    match &statement.kind {
+/// A pattern with a moved, cloned or exclusively borrowed payload needs the owned subject. Native lowering cannot
+/// take that payload from shared storage.
+fn bound_payload(statement: &bir::Statement) -> Option<&bir::Place> {
+    let (subject, owns_payload) = match &statement.kind {
         bir::StatementKind::Assign {
             rvalue: bir::Rvalue::Match { scrutinee, arms },
             ..
-        } => subject(scrutinee) && arms.iter().any(|arm| !pattern_is_read_only(&arm.pattern)),
+        } => (scrutinee, arms.iter().any(|arm| !pattern_is_read_only(&arm.pattern))),
         bir::StatementKind::Assert {
             kind: bir::AssertionKind::Pattern { scrutinee, pattern },
             ..
-        } => subject(scrutinee) && !pattern_is_read_only(pattern),
-        _ => false,
-    }
+        } => (scrutinee, !pattern_is_read_only(pattern)),
+        _ => return None,
+    };
+    let bir::Operand::Place(read) = subject else {
+        return None;
+    };
+    (owns_payload
+        && read
+            .place
+            .projection
+            .iter()
+            .all(|step| matches!(step, bir::PlaceElem::Field { .. })))
+    .then_some(&read.place)
 }
 
-/// A compiler temporary that takes the whole parameter by a move. Text is the one carrier whose move into a
-/// temporary the shared proof admits, so the temporary's own later transfer consumes the parameter.
-fn moved_temporary(
-    statement: &bir::Statement,
-    parameter: bir::LocalId,
-    locals: &[bir::LocalDecl],
-) -> Option<bir::LocalId> {
+/// A compiler temporary can directly receive a whole parameter's last-use move. The proof follows that physical
+/// storage too: a transfer out of the temporary can consume the parameter it carries.
+fn moved_temporary(statement: &bir::Statement, locals: &[bir::LocalDecl]) -> Option<(bir::LocalId, bir::LocalId)> {
     let bir::StatementKind::Assign {
         place,
         rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
@@ -153,58 +295,14 @@ fn moved_temporary(
     else {
         return None;
     };
-    if read.fact != bir::OwnershipFact::Move
-        || read.place.local_id() != Some(parameter)
-        || !read.place.projection.is_empty()
-        || !place.projection.is_empty()
-    {
+    if read.fact != bir::OwnershipFact::Move || !read.place.projection.is_empty() || !place.projection.is_empty() {
         return None;
     }
-    place.local_id().filter(|local| {
-        matches!(
-            locals.get(local.index()).map(|local| &local.origin),
-            Some(bir::LocalOrigin::Temporary)
-        )
-    })
-}
-
-/// The candidate inputs this parameter, or a temporary it moved into, is passed to. Losing one of them can turn that
-/// call into a consumption, so each is a dependency of this candidate's proof.
-fn forwarded_inputs(
-    modules: &[bir::BodyIrModule],
-    candidate: Candidate,
-    signatures: &Signatures,
-    field_types: &FieldTypes,
-    candidates: &HashSet<Candidate>,
-) -> HashSet<Candidate> {
-    let (module_index, body_index, parameter_index) = candidate;
-    let Some(body) = modules
-        .get(module_index)
-        .and_then(|module| module.bodies.get(body_index))
-    else {
-        return HashSet::new();
-    };
-    let Some(parameter) = body.params.get(parameter_index) else {
-        return HashSet::new();
-    };
-    let mut owners = vec![parameter.local];
-    walk(&body.block.stmts, &mut |statement| {
-        if let Some(temporary) = moved_temporary(statement, parameter.local, &body.locals) {
-            owners.push(temporary);
-        }
-    });
-    let mut dependencies = HashSet::new();
-    for owner in owners {
-        let context = ReadContext {
-            locals: &body.locals,
-            signatures,
-            field_types,
-            candidates,
-            local: owner,
-            cursor: false,
-            derived: owner != parameter.local,
-        };
-        dependencies.extend(closure_reads::dependencies(&body.block.stmts, &context));
-    }
-    dependencies
+    let source = read.place.local_id()?;
+    let destination = place.local_id()?;
+    matches!(
+        locals.get(destination.index()).map(|local| &local.origin),
+        Some(bir::LocalOrigin::Temporary)
+    )
+    .then_some((source, destination))
 }

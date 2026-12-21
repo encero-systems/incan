@@ -1,0 +1,24 @@
+from animals import Animal, Cage
+
+
+pub class Dog extends Animal:
+    pub name: str
+
+    def sound(self) -> str:
+        return "woof"
+
+    pub property label -> str:
+        return f"dog {self.name}"
+
+    pub def twice(self) -> int:
+        return self.feed() + self.feed()
+
+
+pub class Kennel[T] extends Cage:
+    pub rooms: int
+
+    pub def size(self) -> int:
+        return self.rooms
+
+    pub def read(self) -> T:
+        return self.held

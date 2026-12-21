@@ -86,6 +86,7 @@ impl TypeChecker {
                 });
                 self.record_write_target_identity(pattern.span, name);
                 if matches!(pattern.node, Pattern::MutBinding(_)) {
+                    self.candidate_set_write(|checker| &mut checker.mutable_bindings, name);
                     self.mutable_bindings.insert(name.clone());
                 }
             }

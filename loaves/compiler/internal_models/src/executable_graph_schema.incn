@@ -30,7 +30,7 @@ pub def executable_owner_description() -> Description:
 
 pub def executable_namespace_description() -> Description:
     """Associate visible and embedded executable owners with authenticated first-use scope slots."""
-    return model_description(EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/3", [
+    return model_description(EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/4", [
         ModelField(identity=EXECUTABLE_BODY_FIELD, name="module", storage="record@702749a1724a"),
         ModelField(identity=b"scopes", name="scope_digests", storage="list<option<string>>"),
         ModelField(identity=b"slots_", name="scope_slots", storage="list<u64>"),

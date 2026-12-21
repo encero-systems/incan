@@ -6,9 +6,8 @@ use crate::ast::{
     CallArg, CapabilityDecl, ClassDecl, ConstDecl, Declaration, Decorator, DecoratorArg, DecoratorArgValue, DictEntry,
     EnumDecl, Expr, FieldDecl, FunctionDecl, ImportPath, InteropAdapterKind, InteropDirection, InteropEdgeDecl,
     ListEntry, Literal, MethodDecl, MethodPartialDecl, ModelDecl, NewtypeDecl, Param, ParamKind, PartialArg,
-    PartialDecl, Program, PropertyDecl, Receiver, Span, Spanned, Statement, StaticDecl, SurfaceModifier,
-    TestModuleDecl, TraitBound, TraitDecl, Type, TypeAliasDecl, TypeParam, UnaryOp, ValueEnumLiteral, ValueEnumType,
-    Visibility,
+    PartialDecl, PropertyDecl, Receiver, Span, Spanned, Statement, StaticDecl, SurfaceModifier, TestModuleDecl,
+    TraitBound, TraitDecl, Type, TypeAliasDecl, TypeParam, UnaryOp, ValueEnumLiteral, ValueEnumType, Visibility,
 };
 use crate::ast_walk::any_expr_in_body;
 use crate::diagnostics::errors::{DerivedMember, StoredTypeParamOwner};
@@ -185,7 +184,7 @@ pub(in crate::typechecker) struct TraitMethodEntry {
 type TraitMethodMatch = (String, Option<Vec<String>>, Vec<ResolvedType>, MethodInfo);
 
 enum AsyncFixtureYieldShape {
-    Valid { has_teardown: bool },
+    Valid,
     Missing,
     Invalid(Span),
     MissingValue(Span),
@@ -231,7 +230,7 @@ fn validate_async_fixture_yield_shape(body: &[Spanned<Statement>]) -> AsyncFixtu
         return AsyncFixtureYieldShape::MissingValue(yield_expr.span);
     }
 
-    AsyncFixtureYieldShape::Valid { has_teardown: true }
+    AsyncFixtureYieldShape::Valid
 }
 
 /// Return whether a function body contains any valued `return` statement.

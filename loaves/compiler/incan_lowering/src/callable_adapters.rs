@@ -28,7 +28,9 @@ enum ForwardedCallable {
 }
 
 /// Forward a checked named item only when its native input frame differs from the destination.
-/// A matching frame keeps the original function item, including its identity and every invocation.
+/// A matching frame keeps the original function item, including its identity and every invocation. Besides authored
+/// input contracts and defaults, a frame that takes a collection owned where the callable type lends it is forwarded,
+/// and the forwarder copies that collection once.
 pub(crate) fn adapt_item(
     builder: &mut Builder,
     destination: &incan_mir_plan_native::Place,
@@ -44,26 +46,21 @@ pub(crate) fn adapt_item(
         return Ok(item);
     };
     let defaults = builder.item_defaults.get(&item.0);
-    if defaults.is_none()
-        && !params.iter().any(|parameter| {
-            matches!(
-                parameter.input_access,
-                IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
-            )
-        })
-    {
-        return Ok(item);
-    }
-    let wanted = callable_signature(&place_type(&builder.locals, destination))?;
-    let actual = callable_signature(&item.1)?;
-    if wanted == actual {
-        return Ok(item);
-    }
-    let defaults = defaults.cloned();
     let accesses = params
         .iter()
         .map(|parameter| parameter.input_access)
         .collect::<Vec<_>>();
+    let explicit = defaults.is_some() || accesses.iter().any(|access| explicit_access(*access));
+    let actual = callable_signature(&item.1)?;
+    let inputs = actual.len().saturating_sub(1);
+    if !explicit && !actual[..inputs].iter().any(owned_collection) {
+        return Ok(item);
+    }
+    let wanted = callable_signature(&place_type(&builder.locals, destination))?;
+    if wanted == actual || !explicit && !InputTransfer::copies_any(&wanted, &actual, &accesses) {
+        return Ok(item);
+    }
+    let defaults = defaults.cloned();
     let name = item_adapter_name(&builder.name, &builder.helper_site_suffix());
     let source = source.iter().map(|parameter| parameter.input_access);
     let forwarded = forward_callable(
@@ -84,6 +81,14 @@ pub(crate) fn adapt_item(
         crate::function_items::save_item_defaults(builder, &name, defaults)?;
     }
     Ok((name.clone(), PlanType::FunctionItem(name, wanted), item.2))
+}
+
+/// Whether an input contract is authored or published rather than left to the caller's ordinary inference.
+pub(crate) fn explicit_access(access: IncanInputAccess) -> bool {
+    matches!(
+        access,
+        IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
+    )
 }
 
 /// Name a checked function item's input forwarder by the position selecting its contextual type.
@@ -115,12 +120,7 @@ pub(crate) fn adapt_held(
     else {
         return Ok(false);
     };
-    if !params.iter().any(|parameter| {
-        matches!(
-            parameter.input_access,
-            IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
-        )
-    }) {
+    if !params.iter().any(|parameter| explicit_access(parameter.input_access)) {
         return Ok(false);
     }
     let Operand::Place(read) = value else { return Ok(false) };
@@ -367,7 +367,8 @@ pub(crate) enum InputTransfer {
     ViewList,
     /// Lend the owned caller input to the original callable.
     Borrow,
-    /// Materialize a value from the contextual input's shared reference.
+    /// Materialize a value from the contextual input's shared reference: an explicitly shared input, or an inferred
+    /// collection loan that the function takes owned.
     Materialize,
 }
 
@@ -398,8 +399,32 @@ impl InputTransfer {
         {
             return Ok(Self::Materialize);
         }
+        if source_access.is_inferred() && Self::copies(provided, required, access) {
+            return Ok(Self::Materialize);
+        }
         Err(format!(
             "The function cannot accept the callable type's input access: {access:?} {provided:?}, requires {source_access:?} {required:?}"
         ))
+    }
+
+    /// Whether the function takes owned the collection that the callable type lends at an inferred input. A direct
+    /// call hands such a collection over; a callable value lends it, so its forwarder copies it once.
+    fn copies(provided: &PlanType, required: &PlanType, access: IncanInputAccess) -> bool {
+        access == IncanInputAccess::Inferred
+            && matches!(
+                provided,
+                PlanType::ListRef(..) | PlanType::SetRef(_) | PlanType::DictRef(..)
+            )
+            && reference_contract(provided).is_ok_and(|(referent, _)| referent == *required)
+    }
+
+    /// Whether any input of a function with the `required` signature copies a collection that the callable type with
+    /// the `provided` signature and input `accesses` lends.
+    pub(crate) fn copies_any(provided: &[PlanType], required: &[PlanType], accesses: &[IncanInputAccess]) -> bool {
+        provided
+            .iter()
+            .zip(required)
+            .zip(accesses)
+            .any(|((provided, required), access)| Self::copies(provided, required, *access))
     }
 }

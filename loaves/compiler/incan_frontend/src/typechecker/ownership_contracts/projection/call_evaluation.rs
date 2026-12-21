@@ -1,6 +1,6 @@
 //! Authenticate producer-linked call intervals against canonical inputs and their source expressions.
 
-use incan_semantics_core::{HirSourceSpan, IncanInputAccess, SemanticSourceTargetKind};
+use incan_semantics_core::{HirSourceSpan, IncanInputAccess};
 
 use super::{CheckedInputBody, TypeCheckInfo, flow};
 use crate::ast::{CallArg, Expr, Spanned};

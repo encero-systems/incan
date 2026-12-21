@@ -97,16 +97,18 @@ impl ScopeDirectory {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         scope.as_ref().hash(&mut hasher);
         let candidates = self.by_hash.entry(hasher.finish()).or_default();
-        let slot = candidates
-            .iter()
-            .copied()
-            .find(|&slot| self.maps[slot] == scope)
-            .unwrap_or_else(|| {
-                let slot = self.maps.len();
-                self.maps.push(scope);
-                candidates.push(slot);
-                slot
-            });
+        let slot = if let Some(slot) = candidates.iter().copied().find(|&slot| self.maps[slot] == scope) {
+            // First-use wire order must not discard a later equal owner's already encoded record.
+            if let Some(record) = scope.retained_encoded_scope() {
+                self.maps[slot].retain_encoded_scope(Arc::clone(record));
+            }
+            slot
+        } else {
+            let slot = self.maps.len();
+            self.maps.push(scope);
+            candidates.push(slot);
+            slot
+        };
         self.by_address.insert(address, slot);
         slot
     }

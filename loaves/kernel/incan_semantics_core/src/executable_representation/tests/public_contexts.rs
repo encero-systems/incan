@@ -600,6 +600,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
                 mutable: false,
                 input_access: crate::IncanInputAccess::Inferred,
                 native_owned: false,
+                native_vector: false,
                 kind: crate::IncanCallableParamKind::Normal,
                 local: crate::body_ir::LocalId(0),
                 name: "product".into(),

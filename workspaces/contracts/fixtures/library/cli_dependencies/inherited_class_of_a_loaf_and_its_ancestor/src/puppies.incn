@@ -1,0 +1,8 @@
+from pub::dogs import Dog
+
+
+pub class Puppy extends Dog:
+    pub age: int
+
+    pub def feed(self) -> int:
+        return self.age + 3

@@ -37,6 +37,7 @@ type = "lib"
 [rust.source]
 inputs = [
     "src/body_ir/zen.txt",
+    "tests/fixtures/ownership/matched_payload_callers.incn",
     "tests/fixtures/class_inheritance/class_inheritance_members.incn",
     "tests/fixtures/class_inheritance/inherited_receiver_publication.incn",
     "tests/fixtures/field_metadata/field_info.incn",

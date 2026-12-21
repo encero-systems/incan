@@ -84,9 +84,8 @@ fn constructor_target(
         .get(name)
         .ok_or_else(|| "source Partial without a checked constructor target".to_string())?;
     let declaration = facts
-        .local_nominal_declarations
-        .values()
-        .find(|declaration| &declaration.canonical == canonical)
+        .declarations
+        .nominal(canonical)
         .ok_or_else(|| "source Partial over an unretained or nonlocal constructor".to_string())?;
     if declaration.canonical.kind == SemanticSourceTargetKind::Newtype
         && !plain_newtype_partial(&declaration.canonical, facts.type_info)
@@ -199,6 +198,7 @@ fn partial_parameters(
                 mutable: parameter.is_mut,
                 input_access: incan_semantics_core::IncanInputAccess::Inferred,
                 native_owned,
+                native_vector: false,
             };
             super::input_access::apply(&mut projected, builder.type_info, owner, index);
             projected

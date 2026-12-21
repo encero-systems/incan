@@ -51,6 +51,23 @@ impl ClosureConstructor {
         self.object_type = PlanType::LendingClosure(signature.to_vec());
     }
 
+    /// Keep a Rust-retained owner separate from a call-scoped loan, including a callback with no auto traits.
+    pub(crate) fn retain_native_result(&mut self, send: bool, sync: bool) {
+        if let PlanType::Closure(signature) = &self.object_type {
+            self.object_type = PlanType::NativeClosure(signature.clone(), send, sync);
+        }
+    }
+
+    /// Hold the environment without the auto traits a stored view requires, because a captured value has none. A
+    /// consumed environment promises none to begin with.
+    pub(crate) fn keep_in_thread(&mut self) {
+        self.object_type = match &self.object_type {
+            PlanType::Closure(signature) => PlanType::BorrowingClosure(signature.clone()),
+            PlanType::ExclusiveClosure(signature) => PlanType::LendingClosure(signature.clone()),
+            held => held.clone(),
+        };
+    }
+
     /// Declare the native object and the lifted evaluator selected by the checked environment.
     #[allow(clippy::too_many_arguments)] // The constructor uses its declared shape and the exact environment role.
     pub fn new(

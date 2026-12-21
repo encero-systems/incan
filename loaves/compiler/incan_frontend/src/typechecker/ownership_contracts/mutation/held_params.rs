@@ -161,7 +161,7 @@ impl TypeChecker {
             Expr::Call(callee, _, args) if self.callee_constructs_a_value(callee) => {
                 self.refuse_mut_params_passed_in(args);
             }
-            Expr::MethodCall(base, variant, _, args) if self.names_an_enum_variant(base, variant) => {
+            Expr::MethodCall(base, variant, _, args) if self.names_enum_variant(base, variant) => {
                 self.refuse_mut_params_passed_in(args);
             }
             Expr::Match(scrutinee, arms) => {
@@ -216,18 +216,7 @@ impl TypeChecker {
                         )
                     })
             }
-            Expr::Field(base, variant) => self.names_an_enum_variant(base, variant),
-            _ => false,
-        }
-    }
-
-    /// Return whether `base.variant` names a variant of an enum, which `Wrap.Held(...)` constructs.
-    pub(super) fn names_an_enum_variant(&self, base: &Spanned<Expr>, variant: &str) -> bool {
-        match &base.node {
-            Expr::Ident(name) => self.lookup_symbol(name).is_some_and(|symbol| match &symbol.kind {
-                SymbolKind::Type(TypeInfo::Enum(info)) => info.variants.iter().any(|known| known == variant),
-                _ => false,
-            }),
+            Expr::Field(base, variant) => self.names_enum_variant(base, variant),
             _ => false,
         }
     }

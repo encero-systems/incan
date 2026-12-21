@@ -1,5 +1,7 @@
 //! Validated-newtype coercions, rigid type parameters, and type compatibility.
 
+use std::borrow::Cow;
+
 use super::{
     CanonicalSymbolId, CollectionTypeId, Expr, HashMap, HashSet, MethodInfo, NewtypeInfo, ResolvedType, Span, Spanned,
     StringLikeId, SurfaceTypeKind, TraitId, TypeBoundInfo, TypeChecker, TypeCompatibilityDepthGuard, TypeInfo,
@@ -9,6 +11,19 @@ use super::{
 };
 
 mod constrained_scalar;
+
+const MAX_TYPE_COMPATIBILITY_DEPTH: usize = 512;
+
+/// Result of proving that a checked value can satisfy an expected type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeCompatibility {
+    /// A compatibility rule established an allowed value or storage conversion.
+    Compatible,
+    /// The comparison completed without establishing compatibility.
+    Incompatible,
+    /// The recursion budget prevented the checker from completing the comparison.
+    RecursionBudget,
+}
 
 impl TypeChecker {
     // ========================================================================
@@ -329,33 +344,75 @@ impl TypeChecker {
         self.active_type_param_satisfies_bound_info(type_param, &required, &HashMap::new())
     }
 
-    /// Return whether `actual` can be used where `expected` is required, with a recursion cap for pathological unions.
+    /// Return whether a type comparison establishes compatibility. Callers reporting the reason for a refusal can
+    /// use [`Self::type_compatibility`] to distinguish exhausted recursion from a completed mismatch.
     pub fn types_compatible(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
-        const MAX_TYPE_COMPATIBILITY_DEPTH: usize = 512;
-        if self.native_queries.type_compatibility_depth.get() >= MAX_TYPE_COMPATIBILITY_DEPTH {
-            return false;
+        if self.native_queries.type_compatibility_depth.get() == 0 {
+            self.type_compatibility(actual, expected) == TypeCompatibility::Compatible
+        } else {
+            self.compare_types(actual, expected, false)
         }
-        self.native_queries
-            .type_compatibility_depth
-            .set(self.native_queries.type_compatibility_depth.get() + 1);
-        let _guard = TypeCompatibilityDepthGuard {
-            depth: &self.native_queries.type_compatibility_depth,
-        };
-        self.types_compatible_unchecked(actual, expected)
     }
 
-    /// Check if two types are compatible for assignment or comparison.
-    ///
-    /// Returns `true` if `actual` can be used where `expected` is required. Handles `Unknown` (error recovery), type
-    /// variables (generics), and recursive checks for generics, functions, and tuples.
-    pub(super) fn types_compatible_unchecked(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
-        let expanded_actual = self.expand_type_aliases(actual.clone());
-        let expanded_expected = self.expand_type_aliases(expected.clone());
-        if &expanded_actual != actual || &expanded_expected != expected {
-            return self.types_compatible(&expanded_actual, &expanded_expected);
+    /// Compare the types, retaining whether the checker exhausted the recursive comparison budget. An independently
+    /// proven compatible alternative can still succeed, for example when another union arm establishes the match.
+    pub fn type_compatibility(&self, actual: &ResolvedType, expected: &ResolvedType) -> TypeCompatibility {
+        let deferred = &self.native_queries.type_compatibility_deferred;
+        let outer = deferred.replace(false);
+        let compatible = self.compare_types(actual, expected, false);
+        let stalled = deferred.replace(outer);
+        if self.native_queries.type_compatibility_depth.get() != 0 && stalled && !compatible {
+            deferred.set(true);
         }
+        if compatible {
+            TypeCompatibility::Compatible
+        } else if stalled {
+            TypeCompatibility::RecursionBudget
+        } else {
+            TypeCompatibility::Incompatible
+        }
+    }
 
-        if let Some(matches) = self.public_library_type_identities_compatible(actual, expected) {
+    /// Enter one recursive comparison and propagate the budget outcome to the active query.
+    fn compare_types(&self, actual: &ResolvedType, expected: &ResolvedType, normalized: bool) -> bool {
+        let depth = &self.native_queries.type_compatibility_depth;
+        if depth.get() >= MAX_TYPE_COMPATIBILITY_DEPTH {
+            self.native_queries.type_compatibility_deferred.set(true);
+            return false;
+        }
+        depth.set(depth.get() + 1);
+        let _guard = TypeCompatibilityDepthGuard { depth };
+        if normalized {
+            return self.compare_type_shapes(actual, expected, true);
+        }
+        let expanded_actual = self.normalize_compatibility_type(actual);
+        let expanded_expected = self.normalize_compatibility_type(expected);
+        let normalized = !matches!(&expanded_actual, Cow::Owned(expanded) if self.type_requires_alias_normalization(expanded, false))
+            && !matches!(&expanded_expected, Cow::Owned(expanded) if self.type_requires_alias_normalization(expanded, false));
+        if !normalized && (expanded_actual.as_ref() != actual || expanded_expected.as_ref() != expected) {
+            // An active alias cycle can grow the shape again. It stays on the guarded normalization path.
+            return self.compare_types(&expanded_actual, &expanded_expected, false);
+        }
+        self.compare_type_shapes(&expanded_actual, &expanded_expected, normalized)
+    }
+
+    /// Allocate an expanded snapshot only when an alias or union needs normalization.
+    fn normalize_compatibility_type<'a>(&self, ty: &'a ResolvedType) -> Cow<'a, ResolvedType> {
+        if self.type_requires_alias_normalization(ty, true) {
+            Cow::Owned(self.expand_type_aliases(ty.clone()))
+        } else {
+            Cow::Borrowed(ty)
+        }
+    }
+
+    /// Compare normalized value and storage shapes, borrowing their children for structural rules.
+    /// Freshly synthesized trait or native types still enter at normalization.
+    fn compare_type_shapes(&self, actual: &ResolvedType, expected: &ResolvedType, normalized: bool) -> bool {
+        if let Some(matches) =
+            self.public_library_type_identities_compatible_with(actual, expected, |actual, expected| {
+                self.compare_types(actual, expected, normalized)
+            })
+        {
             return matches;
         }
 
@@ -363,11 +420,15 @@ impl TypeChecker {
             return true;
         }
 
-        if let Some(matches) = self.retained_nominal_types_compatible(actual, expected) {
+        if let Some(matches) = self.retained_nominal_types_compatible(actual, expected, |actual, expected| {
+            self.compare_nested_types(actual, expected, normalized)
+        }) {
             return matches;
         }
 
-        if let Some(matches) = self.module_qualified_nominals_compatible(actual, expected) {
+        if let Some(matches) = self.module_qualified_nominals_compatible_with(actual, expected, |actual, expected| {
+            self.compare_types(actual, expected, normalized)
+        }) {
             return matches;
         }
 
@@ -378,11 +439,16 @@ impl TypeChecker {
         if let Some(matches) = self.rust_type_identities_compatible(actual, expected) {
             return matches;
         }
-        self.types_compatible_inference_and_unions(actual, expected)
+        self.types_compatible_inference_and_unions(actual, expected, normalized)
     }
 
     /// Resolve inference, numeric and union rules before nominal trait or container compatibility.
-    pub(super) fn types_compatible_inference_and_unions(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+    fn types_compatible_inference_and_unions(
+        &self,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+        normalized: bool,
+    ) -> bool {
         match (actual, expected) {
             (ResolvedType::Never, _) => true,
             (ResolvedType::Unknown, _) | (_, ResolvedType::Unknown) => true,
@@ -397,7 +463,7 @@ impl TypeChecker {
             (_, expected) if self.is_generic_placeholder_type(expected) => true,
             (ResolvedType::CallSiteInfer, _) | (_, ResolvedType::CallSiteInfer) => true,
             (ResolvedType::TypeToken(actual_inner), ResolvedType::TypeToken(expected_inner)) => {
-                self.nested_types_compatible(actual_inner, expected_inner)
+                self.compare_nested_types(actual_inner, expected_inner, normalized)
             }
             (ResolvedType::SelfType, ResolvedType::Generic(trait_name, _))
                 if self.current_trait_name.as_deref() == Some(trait_name.as_str()) =>
@@ -412,12 +478,12 @@ impl TypeChecker {
                 actual_members.iter().all(|actual_member| {
                     expected_members
                         .iter()
-                        .any(|expected_member| self.nested_types_compatible(actual_member, expected_member))
+                        .any(|expected_member| self.compare_nested_types(actual_member, expected_member, normalized))
                 })
             }
             (ResolvedType::Generic(name, members), expected) if name == UNION_TYPE_NAME => members
                 .iter()
-                .all(|member| self.nested_types_compatible(member, expected)),
+                .all(|member| self.compare_nested_types(member, expected, normalized)),
             (actual, ResolvedType::Generic(name, members))
                 if name == UNION_TYPE_NAME
                     && actual.is_option()
@@ -428,14 +494,14 @@ impl TypeChecker {
             {
                 true
             }
-            (actual, ResolvedType::Generic(name, members)) if name == UNION_TYPE_NAME => {
-                members.iter().any(|member| self.types_compatible(actual, member))
-            }
+            (actual, ResolvedType::Generic(name, members)) if name == UNION_TYPE_NAME => members
+                .iter()
+                .any(|member| self.compare_types(actual, member, normalized)),
             (actual, expected) if expected.is_option() && !actual.is_option() => {
                 let Some(inner) = expected.option_inner_type() else {
                     return false;
                 };
-                self.types_compatible(actual, inner)
+                self.compare_types(actual, inner, normalized)
             }
             (ResolvedType::Generic(name, actual_args), ResolvedType::Generic(trait_name, expected_args))
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::Generator)
@@ -444,15 +510,15 @@ impl TypeChecker {
                         || trait_name == builtin_traits::as_str(TraitId::Iterator)
                         || trait_name == builtin_traits::as_str(TraitId::IntoIterator)) =>
             {
-                actual_args.len() == 1 && self.nested_types_compatible(&actual_args[0], &expected_args[0])
+                actual_args.len() == 1 && self.compare_nested_types(&actual_args[0], &expected_args[0], normalized)
             }
 
-            _ => self.types_compatible_trait_upcasts(actual, expected),
+            _ => self.types_compatible_trait_upcasts(actual, expected, normalized),
         }
     }
 
     /// Check nullary trait references and instantiated supertrait upcasts before iterable trait adapters.
-    pub(super) fn types_compatible_trait_upcasts(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+    fn types_compatible_trait_upcasts(&self, actual: &ResolvedType, expected: &ResolvedType, normalized: bool) -> bool {
         match (actual, expected) {
             (ResolvedType::Named(type_name), ResolvedType::Named(trait_name))
                 if self.lookup_semantic_trait_info(trait_name).is_some() =>
@@ -502,12 +568,17 @@ impl TypeChecker {
                     .all(|(e, a)| self.nested_types_compatible(a, e))
             }
 
-            _ => self.types_compatible_iterable_traits(actual, expected),
+            _ => self.types_compatible_iterable_traits(actual, expected, normalized),
         }
     }
 
     /// Check builtin iterable carriers and generic concrete implementations without weakening arity checks.
-    pub(super) fn types_compatible_iterable_traits(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+    fn types_compatible_iterable_traits(
+        &self,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+        normalized: bool,
+    ) -> bool {
         match (actual, expected) {
             (ResolvedType::Generic(actual_name, actual_args), ResolvedType::Generic(trait_name, expected_args))
                 if trait_name == builtin_traits::as_str(TraitId::Iterable)
@@ -524,17 +595,17 @@ impl TypeChecker {
                                 | CollectionTypeId::FrozenSet
                         )
                     );
-                actual_is_iterable && self.nested_types_compatible(&actual_args[0], &expected_args[0])
+                actual_is_iterable && self.compare_nested_types(&actual_args[0], &expected_args[0], normalized)
             }
             (ResolvedType::FrozenList(actual), ResolvedType::Generic(trait_name, expected_args))
                 if trait_name == builtin_traits::as_str(TraitId::Iterable) && expected_args.len() == 1 =>
             {
-                self.nested_types_compatible(actual, &expected_args[0])
+                self.compare_nested_types(actual, &expected_args[0], normalized)
             }
             (ResolvedType::FrozenSet(actual), ResolvedType::Generic(trait_name, expected_args))
                 if trait_name == builtin_traits::as_str(TraitId::Iterable) && expected_args.len() == 1 =>
             {
-                self.nested_types_compatible(actual, &expected_args[0])
+                self.compare_nested_types(actual, &expected_args[0], normalized)
             }
 
             // RFC 042: `Concrete[T]` assignable to generic trait annotation `Trait[T]` (and similar).
@@ -566,12 +637,17 @@ impl TypeChecker {
                     .all(|(e, a)| self.nested_types_compatible(a, e))
             }
 
-            _ => self.types_compatible_named_generics(actual, expected),
+            _ => self.types_compatible_named_generics(actual, expected, normalized),
         }
     }
 
     /// Check bare nominal trait references and the existing unchecked generic-name compatibility surface.
-    pub(super) fn types_compatible_named_generics(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+    fn types_compatible_named_generics(
+        &self,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+        normalized: bool,
+    ) -> bool {
         match (actual, expected) {
             (ResolvedType::Named(type_name), ResolvedType::Generic(trait_name, expected_args))
                 if self.lookup_semantic_trait_info(trait_name).is_some() =>
@@ -628,7 +704,7 @@ impl TypeChecker {
             {
                 true
             }
-            _ => self.types_compatible_borrowed_and_frozen(actual, expected),
+            _ => self.types_compatible_borrowed_and_frozen(actual, expected, normalized),
         }
     }
 
@@ -644,18 +720,23 @@ impl TypeChecker {
     }
 
     /// Check reference materialization and frozen carrier compatibility before general structural matching.
-    pub(super) fn types_compatible_borrowed_and_frozen(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+    fn types_compatible_borrowed_and_frozen(
+        &self,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+        normalized: bool,
+    ) -> bool {
         match (actual, expected) {
             // Internal references: `&mut T` may satisfy `&T`, but not the reverse.
             (ResolvedType::Ref(a), ResolvedType::Ref(b))
             | (ResolvedType::RefMut(a), ResolvedType::Ref(b))
-            | (ResolvedType::RefMut(a), ResolvedType::RefMut(b)) => self.nested_types_compatible(a, b),
+            | (ResolvedType::RefMut(a), ResolvedType::RefMut(b)) => self.compare_nested_types(a, b, normalized),
             // A borrowed source model or class becomes an owned value where one is required; Body IR clones it there.
             (ResolvedType::Ref(inner) | ResolvedType::RefMut(inner), expected)
                 if !matches!(expected, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
                     && self.borrowed_source_value_materializes(actual) =>
             {
-                self.types_compatible(inner, expected)
+                self.compare_types(inner, expected, normalized)
             }
             // Frozen const-eval values are compatible with their frozen wrappers. Ordinary runtime strings do not
             // implicitly become frozen values here; const-eval is responsible for freezing literal values first.
@@ -694,47 +775,54 @@ impl TypeChecker {
             {
                 true
             }
-            (ResolvedType::FrozenList(a), ResolvedType::FrozenList(b)) => self.nested_types_compatible(a, b),
+            (ResolvedType::FrozenList(a), ResolvedType::FrozenList(b)) => self.compare_nested_types(a, b, normalized),
             (ResolvedType::FrozenList(a), ResolvedType::Generic(name, args))
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::FrozenList) && args.len() == 1 =>
             {
-                self.nested_types_compatible(a, &args[0])
+                self.compare_nested_types(a, &args[0], normalized)
             }
             (ResolvedType::Generic(name, args), ResolvedType::FrozenList(b))
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::FrozenList) && args.len() == 1 =>
             {
-                self.nested_types_compatible(&args[0], b)
+                self.compare_nested_types(&args[0], b, normalized)
             }
-            (ResolvedType::FrozenSet(a), ResolvedType::FrozenSet(b)) => self.nested_types_compatible(a, b),
+            (ResolvedType::FrozenSet(a), ResolvedType::FrozenSet(b)) => self.compare_nested_types(a, b, normalized),
             (ResolvedType::FrozenSet(a), ResolvedType::Generic(name, args))
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::FrozenSet) && args.len() == 1 =>
             {
-                self.nested_types_compatible(a, &args[0])
+                self.compare_nested_types(a, &args[0], normalized)
             }
             (ResolvedType::Generic(name, args), ResolvedType::FrozenSet(b))
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::FrozenSet) && args.len() == 1 =>
             {
-                self.nested_types_compatible(&args[0], b)
+                self.compare_nested_types(&args[0], b, normalized)
             }
             (ResolvedType::FrozenDict(k1, v1), ResolvedType::FrozenDict(k2, v2)) => {
-                self.nested_types_compatible(k1, k2) && self.nested_types_compatible(v1, v2)
+                self.compare_nested_types(k1, k2, normalized) && self.compare_nested_types(v1, v2, normalized)
             }
             (ResolvedType::FrozenDict(k1, v1), ResolvedType::Generic(name, args))
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::FrozenDict) && args.len() >= 2 =>
             {
-                self.nested_types_compatible(k1, &args[0]) && self.nested_types_compatible(v1, &args[1])
+                self.compare_nested_types(k1, &args[0], normalized)
+                    && self.compare_nested_types(v1, &args[1], normalized)
             }
             (ResolvedType::Generic(name, args), ResolvedType::FrozenDict(k2, v2))
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::FrozenDict) && args.len() >= 2 =>
             {
-                self.nested_types_compatible(&args[0], k2) && self.nested_types_compatible(&args[1], v2)
+                self.compare_nested_types(&args[0], k2, normalized)
+                    && self.compare_nested_types(&args[1], v2, normalized)
             }
-            _ => self.types_compatible_structural_values(actual, expected),
+            _ => self.types_compatible_structural_values(actual, expected, normalized),
         }
     }
 
     /// Compare tuples, generic instances and callable signatures, then apply the existing permissive Rust boundary.
-    pub(super) fn types_compatible_structural_values(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+    fn types_compatible_structural_values(
+        &self,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+        normalized: bool,
+    ) -> bool {
         if let Some(compatible) = self.callable_value_type_compatible(actual, expected) {
             return compatible;
         }
@@ -757,7 +845,7 @@ impl TypeChecker {
                     && elems
                         .iter()
                         .zip(args.iter())
-                        .all(|(t1, t2)| self.nested_types_compatible(t1, t2))
+                        .all(|(t1, t2)| self.compare_nested_types(t1, t2, normalized))
             }
             (ResolvedType::Generic(name, args), ResolvedType::Tuple(elems))
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::Tuple) =>
@@ -766,7 +854,7 @@ impl TypeChecker {
                     && elems
                         .iter()
                         .zip(args.iter())
-                        .all(|(t1, t2)| self.nested_types_compatible(t1, t2))
+                        .all(|(t1, t2)| self.compare_nested_types(t1, t2, normalized))
             }
             (ResolvedType::Generic(n1, a1), ResolvedType::Generic(n2, a2)) => {
                 n1 == n2
@@ -774,7 +862,7 @@ impl TypeChecker {
                     && a1
                         .iter()
                         .zip(a2.iter())
-                        .all(|(t1, t2)| self.nested_types_compatible(t1, t2))
+                        .all(|(t1, t2)| self.compare_nested_types(t1, t2, normalized))
             }
             (ResolvedType::Function(p1, r1), ResolvedType::Function(p2, r2)) => {
                 // The `mut` marker decides how the argument is passed, so it must agree exactly (#1790).
@@ -782,16 +870,16 @@ impl TypeChecker {
                     && p1.iter().zip(p2.iter()).all(|(t1, t2)| {
                         t1.kind == t2.kind
                             && t1.is_mut == t2.is_mut
-                            && self.callable_param_types_compatible(&t1.ty, &t2.ty)
+                            && self.compare_callable_param_types(&t1.ty, &t2.ty, normalized)
                     })
-                    && self.nested_types_compatible(r1, r2)
+                    && self.compare_nested_types(r1, r2, normalized)
             }
             (ResolvedType::Tuple(e1), ResolvedType::Tuple(e2)) => {
                 e1.len() == e2.len()
                     && e1
                         .iter()
                         .zip(e2.iter())
-                        .all(|(t1, t2)| self.nested_types_compatible(t1, t2))
+                        .all(|(t1, t2)| self.compare_nested_types(t1, t2, normalized))
             }
             // Rust names one item several ways (`std::boxed::Box`, `alloc::boxed::Box`, a dependency's re-export of
             // `alloc`). Rust metadata records the ancestral spelling; Incan source imports the `std` one. Compare in
@@ -806,6 +894,13 @@ impl TypeChecker {
                 let concrete = self.rust_inference_type(actual, &[]);
                 concrete != *actual && self.types_compatible(&concrete, expected)
             }
+            (
+                ResolvedType::Named(actual_name) | ResolvedType::Generic(actual_name, _),
+                ResolvedType::RustPath(path),
+            ) if self.known_native_owner_and_source_nominal(path, actual_name) => {
+                let concrete = self.rust_inference_type(expected, &[]);
+                concrete != *expected && self.types_compatible(actual, &concrete)
+            }
             // Without full Rust type knowledge, treat any `RustPath` as compatible with non-Rust surfaces so mixed
             // Incan/Rust-typed expressions stay checkable (RFC 005/041 permissive model).
             (ResolvedType::RustPath(_), _) | (_, ResolvedType::RustPath(_)) => true,
@@ -813,12 +908,10 @@ impl TypeChecker {
         }
     }
 
-    /// Select a known applied Rust owner whose storage must be compared to an ordinary source nominal. Unknown
+    /// Select a known Rust owner whose storage must be compared to an ordinary source nominal. Unknown
     /// native paths retain their existing permissive checking, and rusttypes have already compared their ABI owners.
     fn known_native_owner_and_source_nominal(&self, native: &str, source: &str) -> bool {
-        let Some((base, _)) = Self::rust_generic_base_and_args(native) else {
-            return false;
-        };
+        let base = Self::rust_generic_base_and_args(native).map_or(native, |(base, _)| base);
         let ordinary_nominal = match self.lookup_semantic_type_info(source) {
             Some(TypeInfo::Model(_) | TypeInfo::Class(_) | TypeInfo::Enum(_)) => true,
             Some(TypeInfo::Newtype(info)) => !info.is_rusttype,
@@ -837,9 +930,14 @@ impl TypeChecker {
     /// a collection, tuple, `Option` value or callable holds or produces have no such conversion, so `list[i8]` is not
     /// a `list[int]` and `(int) -> i8` is not an `(int) -> int`.
     pub(super) fn nested_types_compatible(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+        self.compare_nested_types(actual, expected, false)
+    }
+
+    /// Borrow nested normalized operands while retaining the invariant numeric rule for this type position.
+    fn compare_nested_types(&self, actual: &ResolvedType, expected: &ResolvedType, normalized: bool) -> bool {
         let depth = self.native_queries.nested_type_compatibility_depth.get();
         self.native_queries.nested_type_compatibility_depth.set(depth + 1);
-        let compatible = self.types_compatible(actual, expected);
+        let compatible = self.compare_types(actual, expected, normalized);
         self.native_queries.nested_type_compatibility_depth.set(depth);
         compatible
     }
@@ -855,22 +953,32 @@ impl TypeChecker {
         actual_id.is_some() && actual_id == numeric_type_id_for_compat(expected)
     }
 
-    /// Function parameters must preserve borrow shape exactly.
+    /// Function parameters must preserve their written ownership mode and borrow shape exactly.
     ///
     /// Ordinary value compatibility is intentionally permissive at Rust boundaries, but callback signatures are called
     /// by Rust with a fixed argument ABI. A function that takes `T` or `&T` is not a valid substitute for one that Rust
     /// will call as `FnMut(&mut T)`.
     pub(super) fn callable_param_types_compatible(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+        self.compare_callable_param_types(actual, expected, false)
+    }
+
+    /// Check declared parameter modes and compare the selected referents in the same normalization mode.
+    fn compare_callable_param_types(&self, actual: &ResolvedType, expected: &ResolvedType, normalized: bool) -> bool {
         let actual = self.callable_view_parameter_type(actual);
         let expected = self.callable_view_parameter_type(expected);
+        let actual_mode = self.function_input_mode(&actual).map(|(access, _)| access);
+        let expected_mode = self.function_input_mode(&expected).map(|(access, _)| access);
+        if actual_mode != expected_mode {
+            return false;
+        }
         match (actual.as_ref(), expected.as_ref()) {
             (ResolvedType::Ref(actual_inner), ResolvedType::Ref(expected_inner))
             | (ResolvedType::RefMut(actual_inner), ResolvedType::RefMut(expected_inner)) => {
-                self.nested_types_compatible(actual_inner, expected_inner)
+                self.compare_nested_types(actual_inner, expected_inner, normalized)
             }
             (ResolvedType::Ref(_) | ResolvedType::RefMut(_), _)
             | (_, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) => false,
-            (actual, expected) => self.nested_types_compatible(actual, expected),
+            (actual, expected) => self.compare_nested_types(actual, expected, normalized),
         }
     }
 
@@ -906,4 +1014,102 @@ pub(super) fn numeric_lossless_compatible(actual: &ResolvedType, expected: &Reso
         return false;
     };
     numeric_type_losslessly_widens_to(actual_id, expected_id)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A known Rust nominal cannot satisfy a different source nominal, including inside a generic call's Result.
+    /// Reexport aliases of one native declaration and source values of the requested type remain compatible.
+    #[test]
+    fn known_native_and_source_nominals_remain_distinct() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::loaf_index::LoafIndex;
+        use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+        use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo, RustVisibility};
+        use std::{collections::BTreeMap, sync::Arc};
+        let paths = ["std::io::Error", "std::io::error::Error"];
+        let items = paths
+            .into_iter()
+            .map(|path| {
+                (
+                    path.to_owned(),
+                    RustItemMetadata {
+                        canonical_path: path.into(),
+                        definition_path: Some("std::io::error::Error".into()),
+                        visibility: RustVisibility::Public,
+                        kind: RustItemKind::Type(RustTypeInfo::default()),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut loaves = LoafIndex::default();
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(&items)?)?));
+        let loaves = Arc::new(loaves);
+        for (error, accepted) in [("IoError", true), ("NativeError", false)] {
+            let source = format!(
+                "from rust::std::io import Error as NativeError\n\nmodel IoError:\n    detail: str\n\ndef io_result[T](result: Result[T, IoError]) -> Result[T, IoError]:\n    return result\n\ndef result(value: Result[int, {error}]) -> Result[int, IoError]:\n    return io_result(value)\n"
+            );
+            let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+            let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+            let mut checker = TypeChecker::new();
+            checker.set_loaves(Arc::clone(&loaves));
+            let checked = checker.check_test_program(&program);
+            assert_eq!(checked.is_ok(), accepted, "{source}: {checked:?}");
+            let native = ResolvedType::RustPath(paths[0].into());
+            let alias = ResolvedType::RustPath(paths[1].into());
+            assert!(checker.types_compatible(&native, &alias));
+            let source = ResolvedType::Named("IoError".into());
+            assert!(!checker.types_compatible(&native, &source));
+            assert!(!checker.types_compatible(&source, &native));
+        }
+        Ok(())
+    }
+    use super::{MAX_TYPE_COMPATIBILITY_DEPTH, ResolvedType, TypeChecker, TypeCompatibility};
+
+    /// Concrete type storage remains borrowed even when the shape contains nested nominal arguments.
+    #[test]
+    fn compatibility_borrows_normalized_operands() {
+        let mut checker = TypeChecker::new();
+        let standalone = ResolvedType::Tuple(vec![ResolvedType::Ref(Box::new(ResolvedType::Bool))]);
+        assert!(matches!(
+            checker.normalize_compatibility_type(&standalone),
+            std::borrow::Cow::Borrowed(value) if std::ptr::eq(value, &standalone)
+        ));
+        checker.set_type_alias_target(
+            "Flag".to_owned(),
+            super::super::TypeAliasTarget {
+                type_params: Vec::new(),
+                nominal_identities: Default::default(),
+                target: ResolvedType::Bool,
+            },
+        );
+        let with_alias = ResolvedType::Tuple(vec![ResolvedType::Ref(Box::new(ResolvedType::Named("Flag".into())))]);
+        assert!(matches!(
+            checker.normalize_compatibility_type(&with_alias),
+            std::borrow::Cow::Owned(value) if value == standalone
+        ));
+        assert!(checker.types_compatible(&with_alias, &standalone));
+    }
+
+    /// A refused recursion is distinguishable from a concrete mismatch and belongs only to its own query.
+    #[test]
+    fn compatibility_retains_the_recursion_budget_outcome() {
+        let checker = TypeChecker::new();
+        checker
+            .native_queries
+            .type_compatibility_depth
+            .set(MAX_TYPE_COMPATIBILITY_DEPTH);
+        assert_eq!(
+            checker.type_compatibility(&ResolvedType::Bool, &ResolvedType::Bool),
+            TypeCompatibility::RecursionBudget
+        );
+        checker.native_queries.type_compatibility_depth.set(0);
+        assert_eq!(
+            checker.type_compatibility(&ResolvedType::Bool, &ResolvedType::Int),
+            TypeCompatibility::Incompatible
+        );
+        assert_eq!(
+            checker.type_compatibility(&ResolvedType::Bool, &ResolvedType::Bool),
+            TypeCompatibility::Compatible
+        );
+    }
 }

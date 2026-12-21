@@ -460,7 +460,8 @@ impl TypeChecker {
         expected_finalizations: usize,
         expected_reuses: usize,
     ) -> Result<usize, Box<dyn std::error::Error>> {
-        self.settle_body_checks(edited)?;
+        let mut positions = DiagnosticPositions::new(edited, self.symbols.declaration_origin());
+        self.settle_body_checks(&mut positions)?;
         self.record_program_lowering_facts(edited);
         let result = self.finish_program_check(edited);
         let mut legacy = TypeChecker::new();
@@ -790,6 +791,64 @@ fn assert_canonical_node_bindings() -> Result<(), Box<dyn std::error::Error>> {
         before_ids.values().collect::<Vec<_>>(),
         after_ids.values().collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+/// The records of one owner read one inventory of its syntax, whichever of them asks first. The header, whose records
+/// leave out the statements, has its own.
+#[test]
+fn records_of_one_owner_share_its_syntax_inventory() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def first(value: int) -> int:\n    return value\ndef second(value: int) -> int:\n    return value\n";
+    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut checker = TypeChecker::new();
+    assert!(checker.check_test_program(&program).is_ok());
+    let [first, second] = [0, 1].map(|index| program.declarations[index].span);
+    let one = SemanticNodeBindings::new(&checker, &program, first)?;
+    let again = SemanticNodeBindings::new(&checker, &program, first)?;
+    let header = SemanticNodeBindings::declaration(&checker, &program, first)?;
+    let other = SemanticNodeBindings::new(&checker, &program, second)?;
+    assert!(std::ptr::eq(one.physical_nodes(), again.physical_nodes()));
+    assert!(header.physical_nodes().len() < one.physical_nodes().len());
+    assert!(!std::ptr::eq(one.physical_nodes(), other.physical_nodes()));
+    assert_eq!(&SemanticNodeBindings::identity(&checker, &program, first)?, one.owner());
+    assert_expression_identity_publication_shares_its_payload()?;
+    Ok(())
+}
+
+/// A body's immutable component identities reach the module view without a second payload allocation.
+fn assert_expression_identity_publication_shares_its_payload() -> Result<(), Box<dyn std::error::Error>> {
+    let program = parsed("model Item:\n    value: int\ndef keep(item: Item) -> Item:\n    return item\n")?;
+    let mut checker = TypeChecker::new();
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let mut observed = 0;
+    for body in &checker.checked_bodies {
+        for (span, identities) in &body.local.expressions.expression_type_identities {
+            let published = checker
+                .type_info
+                .expressions
+                .expression_type_identities
+                .get(span)
+                .ok_or("the module lost an expression's component identities")?;
+            assert!(
+                identities
+                    .values()
+                    .zip(published.values())
+                    .all(|(local, module)| std::ptr::eq(local, module)),
+                "body publication duplicated immutable identities"
+            );
+            assert!(!identities.is_empty());
+            assert_eq!(
+                postcard::to_stdvec(identities)?,
+                postcard::to_stdvec(&identities.to_map())?,
+                "compact identities changed the physical-input map encoding"
+            );
+            observed += 1;
+        }
+    }
+    assert!(observed > 0, "the nominal fixture must publish component identities");
     Ok(())
 }
 

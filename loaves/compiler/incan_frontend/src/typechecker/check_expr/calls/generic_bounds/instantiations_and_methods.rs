@@ -54,6 +54,10 @@ impl TypeChecker {
                     .unwrap_or_else(|| ResolvedType::TypeVar(parameter.clone()))
             })
             .collect();
+        self.candidate_map_write(
+            |checker| &mut checker.type_info.declarations.body_ir_decorator_applications,
+            &call_span,
+        );
         self.type_info.declarations.body_ir_decorator_applications.insert(
             call_span,
             BodyIrDecoratorApplication {
@@ -268,7 +272,12 @@ impl TypeChecker {
             &method_info.type_param_bound_details,
             &type_bindings,
         );
-        let slots = CallParameterSlots::new(&contextual_params);
+        let dependency_alias = method_info.alias_of.is_some()
+            && method_info.identity.as_ref().is_some_and(|identity| {
+                matches!(&identity.origin, incan_semantics_core::SymbolOrigin::Package { library, .. }
+                    if self.project_library.as_deref() != Some(library.as_str()))
+            });
+        let slots = CallParameterSlots::new(&contextual_params).with_dependency_alias(dependency_alias);
         let arg_types = self.check_call_arg_types_binding_closures_last(args, &slots, &type_bindings);
         let arg_types = self
             .view_argument_types(method_info.identity.as_ref(), &contextual_params, args, &arg_types)
@@ -507,22 +516,12 @@ impl TypeChecker {
         }
 
         if self.errors.len() == errors_before_call {
-            let templates = self.contextual_parameter_templates(
+            self.retain_checked_parameter_literals(
                 &resolved_params,
+                args,
                 method_info.identity.as_ref(),
                 &method_info.params,
             );
-            for ((expression, expected), (_, template)) in Self::arguments_with_parameter_types(&resolved_params, args)
-                .into_iter()
-                .zip(Self::arguments_with_parameter_types(&templates, args))
-            {
-                self.retain_contextual_literal_type(
-                    expression,
-                    expected,
-                    method_info.identity.as_ref(),
-                    Some(template),
-                );
-            }
             self.retain_declared_nominal_result(
                 call_site_span,
                 &method_info.return_type,

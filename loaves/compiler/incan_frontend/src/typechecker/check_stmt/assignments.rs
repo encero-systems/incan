@@ -61,35 +61,7 @@ impl TypeChecker {
         let new_local = Self::binding_introduces_name(assign.binding)
             || (self.lookup_variable_info_in_scope_chain(&assign.name).is_none()
                 && self.lookup_static_info(&assign.name).is_none());
-        let defer_local = new_local
-            && self.current_body_identity().is_some_and(|owner| {
-                matches!(
-                    owner.kind,
-                    incan_semantics_core::SemanticSourceTargetKind::Function
-                        | incan_semantics_core::SemanticSourceTargetKind::Method
-                )
-            });
-        // A local borrow takes the spelling its callable's parameters take: explicit where the signature needs the
-        // proof.
-        let explicit_borrows = self
-            .current_body_identity()
-            .is_some_and(|owner| self.type_info.declarations.ownership_contracts.contains_key(owner));
-        let annotated_ty = assign.ty.as_ref().map(|ty_ann| {
-            self.refuse_rust_borrow_spellings(ty_ann);
-            let annotation = self.canonical_borrow_annotation(ty_ann, explicit_borrows);
-            let resolved = self.resolve_type_checked_for_input(annotation.as_ref().unwrap_or(ty_ann), defer_local);
-            let resolved = self.canonical_borrow_type(resolved, explicit_borrows);
-            self.callable_value_annotation(resolved, &ty_ann.node, assign.binding == BindingKind::Mutable)
-        });
-        let explicit_mode = assign
-            .ty
-            .as_ref()
-            .zip(annotated_ty.as_ref())
-            .and_then(|(annotation, ty)| self.explicit_root_contract(&annotation.node, ty));
-        let annotated_ty = explicit_mode
-            .as_ref()
-            .map(|mode| mode.underlying.clone())
-            .or(annotated_ty);
+        let (annotated_ty, explicit_mode) = self.check_assignment_annotation(assign, new_local);
         // `let` and `mut` are declaration forms: they introduce a binding that may deliberately shadow an active
         // outer one, so they never resolve against the scope chain. Only a bare `x = value` asks "does this name
         // already exist somewhere out there", and the two halves have to move together — walking outward without
@@ -194,6 +166,47 @@ impl TypeChecker {
         if local_borrow_of_value {
             self.record_native_local_borrow(assign, ty, is_mutable);
         }
+    }
+
+    /// Resolve an assignment annotation with the enclosing callable's borrow policy. A new callable-local binding
+    /// keeps unresolved annotation facts available for the body settlement pass.
+    fn check_assignment_annotation(
+        &mut self,
+        assign: &AssignmentStmt,
+        new_local: bool,
+    ) -> (
+        Option<ResolvedType>,
+        Option<crate::ownership_metadata::AccessMode<ResolvedType>>,
+    ) {
+        let defer_local = new_local
+            && self.current_body_identity().is_some_and(|owner| {
+                matches!(
+                    owner.kind,
+                    incan_semantics_core::SemanticSourceTargetKind::Function
+                        | incan_semantics_core::SemanticSourceTargetKind::Method
+                )
+            });
+        // Retain explicit borrow spellings when the callable's own signature requires a proof.
+        let explicit_borrows = self
+            .current_body_identity()
+            .is_some_and(|owner| self.type_info.declarations.ownership_contracts.contains_key(owner));
+        let annotated_ty = assign.ty.as_ref().map(|ty_ann| {
+            self.refuse_rust_borrow_spellings(ty_ann);
+            let annotation = self.canonical_borrow_annotation(ty_ann, explicit_borrows);
+            let resolved = self.resolve_type_checked_for_input(annotation.as_ref().unwrap_or(ty_ann), defer_local);
+            let resolved = self.canonical_borrow_type(resolved, explicit_borrows);
+            self.callable_value_annotation(resolved, &ty_ann.node, assign.binding == BindingKind::Mutable)
+        });
+        let explicit_mode = assign
+            .ty
+            .as_ref()
+            .zip(annotated_ty.as_ref())
+            .and_then(|(annotation, ty)| self.explicit_root_contract(&annotation.node, ty));
+        let annotated_ty = explicit_mode
+            .as_ref()
+            .map(|mode| mode.underlying.clone())
+            .or(annotated_ty);
+        (annotated_ty, explicit_mode)
     }
 
     /// The type a new local binds. An annotated `Borrowed[T]` or `BorrowedMut[T]` borrow of an owned place is both a
@@ -663,7 +676,6 @@ impl TypeChecker {
         }
         self.record_read_only_binding(is_mutable, target_span);
         self.record_write_target_identity(target_span, &assign.name);
-        self.retain_rust_value_binding(&assign.name, &assign.value);
         self.retain_body_ir_assignment_value(assign);
         self.note_function_value_binding(target_span, &assign.value);
         self.bind_c_abi_output_slot_assignment(&assign.name, assign.value.span);

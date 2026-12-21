@@ -75,6 +75,10 @@ impl TypeChecker {
             else {
                 continue;
             };
+            self.candidate_map_write(
+                |checker| &mut checker.type_info.expressions.body_ir_parameter_requirements,
+                &identity,
+            );
             match self
                 .type_info
                 .expressions
@@ -150,6 +154,10 @@ impl TypeChecker {
 
     /// Publish an exact parameter's agreed storage only to its private binding and identity-matching read facts.
     fn retain_body_ir_parameter_reads(&mut self, identity: &CanonicalSymbolId, required: &ResolvedType) {
+        self.candidate_map_write(
+            |checker| &mut checker.type_info.expressions.body_ir_binding_types,
+            identity,
+        );
         self.type_info
             .expressions
             .body_ir_binding_types

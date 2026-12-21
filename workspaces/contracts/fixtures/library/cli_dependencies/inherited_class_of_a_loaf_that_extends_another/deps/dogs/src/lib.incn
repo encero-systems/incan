@@ -1,0 +1,22 @@
+from pub::animals import Animal, Cage
+
+
+pub class Dog extends Animal:
+    pub name: str
+
+    def sound(self) -> str:
+        return "woof"
+
+
+pub class Kennel[T] extends Cage:
+    """Add a generic middle receiver to the imported ancestor."""
+
+    pub rooms: int
+
+    pub def size(self) -> int:
+        """Override the ancestor's count from the middle class."""
+        return self.rooms
+
+    pub def read(self) -> T:
+        """Return the inherited field at its concrete type."""
+        return self.held

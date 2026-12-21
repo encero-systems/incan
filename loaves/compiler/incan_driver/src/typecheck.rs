@@ -19,8 +19,8 @@ use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::module::{ExportedSymbol, exported_symbols};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::{
-    CBindingDescriptor, DependencyInterfacePreparationCache, ModuleDependencyInterface, StoredCallableContracts,
-    TypeCheckInfo, VocabularyPackage,
+    CBindingDescriptor, DependencyInterfacePreparationCache, ModuleDependencyInterface, NominalNamePool,
+    StoredCallableContracts, TypeCheckInfo, VocabularyPackage,
 };
 use incan_frontend::{diagnostics, typechecker};
 use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
@@ -114,6 +114,7 @@ pub(crate) fn typecheck_modules(
         declared: unit.rust_crates.iter().cloned().collect(),
         not_prepared: not_prepared_loaves(unit),
         dependency_preparations: DependencyInterfacePreparationCache::default(),
+        nominal_names: NominalNamePool::default(),
         dependency_exports: modules.iter().map(|_| std::cell::OnceCell::new()).collect(),
         memory_trace: incan_frontend::trace_flags::enabled(incan_frontend::trace_flags::Category::TypecheckMemory),
     };
@@ -305,6 +306,8 @@ struct CheckContext<'a> {
     declared: std::collections::HashSet<String>,
     not_prepared: std::collections::HashSet<String>,
     dependency_preparations: DependencyInterfacePreparationCache,
+    /// The nominal bindings that the scopes of this pass's modules share.
+    nominal_names: NominalNamePool,
     /// The ordinary checker is the only consumer of source exports. Fully restored modules outside every checked
     /// dependency closure contribute no lookup table or copied export declaration.
     dependency_exports: Vec<std::cell::OnceCell<Arc<[ExportedSymbol]>>>,
@@ -383,6 +386,7 @@ impl CheckContext<'_> {
         register_module_path_segments(&mut checker, self.modules);
         checker.set_loaves(Arc::clone(self.loaves));
         checker.set_dependency_interface_preparation_cache(self.dependency_preparations.clone());
+        checker.set_nominal_name_pool(self.nominal_names.clone());
         checker.set_not_prepared_loaves(self.not_prepared.clone());
         if let Some(policy) = self.own_standard_package {
             checker.set_own_standard_package(policy);
