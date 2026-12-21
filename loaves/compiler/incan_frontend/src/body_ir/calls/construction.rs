@@ -381,6 +381,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 );
             }
         };
+        // A rusttype adds no wrapper layout or constructor: Body IR spells it as its native owner (see
+        // `parameter_types::expand_rusttype_aliases`), so building one from its backing value is that value.
+        if self.type_info.rust.type_aliases.contains_key(name)
+            && let [value] = operands.as_slice()
+        {
+            return value.clone();
+        }
         let ty = self.resolve_constructor_ty(span);
         // A constructor field binding proves argument slots, but not that this constructor names one of the plain
         // models admitted to this lowering context. Preserve the selected declaration's identity and layout together;

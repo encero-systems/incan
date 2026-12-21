@@ -19,7 +19,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan};
 use internal_models_native::namespace_layout_records::{
-    DeclarationIndex, NamespaceCallSite, NamespacePlanningProjection, NamespacePreparationRecord, NamespaceReceiverCall,
+    NamespaceCallSite, NamespacePlanningProjection, NamespacePreparationRecord, NamespaceReceiverCall,
 };
 
 /// Preparation records by exact captured source path, independent of the order of the dependency closure.
@@ -93,12 +93,11 @@ pub(super) fn project(
 ) -> Result<NamespacePlanningProjection, String> {
     let mut constructed_rust = BTreeSet::new();
     constructed_rust_items(module, &mut constructed_rust);
-    let nominal_frames = namespace_nominal_frames(module);
+    let nominal_frames = namespace_nominal_frames(module, &module.loaf_callables);
     let declarations = encode_namespace_plan_roster(source, module, scopes, &nominal_frames)
         .map_err(|error| format!("checked namespace declarations for {source}: {error}"))?;
     Ok(NamespacePlanningProjection {
         declarations,
-        declaration_index: declaration_positions(module),
         nominal_frames,
         preparation: NamespacePreparationRecord {
             calls: call_sites(module),
@@ -106,35 +105,6 @@ pub(super) fn project(
             receiver_calls: receiver_calls(module),
         },
     })
-}
-
-/// Capture the original positions of the declaration rows that receiver validation can demand.
-fn declaration_positions(module: &BodyIrModule) -> DeclarationIndex {
-    DeclarationIndex {
-        extensions: module
-            .nominal_declarations
-            .iter()
-            .enumerate()
-            .filter_map(|(position, class)| {
-                class
-                    .class_inheritance
-                    .as_ref()
-                    .map(|_| (class.canonical.clone(), position))
-            })
-            .collect(),
-        bodies: module
-            .bodies
-            .iter()
-            .enumerate()
-            .filter_map(|(position, body)| body.canonical.as_ref().map(|identity| (identity.clone(), position)))
-            .collect(),
-        callables: module
-            .loaf_callables
-            .iter()
-            .enumerate()
-            .map(|(position, callable)| (callable.canonical.clone(), position))
-            .collect(),
-    }
 }
 
 /// Capture the checked argument slots inheritance validates against current callee declarations.

@@ -120,6 +120,7 @@ impl CheckedUnit<'_> {
                 module,
                 source,
                 keep_resident: retained.next_if_eq(&offset).is_some(),
+                entry: program.own + offset == program.entry,
             });
         let products = CheckedSpoolProducts::selected(
             &program.cacheable_bodies,
@@ -366,7 +367,7 @@ impl CheckedUnit<'_> {
             Vec::new()
         };
         let native = CheckedNativeInputs::prepare(frames, tables, source_span(&file, 1, 1))?
-            .ok_or("checked source has no program entry")?
+            .ok_or_else(|| self.receipt.missing_entrypoint(&self.source_path))?
             .into_compilation()?;
         Ok(TrialDeclarations {
             native,

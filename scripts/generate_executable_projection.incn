@@ -18,6 +18,8 @@ const OMITTED_FIELDS: FrozenDict[str, str] = {
     "LoafCallable": "declaration_frame",
     "NominalDeclaration": "linked_layout_witness, owned_callable_fields",
 }
+# The module projection also emits the shell reader that positioned declaration selection uses.
+const MODULE_PROJECTION: str = "BodyIrModule"
 const SCHEMA_FILES: FrozenList[str] = [
     "executable_body_shapes.incn",
     "executable_body_value_shapes.incn",
@@ -135,6 +137,8 @@ def finish_model(name: str, members: list[str]) -> Result[list[str], str]:
     if OMITTED_FIELDS.contains_key(name):
         prefix = "model_with_omissions! { "
         suffix = "} default [" + OMITTED_FIELDS[name] + "] }"
+    if name == MODULE_PROJECTION:
+        prefix = "module_projection! { "
     mut result = [prefix + name + " {"]
     for member in members:
         result.append("    " + member + ",")

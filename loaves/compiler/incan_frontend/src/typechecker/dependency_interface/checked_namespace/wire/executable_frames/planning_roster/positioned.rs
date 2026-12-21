@@ -1,22 +1,25 @@
 //! Request-owned declaration ranges shared by receiver checking and native planning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use incan_semantics_core::body_ir::{Body, BodyIrModule, LoafCallable, NominalDeclaration};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, ClassInheritance, LoafCallable, NominalDeclaration};
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan};
 use internal_models::MappedView;
-use internal_models_native::namespace_layout_records::DeclarationIndex;
 use internal_models_native::namespace_rows::{IndexedCheckedItems, IndexedCheckedList};
 
 use crate::checker_records::{NamespacePlanningError, NamespaceReceiverDemand, NamespaceReceiverRow};
 
+use super::super::super::executable::decorated::{self, DecoratedBindingRow, DecoratedPositions};
 use super::super::super::executable::restore_module_shell;
 use super::super::super::{Project, to_cell};
 
 const BODY_FIELD: &[u8] = b"\x29\xa7\x11\x63\xaa\x38";
 const CLASS_FIELD: &[u8] = b"\x3a\x2f\x9f\xd2\xcf\x05";
 const CALLABLE_FIELD: &[u8] = b"\x50\xaf\x4d\x6d\x0e\x2d";
+const CANONICAL_FIELD: &[u8] = b"\x0d\xee\xb8\xfa\x1d\xbb";
+const INHERITANCE_FIELD: &[u8] = b"\xa9\x79\xb0\x14\x16\x76";
+const DECORATED_FIELD: &[u8] = b"\x68\xa7\x53\xa7\x1d\x25";
 
 /// One selected namespace and the exact declaration positions already opened by this request.
 pub struct PositionedDeclarations {
@@ -24,14 +27,18 @@ pub struct PositionedDeclarations {
     positions: DeclarationPositions,
     classes: Option<IndexedCheckedItems>,
     callable_rows: Option<IndexedCheckedItems>,
+    decorated: Option<(IndexedCheckedItems, DecoratedPositions)>,
     opened: BTreeMap<DeclarationPosition, Arc<NamespaceReceiverRow>>,
 }
 
 /// Exact identity lookups in the three receiver-facing declaration lists.
+///
+/// Each lookup reads only the identity fields of its own list's rows, at the first demand that consults it.
+#[derive(Default)]
 struct DeclarationPositions {
-    extensions: BTreeMap<HirSourceSpan, (CanonicalSymbolId, usize)>,
-    bodies: BTreeMap<CanonicalSymbolId, BodyPositions>,
-    callables: BTreeMap<CanonicalSymbolId, usize>,
+    extensions: Option<BTreeMap<HirSourceSpan, (CanonicalSymbolId, usize)>>,
+    bodies: Option<BTreeMap<CanonicalSymbolId, BodyPositions>>,
+    callables: Option<BTreeMap<CanonicalSymbolId, usize>>,
 }
 
 /// An inherited method keeps its first frame, while a callee requires a unique authored definition.
@@ -49,12 +56,8 @@ enum DeclarationPosition {
 }
 
 impl PositionedDeclarations {
-    /// Admit list offsets and canonical selectors without restoring a declaration.
-    pub(super) fn open(
-        view: &MappedView,
-        source: &str,
-        index: DeclarationIndex,
-    ) -> Result<Self, NamespacePlanningError> {
+    /// Admit list offsets without restoring a declaration.
+    pub(super) fn open(view: &MappedView, source: &str) -> Result<Self, NamespacePlanningError> {
         let reader = super::typed::WIRE
             .as_ref()
             .map_err(|why| NamespacePlanningError::Admission(why.clone()))?;
@@ -63,9 +66,10 @@ impl PositionedDeclarations {
         super::typed::validate_source(&records, source)?;
         Ok(Self {
             records,
-            positions: DeclarationPositions::from_index(index),
+            positions: DeclarationPositions::default(),
             classes: None,
             callable_rows: None,
+            decorated: None,
             opened: BTreeMap::new(),
         })
     }
@@ -82,6 +86,8 @@ impl PositionedDeclarations {
 
     /// Resolve an exact receiver selector to its original position and retain the decoded row.
     pub fn read(&mut self, demand: NamespaceReceiverDemand<'_>) -> Result<Option<Arc<NamespaceReceiverRow>>, String> {
+        self.positions
+            .prepare(demand, &self.records, &mut self.classes, &mut self.callable_rows)?;
         let Some((position, identity)) = self.positions.get(demand) else {
             return Ok(None);
         };
@@ -96,6 +102,7 @@ impl PositionedDeclarations {
         let row = match position {
             DeclarationPosition::Body(position) => {
                 let body = Body::restore(to_cell(self.records.item(position)?)?)?;
+                let body = Self::decorated_frame(&self.records, &mut self.decorated, position, body)?;
                 if body.canonical.as_ref() != Some(identity) || !super::is_projected(&body) {
                     return Err("indexed receiver body differs from its checked declaration".into());
                 }
@@ -122,6 +129,29 @@ impl PositionedDeclarations {
         let row = Arc::new(row);
         self.opened.insert(position, Arc::clone(&row));
         Ok(Some(row))
+    }
+
+    /// Rebuild a decorated binding's wrapper from the original its frame position holds in the roster.
+    fn decorated_frame(
+        records: &IndexedCheckedList,
+        decorated: &mut Option<(IndexedCheckedItems, DecoratedPositions)>,
+        position: usize,
+        body: Body,
+    ) -> Result<Body, String> {
+        if decorated.is_none() {
+            let rows = records.sibling(DECORATED_FIELD)?;
+            let positions = DecoratedPositions::read(rows.len(), |binding, field| rows.item_field(binding, field))?;
+            *decorated = Some((rows, positions));
+        }
+        let Some((rows, positions)) = decorated.as_ref() else {
+            return Err("missing decorated binding rows".into());
+        };
+        match positions.binding_at(position) {
+            Some(binding) => Ok(DecoratedBindingRow::restore(to_cell(rows.item(binding)?)?)?
+                .rebuild(&body)?
+                .wrapper),
+            None => Ok(body),
+        }
     }
 
     /// Index a sibling list against the same immutable checked projection at first demand.
@@ -154,16 +184,21 @@ impl PositionedDeclarations {
             callable_rows,
             ..
         } = self;
-        let mut module = restore_module_shell(|field| Ok(to_cell(records.field(true, field)?)?))?;
+        let (mut module, decorated_rows) = restore_module_shell(|field| Ok(to_cell(records.field(true, field)?)?))?;
+        let decorated_frames: BTreeSet<usize> = decorated_rows.iter().map(|row| row.frame).collect();
         let mut bodies = BTreeMap::new();
         let mut nominals = BTreeMap::new();
         let mut callables = BTreeMap::new();
         for (position, row) in opened {
             let row = Arc::try_unwrap(row).map_err(|_| "receiver declaration is still borrowed")?;
             match (position, row) {
-                (DeclarationPosition::Body(position), NamespaceReceiverRow::Body(body)) => {
+                // A decorated frame was opened as its wrapper; the roster row holds its original.
+                (DeclarationPosition::Body(position), NamespaceReceiverRow::Body(body))
+                    if !decorated_frames.contains(&position) =>
+                {
                     bodies.insert(position, body);
                 }
+                (DeclarationPosition::Body(_), NamespaceReceiverRow::Body(_)) => {}
                 (DeclarationPosition::Class(position), NamespaceReceiverRow::Extension(class)) => {
                     nominals.insert(position, class);
                 }
@@ -181,6 +216,7 @@ impl PositionedDeclarations {
         for class in &module.nominal_declarations {
             Self::validate_class(class)?;
         }
+        decorated::expand(&mut module, decorated_rows)?;
         Ok(module)
     }
 
@@ -219,17 +255,66 @@ impl PositionedDeclarations {
 }
 
 impl DeclarationPositions {
-    /// Preserve the source roster's first declaration and multiplicity for each canonical key.
-    fn from_index(index: DeclarationIndex) -> Self {
+    /// Index the lists this demand consults; a callee reaches declaration-only callables only without a unique body.
+    fn prepare(
+        &mut self,
+        demand: NamespaceReceiverDemand<'_>,
+        records: &IndexedCheckedList,
+        classes: &mut Option<IndexedCheckedItems>,
+        callables: &mut Option<IndexedCheckedItems>,
+    ) -> Result<(), String> {
+        match demand {
+            NamespaceReceiverDemand::Extension { clause, declaration }
+                if self.extensions.is_none() && declaration.start <= clause.start && clause.end <= declaration.end =>
+            {
+                let classes = PositionedDeclarations::sibling(records, classes, CLASS_FIELD)?;
+                self.extensions = Some(Self::extensions(classes)?);
+            }
+            NamespaceReceiverDemand::Method(_) | NamespaceReceiverDemand::Parameter(..) if self.bodies.is_none() => {
+                self.bodies = Some(Self::bodies(records)?);
+            }
+            _ => {}
+        }
+        if let NamespaceReceiverDemand::Parameter(target, _) = demand
+            && self.callables.is_none()
+            && self
+                .bodies
+                .as_ref()
+                .and_then(|bodies| bodies.get(target))
+                .is_none_or(|positions| positions.repeated)
+        {
+            let callables = PositionedDeclarations::sibling(records, callables, CALLABLE_FIELD)?;
+            self.callables = Some(Self::callables(callables)?);
+        }
+        Ok(())
+    }
+
+    /// Key each inheriting class by its declaration span, keeping the first class at a span.
+    fn extensions(
+        classes: &IndexedCheckedItems,
+    ) -> Result<BTreeMap<HirSourceSpan, (CanonicalSymbolId, usize)>, String> {
         let mut extensions = BTreeMap::new();
-        let mut bodies = BTreeMap::<_, BodyPositions>::new();
-        let mut callables = BTreeMap::new();
-        for (identity, position) in index.extensions {
+        for position in 0..classes.len() {
+            let inheritance = classes.item_field(position, INHERITANCE_FIELD)?;
+            if Option::<ClassInheritance>::restore(to_cell(inheritance)?)?.is_none() {
+                continue;
+            }
+            let identity = CanonicalSymbolId::restore(to_cell(classes.item_field(position, CANONICAL_FIELD)?)?)?;
             extensions
                 .entry(identity.declaration_span)
                 .or_insert((identity, position));
         }
-        for (identity, position) in index.bodies {
+        Ok(extensions)
+    }
+
+    /// Keep each canonical body's first frame and whether another frame shares its identity.
+    fn bodies(records: &IndexedCheckedList) -> Result<BTreeMap<CanonicalSymbolId, BodyPositions>, String> {
+        let mut bodies = BTreeMap::<_, BodyPositions>::new();
+        for position in 0..records.len() {
+            let identity = records.item_field(position, CANONICAL_FIELD)?;
+            let Some(identity) = Option::<CanonicalSymbolId>::restore(to_cell(identity)?)? else {
+                continue;
+            };
             bodies
                 .entry(identity)
                 .and_modify(|prior| prior.repeated = true)
@@ -238,14 +323,17 @@ impl DeclarationPositions {
                     repeated: false,
                 });
         }
-        for (identity, position) in index.callables {
-            callables.entry(identity).or_insert(position);
+        Ok(bodies)
+    }
+
+    /// Keep the first declaration-only callable for each canonical identity.
+    fn callables(callables: &IndexedCheckedItems) -> Result<BTreeMap<CanonicalSymbolId, usize>, String> {
+        let mut positions = BTreeMap::new();
+        for position in 0..callables.len() {
+            let identity = CanonicalSymbolId::restore(to_cell(callables.item_field(position, CANONICAL_FIELD)?)?)?;
+            positions.entry(identity).or_insert(position);
         }
-        Self {
-            extensions,
-            bodies,
-            callables,
-        }
+        Ok(positions)
     }
 
     /// Use the canonical body first for a callee, then consult declaration-only callables.
@@ -255,20 +343,24 @@ impl DeclarationPositions {
                 if declaration.start <= clause.start && clause.end <= declaration.end =>
             {
                 self.extensions
+                    .as_ref()?
                     .get(&declaration)
                     .map(|(identity, position)| (DeclarationPosition::Class(*position), identity))
             }
             NamespaceReceiverDemand::Method(target) => self
                 .bodies
+                .as_ref()?
                 .get_key_value(target)
                 .map(|(identity, positions)| (DeclarationPosition::Body(positions.first), identity)),
             NamespaceReceiverDemand::Parameter(target, _) => self
                 .bodies
+                .as_ref()?
                 .get_key_value(target)
                 .filter(|(_, positions)| !positions.repeated)
                 .map(|(identity, positions)| (DeclarationPosition::Body(positions.first), identity))
                 .or_else(|| {
                     self.callables
+                        .as_ref()?
                         .get_key_value(target)
                         .map(|(identity, position)| (DeclarationPosition::Callable(*position), identity))
                 }),

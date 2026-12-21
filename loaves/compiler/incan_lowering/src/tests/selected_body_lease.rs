@@ -90,7 +90,12 @@ fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), Strin
     let mut module = BodyIrModule::declarations_only("app".into());
     module.bodies = vec![declaration("first", 0, 7), declaration("second", 11, 12)];
     let mut recorded = RecordedLayouts::default();
-    recorded.record_plan_frames("app", Vec::new(), namespace_nominal_frames(&module), "test".into())?;
+    recorded.record_plan_frames(
+        "app",
+        Vec::new(),
+        namespace_nominal_frames(&module, &module.loaf_callables),
+        "test".into(),
+    )?;
     let mut bytes = Vec::new();
     let lease = recorded
         .spool_selected_authored(&mut bytes, &module.bodies)?
@@ -174,7 +179,12 @@ fn selected_body_roles_share_a_roster_without_sharing_authority() -> Result<(), 
         return Err("test requires two checked frames".into());
     };
     let mut recorded = RecordedLayouts::default();
-    recorded.record_plan_frames("app", Vec::new(), namespace_nominal_frames(&module), "test".into())?;
+    recorded.record_plan_frames(
+        "app",
+        Vec::new(),
+        namespace_nominal_frames(&module, &module.loaf_callables),
+        "test".into(),
+    )?;
     let duplicate = recorded.record_plan_frames("app", Vec::new(), Vec::new(), "other".into());
     assert!(matches!(duplicate, Err(reason) if reason.contains("multiple namespace Plan witness rosters")));
     assert_eq!(

@@ -31,10 +31,11 @@ pub(in crate::body_ir) fn plain_collection_input(parameter: &bir::CallableParam)
 }
 
 /// Give every consumed plain collection input that the settlement did not lend an owned native signature. Only frames
-/// that choose their own passing take part: generic frames do, since their collection inputs keep this ABI in every
-/// instantiation; async and generator frames, trait slots and defaults, authored standard comparisons, partial targets,
-/// decorated declarations and natively attributed frames do not, and there a transfer of lent storage still copies at
-/// that operation. Each participating frame's transfers are collected once.
+/// whose own body decides their passing take part: generic frames do, since their collection inputs keep this ABI in
+/// every instantiation, and async frames do, whose future then owns what the frame consumes; generator frames, trait
+/// slots and defaults, authored standard comparisons, partial targets, decorated declarations and natively attributed
+/// frames do not, and there a transfer of lent storage still copies at that operation. Each participating frame's
+/// transfers are collected once.
 pub(super) fn retain_owned_inputs(
     modules: &mut [bir::BodyIrModule],
     fixed: &[FixedFrames],

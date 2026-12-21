@@ -460,6 +460,25 @@ impl NativeCallFacts {
         self.receiver.is_some() && (self.trait_arguments.is_some() || !self.arguments.is_empty())
     }
 
+    /// The type parameter whose closed argument selects a receiverless trait slot's implementation, as in
+    /// `K.ordinal_encoding()`. The record names the parameter in place of an owner.
+    pub fn static_trait_receiver(&self) -> Option<&IncanType> {
+        let ([receiver @ IncanType::TypeVar(_)], Some(_)) = (self.arguments.as_slice(), &self.trait_arguments) else {
+            return None;
+        };
+        (self.receiver.is_none()
+            && self.target.kind == SemanticSourceTargetKind::Method
+            && matches!(
+                self.target.origin,
+                SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
+            )
+            && self.operands.is_empty()
+            && self.defaults.is_empty()
+            && self.future_site.is_none()
+            && !self.native_constructor)
+            .then_some(receiver)
+    }
+
     /// Whether this boundary uses an exact generic application or a projected native operand.
     pub fn uses_operand_projection(&self) -> bool {
         self.uses_source_boundary() && !self.arguments.is_empty()

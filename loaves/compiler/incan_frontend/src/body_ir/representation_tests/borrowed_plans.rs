@@ -379,6 +379,40 @@ def text_length(word: {borrow:str}) -> int:
     Ok(())
 }
 
+/// `len()` of a borrowed model measures the model it borrows through that model's length hook, as calling the hook
+/// does, for a shared and an exclusive borrow.
+#[test]
+fn length_of_a_borrowed_model_calls_its_length_hook() -> Result<(), Box<dyn std::error::Error>> {
+    let template = r#"model Bag:
+    pub items: list[int]
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+def measured(bag: {borrow:Bag}) -> int:
+    return len(bag)
+
+def measured_mut(mut bag: {borrow_mut:Bag}) -> int:
+    return len(bag)
+"#;
+    let plans = planned(&spelled(template, EXPLICIT))?;
+    let hook = "__len__";
+    let encoded = format!(
+        "_method_{}_{}_",
+        hook.len(),
+        hook.bytes().map(|byte| byte.to_string()).collect::<Vec<_>>().join("_")
+    );
+    let hook = plans
+        .keys()
+        .find(|name| name.contains(&encoded))
+        .ok_or("missing planned length hook")?;
+    for name in ["measured", "measured_mut"] {
+        let plan = function(&plans, name)?;
+        assert!(plan.contains(hook.as_str()), "{name}: {plan}");
+    }
+    Ok(())
+}
+
 /// An unannotated local bound to a borrowed collection or byte input names that input's reference, so it plans like
 /// the input itself instead of taking a reference to the reference.
 #[test]

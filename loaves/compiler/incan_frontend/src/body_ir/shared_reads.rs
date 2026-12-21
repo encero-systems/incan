@@ -37,10 +37,11 @@ use string_parameter_reads::retain_shared_call_temporaries;
 
 type Candidate = (usize, usize, usize);
 
-/// One canonical callable's already checked closed storage signature.
+/// One canonical callable's already checked storage signature, in the callable's own type parameters.
 struct Signature {
     identity: CanonicalSymbolId,
-    generic: bool,
+    /// The binders a call's type arguments close, in declaration order. A method's owner contributes none.
+    type_parameters: Vec<String>,
     arguments: Vec<IncanType>,
     parameters: Vec<SignatureParameter>,
 }
@@ -214,13 +215,9 @@ impl SignatureParameter {
         }
     }
 
-    /// Return the underlying owner when this slot already receives shared access for fixed-point analysis.
-    fn shared_owner(&self, candidates: &HashSet<Candidate>) -> Option<&IncanType> {
-        match &self.ty {
-            IncanType::Ref(owner) => Some(owner),
-            owner if self.access(candidates).is_shared() => Some(owner),
-            _ => None,
-        }
+    /// Whether this slot receives shared access under the current hypothesis.
+    fn takes_loan(&self, candidates: &HashSet<Candidate>) -> bool {
+        matches!(self.ty, IncanType::Ref(_)) || self.access(candidates).is_shared()
     }
 }
 
@@ -375,8 +372,9 @@ fn retain_shared_parameter(
 /// selects every eligible callable's inputs for the read-only fixed point (`published_reads`); the never-consumed rule
 /// selects them too, published or not, since an explicit ownership contract is the only override. Such a frame receives
 /// shared storage because the binding is immutable; a move, store, return or owned call inside it materializes the
-/// independent value at that operation, unless the body consumes the input on any path (`consumed_reads`). Generic
-/// frames and frames whose passing is fixed elsewhere ([`FixedFrames`]) keep their authored ABI.
+/// independent value at that operation, unless the body consumes the input on any path (`consumed_reads`). Frames
+/// whose passing is fixed elsewhere ([`FixedFrames`]) keep their authored ABI. A generic frame follows the same rules:
+/// its plain `T` input is duckborrowed like any other plain input (RFC 164).
 fn candidate_parameters(
     modules: &[bir::BodyIrModule],
     fixed: &[FixedFrames],
@@ -391,10 +389,7 @@ fn candidate_parameters(
             continue;
         }
         for (body_index, body) in module.bodies.iter().enumerate() {
-            if super::body_is_selected(body, selected)
-                || !body.type_parameters.is_empty()
-                || !fixed.chooses_inputs(body)
-            {
+            if super::body_is_selected(body, selected) || !fixed.chooses_inputs(body) {
                 continue;
             }
             for (parameter_index, parameter) in body.params.iter().enumerate() {
@@ -454,13 +449,18 @@ impl FixedFrames {
         }
     }
 
-    /// Whether a frame chooses its own input passing: a synchronous, non-generator body without native attributes that
-    /// is neither a trait slot, a partial target nor a trait default over the open receiver. Open trait slots and
-    /// their checked implementations keep the trait's authored ABI because an implementation body cannot refine that
-    /// contract independently.
+    /// Whether a frame chooses its own read-only input passing: a synchronous frame whose own body decides how it
+    /// takes its inputs. An async frame's future captures its inputs at their declared storage.
     fn chooses_inputs(&self, body: &bir::Body) -> bool {
-        !body.is_async
-            && !body.is_generator()
+        !body.is_async && self.decides_passing(body)
+    }
+
+    /// Whether a frame's own body decides how it takes its inputs: a non-generator body without native attributes
+    /// that is neither a trait slot, a partial target nor a trait default over the open receiver. Open trait slots
+    /// and their checked implementations keep the trait's authored ABI because an implementation body cannot refine
+    /// that contract independently.
+    fn decides_passing(&self, body: &bir::Body) -> bool {
+        !body.is_generator()
             && body.native_attributes.is_empty()
             && body.canonical.as_ref().is_none_or(|identity| {
                 !self.trait_implementations.contains(identity) && !self.partial_targets.contains(identity)
@@ -468,11 +468,12 @@ impl FixedFrames {
             && !has_open_trait_receiver(body)
     }
 
-    /// Whether a frame may take a consumed collection input owned: it chooses its own passing, and its signature is no
-    /// trait default's or authored standard comparison's, whose operands keep the trait's slot, nor a decorated
-    /// declaration's, which matches the decorated value's stored signature.
+    /// Whether a frame may take a consumed collection input owned: its own body decides its passing, synchronous or
+    /// async, and its signature is no trait default's or authored standard comparison's, whose operands keep the
+    /// trait's slot, nor a decorated declaration's, which matches the decorated value's stored signature. An async
+    /// frame's future then owns the collection it consumes.
     fn owns_inputs(&self, body: &bir::Body) -> bool {
-        self.chooses_inputs(body)
+        self.decides_passing(body)
             && body.trait_default_instantiation.is_none()
             && body
                 .canonical
@@ -543,13 +544,14 @@ pub(super) fn published_body(modules: &[bir::BodyIrModule], module_index: usize,
 }
 
 /// Keep receivers, rest packs, defaults, explicit modes, mutable inputs and Copy values (scalars, and the nominals in
-/// `copy_nominals`) on their established passing rules. Under the base rule every other type except an explicit
-/// reference carrier, callable storage and an open type parameter may borrow. Under the never-consumed rule only a
-/// checked type that lowering gives a shared executable form (`IncanType::has_shared_executable_form`) may, because
-/// lowering materializes its owned uses. A stored shared callable can also lend when the checked call graph proves
-/// that it never transfers out of its caller's storage. A callable used directly as a nonescaping callback already has
-/// a borrowed calling convention and needs no additional loan. Defaults need a retained invocation owner before they
-/// can publish a borrowed parameter contract.
+/// `copy_nominals`) and type parameters the body calls (`called_type_parameter`) on their established passing rules.
+/// Under the base rule every other type except an explicit reference carrier and callable storage may borrow. Under
+/// the never-consumed rule only a checked type that lowering gives a shared executable form
+/// (`IncanType::has_shared_executable_form`) may, because lowering materializes its owned uses, and a type parameter,
+/// which each instantiation lends in its argument's shared form. A stored shared callable can also lend when the
+/// checked call graph proves that it never transfers out of its caller's storage. A callable used directly as a
+/// nonescaping callback already has a borrowed calling convention and needs no additional loan. Defaults need a
+/// retained invocation owner before they can publish a borrowed parameter contract.
 fn parameter_is_candidate(
     body: &bir::Body,
     parameter: &bir::CallableParam,
@@ -561,14 +563,11 @@ fn parameter_is_candidate(
     let shareable = match rule {
         InputRule::Base => !matches!(
             ty.callable_view_signature(),
-            IncanType::Ref(_)
-                | IncanType::RefMut(_)
-                | IncanType::Function { .. }
-                | IncanType::TypeVar(_)
-                | IncanType::SelfType
+            IncanType::Ref(_) | IncanType::RefMut(_) | IncanType::Function { .. } | IncanType::SelfType
         ),
         InputRule::NeverConsumed => {
             ty.has_shared_executable_form()
+                || matches!(ty, IncanType::TypeVar(_))
                 || (matches!(ty, IncanType::Generic { base, .. } if base == incan_semantics_core::OWNED_CALLABLE_STORAGE)
                     && !only_called_parameter(body, parameter))
                 || (comparison_operand && matches!(ty, IncanType::Generic { .. }))
@@ -586,10 +585,21 @@ fn parameter_is_candidate(
         && !ty.abi_v0_facts().ownership.is_trivially_copy()
         && !is_copy_nominal(body, ty, copy_nominals)
         && shareable
+        && !called_type_parameter(body, parameter)
         && !body
             .locals
             .get(parameter.local.index())
             .is_some_and(|local| matches!(local.origin, bir::LocalOrigin::Receiver { .. }))
+}
+
+/// Whether `parameter` is a type parameter its body calls as a Callable. Its arguments are callable storage, which
+/// each instantiation passes by value, and an omitted argument's default is selected through that by-value slot.
+fn called_type_parameter(body: &bir::Body, parameter: &bir::CallableParam) -> bool {
+    matches!(parameter.ty, IncanType::TypeVar(_))
+        && body
+            .callable_representation
+            .as_ref()
+            .is_some_and(|representation| representation.closure_holding_parameters.contains(&parameter.local))
 }
 
 /// Finalize only this body's call-loan operands from selected final signatures, including its lexical closures and
@@ -690,7 +700,7 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
         });
     Signature {
         identity: callable.canonical.clone(),
-        generic: !callable.type_parameters.is_empty(),
+        type_parameters: callable.type_parameters.clone(),
         arguments: callable.native_type_arguments.clone(),
         parameters,
     }
@@ -703,7 +713,7 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
 fn body_signature(body: &bir::Body, owner: Option<(usize, usize)>) -> Option<Signature> {
     Some(Signature {
         identity: body.canonical.clone()?,
-        generic: !body.type_parameters.is_empty(),
+        type_parameters: body.type_parameters.clone(),
         arguments: Vec::new(),
         parameters: body
             .params
@@ -855,6 +865,16 @@ fn operand_type(value: &bir::Operand, locals: &[bir::LocalDecl], field_types: &F
     place_type(&read.place, locals, field_types)
 }
 
+/// Return the checked value type of one of a call's place arguments.
+fn argument_type(
+    arguments: &[bir::ArgumentElement],
+    index: usize,
+    locals: &[bir::LocalDecl],
+    field_types: &FieldTypes,
+) -> Option<IncanType> {
+    operand_type(arguments.get(index)?.as_one()?, locals, field_types)
+}
+
 /// Hashed collection operations keep their key and inserted-value carriers owned. Their native runtime methods do
 /// not accept an inferred `StringRef`, even though the collection receiver itself is shared.
 fn collection_argument_requires_owned(callee: &bir::Callee, index: usize) -> bool {
@@ -931,14 +951,24 @@ fn read_only_callee(callee: &bir::Callee) -> bool {
 }
 
 /// Resolve a checked call slot once its full declaration signature agrees under the current hypothesis.
+fn call_input<'a>(
+    callee: &'a bir::Callee,
+    index: usize,
+    signatures: &'a Signatures,
+    candidates: &HashSet<Candidate>,
+) -> Option<call_proofs::CallInput<'a>> {
+    let (input, agreement) = call_proofs::Checks::current(candidates).slot(signatures, callee, index)?;
+    agreement.holds(candidates).then_some(input)
+}
+
+/// Read the declared slot of a call input where the type it closes to at the call does not matter.
 fn call_parameter<'a>(
-    callee: &bir::Callee,
+    callee: &'a bir::Callee,
     index: usize,
     signatures: &'a Signatures,
     candidates: &HashSet<Candidate>,
 ) -> Option<&'a SignatureParameter> {
-    let (parameter, agreement) = call_proofs::Checks::current(candidates).slot(signatures, callee, index)?;
-    agreement.holds(candidates).then_some(parameter)
+    call_input(callee, index, signatures, candidates).map(|input| input.parameter)
 }
 
 /// Read the same checked declaration and slot for settlement and for linking source overlap positions.
@@ -966,9 +996,9 @@ pub(super) fn call_argument_slot(
 }
 
 /// Record the callee's shared passing decision at each source call. A read of the selected owner, or of a checked
-/// reference to it, becomes a loan. Lowering lends by its plan types, so three reads keep their facts: a conversion
+/// reference to it, becomes a loan. Lowering lends by its plan types, so two reads keep their facts: a conversion
 /// and a temporary, which may hold a range declared as the list it converts to, because each holds a value this call
-/// consumes or lends once; and a read whose type is only exact after instantiation.
+/// consumes or lends once.
 ///
 /// A read moved to another input of the same call would leave that loan reading moved storage, so the move becomes the
 /// clone the lent read no longer needs.
@@ -984,14 +1014,18 @@ fn retain_call_loans(
     };
     let mut lent = Vec::new();
     let mut ended = Vec::new();
-    for (index, argument) in args.iter_mut().enumerate() {
-        let bir::ArgumentElement::One(bir::Operand::Place(read)) = argument else {
+    for index in 0..args.len() {
+        if !matches!(args[index].as_one(), Some(bir::Operand::Place(_))) {
+            continue;
+        }
+        let Some(input) = call_input(callee, index, signatures, candidates) else {
             continue;
         };
-        let Some(parameter) = call_parameter(callee, index, signatures, candidates) else {
+        let Some(owner) = input.shared_owner(candidates, || argument_type(args, 0, locals, field_types)) else {
             continue;
         };
-        let Some(owner) = parameter.shared_owner(candidates) else {
+        let owner = owner.as_ref();
+        let bir::ArgumentElement::One(bir::Operand::Place(read)) = &mut args[index] else {
             continue;
         };
         lent.push((index, read.place.clone()));
@@ -1008,7 +1042,7 @@ fn retain_call_loans(
                 actual == *owner || matches!(actual, IncanType::Ref(referent) if referent.as_ref() == owner)
             })
         {
-            if !parameter.result_holds_loan && ended_loans::replaces_last_transfer(read, locals, owner) {
+            if !input.parameter.result_holds_loan && ended_loans::replaces_last_transfer(read, locals, owner) {
                 ended.extend(read.place.local_id());
             }
             read.fact = bir::OwnershipFact::Borrow;

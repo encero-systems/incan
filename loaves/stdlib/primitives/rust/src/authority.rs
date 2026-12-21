@@ -8,6 +8,7 @@ use incan_authority::authority::{
     AuthorityRequest, AuthorityRestrictions, INVOCATION_AUTHORITY_CHANNEL, InvocationAuthority, OperationAuthority,
     ScopedGrant, StaticAuthority, resolve_restriction,
 };
+use incan_lang::errors::ErrorKind;
 
 use crate::directory::program_current_dir;
 
@@ -69,25 +70,38 @@ pub fn restriction_specification(declaration: &str, values: &[&str]) -> String {
 }
 
 /// Resolve a restriction at a dispatch boundary. The boundary observes the working directory and hands it to the
-/// authority model, so value and lexical limits resolve relative physical scopes from the same observation.
+/// authority model, so value and lexical limits resolve relative physical scopes from the same observation. A working
+/// directory the program cannot observe raises `ValueError`, as a scope that does not resolve does.
 fn boundary_restriction(declaration: &str, values: &[&str]) -> ScopedGrant {
     match program_current_dir() {
         Ok(directory) => checked_restriction(declaration, values, &directory),
-        Err(error) => panic!("invalid capability restriction: {error}"),
+        Err(error) => invalid_restriction(&error),
     }
 }
 
 /// Use the same typed declaration and physical-scope resolution for value and lexical limits, resolving relative
-/// physical scopes from the given `directory` only.
+/// physical scopes from the given `directory` only. The declaration is the checker's encoding, so failing to decode it
+/// is a compiler fault; a scope value that does not resolve, such as a path that does not exist, raises `ValueError`.
 fn checked_restriction(declaration: &str, values: &[&str], directory: &Path) -> ScopedGrant {
-    let result = (|| -> Result<ScopedGrant, Box<dyn std::error::Error>> {
-        let declaration = serde_json::from_str(declaration)?;
-        Ok(resolve_restriction(declaration, values, directory)?)
-    })();
-    match result {
-        Ok(value) => value,
-        Err(error) => panic!("invalid capability restriction: {error}"),
+    let declaration = match serde_json::from_str(declaration) {
+        Ok(declaration) => declaration,
+        Err(error) => panic!("invalid checked capability restriction: {error}"),
+    };
+    match resolve_restriction(declaration, values, directory) {
+        Ok(grant) => grant,
+        Err(error) => invalid_restriction(&error),
     }
+}
+
+/// Raise the language's `ValueError` for a restriction the program cannot resolve, so a caller boundary reports a
+/// runtime failure of the program rather than a foreign panic.
+#[cold]
+#[track_caller]
+fn invalid_restriction(error: &dyn std::fmt::Display) -> ! {
+    crate::errors::raise_kind_fmt(
+        ErrorKind::ValueError,
+        format_args!("invalid capability restriction: {error}"),
+    )
 }
 
 /// A checked capability with the scoped grant a dispatcher may apply as a ceiling for one call.

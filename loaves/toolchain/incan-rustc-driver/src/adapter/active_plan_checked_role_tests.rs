@@ -99,7 +99,7 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
     let distinct = BTreeMap::from([("SecondInitializerCounter".to_owned(), counter.clone())]);
     second.named_type_identities = IdentityScope::with_native(&second.named_type_identities, Arc::new(distinct));
     let (body_view, scopes) = graph_fixture_body_view(file, &mut module)?;
-    let facts = namespace_nominal_frames(&module);
+    let facts = namespace_nominal_frames(&module, &module.loaf_callables);
     let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
@@ -195,7 +195,7 @@ fn checked_graph_and_spool_restore_independent_decorator_roles() -> Result<(), B
     let file = "lease.incn";
     let mut module = check_fixture(source)?;
     let (body_view, scopes) = graph_fixture_body_view(file, &mut module)?;
-    let facts = namespace_nominal_frames(&module);
+    let facts = namespace_nominal_frames(&module, &module.loaf_callables);
     let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;

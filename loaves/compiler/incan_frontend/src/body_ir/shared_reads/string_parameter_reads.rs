@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use super::{
-    Candidate, FieldTypes, HashMap, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, argument_uses,
-    bir, call_argument_slot, call_parameter, temporary_is_read_only, walk, walk_mut,
+    Candidate, FieldTypes, HashMap, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, argument_type,
+    argument_uses, bir, call_argument_slot, call_input, temporary_is_read_only, walk, walk_mut,
 };
 use crate::typechecker::TypeCheckInfo;
 
@@ -24,7 +24,8 @@ pub(super) fn retain_shared_call_temporaries(
         .map(|parameter| parameter.local)
         .collect::<Vec<_>>();
     let mut retained = Vec::new();
-    for (local, call_count) in shared_call_counts(&body.block.stmts, signatures, candidates) {
+    for (local, call_count) in shared_call_counts(&body.block.stmts, &body.locals, signatures, field_types, candidates)
+    {
         if call_count != 1 {
             continue;
         }
@@ -185,7 +186,9 @@ fn transfers_backing(
 /// temporaries do not turn the caller-retention pass into a locals-by-statements scan.
 fn shared_call_counts(
     statements: &[bir::Statement],
+    locals: &[bir::LocalDecl],
     signatures: &Signatures,
+    field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
 ) -> HashMap<bir::LocalId, usize> {
     let mut counts = HashMap::new();
@@ -200,9 +203,9 @@ fn shared_call_counts(
             let Some(local) = read.place.local_id().filter(|_| read.place.projection.is_empty()) else {
                 continue;
             };
-            if call_parameter(callee, index, signatures, candidates)
-                .and_then(|parameter| parameter.shared_owner(candidates))
-                .is_some_and(lendable_carrier)
+            if call_input(callee, index, signatures, candidates)
+                .and_then(|input| input.shared_owner(candidates, || argument_type(args, 0, locals, field_types)))
+                .is_some_and(|owner| lendable_carrier(&owner))
             {
                 *counts.entry(local).or_insert(0) += 1;
             }

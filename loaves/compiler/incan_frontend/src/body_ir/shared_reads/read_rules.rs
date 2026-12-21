@@ -6,7 +6,7 @@ use super::call_proofs::{Checks, Conjunction, Proof};
 use super::match_reads::{match_bindings_proof, pattern_is_read_only, pattern_selects_shared_carrier};
 use super::place_reads::{independent_access, independent_value};
 use super::{
-    IncanType, ReadContext, argument_uses, bir, borrowed, borrowed_temporary, closure_reads,
+    IncanType, ReadContext, argument_type, argument_uses, bir, borrowed, borrowed_temporary, closure_reads,
     collection_argument_requires_owned, derived_reads, operand_type, place_uses, projection_uses, read_only_callee,
     scalar_projection, through_payload, uses, walk_neighbors, whole_type,
 };
@@ -77,11 +77,7 @@ pub(super) fn statement_proof(statement: &bir::Statement, context: &ReadContext<
             if destination.as_ref().is_some_and(|place| context.reaches(place)) {
                 return false.into();
             }
-            return Proof::all(
-                args.iter()
-                    .enumerate()
-                    .map(|(index, argument)| argument_proof(argument, callee, index, context, checks)),
-            );
+            return Proof::all((0..args.len()).map(|index| argument_proof(args, callee, index, context, checks)));
         }
         S::If { .. } => true,
         S::Loop { .. } | S::UnsafeRegion { .. } | S::Drop { .. } | S::Continue => true,
@@ -118,12 +114,13 @@ pub(super) fn statement_proof(statement: &bir::Statement, context: &ReadContext<
 
 /// Builtin reads and copies are independent of call settlement. A forwarding argument needs the checked slot.
 fn argument_proof(
-    argument: &bir::ArgumentElement,
+    arguments: &[bir::ArgumentElement],
     callee: &bir::Callee,
     index: usize,
     context: &ReadContext<'_>,
     checks: Checks<'_>,
 ) -> Proof {
+    let argument = &arguments[index];
     if !argument_uses(argument, context) {
         return true.into();
     }
@@ -138,13 +135,27 @@ fn argument_proof(
     }
     if scalar_projection(value, context)
         || independent_value(value, context)
-        || (read_only_callee(callee) && !through_payload(value))
+        || ((read_only_callee(callee) || standard_comparison(callee)) && !through_payload(value))
         || builtin_collection_read(callee, value, context)
     {
         return true.into();
     }
-    checks.forwards(context.signatures, callee, index, || {
-        operand_type(value, context.locals, context.field_types)
+    checks.forwards(context.signatures, callee, index, |index| {
+        argument_type(arguments, index, context.locals, context.field_types)
+    })
+}
+
+/// A type parameter's `==`, `!=`, `<`, `<=`, `>` or `>=` calls its bound's standard comparison slot, a declaration with
+/// no body to settle here. Like a builtin comparison, the slot observes both operands and returns a `bool`, so neither
+/// operand's loan reaches its result; each instance calls its argument's own comparison with the same operands.
+fn standard_comparison(callee: &bir::Callee) -> bool {
+    let bir::Callee::Method(target) = callee else {
+        return false;
+    };
+    target.canonical.as_ref().is_some_and(|identity| {
+        ["__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"]
+            .into_iter()
+            .any(|slot| super::super::source_comparison::is_standard_slot(identity, slot))
     })
 }
 

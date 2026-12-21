@@ -148,7 +148,7 @@ impl Flow<'_> {
                     };
                     let call_scoped = plain
                         && call_parameter(callee, index, self.signatures, self.candidates).is_some_and(|parameter| {
-                            parameter.shared_owner(self.candidates).is_some() && !parameter.result_holds_loan
+                            parameter.takes_loan(self.candidates) && !parameter.result_holds_loan
                         });
                     head.reads.extend(read_of(read, call_scoped));
                 }

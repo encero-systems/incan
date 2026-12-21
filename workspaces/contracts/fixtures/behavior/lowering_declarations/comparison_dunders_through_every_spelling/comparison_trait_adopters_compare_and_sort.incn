@@ -1,5 +1,6 @@
-# Former case comparison_trait_adopters_compare_and_sort: types that adopt Eq or Ord and define their dunders compare with every operator, sort, serve as set elements with a derived Hash and meet Eq and Ord bounds, an Ord adopter's own __le__ and a dunder taking the declaring type included
+# Former case comparison_trait_adopters_compare_and_sort: types that adopt Eq or Ord and define their dunders compare with every operator, sort, serve as set elements with a derived Hash and meet Eq and Ord bounds, an Ord adopter's own __le__ and a dunder taking the declaring type included, and a cloneable Ord adopter that inherits its other comparison methods orders a priority queue
 
+from std.collections import PriorityQueue
 from std.derives.comparison import Eq, Ord
 
 
@@ -34,6 +35,17 @@ model Reversed with Ord:
         return true
 
 
+@derive(Clone)
+model Ranked with Ord:
+    rank: int
+
+    def __eq__(self, other: Self) -> bool:
+        return self.rank == other.rank
+
+    def __lt__(self, other: Self) -> bool:
+        return self.rank < other.rank
+
+
 def same[T with Eq](left: T, right: T) -> bool:
     return left == right
 
@@ -59,3 +71,8 @@ pub def main() -> None:
     println(lowest([Score(points=3), Score(points=1), Score(points=2)]).points)
     println(sorted([Reversed(value=1), Reversed(value=3)])[0].value)
     println(Reversed(value=1) <= Reversed(value=0))
+    mut queue = PriorityQueue[Ranked]()
+    queue.push(Ranked(rank=2))
+    queue.push(Ranked(rank=1))
+    println(queue.pop().rank)
+    println(Ranked(rank=3) >= Ranked(rank=2))

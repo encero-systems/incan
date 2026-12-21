@@ -1,5 +1,5 @@
 //! A model the frame owns gives a field up at its last read, whether a binding or a temporary holds it, whether the
-//! model is generic, and whether the field holds a model, a collection or a type parameter's value.
+//! model is generic, and whether the field holds a model, a collection, text or a type parameter's value.
 
 use super::{bir, checked_seed};
 
@@ -36,7 +36,8 @@ fn field_reads(take: &str) -> Result<Vec<(bir::OwnershipFact, bool)>, Box<dyn st
         .collect())
 }
 
-/// A temporary, a generic model's instance and a collection field all hand the field over at the owner's last read.
+/// A temporary, a generic model's instance, a collection field and a text field all hand the field over at the owner's
+/// last read.
 #[test]
 fn an_owned_model_hands_its_field_over_at_its_last_read() -> Result<(), Box<dyn std::error::Error>> {
     for take in [
@@ -45,22 +46,91 @@ fn an_owned_model_hands_its_field_over_at_its_last_read() -> Result<(), Box<dyn 
         "def take[K with Clone, V with Clone](mut entries: list[Entry[K, V]]) -> V:\n    removed = entries.pop()\n    return removed.value\n",
         "def take(mut entries: list[Entry[int, Held]]) -> Held:\n    removed = entries.pop()\n    return removed.value\n",
         "def take() -> list[int]:\n    value = held()\n    return value.items\n",
+        "def take() -> str:\n    value = held()\n    return value.label\n",
     ] {
         assert_eq!(field_reads(take)?, [(bir::OwnershipFact::Move, true)], "{take}");
     }
     Ok(())
 }
 
-/// A field read before its owner is read again is copied, and a text field stays in its model.
+/// An explicit owned local takes a stored field out of a model the frame owns: the field moves, and the model keeps
+/// only its other fields for its scope-exit drop.
 #[test]
-fn a_field_stays_until_the_last_read_and_text_stays() -> Result<(), Box<dyn std::error::Error>> {
+fn an_explicit_owned_local_takes_a_field_out_of_its_owner() -> Result<(), Box<dyn std::error::Error>> {
+    for take in [
+        "def take[K with Clone, V with Clone](mut entries: list[Entry[K, V]]) -> V:\n    removed = entries.pop()\n    let value: Owned[V] = removed.value\n    return value\n",
+        "def take(mut entries: list[Entry[int, str]]) -> str:\n    removed = entries.pop()\n    let value: Owned[str] = removed.value\n    return value\n",
+    ] {
+        let reads = field_reads(take)?;
+        assert_eq!(
+            reads.first(),
+            Some(&(bir::OwnershipFact::Move, true)),
+            "{take}: {reads:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A field read before its owner is read again is copied, text included.
+#[test]
+fn a_field_stays_until_the_last_read() -> Result<(), Box<dyn std::error::Error>> {
     for take in [
         "def keep(first: Held, second: Held) -> Held:\n    return first\ndef take() -> Held:\n    pair = Pair(key=1, value=held())\n    return keep(pair.value, pair.value)\n",
-        "def take() -> str:\n    value = held()\n    return value.label\n",
+        "def keep(first: str, second: str) -> str:\n    return first\ndef take() -> str:\n    value = held()\n    return keep(value.label, value.label)\n",
     ] {
         let reads = field_reads(take)?;
         let first = reads.first().ok_or("no field read")?;
         assert_ne!(first.0, bir::OwnershipFact::Move, "{take}: {reads:?}");
     }
+    Ok(())
+}
+
+/// The scrutinee and the facts of the nominal field bindings of `name`'s first match.
+fn nominal_bindings(module: &bir::BodyIrModule, name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let body = module
+        .bodies
+        .iter()
+        .find(|body| body.name == name)
+        .ok_or("missing match body")?;
+    body.block
+        .stmts
+        .iter()
+        .find_map(|statement| match &statement.kind {
+            bir::StatementKind::Assign {
+                rvalue: bir::Rvalue::Match { scrutinee, arms },
+                ..
+            } => Some(format!(
+                "{scrutinee:?} {:?}",
+                arms.iter().map(|arm| &arm.pattern).collect::<Vec<_>>()
+            )),
+            _ => None,
+        })
+        .ok_or_else(|| format!("{name} has no match").into())
+}
+
+/// A nominal pattern over a model the frame owns takes a field as a field read does: a binding that moves the field
+/// takes it out of the model, and a binding read before the model is read again copies it.
+#[test]
+fn a_matched_owned_model_hands_a_bound_field_over() -> Result<(), Box<dyn std::error::Error>> {
+    let source = format!(
+        "{MODELS}def moved(mut entries: list[Pair]) -> Held:\n    removed = entries.pop()\n    match removed:\n        Pair(key=_, value=value) => return value\ndef copied(mut entries: list[Pair]) -> int:\n    removed = entries.pop()\n    match removed:\n        Pair(key=_, value=value) => return value.rank + removed.value.rank\n"
+    );
+    let (_, _, module) = checked_seed(&source)?;
+    let moved = nominal_bindings(&module, "moved")?;
+    assert!(moved.contains("fact: Move"), "{moved}");
+    let copied = nominal_bindings(&module, "copied")?;
+    assert!(!copied.contains("fact: Move"), "{copied}");
+    let plan = super::borrowed_plans::lowered(&source)?;
+    let blocks = |name: &str| {
+        plan.functions
+            .iter()
+            .find(|function| function.name == name)
+            .map(|function| format!("{:?}", function.blocks))
+            .ok_or_else(|| format!("missing planned function {name}"))
+    };
+    let moved = blocks("moved")?;
+    assert!(!moved.contains("Clone"), "{moved}");
+    let copied = blocks("copied")?;
+    assert!(copied.contains("Clone"), "{copied}");
     Ok(())
 }

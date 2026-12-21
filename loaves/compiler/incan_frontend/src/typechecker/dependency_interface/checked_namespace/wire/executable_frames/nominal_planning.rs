@@ -5,11 +5,11 @@ use incan_semantics_core::{
     CanonicalSymbolId, IncanType, decode_checked_declaration_identity, encode_checked_declaration_identity,
 };
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentSource, CheckedSequenceRead, CheckedTextInput, CloneCallFacts, CloneReceiverStep,
-    ClosureFrameFacts, CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver,
-    FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameProfile, NominalFrameVersion,
-    NominalOperationDirectory, PositionedOperationDirectory, TextLoopFacts, decode_nominal_frame_atoms,
-    encode_nominal_frame_atoms,
+    CallableArgumentSource, CheckedOperandAccess, CheckedSequenceRead, CheckedTextInput, CloneCallFacts,
+    CloneReceiverStep, ClosureFrameFacts, CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead,
+    FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, NativeCallFacts, NativeOperandFacts, NominalFrameFacts,
+    NominalFrameProfile, NominalFrameVersion, NominalOperationDirectory, PositionedOperationDirectory, TextLoopFacts,
+    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -501,8 +501,7 @@ fn has_indexed_fields(demands: &FrameDemandFacts) -> bool {
 
 /// Whether a typed argument, guarded operation or carrier construction needs its narrowed source.
 fn has_payload_steps(demands: &FrameDemandFacts) -> bool {
-    let uses_steps =
-        |input: &internal_models_native::namespace_nominal_records::NativeOperandFacts| !input.payload_steps.is_empty();
+    let uses_steps = |input: &NativeOperandFacts| !input.payload_steps.is_empty();
     if demands
         .native_calls
         .iter()
@@ -574,7 +573,7 @@ fn restore_frame(row: Cell, profile: NominalFrameProfile) -> Result<NominalFrame
         return Err("invalid namespace nominal generic calls".into());
     };
     let demands = restore_demands(demands, profile, &owner)?;
-    validate_demand_slots(&demands, local_count)?;
+    validate_demand_slots(&owner, &demands, local_count)?;
     Ok(NominalFrameFacts {
         owner,
         canonical: restore_identity(&String::restore(canonical)?)?,
@@ -585,113 +584,160 @@ fn restore_frame(row: Cell, profile: NominalFrameProfile) -> Result<NominalFrame
 }
 
 /// Nominal specialization can change types at published slots but preserves the authored slot count.
-fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<(), String> {
-    let invalid = |slot| slot >= locals;
-    let invalid_operand = |operand: &internal_models_native::namespace_nominal_records::NativeOperandFacts| {
-        matches!(operand.value, CheckedTextInput::Local { slot, .. } if invalid(slot))
-            || matches!(operand.access, internal_models_native::namespace_nominal_records::CheckedOperandAccess::Index {
-                key: CheckedTextInput::Local { slot, .. }, ..
-            } if invalid(slot))
-            || operand.indexed_field.iter().any(|step| {
-                matches!(
-                    step, internal_models_native::namespace_nominal_records::CloneReceiverStep::Index(
-                        CheckedTextInput::Local { slot, .. }
-                    ) if invalid(*slot)
-                )
-            })
-    };
-    if demands
-        .storage
-        .text_loops
-        .as_deref()
-        .is_some_and(|loops| loops.iter().any(|facts| facts.roots.iter().copied().any(invalid)))
-    {
+///
+/// A refusal names the frame and the first demand family that fails, so a record that names a slot outside its frame
+/// can be traced to the producer of that family.
+fn validate_demand_slots(owner: &str, demands: &FrameDemandFacts, locals: usize) -> Result<(), String> {
+    if demands.storage.text_loops.as_deref().is_some_and(|loops| {
+        loops
+            .iter()
+            .any(|facts| facts.roots.iter().copied().any(|slot| slot >= locals))
+    }) {
         return Err("invalid namespace text checkpoint root".into());
     }
-    if demands.runtime_calls.iter().any(|call| call.local.is_some_and(invalid))
-        || demands
-            .static_writes
-            .iter()
-            .any(|write| write.operand.as_ref().is_some_and(invalid_operand))
-        || demands.static_collections.iter().any(|read| {
-            read.result.is_some_and(invalid)
-                || read.operands.iter().any(invalid_operand)
-                || read.match_bindings.iter().any(|binding| invalid(binding.local))
-        })
-        || demands
-            .receiver_aliases
-            .iter()
-            .any(|&(local, source)| invalid(local) || invalid(source))
-        || demands.carriers.iter().any(|read| match read {
-            FrameCarrierRead::Iteration(Some(slot))
-            | FrameCarrierRead::MatchBinding(slot)
-            | FrameCarrierRead::StoredWalk(slot) => invalid(*slot),
-            _ => false,
-        })
-        || demands.members.iter().any(|read| match &read.receiver {
-            FrameMemberReceiver::Local(slot) | FrameMemberReceiver::Fields { local: slot, .. } => invalid(*slot),
-            FrameMemberReceiver::Token(_) => false,
-        })
-        || demands.native_calls.iter().any(|call| {
-            call.result.is_some_and(invalid)
-                || call.receiver.is_some_and(invalid)
-                || call.operands.iter().any(invalid_operand)
-        })
-        || invalid_collection_slots(demands, invalid, invalid_operand)
-        || demands.callable_items.iter().any(|item| invalid(item.destination))
-        || demands
-            .formats
-            .iter()
-            .chain(demands.closures.iter().flat_map(|closure| &closure.formats))
-            .any(|format| {
-                invalid(format.local) || format.indexed.iter().any(|step| {
-                matches!(step.index_input(), Some(CheckedTextInput::Local { slot, .. }) if invalid(slot))
-            })
-            })
-        || demands.owned_clones.iter().any(|clone| invalid(clone.local))
-        || demands.clone_calls.iter().any(|call| {
-            invalid(call.local)
-                || call.projection.iter().any(|step| {
-                    matches!(
-                        step,
-                        CloneReceiverStep::Index(CheckedTextInput::Local { slot, .. }) if invalid(*slot)
-                    )
-                })
-        })
-        || demands.closures.iter().any(|closure| {
-            invalid(closure.destination)
-                || closure.captures.iter().copied().any(invalid)
-                || closure.capture_sources.iter().any(|source| invalid(source.source))
-        })
-        || demands.closures.windows(2).any(|pair| {
-            pair[0].lexical_address().cmp(pair[1].lexical_address()) != std::cmp::Ordering::Less
-                || pair[0].root_statement() == pair[1].root_statement()
-                    && (pair[0].branches.is_empty() || pair[1].branches.is_empty())
-        })
-        || closure_sites::invalid_callable_arguments(&demands.callable_arguments, &demands.closures, invalid)
-        || demands
-            .storage
-            .polls
-            .iter()
-            .chain(&demands.storage.taking)
-            .chain(&demands.storage.pairs)
-            .any(|&slot| usize::try_from(slot).map_or(true, |slot| slot == 0 || slot > locals))
-        || demands
-            .storage
-            .taking
-            .iter()
-            .any(|slot| !demands.storage.polls.contains(slot))
-    {
-        return Err("namespace demand names a local outside its authored frame".into());
+    match invalid_demand_family(demands, locals) {
+        Some(family) => Err(format!(
+            "namespace demand names a local outside its authored frame: {family} in `{owner}`"
+        )),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Name the first demand family that refers to a slot outside the frame's `locals`, orders its closures out of
+/// lexical order, or takes storage it never polls.
+fn invalid_demand_family(demands: &FrameDemandFacts, locals: usize) -> Option<&'static str> {
+    let invalid = |slot| slot >= locals;
+    let invalid_operand = |operand: &NativeOperandFacts| invalid_operand_slot(operand, invalid);
+    let families: [(&'static str, &dyn Fn() -> bool); 17] = [
+        ("runtime call", &|| {
+            demands.runtime_calls.iter().any(|call| call.local.is_some_and(invalid))
+        }),
+        ("static write", &|| {
+            demands
+                .static_writes
+                .iter()
+                .any(|write| write.operand.as_ref().is_some_and(invalid_operand))
+        }),
+        ("static collection read", &|| {
+            demands.static_collections.iter().any(|read| {
+                read.result.is_some_and(invalid)
+                    || read.operands.iter().any(invalid_operand)
+                    || read.match_bindings.iter().any(|binding| invalid(binding.local))
+            })
+        }),
+        ("receiver alias", &|| {
+            demands
+                .receiver_aliases
+                .iter()
+                .any(|&(local, source)| invalid(local) || invalid(source))
+        }),
+        ("carrier read", &|| {
+            demands.carriers.iter().any(|read| match read {
+                FrameCarrierRead::Iteration(Some(slot))
+                | FrameCarrierRead::MatchBinding(slot)
+                | FrameCarrierRead::StoredWalk(slot) => invalid(*slot),
+                _ => false,
+            })
+        }),
+        ("member read", &|| {
+            demands.members.iter().any(|read| match &read.receiver {
+                FrameMemberReceiver::Local(slot) | FrameMemberReceiver::Fields { local: slot, .. } => invalid(*slot),
+                FrameMemberReceiver::Token(_) => false,
+            })
+        }),
+        ("native call", &|| {
+            demands.native_calls.iter().any(|call| {
+                call.result.is_some_and(invalid)
+                    || call.receiver.is_some_and(invalid)
+                    || call.operands.iter().any(invalid_operand)
+            })
+        }),
+        ("collection call", &|| {
+            invalid_collection_slots(demands, invalid, invalid_operand)
+        }),
+        ("callable item", &|| {
+            demands.callable_items.iter().any(|item| invalid(item.destination))
+        }),
+        ("format", &|| {
+            demands
+                .formats
+                .iter()
+                .chain(demands.closures.iter().flat_map(|closure| &closure.formats))
+                .any(|format| {
+                    invalid(format.local)
+                        || format.indexed.iter().any(|step| {
+                            matches!(step.index_input(), Some(CheckedTextInput::Local { slot, .. }) if invalid(slot))
+                        })
+                })
+        }),
+        ("owned clone", &|| {
+            demands.owned_clones.iter().any(|clone| invalid(clone.local))
+        }),
+        ("clone call", &|| {
+            demands.clone_calls.iter().any(|call| {
+                invalid(call.local)
+                    || call.projection.iter().any(|step| {
+                        matches!(step, CloneReceiverStep::Index(CheckedTextInput::Local { slot, .. }) if invalid(*slot))
+                    })
+            })
+        }),
+        ("closure", &|| {
+            demands.closures.iter().any(|closure| {
+                invalid(closure.destination)
+                    || closure.captures.iter().copied().any(invalid)
+                    || closure.capture_sources.iter().any(|source| invalid(source.source))
+            })
+        }),
+        ("closure order", &|| {
+            demands.closures.windows(2).any(|pair| {
+                pair[0].lexical_address().cmp(pair[1].lexical_address()) != std::cmp::Ordering::Less
+                    || pair[0].root_statement() == pair[1].root_statement()
+                        && (pair[0].branches.is_empty() || pair[1].branches.is_empty())
+            })
+        }),
+        ("callable argument", &|| {
+            closure_sites::invalid_callable_arguments(&demands.callable_arguments, &demands.closures, invalid)
+        }),
+        ("storage slot", &|| {
+            demands
+                .storage
+                .polls
+                .iter()
+                .chain(&demands.storage.taking)
+                .chain(&demands.storage.pairs)
+                .any(|&slot| usize::try_from(slot).map_or(true, |slot| slot == 0 || slot > locals))
+        }),
+        ("taken storage without a poll", &|| {
+            demands
+                .storage
+                .taking
+                .iter()
+                .any(|slot| !demands.storage.polls.contains(slot))
+        }),
+    ];
+    families
+        .into_iter()
+        .find(|(_, refused)| refused())
+        .map(|(family, _)| family)
+}
+
+/// Whether a native operand reads a local slot, as its value, its index key or an indexed field step, that `invalid`
+/// refuses.
+fn invalid_operand_slot(operand: &NativeOperandFacts, invalid: impl Fn(usize) -> bool + Copy) -> bool {
+    matches!(operand.value, CheckedTextInput::Local { slot, .. } if invalid(slot))
+        || matches!(operand.access, CheckedOperandAccess::Index {
+            key: CheckedTextInput::Local { slot, .. }, ..
+        } if invalid(slot))
+        || operand.indexed_field.iter().any(
+            |step| matches!(step, CloneReceiverStep::Index(CheckedTextInput::Local { slot, .. }) if invalid(*slot)),
+        )
 }
 
 /// Validate local slots carried by collection effects, including checked cursor storage and typed operand paths.
 fn invalid_collection_slots(
     demands: &FrameDemandFacts,
     invalid: impl Fn(usize) -> bool + Copy,
-    invalid_operand: impl Fn(&internal_models_native::namespace_nominal_records::NativeOperandFacts) -> bool + Copy,
+    invalid_operand: impl Fn(&NativeOperandFacts) -> bool + Copy,
 ) -> bool {
     demands.collection_calls.iter().any(|call| {
         invalid(call.local)

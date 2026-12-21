@@ -214,12 +214,8 @@ fn copy_facts() -> BTreeMap<String, RustItemMetadata> {
     )])
 }
 
-/// A borrowed `Copy` value is copied, never cloned: through a by-value receiver, a by-value argument, a return, a
-/// stored element and a field write. This is the `borrowed_rust_enum_payload` contract's `CopyNumber`, whose `Clone`
-/// prints, behind the same `&CopyNumber` parameters.
-#[test]
-fn borrowed_copy_values_are_copied_not_cloned() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "from rust::demo import CopyNumber\n\nmodel Holder:\n    number: CopyNumber\n\ndef keep(value: CopyNumber) -> list[CopyNumber]:\n    return [value]\n\ndef receiver(value: Borrowed[CopyNumber]) -> int:\n    return value.into_value()\n\ndef argument(value: Borrowed[CopyNumber]) -> list[CopyNumber]:\n    return keep(value)\n\ndef give(value: Borrowed[CopyNumber]) -> CopyNumber:\n    return value\n\ndef store(value: Borrowed[CopyNumber]) -> list[CopyNumber]:\n    mut out: list[CopyNumber] = []\n    out.append(value)\n    return out\n\ndef write(value: Borrowed[CopyNumber], mut holder: Holder) -> int:\n    holder.number = value\n    return holder.number.value\n";
+/// Check `source` against the `CopyNumber` facts and build its module's Body IR.
+fn copy_number_module(source: &str) -> Result<super::bir::BodyIrModule, Box<dyn std::error::Error>> {
     let mut loaves = LoafIndex::default();
     loaves.add_rust_facts(&Default::default(), copy_facts());
     let mut checker = TypeChecker::new();
@@ -239,7 +235,65 @@ fn borrowed_copy_values_are_copied_not_cloned() -> Result<(), Box<dyn std::error
         include_inline_tests: false,
         stored_callable_contracts: None,
     };
-    let module = super::build_module_seed(&program, &[], &facts, &context);
+    Ok(super::build_module_seed(&program, &[], &facts, &context))
+}
+
+/// A rusttype adds no wrapper layout or constructor, so building one from its backing value is that value.
+#[test]
+fn a_rusttype_is_built_as_its_backing_value() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "from rust::demo import CopyNumber\n\npub type Number = rusttype CopyNumber:\n    \"\"\"A native number.\"\"\"\n\ndef wrap(value: CopyNumber) -> Number:\n    return Number(value)\n";
+    let module = copy_number_module(source)?;
+    let body = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "wrap")
+        .ok_or("missing body")?;
+    let rendered = format!("{body:?}");
+    assert!(!rendered.contains("unsupported"), "{rendered}");
+    assert!(!rendered.contains("Constructor"), "{rendered}");
+    Ok(())
+}
+
+/// A rest pack stores a rusttype's elements at its backing native type: the type the caller's locals and the callee's
+/// rest parameter have, never the alias spelling, which has no layout of its own.
+#[test]
+fn a_rest_pack_stores_rusttype_elements_at_their_backing_type() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "from rust::demo import CopyNumber\n\npub type Number = rusttype CopyNumber:\n    \"\"\"A native number.\"\"\"\n\ndef count(*numbers: Number) -> int:\n    return len(numbers)\n\ndef both(first: Number, second: Number) -> int:\n    return count(first, second)\n";
+    let module = copy_number_module(source)?;
+    let body = |name: &str| {
+        module
+            .bodies
+            .iter()
+            .find(|body| body.name == name)
+            .ok_or(format!("missing body {name}"))
+    };
+    let (caller, callee) = (body("both")?, body("count")?);
+    let element = &caller.locals[caller.params[0].local.index()].ty;
+    let rest = &callee.locals[callee.params[0].local.index()].ty;
+    let pack = caller
+        .locals
+        .iter()
+        .map(|local| &local.ty)
+        .find(|ty| matches!(ty, incan_semantics_core::IncanType::Generic { base, .. } if base == "List"))
+        .ok_or("missing rest pack")?;
+    assert_eq!(
+        pack,
+        &incan_semantics_core::IncanType::Generic {
+            base: "List".into(),
+            args: vec![element.clone()],
+        }
+    );
+    assert_eq!(pack, rest);
+    Ok(())
+}
+
+/// A borrowed `Copy` value is copied, never cloned: through a by-value receiver, a by-value argument, a return, a
+/// stored element and a field write. This is the `borrowed_rust_enum_payload` contract's `CopyNumber`, whose `Clone`
+/// prints, behind the same `&CopyNumber` parameters.
+#[test]
+fn borrowed_copy_values_are_copied_not_cloned() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "from rust::demo import CopyNumber\n\nmodel Holder:\n    number: CopyNumber\n\ndef keep(value: CopyNumber) -> list[CopyNumber]:\n    return [value]\n\ndef receiver(value: Borrowed[CopyNumber]) -> int:\n    return value.into_value()\n\ndef argument(value: Borrowed[CopyNumber]) -> list[CopyNumber]:\n    return keep(value)\n\ndef give(value: Borrowed[CopyNumber]) -> CopyNumber:\n    return value\n\ndef store(value: Borrowed[CopyNumber]) -> list[CopyNumber]:\n    mut out: list[CopyNumber] = []\n    out.append(value)\n    return out\n\ndef write(value: Borrowed[CopyNumber], mut holder: Holder) -> int:\n    holder.number = value\n    return holder.number.value\n";
+    let module = copy_number_module(source)?;
     for name in ["receiver", "argument", "give", "store", "write"] {
         let body = module
             .bodies

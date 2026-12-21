@@ -29,8 +29,8 @@ pub def descriptions() -> list[Description]:
         describe_class_inheritance(),
         describe_class_method_implementation(),
         describe_constant_declaration(),
-        describe_decorated_binding(),
-        describe_decorated_initialization(),
+        describe_decorated_binding_row(),
+        describe_decorator_application(),
         describe_entrypoint_effect(),
         describe_enum_declaration(),
         describe_enum_variant_declaration(),
@@ -68,7 +68,7 @@ def describe_body_ir_module() -> Description:
     return model_description(BODY_IR_MODULE_SELECTOR, "incan.graph.executable/1/BodyIrModule", [
         ModelField(
             identity=b"\x68\xa7\x53\xa7\x1d\x25", name="decorated_bindings",
-            storage="list<record@4c78d56a5e7a>", canonical=true,
+            storage="list<record@fd3a233fa0c5>", canonical=true,
         ),
         ModelField(
             identity=b"\x51\x5c\x29\xb4\x85\xab", name="entrypoint_effects",
@@ -177,29 +177,41 @@ def describe_constant_declaration() -> Description:
         ModelField(identity=b"\xcd\x42\x40\x4d\x52\xad", name="value", storage="enum@50678bb85abb", canonical=true),
     ])
 
-def describe_decorated_binding() -> Description:
-    """Keep the original callable body with the optional initializer and its storage policy."""
-    return model_description(b"\x4c\x78\xd5\x6a\x5e\x7a\x00", "incan.graph.executable/1/DecoratedBinding", [
+def describe_decorated_binding_row() -> Description:
+    """Keep a decorated binding as its frame and storage positions and its checked decorator application."""
+    return model_description(b"\xfd\x3a\x23\x3f\xa0\xc5\x00", "incan.graph.executable/1/DecoratedBindingRow", [
+        ModelField(identity=b"\x9d\xff\x50\xdf\x08\xc6", name="frame", storage="u64", canonical=true),
+        ModelField(identity=b"\x49\xa2\x5f\x9f\xee\xfa", name="storage", storage="option<u64>", canonical=true),
         ModelField(
-            identity=b"\xff\x77\x55\xc9\x33\x4b", name="original_body",
-            storage="record@02ff73c4b317", canonical=true,
+            identity=b"\x1f\xe2\x89\x20\x59\x36", name="application",
+            storage="record@9d026c8d7e2f", canonical=true,
         ),
         ModelField(
-            identity=b"\xf9\xd7\xa7\x92\xac\x66", name="initializer",
-            storage="option<record@02ff73c4b317>", canonical=true,
-        ),
-        ModelField(
-            identity=b"\x05\xfd\x54\x8c\xb9\x46", name="initialization",
-            storage="enum@5623050ba4fc", canonical=true,
+            identity=b"\x09\x3c\x63\xf0\xe4\x26", name="frame_scope",
+            storage="option<map<string,record@28cdd429f7ec>>", canonical=true,
         ),
     ])
 
-def describe_decorated_initialization() -> Description:
-    """Distinguish module storage, per-instantiation setup, and per-invocation setup for a decoration."""
-    return enum_schema(b"\x56\x23\x05\x0b\xa4\xfc\x00", "incan.graph.executable/1/DecoratedInitialization", [
-        variant_schema(b"\x3b\x5d\x85\x15\xaf\xe5", "ModuleStorage", []),
-        variant_schema(b"\xdb\xe7\x37\x5d\xe5\x91", "PerInstantiation", []),
-        variant_schema(b"\x31\xbd\xb5\x28\x4f\xc5", "PerInvocation", []),
+def describe_decorator_application() -> Description:
+    """Keep the parts of a replacement initializer that its decorator chain adds to the original declaration."""
+    return model_description(b"\x9d\x02\x6c\x8d\x7e\x2f\x00", "incan.graph.executable/1/DecoratorApplication", [
+        ModelField(
+            identity=b"\x40\x7d\xdf\x95\xec\x74", name="return_type",
+            storage="enum@b0e0f36c4c22", canonical=true,
+        ),
+        ModelField(
+            identity=b"\xe9\xe8\xd4\xb1\x93\xcf", name="locals",
+            storage="list<record@84946c4d1b93>", canonical=true,
+        ),
+        ModelField(
+            identity=b"\x56\xb3\x66\x9c\x3a\x19", name="scopes",
+            storage="list<record@dff2c39abe85>", canonical=true,
+        ),
+        ModelField(identity=b"\x49\x6a\xca\x80\xe4\xd8", name="block", storage="record@c94b692ae8f8", canonical=true),
+        ModelField(
+            identity=b"\x34\x1a\x2e\xc3\x99\x7c", name="callable_representation",
+            storage="option<record@977d727c6fda>", canonical=true,
+        ),
     ])
 
 def describe_entrypoint_effect() -> Description:

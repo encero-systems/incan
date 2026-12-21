@@ -424,12 +424,12 @@ fn owned_target_read(
         OwnershipFact::Move => {
             let transferred_tuple_field = is_tuple_type(&holder) && is_direct_tuple_field(&target);
             let partial = target.projection != Projection::Whole && !transferred_tuple_field;
-            // Text and an owning tuple stay in their model, as does a non-nominal field read through a reference. A
-            // type parameter's field that its instance closes as one of these is copied instead of moved.
+            // An owning tuple stays in its model, since lowering tracks a tuple whose fields move separately
+            // (DD-0018), as does a non-nominal field read through a reference. A type parameter's field that its
+            // instance closes as one of these is copied instead of moved. Text leaves its owner like any field whose
+            // drop only releases storage: rustc drops the owner's other fields.
             if partial
-                && (selected == PlanType::String
-                    || tuple_has_owners(&selected)
-                    || (reads_through_reference(&target) && !is_nominal_type(&selected)))
+                && (tuple_has_owners(&selected) || (reads_through_reference(&target) && !is_nominal_type(&selected)))
             {
                 return owned_target_read(builder, target, OwnershipFact::Clone, span);
             }
@@ -452,11 +452,12 @@ fn owned_target_read(
                 return Ok(read_place(target, false, span));
             }
             // A checked clone of an open parameter becomes Rust's copy-valued Clone on concrete scalar instances.
-            // A range value's four scalar fields own nothing, so its clone is a copy, as legacy's is.
+            // A range value's four scalar fields own nothing, so its clone is a copy, as legacy's is. An uninhabited
+            // instance has no value to clone, and its read is the same unreachable copy.
             if numeric_carrier(&selected)
                 || matches!(
                     selected,
-                    PlanType::Bool | PlanType::Unit | PlanType::Decimal | PlanType::RangeValue
+                    PlanType::Bool | PlanType::Unit | PlanType::Never | PlanType::Decimal | PlanType::RangeValue
                 )
             {
                 return Ok(Operand {
@@ -557,7 +558,12 @@ fn borrowed_target_read(
     }
     // A checked borrow of a value of an open type parameter, a field of a generic model say, reads a copy once the
     // instance makes it a concrete scalar, which owns nothing the borrow would protect.
-    if numeric_carrier(&selected) || matches!(selected, PlanType::Bool | PlanType::Unit | PlanType::Decimal) {
+    if numeric_carrier(&selected)
+        || matches!(
+            selected,
+            PlanType::Bool | PlanType::Unit | PlanType::Never | PlanType::Decimal
+        )
+    {
         return Ok(Operand {
             kind: OperandKind::Copy(target),
             span: span.clone(),

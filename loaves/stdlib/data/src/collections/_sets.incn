@@ -1,20 +1,25 @@
 """Insertion-ordered and sorted sets for `std.collections`."""
 
-from loaf.collections._values import _SnapshotIterator, _holds_at, _insert_at, _lower_bound, _stable_order, _value_index
+from rust::incan_std_primitives::collections import list_get
+from rust::std::collections import HashMap
+from loaf.collections._values import _SnapshotIterator, _holds_at, _insert_at, _lower_bound, _stable_order
 
 
 @derive(Clone)
-pub model OrderedSet[T with (Clone, Eq)]:
+pub model OrderedSet[T with (Clone, Eq, Hash)]:
     """
     Insertion-ordered set.
 
     Reinserting an existing value does not duplicate or move it. Iteration follows the order in which values were first
-    added. Values need only equality, so each membership check, addition or removal searches the stored values once, in
-    O(n) comparisons for n values, and `from_iter()` searches once per value.
+    added. Values need equality and hashing, as `set` values do, so each membership check or addition hashes the value
+    once, in expected O(1) time, and `from_iter()` hashes once per value. Removing a value moves each later value one
+    place, in O(n) time for n values.
     """
 
     # Values in first-insertion order, no two equal.
     items: list[T] = []
+    # The position of each value in `items`.
+    positions: dict[T, int] = {}
 
     @staticmethod
     def __incan_new() -> Self:
@@ -24,7 +29,7 @@ pub model OrderedSet[T with (Clone, Eq)]:
         Returns:
             An ordered set with no values.
         """
-        return OrderedSet(items=[])
+        return OrderedSet(items=[], positions={})
 
     @staticmethod
     pub def from_iter(items: list[T]) -> Self:
@@ -37,7 +42,7 @@ pub model OrderedSet[T with (Clone, Eq)]:
         Returns:
             An ordered set containing the first occurrence of each value.
         """
-        mut out = OrderedSet(items=[])
+        mut out = OrderedSet[T]()
         for item in items:
             out.add(item)
         return out
@@ -80,6 +85,7 @@ pub model OrderedSet[T with (Clone, Eq)]:
             value: Value to add.
         """
         if not self.contains(value):
+            self.positions.insert(value.clone(), len(self.items))
             self.items.append(value)
 
     pub def remove(mut self, value: T) -> None:
@@ -90,8 +96,14 @@ pub model OrderedSet[T with (Clone, Eq)]:
             value: Value to remove.
         """
         index = self.index_of(value)
-        if index >= 0:
-            self.items.remove(index)
+        if index < 0:
+            return
+        _ = HashMap.remove(self.positions, value)
+        self.items.remove(index)
+        # Each later value moves one place toward the front.
+        for position in range(index, len(self.items)):
+            item: Borrowed[T] = list_get(self.items, position)
+            self.positions[item] -= 1
 
     pub def contains(self, value: T) -> bool:
         """
@@ -116,7 +128,9 @@ pub model OrderedSet[T with (Clone, Eq)]:
 
     pub def index_of(self, value: T) -> int:
         """Return the insertion position of `value`, or -1 when it is absent."""
-        return _value_index(self.items, value)
+        match self.positions.get(value):
+            Some(index) => return index
+            None => return -1
 
 
 @derive(Clone)

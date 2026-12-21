@@ -296,6 +296,36 @@ def main() -> None:
     Ok(())
 }
 
+/// A caller's type parameter bounded by a trait that shares the required trait's name but is another declaration
+/// gets a hint naming the declaration the callee requires, not one asking for the bound it already declares.
+#[test]
+fn a_same_named_bound_of_another_declaration_names_the_required_one() -> Result<(), Box<dyn std::error::Error>> {
+    let shapes = parse("pub trait Marker:\n    pass\n\npub def need[T with Marker](value: T) -> None:\n    pass\n")?;
+    let source = r#"
+from shapes import need
+
+trait Marker:
+    pass
+
+def forward[U with Marker](value: U) -> None:
+    need(value)
+"#;
+    let error = one_type_error(source, &[("shapes", &shapes)])?;
+    assert!(
+        error.message.contains("Call to 'need' violates generic bound"),
+        "{}",
+        error.message
+    );
+    let hints = error.hints().join("\n");
+    assert!(hints.contains("'U' is declared with a 'Marker' bound"), "{hints}");
+    assert!(hints.contains("different declaration"), "{hints}");
+    assert!(
+        !hints.contains("widen"),
+        "the hint asks for a bound 'U' already declares: {hints}"
+    );
+    Ok(())
+}
+
 /// Verify that the checked argument must prove the full applied bound, with a source-spelled refusal.
 fn assert_applied_bound(check: &str) -> Result<(), Box<dyn std::error::Error>> {
     let header = "model Path:\n    value: int\n\ntrait Payload[T]:\n    def marker(self) -> int\n\nmodel Holder[T with Payload[Path]]:\n    value: T\n\n";

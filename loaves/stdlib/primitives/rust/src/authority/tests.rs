@@ -8,6 +8,7 @@ use incan_authority::{
 use tokio::sync::oneshot;
 
 use super::{Restriction, authorize, checked_restriction};
+use crate::errors::caller::{self, CallerErrorKind, CallerSite};
 use crate::task::{spawn, spawn_blocking, yield_now};
 
 /// A checked environment operation whose key is the publisher's actual scope attribute.
@@ -148,5 +149,40 @@ fn restriction_resolves_from_the_given_directory() -> Result<(), Box<dyn std::er
     };
     assert_eq!(grant, expected);
     assert_ne!(crate::directory::program_current_dir()?, root.path().canonicalize()?);
+    Ok(())
+}
+
+/// A scope value that does not resolve raises the language's `ValueError`, which a caller boundary reports as a runtime
+/// failure of the program rather than as a foreign panic.
+#[test]
+fn an_unresolved_scope_raises_a_value_error() -> Result<(), Box<dyn std::error::Error>> {
+    const SITE: CallerSite = CallerSite {
+        package: "authority",
+        export: "restrict",
+        path: "authority::restrict",
+        function: "restrict",
+        source: "",
+        receipt: "",
+    };
+    let root = incan_stdlib_tempfile::tempdir()?;
+    let declaration = serde_json::to_string(&CapabilityGrantDeclaration {
+        identity: read("UNUSED").capability,
+        scope: [("path".to_owned(), ScopeValueKind::PhysicalPath)]
+            .into_iter()
+            .collect(),
+    })?;
+    let refusal = caller::call(SITE, || {
+        checked_restriction(&declaration, &["path", "missing"], root.path())
+    })
+    .err()
+    .ok_or("a path scope that does not exist was granted")?;
+    assert_eq!(refusal.kind, CallerErrorKind::Runtime, "{}", refusal.message);
+    assert!(
+        refusal
+            .message
+            .starts_with("ValueError: invalid capability restriction: "),
+        "{}",
+        refusal.message
+    );
     Ok(())
 }

@@ -60,6 +60,7 @@ impl BodyBuilder<'_, '_> {
                 kind: IncanCallableParamKind::Normal,
                 ty: IncanType::Primitive(IncanPrimitiveType::Str),
                 is_mut: false,
+                rest_element: None,
             })
             .collect::<Vec<_>>();
         let planned = match plan_declared_args(&identity.declaration_name, &slots, args) {

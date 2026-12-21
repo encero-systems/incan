@@ -30,12 +30,19 @@ impl FrameSelection<'_> {
             use incan_semantics_core::body_ir::{Rvalue, StatementKind};
             let previous = callables.closures.len();
             let named_return_source = if !generator {
-                callables.observe(self.body, statement, position, branches, |identity| {
-                    self.program
-                        .body_indices
-                        .unique(identity)
-                        .and_then(|index| self.module.bodies.get(index))
-                })
+                callables.observe(
+                    self.body,
+                    statement,
+                    position,
+                    branches,
+                    |identity| {
+                        self.program
+                            .body_indices
+                            .unique(identity)
+                            .and_then(|index| self.module.bodies.get(index))
+                    },
+                    &self.module.loaf_callables,
+                )
             } else {
                 None
             };

@@ -420,12 +420,12 @@ impl BodyBuilder<'_, '_> {
     }
 
     /// Borrow in place or transfer the actual owner. Conditional whole transfers require authenticated subjects
-    /// and statement-if or statement-loop state joins; other conditional or partial transfers remain refused without
-    /// repair clones.
+    /// and statement-if or statement-loop state joins; a partial transfer takes one stored field out of a model the
+    /// frame owns. Other conditional or partial transfers remain refused without repair clones.
     pub(super) fn explicit_place_operand(
         &mut self,
         place: bir::Place,
-        _ty: &IncanType,
+        ty: &IncanType,
         access: IncanInputAccess,
         expression: &ast::Spanned<ast::Expr>,
     ) -> Result<bir::Operand, String> {
@@ -448,13 +448,18 @@ impl BodyBuilder<'_, '_> {
             IncanInputAccess::Exclusive => (bir::OwnershipFact::MutBorrow, false),
             IncanInputAccess::Owned if copy => (bir::OwnershipFact::Copy, false),
             IncanInputAccess::Owned => {
-                if !place.projection.is_empty() || !self.input_transfer_path_supported(local) {
+                // A stored field of a model the frame owns leaves it; the model keeps its scope-exit drop, which rustc
+                // elaborates to the fields left behind (DD-0018).
+                let field = !place.projection.is_empty() && self.field_may_leave_owner(&place, ty);
+                if (!place.projection.is_empty() && !field) || !self.input_transfer_path_supported(local) {
                     return Err("explicit projected or conditional transfer requires checked drop obligations".into());
                 }
                 if self.is_borrowed_parameter(local) || self.is_receiver_local(local) {
                     return Err("explicit transfer cannot consume an inferred borrowed parameter or receiver".into());
                 }
-                self.moved_out.insert(local);
+                if !field {
+                    self.moved_out.insert(local);
+                }
                 (bir::OwnershipFact::Move, true)
             }
             IncanInputAccess::Inferred if copy => (bir::OwnershipFact::Copy, false),

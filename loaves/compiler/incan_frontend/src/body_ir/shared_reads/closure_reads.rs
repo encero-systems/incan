@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::call_proofs::{Checks, Proof};
 use super::read_rules;
 use super::{
-    Candidate, FieldTypes, IncanType, ReadContext, Signatures, bir, call_parameter, operand_type, scalar_projection,
-    uses, walk_mut, walk_neighbors,
+    Candidate, FieldTypes, IncanType, ReadContext, Signatures, argument_type, bir, call_input, call_parameter,
+    scalar_projection, uses, walk_mut, walk_neighbors,
 };
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 
@@ -135,7 +135,7 @@ fn capture_proof(body: &bir::ClosureBody, local: bir::LocalId, context: &ReadCon
     };
     Proof::from(
         !body.consumes_environment
-            && body.native_storage.is_none()
+            && body.native_storage.as_ref().is_none_or(|storage| !storage.move_capture)
             && (!uses(&body.result, &captured) || scalar_projection(&body.result, &captured)),
     )
     .and(|| read_rules::readonly_proof(&body.stmts, &captured, checks))
@@ -209,14 +209,15 @@ fn frame_dependencies(statements: &[bir::Statement], context: &ReadContext<'_>, 
                 if !callback && !uses(value, context) {
                     continue;
                 }
-                if let Some(dependency) = call_parameter(callee, index, context.signatures, context.candidates)
+                let argument = |index| argument_type(args, index, context.locals, context.field_types);
+                if let Some(dependency) = call_input(callee, index, context.signatures, context.candidates)
                     .filter(|selected| {
                         callback
-                            || selected.shared_owner(context.candidates).is_some_and(|owner| {
-                                operand_type(value, context.locals, context.field_types).as_ref() == Some(owner)
-                            })
+                            || selected
+                                .shared_owner(context.candidates, || argument(0))
+                                .is_some_and(|owner| argument(index).as_ref() == Some(owner.as_ref()))
                     })
-                    .and_then(|selected| selected.candidate)
+                    .and_then(|selected| selected.parameter.candidate)
                     .filter(|dependency| context.candidates.contains(dependency))
                 {
                     dependencies.insert(dependency);
@@ -310,10 +311,19 @@ pub(super) fn retain(
     walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
         if let bir::StatementKind::Assign {
             place,
-            rvalue: bir::Rvalue::Closure { captured_operands, .. },
+            rvalue:
+                bir::Rvalue::Closure {
+                    captured_operands,
+                    body: closure,
+                    ..
+                },
         } = &mut statement.kind
             && let Some(destination) = place.local_id()
         {
+            // An environment holding a loan never promises an auto trait, so the checked storage has nothing to add.
+            if loans.iter().any(|(lent, _)| *lent == destination) {
+                closure.native_storage = None;
+            }
             for (index, operand) in captured_operands.iter_mut().enumerate() {
                 if loans.contains(&(destination, index))
                     && let bir::Operand::Place(read) = operand

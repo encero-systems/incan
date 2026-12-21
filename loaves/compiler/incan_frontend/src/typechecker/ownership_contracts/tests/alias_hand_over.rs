@@ -116,3 +116,20 @@ fn the_source_is_moved_after_the_hand_over() -> Result<(), Box<dyn std::error::E
     );
     Ok(())
 }
+
+/// A writable alias of a read-only parameter stays refused (RFC 129), and the refusal names the alias and the two
+/// spellings that run: a copy of the value, or a writable parameter.
+#[test]
+fn a_writable_alias_of_a_read_only_parameter_names_both_spellings() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "pub def total(extra: int) -> int:\n    mut sum = extra\n    sum += 1\n    return sum\n";
+    let errors = ownership_errors(source)?;
+    let [refusal] = errors.as_slice() else {
+        return Err(format!("expected one refusal: {errors:?}").into());
+    };
+    assert_eq!(refusal.stable_code(), Some("INCAN-T0126"));
+    let hints = refusal.hints().join("\n");
+    for spelling in ["`sum`", "`mut sum = extra.clone()`", "`def total(mut extra: int)`"] {
+        assert!(hints.contains(spelling), "the hint omits {spelling}: {hints}");
+    }
+    Ok(())
+}

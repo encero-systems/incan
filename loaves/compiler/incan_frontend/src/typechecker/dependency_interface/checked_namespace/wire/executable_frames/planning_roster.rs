@@ -28,7 +28,7 @@ const COMPACT_SCOPE_VERSION: u32 = 3;
 const DECORATED_SCOPE_VERSION: u32 = 4;
 const STATIC_ROLE_VERSION: u32 = 5;
 const DECORATED_EXECUTION_VERSION: u32 = 6;
-const TYPED_ROSTER_VERSION: u32 = 7;
+const TYPED_ROSTER_VERSION: u32 = 8;
 
 /// Publish the planner's frame order and layout tables under the kernel's versioned
 /// checked-module codec. Keep executable statements and full nominal environments with their own graph records.
@@ -571,17 +571,14 @@ impl NamespacePlanRoster {
         restore_roster(module, version, &directory.scopes, demand, resolve)
     }
 
-    /// Share the roster's immutable backing with a request's positioned declaration selection.
-    pub fn positioned(
-        &self,
-        index: internal_models_native::namespace_layout_records::DeclarationIndex,
-    ) -> Result<PositionedDeclarations, NamespacePlanningError> {
+    /// Share a typed roster's immutable backing with a request's positioned declaration selection.
+    ///
+    /// A positional roster has no addressable rows, so its consumer restores the whole module instead.
+    pub fn positioned(&self) -> Result<Option<PositionedDeclarations>, NamespacePlanningError> {
         if !self.typed {
-            return Err(NamespacePlanningError::Version(
-                "indexed planning companion has no typed roster".into(),
-            ));
+            return Ok(None);
         }
-        PositionedDeclarations::open(&self.view, &self.source, index)
+        PositionedDeclarations::open(&self.view, &self.source).map(Some)
     }
 
     /// Finish native placement by moving retained rows into their original positions.

@@ -1020,7 +1020,8 @@ fn splice_list_spread(
         return append_tuple_fields(builder, output, tuple_place, leaf, depth, span);
     }
     // A list spread's own ownership fact materializes one owner: the moved list, or a clone of a list that is read
-    // again. `extend_list` copies from it and it is then dropped, as set and dictionary spreads do.
+    // again. `move_into_list` moves that owner's elements onto the literal, so a spread copies no element itself and
+    // splices elements that cannot be copied.
     let source = value_operand(builder, &spread.source, span)?;
     let OperandKind::Move(place) = source.kind else {
         return Err("unsupported Body IR list spread without owned source".into());
@@ -1033,31 +1034,30 @@ fn splice_list_spread(
     }
     let local = place.local;
     let target = list_borrow(builder, output.clone(), true, span)?;
-    let reference = list_borrow(builder, place, false, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
     emit_list_declaration(
         builder,
-        extend_list_declaration(leaf, depth, span),
-        vec![target, reference],
+        move_into_list_declaration(leaf, depth, span),
+        vec![target, read_place(place, true, span)],
         unit,
         span,
     )?;
-    drop_owned(builder, local, span);
+    forget_owned(builder, local);
     Ok(())
 }
 
-/// Declare a list splice using the independent checked source after it becomes owned.
-pub(crate) fn extend_list_declaration(
+/// Declare a list splice that moves the elements of the spread's owned source.
+pub(crate) fn move_into_list_declaration(
     leaf: &ListLeaf,
     depth: i64,
     span: &SourceSpan,
 ) -> incan_mir_plan_native::ExternalFunction {
     list_declaration(
-        "extend_list",
+        "move_into_list",
         list_element(leaf, depth),
         vec![
             PlanType::ListMutRef(leaf.clone(), depth),
-            PlanType::ListRef(leaf.clone(), depth),
+            PlanType::List(leaf.clone(), depth),
         ],
         PlanType::Unit,
         span,

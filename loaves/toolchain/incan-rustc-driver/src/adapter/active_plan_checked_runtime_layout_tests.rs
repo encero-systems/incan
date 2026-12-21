@@ -147,7 +147,7 @@ fn published_callable_parameters_keep_their_recipe_after_body_admission() -> Res
     assert!(published.locals[callback.local.index()].identity.is_none());
     let slot = callback.local.index();
     module.bodies = vec![published];
-    let frames = incan_lowering::namespace_nominal_frames(&module);
+    let frames = incan_lowering::namespace_nominal_frames(&module, &module.loaf_callables);
     let frame = frames
         .iter()
         .find(|frame| frame.canonical == owner)
@@ -245,7 +245,7 @@ fn verify_collection_claims(
 
 /// Verify the producer and consumer agree on the authored nominal demand records.
 fn verify_collection_nominal_demands(module: &BodyIrModule) -> Result<(), Box<dyn std::error::Error>> {
-    let projected = incan_lowering::namespace_nominal_frames(module);
+    let projected = incan_lowering::namespace_nominal_frames(module, &module.loaf_callables);
     let callback = projected
         .iter()
         .find(|frame| frame.canonical.declaration_name == "invoke_layout_check")
@@ -288,7 +288,7 @@ fn verify_collection_nominal_demands(module: &BodyIrModule) -> Result<(), Box<dy
     };
     assert_eq!(argument.slot, 0);
     assert_eq!(argument.target.declaration_name, "apply_defaulted");
-    let demands = incan_lowering::namespace_nominal_frames(module);
+    let demands = incan_lowering::namespace_nominal_frames(module, &module.loaf_callables);
     let checkpoint_view = module
         .bodies
         .iter()
@@ -557,10 +557,10 @@ fn verify_projected_collection_reads(
             .ok_or_else(|| format!("fixture did not materialize {path} at its indexed Clone"))?;
         assert!(tables.externals.contains(expected));
     }
-    let active_payload = placed
+    let payload_copies = placed
         .externals
         .iter()
-        .find(|external| {
+        .filter(|external| {
             external.path == "incan_native_runtime::clone_dict"
                 && external.type_arguments
                     == [
@@ -568,7 +568,17 @@ fn verify_projected_collection_reads(
                         incan_mir_plan_native::PlanType::String,
                     ]
         })
-        .ok_or("fixture did not copy the matched Result dictionary")?;
+        .collect::<Vec<_>>();
+    // A stored payload is copied out of a Result that is read again; one that is only read is lent.
+    let [active_payload] = payload_copies.as_slice() else {
+        return Err(format!("fixture copied {} matched Result dictionaries", payload_copies.len()).into());
+    };
+    // The copy is declared at its match, on the line above the arm.
+    let match_line = COLLECTION_SOURCE
+        .lines()
+        .position(|line| line.contains("Ok(stored) => kept = stored"))
+        .ok_or("missing stored payload fixture")?;
+    assert_eq!(active_payload.span.line, i64::try_from(match_line)?);
     assert!(tables.externals.contains(active_payload));
     // A returned collection input is taken owned, so the carrier moves the caller's list instead of copying a slice.
     for source in ["return Ok(flags)", "return Some(texts)", "return Err(weights)"] {

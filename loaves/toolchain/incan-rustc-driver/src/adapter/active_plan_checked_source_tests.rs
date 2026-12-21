@@ -18,10 +18,12 @@ use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
     CheckedExecutableIdentity, ClosureConstructor, NamespaceBodyDemand, NamespaceExecutableSource, PlanAdmissions,
     PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, SpooledExecutables, UnitPlanning, namespace_nominal_frames,
-    unit_plan,
+    reference_contract, unit_plan,
 };
-use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, fold_native_frame, source_span};
-use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation, IdentityScope};
+use incan_mir_plan_native::{
+    ListLeaf, Plan, PlanType, PositionedFunction, fold_native_frame, list_leaf_type, source_span,
+};
+use incan_semantics_core::body_ir::{Block, Body, BodyIrModule, DefaultComputation, IdentityScope};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
@@ -58,6 +60,9 @@ mod program_tests;
 #[path = "active_plan_checked_roster_programs.rs"]
 mod roster_programs;
 
+#[path = "active_plan_checked_library_layouts.rs"]
+mod library_layouts;
+
 #[path = "active_plan_checked_role_tests.rs"]
 mod role_tests;
 
@@ -73,11 +78,17 @@ struct CheckedFixtureReceipt {
 
 type CheckedScope = Weak<IdentityScope>;
 
+/// One checked role of one owner.
+type CheckedOwner = (CheckedBodyRole, CompilerNodeId);
+
 /// Observe only allocations the real checked reader materializes. Weak references leave ownership with the reader.
+/// A template that several generic instances share is decoded once, so its statements are kept to prove that a
+/// repeated instance demand reads the same decoded template.
 #[derive(Debug)]
 struct ObservedSpool {
     source: Arc<SpooledExecutables<File>>,
-    scopes: Mutex<BTreeMap<(CheckedBodyRole, CompilerNodeId), CheckedScope>>,
+    scopes: Mutex<BTreeMap<CheckedOwner, CheckedScope>>,
+    templates: Mutex<BTreeMap<CheckedOwner, Weak<Block>>>,
 }
 
 impl NamespaceExecutableSource for ObservedSpool {
@@ -100,16 +111,26 @@ impl NamespaceExecutableSource for ObservedSpool {
         self.source.identity_for_role(body, role)
     }
 
-    /// Register the actual checked scope of the demanded frame while its executable is still owned.
+    /// Register the actual checked scope of the demanded frame while its executable is still owned. Each owner is
+    /// opened once: a repeated demand is admitted only for an instance of a shared template, and only when the source
+    /// lends the statements it decoded for the first instance.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let body = self.source.demand(frame, demand)?;
-        let observed = self.scopes.lock().map_err(|why| why.to_string())?.insert(
-            (demand.role(), body.direct_call_id.clone()),
-            Arc::downgrade(&body.named_type_identities),
-        );
-        if observed.is_some() {
-            return Err("fixture opened a checked owner twice".into());
+        let owner = (demand.role(), body.direct_call_id.clone());
+        let shared = demand.shares_template(frame);
+        let mut templates = self.templates.lock().map_err(|why| why.to_string())?;
+        let mut scopes = self.scopes.lock().map_err(|why| why.to_string())?;
+        if scopes.contains_key(&owner) {
+            let decoded = templates.get(&owner).and_then(Weak::upgrade);
+            if !shared || !decoded.is_some_and(|block| Arc::ptr_eq(&block, &body.block)) {
+                return Err("fixture opened a checked owner twice".into());
+            }
+            return Ok(body);
         }
+        if shared {
+            templates.insert(owner.clone(), Arc::downgrade(&body.block));
+        }
+        scopes.insert(owner, Arc::downgrade(&body.named_type_identities));
         Ok(body)
     }
 
@@ -166,12 +187,55 @@ impl NativeBodySource for CheckedFrames {
         let function = self.native.claim(position, declarations)?;
         if let Some(types) = &self.local_types[position] {
             assert!(function.locals.len() >= types.len());
-            for (slot, (local, declared)) in function.locals.iter().zip(types).enumerate() {
-                assert_eq!(&local.ty, declared, "native storage at {} slot {slot}", function.name);
-            }
+            check_declared_storage(&function.name, types, function.locals.iter().map(|local| &local.ty));
         }
         self.requested.lock().map_err(|why| why.to_string())?.push(position);
         Ok(function)
+    }
+}
+
+/// Compare a frame's native storage with the types its declaration gave the same slots. Only a loop's site changes a
+/// declared carrier: a declaration types a builtin loop's cursor as a shared reference to its iterable, and its item as
+/// the element, before the body opens.
+fn check_declared_storage<'a>(name: &str, declared: &[PlanType], native: impl Iterator<Item = &'a PlanType> + Clone) {
+    let changed = declared
+        .iter()
+        .zip(native.clone())
+        .filter_map(|(declared, native)| match (declared, native) {
+            (PlanType::ListRef(leaf, depth), PlanType::ListMutRef(..)) => Some(cursor_element(leaf, *depth)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (slot, (declared, native)) in declared.iter().zip(native).enumerate() {
+        if !settles_cursor(declared, native) && !settles_changed_item(declared, native, &changed) {
+            assert_eq!(native, declared, "native storage at {name} slot {slot}");
+        }
+    }
+}
+
+/// Whether lowering settled a loop's cursor where the loop starts: as a lent list input's own slice, as the exclusive
+/// list of a loop that changes its items in place, or as the characters a text loop draws. Each holds the declared
+/// carrier's own elements, so the native roots read from the declaration still cover it.
+fn settles_cursor(declared: &PlanType, native: &PlanType) -> bool {
+    match (declared, native) {
+        (PlanType::ListRef(leaf, depth), PlanType::SliceRef(elements)) => *elements == [cursor_element(leaf, *depth)],
+        (PlanType::ListRef(leaf, depth), PlanType::ListMutRef(held, held_depth)) => leaf == held && depth == held_depth,
+        (PlanType::StringRef, PlanType::List(ListLeaf::Str, 1)) => true,
+        _ => false,
+    }
+}
+
+/// Whether lowering settled a loop's item as the exclusive reference to its own declared type, in a frame whose loop
+/// changes the items of a list of that type.
+fn settles_changed_item(declared: &PlanType, native: &PlanType, changed: &[PlanType]) -> bool {
+    changed.contains(declared) && reference_contract(native) == Ok((declared.clone(), true))
+}
+
+/// The element a cursor over a list of this layout visits.
+fn cursor_element(leaf: &ListLeaf, depth: i64) -> PlanType {
+    match depth {
+        1 => list_leaf_type(leaf),
+        _ => PlanType::List(leaf.clone(), depth - 1),
     }
 }
 
@@ -233,7 +297,7 @@ fn issue_fixture_module(
     source: &str,
     mut module: BodyIrModule,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let frames = namespace_nominal_frames(&module);
+    let frames = namespace_nominal_frames(&module, &module.loaf_callables);
     let nominal = encode_nominal_frames(&frames)?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames(module.module_id.path(), Vec::new(), frames, "test".into())?;
@@ -290,6 +354,7 @@ fn fixture_layouts(
     let spool = Arc::new(ObservedSpool {
         source,
         scopes: Mutex::default(),
+        templates: Mutex::default(),
     });
     layouts.select_executable(module.module_id.path().into(), spool.clone())?;
     Ok((module, Arc::new(layouts), spool))
@@ -559,6 +624,58 @@ fn compare_checked_refusal() -> Result<(), Box<dyn std::error::Error>> {
         .err()
         .ok_or("a declaration lowered the refused fixture")?;
     assert_eq!(refusal.to_string(), ordinary.to_string());
+    Ok(())
+}
+
+/// A loop that changes a list's items in place settles its cursor and its item as exclusive references, which the
+/// lowered frame's storage check admits against its declaration. Another element, a shared reference in place of the
+/// exclusive one, and an exclusive item outside such a loop are still storage mismatches.
+#[test]
+fn a_loop_settles_only_its_own_list_storage() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "model Entry:\n    pub rank: int\n\n",
+        "pub def raised(mut entries: list[Entry], mut rows: list[list[int]]) -> None:\n",
+        "    for entry in entries:\n",
+        "        entry.rank = entry.rank + 1\n",
+        "    for row in rows:\n",
+        "        row.append(9)\n",
+    );
+    let directory = tempfile::tempdir()?;
+    issue_fixture(directory.path(), source)?;
+    let (_, headers, checked) = prepare_frames(directory.path(), "library", &[])?;
+    let position = headers
+        .iter()
+        .position(|header| header.name == "raised")
+        .ok_or("fixture has no in-place loop")?;
+    let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
+    let (mut raised, _, _, _) = pending.lower(
+        position,
+        NamespaceBodyDemand::OrdinaryFrame {
+            page_miss: "checked fixture",
+        },
+    )?;
+    fold_native_frame(&mut raised, checked.native.source_enums)?;
+    let declared = checked.local_types[position]
+        .as_deref()
+        .ok_or("in-place loop has no declared storage")?;
+    check_declared_storage("raised", declared, raised.locals.iter().map(|local| &local.ty));
+    let holds = |settled: fn(&PlanType) -> bool| raised.locals.iter().any(|local| settled(&local.ty));
+    assert!(holds(|ty| matches!(ty, PlanType::ModelMutRef(..))));
+    assert!(holds(|ty| *ty == PlanType::ListMutRef(ListLeaf::Int, 1)));
+
+    let entry = || PlanType::Model(0, "Entry".into());
+    let entries = || PlanType::ListRef(ListLeaf::Model(0, "Entry".into()), 1);
+    assert!(!settles_cursor(&entries(), &PlanType::SliceRef(vec![PlanType::Int])));
+    assert!(!settles_cursor(&entries(), &PlanType::ListMutRef(ListLeaf::Int, 1)));
+    let exclusive = PlanType::ModelMutRef(0, "Entry".into());
+    assert!(settles_changed_item(&entry(), &exclusive, &[entry()]));
+    assert!(!settles_changed_item(&entry(), &exclusive, &[]));
+    assert!(!settles_changed_item(&PlanType::Int, &exclusive, &[PlanType::Int]));
+    assert!(!settles_changed_item(
+        &entry(),
+        &PlanType::ModelRef(0, "Entry".into()),
+        &[entry()]
+    ));
     Ok(())
 }
 

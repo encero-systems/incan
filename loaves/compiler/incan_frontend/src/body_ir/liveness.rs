@@ -7,10 +7,10 @@
 //! candidates into transfers and leaves explicit transfers intact. A writable pattern loan can become a transfer
 //! when its arm has exclusive use of the carrier and no later path needs it.
 //!
-//! The pass is the one source of last-use facts for fields read out of a local model. The builder records
-//! which owner and field may part ([`BodyBuilder::source_place_operand`]) and always copies; the copy becomes a
-//! transfer here when nothing reads the owner afterward. Inside a loop the owner must be declared in that loop, so
-//! each round reads a value of its own.
+//! The pass is the one source of last-use facts for fields read out of a local model, by a read or by a nominal
+//! pattern's field binding. The builder records which owner and field may part ([`BodyBuilder::source_place_operand`])
+//! and always copies; the copy becomes a transfer here when nothing reads the owner afterward. Inside a loop the owner
+//! must be declared in that loop, so each round reads a value of its own.
 
 use super::{BodyBuilder, CanonicalSymbolId, HashMap, HashSet, IncanType, TypeCheckInfo, bir, shared_reads};
 
@@ -314,6 +314,13 @@ impl Liveness<'_> {
                     binding.last_use = true;
                 }
             }
+            // A nominal pattern's field bindings take their fields when nothing reads the model after the pattern.
+            if carrier.is_some_and(|owner| self.apply && arm.guard.is_none() && !selected.contains(&owner)) {
+                for binding in self.field_candidates(&mut arm.pattern) {
+                    binding.fact = bir::OwnershipFact::Move;
+                    binding.last_use = true;
+                }
+            }
             selected.extend(following.iter().copied());
             if let Some(guard) = &mut arm.guard {
                 self.read(guard, &mut selected, &Live::new());
@@ -341,6 +348,23 @@ impl Liveness<'_> {
         } else {
             None
         }
+    }
+
+    /// The field bindings of a nominal pattern the builder recorded as candidates to take their field.
+    fn field_candidates<'pattern>(
+        &self,
+        pattern: &'pattern mut bir::Pattern,
+    ) -> Vec<&'pattern mut bir::PatternBinding> {
+        let bir::Pattern::Nominal { fields, .. } = pattern else {
+            return Vec::new();
+        };
+        fields
+            .iter_mut()
+            .filter_map(|(_, field)| match field {
+                bir::Pattern::Var(binding) if self.patterns.contains(&binding.local) => Some(binding),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Reuse a nested loop's analysis at the same live-after input. Pattern loan observation still

@@ -385,16 +385,20 @@ impl TypeChecker {
         true
     }
 
-    /// Discard apparent captures from an unused type-argument reading once a bracket call has been checked.
-    /// A capture recorded in the body retains its read or write classification.
-    pub(super) fn retain_checked_bracket_captures(
-        &mut self,
-        params: &[Spanned<Param>],
-        body: &Spanned<Expr>,
-        span: Span,
-    ) {
+    /// Settle a closure's captures once its body has been checked, and what they let its environment promise.
+    pub(super) fn finish_closure_captures(&mut self, params: &[Spanned<Param>], body: &Spanned<Expr>, span: Span) {
         let active = self.capturing_callables.frames.pop();
         debug_assert_eq!(active, Some(span));
+        self.retain_checked_bracket_captures(params, body, span);
+        if self.closure_stays_in_its_thread(span) {
+            self.candidate_map_write(|checker| &mut checker.type_info.rust.closure_storage, &span);
+            self.type_info.rust.closure_storage.entry(span).or_default();
+        }
+    }
+
+    /// Discard apparent captures from an unused type-argument reading once a bracket call has been checked.
+    /// A capture recorded in the body retains its read or write classification.
+    fn retain_checked_bracket_captures(&mut self, params: &[Spanned<Param>], body: &Spanned<Expr>, span: Span) {
         if !any_expr_in_expr(&body.node, |expr| matches!(expr, Expr::BracketCallee(_))) {
             return;
         }

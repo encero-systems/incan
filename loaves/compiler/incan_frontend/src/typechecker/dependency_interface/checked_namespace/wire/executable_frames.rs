@@ -11,8 +11,12 @@ use internal_models::{NamespaceAtom, PreparedWireReader};
 use internal_models_native::namespace_rows::{decode_prepared_checked_projection, encode_prepared_checked_projection};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
+use super::executable::decorated::{DecoratedBindingRow, DecoratedPositions, StaticRow};
+
+#[cfg(test)]
+mod decorated_growth_tests;
 pub mod nominal_planning;
 mod planning_roster;
 
@@ -402,7 +406,7 @@ pub fn encode_graph_executable_namespace(
             .iter()
             .zip(slots)
             .all(|(scope, slot)| scopes[*slot].is_some() != scope.is_empty());
-    let body = valid.then(|| module.project());
+    let body = valid.then(|| super::executable_module_value(module));
     let mut original = original.into_iter();
     visit_executable_namespace_scopes(module, |scope| {
         if let Some(saved) = original.next() {
@@ -411,7 +415,7 @@ pub fn encode_graph_executable_namespace(
     });
     let body = body.ok_or_else(|| {
         CheckedNamespaceError::Invalid("executable namespace scope directory does not cover its exact owners".into())
-    })?;
+    })??;
     let values = [
         body,
         Option::<String>::project_list(scopes),
@@ -529,6 +533,7 @@ pub struct GraphExecutableBodyRows {
     rows: internal_models_native::namespace_rows::ExecutableBodyRows,
     scopes: Vec<Option<String>>,
     slots: Vec<usize>,
+    decorated: OnceLock<Result<DecoratedPositions, String>>,
 }
 
 impl GraphExecutableBodyRows {
@@ -554,10 +559,16 @@ impl GraphExecutableBodyRows {
         if rows.body_count != bodies || slots.len() != scope_owners {
             return Err("executable namespace has conflicting scope ownership".into());
         }
-        Ok(Self { rows, scopes, slots })
+        Ok(Self {
+            rows,
+            scopes,
+            slots,
+            decorated: OnceLock::new(),
+        })
     }
 
-    /// Read one original checked body and resolve just its scope through the selected snapshot.
+    /// Read one checked frame, rebuilding a decorated binding's wrapper from its original, and resolve just its scope
+    /// through the selected snapshot.
     pub fn body(
         &self,
         position: usize,
@@ -565,6 +576,10 @@ impl GraphExecutableBodyRows {
         resolve: impl FnOnce(&str) -> Result<SharedIdentities, String>,
     ) -> Result<Body, String> {
         let body = Body::restore(to_cell(self.rows.body(position)?)?)?;
+        let body = match self.decorated()?.binding_at(position) {
+            Some(binding) => self.decorated_row(binding)?.rebuild(&body)?.wrapper,
+            None => body,
+        };
         self.restore_selected_scope(body, frame, position, resolve)
     }
 
@@ -578,25 +593,58 @@ impl GraphExecutableBodyRows {
     ) -> Result<Body, String> {
         use incan_semantics_core::body_ir::StaticInitializer;
 
-        let row = self.rows.static_initializer(position)?;
-        let StaticInitializer::Computed(body) = StaticInitializer::restore(to_cell(row)?)? else {
-            return Err("selected namespace storage has no computed initializer".into());
+        let body = match self.decorated()?.static_row(position) {
+            StaticRow::Decorated(binding) => {
+                let row = self.decorated_row(binding)?;
+                row.rebuild(&self.frame_original(row.frame)?)?.initializer()?
+            }
+            StaticRow::Stored(position) => {
+                let row = self.rows.static_initializer(position)?;
+                let StaticInitializer::Computed(body) = StaticInitializer::restore(to_cell(row)?)? else {
+                    return Err("selected namespace storage has no computed initializer".into());
+                };
+                *body
+            }
         };
-        self.restore_selected_scope(*body, frame, scope_position, resolve)
+        self.restore_selected_scope(body, frame, scope_position, resolve)
     }
 
     /// Restore the exact decorated original and its scope through the selected declaration.
     pub fn decorator_original(&self, position: usize, frame: &Body) -> Result<Body, String> {
-        let body = Body::restore(to_cell(self.rows.decorator_original(position)?)?)?;
+        let original = self.rows.decorators()?.item_field(position, DecoratedBindingRow::FRAME)?;
+        let body = self.frame_original(usize::restore(to_cell(original)?)?)?;
         Self::restore_embedded_scope(body, frame)
     }
 
     /// Restore the independently addressed generic decorator computation and its nominal scope.
     pub fn decorator_initializer(&self, position: usize, frame: &Body) -> Result<Body, String> {
-        let row = self.rows.decorator_initializer(position)?;
-        let body = Option::<Box<Body>>::restore(to_cell(row)?)?
-            .ok_or("selected checked decorator has no per-instance initializer")?;
-        Self::restore_embedded_scope(*body, frame)
+        let row = self.decorated_row(position)?;
+        if row.storage.is_some() {
+            return Err("selected checked decorator has no per-instance initializer".into());
+        }
+        let body = row.rebuild(&self.frame_original(row.frame)?)?.initializer()?;
+        Self::restore_embedded_scope(body, frame)
+    }
+
+    /// Index the decorated bindings' frame and storage positions at the first row demand.
+    fn decorated(&self) -> Result<&DecoratedPositions, String> {
+        self.decorated
+            .get_or_init(|| {
+                let rows = self.rows.decorators()?;
+                DecoratedPositions::read(rows.len(), |binding, field| rows.item_field(binding, field))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// Read one decorated binding's row.
+    fn decorated_row(&self, binding: usize) -> Result<DecoratedBindingRow, String> {
+        DecoratedBindingRow::restore(to_cell(self.rows.decorators()?.item(binding)?)?)
+    }
+
+    /// Read the original that a decorated binding's frame position holds in the record.
+    fn frame_original(&self, frame: usize) -> Result<Body, String> {
+        Body::restore(to_cell(self.rows.body(frame)?)?)
     }
 
     /// Attach the exact owner-positioned scope, admitting the executable owner before reading any scope.
@@ -819,7 +867,6 @@ fn verify_positioned_planning(source: &str, planning: &[u8], native: &BodyIrModu
         NamespaceDeclarationUse, NamespacePlanningError, NamespaceReceiverDemand, NamespaceReceiverRow,
     };
     use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
-    use internal_models_native::namespace_layout_records::DeclarationIndex;
 
     let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
         module: source.into(),
@@ -842,10 +889,7 @@ fn verify_positioned_planning(source: &str, planning: &[u8], native: &BodyIrModu
         .find_map(|(index, body)| body.canonical.as_ref().map(|identity| (index, identity)))
         .ok_or("missing selected callable test declaration")?;
     assert!(native.bodies.len() > 1);
-    let mut selected = roster.positioned(DeclarationIndex {
-        bodies: vec![(target.clone(), position)],
-        ..DeclarationIndex::default()
-    })?;
+    let mut selected = roster.positioned()?.ok_or("typed roster has no positioned rows")?;
     let demand = NamespaceReceiverDemand::Parameter(target, 0);
     let first = selected.read(demand)?.ok_or("missing positioned declaration")?;
     let again = selected.read(demand)?.ok_or("missing reopened declaration")?;

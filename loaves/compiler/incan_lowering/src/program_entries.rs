@@ -1106,22 +1106,24 @@ pub fn ordinary_body(context: &BodyIrModule, body: &Body, emitted_frames: &Emitt
     context.program_entrypoints.is_empty() || function_name(context, body) != "main"
 }
 
-/// Schedule the lazy method bodies that native comparison bridges call.
+/// Schedule the lazy method bodies that native comparison bridges call. No checked call selects them: an inherited
+/// trait default reaches the program only through the bridge that forwards a native comparison to it.
 pub fn comparison_bridge_instances(
     context: &BodyIrModule,
     models: &[ModelDeclaration],
     enums: &[EnumDeclaration],
 ) -> Vec<Instance> {
-    let mut bridge_bodies: Vec<String> = Vec::new();
-    for declaration in models {
-        bridge_bodies.extend(declaration.comparison_methods.iter().cloned());
-    }
-    for declaration in enums {
-        bridge_bodies.extend(declaration.comparison_methods.iter().cloned());
+    let bridge_bodies: Vec<&String> = models
+        .iter()
+        .flat_map(|declaration| &declaration.comparison_methods)
+        .chain(enums.iter().flat_map(|declaration| &declaration.comparison_methods))
+        .collect();
+    if bridge_bodies.is_empty() {
+        return Vec::new();
     }
     let mut instances = Vec::new();
     for body in &context.bodies {
-        if is_lazy_method_body(context, body) && bridge_bodies.contains(&function_name(context, body)) {
+        if is_lazy_method_body(context, body) && bridge_bodies.contains(&&function_name(context, body)) {
             request_instance(&mut instances, body, Vec::new(), Vec::new(), false);
         }
     }

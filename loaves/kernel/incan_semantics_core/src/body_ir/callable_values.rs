@@ -333,6 +333,9 @@ pub struct ClosureBody {
 }
 
 /// Checked ownership and auto-trait obligations of a callback retained by Rust.
+///
+/// Every field is false for a closure that owns a value which cannot cross threads. Its environment promises neither
+/// Send nor Sync, and a capture is lent only to a call proven not to keep the closure.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NativeClosureStorage {
     /// The native environment owns its captures rather than borrowing its creating frame.

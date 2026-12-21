@@ -10,6 +10,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::assignments::lower_assignment;
 use crate::callable_calls::has_adapter_slot;
+use crate::derived_methods::clone_referent_type;
 use crate::frame::{Builder, place_type, temporary};
 use crate::layout_types::native_source_type;
 use crate::list_methods::argument_place;
@@ -253,16 +254,20 @@ fn adapter_owner(
     })
 }
 
-/// The one source adapter whose admitted receiver carrier is `receiver` and whose adoption fills `slot`.
+/// The one source adapter whose admitted receiver carrier is `receiver`, or the storage it lends, and whose adoption
+/// fills `slot`.
 ///
 /// Lowering wraps the primitive receiver in this adapter before ordinary method dispatch, and declaration preparation
-/// selects the adapter's method through the same owner, so both reach the same implementation.
+/// selects the adapter's method through the same owner, so both reach the same implementation. A parameter that only
+/// reads its text or bytes arrives as a loan, and the adapter's field takes its own copy as any constructed field does.
 pub(crate) fn primitive_adapter_owner(
     module: &BodyIrModule,
     slot: &CanonicalSymbolId,
     receiver: &PlanType,
     close: impl Fn(&IncanType) -> Result<PlanType, String>,
 ) -> Result<Option<usize>, String> {
+    let lent = clone_referent_type(receiver);
+    let receiver = lent.as_ref().unwrap_or(receiver);
     let mut selected: Option<usize> = None;
     for (owner, declaration) in module.nominal_declarations.iter().enumerate() {
         for adoption in &declaration.trait_adoptions {

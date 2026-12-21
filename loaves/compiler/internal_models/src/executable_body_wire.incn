@@ -32,7 +32,7 @@ from executable_graph_schema import (
 from crumb_rows import ModelField, model_description
 
 const BODY: bytes = b"\x02\xff\x73\xc4\xb3\x17\x00"
-const PLAN_ROSTER: bytes = b"plnrs7\x00"
+const PLAN_ROSTER: bytes = b"plnrs8\x00"
 const PLAN_DEFAULTS: bytes = b"plndfs\x00"
 pub const EXECUTABLE_GRAPH_INPUT: str = "executable-graph-format"
 pub const EXECUTABLE_GRAPH_FORMAT: bytes = b"incan.graph.checked-executable/1"
@@ -134,7 +134,7 @@ pub def prepare_namespace_plan_roster_reader() -> Result[PreparedWireReader, str
         ModelField(identity=b"owners", name="parameters", storage="list<tuple<string,u64>>"),
         ModelField(identity=b"values", name="computations", storage="list<record@662b734568fa>"),
     ]))
-    descriptions.append(model_description(PLAN_ROSTER, "incan.compiler.namespace-plan-roster/7", [
+    descriptions.append(model_description(PLAN_ROSTER, "incan.compiler.namespace-plan-roster/8", [
         ModelField(identity=EXECUTABLE_BODY_FIELD, name="module", storage="record@702749a1724a"),
         ModelField(identity=b"deflts", name="defaults", storage="record@706c6e646673"),
         ModelField(identity=b"scopes", name="scope_digests", storage="list<option<binary>>"),

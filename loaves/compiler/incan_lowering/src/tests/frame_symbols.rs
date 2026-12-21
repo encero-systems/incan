@@ -63,6 +63,7 @@ fn replayed(owner: &str, adopter: &str, start: usize, end: usize, params: Vec<Ca
         name: Some("self".into()),
         identity: None,
         ty: IncanType::Named(adopter.into()),
+        inferred_loan: false,
         origin: LocalOrigin::Receiver { mutable: false },
         scope: ScopeId(0),
         span: HirSourceSpan::new(start, end),

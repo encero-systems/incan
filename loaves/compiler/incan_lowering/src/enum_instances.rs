@@ -26,10 +26,24 @@ struct EnumInstances<'a> {
 
 impl<'a> EnumInstances<'a> {
     /// Queue the first occurrence of this layout, sharing its arguments with the membership index.
-    fn retain(&mut self, declaration: &'a EnumDeclaration, arguments: &[IncanType], ancestors: &[String]) {
+    ///
+    /// A use of a layout already queued adds nothing, so an enum can hold itself at a layout its own arguments name. A
+    /// new layout of an ancestor is refused, because its payload can grow at every step.
+    fn retain(
+        &mut self,
+        declaration: &'a EnumDeclaration,
+        arguments: &[IncanType],
+        ancestors: &[String],
+    ) -> Result<(), String> {
         let known = self.arguments.entry(&declaration.canonical).or_default();
         if known.contains(arguments) {
-            return;
+            return Ok(());
+        }
+        if ancestors.contains(&declaration.canonical.render_compact()) {
+            return Err(format!(
+                "unsupported Body IR recursive enum payload instantiation on {}",
+                declaration.carrier_name()
+            ));
         }
         let arguments = Arc::from(arguments);
         known.insert(Arc::clone(&arguments));
@@ -38,6 +52,7 @@ impl<'a> EnumInstances<'a> {
             arguments,
             ancestors: ancestors.to_vec(),
         });
+        Ok(())
     }
 }
 
@@ -135,13 +150,7 @@ fn collect_type<'a>(
                 if declaration.type_parameters.len() != args.len() {
                     return Err(format!("unsupported Body IR enum type argument arity on {base}"));
                 }
-                if ancestors.contains(&declaration.canonical.render_compact()) {
-                    return Err(format!(
-                        "unsupported Body IR recursive enum payload instantiation on {base}"
-                    ));
-                }
-                instances.retain(declaration, args, ancestors);
-                return Ok(());
+                return instances.retain(declaration, args, ancestors);
             }
         }
         IncanType::Tuple(elements) => {

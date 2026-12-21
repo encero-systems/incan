@@ -649,6 +649,7 @@ mod collect;
 mod collection_context;
 mod context_modules;
 mod decorated_bindings;
+pub(crate) use decorated_bindings::{DecoratorApplication, replacement_storage, wrapper as decorated_wrapper};
 mod entrypoint_effects;
 mod free_function_baseline;
 mod model_constants;

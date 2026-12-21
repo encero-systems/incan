@@ -790,6 +790,36 @@ pub fn generic_bound_not_satisfied(
     }
 }
 
+/// Report a call whose type argument is the caller's own type parameter, declared with a bound of the required name
+/// that names a different declaration.
+///
+/// The caller's parameter already carries a bound spelled `bound`, so neither implementing the trait nor widening the
+/// callee's bounds is the fix: the caller's bound must name the declaration the callee requires.
+pub fn generic_bound_names_another_declaration(
+    function_name: &str,
+    type_param: &str,
+    bound: &str,
+    actual: &str,
+    required_module: Option<&str>,
+    span: Span,
+) -> CompileError {
+    let source = match required_module {
+        Some(module) => format!("the '{bound}' from '{module}'"),
+        None => format!("the '{bound}' that '{function_name}' declares"),
+    };
+    CompileError::type_error(
+        format!(
+            "Call to '{}' violates generic bound: type parameter '{}' requires '{}' but got '{}'",
+            function_name, type_param, bound, actual
+        ),
+        span,
+    )
+    .with_hint(format!(
+        "'{actual}' is declared with a '{bound}' bound, but that '{bound}' is a different declaration from the one \
+         '{function_name}' requires; bound '{actual}' with {source}"
+    ))
+}
+
 /// Report which proof input a closed Rust trait obligation needs.
 pub fn rust_trait_evidence_missing(actual: &str, bound: &str, missing: &str, span: Span) -> CompileError {
     CompileError::type_error(

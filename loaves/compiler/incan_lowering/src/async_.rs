@@ -4,12 +4,12 @@ use incan_mir_plan_native::{
     Callee, CalleeKind, Carrier, EnumDeclaration, ExternalFunction, Function, Local, Operand, Parameter, Place,
     PlanType, Projection, SourceSpan, TerminatorKind, Unwind, block as plan_block, carrier_position,
 };
-use incan_semantics_core::body_ir::{Body, BodyIrModule};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParam};
 use incan_semantics_core::{
     IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
 };
 
-use crate::call_arguments::{CallFrame, stored_parameter_type_for_frame};
+use crate::call_arguments::{CallFrame, owned_collection, stored_parameter_type_for_frame};
 use crate::classes::{frame_type, function_name, is_named_program_entry, is_program_entry};
 use crate::entry_frames::AsyncRunner;
 use crate::explicit_arguments::direct_view_access;
@@ -81,7 +81,8 @@ pub fn async_test_name(native: &str) -> String {
 }
 
 /// Retain owned captures, including declaration-owned rest packs, and at most one nominal loan. A borrowed input
-/// is captured as its loan, which the future holds until it completes.
+/// is captured as its loan, which the future holds until it completes. A model or collection input left to inference
+/// is captured at the storage its evaluator receives: a collection the frame consumes is owned, any other is its loan.
 fn capture_types(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
@@ -104,13 +105,14 @@ fn capture_types(
         match parameter.input_access {
             IncanInputAccess::Shared | IncanInputAccess::InferredShared => ty = shared_receiver_type(ty)?,
             IncanInputAccess::Exclusive => ty = mutable_receiver_type(ty)?,
-            // The ordinary caller and evaluator already agree on nominal slot storage, including a `mut` loan.
-            IncanInputAccess::Inferred if matches!(ty, PlanType::Model(..)) => {
+            // The ordinary caller and evaluator already agree on nominal and collection slot storage, including a
+            // `mut` loan and an owned consumed collection.
+            IncanInputAccess::Inferred if matches!(ty, PlanType::Model(..)) || owned_collection(&ty) => {
                 ty = stored_parameter_type_for_frame(body, parameter, ty, generator)?;
             }
             _ => {}
         }
-        validate_collection_capture(parameter.kind, &ty)?;
+        validate_collection_capture(parameter, &ty)?;
         if matches!(ty, PlanType::ModelRef(..) | PlanType::ModelMutRef(..)) {
             loans += 1;
         }
@@ -125,9 +127,12 @@ fn capture_types(
     Ok(fields)
 }
 
-/// Rest parameters own their checked packs; ordinary collection parameters retain caller-owned borrows.
-fn validate_collection_capture(kind: IncanCallableParamKind, ty: &PlanType) -> Result<(), String> {
+/// Rest parameters own their checked packs and a consumed collection input is taken owned; any other collection
+/// parameter retains the caller-owned borrow.
+fn validate_collection_capture(parameter: &CallableParam, ty: &PlanType) -> Result<(), String> {
+    let kind = parameter.kind;
     match ty {
+        _ if parameter.native_owned => Ok(()),
         PlanType::List(..) if kind != IncanCallableParamKind::RestPositional => {
             Err("unsupported Body IR async borrowed list capture".into())
         }

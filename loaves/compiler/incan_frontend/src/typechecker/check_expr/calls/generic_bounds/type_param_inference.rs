@@ -400,6 +400,36 @@ impl TypeChecker {
         self.display_bound_refusal(func_name, type_param, actual_ty, call_span)
     }
 
+    /// Return the refusal for a type argument that is the caller's own type parameter, declared with a bound of the
+    /// required name that names another declaration. Its hint names the declaration to bound it with, never the
+    /// bound it already declares.
+    fn bound_naming_another_declaration(
+        &self,
+        func_name: &str,
+        type_param: &str,
+        bound: &crate::symbols::TypeBoundInfo,
+        bindings: &std::collections::HashMap<String, ResolvedType>,
+        actual_ty: &ResolvedType,
+        call_span: Span,
+    ) -> Option<CompileError> {
+        let actual = self.active_type_param_name(actual_ty)?;
+        let required = Self::type_bound_source_name(bound);
+        let declared = self
+            .innermost_type_param_bounds(actual)?
+            .iter()
+            .any(|declared| Self::type_bound_source_name(declared) == required);
+        declared.then(|| {
+            errors::generic_bound_names_another_declaration(
+                func_name,
+                type_param,
+                &self.type_bound_display(bound, bindings),
+                actual,
+                bound.module_path.as_ref().map(|path| path.join(".")).as_deref(),
+                call_span,
+            )
+        })
+    }
+
     /// Check resolved type arguments against the callee's requirements. A project's own calls may use body
     /// inference, and a compiled package needs a bound established by the caller's declaration.
     ///
@@ -488,7 +518,12 @@ impl TypeChecker {
                             continue;
                         }
                         let error = self
-                            .unsatisfied_display_bound(func_name, type_param, &bound.name, actual_ty, call_span)
+                            .bound_naming_another_declaration(
+                                func_name, type_param, bound, bindings, actual_ty, call_span,
+                            )
+                            .or_else(|| {
+                                self.unsatisfied_display_bound(func_name, type_param, &bound.name, actual_ty, call_span)
+                            })
                             .unwrap_or_else(|| {
                                 errors::generic_bound_not_satisfied(
                                     func_name,

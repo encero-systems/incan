@@ -327,16 +327,19 @@ model! { ConstructorTarget {
     binding: 0x80f70afeef3c,
 } }
 
-model! { DecoratedBinding {
-    original_body: 0xff7755c9334b,
-    initializer: 0xf9d7a792ac66,
-    initialization: 0x05fd548cb946,
+model! { DecoratedBindingRow {
+    frame: 0x9dff50df08c6,
+    storage: 0x49a25f9feefa,
+    application: 0x1fe289205936,
+    frame_scope: 0x093c63f0e426,
 } }
 
-sum! { DecoratedInitialization {
-    ModuleStorage = 0x3b5d8515afe5,
-    PerInstantiation = 0xdbe7375de591,
-    PerInvocation = 0x31bdb5284fc5,
+model! { DecoratorApplication {
+    return_type: 0x407ddf95ec74,
+    locals: 0xe9e8d4b193cf,
+    scopes: 0x56b3669c3a19,
+    block: 0x496aca80e4d8,
+    callable_representation: 0x341a2ec3997c,
 } }
 
 model! { DefaultComputation {
@@ -676,6 +679,7 @@ model! { LocalDecl {
     name: 0x82a3537ff0db,
     identity: 0x689f6a627384,
     ty: 0x4f9db7f8e506,
+    inferred_loan: 0xe9e53606142e,
     origin: 0x181fdd46fc4a,
     scope: 0x5f161c914988,
     span: 0x37a0025aa1f2,

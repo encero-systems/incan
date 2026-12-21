@@ -7,6 +7,58 @@ use super::{
 };
 use crate::typechecker::MethodDecoratorReceiverRole;
 use incan_lang::lang::decorators;
+use std::sync::Arc;
+
+/// The parts of a replacement initializer that its decorator chain adds to the original declaration.
+///
+/// The initializer is the original declaration without parameters, with this result type, frame and statements: it
+/// evaluates the chain once against the original callable value.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DecoratorApplication {
+    pub(crate) return_type: IncanType,
+    pub(crate) locals: Vec<bir::LocalDecl>,
+    pub(crate) scopes: Vec<bir::ScopeInfo>,
+    pub(crate) block: Arc<bir::Block>,
+    pub(crate) callable_representation: Option<bir::CallableRepresentation>,
+}
+
+impl DecoratorApplication {
+    /// Separate the application from an initializer, whose other fields are its original's.
+    pub(crate) fn of(initializer: &bir::Body) -> Self {
+        Self {
+            return_type: initializer.return_type.clone(),
+            locals: initializer.locals.clone(),
+            scopes: initializer.scopes.clone(),
+            block: Arc::clone(&initializer.block),
+            callable_representation: initializer.callable_representation.clone(),
+        }
+    }
+
+    /// Complete the replacement initializer of this original declaration.
+    pub(crate) fn initializer(self, original: &bir::Body) -> bir::Body {
+        let mut body = original.clone();
+        body.return_type = self.return_type;
+        // Applying decorators initializes a callable value synchronously even when the original callable constructs a
+        // future. Async-ness belongs only to the separately retained original body.
+        body.is_async = false;
+        body.locals = self.locals;
+        body.params.clear();
+        body.param_locals.clear();
+        body.scopes = self.scopes;
+        body.block = self.block;
+        body.callable_representation = self.callable_representation;
+        body
+    }
+}
+
+/// Declare the storage a replacement initializes, under its original declaration's identity.
+pub(crate) fn replacement_storage(original: &bir::Body, initializer: bir::Body) -> Option<bir::StaticDeclaration> {
+    Some(bir::StaticDeclaration {
+        canonical: original.canonical.clone()?,
+        ty: initializer.return_type.clone(),
+        initial: bir::StaticInitializer::Computed(Box::new(initializer)),
+    })
+}
 
 /// Admit a checked, nongeneric nominal method chain whose passing signature has unchanged inputs.
 pub(super) fn supports_method(method: &ast::MethodDecl, owner: &str, type_info: &TypeCheckInfo) -> bool {
@@ -272,14 +324,12 @@ fn retain_binding(
     retained: &mut Vec<bir::DecoratedBinding>,
     statics: &mut Vec<bir::StaticDeclaration>,
 ) {
-    let Some(canonical) = body.canonical.clone() else {
+    if body.canonical.is_none() {
         return;
-    };
+    }
     let initializer = initializer(decorators, span, facts, body, &original_ty, &ty);
-    let replacement = bir::StaticDeclaration {
-        canonical,
-        ty: initializer.return_type.clone(),
-        initial: bir::StaticInitializer::Computed(Box::new(initializer)),
+    let Some(replacement) = replacement_storage(body, initializer) else {
+        return;
     };
     let original_body = body.clone();
     if let Some(wrapper) = wrapper(&original_body, &replacement) {
@@ -395,32 +445,29 @@ fn initializer(
             }),
         _ => None,
     };
-    let mut body = original.clone();
-    body.return_type = returned_type.unwrap_or(replacement_ty).clone();
+    let return_type = returned_type.unwrap_or(replacement_ty).clone();
     statements.push(bir::Statement {
         kind: bir::StatementKind::Return { value: Some(value) },
         span: hir_span(span),
     });
-    // Applying decorators initializes a callable value synchronously even when the original callable constructs a
-    // future. Async-ness belongs only to the separately retained original body.
-    body.is_async = false;
-    body.locals = builder.locals;
-    body.params.clear();
-    body.param_locals.clear();
-    body.scopes = builder.scopes;
-    body.block = bir::Block {
-        scope,
-        stmts: statements,
+    DecoratorApplication {
+        return_type,
+        locals: builder.locals,
+        scopes: builder.scopes,
+        block: bir::Block {
+            scope,
+            stmts: statements,
+        }
+        .into(),
+        callable_representation: Some(bir::CallableRepresentation {
+            callable_result_dependency: Default::default(),
+            function_pointer_locals: builder.function_pointer_locals,
+            closure_holding_locals: Vec::new(),
+            closure_holding_parameters: Vec::new(),
+            closure_holding_return: false,
+        }),
     }
-    .into();
-    body.callable_representation = Some(bir::CallableRepresentation {
-        callable_result_dependency: Default::default(),
-        function_pointer_locals: builder.function_pointer_locals,
-        closure_holding_locals: Vec::new(),
-        closure_holding_parameters: Vec::new(),
-        closure_holding_return: false,
-    });
-    body
+    .initializer(original)
 }
 
 /// Lower one validated decorator application, preserving a named refusal for any missing expression or signature.
@@ -557,7 +604,7 @@ fn forwarded_arguments(body: &bir::Body) -> Vec<bir::Operand> {
 }
 
 /// Build the visible callable with the final checked signature; every invocation reads the initialized replacement.
-fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option<bir::Body> {
+pub(crate) fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option<bir::Body> {
     let IncanType::Function { params, return_type } = replacement.ty.callable_view_signature() else {
         return None;
     };
@@ -592,6 +639,7 @@ fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option
         name: None,
         identity: None,
         ty: replacement.ty.clone(),
+        inferred_loan: false,
         origin: bir::LocalOrigin::Temporary,
         scope,
         span: body.span,
@@ -602,6 +650,7 @@ fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option
         name: None,
         identity: None,
         ty: body.return_type.clone(),
+        inferred_loan: false,
         origin: bir::LocalOrigin::Temporary,
         scope,
         span: body.span,

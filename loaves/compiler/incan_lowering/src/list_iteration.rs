@@ -683,12 +683,16 @@ fn slice_item(
     Ok(())
 }
 
-/// Report whether a loop item is a shared reference to its model, source enum or text element.
+/// Report whether a loop item is a shared reference to its model, enum, text, collection or tuple element.
 pub(crate) fn is_shared_item(item: &PlanType, element: &PlanType) -> bool {
     match (item, element) {
         (PlanType::ModelRef(owner, _), PlanType::Model(source, _)) => owner == source,
         (PlanType::EnumRef(owner, _), PlanType::Enum(source, _)) => owner == source,
         (PlanType::StringRef, PlanType::String) => true,
+        (
+            PlanType::ListRef(..) | PlanType::DictRef(..) | PlanType::SetRef(_) | PlanType::TupleRef(_),
+            PlanType::List(..) | PlanType::Dict(..) | PlanType::Set(_) | PlanType::Tuple(_),
+        ) => shared_receiver_type(element.clone()).is_ok_and(|reference| reference == *item),
         _ => false,
     }
 }

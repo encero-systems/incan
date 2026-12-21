@@ -295,7 +295,7 @@ fn declare_spread(
     }
     let supplied = spread_storage(frame, source, stored, destination, intrinsics, span, externals, effects)?;
     if let Some((leaf, depth)) = list_shape(destination) {
-        externals.push(crate::list_values::extend_list_declaration(&leaf, depth, span));
+        externals.push(crate::list_values::move_into_list_declaration(&leaf, depth, span));
     } else {
         let (_, declaration) = collection_extension(destination, &supplied, span)?;
         externals.push(declaration);

@@ -10,11 +10,19 @@ pub(in crate::body_ir) fn checked_seed(source: &str) -> Result<CheckedSeed, Box<
 
 /// Check a standalone seed whose callable annotations use the SDK prelude.
 pub(super) fn checked_callable_seed(source: &str) -> Result<CheckedSeed, Box<dyn std::error::Error>> {
+    checked_callable_seed_with_rust(source, Default::default())
+}
+
+/// Prepare the callable seed with `facts` standing in for the Rust items that `source` imports.
+pub(super) fn checked_callable_seed_with_rust(
+    source: &str,
+    facts: std::collections::BTreeMap<String, incan_lang::interop::RustItemMetadata>,
+) -> Result<CheckedSeed, Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
+    let mut loaves = crate::typechecker::diagnostic_test_support::callable_prelude(directory.path())?;
+    std::sync::Arc::make_mut(&mut loaves).add_rust_facts(&Default::default(), facts);
     let mut checker = TypeChecker::new();
-    checker.set_loaves(crate::typechecker::diagnostic_test_support::callable_prelude(
-        directory.path(),
-    )?);
+    checker.set_loaves(loaves);
     seed_with(source, checker)
 }
 

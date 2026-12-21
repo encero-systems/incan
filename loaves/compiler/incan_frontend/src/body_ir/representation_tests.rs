@@ -32,6 +32,7 @@ mod native_payloads;
 mod never_defaults;
 mod never_operands;
 mod read_patterns;
+mod rest_packs;
 mod seed;
 mod shared_loans;
 mod stored_collection_inputs;

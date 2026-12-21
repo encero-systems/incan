@@ -155,3 +155,46 @@ fn a_caller_copies_an_owned_collection_argument_only_when_it_keeps_it() -> Resul
     assert!(!through_value.contains("nsupported"), "{through_value}");
     Ok(())
 }
+
+const ASYNC_SOURCE: &str = r#"
+model Bag:
+    items: list[int]
+
+async def stored_later(values: list[int]) -> Bag:
+    return Bag(items=values)
+
+async def counted_later(values: list[int]) -> int:
+    return len(values)
+
+async def call_later() -> int:
+    bag = await stored_later([1, 2])
+    kept = [3]
+    total = await counted_later(kept)
+    return len(bag.items) + total + len(kept)
+"#;
+
+/// An async frame's future owns a collection input the frame consumes and holds the loan of one it only reads. The
+/// evaluator receives each capture at that storage, and neither it nor the caller copies the collection.
+#[test]
+fn an_async_frame_captures_a_collection_input_at_its_passing() -> Result<(), Box<dyn std::error::Error>> {
+    let plan = super::borrowed_plans::lowered(ASYNC_SOURCE)?;
+    let (stored, blocks) = plan_of(&plan, "__incan_async_body_stored_later")?;
+    assert!(
+        stored.contains("List(Int") && !stored.contains("ListRef("),
+        "{stored}: {blocks}"
+    );
+    let (counted, blocks) = plan_of(&plan, "__incan_async_body_counted_later")?;
+    assert!(counted.contains("ListRef("), "{counted}: {blocks}");
+    for name in [
+        "__incan_async_body_stored_later",
+        "__incan_async_body_counted_later",
+        "__incan_async_body_call_later",
+    ] {
+        let (_, blocks) = plan_of(&plan, name)?;
+        assert!(
+            !blocks.contains("clone_list") && !blocks.contains("[]::to_vec"),
+            "{name} copies a collection: {blocks}"
+        );
+    }
+    Ok(())
+}

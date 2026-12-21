@@ -11,7 +11,7 @@ use incan_frontend::loaf_index::LoafIndex;
 use incan_lowering::{
     BodyExecution, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts,
 };
-use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation, LoafCallable};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
@@ -31,14 +31,24 @@ struct PublishedMember {
 type ResidentBodies = BTreeMap<CanonicalSymbolId, BTreeMap<CheckedBodyRole, BodyExecution>>;
 
 /// Attach checked Loaf implementations already resident in the process that owns rustc.
+///
+/// The unit has already joined every module's checked callables into its entry module, so each dependency's frames are
+/// projected against the entry's inventory.
 pub(super) fn install_resident_loaf_receipts(
     program: &mut super::CheckedProgram,
     recorded: &mut RecordedLayouts,
 ) -> Result<BTreeMap<String, Arc<NativeLoafReceipt>>, String> {
     let published = &mut program.dependencies.checked_callables;
+    let (dependencies, own) = program.modules.split_at_mut(program.own);
+    let callables = program
+        .entry
+        .checked_sub(program.own)
+        .and_then(|entry| own.get(entry))
+        .map(|entry| entry.loaf_callables.as_slice())
+        .ok_or("selected Body IR entry is missing")?;
     let mut receipts = BTreeMap::new();
-    for module in &mut program.modules[..program.own] {
-        if let Some(selected) = NativeLoafReceipt::install_resident(module, published, recorded)? {
+    for module in dependencies {
+        if let Some(selected) = NativeLoafReceipt::install_resident(module, callables, published, recorded)? {
             receipts.insert(module.module_id.path().to_owned(), selected);
         }
     }
@@ -84,13 +94,14 @@ impl NativeLoafReceipt {
     /// Move the implementations already decoded during checking into their native owner without reopening a range.
     pub(super) fn install_resident(
         module: &mut BodyIrModule,
+        callables: &[LoafCallable],
         published: &mut PublishedCallableRanges,
         recorded: &mut RecordedLayouts,
     ) -> Result<Option<Arc<Self>>, String> {
         let Some(receipt) = Self::select_members(module, published)? else {
             return Ok(None);
         };
-        let nominals = incan_lowering::namespace_nominal_frames(module);
+        let nominals = incan_lowering::namespace_nominal_frames(module, callables);
         let mut bodies = ResidentBodies::new();
         for (frame, role) in module.executable_roles_mut() {
             let member = frame

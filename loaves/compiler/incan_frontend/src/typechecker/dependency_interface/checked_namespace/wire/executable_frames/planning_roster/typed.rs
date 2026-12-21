@@ -7,7 +7,7 @@ use incan_semantics_core::body_ir::{BodyIrModule, CallableParamDefault, DefaultC
 use internal_models::{MappedView, PreparedWireReader};
 use internal_models_native::namespace_rows::{IndexedCheckedList, encode_prepared_checked_projection};
 
-use super::super::super::{Cell, Project, restore_executable_module_value, to_atom, to_cell};
+use super::super::super::{Cell, Project, executable_module_value, restore_executable_module_value, to_atom, to_cell};
 use super::super::field;
 use super::{NamespacePlanningError, ScopeDirectory, has_deferred_declaration, validate_scope_slots};
 
@@ -63,7 +63,7 @@ pub(super) fn encode_roster(
         })
         .collect::<Result<_, String>>()?;
     let row = Cell::Record(vec![
-        (field(b"bodyir"), module.project()),
+        (field(b"bodyir"), executable_module_value(module)?),
         (field(b"deflts"), defaults),
         (field(b"scopes"), Cell::List(digests)),
         (field(b"slots_"), usize::project_list(slots)),

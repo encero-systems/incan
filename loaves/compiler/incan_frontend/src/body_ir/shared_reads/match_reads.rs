@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::call_proofs::{Checks, Proof};
 use super::read_rules::readonly_proof;
 use super::{
-    Candidate, CollectionTypeId, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir,
-    borrowed, retain_shared_temporaries, scalar_projection, uses, walk, walk_mut,
+    Candidate, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir, borrowed,
+    retain_shared_temporaries, scalar_projection, uses, walk, walk_mut,
 };
 use crate::body_ir::SemanticSourceTargetKind;
 use crate::body_ir::match_::visit_pattern_bindings;
@@ -96,9 +96,8 @@ pub(super) fn retain_borrowed_payload_bindings(
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
 ) {
-    // An open payload type has no settled shared form, and a loan must not be held across a suspension.
-    let lend_payloads = body.type_parameters.is_empty()
-        && body.nominal_instantiation.is_empty()
+    // A loan must not be held across a suspension, and a lowering-derived instance has already settled its loans.
+    let lend_payloads = body.nominal_instantiation.is_empty()
         && body.trait_default_instantiation.is_none()
         && !body.is_async
         && !body.is_generator();
@@ -253,7 +252,7 @@ fn lendable_arm_bindings(
                             && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
                     }))
                 } else {
-                    lendable_payload(&local.ty, identities)
+                    lendable_value(&local.ty, identities)
                 }
             })
         {
@@ -263,24 +262,22 @@ fn lendable_arm_bindings(
     bindings
 }
 
-/// Text, a list, or a model or enum: a payload lowering lends in place. A native item keeps its checked payload
-/// transfer.
-fn lendable_payload(ty: &IncanType, identities: &bir::SharedIdentities) -> bool {
-    lendable_value(ty, identities) || ty.collection_arguments(CollectionTypeId::List).is_some()
-}
-
-/// Text, or a model or enum of this project or a library, selected by its retained identity rather than its spelling:
-/// a value lowering lends as a shared reference to it.
+/// Whether lowering lends a loop item or a match payload of this type in place: text, bytes, a collection, a tuple, an
+/// Option or Result, or a model or enum of this project or a library, plain or instantiated. A nominal is selected by
+/// its retained identity rather than its spelling, so a native item keeps its checked transfer. A plain type parameter
+/// can be lent too, and each instance lends it where its argument is such a value (RFC 164).
 pub(super) fn lendable_value(ty: &IncanType, identities: &bir::SharedIdentities) -> bool {
     match ty {
-        IncanType::Primitive(IncanPrimitiveType::Str) => true,
-        IncanType::Named(name) => identities.get(name).is_some_and(|identity| {
-            matches!(
-                identity.kind,
-                SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Enum
-            ) && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
-        }),
-        _ => false,
+        IncanType::TypeVar(_) => true,
+        IncanType::Named(name) | IncanType::Generic { base: name, .. } if ty.collection().is_none() => {
+            identities.get(name).is_some_and(|identity| {
+                matches!(
+                    identity.kind,
+                    SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Enum
+                ) && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+            })
+        }
+        _ => ty.lends_as_type_argument(),
     }
 }
 
@@ -309,8 +306,9 @@ pub(in crate::body_ir) fn lend_payload_bindings(pattern: &mut bir::Pattern, lent
     }
 }
 
-/// Give each lent local a reference to its type. A text local's compiler temporaries become loans of it first, as a
-/// lent text parameter's do, while its type still names the owner they would otherwise copy.
+/// Record each lent local's loan as inferred and give the local a reference to its type. A plain type parameter keeps
+/// its type, because only an instance knows whether its argument is lent. A text local's compiler temporaries become
+/// loans of it first, as a lent text parameter's do, while its type still names the owner they would otherwise copy.
 pub(super) fn lend_locals(
     body: &mut bir::Body,
     lent: &[bir::LocalId],
@@ -322,7 +320,10 @@ pub(super) fn lend_locals(
         retain_shared_temporaries(body, local, signatures, field_types, candidates);
     }
     for local in body.locals.iter_mut().filter(|local| lent.contains(&local.id)) {
-        local.ty = IncanType::Ref(Box::new(local.ty.clone()));
+        local.inferred_loan = true;
+        if !matches!(local.ty, IncanType::TypeVar(_)) {
+            local.ty = IncanType::Ref(Box::new(local.ty.clone()));
+        }
     }
 }
 

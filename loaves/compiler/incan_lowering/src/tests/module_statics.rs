@@ -207,6 +207,7 @@ fn checked_binary_storage_operands() -> Result<(), String> {
         name: None,
         identity: None,
         ty: body.return_type.clone(),
+        inferred_loan: false,
         origin: LocalOrigin::Temporary,
         scope: ScopeId(0),
         span: body.span,

@@ -114,6 +114,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     last_use = true;
                     self.native_enum_payload_bindings.insert(local);
                 }
+                // A field of a model the frame owns may leave it at the owner's last read, as a field read does.
+                // Liveness decides that once the arm body is known.
+                if self.pattern_access == PatternAccess::Ordinary
+                    && fact == bir::OwnershipFact::Borrow
+                    && self.field_may_leave_owner(place, expected_ty)
+                {
+                    self.pattern_transfer_candidates.insert(local);
+                }
                 // An arm changes this part of the scrutinee through the name, so the name borrows the part itself. A
                 // name written `mut` borrows a scalar part too: its assignments write through to the place (RFC 129).
                 if self.pattern_access == PatternAccess::InPlace

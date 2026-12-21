@@ -768,26 +768,29 @@ impl TypeChecker {
         if matches!(actual, ResolvedType::Function(..)) {
             let receiver = self
                 .native_closure_origin(expression)
-                .map_or(CallableReceiver::Shared, |origin| {
-                    // The invocation graph also moves that call's parameters and locals. Only a transfer of an
-                    // outer capture consumes the environment shared by later invocations.
-                    let captures = self.closure_captures(origin).unwrap_or_default();
-                    if self.type_info.closure_transfers(origin).any(|identity| {
-                        captures
-                            .iter()
-                            .any(|capture| capture.identity.as_ref() == Some(identity))
-                    }) {
-                        CallableReceiver::Consuming
-                    } else if captures.iter().any(|capture| capture.writes) {
-                        CallableReceiver::Mutable
-                    } else {
-                        CallableReceiver::Shared
-                    }
-                });
+                .map_or(CallableReceiver::Shared, |origin| self.closure_receiver(origin));
             return Some((Cow::Borrowed(actual), receiver));
         }
         self.adopted_callable_signature(actual)
             .map(|(signature, receiver)| (Cow::Owned(signature), receiver))
+    }
+
+    /// Read how the closure at `origin` uses its environment from its checked captures.
+    pub(super) fn closure_receiver(&self, origin: crate::ast::Span) -> CallableReceiver {
+        // The invocation graph also moves that call's parameters and locals. Only a transfer of an outer capture
+        // consumes the environment shared by later invocations.
+        let captures = self.closure_captures(origin).unwrap_or_default();
+        if self.type_info.closure_transfers(origin).any(|identity| {
+            captures
+                .iter()
+                .any(|capture| capture.identity.as_ref() == Some(identity))
+        }) {
+            CallableReceiver::Consuming
+        } else if captures.iter().any(|capture| capture.writes) {
+            CallableReceiver::Mutable
+        } else {
+            CallableReceiver::Shared
+        }
     }
 
     /// Read the nominal adoption and receiver from the canonical declaration, including imported adopters.

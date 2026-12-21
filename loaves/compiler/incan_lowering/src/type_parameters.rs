@@ -312,6 +312,7 @@ fn instantiate_frame(
     for local in &mut result.locals {
         local.ty = instantiated_local_type(body, &local.ty, &storage)?;
     }
+    settle_inferred_loans(&body.locals, &mut result.locals);
     for parameter in &mut result.params {
         *parameter = instantiate_declaration_parameter(body, parameter, &storage)?;
     }
@@ -417,21 +418,58 @@ pub fn close_result_requirements(body: &mut Body, names: &[String], arguments: &
     Ok(())
 }
 
-/// Close a callable parameter with its frame's checked arguments and preserve its generic value ABI.
+/// Close a callable parameter with its frame's checked arguments and preserve its generic value ABI. A lent `T` input
+/// stays lent where its argument has a shared form ([`lends_instantiated_input`]) and is passed by value otherwise.
 pub fn instantiate_parameter(
     parameter: &CallableParam,
     names: &[String],
     arguments: &[IncanType],
 ) -> Result<CallableParam, String> {
+    use incan_semantics_core::IncanInputAccess::{Inferred, InferredShared};
     let concrete = substitute(&parameter.ty, names, arguments)?;
     let mut result = parameter.clone();
     result.ty = concrete.clone();
-    if parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred
-        && owns_instantiated_collection(&parameter.ty, parameter.mutable, &concrete)
-    {
+    if parameter.input_access == InferredShared && !lends_instantiated_input(&parameter.ty, &concrete) {
+        result.input_access = Inferred;
+    }
+    if result.input_access == Inferred && owns_instantiated_collection(&parameter.ty, parameter.mutable, &concrete) {
         result.native_owned = true;
     }
     Ok(result)
+}
+
+/// Whether a lent input whose type names a type parameter keeps its loan at `concrete`: a type still open, or one an
+/// instance lends ([`IncanType::lends_as_type_argument`]). Every other type keeps the by-value input a nongeneric frame
+/// gives it.
+fn lends_instantiated_input(formal: &IncanType, concrete: &IncanType) -> bool {
+    formal == concrete || !crate::nominal_frames::closed_type(concrete) || concrete.lends_as_type_argument()
+}
+
+/// Lend each inferred loan of a plain type parameter that closing `template` into `closed` gave a type an instance
+/// lends (RFC 164). A loop or a match then binds the local through its element's or payload's shared reference, in the
+/// form a written `Borrowed` of that type has. A Rust type keeps the local's value, because it can change behind a
+/// shared reference while the local is still read. A type parameter this step leaves open keeps its loan for the step
+/// that closes it.
+pub(crate) fn settle_inferred_loans(template: &[LocalDecl], closed: &mut [LocalDecl]) {
+    for (formal, local) in template.iter().zip(closed) {
+        if local.inferred_loan
+            && matches!(formal.ty, IncanType::TypeVar(_))
+            && local.ty.lends_as_type_argument()
+            && !is_rust_item(&local.ty)
+        {
+            local.ty = IncanType::Ref(Box::new(local.ty.clone()));
+        }
+    }
+}
+
+/// Whether a checked type is a Rust item, plain or instantiated.
+fn is_rust_item(ty: &IncanType) -> bool {
+    match ty {
+        IncanType::Named(path) | IncanType::Generic { base: path, .. } => {
+            incan_semantics_core::body_ir::rust_item_identity(path).is_some()
+        }
+        _ => false,
+    }
 }
 
 /// Keep a generic value's owned ABI after substitution; written collection parameters retain source borrowing.

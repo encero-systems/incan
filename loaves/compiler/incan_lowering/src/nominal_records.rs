@@ -6,8 +6,8 @@ use incan_mir_plan_native::{
     describe_nominals, encode_checked_layout, product_nominals, unit_nominals,
 };
 use incan_semantics_core::body_ir::{
-    BodyIrModule, EnumDeclaration as SourceEnum, LinkedLayoutWitness, NominalDeclaration, StaticDeclaration,
-    StaticInitializer,
+    BodyIrModule, EnumDeclaration as SourceEnum, LinkedLayoutWitness, LoafCallable, NominalDeclaration,
+    StaticDeclaration, StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness, semantic_digest};
@@ -263,15 +263,16 @@ impl RecordedLayouts {
     }
 
     /// Admit the declaration facts for a fresh authored module that has no graph companion.
-    /// When a graph reader already admitted the module, its declaration authority stays selected.
-    pub fn admit_authored_frames(&mut self, module: &BodyIrModule) {
+    /// When a graph reader already admitted the module, its declaration authority stays selected. `callables` is the
+    /// checked callable inventory that declares the module's Rust callees.
+    pub fn admit_authored_frames(&mut self, module: &BodyIrModule, callables: &[LoafCallable]) {
         let owner = module.module_id.path();
         if !self.has_source_roster(owner) {
             self.frames.insert(
                 owner.to_owned(),
                 Arc::new(RecordedPlanFrames::Produced {
                     frames: Vec::new(),
-                    nominals: crate::namespace_nominal_frames(module),
+                    nominals: crate::namespace_nominal_frames(module, callables),
                     revision: None,
                 }),
             );

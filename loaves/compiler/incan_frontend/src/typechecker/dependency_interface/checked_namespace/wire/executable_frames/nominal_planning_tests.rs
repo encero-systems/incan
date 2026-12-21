@@ -532,8 +532,11 @@ fn check_native_operands(frame: &mut NominalFrameFacts) -> Result<(), String> {
     frame.demands.native_calls[0].result = Some(frame.local_count);
     let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert_eq!(
-        decode_nominal_frames(&encoded).err().as_deref(),
-        Some("namespace demand names a local outside its authored frame")
+        decode_nominal_frames(&encoded).err(),
+        Some(format!(
+            "namespace demand names a local outside its authored frame: native call in `{}`",
+            frame.owner
+        ))
     );
     frame.demands.native_calls[0].result = Some(1);
     frame.demands.native_calls.push(super::NativeCallFacts {
@@ -587,6 +590,16 @@ fn check_native_operands(frame: &mut NominalFrameFacts) -> Result<(), String> {
     let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert!(encoded.starts_with(b"NSNT\x37"));
     assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
+    // A receiverless trait slot names the type parameter whose closed argument selects its implementation.
+    let selected = &mut frame.demands.native_calls[1];
+    selected.receiver = None;
+    selected.arguments = vec![IncanType::TypeVar("K".into())];
+    selected.trait_arguments = Some(Vec::new());
+    let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
+    assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
+    let selected = &mut frame.demands.native_calls[1];
+    selected.receiver = Some(0);
+    selected.arguments = Vec::new();
     frame.demands.native_calls[1].trait_arguments = None;
     Ok(())
 }
@@ -611,8 +624,11 @@ fn check_collection_and_clone_fields(frame: &mut NominalFrameFacts) -> Result<()
     frame.demands.collection_calls[0].local = frame.local_count;
     let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert_eq!(
-        decode_nominal_frames(&encoded).err().as_deref(),
-        Some("namespace demand names a local outside its authored frame")
+        decode_nominal_frames(&encoded).err(),
+        Some(format!(
+            "namespace demand names a local outside its authored frame: collection call in `{}`",
+            frame.owner
+        ))
     );
     frame.demands.collection_calls[0].local = 1;
     frame.demands.clone_calls.push(super::CloneCallFacts {

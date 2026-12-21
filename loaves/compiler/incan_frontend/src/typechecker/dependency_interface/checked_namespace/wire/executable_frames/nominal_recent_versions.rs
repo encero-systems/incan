@@ -227,7 +227,7 @@ fn native_call_version(call: &NativeCallFacts) -> Option<Version> {
         Some(Version::AssociatedApplications)
     } else if call.future_site.is_some() {
         Some(Version::FutureSites)
-    } else if call.has_method_selection() {
+    } else if call.has_method_selection() || call.static_trait_receiver().is_some() {
         Some(Version::SelectedMethods)
     } else {
         None

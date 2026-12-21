@@ -139,7 +139,7 @@ mod checked_fixture {
             .find(|module| module.bodies.iter().any(|body| body.name == "read"))
             .ok_or("sibling scalar fixture lost its reader module")?;
         assert!(reader.static_declarations.is_empty());
-        let frames = incan_lowering::namespace_nominal_frames(reader);
+        let frames = incan_lowering::namespace_nominal_frames(reader, &reader.loaf_callables);
         let restored = decode_nominal_frames(&encode_nominal_frames(&frames)?)?;
         assert_eq!(restored, frames);
         let frame = restored
@@ -230,7 +230,7 @@ mod checked_fixture {
         let mut stored_walk = false;
         let mut stored_restore = false;
         for module in &program.modules[program.own..] {
-            let facts = incan_lowering::namespace_nominal_frames(module);
+            let facts = incan_lowering::namespace_nominal_frames(module, &module.loaf_callables);
             let restored = decode_nominal_frames(&encode_nominal_frames(&facts)?)?;
             assert_eq!(restored, facts);
             stored_walk |= restored.iter().any(|frame| {

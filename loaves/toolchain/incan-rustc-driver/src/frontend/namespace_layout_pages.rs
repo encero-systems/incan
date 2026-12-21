@@ -54,7 +54,7 @@ pub(super) struct SelectedPlanning {
     receiver_rows: Mutex<Option<ReceiverRows>>,
 }
 
-/// Declaration rows decoded by this request, or its single admitted projection from a legacy companion.
+/// Declaration rows decoded by this request, or its single admitted projection from a positional roster.
 enum ReceiverRows {
     Positioned(Box<PositionedDeclarations>),
     Legacy(Arc<NamespaceReceiverRow>),
@@ -273,18 +273,12 @@ impl NamespacePlanningSource for SelectedPlanning {
             .lock()
             .map_err(|_| NamespacePlanningError::Admission("receiver declaration selection lock is poisoned".into()))?;
         if rows.is_none() {
-            *rows = Some(
-                match self
-                    .read()?
-                    .declaration_index()
-                    .map_err(NamespacePlanningError::Projection)?
-                {
-                    Some(index) => ReceiverRows::Positioned(Box::new(self.roster()?.positioned(index)?)),
-                    None => ReceiverRows::Legacy(Arc::new(NamespaceReceiverRow::Legacy(
-                        self.plan_roster(NamespaceDeclarationUse::ReceiverInheritance, None)?,
-                    ))),
-                },
-            );
+            *rows = Some(match self.roster()?.positioned()? {
+                Some(rows) => ReceiverRows::Positioned(Box::new(rows)),
+                None => ReceiverRows::Legacy(Arc::new(NamespaceReceiverRow::Legacy(
+                    self.plan_roster(NamespaceDeclarationUse::ReceiverInheritance, None)?,
+                ))),
+            });
         }
         match rows
             .as_mut()
