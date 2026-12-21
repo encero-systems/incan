@@ -329,7 +329,7 @@ pub fn lower_closure(
     };
     let boxed = !capture_types.is_empty() || is_owned_callable(&target_type);
     let constructor = boxed.then(|| {
-        let (send, sync) = prepare_environment_storage(builder, &target, &capture_types, closure, &signature, &flags)?;
+        let (send, sync) = prepare_environment_storage(builder, &target, &capture_types, closure, &signature)?;
         Ok::<_, String>(ClosureConstructor::new(
             &format!("{name}_new"),
             &name,
@@ -401,7 +401,6 @@ fn prepare_environment_storage(
     captures: &[PlanType],
     closure: &ClosureExpression<'_>,
     signature: &[PlanType],
-    flags: &[bool],
 ) -> Result<(bool, bool), String> {
     if builder.function_pointer_locals.contains(&target.local) {
         return Err("unsupported Body IR capturing closure stored as a function pointer".into());
@@ -410,9 +409,6 @@ fn prepare_environment_storage(
     // An environment holding references lives no longer than their shortest borrow, which checking keeps
     // alive. Its object takes that common bound while each capture retains its independent source lifetime.
     let borrowing = captures.iter().any(borrowed_capture);
-    if borrowing && flags.contains(&true) {
-        return Err("unsupported Body IR closure holding borrowed captures with default parameters".into());
-    }
     match closure.native_storage {
         Some(storage) => {
             if borrowing && (storage.send || storage.sync) {

@@ -69,8 +69,10 @@ impl LiftedDeclaration {
         rust_items: Vec<String>,
     ) -> Result<(Vec<Self>, PlanType), String> {
         let mut signature = callable_signature(target)?;
+        // A supplied flag changes the call inputs, not how long the environment lives. Only an environment that is
+        // consumed or crosses threads has to own every capture.
         let borrowing = captures.iter().any(crate::closures::borrowed_capture);
-        if borrowing && site.requires_owned_environment() {
+        if borrowing && (site.consumes || site.send || site.sync) {
             return Err("unsupported Body IR closure holding borrowed captures in an owned environment".into());
         }
         if site.defaults.contains(&true) {

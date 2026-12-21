@@ -89,7 +89,11 @@ pub fn lower_callable_value(
     span: &SourceSpan,
 ) -> Result<(), String> {
     use internal_models_native::namespace_operation_sites::OperationInput;
-    if let Some(cursor) = &builder.operation_cursor {
+    // A binding's first value can add supplied flags to its signature, which the declared callable type lacks. The
+    // ordinary call binds them.
+    if !holds_supplied_flags(builder, &target.operand)
+        && let Some(cursor) = &builder.operation_cursor
+    {
         if let Some(claim) = cursor.claim(OperationInput::Callee) {
             return declared_callable::lower(builder, target, arguments, destination, &claim, span);
         }
@@ -113,6 +117,15 @@ pub fn lower_callable_value(
         destination,
         span,
     )
+}
+
+/// Whether a whole binding holds a callable whose defaulted parameters take a supplied flag.
+fn holds_supplied_flags(builder: &Builder, source: &PlaceOperand) -> bool {
+    source.place.projection.is_empty()
+        && source
+            .place
+            .local_id()
+            .is_some_and(|local| partial_flags(builder, builder.plan_local(local)).is_some())
 }
 
 /// Lend stable callable storage for diagnosing a missing declared value recipe.
