@@ -55,7 +55,13 @@ pub const STDLIB_DATA: &str = "data";
 pub const STDLIB_REFLECTION: &str = "reflection";
 
 /// Owning Loaf of the primitive reflection protocols and carriers.
-pub const STDLIB_PRIMITIVES_LOAF: &str = "incan_stdlib_primitives";
+pub const STDLIB_PRIMITIVES_LOAF: &str = "std/primitives";
+
+/// Owning Loaf of the data and collection namespaces.
+pub const STDLIB_DATA_LOAF: &str = "std/data";
+
+/// Owning Loaf of the native interoperation namespace.
+pub const STDLIB_INTEROP_LOAF: &str = "std/interop";
 
 /// Declaring module of the primitive reflection protocols and carriers, without the standard import root.
 pub const PRIMITIVE_REFLECTION_MODULE: &[&str] = &["primitives", STDLIB_REFLECTION];
@@ -189,7 +195,7 @@ pub const STDLIB_REGISTRY: &str = "registry";
 /// Standard-library namespace that owns host capability declarations and denial errors.
 pub const STDLIB_RUNTIME: &str = "runtime";
 /// The bundled standard package that owns the host capability catalog.
-pub const HOST_AUTHORITY_PACKAGE: &str = "incan_stdlib_primitives";
+pub const HOST_AUTHORITY_PACKAGE: &str = STDLIB_PRIMITIVES_LOAF;
 /// Nominal error that a provider operation must be able to return when authority is refused.
 pub const CAPABILITY_DENIED_TYPE_NAME: &str = "CapabilityDenied";
 /// A checked source capability restriction value, applied by a standard dispatch boundary.

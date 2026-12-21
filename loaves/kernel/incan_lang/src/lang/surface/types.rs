@@ -872,12 +872,12 @@ mod tests {
             assert!(is_exported_from_module(id, "std.async"));
             assert!(is_exported_from_package(
                 id,
-                "incan_stdlib_primitives",
+                "std/primitives",
                 &["primitives".to_string(), "async".to_string(), "channel".to_string()],
             ));
             assert!(is_exported_from_package(
                 id,
-                "incan_stdlib_async",
+                "std/async",
                 &["async".to_string(), "channel".to_string()],
             ));
         }

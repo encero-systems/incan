@@ -4,6 +4,7 @@ from rust_release_pin import RUST_RELEASE
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from rust::std::time import Instant
+from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -526,11 +527,12 @@ def prepare_standard_package(
     driver = absolute(manifest_text(manifest, "driver")?, toolchain)
     sysroot = absolute(manifest_text(manifest, "sysroot")?, toolchain)
     requested_graph = codegraph_on_request(manifest)?
-    parent = toolchain.joinpath(f"loaves/{name}")
+    stem = artifact_stem(name)
+    parent = toolchain.joinpath("loaves").joinpath(stem)
     make_directory(parent)?
     temporary = io_result(TemporaryDirectory.try_new_with(f".{profile}.", "", Some(parent)))?
     staged = temporary.path()
-    unit = staged.joinpath(f"{name}.unit.json")
+    unit = staged.joinpath(f"{stem}.unit.json")
     phase = f"{phase_prefix}std-{package}-{profile}"
     environment = {"SELFBUILD_LIBRARY_OUTPUT": staged.0, "SELFBUILD_ADMITTED_STDLIB": admitted.0}
     prepared = helper_json(
@@ -595,7 +597,7 @@ def build_standard_wave(
     mut completed: set[str] = set()
     mut deferred: list[ReservedStep] = []
     for package in prepared:
-        if package.staged.joinpath(f"lib{package.name}.rustc-handoff").is_file():
+        if package.staged.joinpath(f"lib{native_crate_name(package.name)}.rustc-handoff").is_file():
             publication = standard_publication(context, helper, package)
             deferred.append(ReservedStep(child=publication, reservation=STANDARD_RESERVATION_BYTES))
             completed.add(package.name)
@@ -649,7 +651,10 @@ def compile_library_step(
     """Describe one native library compiler child that retains its graph from the same checked activation."""
     arguments_file = Path(f"{unit.0}.arguments")
     flags = lines(read(arguments_file)?)
-    arguments = ["--unit", unit.0, name, output.joinpath(f"lib{name}.rlib").0, sysroot.0, "--library"] + flags
+    crate_name = native_crate_name(name)
+    arguments = [
+        "--unit", unit.0, crate_name, output.joinpath(f"lib{crate_name}.rlib").0, sysroot.0, "--library",
+    ] + flags
     return Ok(
         Step(
             name=phase,
@@ -703,7 +708,7 @@ def require_requested_codegraph(requested: bool, directory: Path, name: str) -> 
     """Require a requested graph retained by the native compiler's existing checked activation."""
     if not requested:
         return Ok(None)
-    graph = directory.joinpath(f"{name}.incngraph")
+    graph = directory.joinpath(f"{artifact_stem(name)}.incngraph")
     if not graph.is_file():
         return Err(f"native compilation produced no requested graph: {graph.0}")
     return Ok(None)

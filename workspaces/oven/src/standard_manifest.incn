@@ -1,0 +1,23 @@
+"""Recognize manifests from the selected standard-library source layout."""
+
+from std.fs import Path
+from home_paths import toolchain_directory
+from request_environment import get_or
+
+
+pub def is_standard_manifest(manifest: str) -> bool:
+    """Grant local standard intent only to a member of the selected physical standard-library tree."""
+    if let Ok(path) = Path(manifest).resolve():
+        member = path.parent()
+        mut parent = member.parent()
+        if parent.name() == "derive" and member.name() in ["incan_derive", "incan_web_macros"]:
+            parent = parent.parent()
+        configured = get_or("INCAN_STDLIB", "")
+        if configured != "":
+            if let Ok(selected) = Path(configured).resolve():
+                if parent.0 == selected.0:
+                    return true
+        if let Ok(toolchain) = toolchain_directory():
+            if let Ok(shipped) = toolchain.joinpath("stdlib").resolve():
+                return parent.0 == shipped.0
+    return false

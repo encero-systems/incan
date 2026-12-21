@@ -5,6 +5,7 @@ use super::{
     Deserialize, HelperOp, HirSourceSpan, IncanType, LoafCallable, LocalId, Operand, PlaceOperand, Serialize,
     render_runtime_requirement, render_type_arguments,
 };
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 
 /// Call target for a [`StatementKind::Call`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -864,7 +865,7 @@ fn standard_iterator_origin(origin: &crate::SymbolOrigin) -> bool {
     match origin {
         crate::SymbolOrigin::Module(path) => path == &canonical,
         crate::SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives"
+            library == STDLIB_PRIMITIVES_LOAF
                 && canonical.first().is_some_and(|root| root == "std")
                 && module_path == &canonical[1..]
         }

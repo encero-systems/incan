@@ -11,7 +11,7 @@ from files import io_result, make_directory, string_of
 
 
 pub def compare_cli(
-    incan: str, project: Path, header: Header, mut locks: BorrowedMut[PlanLocks],
+    incan: str, project: Path, header: Header, mut locks: BorrowedMut[PlanLocks], launch: list[str] = [],
 ) -> Result[list[str], str]:
     """
     Return the expectations broken by each command, identifying the invocation beside every failure.
@@ -35,11 +35,11 @@ pub def compare_cli(
         index += 1
         if header.trace_invariant:
             make_directory(channel)?
-            environment = header.items("environment") + [f"INCAN_ENGINE_TRACE={channel.0}"]
+            environment = launch + header.items("environment") + [f"INCAN_ENGINE_TRACE={channel.0}"]
             traced = Some(invoke(incan, arguments, project, environment, name)?)
         before = trace_lines(trace_file(project))
         # Under `trace-invariant:` the comparison run has tracing off.
-        mut plain = settings(project, header)?
+        mut plain = launch + settings(project, header)?
         if header.trace_invariant:
             plain.append("INCAN_ENGINE_TRACE=")
         outcome = invoke(incan, arguments, project, plain, name)?
@@ -55,7 +55,7 @@ pub def compare_cli(
             if expected not in added:
                 failures.append(f"{shown(command)}: Oven's trace does not contain `{expected}`")
     # 4. Concurrent commands start at once, each in its own process.
-    failures = failures + concurrent(incan, project, header, locks, index)?
+    failures = failures + concurrent(incan, project, header, locks, index, launch)?
     # 5. Work that must happen once across every command, concurrent ones included.
     traced = since(start, trace_lines(trace_file(project)))
     for expected in header.items("expect-trace-at-most-once"):
@@ -66,7 +66,7 @@ pub def compare_cli(
 
 
 def concurrent(
-    incan: str, project: Path, header: Header, mut locks: BorrowedMut[PlanLocks], first: int,
+    incan: str, project: Path, header: Header, mut locks: BorrowedMut[PlanLocks], first: int, launch: list[str],
 ) -> Result[list[str], str]:
     """Run every `cli-concurrent:` command at the same time and compare each outcome."""
     commands = header.items("cli-concurrent")
@@ -82,7 +82,7 @@ def concurrent(
                 arguments=arguments,
                 project=project,
                 selector=None,
-                environment=settings(project, header)?,
+                environment=launch + settings(project, header)?,
                 capture=f"-concurrent-{index}",
                 arg0=name,
             ),

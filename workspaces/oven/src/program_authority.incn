@@ -9,6 +9,7 @@ from rust::std::ffi import OsString
 from rust::std::process import Child, Command, Stdio
 from pub::incan_platform.children import start_contained_program
 from rust::incan_lang::lang::stdlib import HOST_AUTHORITY_PACKAGE
+from rust::incan_loaf_names import artifact_stem
 from std.environ import get_optional
 from std.fs import Path
 from files import read
@@ -83,7 +84,7 @@ pub def rust_harness_catalog(profile: str) -> Result[str, str]:
     """Read the selected toolchain's checked host declarations for an executable authored in Rust."""
     package = str(HOST_AUTHORITY_PACKAGE)
     directory = standard_artifact_dir(package, output_profile(profile))?
-    return read(catalog_path(directory.joinpath(package)))
+    return read(catalog_path(directory.joinpath(artifact_stem(package))))
 
 
 pub def transport_policy(mut command: BorrowedMut[Command], selected: Option[str]) -> None:

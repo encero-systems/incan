@@ -227,8 +227,8 @@ impl TypeChecker {
         self.symbol_kind_from_nominal_origin(origin, None)
     }
 
-    /// Resolve a checked nominal projection, requiring its exact selected artifact when used without the facade
-    /// manifest.
+    /// Resolve a checked nominal projection in the declaring Loaf's scope. A facade can reach the declaration
+    /// before its layout is cached, but its members still refer to the declaring module's types.
     pub(super) fn symbol_kind_from_nominal_origin(
         &self,
         origin: &NominalTypeOriginExport,
@@ -252,14 +252,26 @@ impl TypeChecker {
         {
             return Some(SymbolKind::Type(info.clone()));
         }
-        if identity.public_path.len() == 2 {
+        let mut kind = if identity.public_path.len() == 2 {
             self.manifest_nominal_type_info(&artifact.manifest, &identity.public_name)
                 .map(SymbolKind::Type)
         } else {
             Self::api_declaration_for_target_path(&artifact.manifest, &identity.source_path).and_then(|declaration| {
                 self.symbol_kind_from_api_declaration(artifact.manifest.contract_metadata.api.as_ref(), declaration)
             })
+        }?;
+        if let Some((_, module)) = artifact
+            .manifest
+            .contract_metadata
+            .identity_graph
+            .declaration_source_path(&canonical)
+            .and_then(|path| path.split_last())
+            && let Some(record) = self.prepared_install_record(&entry.key)
+        {
+            let scope = self.recorded_declaration_scope(&entry.key, &record, module);
+            self.remap_symbol_kind_with_import_aliases(&mut kind, &scope);
         }
+        Some(kind)
     }
 
     /// Reconstruct a declaration from the compiled artifact that owns its canonical identity.
