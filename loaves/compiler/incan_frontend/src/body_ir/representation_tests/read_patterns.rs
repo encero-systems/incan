@@ -124,7 +124,8 @@ def overlap(mut cursor: Cursor) -> int:
 
 "#;
 
-/// An immediate error callback borrows the input it only observes, without turning a stored closure into an alias.
+/// An immediate error callback borrows the input it only observes, one that stores only a copied field included,
+/// without turning a stored closure into an alias.
 #[test]
 fn immediate_error_callbacks_borrow_read_only_captures() -> Result<(), Box<dyn std::error::Error>> {
     let source = ERROR_CALLBACK_SOURCE;
@@ -164,7 +165,7 @@ fn immediate_error_callbacks_borrow_read_only_captures() -> Result<(), Box<dyn s
         let Some(bir::Operand::Place(capture)) = captures.first() else {
             return Err("missing captured source place".into());
         };
-        if matches!(name, "parser" | "read_field" | "direct" | "method") {
+        if matches!(name, "parser" | "read_field" | "direct" | "method" | "field_dependent") {
             assert_eq!(capture.fact, bir::OwnershipFact::Borrow, "{name}: {body:#?}");
             assert!(!capture.last_use);
         } else {
@@ -174,7 +175,7 @@ fn immediate_error_callbacks_borrow_read_only_captures() -> Result<(), Box<dyn s
                 "stored or consuming closure changed: {body:#?}"
             );
         }
-        if matches!(name, "read_field" | "direct" | "method") {
+        if matches!(name, "read_field" | "direct" | "method" | "field_dependent") {
             assert_eq!(
                 body.params[0].input_access,
                 incan_semantics_core::IncanInputAccess::InferredShared,

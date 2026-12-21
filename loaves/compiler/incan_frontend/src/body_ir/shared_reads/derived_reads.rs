@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use super::call_proofs::{Checks, Conjunction, Proof};
+use super::place_reads::independent_value;
 use super::read_rules::statement_proof;
 use super::{
     Candidate, CollectionTypeId, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures,
-    argument_uses, bir, borrowed_temporary, operand_type, place_type, place_uses, projection_uses, read_only_callee,
-    shared_statement, through_payload, uses, walk, walk_mut,
+    argument_uses, bir, borrowed_temporary, operand_type, place_type, place_uses, projection_uses, shared_statement,
+    uses, walk, walk_calls_mut,
 };
 
 /// Check derived temporaries against a settled call hypothesis before retaining loop item loans.
@@ -16,7 +17,8 @@ pub(super) fn derived_temporaries_are_read_only(statements: &[bir::Statement], c
 }
 
 /// Follow each compiler temporary initialized from the candidate and every builtin iteration item it yields. Returning,
-/// storing, mutating or capturing a derived value refuses the owner before its initial read is rewritten as a loan.
+/// storing, mutating or capturing a derived value refuses the owner before its initial read is rewritten as a loan. A
+/// temporary that copies a text field out owns that text, so its later uses say nothing about the candidate.
 pub(super) fn derived_temporaries_proof(
     statements: &[bir::Statement],
     context: &ReadContext<'_>,
@@ -33,24 +35,25 @@ pub(super) fn derived_temporaries_proof(
         };
         if uses(source, context)
             && let Some(source_type) = operand_type(source, context.locals, context.field_types)
+            && !(source_type == IncanType::Primitive(IncanPrimitiveType::Str) && independent_value(source, context))
             && borrowed_temporary(source, place, &source_type, context.locals)
             && let Some(local) = place.local_id()
         {
-            let provisional_move = matches!(source,
-                bir::Operand::Place(read) if read.fact == bir::OwnershipFact::Move);
-            temporaries.push((local, provisional_move));
+            temporaries.push(local);
         }
     });
-    Proof::all(temporaries.into_iter().map(|(temporary, provisional_move)| {
-        derived_temporary_proof(statements, temporary, provisional_move, context, checks)
-    }))
+    Proof::all(
+        temporaries
+            .into_iter()
+            .map(|temporary| derived_temporary_proof(statements, temporary, context, checks)),
+    )
 }
 
-/// Publish the reference carrier for compiler temporaries that observe a shared text parameter. The source parameter
-/// remains the owner named by the source type. A temporary initialized by a checked borrow is already a loan; one
-/// initialized by a move or clone becomes a loan only when its complete use is read-only, where reading a dictionary
-/// entry by that key observes it. Every other temporary keeps its owned value, which lowering copies from the lent
-/// text at that initialization.
+/// Publish the reference carrier for compiler temporaries that observe a lent source: its whole text, or a text field
+/// of the lent value. The source remains the owner named by its type, and nothing writes or transfers it while it is
+/// lent. A temporary initialized by a checked borrow of the whole text is already a loan; every other one becomes a
+/// loan only when its complete use is read-only, where reading a dictionary entry by that key observes it. The
+/// remaining temporaries keep their owned value, which lowering copies from the lent text at that initialization.
 pub(super) fn retain_shared_temporaries(
     body: &mut bir::Body,
     source: bir::LocalId,
@@ -58,8 +61,31 @@ pub(super) fn retain_shared_temporaries(
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
 ) {
+    let retained = observing_temporaries(
+        &body.block.stmts,
+        &body.locals,
+        source,
+        signatures,
+        field_types,
+        candidates,
+    );
+    if !retained.is_empty() {
+        lend_temporaries(&mut Arc::make_mut(&mut body.block).stmts, &mut body.locals, &retained);
+    }
+}
+
+/// Select the text temporaries of `source` that [`retain_shared_temporaries`] lends in one executable frame: a body, or
+/// a closure whose captures live in the enclosing body's local table.
+pub(super) fn observing_temporaries(
+    statements: &[bir::Statement],
+    locals: &[bir::LocalDecl],
+    source: bir::LocalId,
+    signatures: &Signatures,
+    field_types: &FieldTypes,
+    candidates: &HashSet<Candidate>,
+) -> HashSet<bir::LocalId> {
     let mut retained = Vec::new();
-    walk(&body.block.stmts, &mut |statement| {
+    walk(statements, &mut |statement| {
         let bir::StatementKind::Assign {
             place,
             rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
@@ -71,7 +97,7 @@ pub(super) fn retain_shared_temporaries(
             return;
         }
         let Some(local) = place.local_id() else { return };
-        let Some(declaration) = body.locals.get(local.index()) else {
+        let Some(declaration) = locals.get(local.index()) else {
             return;
         };
         if declaration.ty == IncanType::Primitive(IncanPrimitiveType::Str)
@@ -82,21 +108,19 @@ pub(super) fn retain_shared_temporaries(
                 .iter()
                 .all(|step| matches!(step, bir::PlaceElem::Field { .. }))
             && matches!(declaration.origin, bir::LocalOrigin::Temporary)
-            && body
-                .locals
-                .get(source.index())
-                .is_some_and(|owner| owner.ty == declaration.ty)
+            && place_type(&read.place, locals, field_types).as_ref() == Some(&declaration.ty)
             && matches!(
                 read.fact,
                 bir::OwnershipFact::Borrow | bir::OwnershipFact::Clone | bir::OwnershipFact::Move
             )
         {
-            retained.push((local, declaration.ty.clone(), read.fact));
+            let loan = read.fact == bir::OwnershipFact::Borrow && read.place.projection.is_empty();
+            retained.push((local, loan));
         }
     });
-    retained.retain(|(local, _, fact)| {
+    retained.retain(|(local, loan)| {
         let context = ReadContext {
-            locals: &body.locals,
+            locals,
             signatures,
             field_types,
             candidates,
@@ -104,25 +128,29 @@ pub(super) fn retain_shared_temporaries(
             cursor: false,
             derived: true,
         };
-        *fact == bir::OwnershipFact::Borrow || temporary_is_read_only(&body.block.stmts, &context, true)
+        *loan || temporary_is_read_only(statements, &context, true)
     });
-    for (local, owner, _) in &retained {
-        if let Some(declaration) = body.locals.get_mut(local.index()) {
-            declaration.ty = IncanType::Ref(Box::new(owner.clone()));
+    retained.into_iter().map(|(local, _)| local).collect()
+}
+
+/// Give each selected temporary, one of a closure's frame included, a reference to its type and make its one
+/// initialization a loan.
+pub(super) fn lend_temporaries(
+    statements: &mut [bir::Statement],
+    locals: &mut [bir::LocalDecl],
+    retained: &HashSet<bir::LocalId>,
+) {
+    for local in retained {
+        if let Some(declaration) = locals.get_mut(local.index()) {
+            declaration.ty = IncanType::Ref(Box::new(declaration.ty.clone()));
         }
     }
-    walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
-        let bir::StatementKind::Assign {
+    walk_calls_mut(statements, &mut |statement| {
+        if let bir::StatementKind::Assign {
             place,
             rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
         } = &mut statement.kind
-        else {
-            return;
-        };
-        if read.place.local_id() == Some(source)
-            && place
-                .local_id()
-                .is_some_and(|local| retained.iter().any(|(retained, _, _)| *retained == local))
+            && place.local_id().is_some_and(|local| retained.contains(&local))
         {
             read.fact = bir::OwnershipFact::Borrow;
             read.last_use = false;
@@ -239,7 +267,6 @@ fn dictionary_prefix(place: &bir::Place, depth: usize, context: &ReadContext<'_>
 fn derived_temporary_proof(
     statements: &[bir::Statement],
     temporary: bir::LocalId,
-    provisional_move: bool,
     context: &ReadContext<'_>,
     checks: Checks<'_>,
 ) -> Proof {
@@ -271,16 +298,6 @@ fn derived_temporary_proof(
                 iteration_item_proof(statements, destination.local_id(), context, checks)
             }
             bir::StatementKind::Drop { local } if *local == temporary => true.into(),
-            bir::StatementKind::Call { callee, args, .. }
-                if provisional_move && args.iter().any(|argument| argument_uses(argument, &temporary_context)) =>
-            {
-                (read_only_callee(callee)
-                    && args
-                        .iter()
-                        .filter_map(bir::ArgumentElement::as_one)
-                        .all(|value| !uses(value, &temporary_context) || !through_payload(value)))
-                .into()
-            }
             _ => statement_proof(statement, &temporary_context, checks),
         };
         conditions.add(proof);

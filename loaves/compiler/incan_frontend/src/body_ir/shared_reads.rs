@@ -28,7 +28,9 @@ mod read_rules;
 mod stored_walker;
 mod string_parameter_reads;
 
-use derived_reads::{derived_temporaries_are_read_only, retain_shared_temporaries, temporary_is_read_only};
+use derived_reads::{
+    derived_temporaries_are_read_only, lend_temporaries, retain_shared_temporaries, temporary_is_read_only,
+};
 use match_reads::pattern_is_read_only;
 pub(super) use owned_inputs::plain_collection_input;
 use place_reads::{argument_uses, borrowed, place_uses, projection_uses, scalar_projection, uses};
@@ -313,6 +315,9 @@ pub(super) fn retain_modules_with_namespaces(
             if super::body_is_selected(body, selected) {
                 continue;
             }
+            if let Some(receiver) = shared_receiver(body) {
+                retain_shared_temporaries(body, receiver, &signatures, &field_types, &candidates);
+            }
             match_reads::retain_borrowed_payload_bindings(body, &signatures, &field_types, &candidates);
             loop_reads::retain_borrowed_loop_items(body, &signatures, &field_types, &candidates);
             retain_body_calls(
@@ -338,6 +343,19 @@ pub(super) fn retain_modules_with_namespaces(
             }
         }
     }
+}
+
+/// The shared receiver a synchronous frame reads its fields through. A suspended frame keeps its field reads owned,
+/// because a loan must not be held across a suspension.
+fn shared_receiver(body: &bir::Body) -> Option<bir::LocalId> {
+    let receiver = body.params.first()?.local;
+    (!body.is_async
+        && !body.is_generator()
+        && matches!(
+            body.locals.get(receiver.index())?.origin,
+            bir::LocalOrigin::Receiver { mutable: false }
+        ))
+    .then_some(receiver)
 }
 
 /// Publish one inferred decision in both the executable slot and any already admitted checked-input profile. The
@@ -806,6 +824,9 @@ fn place_type(place: &bir::Place, locals: &[bir::LocalDecl], field_types: &Field
                 structural: false,
                 ..
             } => field_types.projected(identity, &ty)?,
+            bir::PlaceElem::Field {
+                name, structural: true, ..
+            } => tuple_slot_type(&ty, name)?,
             bir::PlaceElem::Index(index) => indexed_type(&ty, index)?,
             bir::PlaceElem::Slice { .. } => sliced_type(&ty)?,
             bir::PlaceElem::UnionMember { ty } => ty.clone(),
@@ -814,6 +835,14 @@ fn place_type(place: &bir::Place, locals: &[bir::LocalDecl], field_types: &Field
         };
     }
     Some(ty)
+}
+
+/// Read one element's checked type from a tuple field such as `pair.0`.
+fn tuple_slot_type(ty: &IncanType, name: &str) -> Option<IncanType> {
+    let IncanType::Tuple(elements) = ty else {
+        return None;
+    };
+    elements.get(name.parse::<usize>().ok()?).cloned()
 }
 
 /// Resolve an indexed place without guessing a user-defined indexing contract or a heterogeneous dynamic tuple slot.
