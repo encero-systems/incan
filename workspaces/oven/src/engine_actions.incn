@@ -82,12 +82,12 @@ pub model Ready:
     pub pin: Option[ExecutionLease] = None
 
 
-model GraphAttempts:
+pub model GraphAttempts:
     """Publication work already performed for a request, including any earlier stale attempts."""
 
-    reruns: int = 0
-    moves: int = 0
-    validations: int = 0
+    pub reruns: int = 0
+    pub moves: int = 0
+    pub validations: int = 0
 
 
 pub def finish_request(
@@ -389,6 +389,7 @@ def produce_program(
         store, admission, pending.capture.revision, pending.handle, console, receipts, pending.capture.epoch,
         pending.producer, Some(pending.capture.selected), pending.unit_options, pending.records, pending.origin,
         pending.capture.readings, prepared, report_lowering=pending.proofs, for_execution=pending.command == "run",
+        library_only=pending.command == "test",
     )
 
 
@@ -405,7 +406,7 @@ def prepare_captured_program(
     })
     prepared = prepare_program(
         store, captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,
-        captured.readings, count_providers=pending.proofs,
+        captured.readings, count_providers=pending.proofs, library_only=pending.command == "test",
     )
     mut observations = finish_compiler_observations()
     ready = prepared?
@@ -419,6 +420,9 @@ def prepare_initial_program(
     """Answer a new source-only named project's reach before acknowledging its capture."""
     let captured: Borrowed[CapturedRequest] = pending.capture
     if not captured.first or captured.reach is not None or len(captured.epoch.declarations) == 0:
+        return Ok(None)
+    # A test request's unit is its project's shared library, whose reach is the project's own capture.
+    if pending.command == "test":
         return Ok(None)
     if pending.unit_options != "" or is_editor_view(pending.view) or get_or("OVEN_BODY_REFUSALS", "default") == "list":
         return Ok(None)
@@ -454,7 +458,7 @@ def announce_capture(pending: Borrowed[Pending], mut channel: BorrowedMut[Channe
     return sent
 
 
-def settled_library(
+pub def settled_library(
     store: Path, mut admission: SnapshotAdmission, pending: Borrowed[Pending], run: str, counters: CaptureCounters,
     mut produced: ProgramOutcome, mut attempts: BorrowedMut[GraphAttempts],
 ) -> Result[Option[Ready], str]:

@@ -436,6 +436,21 @@ def current_library_fact(
     return Ok(None)
 
 
+pub def library_is_sealed(library: UnitDescription, toolchain: Toolchain) -> Result[bool, str]:
+    """
+    Whether an ordinary compile of `library` would reuse a sealed Fact and start no compiler for it. Its dependencies
+    are prepared to answer, and what they print is dropped: the compile that follows replays it.
+    """
+    scratch = scratch_directory()?
+    mut quiet = toolchain.clone()
+    quiet.console = scratch.path().joinpath("dependencies").0
+    ready = with_callable_products(prepare_native(library, quiet)?, quiet)
+    key = unit_key(ready, quiet)?
+    if key.refusal != "":
+        return Ok(false)
+    return Ok(current_library_fact(bakery()?, unit_identity(key), ready, SignatureDocSelection())? is not None)
+
+
 pub model LibraryRecords:
     """The records a library is compiled with: its selected pages, and the request's products and report directories."""
 

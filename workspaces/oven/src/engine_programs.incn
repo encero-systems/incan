@@ -43,7 +43,7 @@ from incan_units import (
     Made, check_prepared, executable_view, obtain_executable, place_executable, prepare_project_library, program_binary,
 )
 from engine_library_records import library_archive, recorded_library
-from project_library import planned_program
+from project_library import planned_program, tested_library
 from provider_body_work import ProviderBodyTotal, ProviderBodyWork
 from selected_provider_call_shapes import ProviderCallShapeSelection
 from pub::incan_platform.store import (
@@ -71,6 +71,7 @@ from unit_freshness import Key, descriptor_digest, fingerprint, unit_key_and_rea
 from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
 from shared_link import development_link, linkage_key
+from rust_activation import ActivationPurpose
 from rust_freshness import RELAXED_MACRO_REFUSAL
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
@@ -302,9 +303,12 @@ pub def obtain(
     prepared: Option[PreparedProgram] = None,
     report_lowering: bool = false,
     for_execution: bool = false,
+    library_only: bool = false,
 ) -> Result[ProgramOutcome, str]:
     """
-    Ask for a unit record, using the existing RFC 124 producer on a miss.
+    Ask for a unit record, using the existing RFC 124 producer on a miss. With `library_only` the unit is the shared
+    library of the project the root test module belongs to (`tested_library`), which selects no program.
+
     1. Restore an already settled native selection without preparing frozen inputs again.
     2. Otherwise read the captured epoch, bind the program's shared provider and finalize its RFC 124 identity.
     3. Obtain its executable through the bakery's claim, recheck, worker compilation and publication path.
@@ -319,7 +323,7 @@ pub def obtain(
     # sources, as a Clove's C sources do, and its bakery key, not the capture, proves it unchanged.
     mut previous_view: Option[Snapshot] = None
     mut view_retry: Option[NativeUnit] = None
-    if not listing_refusals and unit_options == "":
+    if not listing_refusals and unit_options == "" and not library_only:
         selected = store_result(admission.open(request_view))?
         match selected_program(selected, handle)?:
             Some(unit) =>
@@ -347,10 +351,10 @@ pub def obtain(
         return Err("unit records require exactly one program root")
     # The standalone index names a unit by its inputs alone; a unit with options is found by its own view's handle.
     mut selector: Option[str] = None
-    if unit_options == "":
+    if unit_options == "" and not library_only:
         selector = standalone_selector(epoch, producer)?
     mut indexed_retry: Option[NativeUnit] = None
-    if not listing_refusals:
+    if not listing_refusals and not library_only:
         if let Some((unit, entry_only)) = indexed_program(epoch, selector, admission)?:
             # A miss in the held request view cannot be replaced by another variant of that same Unit.
             if (
@@ -365,7 +369,7 @@ pub def obtain(
         Some(found) => found
         None => prepare_program(
             store, epoch, request_view, console, selected_home, unit_options, scheduled_origin, source_readings,
-            count_providers=report_lowering,
+            count_providers=report_lowering, library_only=library_only,
         )?
     ready = preparation.unit
     toolchain = preparation.toolchain
@@ -717,22 +721,33 @@ def graph_transactions(
 pub def prepare_program(
     store: Path, epoch: Borrowed[BuildEpoch], view: str, console: str, selected_home: Option[SelectedHome],
     unit_options: str, scheduled_origin: str, source_readings: Option[Rc[Dict[str, SourceReading]]],
-    count_providers: bool = false,
+    count_providers: bool = false, library_only: bool = false,
 ) -> Result[PreparedProgram, str]:
-    """Prepare the unit once against the request store, pinned compiler and private source lease."""
+    """
+    Prepare the unit once against the request store, pinned compiler and private source lease. With `library_only` the
+    unit is the shared library of the project the root test module belongs to, not the root's own unit.
+    """
     preparing = begin_work()
     home = program_home(selected_home)?
     mut toolchain = home.toolchain.clone()
     toolchain.console = console
-    mut asked = requested_unit(Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard)?
+    purpose = match library_only:
+        true => ActivationPurpose.Test
+        false => ActivationPurpose.Normal
+    mut asked = requested_unit(
+        Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard, purpose,
+    )?
     asked.source_readings = source_readings
     sources = CompilerSourceCapture.stage(toolchain, source_readings)?
     toolchain.captured_source_directory = sources.path
     verify_scheduled_origin(asked, scheduled_origin)?
     asked.unattended = is_editor_view(view)
-    planned = match epoch.project_sources(asked.source_root):
-        Some(files) => planned_program(asked, false, Some(files))?
-        None => asked
+    captured = epoch.project_sources(asked.source_root)
+    planned = match library_only:
+        true => tested_library(asked, captured)?
+        false => match captured:
+            Some(files) => planned_program(asked, false, Some(files))?
+            None => asked
     shared = planned.project_library is not None
     work = match count_providers:
         true => Some(ProviderBodyWork(supported=toolchain.supports_provider_body_count))
@@ -809,10 +824,12 @@ def requested_unit(
     unit_options: str,
     toolchain: Toolchain,
     standard: Option[list[StandardPackage]],
+    purpose: ActivationPurpose = ActivationPurpose.Normal,
 ) -> Result[UnitDescription, str]:
     """
     Describe the unit a request asks for: the root's unit with the features, program
-    entries and interop target its caller parsed (`unit_options`), and a `lib.incn` root as a library.
+    entries and interop target its caller parsed (`unit_options`), and a `lib.incn` root as a library. A test root is
+    described for the Test purpose, as `oven test` describes it.
     """
     options = decode_unit_options(unit_options)?
     # A Clove is compiled the way the caller's environment says, never the engine's own.
@@ -823,6 +840,7 @@ def requested_unit(
         options.request,
         selected_toolchain=Some(toolchain),
         selected_standard=standard,
+        purpose=purpose,
     )?
     described.program_entries = options.program_entries
     described = with_c_abi_target(described, options.interop_target)?

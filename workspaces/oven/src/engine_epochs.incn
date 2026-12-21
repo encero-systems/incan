@@ -205,8 +205,9 @@ pub def observe_submit(
     1. Validate the supported request selection and read its previous captured revision.
     2. Capture through the single metadata-first capture implementation.
     """
-    # 1. This stage accepts one program file and one profile, with no implicit option fallbacks.
-    if submit.command not in ["run", "build", "check"]:
+    # 1. This stage accepts one program file and one profile, with no implicit option fallbacks. A test request names
+    #    one test module; its unit is the shared library of that module's project (`tested_library`).
+    if submit.command not in ["run", "build", "check", "test"]:
         return Err(f"unit records do not implement `{submit.command}`")
     if submit.input_selection not in ["debug", "release"]:
         return Err("unit records require a debug or release profile and no additional build options")

@@ -172,6 +172,20 @@ pub def shared_library(unit: UnitDescription, key: str) -> Result[UnitDescriptio
     return Ok(library)
 
 
+pub def tested_library(unit: UnitDescription, captured: Option[list[str]] = None) -> Result[UnitDescription, str]:
+    """
+    The shared library a test module's unit links, described from that module as `oven test` describes it, so the
+    records engine compiles exactly the library the test unit then reuses. `unit` is the module described for the Test
+    purpose; `captured` lists its project's captured sources.
+    """
+    mut tested = unit.clone()
+    tested.kind = "test"
+    linked = with_project_library(tested, captured)?
+    match linked.project_library:
+        Some(key) => return shared_library(linked, key)
+        None => return Err(f"{unit.source} links no shared project library")
+
+
 pub def library_output(unit: UnitDescription, key: str, native_name: str) -> Path:
     """Where a project's shared library is compiled, beside the project's path dependencies."""
     return dependency_artifact_dir(unit.project_root, key, unit.profile).joinpath(f"lib{native_name}.rlib")

@@ -1,20 +1,34 @@
-"""A project's shared library is a records unit, compiled with the records selected for it."""
+"""A tested project's shared library is one records unit: `oven test` settles it, compiled with its records."""
 
 from std.fs import Path
 from std.primitives.text import copy_frozen_bytes
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import SnapshotAdmission, Transaction, begin, commit, get, put
 from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
 from pub::internal_models.namespace_order import LIBRARY_OWNER_OUTPUT_SUFFIX
 from compiler_body_values import SelectedBodyPage
 from compiler_plan_reads import PlanReads
 from compiler_signature_documentation import SignatureDocSelection
+from engine_actions import GraphAttempts, Pending, settled_library
+from engine_capture import CaptureCounters
+from engine_epochs import CapturedRequest, prepare_admitted_submit
+from engine_library_records import library_archive
+from engine_messages import Submit
+from engine_program_records import ProgramOutcome
+from engine_programs import prepare_program
 from features import FeatureRequest
 from files import make_directory, read, write
 from freshness_fixtures import make_executable
+from project_library import library_key, shared_library, with_project_library
+from rust_activation import ActivationPurpose
 from scratch import scratch_directory
+from store_path_conversion import snapshot, store_path
 from toolchain import load_toolchain
-from unit import describe
+from unit import UnitDescription, describe
 from unit_freshness import unit_key
-from unit_rust import LibraryRecords, obtain_recorded_library, prepare_native
+from unit_rust import (
+    LibraryRecords, compile_library_unit, library_is_sealed, obtain_recorded_library, prepare_native,
+)
 
 # Records each unit compile's arguments and refuses it; every other request reaches the installed driver.
 const REFUSING_DRIVER: str = """#!/bin/sh
@@ -40,6 +54,121 @@ def write_project(root: Path) -> Result[None, str]:
         root.joinpath("src/test_total.incn"),
         "from reader import total\n\n\ndef test_total() -> None:\n    assert total() == 1\n",
     )
+
+
+pub def test_a_test_epoch_prepares_its_projects_library_as_the_one_unit() -> Result[None, str]:
+    """
+    A test request names one test module, and its engine unit is the shared library that module's unit links.
+
+    1. Capture the test epoch and prepare its unit.
+    2. The unit is the project's shared library, which takes the records route.
+    3. Its identity is the one the test runner's own library compile computes, so the runner reuses what the engine
+       sealed instead of compiling the library again.
+    """
+    # 1. The epoch's root stays the module the request named, and its capture admits the shared library.
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("project")
+    write_project(root)?
+    module = root.joinpath("src/test_total.incn")
+    store = scratch.path().joinpath("store")
+    mut admission = SnapshotAdmission.for_store(store_path(store))
+    view = "tested-library"
+    captured = tested_capture(admission, module, view)?
+    assert captured.epoch.roots == [io_result(module.resolve())?.0], f"{captured.epoch.roots}"
+    assert captured.project_library, "a test epoch must admit the project's shared library"
+    prepared = prepare_program(
+        store, captured.epoch, view, scratch.path().joinpath("console").0, Some(captured.selected), "", "",
+        captured.readings, library_only=true,
+    )?
+    # 2. No whole-unit reason stands between the library and its records.
+    library = prepared.unit
+    assert library.kind == "library" and library.package == library_key("records-app"), f"{library.kind} {library.package}"
+    assert prepared.whole == "", f"the tested library is compiled whole: {prepared.whole}"
+    # 3. The runner describes the module for tests and links its shared library as `compile_tests` does.
+    toolchain = load_toolchain()?
+    expected = unit_key(prepare_native(linked_library(module)?, toolchain)?, toolchain)?
+    match prepared.key:
+        Some(selected) => assert selected.digest == expected.digest, "the engine and the runner key different libraries"
+        None => return Err("the prepared library has no unit key")
+    return Ok(None)
+
+
+def tested_capture(mut admission: SnapshotAdmission, module: Path, view: str) -> Result[CapturedRequest, str]:
+    """Capture `module`'s test request as the engine does, with its epoch staged and not yet published."""
+    return prepare_admitted_submit(
+        admission,
+        Submit(
+            command="test", view=view, input_selection="debug", requested_roots=module.0, options="",
+            observation_policy="",
+        ),
+    )
+
+
+pub def test_a_library_that_reuses_its_fact_still_publishes_its_records() -> Result[None, str]:
+    """
+    A library request in a view of its own publishes the records it staged for that view whether it baked the library,
+    which also stages a transaction for the home graph, or reused a Fact another command had sealed.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("project")
+    write_project(root)?
+    module = root.joinpath("src/test_total.incn")
+    for baked in [true, false]:
+        store = scratch.path().joinpath(f"store-{baked}")
+        # A project view is forked from the home graph before its first request.
+        view = "tested-library"
+        _ = store_result(commit(put(begin(store_result(snapshot(store))?), "home", b"")))?
+        mut admission = SnapshotAdmission.for_store(store_path(store))
+        captured = tested_capture(admission, module, view)?
+        mut native: Option[Transaction] = None
+        if baked:
+            native = Some(put(begin(store_result(snapshot(store))?), "native", b"fact"))
+        mut produced = ProgramOutcome(
+            code=0, library=true, transaction=native,
+            view_transaction=Some(put(begin(store_result(snapshot(store, view))?), "record", b"checked")),
+        )
+        pending = Pending(
+            request=b"run", token="token", capture=captured, view=view, proofs=false, producer="", command="test",
+            format="",
+        )
+        mut attempts = GraphAttempts()
+        settled = settled_library(store, admission, pending, "run", CaptureCounters(), produced, attempts)?
+        assert settled is not None, "a request whose records nothing changed ran again"
+        published = store_result(get(store_result(snapshot(store, view))?, "record"))?
+        assert published == Some(b"checked"), f"baked={baked}: the request's records were not published"
+    return Ok(None)
+
+
+def linked_library(module: Path) -> Result[UnitDescription, str]:
+    """The shared library that `module`'s test unit links, as the test runner describes it."""
+    mut tested = describe(module, "debug", FeatureRequest(), purpose=ActivationPurpose.Test)?
+    tested.kind = "test"
+    return shared_library(with_project_library(tested)?, library_key("records-app"))
+
+
+pub def test_only_an_edit_to_the_library_asks_the_engine_for_it() -> Result[None, str]:
+    """
+    The runner asks the engine for a project's shared library only while no sealed Fact holds it: before its first
+    compile and after an edit to one of its modules, but not after an edit to a test module.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    write_project(root)?
+    reader = root.joinpath("src/reader.incn")
+    module = root.joinpath("src/test_total.incn")
+    toolchain = load_toolchain()?
+    # The Bakery outlives this test, so the library's own text names this run's directory.
+    named = f"const RUN: str = \"{root.name()}\"\n\n\n" + read(reader)?
+    write(reader, named)?
+    assert not library_is_sealed(linked_library(module)?, toolchain)?, "an unbuilt library counts as sealed"
+    ready = prepare_native(linked_library(module)?, toolchain)?
+    assert compile_library_unit(ready, toolchain, library_archive(ready))? == 0
+    assert library_is_sealed(linked_library(module)?, toolchain)?, "a compiled library is compiled again"
+    write(module, read(module)?.replace("total() == 1", "total() + 1 == 2"))?
+    assert library_is_sealed(linked_library(module)?, toolchain)?, "an edit to a test module asks for the library"
+    write(reader, named.replace("return 1", "return 2 - 1"))?
+    assert not library_is_sealed(linked_library(module)?, toolchain)?, "an edited library counts as sealed"
+    return Ok(None)
 
 
 pub def test_a_library_compile_carries_its_selected_records() -> Result[None, str]:
