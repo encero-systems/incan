@@ -314,7 +314,7 @@ impl FrameSelection<'_> {
         if self.declare_stored_walk(call, receiver, &observed, intrinsics, &span, dependencies)? {
             return Ok(());
         }
-        if self.declare_primitive_comparison(call, receiver, &observed, intrinsics, &span, dependencies)? {
+        if self.declare_direct_comparison(call, receiver, &observed, intrinsics, &span, dependencies)? {
             return Ok(());
         }
         let Some(owner) = crate::method_calls::nominal_owner(self.module, &observed) else {
@@ -425,9 +425,10 @@ impl FrameSelection<'_> {
 }
 
 impl FrameSelection<'_> {
-    /// Declare a standard comparison method whose receiver closes to text, a number or a boolean, which lowering
-    /// compares directly rather than dispatching. Returns whether the call was such a comparison.
-    fn declare_primitive_comparison(
+    /// Declare a standard comparison method whose receiver closes to text, a tuple, a collection, a number or a
+    /// boolean, which lowering compares directly rather than dispatching. Returns whether the call was such a
+    /// comparison.
+    fn declare_direct_comparison(
         &self,
         call: &NativeCallFacts,
         receiver: usize,
@@ -440,8 +441,8 @@ impl FrameSelection<'_> {
             return Ok(false);
         };
         let (externals, effects) = (&mut dependencies.externals, &mut dependencies.calls);
-        if crate::operators::is_text_comparison_type(observed) {
-            crate::frame_comparisons::declare_text_dunder(
+        if crate::frame_comparisons::compares_structurally(observed) {
+            crate::frame_comparisons::declare_structural_dunder(
                 self, call, receiver, operator, intrinsics, span, externals, effects,
             )?;
         } else if crate::numerics::numeric_carrier(observed) || *observed == PlanType::Bool {

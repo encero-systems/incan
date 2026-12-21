@@ -204,6 +204,44 @@ const GUARDED_FIELD_COPIES: &str = concat!(
     "    return 0\n",
 );
 
+/// A generic method compares its loop item with its key at a tuple, a list and a text argument, and each instance
+/// declares the comparison its own argument selects. Each argument has its own model, since the fixture opens a
+/// checked body once.
+const GENERIC_ITEM_EQUALITY: &str = concat!(
+    "model Pairs[T with (Clone, Eq)]:\n",
+    "    pub items: list[T]\n\n",
+    "    def count(self, key: T) -> int:\n",
+    "        mut seen = 0\n",
+    "        for item in self.items:\n",
+    "            if item == key:\n",
+    "                seen += 1\n",
+    "        return seen\n\n",
+    "model Rows[T with (Clone, Eq)]:\n",
+    "    pub items: list[T]\n\n",
+    "    def count(self, key: T) -> int:\n",
+    "        mut seen = 0\n",
+    "        for item in self.items:\n",
+    "            if item == key:\n",
+    "                seen += 1\n",
+    "        return seen\n\n",
+    "model Names[T with (Clone, Eq)]:\n",
+    "    pub items: list[T]\n\n",
+    "    def count(self, key: T) -> int:\n",
+    "        mut seen = 0\n",
+    "        for item in self.items:\n",
+    "            if item == key:\n",
+    "                seen += 1\n",
+    "        return seen\n\n",
+    "def main() -> int:\n",
+    "    pairs = Pairs[tuple[int, str]](items=[(1, \"a\"), (2, \"b\")])\n",
+    "    assert pairs.count((1, \"a\")) == 1\n",
+    "    rows = Rows[list[int]](items=[[1], [2]])\n",
+    "    assert rows.count([1]) == 1\n",
+    "    names = Names[str](items=[\"a\", \"b\"])\n",
+    "    assert names.count(\"a\") == 1\n",
+    "    return 0\n",
+);
+
 /// A guarded static's list field is copied into each aggregate, constructor and call argument it is written in.
 const GUARDED_LIST_INPUTS: &str = concat!(
     "model Settings:\n",
@@ -506,6 +544,12 @@ fn checked_tuple_results_display_through_their_formatter() -> Result<(), Box<dyn
 #[test]
 fn checked_guarded_field_positions_use_their_declared_reads() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(GUARDED_FIELD_POSITIONS, "guarded-field-positions")
+}
+
+/// A generic method declares its item comparison for each instance's argument.
+#[test]
+fn checked_generic_items_compare_through_their_declared_equality() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(GENERIC_ITEM_EQUALITY, "generic-item-equality")
 }
 
 /// Guarded static list fields are copied into aggregates and arguments through their declared copiers.

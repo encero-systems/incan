@@ -220,9 +220,19 @@ pub(crate) fn declare_indexed_comparison(
     declare_closed_comparison(frame, inputs, operator, intrinsics, span, externals)
 }
 
-/// Prepare the two loans a checked standard comparison method selects after its receiver closes to text.
+/// Whether a standard comparison method on this closed receiver compares through the operator's own native contract:
+/// text, a tuple or a collection. Lowering runs the operator on both, since neither carrier dispatches to a source
+/// implementation.
+pub(crate) fn compares_structurally(receiver: &PlanType) -> bool {
+    is_text_comparison_type(receiver)
+        || crate::operators::tuple_comparison_layout(receiver).is_some()
+        || equality_shape(receiver).is_some()
+}
+
+/// Prepare the two loans a checked standard comparison method selects after its receiver closes to a carrier that
+/// `compares_structurally`.
 #[allow(clippy::too_many_arguments)] // The retained call names both ordered effect inventories.
-pub(crate) fn declare_text_dunder(
+pub(crate) fn declare_structural_dunder(
     frame: &FrameSelection<'_>,
     call: &NativeCallFacts,
     receiver: usize,
