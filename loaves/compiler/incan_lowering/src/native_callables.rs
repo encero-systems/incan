@@ -125,7 +125,11 @@ fn refine_callback(
     };
     let pointer = |carrier: &PlanType| matches!(carrier, PlanType::FunctionPointer(checked) if checked == signature);
     if !pointer(input) || (!pointer(generic) && generic != held) {
-        return Err("invalid Body IR native callback signature or mixed storage".into());
+        return Err(format!(
+            "invalid Body IR native callback signature or mixed storage: parameter {} is {input:?} and type argument {} \
+             is {generic:?}, but the callback holds {held:?}",
+            positions.parameter_slot, positions.type_argument_slot
+        ));
     }
     input.clone_from(held);
     generic.clone_from(held);
