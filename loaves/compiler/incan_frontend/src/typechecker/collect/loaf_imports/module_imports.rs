@@ -3,10 +3,12 @@
 #[cfg(test)]
 use super::HashSet;
 use super::{
-    DecoratorFeature, HashMap, Ident, ImportItem, ImportPath, LibraryManifest, LoafImport, ResolvedType, Span,
-    SurfaceFeatureKey, Symbol, SymbolKind, SymbolOrigin, TraitInfo, TypeChecker, VariableInfo, errors,
-    is_rust_capability_bound, stdlib, surface_functions, surface_types, testing_marker_semantics_from_manifest,
+    CanonicalSymbolId, DecoratorFeature, HashMap, Ident, ImportItem, ImportPath, LibraryManifest, LoafImport,
+    ResolvedType, SemanticSourceTargetKind, Span, SurfaceFeatureKey, Symbol, SymbolKind, SymbolOrigin, TraitInfo,
+    TypeChecker, VariableInfo, errors, is_rust_capability_bound, stdlib, surface_functions, surface_types,
+    testing_marker_semantics_from_manifest,
 };
+use incan_lang::interop::capability_trait_module;
 
 impl TypeChecker {
     /// Bind a compiled module while preserving its written source root for reserved-name validation. A `pub::` import
@@ -505,7 +507,11 @@ impl TypeChecker {
         }
     }
 
-    /// Bind `from std.rust import <bound>`: the typechecker-only capability bounds, which no Loaf declares.
+    /// Bind `from std.rust import <bound>`.
+    ///
+    /// A bound the standard capability module declares binds that declaration under this spelling, so `Send` from
+    /// `std.rust` and `Send` from `std.primitives.async` are one capability (RFC 168). The other bounds are
+    /// typechecker-only, and no Loaf declares them.
     pub(in crate::typechecker) fn collect_capability_bound_import(
         &mut self,
         module: &ImportPath,
@@ -520,19 +526,37 @@ impl TypeChecker {
             ));
             return;
         }
-        self.define_from_import_symbol(
-            module,
-            item,
-            SymbolKind::Trait(TraitInfo {
-                type_params: vec![],
-                methods: HashMap::new(),
-                method_aliases: HashMap::new(),
-                properties: HashMap::new(),
-                requires: vec![],
-                supertraits: vec![],
-            }),
-            span,
-        );
+        let declaration = self.capability_trait_declaration(&item.name);
+        let local_name = Self::import_item_local_name(item);
+        let kind = SymbolKind::Trait(TraitInfo {
+            type_params: vec![],
+            methods: HashMap::new(),
+            method_aliases: HashMap::new(),
+            properties: HashMap::new(),
+            requires: vec![],
+            supertraits: vec![],
+        });
+        let symbol = self.define_named_import_symbol(module, item, local_name.clone(), kind, declaration.clone(), span);
+        if let Some(identity) = declaration
+            && self.symbols.is_active_lookup_binding(symbol)
+        {
+            self.type_info
+                .declarations
+                .resolved_import_identities
+                .insert(local_name, identity);
+        }
+    }
+
+    /// The trait declaration of the capability bound `name` in the standard capability module, when this program
+    /// reads that module as a dependency.
+    fn capability_trait_declaration(&self, name: &str) -> Option<CanonicalSymbolId> {
+        let module = capability_trait_module(name)?
+            .iter()
+            .map(|segment| (*segment).to_owned())
+            .collect::<Vec<_>>();
+        self.loaf_member_identity(&module, name)
+            .or_else(|| self.dependency_member_identity(&ImportPath::simple(module), name))
+            .filter(|identity| identity.kind == SemanticSourceTargetKind::Trait)
     }
 }
 
