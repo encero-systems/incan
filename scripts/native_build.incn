@@ -149,7 +149,10 @@ pub const BOOTSTRAP_OMITTED_STANDARD: FrozenList[str] = ["db", "incan_platform"]
 
 
 pub def build_support_tool(context: NativeContext, builder_home: Path, package: str = "") -> Result[Path, str]:
-    """Build and install the isolated Incan native-description helper before source providers exist."""
+    """
+    Build and install the isolated Incan native-description helper before source providers exist. Built alone, it
+    compiles its own source graph, not the Oven project's whole shared library.
+    """
     plan = support_build_plan(context, builder_home, package)?
     run_build_plans(context, [plan])?
     return complete_build_plan(plan)
@@ -158,11 +161,86 @@ pub def build_support_tool(context: NativeContext, builder_home: Path, package: 
 pub def build_source_tools(
     context: NativeContext, builder_home: Path, conductor_bakery: Option[Path],
 ) -> Result[tuple[Path, Path], str]:
-    """Build the projected conductor in its selected Bakery and the support helper through the released seed."""
+    """
+    Build the projected conductor and the support helper through the released seed, in one Bakery: the Oven project's
+    shared library is compiled once and both programs link it (see `build_tools_beside`).
+    """
     conductor = conductor_build_plan(context, conductor_bakery)?
-    helper = support_build_plan(context, builder_home)?
-    run_build_plans(context, [conductor, helper])?
-    return Ok((complete_build_plan(conductor)?, complete_build_plan(helper)?))
+    helper = shared_support_plan(context, builder_home, conductor_bakery)?
+    built = build_tools_beside(context, [conductor, helper])?
+    return Ok((built[0], built[1]))
+
+
+pub def build_tools_beside(context: NativeContext, plans: list[NativeBuildPlan]) -> Result[list[Path], str]:
+    """
+    Build planned programs under the release's budgets and install each one built, in plan order, from where the
+    builder says it writes each one. When it names every program's executable apart, they build side by side;
+    otherwise each builds and installs before the next starts, so none replaces another's executable first.
+    """
+    mut placed: list[NativeBuildPlan] = []
+    mut apart: set[str] = set()
+    for plan in plans:
+        match described_executable(plan):
+            Some(executable) =>
+                apart.add(executable.0)
+                placed.append(with_output(plan, executable))
+            None => placed.append(plan)
+    mut built: list[Path] = []
+    if len(placed) < 2 or len(apart) == len(placed):
+        run_build_plans(context, placed)?
+        for plan in placed:
+            built.append(complete_build_plan(plan)?)
+        return Ok(built)
+    # Only for builders older than per-declaration executable names (`describe-unit --executable`); the next line's
+    # seed carries them, so this order and the support plan's package-named output can go then.
+    for plan in placed:
+        run_build_plans(context, [plan])?
+        built.append(complete_build_plan(plan)?)
+    return Ok(built)
+
+
+def described_executable(plan: NativeBuildPlan) -> Option[Path]:
+    """
+    The executable a program build plan's builder says it writes, asked with `describe-unit --executable` in the
+    plan's own environment; None when the plan is no program build or the builder cannot say.
+    """
+    arguments = plan.child.arguments
+    if len(arguments) < 2 or arguments[0] != "build":
+        return None
+    mut command = Command.new(plan.child.executable)
+    command.arg("describe-unit")
+    command.arg(arguments[1])
+    command.arg("--executable")
+    for argument in arguments[2:]:
+        command.arg(argument)
+    for key in sorted([key for key in plan.child.environment.keys()]):
+        command.env(key, plan.child.environment[key])
+    for key in plan.child.remove_environment:
+        command.env_remove(key)
+    if let Some(directory) = plan.child.directory:
+        command.current_dir(directory.0)
+    match command.output():
+        Err(_) => return None
+        Ok(output) =>
+            if not output.status.success():
+                return None
+            # The path is the answer's last line; a traced builder may write its reasoning before it.
+            lines = RustString.from_utf8_lossy(output.stdout).into_owned().strip().split("\n")
+            answer = lines[len(lines) - 1].strip()
+            if not answer.startswith("/"):
+                return None
+            return Some(Path(answer))
+
+
+def with_output(plan: NativeBuildPlan, output: Path) -> NativeBuildPlan:
+    """The same build plan, installing the executable at `output`."""
+    return NativeBuildPlan(
+        name=plan.name,
+        output=output,
+        destination=plan.destination,
+        child=plan.child,
+        reservation=plan.reservation,
+    )
 
 
 pub def start_conductor(context: NativeContext, bakery: Option[Path]) -> Result[PendingToolBuild, str]:
@@ -916,34 +994,65 @@ def tool_build_step(
     )
 
 
-def support_build_plan(context: NativeContext, builder_home: Path, package: str = "") -> Result[NativeBuildPlan, str]:
-    """Plan the support helper in a private Oven project so it may build beside the release conductor."""
+pub def shared_support_plan(
+    context: NativeContext, builder_home: Path, bakery: Option[Path],
+) -> Result[NativeBuildPlan, str]:
+    """
+    Plan the support helper in the repository's own Oven project, which declares it beside the conductor, so both
+    programs link the project's shared library and `bakery`, when given, holds it for both.
+    """
     programs = bundle_programs()
     program = programs.native_support
+    project = context.repo.joinpath(program.project)
+    manifest = project.joinpath("loaf.toml")
+    if support_declaration(program) not in read(manifest)?:
+        return Err(f"{manifest.0}: expected the {program.name} program declaration")
+    # A builder older than per-declaration names writes the package's; `build_tools_beside` asks a newer one.
+    return Ok(support_plan(context, builder_home, bakery, project, programs.shipped.name))
+
+
+def support_build_plan(context: NativeContext, builder_home: Path, package: str = "") -> Result[NativeBuildPlan, str]:
+    """
+    Plan the support helper alone in a private copy of the Oven project that declares only the conductor, so the helper
+    compiles its own source graph rather than the project's shared library that nothing else here links.
+    """
+    programs = bundle_programs()
     name = match package:
         "" => programs.shipped.name
         selected => selected
-    project = prepare_support_project(context, program, programs.shipped.name, name)?
-    output = project.joinpath(f"target/incan/{program.profile}/bin/{name}")
+    project = prepare_support_project(context, programs.native_support, programs.shipped.name, name)?
+    return Ok(support_plan(context, builder_home, None, project, name))
+
+
+def support_plan(
+    context: NativeContext, builder_home: Path, bakery: Option[Path], project: Path, executable: str,
+) -> NativeBuildPlan:
+    """The support helper's build in `project`, whose executable it names `executable`."""
+    program = bundle_programs().native_support
     mut environment = common_environment(context)
     environment["INCAN_HOME"] = builder_home.0
-    return Ok(
-        NativeBuildPlan(
-            name="support",
-            output=output,
-            destination=context.lane.joinpath("out/native-builds/toolchain-native"),
-            child=step(
-                context,
-                "support-tool-build",
-                context.builder,
-                program.build_arguments("build", project),
-                environment,
-                project,
-                context.evidence.joinpath("support-tool-build.log"),
-            ),
-            reservation=PROJECT_RESERVATION_BYTES,
+    if let Some(selected) = bakery:
+        environment["INCAN_BAKERY"] = selected.0
+    return NativeBuildPlan(
+        name="support",
+        output=project.joinpath(f"target/incan/{program.profile}/bin/{executable}"),
+        destination=context.lane.joinpath("out/native-builds/toolchain-native"),
+        child=step(
+            context,
+            "support-tool-build",
+            context.builder,
+            program.build_arguments("build", project),
+            environment,
+            project,
+            context.evidence.joinpath("support-tool-build.log"),
         ),
+        reservation=PROJECT_RESERVATION_BYTES,
     )
+
+
+def support_declaration(program: ReleaseProgram) -> str:
+    """The helper's program declaration in the Oven project's `[project.scripts]`."""
+    return f"{program.name} = \"{program.entry}\"\n"
 
 
 def prepare_support_project(
@@ -954,16 +1063,14 @@ def prepare_support_project(
     project = root.joinpath(program.project)
     authored = context.repo.joinpath(program.project)
     make_directory(project)?
-    manifest = authored.joinpath("loaf.toml")
-    destination = project.joinpath("loaf.toml")
-    if authored_name == selected_name:
-        _ = io_result(manifest.copy(destination, true, false))?
-    else:
-        document = read(manifest)?
+    # Without the helper's declaration the copy's helper is an undeclared entry, which links no shared library.
+    mut document = read(authored.joinpath("loaf.toml"))?.replace(support_declaration(program), "")
+    if authored_name != selected_name:
         original = f"[project]\nname = \"{authored_name}\"\n"
         if len(document.split(original)) != 2:
-            return Err(f"{manifest.0}: expected one {authored_name} project name")
-        write(destination, document.replace(original, f"[project]\nname = \"{selected_name}\"\n"))?
+            return Err(f"{authored.0}/loaf.toml: expected one {authored_name} project name")
+        document = document.replace(original, f"[project]\nname = \"{selected_name}\"\n")
+    write(project.joinpath("loaf.toml"), document)?
     _ = io_result(authored.joinpath("src").copy(project.joinpath("src"), true, false))?
     # A lane relinks into one home many times and prepares this project again over its previous one.
     replace_symlink(context.repo.joinpath("loaves"), root.joinpath("loaves"))?
