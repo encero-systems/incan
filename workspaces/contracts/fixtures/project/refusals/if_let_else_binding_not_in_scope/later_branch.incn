@@ -1,0 +1,9 @@
+def pick(value: int) -> Option[int]:
+    return Some(value)
+
+
+def choose(value: Option[int]) -> None:
+    if let Some(branch_value) = value:
+        println(branch_value)
+    elif let Some(other) = pick(branch_value):
+        println(other)

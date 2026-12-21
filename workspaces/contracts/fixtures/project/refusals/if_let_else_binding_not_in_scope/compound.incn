@@ -1,0 +1,5 @@
+def choose(value: Option[int]) -> None:
+    if let Some(branch_value) = value:
+        println(branch_value)
+    else:
+        branch_value += 1

@@ -7,11 +7,38 @@ This page specifies the patterns of `match`, `if let`, and `while let`: each pat
 | Construct | Form | Guard | Alternation | Coverage |
 | --- | --- | --- | --- | --- |
 | `match` arm | `case p:` or `p =>` | `if condition` after `p` | Accepted | Required |
-| `if let` | `if let p = value:` | None | Accepted | Not required |
+| `if` or `elif` branch | `if let p = value:` or `elif let p = value:` | None | Accepted | Not required |
 | `while let` | `while let p = value:` | None | Refused (`INCAN-P0001`) | Not required |
 
 - A guard runs only when its arm's pattern matched, and the arm is taken only when the guard is true. A false guard continues matching with the next arm.
-- The names a pattern binds are in scope in its arm's guard and body, or in the body of its `if let` or `while let`.
+- A `match` pattern binds names in its arm's guard and body. A pattern in `if`, `elif`, or `while` binds names only in the body of that branch or loop.
+
+## Pattern conditions in an if statement
+
+```text
+if_stmt ::= "if" if_test ":" block ("elif" if_test ":" block)* ("else" ":" block)?
+if_test ::= expr | "let" pattern "=" expr
+```
+
+- An expression test uses the [condition type rules](stdlib_traits/collection_protocols.md#bool-truthiness). A pattern test follows the pattern forms on this page.
+- Each test or subject is evaluated once when reached, in source order. The first true test or matching pattern selects its body. With no successful test, the optional `else` body runs.
+- The subject sees the scope before the pattern binds. A failed pattern leaves the subject's place available in later branches, as in the wildcard arm of a `match`.
+- Branches can bind the same name independently and at different types. An unknown name from a pattern branch used outside its body is refused with `INCAN-T0001` and a related location at the binding.
+- A let test occupies the full branch condition. A guard on it or a let test in an expression position is refused with `INCAN-P0001`.
+- An if chain has no coverage requirement. A single pattern that covers its subject under the [coverage rules](#coverage) produces one warning (`INCAN-T0101`) for each later branch, including `else`. Every branch is type-checked.
+- Without `else`, return-path checking allows a path on which no body runs. With `else`, it checks a path through each body.
+
+```incan
+def choose(primary: Option[int], backup: Option[int], enabled: bool) -> int:
+    if let Some(size) = primary:
+        return size
+    elif enabled:
+        return 0
+    elif let Some(size) = backup:
+        return size
+    else:
+        return -1
+```
 
 ## Pattern forms
 

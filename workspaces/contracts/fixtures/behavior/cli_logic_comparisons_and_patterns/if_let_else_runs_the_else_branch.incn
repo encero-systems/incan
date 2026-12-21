@@ -1,0 +1,17 @@
+# behavior: An unmatched if let runs else with the original subject and its surrounding bindings (#1243)
+# expect-stdout:
+#   fallback: outer
+#   matched: 7
+
+def describe(value: Option[int]) -> None:
+    name = "outer"
+    if let Some(name) = value:
+        println(f"matched: {name}")
+    else:
+        println(f"fallback: {name}")
+        assert value is None
+
+
+def main() -> None:
+    describe(None)
+    describe(Some(7))
