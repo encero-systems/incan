@@ -235,8 +235,8 @@ pub(crate) struct DeclaredFieldCopy {
 }
 
 impl DeclaredFieldCopy {
-    /// Claim the native copy this declaration selected, so the copier body calls the frame's issued declaration. A
-    /// plain copy or a model's own clone calls no native declaration.
+    /// Name the callee of the native copy this declaration selected. A plain copy or a model's own clone calls no
+    /// native declaration.
     pub(crate) fn claim(self, builder: &mut Builder, span: &SourceSpan) -> Result<FieldCopy, String> {
         match (self.copy, self.declaration) {
             (FieldCopy::Clone { reference, .. }, Some(declaration)) => Ok(FieldCopy::Clone {

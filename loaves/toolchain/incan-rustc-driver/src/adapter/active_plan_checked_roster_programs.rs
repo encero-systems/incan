@@ -1,4 +1,4 @@
-//! Programs whose operations were selected outside the declared native roster, compiled and run end to end.
+//! Programs that must declare every native operation they select, compiled and run end to end.
 
 use incan_mir_plan_native::PlanType;
 

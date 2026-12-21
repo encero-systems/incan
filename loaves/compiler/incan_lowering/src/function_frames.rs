@@ -340,8 +340,7 @@ impl FrameDeclaration {
         self.producer.as_ref().is_ok_and(Option::is_some)
     }
 
-    /// Select the entry setup calls once from this declaration. The roster lends them and the frame's entry block
-    /// emits them, so lowering selects none of its own.
+    /// Select the calls that the frame's entry block makes before its checked body.
     fn prologue(&self, module: &BodyIrModule, file: &str) -> FramePrologue {
         let entry = |call: FrameRuntimeCall| self.program_entry.then(|| call.declare(&self.span));
         let effects = if self.program_entry && !self.is_async && !self.has_generator_constructor() {

@@ -1,7 +1,9 @@
 //! Calls from filled stored bodies to ordinary checked codec implementations.
 
 use incan_lang::lang::stdlib::stored_value as slots;
-use incan_mir_plan_native::{CalleeKind, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign};
+use incan_mir_plan_native::{
+    CalleeKind, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign, is_carrier_index,
+};
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 
@@ -18,7 +20,6 @@ use crate::method_refusals::missing_loaf_callable;
 use crate::numerics::numeric_carrier;
 use crate::options::retain_carrier;
 use crate::owner_implementations::{SelectedImplementation, owner_implementation};
-use crate::plan_indices::table_position;
 use crate::stored_members::primitive_reflection_identity;
 use crate::stored_model::StoredCallback;
 use crate::traits::is_lazy_method_body;
@@ -220,7 +221,7 @@ impl<'a> StoredDispatch<'a> {
             &builder.file,
         )?;
         let result = native_type(builder, ty)?;
-        if matches!(result, PlanType::Enum(owner, _) if table_position(owner) >= builder.enums().len()) {
+        if matches!(result, PlanType::Enum(owner, _) if is_carrier_index(owner)) {
             builder.keep_callback_carriers([ty.clone()]);
         }
         Ok(result)

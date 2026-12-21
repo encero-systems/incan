@@ -174,7 +174,7 @@ impl StringConversionRoot {
             let parsed = temporary(&mut builder, underlying_result, span);
             let text = vec![read_place(plan_place(1, span), true, span)];
             match runtime.first() {
-                // The leaf parser is the call the header issued; a named edge calls its validated local root.
+                // A leaf calls the runtime parser its declaration selected; a named edge calls its local root.
                 Some(parser) => builder.claim_declared(parser.clone(), span)?.emit_unowned(
                     &mut builder,
                     text,

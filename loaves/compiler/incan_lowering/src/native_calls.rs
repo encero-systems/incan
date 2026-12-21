@@ -1,15 +1,15 @@
-//! Emit one native call from its declaration, so the frame's roster entry and the emitted call are one value.
+//! Emit one native call from its declaration, so what a frame declares and what it calls are one value.
 
 use incan_mir_plan_native::{ExternalFunction, SourceSpan};
 
 /// A native call lowering selected. The caller supplies only its operands and destination: the target and its ABI come
-/// from the declaration, which enters the frame's roster when the call is emitted.
+/// from the declaration, which joins the calls the frame lists when the call is emitted.
 pub(crate) struct ClaimedCall {
     declaration: ExternalFunction,
 }
 
 impl ClaimedCall {
-    /// Call `declaration` from an owner whose body has no frame builder and whose header already holds it.
+    /// Call `declaration` from an owner that lists its calls itself, because its body has no frame builder.
     pub(crate) fn of(declaration: &ExternalFunction) -> Self {
         Self {
             declaration: declaration.clone(),
@@ -67,7 +67,7 @@ impl ClaimedCall {
         self.terminate(builder, arguments, destination, span)
     }
 
-    /// Retain this call's declaration in the frame's roster and lend its callee to a body the caller assembles
+    /// List this call's declaration among the frame's calls and lend its callee to a body the caller assembles
     /// itself: a synthesized helper or a raw block whose terminator the caller builds.
     pub(crate) fn callee(self, builder: &mut crate::frame::Builder) -> incan_mir_plan_native::CalleeKind {
         let callee = crate::frame::declared_callee(&self.declaration);
@@ -91,7 +91,7 @@ impl ClaimedCall {
     }
 
     /// The call terminator for a synthetic owner whose body is assembled block by block, without a frame builder.
-    /// The owner's header already holds the declaration, so only the terminator is returned.
+    /// That owner lists the declaration among its calls itself, so only the terminator is returned.
     pub(crate) fn terminator(
         self,
         arguments: Vec<incan_mir_plan_native::Operand>,
@@ -114,7 +114,7 @@ impl ClaimedCall {
         ))
     }
 
-    /// Terminate the block with this call and retain its declaration in the frame's roster: the one place lowering
+    /// Terminate the block with this call and list its declaration among the frame's calls: the one place lowering
     /// emits a native call.
     fn terminate(
         self,

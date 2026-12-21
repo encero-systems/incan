@@ -198,7 +198,7 @@ impl StaticObservation {
         )
     }
 
-    /// Execute an observer by lending the issued ABI and exact guard without selecting either again.
+    /// Call an observer through the ABI its declaration selected, under the static's guard.
     pub(crate) fn emit_declared(
         self,
         builder: &mut Builder,

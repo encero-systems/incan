@@ -102,7 +102,7 @@ pub struct OrdinaryFrameSignature<'a> {
     pub retained_result_source: i64,
     /// Generated callback operation, selected before either containing or injected executable is lowered.
     pub injected_call: Option<&'a Callee>,
-    /// Checked native declarations selected by this owner before its executable opens.
+    /// The native operations this frame uses that the unit must declare or export.
     pub native_effects: &'a [Callee],
     /// Named Rust constant paths retained for this callable's native body.
     pub rust_items: &'a [String],

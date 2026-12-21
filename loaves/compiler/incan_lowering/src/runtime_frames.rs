@@ -23,7 +23,7 @@ pub(crate) struct RuntimeAdapter {
     result_alias: Option<PlanType>,
 }
 
-/// The frame an adapter forwards to: a compiled runtime frame, the one native call its header holds, or a closed
+/// The frame an adapter forwards to: a compiled runtime frame, called by its native declaration, or a closed
 /// source instance.
 #[derive(serde::Serialize)]
 pub(crate) enum ForwardedFrame {
