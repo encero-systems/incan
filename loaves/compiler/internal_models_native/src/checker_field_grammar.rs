@@ -19,6 +19,9 @@ const IDENTIFIER_KINDS: [&str; 8] = [
     "trait",
 ];
 
+/// The prelude's ownership mode names, in vocabulary order.
+const OWNERSHIP_MODES: [&str; 4] = ["Borrowed", "BorrowedMut", "Owned", "Reference"];
+
 /// Accept only a bounded unsigned canonical decimal spelling, including the one-byte zero.
 pub fn decimal(text: &str) -> Result<i64, CodecFault> {
     crate::checker_record_types::canonical_decimal(text)
@@ -77,6 +80,16 @@ fn diagnostic_end(values: &[String]) -> Result<usize, CodecFault> {
     Ok(end + 1 + count * 2)
 }
 
+/// The ownership modes whose names the owner's module declares for itself: at least one, each once, in vocabulary
+/// order.
+fn shadowed_modes_end(values: &[String]) -> Result<usize, CodecFault> {
+    let mut modes = OWNERSHIP_MODES.iter();
+    if values.is_empty() || !values.iter().all(|name| modes.any(|mode| mode == name)) {
+        return Err(Malformed);
+    }
+    Ok(values.len())
+}
+
 /// Explicit access modes, type component paths and stable source slots survive independently of source spelling.
 fn ownership_end(v: &[String]) -> Result<usize, CodecFault> {
     if v.len() < 3 || v[0] != "1" {
@@ -88,7 +101,7 @@ fn ownership_end(v: &[String]) -> Result<usize, CodecFault> {
     }
     let mut end = 2;
     for _ in 0..count {
-        if end + 3 >= v.len() || !matches!(v[end].as_str(), "Borrowed" | "BorrowedMut" | "Owned" | "Reference") {
+        if end + 3 >= v.len() || !OWNERSHIP_MODES.contains(&v[end].as_str()) {
             return Err(Malformed);
         }
         if v[end + 1] != "result" {
@@ -210,10 +223,14 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
         "mutation" => mutation_end(field),
         "input-call" | "input-local" | "input-flow" | "input-copy" => input_field_end(field),
         "ownership" => {
-            if selector != "contract" || !node {
+            if !node {
                 return Err(Malformed);
             }
-            ownership_end(values)
+            match selector {
+                "contract" => ownership_end(values),
+                "shadowed" => shadowed_modes_end(values),
+                _ => Err(Malformed),
+            }
         }
         "signature" => signature_end(values, selector),
         "constructor" | "requirement" => constructor_field_end(field),

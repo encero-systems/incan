@@ -27,7 +27,7 @@ Graph body, graph namespace and compiled-output values are Crumb rows whose Body
 
 | Field family | Retained information |
 | --- | --- |
-| `ownership` | Declaration modes, parameter/result components and an explicitly named result source. |
+| `ownership` | Declaration modes, parameter/result components and an explicitly named result source. The ownership mode names that the owner's module declares for itself. |
 | `input-copy` | Per resolved value type of the callable owner: whether it is copied, whether it can be cloned and whether it holds a borrow or a native loan, independent of graph event tags or ABI adaptation heuristics. |
 | `input-call` | The exact callable owner and callee, explicit-versus-ordinary declaration classification, instantiated parameter contracts and receiver mode. |
 | `input-local` | A canonical local declaration, its callable owner, selected access mode, checked type, write permission and annotation anchor. |

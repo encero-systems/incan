@@ -121,6 +121,10 @@ const FORMS: &[Form] = &[
         source: "from shapes import size\n\ndef use(texts: list[str]) -> list[int]:\n    return [size(str(size(text))) for text in texts if size(text) > 1]\n",
     },
     Form {
+        name: "an ownership type whose module declares another mode's name",
+        source: "from shapes import Row\n\nmodel Reference:\n    path: str\n\ndef use(row: Borrowed[Row], proof: Owned[int] = 0) -> int:\n    return row.point.x\n",
+    },
+    Form {
         name: "a guarded match on a borrowed value",
         source: "from shapes import Shape\n\ndef use(shape: Borrowed[Shape], limit: int) -> int:\n    match shape:\n        Shape.Sized(label, size) if size > limit => return len(label.text)\n        _ => return 0\n",
     },
@@ -331,5 +335,21 @@ fn bodies_are_checked_again_after_a_change_they_depend_on() {
         })
     });
     let failures = failures.collect::<Vec<_>>();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The names a module declares decide which ownership types its bodies can spell, so a body is checked again when its
+/// module starts declaring one of those names.
+#[test]
+fn a_body_is_checked_again_when_its_module_declares_an_ownership_name() {
+    let source = "from shapes import Row\n\ndef use(row: Borrowed[Row], proof: Owned[int] = 0) -> int:\n    return row.point.x\n";
+    let failures = each_route("a new declaration", |route| {
+        let selected = published(source, route)?;
+        let changed = format!("{source}\nmodel Reference:\n    path: str\n");
+        match rechecked(&changed, PROVIDER, route, selected)? {
+            0 => Err("the body was restored".into()),
+            _ => Ok(()),
+        }
+    });
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

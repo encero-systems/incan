@@ -822,6 +822,9 @@ fn restore(
             })?;
     }
     restore_reflections(positions, &mut rebound.local, &fields.reflections)?;
+    if rebound.shadowed_modes != positions.nodes.shadowed_modes() {
+        return Err(NodeBindingError::BaselineDifference("shadowed ownership modes".into()));
+    }
     if rebound.marked_callees != mutation::marked_callees(positions, &rebound.local, &rebound.mutation) {
         return Err(NodeBindingError::BaselineDifference("callee mut markers".into()));
     }
@@ -961,6 +964,7 @@ struct Rebinding {
     defaults: BTreeMap<Span, (Span, String)>,
     final_types: FinalTypes,
     ownership: Option<crate::ownership_metadata::CheckedOwnershipContract>,
+    shadowed_modes: Vec<incan_lang::lang::types::ownership::OwnershipMode>,
     marked_callees: super::super::ownership_contracts::mutation::MarkedCallees,
 }
 
@@ -990,6 +994,9 @@ impl Rebinding {
                     return Err(NodeBindingError::MissingNode);
                 }
                 self.ownership = Some(ownership::read(positions, &row[3..])?);
+            }
+            "ownership" if row[2] == "shadowed" && row[1] == positions.nodes.anchor(self.local.owner)?.path => {
+                self.shadowed_modes = ownership::read_shadowed(&row[3..])?;
             }
             "signature" if row[2] == "declaration" => self.signature(positions, header, row)?,
             "default" if row.len() == 4 && row[3] == header[1] => {
