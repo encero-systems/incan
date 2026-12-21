@@ -451,7 +451,7 @@ def obtain_record_program(
     if not shared_link:
         held_view = None
     key = linkage_key(native_key, shared_link)?
-    binary = program_binary(ready)
+    binary = program_binary(ready)?
     # 3. The native producer owns the payload claim. Checked records follow the graph that authorized them.
     documents = SignatureDocSelection()
     mut selection = select_bodies(
@@ -877,7 +877,7 @@ def whole_unit_program(
     identity = match transient:
         true => launch_identity
         false => key.digest
-    binary = program_binary(ready)
+    binary = program_binary(ready)?
     report_attempt = whole_plan_report(ready, toolchain, compiled_key, report_lowering)?
     let report_lease: Borrowed[Option[TemporaryDirectory]] = report_attempt
     report_directory = match report_lease:

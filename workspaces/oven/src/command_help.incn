@@ -25,7 +25,7 @@ const LINT_OPERANDS: str = "lint [PATH] [UNIT OPTIONS]"
 const TEST_OPERANDS: str = "test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]"
 const BUILD_OPERANDS: str = "build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [UNIT OPTIONS]"
 const EXPLAIN_USAGE: str = "incan explain CODE [--format text|json]"
-const DESCRIBE_USAGE: str = "oven describe-unit PATH [--unattended] [UNIT OPTIONS]"
+const DESCRIBE_USAGE: str = "oven describe-unit PATH [--unattended] [--executable] [UNIT OPTIONS]"
 const OWNER_USAGE: str = "oven owner stop"
 const BAKERY_USAGE: str = (
     "oven bakery gc [--keep-days N] | status [--format text|json] | verify | repair-payload SHA256 FILE | rebind"
@@ -320,7 +320,10 @@ def unit_help(surface: str, command: str) -> str:
     if command == "describe-unit":
         return render(
             DESCRIBE_USAGE,
-            options + ["  --unattended  Stop before compile-time code that no trust entry covers."],
+            options + [
+                "  --unattended  Stop before compile-time code that no trust entry covers.",
+                "  --executable  Print only the path of the executable a program build writes.",
+            ],
             "oven describe-unit --unattended src/main.incn",
         )
     if command == "inspect dependencies":

@@ -868,7 +868,7 @@ def ran(options: Options, passed: list[str]) -> Result[i32, str]:
     unit = with_c_abi_target(unit, options.interop_target)?
     unit.program_entries = options.program_entries
     toolchain = toolchain_for(unit)?
-    binary = program_binary(unit)
+    binary = program_binary(unit)?
     made = make_unit(planned_program(unit, options.direct)?, toolchain, binary, true, for_execution=true)?
     record_work(Operation.DirectPrepare, options.path, preparing)
     if made.code != 0:
@@ -1025,6 +1025,9 @@ def print_description(options: Options) -> None:
     3. The description is printed as JSON (exit 1 when it cannot be encoded).
     """
     # 1. Options that only a run or build understands are refused with the usage exit status.
+    if options.executable:
+        print_executable(options)
+        return
     # 2. A unit that cannot be described against the toolchain ends the command with status 1.
     consumer_crumb = get_or("INCAN_DESCRIBE_SEARCH_INDEX", "") == "crumb"
     match describe_native(Path(options.path), options.profile, options.request, options.unattended, consumer_crumb):
@@ -1037,6 +1040,24 @@ def print_description(options: Options) -> None:
             match unit.to_json().to_pretty_json():
                 Err(error) => fail(f"oven describe-unit: {error.message()}", 1)
                 Ok(text) => println(text)
+
+
+def print_executable(options: Options) -> None:
+    """
+    Print the path of the executable a build of the selected program writes, from its description alone: a builder
+    can ask where each program of a project lands before it builds them side by side. Any other unit is refused.
+    """
+    match executable_of(options):
+        Err(reason) => fail(f"oven describe-unit: {reason}", 1)
+        Ok(binary) => println(binary.0)
+
+
+def executable_of(options: Options) -> Result[Path, str]:
+    """The executable of the program unit `options` select."""
+    unit = describe(Path(options.path), options.profile, options.request, options.manifests)?
+    if unit.kind != "program":
+        return Err("--executable requires a program entry")
+    return program_binary(unit)
 
 
 def lint(arguments: list[str]) -> None:
@@ -1135,6 +1156,8 @@ def expected_artifacts(arguments: list[str]) -> list[str]:
                             if source.name() == "lib.incn":
                                 directory = dependency_artifact_dir(unit.project_root, unit.package, unit.profile)
                                 return [directory.joinpath(f"lib{crate_name(unit)}.rlib").0]
-                            return [program_binary(unit).0]
+                            match program_binary(unit):
+                                Ok(binary) => return [binary.0]
+                                Err(_) => return []
                 Ok(None) => return []
                 Err(_) => return []

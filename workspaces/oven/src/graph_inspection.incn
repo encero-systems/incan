@@ -1163,7 +1163,7 @@ def own_unit_graph(
             )?
             mut product: Option[JsonValue] = None
             if program_receipts and not is_unchecked(graph):
-                product = program_product(ready, toolchain, program_binary(ready))?
+                product = program_product(ready, toolchain, program_binary(ready)?)?
             return Ok(GraphUnit(path=graph, root=root, source_root=root.0, program_product=product))
     return Err("inspection selected no source unit")
 
