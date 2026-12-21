@@ -96,9 +96,8 @@ pub(super) fn retain_borrowed_payload_bindings(
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
 ) {
-    // An open payload type has no settled shared form, and a loan must not be held across a suspension.
-    let lend_payloads = body.type_parameters.is_empty()
-        && body.nominal_instantiation.is_empty()
+    // A loan must not be held across a suspension, and a lowering-derived instance has already settled its loans.
+    let lend_payloads = body.nominal_instantiation.is_empty()
         && body.trait_default_instantiation.is_none()
         && !body.is_async
         && !body.is_generator();
@@ -270,10 +269,11 @@ fn lendable_payload(ty: &IncanType, identities: &bir::SharedIdentities) -> bool 
 }
 
 /// Text, or a model or enum of this project or a library, selected by its retained identity rather than its spelling:
-/// a value lowering lends as a shared reference to it.
+/// a value lowering lends as a shared reference to it. A plain type parameter can be lent too, and each instance lends
+/// it where its argument is such a value (RFC 164).
 pub(super) fn lendable_value(ty: &IncanType, identities: &bir::SharedIdentities) -> bool {
     match ty {
-        IncanType::Primitive(IncanPrimitiveType::Str) => true,
+        IncanType::Primitive(IncanPrimitiveType::Str) | IncanType::TypeVar(_) => true,
         IncanType::Named(name) => identities.get(name).is_some_and(|identity| {
             matches!(
                 identity.kind,
@@ -309,8 +309,9 @@ pub(in crate::body_ir) fn lend_payload_bindings(pattern: &mut bir::Pattern, lent
     }
 }
 
-/// Give each lent local a reference to its type. A text local's compiler temporaries become loans of it first, as a
-/// lent text parameter's do, while its type still names the owner they would otherwise copy.
+/// Record each lent local's loan as inferred and give the local a reference to its type. A plain type parameter keeps
+/// its type, because only an instance knows whether its argument is lent. A text local's compiler temporaries become
+/// loans of it first, as a lent text parameter's do, while its type still names the owner they would otherwise copy.
 pub(super) fn lend_locals(
     body: &mut bir::Body,
     lent: &[bir::LocalId],
@@ -322,7 +323,10 @@ pub(super) fn lend_locals(
         retain_shared_temporaries(body, local, signatures, field_types, candidates);
     }
     for local in body.locals.iter_mut().filter(|local| lent.contains(&local.id)) {
-        local.ty = IncanType::Ref(Box::new(local.ty.clone()));
+        local.inferred_loan = true;
+        if !matches!(local.ty, IncanType::TypeVar(_)) {
+            local.ty = IncanType::Ref(Box::new(local.ty.clone()));
+        }
     }
 }
 

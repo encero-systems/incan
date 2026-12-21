@@ -88,6 +88,7 @@ pub(super) fn prepare(
             name: None,
             identity: None,
             ty,
+            inferred_loan: false,
             origin: bir::LocalOrigin::Temporary,
             scope: from.scope,
             span: pair.projected_span,

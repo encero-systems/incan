@@ -137,7 +137,9 @@ use crate::body_ir::{
 /// Version 74 binds compiled callable frames to the emitted name selected by their native plan.
 /// Version 75 takes a list, set or dictionary input that its body stores, returns or hands to an owned slot by value,
 /// and records on each list input whether the body views it as a native vector.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 75;
+/// Version 76 records on each local whether the shared-read settlement inferred its loan, so that an instance lends the
+/// loop items and match payloads of a generic frame that its body only reads.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 76;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned

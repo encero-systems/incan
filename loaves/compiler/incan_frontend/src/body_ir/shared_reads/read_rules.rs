@@ -138,13 +138,27 @@ fn argument_proof(
     }
     if scalar_projection(value, context)
         || independent_value(value, context)
-        || (read_only_callee(callee) && !through_payload(value))
+        || ((read_only_callee(callee) || standard_comparison(callee)) && !through_payload(value))
         || builtin_collection_read(callee, value, context)
     {
         return true.into();
     }
     checks.forwards(context.signatures, callee, index, || {
         operand_type(value, context.locals, context.field_types)
+    })
+}
+
+/// A type parameter's `==`, `!=`, `<`, `<=`, `>` or `>=` calls its bound's standard comparison slot, a declaration with
+/// no body to settle here. Like a builtin comparison, the slot observes both operands and returns a `bool`, so neither
+/// operand's loan reaches its result; each instance calls its argument's own comparison with the same operands.
+fn standard_comparison(callee: &bir::Callee) -> bool {
+    let bir::Callee::Method(target) = callee else {
+        return false;
+    };
+    target.canonical.as_ref().is_some_and(|identity| {
+        ["__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"]
+            .into_iter()
+            .any(|slot| super::super::source_comparison::is_standard_slot(identity, slot))
     })
 }
 

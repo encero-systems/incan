@@ -9,18 +9,18 @@ use super::{
 
 /// Bind a plain `for` item by reference to its element when the loop only reads it (#1605), instead of copying each
 /// element out of the list. The loop polls a builtin iterator that lends a list, its item has a checked shared nominal
-/// or text carrier, and its body only reads both the item and the list's root local, so every element stays in place
-/// while its reference lives. The item's local becomes a reference to the element type, and lowering binds it through
-/// the list's checked element loan. This runs on final signatures, so no callable's input changes.
+/// or text carrier or is a plain type parameter, and its body only reads both the item and the list's root local, so
+/// every element stays in place while its reference lives. The item's local becomes an inferred loan, which lowering
+/// binds through the list's checked element loan; for a type parameter item, each instance decides that by its argument
+/// (RFC 164). This runs on final signatures, so no callable's input changes.
 pub(super) fn retain_borrowed_loop_items(
     body: &mut bir::Body,
     signatures: &Signatures,
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
 ) {
-    // An open element type has no settled shared form, and a loan must not be held across a suspension.
-    if !body.type_parameters.is_empty()
-        || !body.nominal_instantiation.is_empty()
+    // A loan must not be held across a suspension, and a lowering-derived instance has already settled its loans.
+    if !body.nominal_instantiation.is_empty()
         || body.trait_default_instantiation.is_some()
         || body.is_async
         || body.is_generator()

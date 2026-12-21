@@ -85,6 +85,61 @@ fn owner_collection_arguments_keep_value_parameters_owned() -> Result<(), String
     Ok(())
 }
 
+/// An instance lends an inferred loan of a type parameter where it closes at text or a model, and keeps the value at a
+/// Copy scalar, a collection, a Rust type or a parameter still open, whether a generic callable or its owner closes it
+/// (RFC 164). A local without the fact, a written loan and a loan already settled keep their type.
+#[test]
+fn inferred_loans_of_a_type_parameter_settle_at_their_argument() -> Result<(), String> {
+    use incan_semantics_core::body_ir::{LocalDecl, LocalOrigin, ScopeId};
+    let mut body = empty_body("count");
+    let span = body.span;
+    let shared = |ty: IncanType| IncanType::Ref(Box::new(ty));
+    let parameter = IncanType::TypeVar("V".into());
+    let held = IncanType::Named("Held".into());
+    let local = |id: u32, ty: IncanType, inferred_loan: bool| LocalDecl {
+        id: LocalId(id),
+        name: Some(format!("local{id}")),
+        identity: None,
+        ty,
+        inferred_loan,
+        origin: LocalOrigin::UserBinding,
+        scope: ScopeId(0),
+        span,
+    };
+    body.locals = vec![
+        local(0, parameter.clone(), true),
+        local(1, parameter.clone(), false),
+        local(2, shared(parameter.clone()), false),
+        local(3, shared(held.clone()), true),
+    ];
+    let types = |closed: incan_semantics_core::body_ir::Body| -> Vec<IncanType> {
+        closed.locals.into_iter().map(|local| local.ty).collect()
+    };
+    let mut callable = body.clone();
+    callable.canonical = Some(function_identity("count", 0, 10));
+    callable.type_parameters = vec!["V".into()];
+    let int = IncanType::Primitive(IncanPrimitiveType::Int);
+    for (argument, lent) in [
+        (IncanType::Primitive(IncanPrimitiveType::Str), true),
+        (held.clone(), true),
+        (int.clone(), false),
+        (generic("List".into(), vec![int]), false),
+        (IncanType::Named("std::time::Duration".into()), false),
+        (IncanType::TypeVar("W".into()), false),
+    ] {
+        let item = if lent {
+            shared(argument.clone())
+        } else {
+            argument.clone()
+        };
+        let expected = vec![item, argument.clone(), shared(argument.clone()), shared(held.clone())];
+        let arguments = std::slice::from_ref(&argument);
+        assert_eq!(types(close_owner_body_at(&body, &["V".into()], arguments)?), expected);
+        assert_eq!(types(instantiate(&callable, arguments, &[])?), expected);
+    }
+    Ok(())
+}
+
 /// Moving requests between frame producers preserves the selected body allocation and first occurrence order.
 #[test]
 fn merging_instance_requests_transfers_the_checked_template() {
@@ -301,6 +356,7 @@ fn verify_frozen_member() -> Result<(), String> {
         name: Some("self".into()),
         identity: None,
         ty: incan_semantics_core::IncanType::Named("Table".into()),
+        inferred_loan: false,
         origin: LocalOrigin::Receiver { mutable: false },
         scope: ScopeId(0),
         span: member.span,

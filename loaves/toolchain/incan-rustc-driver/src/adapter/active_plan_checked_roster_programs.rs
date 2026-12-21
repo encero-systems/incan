@@ -1,5 +1,7 @@
 //! Programs whose operations were selected outside the declared native roster, compiled and run end to end.
 
+use incan_mir_plan_native::PlanType;
+
 use super::program_tests::verify_checked_program;
 
 /// A tuple-keyed dictionary probes, inserts and reads through its declared key helpers.
@@ -215,7 +217,8 @@ const C_SPANS: &str = concat!(
 
 /// A generic lookup closed with integer keys compares a lent list's elements with the key. Closed with a model or
 /// text, a generic function and a generic model's method are lent the inputs they only read, and the caller keeps
-/// them.
+/// them. A generic method's loop items and match payloads are lent where its argument is a model or text, and are
+/// values where it is a scalar.
 const GENERIC_ELEMENT_COMPARISON: &str = concat!(
     "from std.derives.comparison import Eq\n\n",
     "model Key with Eq:\n",
@@ -224,12 +227,25 @@ const GENERIC_ELEMENT_COMPARISON: &str = concat!(
     "    def __eq__(self, other: Self) -> bool:\n",
     "        return self.rank == other.rank\n\n",
     "model Shelf[K with (Clone, Eq)]:\n",
-    "    pub items: list[K]\n\n",
+    "    pub items: list[K]\n",
+    "    pub slots: list[Option[K]] = []\n\n",
     "    def holds(self, key: K) -> bool:\n",
     "        for index in range(len(self.items)):\n",
     "            if same(self.items[index], key):\n",
     "                return true\n",
     "        return false\n\n",
+    "    def count(self, key: K) -> int:\n",
+    "        mut found = 0\n",
+    "        for item in self.items:\n",
+    "            if item == key:\n",
+    "                found += 1\n",
+    "        for index in range(len(self.slots)):\n",
+    "            match self.slots[index]:\n",
+    "                Some(stored) =>\n",
+    "                    if stored == key:\n",
+    "                        found += 1\n",
+    "                None => pass\n",
+    "        return found\n\n",
     "def shadowed[K with Eq](visible: list[K], shown: int, key: K) -> bool:\n",
     "    for index in range(shown):\n",
     "        if visible[index] == key:\n",
@@ -253,6 +269,12 @@ const GENERIC_ELEMENT_COMPARISON: &str = concat!(
     "    name = probe.label + \"!\"\n",
     "    assert same(name, \"probe!\")\n",
     "    assert name == \"probe!\"\n",
+    "    marked = Shelf[Key](items=[Key(rank=2, label=\"e\")], slots=[Some(Key(rank=2, label=\"f\")), None])\n",
+    "    assert marked.count(probe) == 2\n",
+    "    texts = Shelf[str](items=[\"a\", \"b\"], slots=[Some(\"b\"), None])\n",
+    "    assert texts.count(\"b\") == 2\n",
+    "    numbers = Shelf[int](items=[1, 2], slots=[Some(2), None])\n",
+    "    assert numbers.count(2) == 2\n",
     "    return 0\n",
 );
 
@@ -394,10 +416,36 @@ fn checked_c_spans_declare_their_buffer_operations() -> Result<(), Box<dyn std::
     verify_checked_program(C_SPANS, "c-spans")
 }
 
-/// A generic comparison of a lent list's element reaches the element through the declared roster.
+/// A generic comparison of a lent list's element reaches the element through the declared roster. No instance of the
+/// generic method that loops over its items and matches its payloads holds a model or text element by value, so it
+/// copies none of them.
 #[test]
 fn checked_generic_elements_compare_with_their_key() -> Result<(), Box<dyn std::error::Error>> {
-    verify_checked_program(GENERIC_ELEMENT_COMPARISON, "generic-element-comparison")
+    verify_checked_program(GENERIC_ELEMENT_COMPARISON, "generic-element-comparison")?;
+    let directory = tempfile::tempdir()?;
+    let plan = super::eager_fixture_plan(directory.path(), GENERIC_ELEMENT_COMPARISON, "program", &[])?;
+    let above = GENERIC_ELEMENT_COMPARISON
+        .lines()
+        .position(|line| line.starts_with("    def count("))
+        .ok_or("missing generic count method")?;
+    let line = i64::try_from(above + 1)?;
+    let counts = plan
+        .functions
+        .iter()
+        .filter(|function| function.span.line == line)
+        .collect::<Vec<_>>();
+    assert_eq!(counts.len(), 3, "one count instance per element type");
+    for function in counts {
+        assert!(
+            !function
+                .locals
+                .iter()
+                .any(|local| matches!(local.ty, PlanType::Model(..) | PlanType::String)),
+            "{} holds an element by value",
+            function.name
+        );
+    }
+    Ok(())
 }
 
 /// A generic comparison of an element's field reaches the element through the declared roster.

@@ -839,12 +839,26 @@ model Held:
 
 model Shelf[T with (Clone, Ord)]:
     items: list[T]
+    slots: list[Option[T]]
 
     def count_below(self, target: T) -> int:
         mut count = 0
         for item in self.items:
             if item < target:
                 count += 1
+        return count
+
+    def count_equal(self, target: T) -> int:
+        mut count = 0
+        for found in self.items:
+            if found == target:
+                count += 1
+        for index in range(len(self.slots)):
+            match self.slots[index]:
+                Some(slot) =>
+                    if slot == target:
+                        count += 1
+                None => pass
         return count
 
     def keep(mut self, item: T) -> None:
@@ -869,11 +883,29 @@ def labeled[T with Eq](value: T, name: str, held: Held) -> int:
 
 def forward[F with Callable[(int) -> int]](run: F) -> int:
     return run(2)
+
+def stored_below[T with (Clone, Ord)](slots: list[Option[T]], target: T) -> int:
+    mut count = 0
+    for index in range(len(slots)):
+        match slots[index]:
+            Some(stored) =>
+                if stored < target:
+                    count += 1
+            None => pass
+    return count
+
+def copied[T with Clone](values: list[T]) -> list[T]:
+    mut copies: list[T] = []
+    for value in values:
+        copies.append(value)
+    return copies
 "#;
 
 /// A plain input of a generic function or a generic model's method is lent when its body only reads it: compared,
 /// tested for equality, or handed on to another such input. An input the body stores, and a type parameter it calls as
-/// a Callable, keep their by-value passing.
+/// a Callable, keep their by-value passing. A loop item or a match payload of a plain type parameter that the body only
+/// reads, ordering or equality through its bound included, is an inferred loan that keeps its type for each instance to
+/// settle, and one it stores is not.
 #[test]
 fn a_generic_frame_lends_the_plain_inputs_it_only_reads() -> Result<(), Box<dyn std::error::Error>> {
     use incan_semantics_core::IncanInputAccess;
@@ -899,5 +931,20 @@ fn a_generic_frame_lends_the_plain_inputs_it_only_reads() -> Result<(), Box<dyn 
     assert_eq!(access("count_below")?.last(), Some(&shared));
     assert_eq!(access("keep")?.last(), Some(&inferred));
     assert_eq!(access("forward")?, vec![inferred]);
+    let binding = |body: &str, name: &str| -> Result<(super::IncanType, bool), Box<dyn std::error::Error>> {
+        let local = named_body(&module, body, "missing generic reader")?
+            .locals
+            .iter()
+            .find(|local| local.name.as_deref() == Some(name))
+            .ok_or("missing generic binding")?;
+        Ok((local.ty.clone(), local.inferred_loan))
+    };
+    let parameter = super::IncanType::TypeVar("T".into());
+    let lent = (parameter.clone(), true);
+    assert_eq!(binding("count_below", "item")?, lent);
+    assert_eq!(binding("stored_below", "stored")?, lent);
+    assert_eq!(binding("count_equal", "found")?, lent);
+    assert_eq!(binding("count_equal", "slot")?, lent);
+    assert_eq!(binding("copied", "value")?, (parameter, false));
     Ok(())
 }

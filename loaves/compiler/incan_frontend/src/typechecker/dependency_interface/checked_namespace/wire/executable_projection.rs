@@ -679,6 +679,7 @@ model! { LocalDecl {
     name: 0x82a3537ff0db,
     identity: 0x689f6a627384,
     ty: 0x4f9db7f8e506,
+    inferred_loan: 0xe9e53606142e,
     origin: 0x181fdd46fc4a,
     scope: 0x5f161c914988,
     span: 0x37a0025aa1f2,
