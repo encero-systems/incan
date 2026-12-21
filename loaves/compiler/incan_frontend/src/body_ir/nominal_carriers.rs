@@ -3,7 +3,7 @@
 //! Source names remain diagnostics. Carrier keys encode a checked nominal identity and are accompanied by that
 //! identity in each frame's existing type map. Legacy checker tables and generated source are never changed.
 
-use crate::body_ir::ContextModules;
+use crate::body_ir::declaration_index::ContextIndex;
 use constructor_arguments::ConstructorCarriers;
 use incan_semantics_core::body_ir::NominalLookup;
 use std::collections::{BTreeMap, HashSet};
@@ -20,6 +20,8 @@ type Identities = BTreeMap<String, CanonicalSymbolId>;
 mod constructor_arguments;
 mod return_index;
 
+pub(super) use constructor_arguments::ConstructorCarrier;
+pub(super) use return_index::ReturnCarrier;
 #[cfg(test)]
 pub(super) use return_index::return_index_keeps_identity_maps_borrowed;
 use return_index::{ReturnCarriers, retain_return_type_identities, return_carriers};
@@ -66,7 +68,7 @@ pub(super) fn retain_declared_type(ty: &mut IncanType, identities: &dyn NominalL
 pub(super) fn retain(
     module: &mut bir::BodyIrModule,
     facts: &TypeCheckInfo,
-    context: ContextModules<'_>,
+    context: ContextIndex<'_>,
     selected: &HashSet<CanonicalSymbolId>,
 ) {
     retain_return_owners(module, context, selected);
@@ -234,7 +236,7 @@ fn qualify_type_storage(
 }
 
 /// Retain a frame's carrier independently from the caller; defaults and closures continue to use that same frame.
-fn retain_body(body: &mut bir::Body, facts: &TypeCheckInfo, constructors: &ConstructorCarriers) {
+fn retain_body(body: &mut bir::Body, facts: &TypeCheckInfo, constructors: &ConstructorCarriers<'_>) {
     retain_constructor_results(
         &body.block.stmts,
         &mut body.locals,
@@ -451,7 +453,7 @@ fn retain_constructor_results(
     statements: &[bir::Statement],
     locals: &mut [bir::LocalDecl],
     identities: &mut bir::SharedIdentities,
-    constructors: &ConstructorCarriers,
+    constructors: &ConstructorCarriers<'_>,
 ) {
     for statement in statements {
         match &statement.kind {
@@ -888,7 +890,7 @@ fn retain_pattern(pattern: &mut bir::Pattern, identities: &dyn NominalLookup) {
 /// declaration-owned identities; final carrier qualification still runs after return witnesses have settled.
 pub(super) fn retain_return_owners(
     module: &mut bir::BodyIrModule,
-    context: ContextModules<'_>,
+    context: ContextIndex<'_>,
     selected: &HashSet<CanonicalSymbolId>,
 ) {
     let returns = return_carriers(module, context);
@@ -917,7 +919,7 @@ pub(super) fn retain_return_owners(
 }
 
 /// Apply the same declaration-owned result identity boundary to the body and its deferred parameter defaults.
-fn retain_body_return_owners(body: &mut bir::Body, returns: &ReturnCarriers) {
+fn retain_body_return_owners(body: &mut bir::Body, returns: &ReturnCarriers<'_>) {
     let mut callable_results = std::collections::BTreeSet::new();
     retain_selected_returns(
         &body.block.stmts,
@@ -956,7 +958,7 @@ fn retain_selected_returns(
     statements: &[bir::Statement],
     locals: &mut [bir::LocalDecl],
     identities: &mut bir::SharedIdentities,
-    returns: &ReturnCarriers,
+    returns: &ReturnCarriers<'_>,
     callable_results: &mut std::collections::BTreeSet<bir::LocalId>,
 ) {
     for statement in statements {

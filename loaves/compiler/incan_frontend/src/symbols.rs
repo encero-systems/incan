@@ -7,7 +7,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::ast::{ParamKind, Receiver, Span, Type, TypeConstraintKey};
-use crate::nominal_inventory::InventoryRevision;
+use crate::nominal_inventory::{ChangedNames, InventoryRevision};
 use incan_lang::interop::RustItemMetadata;
 use incan_lang::lang::builtins::{self, BuiltinFnId};
 use incan_lang::lang::conventions;
@@ -27,11 +27,16 @@ use incan_semantics_core::{
 };
 
 mod callable_projection;
+mod candidate_allocations;
 pub(crate) use callable_projection::{callable_slot_projection, projection_changes_layout};
+pub(crate) use candidate_allocations::{CandidateAllocationMark, CandidateAllocations};
 mod definitions;
 mod lookup;
+mod record_identities;
 mod resolved_types;
+mod rust_items;
 mod symbol_kinds;
+pub(crate) use lookup::names_nominal;
 pub(crate) use symbol_kinds::render_callable_parameters;
 mod table_setup;
 mod type_infos;
@@ -54,7 +59,7 @@ pub use type_infos::{
     field_surface_type_name, made_private_from_decorators, members_are_type_private,
 };
 pub(crate) use type_resolution::{
-    is_callable_view_annotation, render_rust_arg_with_nominal_names, render_rust_signature_argument,
+    is_callable_view_annotation, render_rust_arg_with_nominal_names, render_rust_signature_argument, rust_generic_base,
     source_nominal_argument,
 };
 pub use type_resolution::{render_resolved_type_as_rust_arg, resolve_type, resolve_type_with_rust_arg_renderer};
@@ -340,12 +345,16 @@ pub(crate) struct PreparedScope(usize);
 pub struct SymbolTable {
     /// Mutation witness for module types and their lexical shadows, independent of ordinary local values.
     nominal_revision: InventoryRevision,
+    /// The module-level names bound differently since the nominal scope last read this table.
+    changed_nominal_bindings: ChangedNames,
     /// Module type spellings whose shadowing can change a nominal or alias contribution.
     nominal_binding_names: HashSet<String>,
     symbols: Vec<Symbol>,
+    rust_items: rust_items::RustItems,
     scopes: Vec<Scope>,
     current_scope: usize,
     current_scope_binding_transaction: Option<BindingTransaction>,
+    candidate_symbol_writes: Option<candidate_allocations::CandidateSymbolWrites>,
     /// RFC 120 canonical identities, minted once per definition and keyed by [`SymbolId`].
     ///
     /// This side map is the compiler's single declaration-site assignment point: every named definition that the
@@ -354,6 +363,7 @@ pub struct SymbolTable {
     /// placeholder whose defining site did not state its kind) deliberately has no entry — absent means unproven,
     /// never "rebuild it from the name".
     identities: HashMap<SymbolId, CanonicalSymbolId>,
+    record_identities: record_identities::RecordIdentities,
     /// Original storage declaration for each synthetic read refinement.
     refinement_origins: HashMap<SymbolId, SymbolId>,
     /// Module path owning locally-declared symbols, used as the minted [`SymbolOrigin`].
@@ -384,6 +394,8 @@ pub struct SymbolTable {
     /// The symbols remain inspectable after the temporary view closes, but they must not be exported as declarations
     /// owned by the consumer module even when older collection paths minted a consumer-shaped identity for them.
     dependency_interface_symbol_ids: HashSet<SymbolId>,
+    /// Those of them that name a private declaration while its module is collected, and that no interface retains.
+    withheld_interface_symbol_ids: HashSet<SymbolId>,
     /// Symbols defined through [`Self::define_import_binding`], marked so a later-arriving import-resolution proof
     /// can be attached to exactly the binding it proves (see [`Self::backfill_import_identity`]) and never to an
     /// unrelated same-spelled definition.

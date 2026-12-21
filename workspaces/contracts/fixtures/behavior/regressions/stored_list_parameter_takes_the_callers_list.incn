@@ -1,0 +1,89 @@
+# behavior: A list parameter the body stores or returns takes the caller's list, so a temporary or a value at its last use moves in without a copy, and a caller that keeps its value copies it once
+# expect-stdout:
+#   control moved=true
+#   wrap moved=true
+#   wrap_then_swap moved=true
+#   returned moved=true
+#   generic over moved=true
+#   kept len=2 stored=2
+
+"""Each list element keeps the spare capacity it was built with only while it is moved, never copied."""
+
+from rust::std::vec import Vec
+
+const SPARE: int = 64
+
+
+model Held:
+    """A list built with spare capacity."""
+
+    pub items: list[int]
+
+
+model ListBox:
+    """A stored list of held lists."""
+
+    pub values: list[Held]
+
+
+model GenericListBox[T]:
+    """A stored list of any element type."""
+
+    pub values: list[T]
+
+    @staticmethod
+    pub def over(values: list[T]) -> Self:
+        """Store the given list."""
+        return GenericListBox(values=values)
+
+
+def is_original(value: Borrowed[Held]) -> bool:
+    """Whether the held list still has the spare capacity it was built with."""
+    native: Borrowed[Vec[int]] = value.items
+    return int(native.capacity()) >= SPARE
+
+
+def held(rank: int) -> Held:
+    """Build a held list with spare capacity."""
+    mut items = [rank, rank + 1]
+    items.reserve(SPARE)
+    return Held(items=items)
+
+
+def fresh_list() -> list[Held]:
+    """Build a new list of two held lists."""
+    return [held(1), held(2)]
+
+
+def wrap(values: list[Held]) -> ListBox:
+    """Store the list parameter in a model."""
+    return ListBox(values=values)
+
+
+def wrap_then_swap(values: list[Held]) -> ListBox:
+    """Store the list parameter, then reorder the stored list."""
+    mut boxed = ListBox(values=values)
+    boxed.values.swap(0, 1)
+    return boxed
+
+
+def returned(values: list[Held]) -> list[Held]:
+    """Return the list parameter."""
+    return values
+
+
+def main() -> None:
+    """Print whether each route kept the caller's list."""
+    mut control = fresh_list()
+    println(f"control moved={is_original(control.pop())}")
+    mut a = wrap(fresh_list())
+    println(f"wrap moved={is_original(a.values.pop())}")
+    mut b = wrap_then_swap(fresh_list())
+    println(f"wrap_then_swap moved={is_original(b.values.pop())}")
+    mut c = returned(fresh_list())
+    println(f"returned moved={is_original(c.pop())}")
+    mut d = GenericListBox.over(fresh_list())
+    println(f"generic over moved={is_original(d.values.pop())}")
+    items = fresh_list()
+    kept = wrap(items)
+    println(f"kept len={len(items)} stored={len(kept.values)}")

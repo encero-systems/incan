@@ -1,5 +1,7 @@
 //! Trait, derivation, expression, reference and const artifacts recorded for lowering.
 
+use super::ExpressionTypeIdentities;
+
 use super::{
     BTreeMap, CallableParam, CanonicalSymbolId, ComputedPropertyAccessInfo, ConstValue, HashMap, HashSet, IdentKind,
     MethodInfo, ResolvedType, SourceTargetInfo, Span, ValidatedNewtypeCoercionInfo, const_eval,
@@ -164,8 +166,10 @@ pub struct ExpressionArtifacts {
     /// Canonical named-type leaves of each checked expression type, addressed by generic/tuple child indices.
     ///
     /// The checker selects these identities while its accepted type bindings are available. Consumers retain the
-    /// structural path and identity; an import alias is never a runtime type or layout key.
-    pub expression_type_identities: HashMap<crate::ast::Span, BTreeMap<Vec<usize>, CanonicalSymbolId>>,
+    /// structural path and identity; an import alias is never a runtime type or layout key. Each completed map is
+    /// immutable and shared between its body result, module publication and native fact guards. Cloning a view retains
+    /// the payload until its last consumer releases it, without copying its tree or canonical identities.
+    pub expression_type_identities: HashMap<crate::ast::Span, ExpressionTypeIdentities>,
     /// Final checked type of an assignment binding, keyed by the assignment statement span.
     ///
     /// This differs from the initializer expression type when contextual numeric typing or a validated coercion

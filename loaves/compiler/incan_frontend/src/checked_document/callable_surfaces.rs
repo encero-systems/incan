@@ -3,7 +3,7 @@
 use incan_syntax::editor_document::CallableSurface;
 use incan_syntax::source_tokens::first_identifier_span_named;
 
-use crate::ast::{Expr, Span, Spanned};
+use crate::ast::{Expr, Span};
 use crate::parsed_module::ParsedModule;
 use crate::symbols::{CallableParam, ResolvedType, render_callable_parameters};
 use crate::typechecker::TypeCheckInfo;

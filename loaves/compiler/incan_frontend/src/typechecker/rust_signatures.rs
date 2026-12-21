@@ -662,12 +662,25 @@ impl TypeChecker {
 
     /// Recover an admitted source declaration when Rust returns its native carrier. Published layouts are indexed
     /// by canonical identity even when the consumer imports only a function; no lexical type binding is introduced.
+    /// A public Rust reexport must supply its metadata's definition path before it can name the same source layout.
     pub(super) fn resolved_source_from_rust_carrier(&self, normalized: &str) -> Option<ResolvedType> {
-        let key = if normalized.starts_with(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX) {
-            normalized
-        } else {
-            compiled_layout_carrier_key(normalized)?
-        };
+        if let Some(key) = normalized
+            .starts_with(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX)
+            .then_some(normalized)
+            .or_else(|| compiled_layout_carrier_key(normalized))
+        {
+            return self.resolved_source_from_carrier_key(key);
+        }
+        // Structural displays reenter this boundary at each nominal leaf. They are never metadata item paths.
+        if !normalized.contains("::")
+            || !normalized
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':'))
+        {
+            return None;
+        }
+        let metadata = self.lookup_rust_item_metadata_for_path(normalized)?;
+        let key = compiled_layout_carrier_key(metadata.definition_path.as_deref()?)?;
         self.resolved_source_from_carrier_key(key)
     }
 

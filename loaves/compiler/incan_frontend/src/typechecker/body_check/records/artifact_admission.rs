@@ -1,8 +1,8 @@
 //! Handwritten semantic admission for structural artifact leaves that are not blind container serialization.
 
 use super::{
-    CanonicalSymbolId, Fields, NodeBindingError, Positions, SemanticSourceTargetKind, Span, next, parameter_fields,
-    read_number, read_parameters, read_type, stable_member_identity, type_fields,
+    CanonicalSymbolId, NodeBindingError, Positions, Rows, SemanticSourceTargetKind, Span, next, parameter_fields,
+    read_bool, read_number, read_parameters, read_type, stable_member_identity, type_fields,
 };
 use internal_models_native::OperatorKind;
 use std::collections::{BTreeSet, HashMap};
@@ -94,7 +94,7 @@ pub(super) fn read_fixed_unpack<'a>(
 pub(super) fn project_body_ir_reexport_calls(
     positions: &Positions,
     values: &HashMap<Span, BodyIrReexportCallInfo>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (span, value) in values {
         let mut row = vec![
@@ -132,7 +132,7 @@ fn project_constructor_bindings(
     positions: &Positions,
     values: &HashMap<Span, (CanonicalSymbolId, ConstructorFieldBinding)>,
     selector: &str,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (span, (owner, binding)) in values {
         let mut row = vec![
@@ -189,7 +189,7 @@ fn read_constructor_binding<'a>(
 /// `constructor_binding_codec!(project_bindings, restore_bindings, "bindings")` expands to:
 ///
 /// ```ignore
-/// pub(super) fn project_bindings(positions: &Positions, values: &HashMap<..>, fields: &mut Fields)
+/// pub(super) fn project_bindings(positions: &Positions, values: &HashMap<..>, fields: &mut Rows)
 ///     -> Result<(), NodeBindingError> {
 ///     project_constructor_bindings(positions, values, "bindings", fields)
 /// }
@@ -206,7 +206,7 @@ macro_rules! constructor_binding_codec {
         pub(super) fn $project(
             positions: &Positions,
             values: &HashMap<Span, (CanonicalSymbolId, ConstructorFieldBinding)>,
-            fields: &mut Fields,
+            fields: &mut Rows,
         ) -> Result<(), NodeBindingError> {
             project_constructor_bindings(positions, values, $selector, fields)
         }
@@ -243,7 +243,7 @@ constructor_binding_codec!(
 pub(super) fn project_isinstance_targets(
     positions: &Positions,
     values: &HashMap<Span, IsInstanceTargetInfo>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (span, value) in values {
         let mut row = vec![
@@ -424,20 +424,11 @@ fn read_implementation_bound<'a>(
     })
 }
 
-/// Decode a canonical lowercase boolean.
-fn read_bool(values: &mut std::slice::Iter<'_, String>) -> Result<bool, NodeBindingError> {
-    match next(values)? {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(NodeBindingError::MissingNode),
-    }
-}
-
 /// Project all resolved method calls through their selected trait dispatch.
 pub(super) fn project_resolved_method_calls(
     positions: &Positions,
     values: &HashMap<Span, ResolvedMethodCall>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (span, value) in values {
         let mut row = vec![
@@ -475,7 +466,7 @@ pub(super) fn restore_resolved_method_calls<'a>(
 pub(super) fn project_compiler_generated_member_identities(
     positions: &Positions,
     values: &HashMap<CanonicalSymbolId, CanonicalSymbolId>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     if values.is_empty() {
         return Ok(());
@@ -503,6 +494,24 @@ pub(super) fn project_compiler_generated_member_identities(
     }
     fields.push(row);
     Ok(())
+}
+
+/// The compiler-generated members a body's record names, with their owners.
+pub(super) fn recorded_generated_members(
+    positions: &Positions,
+    fields: &Rows,
+) -> Result<HashMap<CanonicalSymbolId, CanonicalSymbolId>, NodeBindingError> {
+    let mut members = HashMap::new();
+    for row in fields {
+        if let [family, path, selector, values @ ..] = row.as_slice()
+            && family == "artifact-call"
+            && selector == "compiler_generated_member_identities"
+        {
+            let span = positions.span(path)?;
+            restore_compiler_generated_member_identities(positions, &mut members, span, &mut values.iter())?;
+        }
+    }
+    Ok(members)
 }
 
 /// Restore compiler-generated member identities from the owner's row, refusing a row anchored elsewhere. Identities
@@ -553,7 +562,7 @@ pub(super) fn restore_compiler_generated_member_identities<'a>(
 pub(super) fn project_error_message_display_types(
     positions: &Positions,
     values: &HashMap<String, ErrorMessageDisplay>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     if values.is_empty() {
         return Ok(());
@@ -662,7 +671,7 @@ fn stored_callable_row(
 pub(super) fn project_stored_callable_calls(
     positions: &Positions,
     calls: &[crate::typechecker::stored_callable_contracts::SlotCall],
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for call in calls {
         fields.push(stored_callable_row(
@@ -704,7 +713,7 @@ pub(super) fn restore_stored_callable_calls(
 pub(super) fn project_stored_callable_supplies(
     positions: &Positions,
     supplies: &[crate::typechecker::stored_callable_contracts::SlotSupply],
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for supply in supplies {
         fields.push(stored_callable_row(
@@ -747,7 +756,7 @@ pub(super) fn restore_stored_callable_supplies(
 pub(super) fn project_stored_callable_returns(
     positions: &Positions,
     returns: &[crate::typechecker::stored_callable_contracts::SlotReturn],
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for returned in returns {
         let producer = returned
@@ -796,7 +805,7 @@ pub(super) fn restore_stored_callable_returns(
 pub(super) fn project_stored_callable_return_invocations(
     positions: &Positions,
     invocations: &[crate::typechecker::stored_callable_contracts::ReturnInvocation],
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for invocation in invocations {
         fields.push(stored_callable_row(

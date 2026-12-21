@@ -47,8 +47,6 @@ pub(super) struct CapturingCallables {
     admitting_params: HashMap<CanonicalSymbolId, HashSet<usize>>,
     /// Functions and methods of this module whose one returned value is a capturing closure.
     closure_returning: HashSet<CanonicalSymbolId>,
-    /// Function annotations whose return paths converge on a shared callable view.
-    view_returning: HashSet<CanonicalSymbolId>,
     /// Functions and methods whose result is written with the canonical Callable annotation.
     callable_annotation_returns: HashSet<CanonicalSymbolId>,
     /// Closure expressions that capture a local of an enclosing callable, by span.
@@ -301,12 +299,6 @@ impl TypeChecker {
         }
     }
 
-    /// Whether this callable's return paths were assigned shared view storage at declaration checking.
-    pub(super) fn returns_stored_callable(&self) -> bool {
-        self.current_body_identity()
-            .is_some_and(|identity| self.capturing_callables.view_returning.contains(identity))
-    }
-
     /// Only a checked Callable annotation can return a nominal adopter through its signature.
     pub(super) fn returns_callable_annotation(&self) -> bool {
         self.current_body_identity()
@@ -354,18 +346,27 @@ impl TypeChecker {
             .collect();
         let reads_self = any_expr_in_expr(&body.node, |expr| matches!(expr, Expr::SelfExpr));
         if reads_self || !captures.is_empty() {
+            self.candidate_set_write(|checker| &mut checker.capturing_callables.capturing_closures, &span);
             self.capturing_callables.capturing_closures.insert(span);
         }
+        self.candidate_map_write(|checker| &mut checker.capturing_callables.captures, &span);
         self.capturing_callables.captures.insert(span, captures);
         self.capturing_callables.frames.push(span);
     }
 
+    /// Record a checked callable storage boundary under the candidate that actually established it.
+    pub(super) fn note_checked_callable_storage(&mut self, span: Span) {
+        self.candidate_set_write(|checker| &mut checker.capturing_callables.checked_storage_inputs, &span);
+        self.capturing_callables.checked_storage_inputs.insert(span);
+    }
+
     /// Mark a write through the exact borrowed local captured by the active closure.
     pub(super) fn note_place_capture_write(&mut self, binding: &CanonicalSymbolId) -> bool {
-        let Some(span) = self.capturing_callables.frames.last() else {
+        let Some(span) = self.capturing_callables.frames.last().copied() else {
             return false;
         };
-        let Some(capture) = self.capturing_callables.captures.get_mut(span).and_then(|captures| {
+        self.candidate_map_write(|checker| &mut checker.capturing_callables.captures, &span);
+        let Some(capture) = self.capturing_callables.captures.get_mut(&span).and_then(|captures| {
             captures
                 .iter_mut()
                 .find(|capture| capture.identity.as_ref() == Some(binding))
@@ -376,16 +377,20 @@ impl TypeChecker {
         true
     }
 
-    /// Discard apparent captures from an unused type-argument reading once a bracket call has been checked.
-    /// A capture recorded in the body retains its read or write classification.
-    pub(super) fn retain_checked_bracket_captures(
-        &mut self,
-        params: &[Spanned<Param>],
-        body: &Spanned<Expr>,
-        span: Span,
-    ) {
+    /// Settle a closure's captures once its body has been checked, and what they let its environment promise.
+    pub(super) fn finish_closure_captures(&mut self, params: &[Spanned<Param>], body: &Spanned<Expr>, span: Span) {
         let active = self.capturing_callables.frames.pop();
         debug_assert_eq!(active, Some(span));
+        self.retain_checked_bracket_captures(params, body, span);
+        if self.closure_stays_in_its_thread(span) {
+            self.candidate_map_write(|checker| &mut checker.type_info.rust.closure_storage, &span);
+            self.type_info.rust.closure_storage.entry(span).or_default();
+        }
+    }
+
+    /// Discard apparent captures from an unused type-argument reading once a bracket call has been checked.
+    /// A capture recorded in the body retains its read or write classification.
+    fn retain_checked_bracket_captures(&mut self, params: &[Spanned<Param>], body: &Spanned<Expr>, span: Span) {
         if !any_expr_in_expr(&body.node, |expr| matches!(expr, Expr::BracketCallee(_))) {
             return;
         }
@@ -584,17 +589,6 @@ impl TypeChecker {
                 .type_info
                 .ident_kind(base.span)
                 .is_some_and(|kind| kind == super::IdentKind::TypeName),
-            _ => false,
-        }
-    }
-
-    /// Return whether `base.variant` names a variant of an enum, which `Wrap.Held(...)` constructs.
-    fn names_enum_variant(&self, base: &Spanned<Expr>, variant: &str) -> bool {
-        match &base.node {
-            Expr::Ident(name) => self.lookup_symbol(name).is_some_and(|symbol| match &symbol.kind {
-                SymbolKind::Type(TypeInfo::Enum(info)) => info.variants.iter().any(|known| known == variant),
-                _ => false,
-            }),
             _ => false,
         }
     }

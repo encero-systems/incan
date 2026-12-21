@@ -164,24 +164,9 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
     target.stored_callable_places.extend(stored_callable_places);
     target.stored_callable_producers.extend(stored_callable_producers);
     target
-        .stored_callable_evidence
-        .returns
-        .extend(stored_callable_evidence.returns);
-    target
-        .stored_callable_evidence
-        .return_invocations
-        .extend(stored_callable_evidence.return_invocations);
-    target
         .stored_callable_result_bindings
         .extend(stored_callable_result_bindings);
-    target
-        .stored_callable_evidence
-        .calls
-        .extend(stored_callable_evidence.calls);
-    target
-        .stored_callable_evidence
-        .supplies
-        .extend(stored_callable_evidence.supplies);
+    target.stored_callable_evidence.append(stored_callable_evidence);
     target
         .body_ir_stored_callable_fields
         .extend(body_ir_stored_callable_fields);
@@ -254,6 +239,7 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
         explicit_input_flow,
         mutation_flows,
         explicit_input_copy,
+        explicit_input_type_answers,
         body_ir_truthiness_receivers,
         body_ir_iterations,
         iterations,
@@ -269,6 +255,7 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
     target.explicit_input_flow.extend(explicit_input_flow);
     target.mutation_flows.extend(mutation_flows);
     target.explicit_input_copy.extend(explicit_input_copy);
+    target.explicit_input_type_answers.extend(explicit_input_type_answers);
     target.body_ir_truthiness_receivers.extend(body_ir_truthiness_receivers);
     target.body_ir_iterations.extend(body_ir_iterations);
     target.iterations.extend(iterations);
@@ -283,6 +270,7 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
 /// Consume all rust fields into the compatibility view; field additions require an explicit ownership choice.
 pub(super) fn append_rust(target: &mut RustInteropArtifacts, local: RustInteropArtifacts) {
     let RustInteropArtifacts {
+        layout_demands,
         storage_types,
         owner_parameters,
         copy_receivers,
@@ -318,6 +306,11 @@ pub(super) fn append_rust(target: &mut RustInteropArtifacts, local: RustInteropA
         await_conversions,
         type_aliases,
     } = local;
+    for (owner, kind) in layout_demands {
+        if target.layout_demands.get(&owner) != Some(&internal_models_native::NativeLayoutKind::Struct) {
+            target.layout_demands.insert(owner, kind);
+        }
+    }
     target.storage_types.extend(storage_types);
     target.owner_parameters.extend(owner_parameters);
     target.copy_receivers.extend(copy_receivers);

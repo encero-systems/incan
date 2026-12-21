@@ -3,8 +3,8 @@
 use super::{
     Cell, Expr, HashMap, ResolvedType, RustFunctionSig, RustItemKind, RustPathMethodCall, RustTraitAssoc,
     RustTraitInfo, RustTraitQualifiedCall, Spanned, TraitCandidate, TypeChecker, map_resolved_type_leaves,
-    render_resolved_type_as_rust_arg,
 };
+use crate::symbols::render_rust_signature_argument;
 use crate::typechecker::check_expr::access::MethodCallSite;
 
 impl TypeChecker {
@@ -188,12 +188,12 @@ impl TypeChecker {
         }
         let displays = bindings
             .iter()
-            .map(|(name, value)| (name.as_str(), render_resolved_type_as_rust_arg(value)))
+            .map(|(name, value)| (name.as_str(), render_rust_signature_argument(value)))
             .collect();
         let signature = self.rust_signature_projections(Self::specialize_rust_signature(
             original,
             &displays,
-            &render_resolved_type_as_rust_arg(owner),
+            &render_rust_signature_argument(owner),
         ));
         let errors_before = self.errors.len();
         self.validate_rust_method_call(&path, &signature, call.args, call.arg_types, call.span);
@@ -269,7 +269,7 @@ impl TypeChecker {
                 return None;
             }
             let display =
-                Self::substitute_rust_owner_display(display, displays, &render_resolved_type_as_rust_arg(owner));
+                Self::substitute_rust_owner_display(display, displays, &render_rust_signature_argument(owner));
             let value = self.rust_projected_type(&display, 0);
             if value.is_none() {
                 failed.set(true);
@@ -368,12 +368,12 @@ impl TypeChecker {
         }
         let displays = bindings
             .iter()
-            .map(|(name, value)| (name.as_str(), render_resolved_type_as_rust_arg(value)))
+            .map(|(name, value)| (name.as_str(), render_rust_signature_argument(value)))
             .collect();
         let signature = self.rust_signature_projections(Self::specialize_rust_signature(
             original,
             &displays,
-            &render_resolved_type_as_rust_arg(&owner),
+            &render_rust_signature_argument(&owner),
         ));
         self.rust_trait_input_borrow_cost(&signature, &call)?;
         let mut native_arguments = vec![owner.clone()];
@@ -395,6 +395,15 @@ impl TypeChecker {
             returns_self: false,
             open_parameters: Vec::new(),
         };
+        self.check_selected_declared_trait_call(&call, selected)
+    }
+
+    /// Validate the arguments for the selected trait method before publishing its checked native call.
+    fn check_selected_declared_trait_call(
+        &mut self,
+        call: &RustPathMethodCall<'_>,
+        selected: TraitCandidate,
+    ) -> Option<ResolvedType> {
         let errors_before = self.errors.len();
         let result = self.validate_rust_method_call(
             &selected.path,
@@ -404,7 +413,7 @@ impl TypeChecker {
             call.span,
         );
         if self.errors.len() == errors_before {
-            self.retain_selected_rust_trait_call(&call, selected)?;
+            self.retain_selected_rust_trait_call(call, selected)?;
         }
         Some(self.native_borrowed_source_result(call.span, result))
     }
@@ -519,10 +528,12 @@ impl TypeChecker {
         let (selected, memo) = crate::typechecker::rust_record_reads::RustReadMemo::capture(self, || {
             self.select_rust_iteration_call(expression, owner, trait_path, method)
         });
-        self.native_queries
-            .native_iteration_calls
-            .borrow_mut()
-            .insert(key, memo);
+        if memo.admitted() {
+            self.native_queries
+                .native_iteration_calls
+                .borrow_mut()
+                .insert(key, memo);
+        }
         selected
     }
 
@@ -649,10 +660,10 @@ impl TypeChecker {
             .type_params
             .iter()
             .zip(&arguments)
-            .map(|(name, ty)| (name.as_str(), render_resolved_type_as_rust_arg(ty)))
+            .map(|(name, ty)| (name.as_str(), render_rust_signature_argument(ty)))
             .collect();
         let signature =
-            Self::specialize_rust_signature(original, &substitutions, &render_resolved_type_as_rust_arg(&source));
+            Self::specialize_rust_signature(original, &substitutions, &render_rust_signature_argument(&source));
         let lookup = RustPathMethodCall {
             rust_path: call.rust_path,
             method: call.method,

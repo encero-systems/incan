@@ -1,4 +1,4 @@
-# behavior: Written set elements and dictionary keys must implement Eq and Hash in every annotation position
+# behavior: Written and inferred collection keys require Eq and Hash; function items and stored Callables do not acquire Hash
 # cli-commands:
 #   check src/main.incn --profile release
 # expect-stdout:
@@ -98,6 +98,14 @@ def borrowed(items: Borrowed[set[float]]) -> None:
 type Hashless = set[set[int]]
 type NestedMap = Option[NativeMap[float, int]]
 type NestedSet = HashMap[str, set[float]]
+
+def function_item() -> int:
+    return 1
+
+def callable_keys(value: Callable[() -> int]) -> None:
+    inferred_set = {function_item}
+    inferred_dict = {function_item: 1}
+    stored_set = {value}
 
 def main() -> None:
     pass

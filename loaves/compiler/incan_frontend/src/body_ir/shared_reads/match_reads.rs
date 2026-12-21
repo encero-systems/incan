@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
+use super::call_proofs::{Checks, Proof};
+use super::read_rules::readonly_proof;
 use super::{
     Candidate, CollectionTypeId, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir,
-    borrowed, readonly, retain_shared_temporaries, scalar_projection, uses, walk, walk_mut,
+    borrowed, retain_shared_temporaries, scalar_projection, uses, walk, walk_mut,
 };
 use crate::body_ir::SemanticSourceTargetKind;
 use crate::body_ir::match_::visit_pattern_bindings;
@@ -41,32 +43,39 @@ pub(super) fn pattern_selects_shared_carrier(pattern: &bir::Pattern) -> bool {
 
 /// Follow every borrowed payload binding through its arm. A binding may be observed, but returning, storing,
 /// mutating or capturing it would transfer storage reached through the shared scrutinee.
-pub(super) fn match_bindings_are_read_only(arms: &[bir::MatchArm], context: &ReadContext<'_>) -> bool {
-    arms.iter().all(|arm| {
+pub(super) fn match_bindings_proof(arms: &[bir::MatchArm], context: &ReadContext<'_>, checks: Checks<'_>) -> Proof {
+    Proof::all(arms.iter().map(|arm| {
         let mut bindings = Vec::new();
         borrowed_pattern_bindings(&arm.pattern, &mut bindings);
-        bindings.into_iter().all(|local| {
-            arm_only_reads(
+        Proof::all(bindings.into_iter().map(|local| {
+            arm_proof(
                 arm,
                 &ReadContext {
                     local,
                     cursor: false,
                     ..*context
                 },
+                checks,
             )
-        })
-    })
+        }))
+    }))
 }
 
 /// Whether one arm's guard, body and result only read `context.local`.
 fn arm_only_reads(arm: &bir::MatchArm, context: &ReadContext<'_>) -> bool {
-    readonly(&arm.guard_stmts, context)
-        && readonly(&arm.body_stmts, context)
-        && arm
-            .guard
+    arm_proof(arm, context, Checks::current(context.candidates)).holds(context.candidates)
+}
+
+/// The guard and body can forward a payload only through their checked shared input slots.
+fn arm_proof(arm: &bir::MatchArm, context: &ReadContext<'_>, checks: Checks<'_>) -> Proof {
+    Proof::from(
+        arm.guard
             .as_ref()
             .is_none_or(|guard| !uses(guard, context) || borrowed(guard, context) || scalar_projection(guard, context))
-        && (!uses(&arm.result, context) || scalar_projection(&arm.result, context))
+            && (!uses(&arm.result, context) || scalar_projection(&arm.result, context)),
+    )
+    .and(|| readonly_proof(&arm.guard_stmts, context, checks))
+    .and(|| readonly_proof(&arm.body_stmts, context, checks))
 }
 
 /// Collect the locals whose pattern facts borrow payloads from the scrutinee. Copy bindings own independent scalar

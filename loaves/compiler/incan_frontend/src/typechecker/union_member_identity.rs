@@ -100,6 +100,7 @@ impl TypeChecker {
         &self,
         actual: &ResolvedType,
         expected: &ResolvedType,
+        mut compare: impl FnMut(&ResolvedType, &ResolvedType) -> bool,
     ) -> Option<bool> {
         let (actual_name, actual_args) = nominal_parts(actual)?;
         let (expected_name, expected_args) = nominal_parts(expected)?;
@@ -116,7 +117,7 @@ impl TypeChecker {
                 && actual_args
                     .iter()
                     .zip(expected_args)
-                    .all(|(actual, expected)| self.nested_types_compatible(actual, expected)),
+                    .all(|(actual, expected)| compare(actual, expected)),
         )
     }
 
@@ -164,6 +165,7 @@ impl TypeChecker {
     /// Make `program` the module whose own nominal declarations bare union members resolve to, returning the previous
     /// module's names for [`Self::restore_nominal_declaring_module`].
     pub(super) fn enter_nominal_declaring_module(&mut self, program: &Program) -> HashSet<String> {
+        self.borrow_layout_source_revision = Default::default();
         std::mem::replace(
             &mut self.nominal_declarations.current_module_declared,
             declared_nominal_names(program),
@@ -173,6 +175,7 @@ impl TypeChecker {
     /// Restore the nominal declarations of the module collected before a dependency import.
     pub(super) fn restore_nominal_declaring_module(&mut self, previous: HashSet<String>) {
         self.nominal_declarations.current_module_declared = previous;
+        self.borrow_layout_source_revision = Default::default();
     }
 
     /// Return whether more than one module of the current check declares a nominal type of this name.
@@ -406,6 +409,18 @@ impl TypeChecker {
         actual: &ResolvedType,
         expected: &ResolvedType,
     ) -> Option<bool> {
+        self.module_qualified_nominals_compatible_with(actual, expected, |actual, expected| {
+            self.types_compatible(actual, expected)
+        })
+    }
+
+    /// Select the exact nominal pair and lend its concrete arguments to the caller's comparison.
+    pub(super) fn module_qualified_nominals_compatible_with(
+        &self,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+        mut compare: impl FnMut(&ResolvedType, &ResolvedType) -> bool,
+    ) -> Option<bool> {
         let (actual_name, actual_args) = nominal_parts(actual)?;
         let (expected_name, expected_args) = nominal_parts(expected)?;
         let same_declaration = match (
@@ -434,7 +449,7 @@ impl TypeChecker {
                 && actual_args
                     .iter()
                     .zip(expected_args)
-                    .all(|(actual, expected)| self.types_compatible(actual, expected)),
+                    .all(|(actual, expected)| compare(actual, expected)),
         )
     }
 
@@ -489,7 +504,7 @@ impl TypeChecker {
     /// check, so its declaration is found by the key install registered it under.
     fn compiled_module_qualified_type_info(&self, module_path: &[String], declaration_name: &str) -> Option<&TypeInfo> {
         let mut found = None;
-        for library in &self.cached_pub_libraries {
+        for library in self.cached_pub_libraries.keys() {
             let key = Self::declaration_type_key(library, module_path, declaration_name);
             let Some(info) = self
                 .transitive_pub_types

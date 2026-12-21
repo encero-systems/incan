@@ -59,7 +59,7 @@ impl TypeChecker {
         if let Some(existing_id) = existing_module_function_id
             && let Some(existing_symbol) = self.symbols.get_mut(existing_id)
         {
-            self.local_function_decls.insert(func.name.clone(), func.clone());
+            self.local_function_decls.insert(func.name.clone(), span);
             self.type_info
                 .declarations
                 .function_bindings
@@ -166,7 +166,7 @@ impl TypeChecker {
 
     /// Record a function's declaration and its checked binding, by name and by its declaration span.
     fn record_function_binding(&mut self, func: &FunctionDecl, span: Span, binding: FunctionBindingInfo) {
-        self.local_function_decls.insert(func.name.clone(), func.clone());
+        self.local_function_decls.insert(func.name.clone(), span);
         self.type_info
             .declarations
             .function_bindings

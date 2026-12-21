@@ -279,7 +279,7 @@ pub fn self_import_diagnostic_message(
     );
     if can_use_root_import && module_ref.path_segments != import_path {
         format!(
-            "{message} or use `crate::{}` to import a project-root module",
+            "{message} or use `{LOAF_IMPORT_ROOT}.{}` to import a project-root module",
             import_path.join(".")
         )
     } else {

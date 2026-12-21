@@ -3,9 +3,16 @@
 #   1
 #   1
 
-from pub::readers.readers import Reader, handles
+from pub::readers.readers import Reader, handles, defaults, packs, positions, Defaults
 
 
 def main() -> None:
     println(f"{handles()}")
     println(f"{handles(Reader())}")
+    assert defaults() == 3
+    assert defaults(label="hi", pair=(2, "t")) == 3
+    assert packs() == 2 and packs(extra=8) == 3
+    assert packs(4, 5, extra=6) == 6
+    assert positions() == 9 and positions(c=8, b=7) == 17
+    value = Defaults()
+    assert value.read() == 12 and value.read(label="x") == 8

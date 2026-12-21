@@ -30,7 +30,7 @@ use incan_semantics_core::CanonicalSymbolId;
 /// A reconstructed export shape paired with the manifest kind that must match its exact root identity.
 type ReplayShape = (ExportIdentityKind, CheckedExportKind);
 
-const REPLAY_SCHEMA_VERSION: u32 = 2;
+const REPLAY_SCHEMA_VERSION: u32 = 5;
 
 /// Versioned checked export replay, binding each exact public shape to its original checked identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +188,9 @@ fn append_nominal_replay_shapes(
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),
                 derives: value.derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
+                builtin_derives: value.builtin_derives.clone(),
+                derive_list_complete: value.derive_list_complete,
                 fields: fields(&value.fields)?,
                 properties: properties(&value.properties),
                 methods: methods(&value.methods)?,
@@ -204,6 +207,9 @@ fn append_nominal_replay_shapes(
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),
                 derives: value.derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
+                builtin_derives: value.builtin_derives.clone(),
+                derive_list_complete: value.derive_list_complete,
                 fields: fields(&value.fields)?,
                 properties: properties(&value.properties),
                 methods: methods(&value.methods)?,
@@ -266,6 +272,9 @@ fn append_nominal_replay_shapes(
                     .collect(),
                 methods: methods(&value.methods)?,
                 derives: value.derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
+                builtin_derives: value.builtin_derives.clone(),
+                derive_list_complete: value.derive_list_complete,
             }),
         ));
     }
@@ -287,8 +296,10 @@ fn append_remaining_replay_shapes(
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),
                 derives: value.derives.clone(),
-                rust_builtin_derives: value.rust_builtin_derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
+                builtin_derives: value.builtin_derives.clone(),
                 derive_list_complete: value.derive_list_complete,
+                automatic_derives_listed: value.automatic_derives_listed,
                 is_rusttype: value.is_rusttype,
                 underlying: resolved_type_from_manifest_type_ref(&value.underlying),
                 checked_constructor: value.checked_constructor.clone(),
@@ -408,7 +419,7 @@ fn finish_replayed_export(
             projection,
             canonical: Some(canonical),
             source_signature: identity.source_signature.clone(),
-            type_origins: origins.into(),
+            type_origins: std::sync::Arc::new(origins.into()),
         },
         kind: shape,
     })

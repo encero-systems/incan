@@ -1,9 +1,19 @@
-# behavior: Thread callbacks and generic bounds admit structurally Send ranges and private deque storage. Cell can move by value and can be shared inside a Mutex (#4165, #4086)
+# behavior: Thread callbacks and generic bounds admit structurally Send ranges and private deque storage. Cell can move by value and can be shared inside a Mutex. Rust generic callback owners retain local environments (#4165, #4086)
 # expect-stdout:
 #   9
 #   1
 #   6
+#   false
+#   kept
+#   kept
+#   true
+#   7
+#   9
+#   3
+#   true
 
+from rust::std::iter import repeat_with, once_with, from_fn
+from rust::std::rc import Rc
 from rust::std::cell import Cell
 from rust::std::collections import VecDeque
 from rust::std::marker import Send
@@ -24,7 +34,8 @@ def require_send[T with Send](_value: T) -> None:
     pass
 
 
-def main() -> None:
+def thread_callbacks() -> None:
+    """Move structurally Send values through thread callbacks."""
     sent: Range[int] = Range(start=3, end=9)
     require_send[Range[int]](Range(start=3, end=9))
     endpoint = spawn(() => sent.end)
@@ -42,3 +53,60 @@ def main() -> None:
     match contents.join():
         Ok(value) => println(value)
         Err(_) => assert false
+
+
+def pointer_value() -> int:
+    """Supply the capture-free control for a native callback binder."""
+    return 9
+
+
+def present[T](value: T) -> bool:
+    """Observe a generic capture without consuming it."""
+    return true
+
+
+def generic_repeat[T with Clone](value: T) -> bool:
+    """Close a native callback's capture at the caller's concrete type."""
+    mut values = repeat_with(() => present(value))
+    return values.next().unwrap_or(false)
+
+
+def retained_callbacks() -> None:
+    """Keep local callback environments through returned native owners."""
+    shared = 4
+    mut counts = repeat_with(() => shared > 5)
+    match counts.next():
+        Some(flag) => println(flag)
+        None => println("none")
+    label = "kept"
+    mut labels = repeat_with(() => label)
+    for index in range(2):
+        match labels.next():
+            Some(value) => println(value)
+            None => assert false
+    handle: Rc[int] = Rc.new(4)
+    mut one = once_with(() => Rc.strong_count(handle) > 0usize)
+    match one.next():
+        Some(value) => println(value)
+        None => assert false
+    value = 7
+    mut options = from_fn(() => Some(value))
+    match options.next():
+        Some(item) => println(item)
+        None => assert false
+    mut plain = repeat_with(pointer_value)
+    match plain.next():
+        Some(item) => println(item)
+        None => assert false
+    cell: Cell[u8] = Cell.new(3u8)
+    worker = spawn(() => cell.get())
+    match worker.join():
+        Ok(item) => println(item)
+        Err(_error) => assert false
+    println(generic_repeat(handle))
+
+
+def main() -> None:
+    """Exercise thread admission and retained native callbacks."""
+    thread_callbacks()
+    retained_callbacks()

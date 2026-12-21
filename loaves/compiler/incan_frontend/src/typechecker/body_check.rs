@@ -13,15 +13,15 @@ use super::type_info::{
     RustInteropArtifacts, TraitArtifacts, TypeCheckInfo,
 };
 use super::{TypeChecker, VisibilityPoint, YieldContext};
-use crate::ast::{FunctionDecl, Program, Span, Spanned, Statement};
+use crate::ast::{FunctionDecl, Span, Spanned, Statement};
 use crate::diagnostics::{CompileError, ErrorKind};
 use crate::symbols::ResolvedType;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Semantic operation that owns one local output; declaration expressions never count as statement-body checks.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum LocalOwnerKind {
+#[derive(Debug, Default, Clone, Copy, Hash, PartialEq, Eq)]
+pub(super) enum LocalOwnerKind {
     #[default]
     Body,
     Declaration,
@@ -132,10 +132,22 @@ impl BodyCheckScope {
         ));
         local.mutation.return_statement_frame(&mut self.enclosing.mutation);
         local.restore_shared_inputs(&mut self.enclosing);
+        local.retain_generated_member_reads(&self.enclosing);
         self.enclosing.install(checker);
         #[cfg(test)]
         let _ = checker.body_enclosing_observations.pop();
         local
+    }
+}
+
+impl TypeChecker {
+    /// Append one body output and retain its position until settlement consumes the pending queue.
+    pub(super) fn push_body_check(&mut self, input: BodyCheckInput) {
+        let local = input.local();
+        self.record_positions
+            .pending
+            .insert((local.owner, local.kind), self.body_checks.len());
+        self.body_checks.push(input);
     }
 }
 

@@ -1,11 +1,13 @@
 //! Record fixtures for checked declarations and body-owned producers.
 
+use crate::typechecker::ownership_contracts::mutation::MutationLocal;
+
 use super::{
     Arc, BTreeMap, BodyCheckInput, BodyLocal, CheckedBodyView, DiagnosticPositions, Fields, NodeBindingError,
     Positions, Program, SemanticNodeBindings, Span, TypeChecker, call_artifacts_generated, callable_params,
-    compare_native, encode_final, final_type_values, function_calls, inputs, mutation, next, project_calls,
-    project_expressions, project_references, protocol_artifacts_generated, read_parameters, read_type, restore,
-    restore_pending, rust_artifacts_generated, span_of, type_fields, unsupported,
+    compare_native, encode_final, final_type_values, function_calls, inputs, install_pending, mutation, next,
+    project_calls, project_expressions, project_references, project_reflections, protocol_artifacts_generated,
+    read_parameters, read_type, restore, restore_pending, rust_artifacts_generated, span_of, type_fields, unsupported,
 };
 
 /// Test-sink entry: check a fixture, select one owner, return only its canonical primitives and drop the checker.
@@ -49,6 +51,19 @@ pub(crate) fn verify_fixture_with_loaves(
     verify_checked_fixture(source, &mut fields, program, checker, owner)
 }
 
+/// Admit one projected row as the record schema does when a build publishes it.
+#[cfg(test)]
+pub(super) fn admitted_row(row: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let field = internal_models_native::CanonicalField {
+        family: row[0].clone(),
+        node: row[1].clone(),
+        selector: row[2].clone(),
+        values: row[3..].to_vec(),
+    };
+    internal_models_native::validate_field(&field)
+        .map_err(|fault| format!("{} {} is refused: {fault:?}", row[0], row[2]).into())
+}
+
 /// Reconstruct one independently checked owner and compare every native field with its cold checked value.
 fn verify_checked_fixture(
     source: &str,
@@ -57,7 +72,7 @@ fn verify_checked_fixture(
     checker: TypeChecker,
     owner: Span,
 ) -> Result<Vec<String>, NodeBindingError> {
-    let header = fields.first_mut().ok_or(NodeBindingError::MissingOwner)?;
+    let header = fields.rows.first_mut().ok_or(NodeBindingError::MissingOwner)?;
     if header.is_empty() || header[0] != "header" {
         return Err(NodeBindingError::MissingOwner);
     }
@@ -80,7 +95,9 @@ fn verify_checked_fixture(
     }
     .cloned()
     .ok_or(NodeBindingError::MissingOwner)?;
-    let positions = Positions::new(&checker, &program, owner, declaration)?;
+    let mut positions = Positions::new(&checker, &program, owner, declaration)?;
+    // Members of imported nominals that the record names bind as they do when a reused body is restored.
+    super::imported_members::bind_transitive(&checker, &mut positions, &fields.rows)?;
     let expected_binding = checker.declaration_view().callable(owner).cloned();
     let expected_types = final_type_values(&checker, &expected);
     let expected_ownership = expected_binding
@@ -89,11 +106,11 @@ fn verify_checked_fixture(
         .and_then(|identity| checker.type_info.declarations.ownership_contracts.get(identity))
         .cloned();
     let loaves = std::sync::Arc::clone(&checker.loaves);
-    drop(checker);
-    // The restore oracle can consult admitted provider metadata, but no checked facts from its baseline.
+    // The fixture uses the baseline only for identity lookup. Reconstructed facts use this separate authority.
     let mut authority = TypeChecker::new();
     authority.set_loaves(loaves);
-    let restored = restore(&authority, &positions, &program, owner, fields)?;
+    let mut current = DiagnosticPositions::new(&program, positions.nodes.owner().origin.clone());
+    let restored = restore(&authority, &positions, &mut current, owner, fields)?;
     compare_checked_body(expected, &restored.view)?;
     if restored.ownership != expected_ownership {
         return Err(NodeBindingError::BaselineDifference("ownership contract".into()));
@@ -106,7 +123,7 @@ fn verify_checked_fixture(
     if declaration && restored.binding != expected_binding {
         return Err(NodeBindingError::BaselineDifference("declaration signature".into()));
     }
-    if declaration && restored.defaults != default_writers(&program, owner)? {
+    if declaration && restored.defaults != default_writers(&authority, &program, owner)? {
         return Err(NodeBindingError::BaselineDifference("selected default writers".into()));
     }
     if expected_types != restored.final_types {
@@ -114,7 +131,6 @@ fn verify_checked_fixture(
             "finalized own type projections".into(),
         ));
     }
-    let mut current = DiagnosticPositions::new(&program, positions.nodes.owner().origin.clone());
     restored
         .view
         .diagnostics
@@ -131,6 +147,11 @@ fn verify_checked_fixture(
 fn compare_checked_body(mut expected: CheckedBodyView, restored: &CheckedBodyView) -> Result<(), NodeBindingError> {
     let mut restored = restored.clone();
     let expected_local = Arc::make_mut(&mut expected.local);
+    let mutation = expected_local
+        .mutation
+        .record_projection()
+        .ok_or(NodeBindingError::Unsupported("mutation facts"))?;
+    expected_local.mutation = MutationLocal::from_record_projection(mutation);
     expected_local.order = super::super::BodyDiagnosticOrder::default();
     expected_local.rust_record_reads.retain_replayable();
     Arc::make_mut(&mut restored.local).order = super::super::BodyDiagnosticOrder::default();
@@ -139,10 +160,11 @@ fn compare_checked_body(mut expected: CheckedBodyView, restored: &CheckedBodyVie
 
 /// Default writer membership comes from exact source default nodes; it never supplies a checked type or value.
 pub(super) fn default_writers(
+    checker: &TypeChecker,
     program: &Program,
     owner: Span,
 ) -> Result<BTreeMap<Span, (Span, String)>, NodeBindingError> {
-    Ok(callable_params(program, owner)?
+    Ok(callable_params(checker, program, owner)?
         .iter()
         .filter_map(|parameter| {
             parameter
@@ -197,6 +219,7 @@ pub(crate) fn produce_local_record(
 /// subsequently bind the complete identity and syntax root against the freshly collected owner before using it.
 fn projected_checker(name: &str, fields: &Fields) -> Result<TypeChecker, NodeBindingError> {
     let identity = fields
+        .rows
         .first()
         .filter(|header| header.first().is_some_and(|tag| tag == "header"))
         .and_then(|header| header.get(1))
@@ -299,7 +322,8 @@ pub(crate) fn produce_closed_declaration(
     let _frame =
         checker.check_declaration_owner(owner, |checker| checker.prepare_function_declaration(function, owner));
     checker.visibility_point = super::super::VisibilityPoint::AfterDeclaration(owner);
-    checker.settle_body_checks(&program)?;
+    let mut current = DiagnosticPositions::new(&program, checker.symbols.declaration_origin());
+    checker.settle_body_checks(&mut current)?;
     if checker.check_work().function_bodies != 0 || !checker.errors.is_empty() {
         return Ok(None);
     }
@@ -339,7 +363,8 @@ fn projected_local_checker(
     let crate::ast::Declaration::Function(function) = &selected.node else {
         return Err(NodeBindingError::MissingOwner);
     };
-    checker.check_reused_function(&program, function, owner);
+    let mut current = DiagnosticPositions::new(&program, checker.symbols.declaration_origin());
+    checker.check_reused_function(&mut current, function, owner);
     Ok((checker, owner))
 }
 
@@ -368,6 +393,7 @@ fn install_environment_declaration(
 ) -> Result<(), NodeBindingError> {
     use crate::symbols::{FunctionInfo, Symbol, SymbolKind};
 
+    let fields = &fields.rows;
     let header = fields
         .first()
         .filter(|row| row.len() == 5 && row[0] == "header" && row[3] == "declaration")
@@ -437,11 +463,12 @@ fn install_environment_declaration(
         .declarations
         .function_bindings_by_span
         .insert(span, binding);
+    let declarations = &mut checker.type_info.declarations;
     checker
-        .type_info
-        .declarations
-        .source_identities
-        .insert(canonical, stable);
+        .record_positions
+        .source
+        .insert(stable.render_compact(), canonical.clone());
+    declarations.source_identities.insert(canonical, stable);
     Ok(())
 }
 
@@ -475,16 +502,21 @@ pub(crate) fn produce_final_record(
     checker.prepare_program_body_facts();
     let nodes = SemanticNodeBindings::new(&checker, &program, owner)?;
     let positions = Positions::for_decoded_local(&checker, &program, owner, nodes, &local, false)?;
-    let restored = restore_pending(&mut checker, &program, &positions, owner, &local)?;
-    checker.body_checks.push(BodyCheckInput::Local(restored));
-    checker.settle_body_checks(&program)?;
+    let mut current = DiagnosticPositions::new(&program, checker.symbols.declaration_origin());
+    let restored = restore_pending(&checker, &mut current, &positions, owner, &local)?;
+    let bindings = positions.bindings;
+    let restored = install_pending(&mut checker, &mut current, restored)?;
+    checker.push_body_check(BodyCheckInput::Local(restored));
+    checker.settle_body_checks(&mut current)?;
     let view = checker.checked_body(owner).ok_or(NodeBindingError::MissingOwner)?;
-    encode_final(&checker, &program, owner, view, &positions)
+    let positions = Positions::with_bindings(&checker, bindings);
+    encode_final(&checker, &mut current, owner, view, &positions, None)
 }
 
 /// Resolve one decoded declaration record to the current revision's source handle without reading checked payloads.
 fn decoded_owner(checker: &TypeChecker, program: &Program, fields: &Fields) -> Result<Span, NodeBindingError> {
     let identity = fields
+        .rows
         .first()
         .filter(|header| header.len() == 5 && header[0] == "header" && header[3] == "declaration")
         .map(|header| header[1].as_str())
@@ -581,6 +613,12 @@ pub(super) fn local_fields(positions: &Positions, local: &BodyLocal) -> Result<F
         }
         fields.push(binding);
     }
-    mutation::project(positions, &local.mutation, &mut fields)?;
-    Ok(fields)
+    mutation::project(positions, local, &mut fields)?;
+    Ok(Fields {
+        rows: fields,
+        reflections: project_reflections(positions, local)?,
+        native_layouts: super::native_demands::project(&local.rust.layout_demands),
+        native_callbacks: super::native_demands::project_callbacks(&local.rust.native_callable_parameters)?,
+        held: super::held_values::project(positions, local)?,
+    })
 }

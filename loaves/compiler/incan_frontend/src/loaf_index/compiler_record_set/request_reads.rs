@@ -59,6 +59,8 @@ struct Evidence {
 
 #[derive(Default)]
 struct Reads {
+    /// One installation authorizes every logical address reused by this activation.
+    installation: Option<(PathBuf, String)>,
     values: BTreeMap<String, Arc<Vec<u8>>>,
     destination: Option<PathBuf>,
     evidence: Evidence,
@@ -118,6 +120,13 @@ pub(super) fn select(
             return open().map(Arc::new);
         };
         let mut reads = reads.lock().map_err(|_| "installed record reader is poisoned")?;
+        if let Some((root, selected)) = &reads.installation {
+            if root != &set.root || selected != pin {
+                return Err("compiler activation selected another installed record set".into());
+            }
+        } else {
+            reads.installation = Some((set.root.clone(), pin.clone()));
+        }
         if let Some(bytes) = reads.values.get(&entry.key) {
             return Ok(Arc::clone(bytes));
         }
@@ -173,6 +182,13 @@ mod tests {
         let checked = incan_syntax::compiler_stack::run_on_compiler_stack(work)?;
         assert!(Arc::ptr_eq(&checked, &set.read_record(&entry)?));
         assert_eq!(set.reads().records, 1);
+        let mut other = RecordSet::new(root.to_path_buf(), Vec::new());
+        other.pin = Some("b".repeat(64));
+        assert!(
+            other.read_record(&entry).is_err(),
+            "an activation must refuse a second installed set before reusing its logical key"
+        );
+        assert_eq!(other.reads().records, 0);
         activation.finish()?;
 
         let witness: serde_json::Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;

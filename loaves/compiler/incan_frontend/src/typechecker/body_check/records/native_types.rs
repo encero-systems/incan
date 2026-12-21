@@ -1,6 +1,6 @@
 //! Structural primitives for persisted native storage types.
 
-use super::{NodeBindingError, Positions, next, read_number};
+use super::{NodeBindingError, Positions, next, read_bool, read_number};
 use incan_semantics_core::{
     IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType, RuntimeBuiltinType,
 };
@@ -312,15 +312,6 @@ fn read_native_parameter(
         native_owned,
         input_access,
     })
-}
-
-/// Decode a canonical lowercase boolean.
-fn read_bool(fields: &mut std::slice::Iter<'_, String>) -> Result<bool, NodeBindingError> {
-    match next(fields)? {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(NodeBindingError::MissingNode),
-    }
 }
 
 /// Read the next field, refusing an empty string.

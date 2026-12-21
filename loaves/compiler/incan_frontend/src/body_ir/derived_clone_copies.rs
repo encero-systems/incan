@@ -77,7 +77,7 @@ impl BodyBuilder<'_, '_> {
                     .iter()
                     .any(|name| derives::from_str(name) == Some(derives::DeriveId::Clone))
         };
-        if let Some(layout) = self.local_enum_declarations.get(identity) {
+        if let Some(layout) = self.declarations.enumeration(identity) {
             let parameters = !layout.type_parameters.is_empty() || !layout.native_type_arguments.is_empty();
             let fields = layout.variants.iter().flat_map(|variant| &variant.fields).collect();
             return derived(
@@ -88,10 +88,7 @@ impl BodyBuilder<'_, '_> {
             )
             .then_some((&layout.canonical, fields));
         }
-        let layout = self
-            .local_nominal_declarations
-            .values()
-            .find(|layout| &layout.canonical == identity)?;
+        let layout = self.declarations.nominal(identity)?;
         let parameters = !layout.type_parameters.is_empty() || !layout.native_type_arguments.is_empty();
         derived(
             &layout.native_item,

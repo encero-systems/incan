@@ -179,21 +179,6 @@ impl TypeChecker {
         self.namespace_position_spans.pop();
     }
 
-    /// The declaring identity of a callable reached through a module binding (`math.sqrt`), from the Loaf that owns
-    /// the module or from the program's own module graph.
-    ///
-    /// Both `import std.math` + `math.sqrt(..)` and `from std.math import sqrt` + `sqrt(..)` record the same
-    /// declaration.
-    pub(super) fn imported_module_callable_identity(
-        &mut self,
-        module_path: &[String],
-        member: &str,
-    ) -> Option<incan_semantics_core::CanonicalSymbolId> {
-        self.resolve_module_namespace_member(module_path, member)
-            .ok()
-            .and_then(|resolved| resolved.canonical)
-    }
-
     /// Resolve a function member from a Loaf or source module binding.
     pub(super) fn resolve_imported_module_function_member(
         &mut self,
@@ -220,22 +205,6 @@ impl TypeChecker {
         };
         let source = resolved.source_module_path?;
         matches!(kind, SymbolKind::Function(_) | SymbolKind::FunctionOverloads(_)).then_some((kind, source))
-    }
-
-    /// Resolve any published member through the same Loaf or source-module registry used by an import by name.
-    ///
-    /// The caller decides which declaration kinds its expression form accepts. Keeping publication and canonical
-    /// source-path selection here prevents qualified calls and values from maintaining a function-only namespace.
-    pub(super) fn resolve_imported_module_member_with_source(
-        &mut self,
-        module_path: &[String],
-        member: &str,
-    ) -> Option<(SymbolKind, Vec<String>)> {
-        let resolved = self.resolve_module_namespace_member(module_path, member).ok()?;
-        let ResolvedNamespaceMemberKind::Symbol(kind) = resolved.kind else {
-            return None;
-        };
-        Some((kind, resolved.source_module_path?))
     }
 
     /// Resolve a constant reached through an imported Loaf or source module.

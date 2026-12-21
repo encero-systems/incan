@@ -13,6 +13,15 @@ pub const RUST_CAPABILITY_BOUNDS: &[&str] = &[
     "RuntimeRaceCallback",
 ];
 
+/// The standard module whose trait declarations are the capability bounds `CAPABILITY_TRAIT_BOUNDS` (RFC 168).
+///
+/// `from std.rust import Send` names the same declaration as `from std.primitives.async import Send`: one capability
+/// with one definition, whichever path imports it.
+pub const CAPABILITY_TRAIT_MODULE: &[&str] = &["std", "primitives", "async"];
+
+/// The capability bounds `CAPABILITY_TRAIT_MODULE` declares as traits.
+pub const CAPABILITY_TRAIT_BOUNDS: &[&str] = &["Send", "Sync", "Static", "Fn", "FnMut", "FnOnce"];
+
 /// The capability markers that describe a callable: `Fn[Args...]`, `FnMut[Args...]` and `FnOnce[Args...]`.
 ///
 /// Their type arguments are the callable's parameter list; the return type is whatever the value passed at the call
@@ -71,6 +80,14 @@ pub const RUST_FUTURE_CAPABILITY_BOUNDS: &[&str] = &["RuntimeFuture"];
 #[must_use]
 pub fn is_rust_capability_bound(name: &str) -> bool {
     RUST_CAPABILITY_BOUNDS.contains(&name)
+}
+
+/// Return the module that declares the capability bound `name` as a trait, when the standard library declares it.
+#[must_use]
+pub fn capability_trait_module(name: &str) -> Option<&'static [&'static str]> {
+    CAPABILITY_TRAIT_BOUNDS
+        .contains(&name)
+        .then_some(CAPABILITY_TRAIT_MODULE)
 }
 
 /// Return `true` when `name` is a capability marker that requires a future (`RuntimeFuture`).
@@ -174,6 +191,18 @@ mod tests {
         assert_eq!(rust_auto_trait("std::marker::Send"), Some("Send"));
         assert_eq!(rust_auto_trait("core::marker::Sync"), Some("Sync"));
         assert_eq!(rust_auto_trait("my_crate::marker::Send"), None);
+    }
+
+    #[test]
+    fn declared_capability_traits_are_capability_bounds() {
+        for name in super::CAPABILITY_TRAIT_BOUNDS {
+            assert!(is_rust_capability_bound(name), "{name} must stay a capability marker");
+            assert_eq!(
+                super::capability_trait_module(name),
+                Some(super::CAPABILITY_TRAIT_MODULE)
+            );
+        }
+        assert_eq!(super::capability_trait_module("RuntimeFuture"), None);
     }
 
     #[test]

@@ -497,7 +497,7 @@ def describe_bytes_method_id() -> Description:
     ])
 
 def describe_callable_param() -> Description:
-    """Describe a parameter's local binding, declared type, default, and input access."""
+    """Describe a parameter's local binding, declared type, default, native collection boundary, and input access."""
     return model_description(b"\xe2\x58\xff\xf0\xfa\x7a\x00", "incan.graph.executable/1/CallableParam", [
         ModelField(identity=b"\x25\xbf\x8e\x1a\x23\x93", name="local", storage="record@41bbcf7a3323", canonical=true),
         ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="string", canonical=true),
@@ -507,6 +507,7 @@ def describe_callable_param() -> Description:
         ModelField(identity=b"\x37\xa8\xee\xc1\xce\x19", name="default", storage="enum@ef70ad2dca90", canonical=true),
         ModelField(identity=b"\x1d\xa8\x05\xf3\xd0\x3b", name="mutable", storage="boolean", canonical=true),
         ModelField(identity=b"\xa6\xcb\xca\x31\x7c\x1a", name="native_owned", storage="boolean", canonical=true),
+        ModelField(identity=b"\x01\x66\x71\xf4\xb5\xf6", name="native_vector", storage="boolean", canonical=true),
         ModelField(
             identity=b"\x2b\x23\x7b\x58\xd0\x72", name="input_access",
             storage="enum@e1e24db15d4d", canonical=true,

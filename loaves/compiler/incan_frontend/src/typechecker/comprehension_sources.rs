@@ -19,6 +19,14 @@ pub(super) struct ComprehensionSources {
     pending: Vec<PendingComprehension>,
 }
 
+impl ComprehensionSources {
+    /// Publish only the selected expression checks' reads and pending comprehension decisions.
+    pub(super) fn append_candidate(&mut self, selected: Self) {
+        self.reads.extend(selected.reads);
+        self.pending.extend(selected.pending);
+    }
+}
+
 /// One comprehension over a collection whose borrowed iteration plan copies elements.
 #[derive(Debug, Clone)]
 struct PendingComprehension {

@@ -1,0 +1,18 @@
+"""Functions that store the dictionary they receive, so they take it owned."""
+
+from graph_model import Config, Graph, Manifest
+
+
+pub def keep(label: str, sources: Dict[str, Manifest]) -> Result[Graph, str]:
+    """Store the caller's sources in the graph it returns."""
+    for unit in sources.values():
+        if unit.root == "":
+            return Err(label)
+    return Ok(Graph(sources=sources))
+
+
+pub def keep_configured(config: Borrowed[Config], label: str, sources: Dict[str, Manifest]) -> Result[Graph, str]:
+    """Store the caller's sources after reading the shared configuration."""
+    if config.triple == "":
+        return Err(label)
+    return Ok(Graph(sources=sources))

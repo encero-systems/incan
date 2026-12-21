@@ -2,9 +2,9 @@
 
 use super::deferred_layouts::DeclaringScopes;
 use super::{
-    Arc, CanonicalSymbolId, FunctionOverloadInfo, HashMap, HashSet, LibraryManifest, ManifestExportRef,
-    PartialProjectionInfo, ResolvedPublicModuleSymbol, Span, StaticInfo, SymbolKind, TypeChecker, TypeInfo,
-    VariableInfo, VariantInfo, canonical_public_library_type_name, resolved_type_from_manifest_type_ref,
+    CanonicalSymbolId, FunctionOverloadInfo, HashSet, LibraryManifest, ManifestExportRef, ResolvedPublicModuleSymbol,
+    Span, StaticInfo, SymbolKind, TypeChecker, TypeInfo, VariableInfo, VariantInfo, canonical_public_library_type_name,
+    resolved_type_from_manifest_type_ref,
 };
 use crate::library_manifest::CanonicalIdentityExport;
 use crate::library_manifest::compiler_records::RecordFamily;
@@ -155,14 +155,11 @@ impl TypeChecker {
                 canonical,
                 source_module_path: self.loaf_binding_root(library),
                 source_name: member.to_string(),
+                partial_projection: None,
             }));
         }
-        if let Some(resolved) = self.record_module_member(library, module_path, member) {
-            return Ok(Some(resolved));
-        }
-        // A name the namespace's records prove it does not publish, such as one of its child modules, is no member.
-        if self.record_proves_no_member(library, module_path, member) {
-            return Ok(None);
+        if let Ok(resolved) = self.record_module_member(library, module_path, member) {
+            return Ok(resolved);
         }
         let Some(manifest) = self
             .loaves
@@ -181,6 +178,7 @@ impl TypeChecker {
             canonical: resolved.canonical,
             source_module_path,
             source_name: resolved.source_name,
+            partial_projection: resolved.partial_projection,
         }))
     }
 
@@ -208,30 +206,6 @@ impl TypeChecker {
         Some((kind, canonical))
     }
 
-    /// Resolve partial-call projection metadata for a member reached through a checked public module namespace.
-    pub(in crate::typechecker) fn lookup_pub_library_module_partial_projection(
-        &mut self,
-        library: &str,
-        module_path: &[String],
-        member: &str,
-        binding_name: &str,
-    ) -> Option<PartialProjectionInfo> {
-        // A plain function its records settle projects no partial call, and neither does a name they prove absent.
-        if self.record_module_member(library, module_path, member).is_some()
-            || self.record_proves_no_member(library, module_path, member)
-        {
-            return None;
-        }
-        let manifest = std::sync::Arc::clone(&self.loaves.entry(library)?.artifact.manifest);
-        let mut projection = self
-            .public_module_member(library, &manifest, module_path, member)
-            .ok()
-            .flatten()?
-            .partial_projection?;
-        projection.name = binding_name.to_string();
-        Some(projection)
-    }
-
     /// Seed internal semantic caches for one `pub::` library's exported types and traits.
     ///
     /// These caches are used only by the consumer-side typechecker when imported signatures mention provider types
@@ -240,14 +214,14 @@ impl TypeChecker {
     /// [`crate::typechecker::TransitiveLayout`]) and built the first time a lookup reads it; identities, scopes and
     /// alias layouts are installed here, in the order the tables have always been filled.
     pub(in crate::typechecker) fn cache_transitive_pub_export_semantics(&mut self, library: &str) {
-        if self.cached_pub_libraries.contains(library) {
+        if self.cached_pub_libraries.contains_key(library) {
             return;
         }
         let Some(record) = self.prepared_install_record(library) else {
             return;
         };
-        self.cached_pub_libraries.insert(library.to_owned());
-        let canonical_remapping = Arc::new(self.replay_library_type_remapping(library, &record));
+        self.cached_pub_libraries.insert(library.to_owned(), ());
+        let canonical_remapping = self.replay_library_type_remapping(library, &record);
         let root_layout = |family, name: &str, field_provider: Option<&str>| LayoutRecipe {
             library: library.to_owned(),
             declaration: LayoutDeclaration::Root {
@@ -260,30 +234,25 @@ impl TypeChecker {
         let roots = &record.root_exports;
         for model in &roots.models {
             let layout = self.deferred_layout(root_layout(RecordFamily::Model, model, None));
-            self.transitive_pub_types.entry(model.clone()).or_default().push(layout);
+            self.transitive_type_entry(model.clone()).or_default().push(layout);
         }
         for class in &roots.classes {
             let layout = self.deferred_layout(root_layout(RecordFamily::Class, class, Some(library)));
-            self.transitive_pub_types.entry(class.clone()).or_default().push(layout);
+            self.transitive_type_entry(class.clone()).or_default().push(layout);
         }
         for enum_export in &roots.enums {
             let layout = self.deferred_layout(root_layout(RecordFamily::Enum, enum_export, None));
-            self.transitive_pub_types
-                .entry(enum_export.clone())
+            self.transitive_type_entry(enum_export.clone())
                 .or_default()
                 .push(layout);
         }
         for newtype in &roots.newtypes {
             let layout = self.deferred_layout(root_layout(RecordFamily::Newtype, newtype, None));
-            self.transitive_pub_types
-                .entry(newtype.clone())
-                .or_default()
-                .push(layout);
+            self.transitive_type_entry(newtype.clone()).or_default().push(layout);
         }
         for trait_export in &roots.traits {
             let layout = self.deferred_layout(root_layout(RecordFamily::Trait, trait_export, None));
-            self.transitive_pub_traits
-                .entry(trait_export.clone())
+            self.transitive_trait_entry(trait_export.clone())
                 .or_default()
                 .push(layout);
         }
@@ -308,7 +277,7 @@ impl TypeChecker {
         &mut self,
         library: &str,
         record: &LoafInstallRecord,
-        canonical_remapping: &Arc<HashMap<String, String>>,
+        canonical_remapping: &super::import_aliases::ImportRemapping,
     ) {
         let identity_graph = &record.identity_graph;
         let kinds = record.export_kinds_by_name();
@@ -323,7 +292,11 @@ impl TypeChecker {
                 let layout = self.deferred_layout(LayoutRecipe {
                     library: library.to_owned(),
                     declaration: root,
-                    remappings: scope.into_iter().chain([Arc::clone(canonical_remapping)]).collect(),
+                    remappings: scope
+                        .into_iter()
+                        .map(super::import_aliases::ImportRemapping::from)
+                        .chain([canonical_remapping.clone()])
+                        .collect(),
                     field_provider: Some(library.to_owned()),
                 });
                 (declaration, layout)
@@ -336,7 +309,7 @@ impl TypeChecker {
                 if let Some(scope) = self.declaring_module_scope(library, record, declaration.as_ref(), &mut scopes) {
                     self.remap_symbol_kind_with_import_aliases(&mut kind, scope.as_ref());
                 }
-                self.remap_symbol_kind_with_import_aliases(&mut kind, canonical_remapping.as_ref());
+                self.remap_symbol_kind_with_import_aliases(&mut kind, canonical_remapping);
                 Self::mark_compiled_class_field_provider(&mut kind, library);
                 let SymbolKind::Type(info) = kind else {
                     continue;
@@ -353,10 +326,7 @@ impl TypeChecker {
         }
         for (canonical_name, declaration, layout) in layouts {
             self.cache_retained_nominal_layout(declaration.as_ref(), &layout);
-            self.transitive_pub_types
-                .entry(canonical_name)
-                .or_default()
-                .push(layout);
+            self.transitive_type_entry(canonical_name).or_default().push(layout);
         }
     }
 
@@ -371,8 +341,7 @@ impl TypeChecker {
         let Some(carrier) = incan_semantics_core::body_ir::nominal_carrier_key(declaration) else {
             return;
         };
-        self.transitive_pub_types
-            .entry(carrier)
+        self.transitive_type_entry(carrier)
             .or_insert_with(|| vec![layout.clone()]);
     }
 }

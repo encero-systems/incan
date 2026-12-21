@@ -37,12 +37,7 @@ pub(in crate::typechecker) enum CandidateSource {
     /// A fresh value or iterator already yields owned items.
     OwnValues,
     /// A direct list binding can be transferred if the body moves an item.
-    List {
-        name: String,
-        place: Place,
-        definition: Span,
-        outer_loop: Option<Span>,
-    },
+    List { name: String, definition: Span },
     /// This source cannot surrender either its items or independent copies.
     Untakeable(Untakeable),
 }
@@ -51,7 +46,6 @@ pub(in crate::typechecker) enum CandidateSource {
 #[derive(Debug, Clone)]
 pub(in crate::typechecker) enum Untakeable {
     MutParameter(String),
-    InPlaceLoopVariable(String),
     Binding(String),
     Element,
     Field,
@@ -65,7 +59,6 @@ impl Untakeable {
     fn diagnostic(&self) -> errors::UntakeableIterable<'_> {
         match self {
             Self::MutParameter(name) => errors::UntakeableIterable::MutParameter(name),
-            Self::InPlaceLoopVariable(name) => errors::UntakeableIterable::InPlaceLoopVariable(name),
             Self::Binding(name) => errors::UntakeableIterable::Binding(name),
             Self::Element => errors::UntakeableIterable::Element,
             Self::Field => errors::UntakeableIterable::Field,
@@ -144,6 +137,7 @@ impl TypeChecker {
         };
         self.loop_item_candidates.insert(loop_.iter.span, candidate);
         if let Some(owner) = self.current_body_identity().cloned() {
+            self.candidate_set_write(|checker| &mut checker.loop_item_bodies, &owner);
             self.loop_item_bodies.insert(owner);
         }
         for item in &items {
@@ -264,19 +258,6 @@ impl TypeChecker {
         let Some(identity) = self.type_info.resolved_identity(span).cloned() else {
             return CandidateSource::Untakeable(Untakeable::Binding(name.into()));
         };
-        let place = Place {
-            root: Root::Binding(identity.clone()),
-            projection: Vec::new(),
-        };
-        let outer_loop = self.active_loop_items.get(&identity).copied();
-        if outer_loop.is_some() {
-            return CandidateSource::List {
-                name: name.into(),
-                place,
-                definition: identity.declaration_span,
-                outer_loop,
-            };
-        }
         let eligible = match identity.kind {
             SemanticSourceTargetKind::Local => true,
             SemanticSourceTargetKind::Parameter => !self
@@ -289,9 +270,7 @@ impl TypeChecker {
         if eligible {
             return CandidateSource::List {
                 name: name.into(),
-                place,
                 definition: identity.declaration_span,
-                outer_loop: None,
             };
         }
         let reason = if identity.kind == SemanticSourceTargetKind::Parameter {

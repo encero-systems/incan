@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use incan_semantics_core::body_ir as bir;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind};
 
-use super::{BodyBuilder, LocalNominalDeclarations, collect, parameter_types};
+use super::{BodyBuilder, collect, parameter_types};
 use crate::{ast, typechecker::TypeCheckInfo};
 
 /// A checked constant tree with explicit storage types; it never represents a lazy static initializer.
@@ -26,8 +26,12 @@ enum ModelConstantValue {
 pub(super) fn collect(
     program: &ast::Program,
     facts: &TypeCheckInfo,
-    models: &LocalNominalDeclarations,
+    nominals: &[bir::NominalDeclaration],
 ) -> HashMap<CanonicalSymbolId, ModelConstant> {
+    let models = nominals
+        .iter()
+        .map(|declaration| (declaration.name.as_str(), declaration))
+        .collect();
     let sources = program
         .declarations
         .iter()
@@ -42,7 +46,7 @@ pub(super) fn collect(
     sources
         .iter()
         .filter_map(|(name, (canonical, _))| {
-            let value = decode_named(name, &sources, facts, models, &mut Vec::new())?;
+            let value = decode_named(name, &sources, facts, &models, &mut Vec::new())?;
             matches!(value.value, ModelConstantValue::Model(..)).then(|| ((*canonical).clone(), value))
         })
         .collect()
@@ -53,7 +57,7 @@ fn decode_named(
     name: &str,
     sources: &HashMap<&str, (&CanonicalSymbolId, &ast::ConstDecl)>,
     facts: &TypeCheckInfo,
-    models: &LocalNominalDeclarations,
+    models: &HashMap<&str, &bir::NominalDeclaration>,
     active: &mut Vec<String>,
 ) -> Option<ModelConstant> {
     if active.iter().any(|entry| entry == name) || !facts.consts.const_kinds.contains_key(name) {
@@ -73,7 +77,7 @@ fn decode(
     ty: &IncanType,
     sources: &HashMap<&str, (&CanonicalSymbolId, &ast::ConstDecl)>,
     facts: &TypeCheckInfo,
-    models: &LocalNominalDeclarations,
+    models: &HashMap<&str, &bir::NominalDeclaration>,
     active: &mut Vec<String>,
 ) -> Option<ModelConstant> {
     // An owned string construction is not a Rust const value; do not turn a legacy build failure into execution.
@@ -100,7 +104,7 @@ fn decode(
         ast::Expr::Constructor(name, arguments) => (name, arguments),
         _ => return None,
     };
-    let model = models.get(name)?;
+    let model = models.get(name.as_str())?;
     if model.canonical.kind != SemanticSourceTargetKind::Model
         || !model.type_parameters.is_empty()
         || arguments.len() != model.fields.len()

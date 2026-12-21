@@ -6,6 +6,7 @@ use super::{
     relative_module_import, resolve_import_path, resolve_program_source_imports, resolve_source_module_import,
     resolve_source_module_import_from_source_file, stdlib_dependencies_of,
 };
+use crate::module::self_import_diagnostic_message;
 use crate::test_rows::{MutRow, run_rows};
 
 #[test]
@@ -325,6 +326,8 @@ source-root = "library"
             std::fs::create_dir_all(&nested)?;
             let nested_registry = nested.join("schema_registry.incn");
             std::fs::write(&nested_registry, "from schema_registry import registered_columns\n")?;
+            let root_registry = src.join("schema_registry.incn");
+            std::fs::write(&root_registry, "pub const registered_columns: int = 1\n")?;
 
             let source = std::fs::read_to_string(&nested_registry)?;
             let tokens = lexer::lex(&source)
@@ -334,12 +337,28 @@ source-root = "library"
                 .map_err(|errors| std::io::Error::other(format!("fixture should parse: {errors:?}")))?;
 
             let resolved = resolve_program_source_imports(&program, &nested, Some(&src));
+            let SourceModuleImportResolution::SelfImport {
+                module_ref,
+                import_path,
+                can_use_root_import,
+            } = &resolved[0].resolution
+            else {
+                return Err("expected the bare import to name the current module".into());
+            };
+            assert_eq!(module_ref.file_path, nested_registry);
+            assert_eq!(import_path, &["schema_registry"]);
+            assert!(*can_use_root_import);
+            let message = self_import_diagnostic_message(module_ref, import_path, *can_use_root_import);
+            let suggestion = message.split('`').nth(3).ok_or("missing source-root suggestion")?;
+            let corrected = format!("from {suggestion} import registered_columns\n");
+            let tokens = lexer::lex(&corrected)
+                .map_err(|errors| std::io::Error::other(format!("suggestion should lex: {errors:?}")))?;
+            let corrected = parser::parse_with_context_and_surfaces(&tokens, Some(source_path.as_ref()), None, None)
+                .map_err(|errors| std::io::Error::other(format!("suggestion should parse: {errors:?}")))?;
+            let resolved = resolve_program_source_imports(&corrected, &nested, Some(&src));
             assert!(matches!(
                 &resolved[0].resolution,
-                SourceModuleImportResolution::SelfImport { module_ref, import_path, can_use_root_import }
-                    if module_ref.file_path == nested_registry
-                        && import_path == &["schema_registry"]
-                        && *can_use_root_import
+                SourceModuleImportResolution::Local(module) if module.file_path == root_registry
             ));
             Ok(())
         },

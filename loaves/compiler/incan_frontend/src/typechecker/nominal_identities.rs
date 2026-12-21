@@ -1,10 +1,13 @@
 //! One current nominal publication, governed by the mutation owners' revisions and released after checking.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use incan_lang::lang::surface::types as surface_types;
-use incan_semantics_core::{CanonicalSymbolId, write_rust_type_with_nominal_names};
+#[cfg(test)]
+use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::write_rust_type_with_nominal_names;
 
 use super::{CheckingNominalScope, TypeChecker, split_canonical_public_library_type_name};
 use crate::symbols::{ResolvedType, diagnostic_nominal_name, render_rust_arg_with_nominal_names};
@@ -83,9 +86,9 @@ impl TypeChecker {
             .to_string()
     }
 
-    /// Share the current nominal map only while its mutation-owned inputs match; release a stale snapshot before
+    /// Share the current nominal scope only while its mutation-owned inputs match; release a stale snapshot before
     /// collecting its replacement so the checker retains no historical publication during allocation.
-    pub(super) fn checked_nominal_type_identities(&self) -> Arc<BTreeMap<String, CanonicalSymbolId>> {
+    pub(super) fn checked_nominal_type_identities(&self) -> Arc<incan_semantics_core::body_ir::IdentityScope> {
         if let Some(identities) = self.checked_body_nominal_scope() {
             return identities;
         }
@@ -98,10 +101,9 @@ impl TypeChecker {
         identities
     }
 
-    /// Transfer the valid body-check snapshot or the current publication into checked facts, releasing checker-only
-    /// references before taking ownership. Outstanding declaration readers keep their immutable snapshot; only that
-    /// case needs an owned copy for the downstream artifact.
-    pub(super) fn take_checked_nominal_type_identities(&mut self) -> BTreeMap<String, CanonicalSymbolId> {
+    /// Transfer the valid snapshot into checked facts and release checker-only references. Outstanding readers
+    /// share the immutable dependency base; only module-local changes can need a copy.
+    pub(super) fn take_checked_nominal_type_identities(&mut self) -> incan_semantics_core::body_ir::IdentityScope {
         let identities = self.checked_nominal_type_identities();
         self.clear_nominal_identity_cache();
         match Arc::try_unwrap(identities) {
@@ -122,6 +124,7 @@ mod tests {
     use super::{Arc, BTreeMap, CanonicalSymbolId, TypeChecker};
     use crate::ast::{Program, Span};
     use crate::symbols::{ResolvedType, ScopeKind, Symbol, SymbolKind, TypeInfo};
+    use crate::typechecker::nominal_names::DeclarationScope;
     use crate::typechecker::{PublicLibraryTypeIdentity, TypeAliasTarget};
     use incan_semantics_core::{HirSourceSpan, SemanticSourceTargetKind};
 
@@ -168,9 +171,169 @@ mod tests {
         assert_eq!(checker.checked_nominal_type_identities().as_ref(), &fresh);
     }
 
+    /// Two module snapshots borrow the same dependency payloads; local shadows and changed providers remain
+    /// independent and every ordered reader sees the original flat-map meaning and binary representation.
+    fn assert_shared_dependency_scopes() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::typechecker::public_library_types::LibraryTypeRows;
+        use incan_semantics_core::body_ir::nominal_carrier_key;
+
+        // ---- Separate module snapshots retain one immutable dependency scope ----
+        let identity = CanonicalSymbolId::module_declaration(
+            vec!["provider".into()],
+            "Item",
+            SemanticSourceTargetKind::Model,
+            HirSourceSpan::new(0, 4),
+        );
+        let mut builder = LibraryTypeRows::default();
+        builder.install(
+            "Item".into(),
+            PublicLibraryTypeIdentity::new("provider", &["Item".into()]).with_canonical(Some(identity.clone())),
+        );
+        let base = Arc::new(builder.into_base());
+        let pool = crate::typechecker::NominalNamePool::default();
+        let mut first = TypeChecker::new();
+        first.set_nominal_name_pool(pool.clone());
+        first.public_library_type_identities.install_base(Arc::clone(&base));
+        let mut second = TypeChecker::new();
+        second.set_nominal_name_pool(pool);
+        second.public_library_type_identities.install_base(base);
+        let common = CanonicalSymbolId::module_declaration(
+            vec!["provider".into()],
+            "Common",
+            SemanticSourceTargetKind::Model,
+            HirSourceSpan::new(10, 14),
+        );
+        for checker in [&mut first, &mut second] {
+            checker.public_library_type_identities.insert(
+                "Common".into(),
+                PublicLibraryTypeIdentity::new("provider", &["Common".into()]).with_canonical(Some(common.clone())),
+            );
+        }
+        let original = first.checked_nominal_type_identities();
+        let other = second.checked_nominal_type_identities();
+        assert!(std::ptr::eq(
+            original.get("Item").ok_or("first Item")?,
+            other.get("Item").ok_or("second Item")?
+        ));
+        assert!(std::ptr::eq(
+            original.get("Common").ok_or("first Common")?,
+            other.get("Common").ok_or("second Common")?
+        ));
+        let carrier = nominal_carrier_key(&identity).ok_or("carrier key")?;
+        assert!(std::ptr::eq(
+            original.get(&carrier).ok_or("first carrier")?,
+            other.get(&carrier).ok_or("second carrier")?
+        ));
+
+        first.type_info.declarations.named_type_identities = first.take_checked_nominal_type_identities();
+        second.type_info.declarations.named_type_identities = second.take_checked_nominal_type_identities();
+        assert!(std::ptr::eq(
+            first
+                .type_info
+                .declarations
+                .named_type_identities
+                .get("Item")
+                .ok_or("published first")?,
+            second
+                .type_info
+                .declarations
+                .named_type_identities
+                .get("Item")
+                .ok_or("published second")?,
+        ));
+
+        // ---- Local shadows, removals and changed providers leave earlier snapshots intact ----
+        let mut shadow = identity.clone();
+        shadow.declaration_name = "Local".into();
+        first
+            .public_library_type_identities
+            .get_mut("Item")
+            .ok_or("shadow binding")?
+            .canonical = Some(shadow.clone());
+        let shadowed = first.checked_nominal_type_identities();
+        assert_eq!(shadowed.get("Item"), Some(&shadow));
+        assert_eq!(original.get("Item"), Some(&identity));
+        assert_eq!(second.checked_nominal_type_identities().get("Item"), Some(&identity));
+        assert!(
+            shadowed.get(&carrier).is_none(),
+            "a removed provider leaves no stale carrier"
+        );
+        first.public_library_type_identities.remove("Item");
+        first.public_library_type_identities.remove("Common");
+        assert!(first.checked_nominal_type_identities().is_empty());
+        second
+            .public_library_type_identities
+            .get_mut("Item")
+            .ok_or("changed provider")?
+            .canonical = Some(shadow);
+
+        // ---- Concrete old-map readers and the shared readers agree on every visible value ----
+        for checker in [&first, &second] {
+            assert_flat_nominal_readers(checker)?;
+        }
+        Ok(())
+    }
+
+    /// Compare lookup, ownership, diagnostic and wire readers against the independent full-map oracle.
+    fn assert_flat_nominal_readers(checker: &TypeChecker) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::typechecker::ownership_contracts::projection::{
+            checked_nominal_identity_in, same_checked_value_type_in,
+        };
+        assert_fresh(checker);
+        let fresh = crate::typechecker::nominal_scope_tests::fresh_scope(checker);
+        let shared = checker.checked_nominal_type_identities();
+        assert!(shared.iter().eq(fresh.iter()));
+        assert_eq!(postcard::to_stdvec(shared.as_ref())?, postcard::to_stdvec(&fresh)?);
+        for name in fresh.keys().chain(["Item".to_owned(), "Local".to_owned()].iter()) {
+            assert_eq!(
+                checked_nominal_identity_in(shared.as_ref(), name),
+                checked_nominal_identity_in(&fresh, name)
+            );
+            let actual = ResolvedType::Named(name.clone());
+            let expected = ResolvedType::Named("Local".into());
+            assert_eq!(
+                same_checked_value_type_in(shared.as_ref(), &actual, &expected),
+                same_checked_value_type_in(&fresh, &actual, &expected)
+            );
+            assert_eq!(
+                actual.for_diagnostic(shared.as_ref(), None).to_string(),
+                actual.for_diagnostic(&fresh, None).to_string()
+            );
+        }
+        Ok(())
+    }
+
+    /// Rechecking a consumer against an edited source provider observes both the new owner and field contract.
+    fn assert_imported_provider_edits() -> Result<(), String> {
+        let consumer = program("from provider import Item\n\ndef read(item: Item) -> int:\n    return item.value\n")?;
+        let mut owners = Vec::new();
+        for (prefix, field_type, accepted) in [("", "int", true), ("# edited provider\n", "str", false)] {
+            let provider = program(&format!("{prefix}pub model Item:\n    pub value: {field_type}\n"))?;
+            let mut checker = TypeChecker::new();
+            checker.import_module(&provider, "provider");
+            let result = checker.check_test_program(&consumer);
+            assert_eq!(result.is_ok(), accepted, "provider field {field_type}: {result:?}");
+            assert_fresh(&checker);
+            owners.push(
+                checker
+                    .checked_nominal_type_identities()
+                    .get("Item")
+                    .ok_or("consumer lost its imported owner")?
+                    .clone(),
+            );
+        }
+        assert_ne!(
+            owners[0], owners[1],
+            "the consumer must retain the edited provider's declaration"
+        );
+        Ok(())
+    }
+
     /// Dependency interface restoration, same-spelled declarations and alias imports retain fresh-computation maps.
     #[test]
     fn nominal_cache_matches_fresh_across_modules() -> Result<(), String> {
+        assert_shared_dependency_scopes().map_err(|error| format!("shared dependency scopes: {error}"))?;
+        assert_imported_provider_edits()?;
         assert_source_signature_edits()?;
         assert_body_digest_edits()?;
         let left = program("pub model Left:\n    pub value: int\n\npub type Alias = Left\n")?;
@@ -262,7 +425,8 @@ mod tests {
             },
         );
         assert_generation(&checker);
-        let scope = Arc::new(BTreeMap::from([("Item".into(), identity.clone())]));
+        let table = BTreeMap::from([("Item".into(), identity.clone())]);
+        let scope = Arc::new(DeclarationScope::Published(Arc::new(table.into())));
         checker.declaration_nominal_scopes.insert(identity, Arc::clone(&scope));
         checker.retain_nominal_scope_carriers(scope.values());
         assert_generation(&checker);

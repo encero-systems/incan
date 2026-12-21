@@ -288,6 +288,7 @@ impl TypeChecker {
                 arg_types: call.arg_types,
                 span: call.span,
             });
+            self.candidate_map_write(|checker| &mut checker.tied_rust_trait_callees, &call.span);
             let tied = self.tied_rust_trait_callees.remove(&call.span);
             if self.errors.len() == errors_before {
                 let gap = match tied.as_deref() {
@@ -648,6 +649,7 @@ impl TypeChecker {
             .receiver_binding
             .map(str::to_owned)
             .unwrap_or_else(|| call.rust_path.rsplit("::").next().unwrap_or(call.rust_path).to_owned());
+        self.candidate_map_write(|checker| &mut checker.open_rust_generic_calls, &call.span);
         self.open_rust_generic_calls.insert(
             call.span,
             OpenRustGenericCall {

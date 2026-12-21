@@ -194,6 +194,14 @@ impl TypeChecker {
         if !matches!(value.node, Expr::Ident(_)) {
             return None;
         }
+        if self.candidate_edits.is_some()
+            && let Some(identity) = self.type_info.references.resolved_identities.get(&value.span).cloned()
+        {
+            self.candidate_map_write(
+                |checker| &mut checker.type_info.expressions.body_ir_empty_collection_requirements,
+                &identity,
+            );
+        }
         let identity = self.type_info.references.resolved_identities.get(&value.span)?;
         self.type_info
             .expressions

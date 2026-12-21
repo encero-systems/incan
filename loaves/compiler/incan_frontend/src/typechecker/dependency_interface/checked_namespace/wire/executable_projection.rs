@@ -90,7 +90,7 @@ model_with_omissions! { Body {
     is_async: 0x4e13cb86ec33,
 } default [nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes] }
 
-model_with_omissions! { BodyIrModule {
+module_projection! { BodyIrModule {
     decorated_bindings: 0x68a753a71d25,
     entrypoint_effects: 0x515c29b485ab,
     string_conversion_contract: 0x50568e7e9b8d,
@@ -171,6 +171,7 @@ model! { CallableParam {
     default: 0x37a8eec1ce19,
     mutable: 0x1da805f3d03b,
     native_owned: 0xa6cbca317c1a,
+    native_vector: 0x016671f4b5f6,
     input_access: 0x2b237b58d072,
 } }
 
@@ -326,16 +327,19 @@ model! { ConstructorTarget {
     binding: 0x80f70afeef3c,
 } }
 
-model! { DecoratedBinding {
-    original_body: 0xff7755c9334b,
-    initializer: 0xf9d7a792ac66,
-    initialization: 0x05fd548cb946,
+model! { DecoratedBindingRow {
+    frame: 0x9dff50df08c6,
+    storage: 0x49a25f9feefa,
+    application: 0x1fe289205936,
+    frame_scope: 0x093c63f0e426,
 } }
 
-sum! { DecoratedInitialization {
-    ModuleStorage = 0x3b5d8515afe5,
-    PerInstantiation = 0xdbe7375de591,
-    PerInvocation = 0x31bdb5284fc5,
+model! { DecoratorApplication {
+    return_type: 0x407ddf95ec74,
+    locals: 0xe9e8d4b193cf,
+    scopes: 0x56b3669c3a19,
+    block: 0x496aca80e4d8,
+    callable_representation: 0x341a2ec3997c,
 } }
 
 model! { DefaultComputation {

@@ -7,6 +7,7 @@ use super::{
 };
 
 use crate::symbols::render_rust_signature_argument;
+use std::borrow::Cow;
 
 impl TypeChecker {
     /// Return every callable-local Rust inference binder without treating a const value as a type argument.
@@ -250,6 +251,15 @@ impl TypeChecker {
                 }
             }
             if let ResolvedType::Generic(base, arguments) = leaf {
+                if leaf.stored_callable_signature().is_some() {
+                    return Some(ResolvedType::Generic(
+                        base.clone(),
+                        arguments
+                            .iter()
+                            .map(|argument| self.rust_inference_type(argument, parameters))
+                            .collect(),
+                    ));
+                }
                 let path = self.rust_canonical_path_for_receiver_type(leaf);
                 let canonical = path
                     .as_ref()
@@ -440,7 +450,8 @@ impl TypeChecker {
                 (ResolvedType::Ref(inner) | ResolvedType::RefMut(inner), _) => (inner.as_ref(), &actual),
                 _ => (&target, &actual),
             };
-            self.infer_type_param_bindings(target, actual, &mut bound);
+            let storage = self.rust_callback_binding_storage(sig, &parameter.type_display, argument, actual);
+            self.infer_type_param_bindings(target, &storage, &mut bound);
             self.infer_rust_array_display_bindings(
                 parameter.type_display.as_str(),
                 &render_resolved_type_as_rust_arg(actual),
@@ -478,6 +489,39 @@ impl TypeChecker {
         self.infer_rust_predicate_bindings(sig, &type_parameters, &mut bound);
         self.prefer_borrowed_bindings(sig, &type_parameters, &mut bound);
         bound
+    }
+
+    /// Keep a capturing callback's environment at its declared native binder, so returned owners and later calls
+    /// close the same storage. Capture-free items retain pointers; no equal-signature binder is rewritten by analogy.
+    fn rust_callback_binding_storage<'a>(
+        &self,
+        signature: &RustFunctionSig,
+        parameter: &str,
+        argument: &CallArg,
+        actual: &'a ResolvedType,
+    ) -> Cow<'a, ResolvedType> {
+        if !matches!(actual, ResolvedType::Function(..))
+            || self.rust_bound_callable_type(signature, parameter).is_none()
+        {
+            return Cow::Borrowed(actual);
+        }
+        let Some(origin) = self.native_closure_origin(Self::call_arg_expr(argument)) else {
+            return Cow::Borrowed(actual);
+        };
+        if self.closure_has_capture_environment(origin) != Some(true) {
+            return Cow::Borrowed(actual);
+        }
+        let mut send = false;
+        let mut sync = false;
+        for bound in signature.bounds.iter().filter(|bound| bound.self_type == parameter) {
+            match incan_lang::interop::rust_auto_trait(&bound.path) {
+                Some("Send") => send = true,
+                Some("Sync") => sync = true,
+                _ => {}
+            }
+        }
+        let storage = incan_semantics_core::native_callable_storage(send, sync);
+        Cow::Owned(ResolvedType::Generic(storage.into(), vec![actual.clone()]))
     }
 
     /// Infer type and const binders inside a Rust fixed-array display from an exact concrete array display.
@@ -612,10 +656,12 @@ impl TypeChecker {
         let (resolved, memo) = crate::typechecker::rust_record_reads::RustReadMemo::capture(self, || {
             self.resolve_native_rust_signature_type(display, owner)
         });
-        self.native_queries
-            .native_signature_types
-            .borrow_mut()
-            .insert(key, memo);
+        if memo.admitted() {
+            self.native_queries
+                .native_signature_types
+                .borrow_mut()
+                .insert(key, memo);
+        }
         resolved
     }
 
@@ -645,9 +691,7 @@ impl TypeChecker {
             return ResolvedType::RustPath("str".into());
         }
         // A compiled Incan library's source-named layouts keep their Incan types.
-        if let Some(source) = crate::typechecker::rust_signatures::compiled_layout_carrier_key(display)
-            .and_then(|key| self.resolved_source_from_carrier_key(key))
-        {
+        if let Some(source) = self.resolved_source_from_rust_carrier(display) {
             return source;
         }
         if display.starts_with("dyn ")

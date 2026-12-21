@@ -369,10 +369,7 @@ impl<'a> Parser<'a> {
         let end = self.tokens[self.pos.saturating_sub(1)].span.end;
         Ok(Spanned::new(
             Expr::Surface(Box::new(SurfaceExpr {
-                key: SurfaceFeatureKey::ScopedDslSurface {
-                    dependency_key: "std.async".to_string(),
-                    descriptor_key: "race_for".to_string(),
-                },
+                key: SurfaceFeatureKey::scoped_dsl(scoped_dsl::STD_ASYNC_RACE_FOR),
                 payload: SurfaceExprPayload::RaceFor(Box::new(RaceForExpr { binding, arms })),
             })),
             Span::new(start, end),

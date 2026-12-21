@@ -1,11 +1,12 @@
 //! Identity graph coverage, nominal members, root and nested backing, and export identity projections.
 
 use super::{
-    ApiDeclaration, BTreeSet, CanonicalIdentityExport, CanonicalIdentityOriginExport, ExportIdentityKind,
-    ExportIdentityProjection, LEGACY_LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION, LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION,
-    LibraryManifestError, RawLibraryManifest, api_declaration_backs_identity_entry, canonical_identity_matches_path,
-    checked_api_alias_chain_reaches, dependency_hop, package_local_identity_target_matches, record_member_identity,
-    root_canonical_identity, validate_canonical_identity, validate_member_identity, validate_method_identities,
+    ApiDeclaration, ApiIdentityIndex, BTreeSet, CanonicalIdentityExport, CanonicalIdentityOriginExport,
+    ExportIdentityKind, ExportIdentityProjection, LEGACY_LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION,
+    LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION, LibraryManifestError, RawLibraryManifest,
+    api_declaration_backs_identity_entry, canonical_identity_matches_path, dependency_hop,
+    package_local_identity_target_matches, record_member_identity, root_canonical_identity,
+    validate_canonical_identity, validate_member_identity, validate_method_identities,
     validate_nominal_member_identities,
 };
 
@@ -22,6 +23,7 @@ pub(super) fn validate_identity_graph(raw: &RawLibraryManifest) -> Result<(), Li
         )));
     }
 
+    let api = raw.contract_metadata.api.as_ref().map(ApiIdentityIndex::new);
     let mut seen = BTreeSet::new();
     for entry in &graph.exports {
         if entry.public_name.trim().is_empty() || entry.source_path.is_empty() {
@@ -55,12 +57,12 @@ pub(super) fn validate_identity_graph(raw: &RawLibraryManifest) -> Result<(), Li
         }
         if let Some(identity) = &entry.canonical {
             validate_canonical_identity(identity, &format!("export `{}`", entry.public_name), false)?;
-            validate_export_identity_binding(raw, &graph.exports, entry, identity)?;
+            validate_export_identity_binding(raw, api.as_ref(), &graph.exports, entry, identity)?;
             if graph.schema_version == LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION {
                 if entry.public_path.len() == 2 {
-                    validate_root_identity_graph_backing(raw, entry, identity)?;
+                    validate_root_identity_graph_backing(raw, api.as_ref(), entry, identity)?;
                 } else {
-                    validate_nested_identity_graph_backing(raw, entry, identity)?;
+                    validate_nested_identity_graph_backing(raw, api.as_ref(), entry, identity)?;
                 }
             }
             if !seen.insert((entry.public_path.as_slice(), identity)) {
@@ -170,25 +172,15 @@ pub(super) fn validate_nominal_identity_graph_members(
 /// checked API snapshot.
 pub(super) fn validate_root_identity_graph_backing(
     raw: &RawLibraryManifest,
+    api: Option<&ApiIdentityIndex<'_>>,
     entry: &super::ExportIdentity,
     identity: &CanonicalIdentityExport,
 ) -> Result<(), LibraryManifestError> {
-    let Some(api) = raw.contract_metadata.api.as_ref() else {
+    let Some(api) = api else {
         return Ok(());
     };
     if let ExportIdentityProjection::Reexport { target_path } = &entry.projection {
-        let binding_exists = api.modules.iter().any(|module| {
-            matches!(module.module_path.as_slice(), [root] if root == "lib" || root == "main")
-                && module.declarations.iter().any(|declaration| {
-                    matches!(
-                        declaration,
-                        ApiDeclaration::Alias(alias)
-                            if alias.is_public
-                                && alias.name == entry.public_name
-                                && alias.target_path == *target_path
-                    )
-                })
-        });
+        let binding_exists = api.root_reexports(&entry.public_name, target_path);
         if binding_exists && package_local_identity_target_matches(raw, api, identity) {
             return Ok(());
         }
@@ -204,23 +196,9 @@ pub(super) fn validate_root_identity_graph_backing(
             entry.public_name
         )));
     };
-    let backed = api
-        .modules
-        .iter()
-        .find(|module| module.module_path == module_path)
-        .is_some_and(|module| {
-            module.declarations.iter().any(|declaration| {
-                api_declaration_backs_identity_entry(
-                    raw,
-                    api,
-                    &module.module_path,
-                    declaration,
-                    declaration_name,
-                    entry,
-                    identity,
-                )
-            })
-        });
+    let backed = api.named(module_path, declaration_name).any(|declaration| {
+        api_declaration_backs_identity_entry(raw, api, module_path, declaration, declaration_name, entry, identity)
+    });
     if !backed {
         return Err(LibraryManifestError::Invalid(format!(
             "package-root identity graph entry `{}` is not backed by its checked API declaration",
@@ -309,6 +287,7 @@ pub(super) fn validate_current_identity_graph_coverage(raw: &RawLibraryManifest)
 /// Bind one graph entry's canonical identity to the exact source/projection path the entry publishes.
 pub(super) fn validate_export_identity_binding(
     raw: &RawLibraryManifest,
+    api: Option<&ApiIdentityIndex<'_>>,
     siblings: &[super::ExportIdentity],
     entry: &super::ExportIdentity,
     identity: &CanonicalIdentityExport,
@@ -335,7 +314,7 @@ pub(super) fn validate_export_identity_binding(
             }
         )));
     }
-    validate_root_export_projection(raw, entry, identity)
+    validate_root_export_projection(raw, api, entry, identity)
 }
 
 /// Require a graph export's canonical kind to match its raw declaration kind. Alias targets retain their own kind;
@@ -466,6 +445,7 @@ pub(super) fn validate_export_projection_path<'entry>(
 /// projections retain their existing graph-level validation and do not require a package-root raw declaration.
 pub(super) fn validate_root_export_projection(
     raw: &RawLibraryManifest,
+    api: Option<&ApiIdentityIndex<'_>>,
     entry: &super::ExportIdentity,
     identity: &CanonicalIdentityExport,
 ) -> Result<(), LibraryManifestError> {
@@ -488,8 +468,8 @@ pub(super) fn validate_root_export_projection(
                 // intermediate hop may be a dependency's, which that dependency's manifest binds.
                 let reaches_identity_declaration = raw_alias.target_path.last() == Some(&identity.declaration_name)
                     || dependency_hop(raw, identity, &raw_alias.target_path)
-                    || raw.contract_metadata.api.as_ref().is_some_and(|api| {
-                        checked_api_alias_chain_reaches(api, &[], &raw_alias.target_path, &identity.declaration_name)
+                    || api.is_some_and(|api| {
+                        api.alias_chain_reaches(&[], &raw_alias.target_path, &identity.declaration_name)
                     });
                 if !reaches_identity_declaration {
                     return Err(LibraryManifestError::Invalid(format!(
@@ -569,62 +549,40 @@ pub(super) fn validate_alias_callable_metadata(
 /// Bind a deeper v2 graph entry to the checked API namespace member and declaration that actually exports it.
 pub(super) fn validate_nested_identity_graph_backing(
     raw: &RawLibraryManifest,
+    api: Option<&ApiIdentityIndex<'_>>,
     entry: &super::ExportIdentity,
     identity: &CanonicalIdentityExport,
 ) -> Result<(), LibraryManifestError> {
     if entry.public_path.len() == 2 {
         return Ok(());
     }
-    let Some(api) = raw.contract_metadata.api.as_ref() else {
+    let Some(api) = api else {
         return Err(LibraryManifestError::Invalid(format!(
             "identity graph entry `{}` has no checked API namespace backing",
             entry.public_name
         )));
     };
     let namespace_path = &entry.public_path[1..entry.public_path.len() - 1];
-    let Some(namespace) = api
-        .public_namespaces
-        .iter()
-        .find(|namespace| namespace.path == namespace_path)
-    else {
+    let Some(members) = api.namespace_members(namespace_path, &entry.public_name) else {
         return Err(LibraryManifestError::Invalid(format!(
             "identity graph entry `{}` has no checked API namespace backing",
             entry.public_name
         )));
     };
-    let backed = namespace
-        .members
-        .iter()
-        .filter(|member| member.name == entry.public_name)
-        .any(|member| {
-            let Some((declaration_name, module_path)) = member.source_path.split_last() else {
-                return false;
-            };
-            api.modules
-                .iter()
-                .find(|module| module.module_path == module_path)
-                .is_some_and(|module| {
-                    module.declarations.iter().any(|declaration| {
-                        api_declaration_backs_identity_entry(
-                            raw,
-                            api,
-                            &module.module_path,
-                            declaration,
-                            declaration_name,
-                            entry,
-                            identity,
-                        )
-                    })
-                })
-        });
+    let backed = members.iter().any(|member| {
+        let Some((declaration_name, module_path)) = member.source_path.split_last() else {
+            return false;
+        };
+        api.named(module_path, declaration_name).any(|declaration| {
+            api_declaration_backs_identity_entry(raw, api, module_path, declaration, declaration_name, entry, identity)
+        })
+    });
     if !backed {
         // Name what the two records disagreed on. The graph entry and the checked API each describe the same export
         // from a different side, so a bare rejection leaves no way to tell a wrong kind from a wrong projection or a
         // member whose source path points somewhere the API never declared.
-        let offered = namespace
-            .members
+        let offered = members
             .iter()
-            .filter(|member| member.name == entry.public_name)
             .map(|member| {
                 // An alias's own target is the field these two records disagree on most often, so name it here rather
                 // than leaving the reader to guess which spelling the checked API kept.
@@ -632,16 +590,12 @@ pub(super) fn validate_nested_identity_graph_backing(
                     .source_path
                     .split_last()
                     .and_then(|(declaration_name, module_path)| {
-                        api.modules
-                            .iter()
-                            .find(|module| module.module_path == module_path)
-                            .and_then(|module| {
-                                module.declarations.iter().find_map(|declaration| match declaration {
-                                    ApiDeclaration::Alias(alias) if alias.name == *declaration_name => {
-                                        Some(format!(" aliasing `{}`", alias.target_path.join(".")))
-                                    }
-                                    _ => None,
-                                })
+                        api.named(module_path, declaration_name)
+                            .find_map(|declaration| match declaration {
+                                ApiDeclaration::Alias(alias) if alias.name == *declaration_name => {
+                                    Some(format!(" aliasing `{}`", alias.target_path.join(".")))
+                                }
+                                _ => None,
                             })
                     });
                 format!("{}{}", member.source_path.join("."), target.unwrap_or_default())

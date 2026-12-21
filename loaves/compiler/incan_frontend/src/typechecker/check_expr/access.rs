@@ -63,8 +63,6 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 use quote::ToTokens;
 use syn::{GenericArgument, PathArguments, ReturnType, Type as SynType, TypeParamBound};
 
-use super::calls::PublicModuleConstructorContext;
-
 use super::{GenericPartialTarget, TypeChecker};
 
 mod builtin_helper_calls;

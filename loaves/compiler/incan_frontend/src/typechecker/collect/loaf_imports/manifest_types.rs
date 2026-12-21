@@ -24,9 +24,10 @@ impl TypeChecker {
             traits: export.traits.clone(),
             trait_adoptions: Self::trait_adoptions_from_manifest(&export.traits, &export.trait_adoptions),
             derives: export.derives.clone(),
-            // An omitted field is filled by the provider's published field-default frame, as for a class with private
-            // fields, so a default counts whether or not its value is materializable in the consumer.
-            fields: self.fields_from_manifest(&export.name, &export.fields, true),
+            stored_borrows: export.stored_borrows.clone(),
+            builtin_derives: export.builtin_derives.clone(),
+            derive_list_complete: export.derive_list_complete,
+            fields: self.fields_from_manifest(&export.name, &export.fields),
             field_order: export.fields.iter().map(|field| field.name.clone()).collect(),
             properties: self.properties_from_manifest(&export.name, &export.properties),
             method_overloads,
@@ -48,9 +49,10 @@ impl TypeChecker {
             traits: export.traits.clone(),
             trait_adoptions: Self::trait_adoptions_from_manifest(&export.traits, &export.trait_adoptions),
             derives: export.derives.clone(),
-            // An omitted field is filled by the provider's published field-default frame whatever the fields'
-            // visibility, so a default counts whether or not its value is materializable in the consumer.
-            fields: self.fields_from_manifest(&export.name, &export.fields, true),
+            stored_borrows: export.stored_borrows.clone(),
+            builtin_derives: export.builtin_derives.clone(),
+            derive_list_complete: export.derive_list_complete,
+            fields: self.fields_from_manifest(&export.name, &export.fields),
             field_defaults: Box::new(
                 export
                     .fields
@@ -434,6 +436,9 @@ impl TypeChecker {
                 .collect(),
             value_enum,
             derives: export.derives.clone(),
+            stored_borrows: export.stored_borrows.clone(),
+            builtin_derives: export.builtin_derives.clone(),
+            derive_list_complete: export.derive_list_complete,
             method_overloads: self.method_overloads_from_manifest(&export.methods, Some(&export.name)),
             methods: self.methods_from_manifest(&export.methods, Some(&export.name)),
         }
@@ -459,8 +464,10 @@ impl TypeChecker {
             traits: export.traits.clone(),
             trait_adoptions: Self::trait_adoptions_from_manifest(&export.traits, &export.trait_adoptions),
             derives: export.derives.clone(),
-            rust_builtin_derives: export.rust_builtin_derives.clone(),
+            stored_borrows: export.stored_borrows.clone(),
+            builtin_derives: export.builtin_derives.clone(),
             derive_list_complete: export.derive_list_complete,
+            automatic_derives_listed: export.automatic_derives_listed,
             method_aliases: Self::method_aliases_from_manifest(&export.methods),
             methods: self.methods_from_manifest(&export.methods, Some(&export.name)),
             method_overloads: self.method_overloads_from_manifest(&export.methods, Some(&export.name)),
@@ -517,12 +524,14 @@ impl TypeChecker {
             .collect()
     }
 
-    /// Convert exported manifest fields into semantic field metadata for imported-library typechecking.
+    /// Convert exported manifest fields into semantic field metadata for imported-library typechecking. An omitted
+    /// field takes its default as an omitted parameter does (see [`Self::params_from_manifest`]): the provider's
+    /// published default frame fills it, so the declared default counts whether or not its value is materializable
+    /// in the consumer.
     pub(in crate::typechecker::collect) fn fields_from_manifest(
         &self,
         owner: &str,
         fields: &[FieldExport],
-        uses_provider_constructor_bridge: bool,
     ) -> std::collections::HashMap<String, FieldInfo> {
         fields
             .iter()
@@ -547,14 +556,7 @@ impl TypeChecker {
                             crate::library_manifest::MemberVisibilityExport::Private
                         ),
                         owner: Some(owner.to_string()),
-                        has_default: if uses_provider_constructor_bridge {
-                            field.has_default
-                        } else {
-                            field
-                                .default
-                                .as_ref()
-                                .is_some_and(ParamDefaultExport::is_materializable)
-                        },
+                        has_default: field.has_default,
                         alias: field.alias.clone(),
                         description: field.description.clone(),
                         made_private: field.made_private.as_ref().map(Into::into),
@@ -663,7 +665,8 @@ impl TypeChecker {
         }
     }
 
-    /// Convert manifest parameters into checked callable parameters.
+    /// Preserve authored omission flags when importing callable parameters. The provider's executable default frame,
+    /// rather than the metadata expression subset, supplies an omitted value.
     pub(in crate::typechecker::collect) fn params_from_manifest(&self, params: &[ParamExport]) -> Vec<CallableParam> {
         params
             .iter()
@@ -672,10 +675,7 @@ impl TypeChecker {
                     param.name.clone(),
                     resolved_type_from_manifest_type_ref(&param.ty),
                     param_kind_from_manifest(param.kind),
-                    param
-                        .default
-                        .as_ref()
-                        .map_or(param.has_default, ParamDefaultExport::is_materializable),
+                    param.has_default,
                 )
                 .with_mut(param.is_mut)
                 .with_surface_type_name(param.surface_type_name.clone())

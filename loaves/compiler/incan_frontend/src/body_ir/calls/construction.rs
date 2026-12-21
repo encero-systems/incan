@@ -381,6 +381,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 );
             }
         };
+        // A rusttype adds no wrapper layout or constructor: Body IR spells it as its native owner (see
+        // `parameter_types::expand_rusttype_aliases`), so building one from its backing value is that value.
+        if self.type_info.rust.type_aliases.contains_key(name)
+            && let [value] = operands.as_slice()
+        {
+            return value.clone();
+        }
         let ty = self.resolve_constructor_ty(span);
         // A constructor field binding proves argument slots, but not that this constructor names one of the plain
         // models admitted to this lowering context. Preserve the selected declaration's identity and layout together;
@@ -428,9 +435,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         canonical: Option<&CanonicalSymbolId>,
         field_count: usize,
     ) -> (Option<CompilerNodeId>, Option<Vec<String>>) {
-        self.local_nominal_declarations
-            .values()
-            .find(|declaration| declaration.fields.len() == field_count && canonical == Some(&declaration.canonical))
+        canonical
+            .and_then(|identity| self.declarations.nominal(identity))
+            .filter(|declaration| declaration.fields.len() == field_count)
             .map(|declaration| {
                 (
                     Some(declaration.direct_declaration_id.clone()),
@@ -449,10 +456,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         canonical: &CanonicalSymbolId,
         args: &[ast::CallArg],
     ) -> Option<Vec<usize>> {
-        let declaration = self
-            .local_nominal_declarations
-            .values()
-            .find(|declaration| &declaration.canonical == canonical)?;
+        let declaration = self.declarations.nominal(canonical)?;
         if args.is_empty()
             || args.len() != declaration.fields.len()
             || declaration.field_identities.len() != declaration.fields.len()

@@ -1,9 +1,9 @@
 //! Attach the completed Body IR result to the graph output's checker owners and module namespaces.
 
 use super::{
-    BTreeMap, BodyIrModule, CompilerNodeId, ExecutableOwnerInputs, ExecutableScopeRecords, ExecutableScopeWitness,
-    GraphBodyOutput, ParsedModule, PendingBodyValue, PendingNamespaceValue, TypeChecker, canonical_lowering_inputs,
-    encode_graph_executable_namespace, prepare_graph_executable_owner,
+    Arc, BTreeMap, BodyIrModule, CompilerNodeId, EncodedIdentityScope, ExecutableOwnerInputs, ExecutableScopeRecords,
+    ExecutableScopeWitness, GraphBodyOutput, ParsedModule, PendingBodyValue, PendingNamespaceValue, TypeChecker,
+    canonical_lowering_inputs, encode_graph_executable_namespace, prepare_graph_executable_owner,
 };
 
 /// The settled lowering witness of each body, by its direct call identity.
@@ -403,7 +403,7 @@ fn attach_owner_rows(
 /// Give a namespace its packed scopes' witnesses, or keep only the scopes the owner rows reference, then merge the
 /// scope values into the output.
 fn place_scopes(
-    scope_values: &mut BTreeMap<String, Vec<u8>>,
+    scope_values: &mut BTreeMap<String, Arc<EncodedIdentityScope>>,
     mut scopes: ExecutableScopeRecords,
     namespace: Option<&mut PendingNamespaceValue>,
     referenced_scopes: &std::collections::BTreeSet<String>,

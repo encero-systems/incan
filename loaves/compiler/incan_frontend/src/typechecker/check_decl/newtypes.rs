@@ -1,15 +1,17 @@
 //! Newtype declaration checking.
 
+use crate::typechecker::diagnostic_values::DiagnosticPositions;
+
 use super::{
     CallableMarkerOwner, DerivedKind, DerivedMember, Expr, HashMap, InteropAdapterKind, InteropDirection, NewtypeDecl,
-    ParamKind, Program, ResolvedTraitAdoption, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span,
-    StoredTypeParamOwner, Symbol, SymbolKind, TraitInfo, TypeChecker, TypeInfo, errors,
+    ParamKind, ResolvedTraitAdoption, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span, StoredTypeParamOwner,
+    Symbol, SymbolKind, TraitInfo, TypeChecker, TypeInfo, errors,
 };
 
 impl TypeChecker {
     /// Validate a `newtype` or `rusttype` declaration: its parameters, derives, underlying type, adopted traits,
     /// checked construction hooks, and member bodies.
-    pub(super) fn check_newtype(&mut self, nt: &NewtypeDecl, program: Option<&Program>) {
+    pub(super) fn check_newtype(&mut self, nt: &NewtypeDecl, mut positions: Option<&mut DiagnosticPositions<'_>>) {
         self.symbols.enter_scope(ScopeKind::Block);
 
         for param in &nt.type_params {
@@ -97,7 +99,13 @@ impl TypeChecker {
             .collect::<Vec<_>>();
         for method in active_newtype_methods {
             if method.node.body.is_some() {
-                self.check_method_with_owner_type_params(&method.node, method.span, &nt.name, &nt.type_params, program);
+                self.check_method_with_owner_type_params(
+                    &method.node,
+                    method.span,
+                    &nt.name,
+                    &nt.type_params,
+                    positions.as_deref_mut(),
+                );
             }
         }
         self.check_method_partials(&nt.name, &nt.method_partials);

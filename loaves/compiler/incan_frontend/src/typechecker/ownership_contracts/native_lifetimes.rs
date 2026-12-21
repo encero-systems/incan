@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use incan_lang::interop::RustItemKind;
 
 use super::TypeChecker;
+use super::type_answers::TypeQuestion;
 use crate::ast::Span;
 use crate::diagnostics::errors;
 use crate::resolved_type_subst::map_resolved_type_leaves;
@@ -43,6 +44,11 @@ impl TypeChecker {
     /// Whether a checked value can retain a native loan through an explicit reference, an open type or a native
     /// owner whose declaration has lifetime parameters. Structural carrier arguments are visited recursively.
     pub(in crate::typechecker) fn type_holds_native_loan(&self, ty: &ResolvedType) -> bool {
+        self.answer_type(TypeQuestion::HoldsNativeLoan, ty, || self.holds_open_or_native_loan(ty))
+    }
+
+    /// Visit the type's leaves for a reference, an open type or a native owner with lifetime parameters.
+    fn holds_open_or_native_loan(&self, ty: &ResolvedType) -> bool {
         let holds_loan = RefCell::new(false);
         map_resolved_type_leaves(ty, &|node| {
             let open_or_borrowed = matches!(
@@ -67,6 +73,12 @@ impl TypeChecker {
     /// return type describe invocations, while the stored value's loans are its checked captures. An authored type
     /// parameter receives dependencies through checked substitutions, not from its placeholder alone.
     pub(super) fn type_holds_source_storage_loan(&self, ty: &ResolvedType) -> bool {
+        self.answer_type(TypeQuestion::HoldsStorageLoan, ty, || self.stores_native_loan(ty))
+    }
+
+    /// Visit the storage a source value owns for a reference, an unresolved type or a native owner with lifetime
+    /// parameters.
+    fn stores_native_loan(&self, ty: &ResolvedType) -> bool {
         match ty {
             ResolvedType::Ref(_)
             | ResolvedType::RefMut(_)
@@ -75,14 +87,12 @@ impl TypeChecker {
             | ResolvedType::Unknown => true,
             ResolvedType::Generic(_, members) | ResolvedType::Tuple(members) => {
                 self.rust_type_path_with_lifetimes(ty).is_some()
-                    || members.iter().any(|member| self.type_holds_source_storage_loan(member))
+                    || members.iter().any(|member| self.stores_native_loan(member))
             }
             ResolvedType::FrozenList(value) | ResolvedType::FrozenSet(value) | ResolvedType::TypeToken(value) => {
-                self.type_holds_source_storage_loan(value)
+                self.stores_native_loan(value)
             }
-            ResolvedType::FrozenDict(key, value) => {
-                self.type_holds_source_storage_loan(key) || self.type_holds_source_storage_loan(value)
-            }
+            ResolvedType::FrozenDict(key, value) => self.stores_native_loan(key) || self.stores_native_loan(value),
             _ => self.rust_type_path_with_lifetimes(ty).is_some(),
         }
     }
@@ -90,6 +100,11 @@ impl TypeChecker {
     /// Whether a native result structurally retains a Rust loan. Unlike the conservative scrutinee check, open source
     /// types are not loans by themselves: only references and native owners with lifetime parameters establish one.
     pub(in crate::typechecker) fn type_holds_native_signature_loan(&self, ty: &ResolvedType) -> bool {
+        self.answer_type(TypeQuestion::HoldsSignatureLoan, ty, || self.holds_native_loan(ty))
+    }
+
+    /// Visit the type's leaves for a reference or a native owner with lifetime parameters.
+    fn holds_native_loan(&self, ty: &ResolvedType) -> bool {
         let holds_loan = RefCell::new(false);
         map_resolved_type_leaves(ty, &|node| {
             let borrowed = matches!(node, ResolvedType::Ref(_) | ResolvedType::RefMut(_));

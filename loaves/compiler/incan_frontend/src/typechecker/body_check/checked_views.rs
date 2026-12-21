@@ -2,8 +2,8 @@
 
 use super::{
     BodyIrBaselineInputs, CAbiInteropArtifacts, CallArtifacts, CheckedBodyInputError, CheckedBodyView, ErrorKind,
-    ExpressionArtifacts, LocalOwnerKind, ProtocolArtifacts, ReferenceArtifacts, ResolvedType, RustInteropArtifacts,
-    Span, TraitArtifacts, TypeCheckInfo, append_c_abi, append_calls, append_local_expressions, append_protocols,
+    ExpressionArtifacts, LocalOwnerKind, ProtocolArtifacts, ReferenceArtifacts, RustInteropArtifacts, Span,
+    TraitArtifacts, TypeCheckInfo, append_c_abi, append_calls, append_local_expressions, append_protocols,
     append_references, append_rust, append_traits,
 };
 
@@ -47,19 +47,6 @@ impl CheckedBodyView {
     /// Local verified C-boundary uses; declared native binding facts remain separate inputs.
     pub(crate) fn c_abi(&self) -> &CAbiInteropArtifacts {
         &self.local.c_abi
-    }
-
-    /// Read a checked sum-iterator item carrier owned by this body, without consulting another body or a module map.
-    pub(crate) fn iterator_sum_item(&self, expression: Span) -> Option<&ResolvedType> {
-        self.local.iterator_sum_items.get(&expression)
-    }
-
-    /// Read a nested declaration's canonical identity from this owner's checked lexical facts.
-    pub(crate) fn nested_declaration_identity(
-        &self,
-        declaration: Span,
-    ) -> Option<&incan_semantics_core::CanonicalSymbolId> {
-        self.local.nested.get(&declaration)
     }
 
     /// Whether local checking or deferred settlement refused this owner. Successful checking of another owner does

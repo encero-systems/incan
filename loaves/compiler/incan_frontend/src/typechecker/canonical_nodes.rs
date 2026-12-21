@@ -3,14 +3,17 @@
 //! Checked source signatures own declaration identity. The existing syntax inventory owns normalized roots and
 //! structural paths; this adapter only binds those paths to the current revision. It never checks a body.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
+use incan_lang::lang::types::ownership::{OWNERSHIP_MODES, OwnershipMode};
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId};
 
 use super::TypeChecker;
 use super::diagnostic_values::{DiagnosticValueFault, OwnerSyntax};
-use crate::ast::{Declaration, Program, Span};
+use crate::ast::{Declaration, MethodDecl, Param, Program, Span, Spanned, Statement};
 
 /// The typed declaration owns these method nodes and their lexical relation to a nominal source owner.
 pub(crate) fn nominal_methods(declaration: &Declaration) -> &[crate::ast::Spanned<crate::ast::MethodDecl>] {
@@ -24,34 +27,172 @@ pub(crate) fn nominal_methods(declaration: &Declaration) -> &[crate::ast::Spanne
     }
 }
 
-/// Borrow the authored parameters of the exact callable supplying a checked record.
-pub(super) fn callable_params(
-    program: &Program,
-    owner: Span,
-) -> Result<&[crate::ast::Spanned<crate::ast::Param>], NodeBindingError> {
-    for declaration in &program.declarations {
-        if declaration.span == owner
-            && let Declaration::Function(function) = &declaration.node
-        {
-            return Ok(&function.params);
+/// Revision-local slot for one authored method and its source-name multiplicity in its declaring nominal.
+struct MethodSourceSlot {
+    parent: usize,
+    index: usize,
+    same_name: usize,
+}
+
+/// Exact source header positions for an activation's callable products. The parsed program keeps the declarations
+/// and parameters; the index holds only slots and never outlives the checked revision.
+pub(super) struct CallableOwnerDirectory {
+    declarations: HashMap<Span, usize>,
+    methods: HashMap<Span, MethodSourceSlot>,
+    /// Each owner's inventoried syntax, by whether it covers the header alone. All records of an owner share it.
+    syntax: RefCell<HashMap<(Span, bool), Arc<OwnerSyntax>>>,
+}
+
+impl CallableOwnerDirectory {
+    /// Index the first authored declaration and method at each span. Count method names within their owner so an
+    /// individual record lookup does not scan its siblings to prove that it is unambiguous.
+    fn new(program: &Program) -> Self {
+        let mut declarations = HashMap::with_capacity(program.declarations.len());
+        let mut methods = HashMap::new();
+        for (parent, declaration) in program.declarations.iter().enumerate() {
+            declarations.entry(declaration.span).or_insert(parent);
+            let authored = nominal_methods(&declaration.node);
+            if authored.is_empty() {
+                continue;
+            }
+            let mut multiplicity = HashMap::new();
+            for method in authored {
+                *multiplicity.entry(method.node.name.as_str()).or_insert(0) += 1;
+            }
+            for (index, method) in authored.iter().enumerate() {
+                methods.entry(method.span).or_insert(MethodSourceSlot {
+                    parent,
+                    index,
+                    same_name: multiplicity[method.node.name.as_str()],
+                });
+            }
         }
-        if let Some(method) = nominal_methods(&declaration.node)
-            .iter()
-            .find(|method| method.span == owner)
-        {
-            return Ok(&method.node.params);
+        Self {
+            declarations,
+            methods,
+            syntax: RefCell::default(),
         }
     }
-    Err(NodeBindingError::MissingOwner)
+
+    /// Inventory one owner's syntax for its first record and share it with the others.
+    fn syntax(
+        &self,
+        owner: Span,
+        source: &OwnerSource<'_>,
+        header_only: bool,
+    ) -> Result<Arc<OwnerSyntax>, NodeBindingError> {
+        if let Some(syntax) = self.syntax.borrow().get(&(owner, header_only)) {
+            return Ok(Arc::clone(syntax));
+        }
+        let syntax = match source {
+            OwnerSource::Method(method) => OwnerSyntax::method(method, header_only)
+                .map_err(|_| NodeBindingError::Unsupported("method syntax inventory"))?,
+            OwnerSource::Function(declaration) => OwnerSyntax::function(declaration, header_only)
+                .map_err(|_| NodeBindingError::Unsupported("syntax inventory"))?,
+        };
+        let syntax = Arc::new(syntax);
+        self.syntax
+            .borrow_mut()
+            .insert((owner, header_only), Arc::clone(&syntax));
+        Ok(syntax)
+    }
+
+    /// Borrow the declaration at this revision's indexed slot after verifying its span.
+    fn declaration<'program>(&self, program: &'program Program, span: Span) -> Option<&'program Spanned<Declaration>> {
+        let declaration = program.declarations.get(*self.declarations.get(&span)?)?;
+        (declaration.span == span).then_some(declaration)
+    }
+
+    /// Borrow the method and its declaring nominal using the selected source slot.
+    fn method<'program>(
+        &self,
+        program: &'program Program,
+        span: Span,
+    ) -> Option<(
+        &'program Spanned<Declaration>,
+        &'program Spanned<MethodDecl>,
+        &MethodSourceSlot,
+    )> {
+        let slot = self.methods.get(&span)?;
+        let parent = program.declarations.get(slot.parent)?;
+        let method = nominal_methods(&parent.node).get(slot.index)?;
+        (method.span == span).then_some((parent, method, slot))
+    }
+}
+
+impl TypeChecker {
+    /// Build source positions only when the current checker first selects an owner product.
+    fn callable_owner_directory(&self, program: &Program) -> &CallableOwnerDirectory {
+        self.callable_source_positions
+            .get_or_init(|| CallableOwnerDirectory::new(program))
+    }
+
+    /// Borrow the authored free function supplying a local call owner's source name and visibility.
+    pub(super) fn callable_source_function<'program>(
+        &self,
+        program: &'program Program,
+        span: Span,
+    ) -> Option<&'program crate::ast::FunctionDecl> {
+        let declaration = self.callable_owner_directory(program).declaration(program, span)?;
+        match &declaration.node {
+            Declaration::Function(function) => Some(function),
+            _ => None,
+        }
+    }
+
+    /// Borrow the body of an exact local function or nominal method selected by a checked call.
+    pub(super) fn callable_source_body<'program>(
+        &self,
+        program: &'program Program,
+        span: Span,
+    ) -> Option<&'program [Spanned<Statement>]> {
+        self.callable_source_function(program, span)
+            .map(|function| function.body.as_slice())
+            .or_else(|| {
+                self.callable_owner_directory(program)
+                    .method(program, span)?
+                    .1
+                    .node
+                    .body
+                    .as_deref()
+            })
+    }
+}
+
+/// Borrow the authored parameters of the exact callable supplying a checked record.
+pub(super) fn callable_params<'program>(
+    checker: &TypeChecker,
+    program: &'program Program,
+    owner: Span,
+) -> Result<&'program [Spanned<Param>], NodeBindingError> {
+    let directory = checker.callable_owner_directory(program);
+    let method = directory.method(program, owner);
+    if let Some(declaration) = directory.declaration(program, owner)
+        && let Declaration::Function(function) = &declaration.node
+        && method
+            .as_ref()
+            .is_none_or(|(_, _, method)| directory.declarations[&owner] <= method.parent)
+    {
+        return Ok(&function.params);
+    }
+    method
+        .map(|(_, method, _)| method.node.params.as_slice())
+        .ok_or(NodeBindingError::MissingOwner)
+}
+
+/// The authored declaration whose syntax the records of one callable refer to.
+enum OwnerSource<'program> {
+    Method(&'program Spanned<MethodDecl>),
+    Function(&'program Spanned<Declaration>),
 }
 
 /// A compiler-owned node identity, with no revision-local offsets or symbol-table indices.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct SemanticNodeAnchor {
+pub(crate) struct SemanticNodeAnchor<'owner> {
     /// The early checked source signature, including the enclosing declaration context when required.
-    pub(crate) owner: StableDeclarationId,
+    pub(crate) owner: &'owner StableDeclarationId,
     /// Normalized executable owner's syntax, retaining semantic ordering and expansion identity.
-    pub(crate) root: String,
+    pub(crate) root: &'owner str,
     /// Field, variant and element roles in the compiler's syntax inventory.
     pub(crate) path: String,
 }
@@ -89,7 +230,9 @@ pub enum NodeBindingError {
 /// Activation-owned positions for exactly one source callable; dropping this value releases every native coordinate.
 pub(crate) struct SemanticNodeBindings {
     owner: StableDeclarationId,
-    syntax: OwnerSyntax,
+    syntax: Arc<OwnerSyntax>,
+    /// Ownership mode names that a declaration of the owner's module takes, in vocabulary order.
+    shadowed_modes: Vec<OwnershipMode>,
 }
 
 impl SemanticNodeBindings {
@@ -103,69 +246,78 @@ impl SemanticNodeBindings {
         Self::with_profile(checker, program, owner, true)
     }
 
-    /// Bind the selected profile through the same early checked signature and structural inventory authority.
+    /// Read the checked source identity of an owner that records can represent, without inventorying its syntax.
+    pub(crate) fn identity(
+        checker: &TypeChecker,
+        program: &Program,
+        owner: Span,
+    ) -> Result<StableDeclarationId, NodeBindingError> {
+        Self::source(checker, program, owner).map(|(identity, _)| identity)
+    }
+
+    /// Bind the selected profile to the owner's early checked signature and its inventoried syntax.
     fn with_profile(
         checker: &TypeChecker,
         program: &Program,
         owner: Span,
         header_only: bool,
     ) -> Result<Self, NodeBindingError> {
-        // The type grammar uses canonical prelude mode tags. Shadowed spellings require a nominal-type profile.
-        for name in ["Borrowed", "BorrowedMut", "Owned", "Reference"] {
-            if checker.explicit_ownership_mode(name).is_none() {
-                return Err(NodeBindingError::Unsupported(
-                    "shadowed ownership type in record profile",
-                ));
-            }
-        }
+        let (identity, source) = Self::source(checker, program, owner)?;
+        let syntax = checker
+            .callable_owner_directory(program)
+            .syntax(owner, &source, header_only)?;
+        Ok(Self {
+            owner: identity,
+            syntax,
+            shadowed_modes: OWNERSHIP_MODES
+                .iter()
+                .copied()
+                .filter(|mode| checker.explicit_ownership_mode(mode.as_str()).is_none())
+                .collect(),
+        })
+    }
+
+    /// Select the authored declaration and the checked identity of one owner, refusing a generated or ambiguous one.
+    fn source<'program>(
+        checker: &TypeChecker,
+        program: &'program Program,
+        owner: Span,
+    ) -> Result<(StableDeclarationId, OwnerSource<'program>), NodeBindingError> {
+        let directory = checker.callable_owner_directory(program);
         if let Some(binding) = checker.declaration_view().method(owner) {
             let member = binding.identity.as_ref().ok_or(NodeBindingError::MissingOwner)?;
-            for declaration in &program.declarations {
-                let methods = nominal_methods(&declaration.node);
-                let Some(method) = methods.iter().find(|method| method.span == owner) else {
-                    continue;
-                };
-                if method.node.body.is_none()
-                    || method.span.expansion.is_some()
-                    || !method.required_features.is_empty()
-                    || declaration.span.expansion.is_some()
-                    || !declaration.required_features.is_empty()
-                    || member.declaration_span != owner
-                    || member.declaration_name != method.node.name
-                    || methods
-                        .iter()
-                        .filter(|other| other.node.name == method.node.name)
-                        .count()
-                        != 1
-                {
-                    return Err(NodeBindingError::Unsupported("ambiguous or generated method owner"));
-                }
-                let nominal = checker
-                    .type_info()
-                    .declarations
-                    .declaration_identities
-                    .get(&declaration.span)
-                    .and_then(|id| StableDeclarationId::from_canonical(id, None, None))
-                    .ok_or(NodeBindingError::MissingOwner)?;
-                let stable = StableDeclarationId::from_canonical(
-                    member,
-                    None,
-                    Some(StableDeclarationContext {
-                        owner: nominal,
-                        binding_ordinal: 0,
-                    }),
-                )
-                .ok_or(NodeBindingError::MissingOwner)?;
-                let syntax = OwnerSyntax::method(method, header_only)
-                    .map_err(|_| NodeBindingError::Unsupported("method syntax inventory"))?;
-                return Ok(Self { owner: stable, syntax });
+            let (declaration, method, slot) = directory.method(program, owner).ok_or(NodeBindingError::MissingOwner)?;
+            if method.node.body.is_none()
+                || method.span.expansion.is_some()
+                || !method.required_features.is_empty()
+                || declaration.span.expansion.is_some()
+                || !declaration.required_features.is_empty()
+                || member.declaration_span != owner
+                || member.declaration_name != method.node.name
+                || slot.same_name != 1
+            {
+                return Err(NodeBindingError::Unsupported("ambiguous or generated method owner"));
             }
-            return Err(NodeBindingError::MissingOwner);
+            let nominal = checker
+                .type_info()
+                .declarations
+                .declaration_identities
+                .get(&declaration.span)
+                .and_then(|id| StableDeclarationId::from_canonical(id, None, None))
+                .ok_or(NodeBindingError::MissingOwner)?;
+            let stable = StableDeclarationId::from_canonical(
+                member,
+                None,
+                Some(StableDeclarationContext {
+                    owner: nominal,
+                    binding_ordinal: 0,
+                }),
+            )
+            .ok_or(NodeBindingError::MissingOwner)?;
+            return Ok((stable, OwnerSource::Method(method)));
         }
-        let declaration = program
-            .declarations
-            .iter()
-            .find(|declaration| declaration.span == owner)
+        let declaration = directory
+            .declaration(program, owner)
             .ok_or(NodeBindingError::MissingOwner)?;
         let Declaration::Function(function) = &declaration.node else {
             return Err(NodeBindingError::Unsupported("free-function owner"));
@@ -189,18 +341,18 @@ impl SemanticNodeBindings {
             .source_identity(canonical)
             .cloned()
             .ok_or(NodeBindingError::MissingOwner)?;
-        let syntax = if header_only {
-            OwnerSyntax::of_header(declaration)
-        } else {
-            OwnerSyntax::of(declaration)
-        }
-        .map_err(|_| NodeBindingError::Unsupported("syntax inventory"))?;
-        Ok(Self { owner, syntax })
+        Ok((owner, OwnerSource::Function(declaration)))
     }
 
     /// The checked source identity is available before local checking and is independent of body coordinates.
     pub(crate) fn owner(&self) -> &StableDeclarationId {
         &self.owner
+    }
+
+    /// The ownership modes whose names mean something else here. A record's type rows keep the spelling alone, so a
+    /// record holds only while the same modes are shadowed.
+    pub(super) fn shadowed_modes(&self) -> &[OwnershipMode] {
+        &self.shadowed_modes
     }
 
     /// Pair a direct call's complete expression range with its callee from the checked syntax inventory.
@@ -210,7 +362,7 @@ impl SemanticNodeBindings {
             let parent = path.strip_suffix("/node/Call/0/span")?;
             self.syntax
                 .by_path
-                .get(&format!("{parent}/span"))
+                .get(format!("{parent}/span").as_str())
                 .map(|call| (*call, *callee))
         })
     }
@@ -221,36 +373,43 @@ impl SemanticNodeBindings {
     }
 
     /// Project an exact syntax range. Unverifiable relative offsets and detached/foreign ranges are unsupported.
-    pub(crate) fn anchor(&self, span: Span) -> Result<SemanticNodeAnchor, NodeBindingError> {
+    pub(crate) fn anchor(&self, span: Span) -> Result<SemanticNodeAnchor<'_>, NodeBindingError> {
         let path = self
             .syntax
             .by_span
             .get(&span)
             .ok_or(NodeBindingError::Unsupported("non-node source range"))?;
         Ok(SemanticNodeAnchor {
-            owner: self.owner.clone(),
-            root: self.syntax.root.clone(),
-            path: path.clone(),
+            owner: &self.owner,
+            root: &self.syntax.root,
+            path: path.to_string(),
         })
     }
 
     /// Rebind only after both the checked owner and normalized body match; never use persisted source coordinates.
-    pub(crate) fn resolve(&self, anchor: &SemanticNodeAnchor) -> Result<Span, NodeBindingError> {
-        if anchor.owner != self.owner {
+    #[cfg(test)]
+    pub(crate) fn resolve(&self, anchor: &SemanticNodeAnchor<'_>) -> Result<Span, NodeBindingError> {
+        if *anchor.owner != self.owner {
             return Err(NodeBindingError::WrongOwner);
         }
         if anchor.root != self.syntax.root {
             return Err(NodeBindingError::ChangedBody);
         }
+        self.span(&anchor.path)
+    }
+
+    /// Find the current range of a path of this owner. A record names its owner and root once, in its header, and is
+    /// refused there when either changed.
+    pub(crate) fn span(&self, path: &str) -> Result<Span, NodeBindingError> {
         self.syntax
             .by_path
-            .get(&anchor.path)
+            .get(path)
             .copied()
             .ok_or(NodeBindingError::MissingNode)
     }
 
     /// All positioned nodes used by this exact owner's current syntax; only physical replay consumes this map.
-    pub(super) fn physical_nodes(&self) -> &BTreeMap<String, Span> {
+    pub(super) fn physical_nodes(&self) -> &BTreeMap<Arc<str>, Span> {
         &self.syntax.by_path
     }
 

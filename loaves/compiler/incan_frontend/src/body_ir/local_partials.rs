@@ -412,6 +412,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     .map_or(incan_semantics_core::IncanInputAccess::Inferred, |parameter| {
                         parameter.input_access
                     }),
+                native_vector: false,
                 native_owned: parameter_types::native_collection_parameter(&param.ty, self.type_info),
             };
             super::input_access::apply(&mut projected, self.type_info, owner, index);

@@ -157,6 +157,8 @@ fn rust_function_call_binds_keyword_args_by_inspected_param_name() -> Result<(),
 /// which callbacks satisfy a borrowed `FnMut` bound.
 #[test]
 fn arity_and_callbacks_fresh_checker_cases() {
+    let storage = callback_storage_follows_its_native_binder();
+    assert!(storage.is_ok(), "{storage:?}");
     run_mut_rows(ARITY_AND_CALLBACKS_FRESH_CHECKER_CASES, TypeChecker::new);
 }
 
@@ -406,3 +408,124 @@ const ARITY_AND_CALLBACKS_FRESH_CHECKER_CASES: &[MutRow<TypeChecker, String>] = 
         },
     },
 ];
+
+/// A native return that stores its callback retains the environment at F, independently of its call signature.
+fn callback_storage_follows_its_native_binder() -> Result<(), Box<dyn std::error::Error>> {
+    completed_native_owners_keep_their_defaults();
+    let source = "def read(value: int) -> int:\n    plain = () => 11\n    captured = () => value\n    return plain() + captured()\n";
+    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut checker = TypeChecker::new();
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let crate::ast::Declaration::Function(function) = &program.declarations[0].node else {
+        return Err("missing function".into());
+    };
+    let signature = RustFunctionSig {
+        receiver_contract: None,
+        type_params: vec!["F".into()],
+        bounds: vec![RustTraitBound {
+            self_type: "F".into(),
+            path: "core::ops::FnMut".into(),
+            type_arguments: vec!["()".into()],
+            associated_type_bindings: vec![RustAssociatedTypeBinding {
+                name: "Output".into(),
+                value_path: "i64".into(),
+            }],
+        }],
+        params: vec![RustParam {
+            name: Some("make".into()),
+            type_display: "F".into(),
+        }],
+        return_type: "demo::Kept<F>".into(),
+        is_async: false,
+        is_unsafe: false,
+    };
+    for (send, sync) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut signature = signature.clone();
+        for (required, path) in [(send, "core::marker::Send"), (sync, "core::marker::Sync")] {
+            if required {
+                signature.bounds.push(RustTraitBound {
+                    self_type: "F".into(),
+                    path: path.into(),
+                    type_arguments: Vec::new(),
+                    associated_type_bindings: Vec::new(),
+                });
+            }
+        }
+        for (index, statement) in function.body[..2].iter().enumerate() {
+            let crate::ast::Statement::Assignment(assignment) = &statement.node else {
+                return Err("missing closure".into());
+            };
+            let expression = &assignment.value;
+            let checked = checker
+                .type_info
+                .expr_type(expression.span)
+                .cloned()
+                .ok_or("missing type")?;
+            let expected = if index == 0 {
+                checked.clone()
+            } else {
+                ResolvedType::Generic(
+                    incan_semantics_core::native_callable_storage(send, sync).into(),
+                    vec![checked.clone()],
+                )
+            };
+            let bindings = checker.infer_rust_signature_bindings(
+                &signature,
+                "demo::keep",
+                &signature.type_params,
+                &[CallArg::Positional(expression.clone())],
+                &[checked],
+                None,
+            );
+            assert_eq!(bindings.get("F"), Some(&expected));
+            let retained_span = Span::new(10_000 + index, 10_001 + index);
+            checker.retain_checked_rust_function("demo::keep", &signature, &bindings, retained_span);
+            let retained = checker
+                .type_info
+                .rust
+                .checked_calls
+                .get(&retained_span)
+                .ok_or("missing call")?;
+            assert_eq!(retained.type_arguments, [expected.clone()]);
+            assert_eq!(
+                retained.return_type,
+                ResolvedType::Generic("demo::Kept".into(), vec![expected])
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Method selection retains a completed allocator instead of projecting away the native Deref owner.
+fn completed_native_owners_keep_their_defaults() {
+    let mut checker = TypeChecker::new();
+    let byte = ResolvedType::Numeric(incan_lang::lang::types::numerics::NumericTypeId::U8);
+    let vector = ResolvedType::Generic("std::vec::Vec".into(), vec![byte.clone()]);
+    let allocator = ResolvedType::RustPath("std::alloc::Global".into());
+    let info = incan_lang::interop::RustTypeInfo {
+        type_params: vec!["T".into(), "A".into()],
+        type_param_defaults: vec![None, Some("std::alloc::Global".into())],
+        ..Default::default()
+    };
+    let mut loaves = crate::loaf_index::LoafIndex::default();
+    loaves.add_rust_facts(
+        &Default::default(),
+        std::collections::BTreeMap::from([(
+            "std::vec::Vec".into(),
+            incan_lang::interop::RustItemMetadata {
+                canonical_path: "std::vec::Vec".into(),
+                definition_path: None,
+                visibility: incan_lang::interop::RustVisibility::Public,
+                kind: incan_lang::interop::RustItemKind::Type(info.clone()),
+            },
+        )]),
+    );
+    checker.set_loaves(std::sync::Arc::new(loaves));
+    assert_eq!(
+        checker.rust_closed_owner(&vector, &info, "std::vec::Vec"),
+        ResolvedType::Generic("std::vec::Vec".into(), vec![byte, allocator])
+    );
+}

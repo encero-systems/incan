@@ -1,90 +1,39 @@
 //! Refresh edit-unstable dependency call locators in retained whole-module Body IR.
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::bir;
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::stable_identity::StableDeclarationId;
 
-type CallTargets<'a> = HashMap<&'a str, Vec<&'a CanonicalSymbolId>>;
+/// The callables that modules supply to imported calls, by declared name, each with its module's position.
+pub(super) type CallTargets<'a> = HashMap<&'a str, Vec<(usize, &'a CanonicalSymbolId)>>;
 
 /// Exact locator displacements chosen in an importing namespace's checked dependency context.
 pub type CallRebindings = BTreeMap<CanonicalSymbolId, CanonicalSymbolId>;
 
-/// The immutable Loaf portion of every authored module's call-target view, indexed at first use.
-pub struct DependencyCallTargets<'a> {
-    modules: &'a [bir::BodyIrModule],
-    callables: OnceLock<CallTargets<'a>>,
+/// Rebind retained imported calls to their current locations, which `resolve` finds.
+/// Displaced locations may change only after exact and ambiguous matches have been ruled out.
+pub(super) fn refresh_calls<'a>(
+    module: &mut bir::BodyIrModule,
+    resolve: impl Fn(&CanonicalSymbolId) -> Option<&'a CanonicalSymbolId>,
+) -> CallRebindings {
+    let mut changed = CallRebindings::new();
+    visit_dependency_targets(module, &mut |previous| {
+        if let Some(selected) = resolve(previous) {
+            let old = std::mem::replace(previous, selected.clone());
+            changed.entry(old).or_insert_with(|| selected.clone());
+        }
+    });
+    changed
 }
 
-impl<'a> DependencyCallTargets<'a> {
-    /// Borrow the fixed dependencies for one compilation and share their index among its workers.
-    pub fn new(modules: &'a [bir::BodyIrModule]) -> Self {
-        Self {
-            modules,
-            callables: OnceLock::new(),
-        }
-    }
-
-    /// The modules whose exact callable identities back the shared index.
-    pub fn modules(&self) -> &'a [bir::BodyIrModule] {
-        self.modules
-    }
-
-    /// Rebind retained imported calls to their current locations. The known Loaves have a shared index.
-    /// The authored portion is specific to a component and includes only the peers this body can see.
-    /// Displaced locations may change only after exact and ambiguous matches have been ruled out.
-    /// An authenticated input roster can establish that no imported call needs rewriting before opening any slot.
-    pub fn refresh(
-        &self,
-        module: &mut bir::BodyIrModule,
-        authored: &[&bir::BodyIrModule],
-        selected: Option<&[CanonicalSymbolId]>,
-    ) -> CallRebindings {
-        if let Some(targets) = selected {
-            let changed = self.select(authored, targets);
-            if !changed.is_empty() {
-                for (body, _) in module.executable_roles_mut() {
-                    apply_body_call_rebindings(body, &changed, true);
-                }
-            }
-            return changed;
-        }
-        let current = self.resolver(authored);
-        let mut changed = CallRebindings::new();
-        visit_dependency_targets(module, &mut |previous| {
-            if let Some(selected) = current(previous) {
-                let old = std::mem::replace(previous, selected.clone());
-                changed.entry(old).or_insert_with(|| selected.clone());
-            }
-        });
-        changed
-    }
-
-    /// Resolve the selected namespace's imported call locators from its declaration context alone.
-    pub fn select(&self, authored: &[&bir::BodyIrModule], targets: &[CanonicalSymbolId]) -> CallRebindings {
-        let current = self.resolver(authored);
-        targets
-            .iter()
-            .filter_map(|previous| Some((previous.clone(), current(previous)?.clone())))
-            .collect()
-    }
-
-    /// Share the fixed Loaf index while obtaining the authored component's declarations only when needed.
-    fn resolver<'b>(
-        &'b self,
-        authored: &'b [&'b bir::BodyIrModule],
-    ) -> impl Fn(&CanonicalSymbolId) -> Option<&'b CanonicalSymbolId> {
-        let authored_targets = OnceCell::new();
-        move |previous: &CanonicalSymbolId| {
-            let fixed = self.callables.get_or_init(|| index_call_targets(self.modules));
-            let local = authored_targets.get_or_init(|| index_call_targets(authored.iter().copied()));
-            let name = previous.declaration_name.as_str();
-            let fixed = fixed.get(name).map(Vec::as_slice).unwrap_or_default();
-            let local = local.get(name).map(Vec::as_slice).unwrap_or_default();
-            displaced_call_target(previous, fixed, local)
+/// Apply resolved locators to every executable role of a module.
+pub(super) fn apply_module_call_rebindings(module: &mut bir::BodyIrModule, changed: &CallRebindings) {
+    if !changed.is_empty() {
+        for (body, _) in module.executable_roles_mut() {
+            apply_body_call_rebindings(body, changed, true);
         }
     }
 }
@@ -146,25 +95,23 @@ fn visit_parameter_defaults(body: &mut bir::Body, visit: &mut impl FnMut(&mut Ca
 }
 
 /// Group borrowed canonical declarations by the spelling at the retained call target.
-fn index_call_targets<'a>(modules: impl IntoIterator<Item = &'a bir::BodyIrModule>) -> CallTargets<'a> {
-    let mut targets = CallTargets::new();
-    for identity in modules.into_iter().flat_map(dependency_callable_identities) {
-        targets.entry(&identity.declaration_name).or_default().push(identity);
+pub(super) fn add_call_targets<'a>(targets: &mut CallTargets<'a>, position: usize, module: &'a bir::BodyIrModule) {
+    for identity in dependency_callable_identities(module) {
+        let named = targets.entry(&identity.declaration_name).or_default();
+        named.push((position, identity));
     }
-    targets
 }
 
 /// An exact match needs no rewrite. A displaced call can move only to one distinct matching stable declaration.
-fn displaced_call_target<'a>(
+pub(super) fn displaced_call_target<'a>(
     previous: &CanonicalSymbolId,
-    fixed: &[&'a CanonicalSymbolId],
-    authored: &[&'a CanonicalSymbolId],
+    candidates: &[&'a CanonicalSymbolId],
 ) -> Option<&'a CanonicalSymbolId> {
-    if (fixed.is_empty() && authored.is_empty()) || fixed.contains(&previous) || authored.contains(&previous) {
+    if candidates.is_empty() || candidates.contains(&previous) {
         return None;
     }
     let stable = StableDeclarationId::from_canonical(previous, None, None)?;
-    let mut matching = fixed.iter().chain(authored).copied().filter(|candidate| {
+    let mut matching = candidates.iter().copied().filter(|candidate| {
         candidate.origin == previous.origin
             && StableDeclarationId::from_canonical(candidate, None, None).as_ref() == Some(&stable)
     });
@@ -235,7 +182,8 @@ fn refresh_statements(statements: &mut [bir::Statement], rebind: &mut impl FnMut
 
 #[cfg(test)]
 mod tests {
-    use super::{DependencyCallTargets, bir, displaced_call_target, retained_dependency_call_targets};
+    use super::{bir, displaced_call_target, retained_dependency_call_targets};
+    use crate::body_ir::{SourceContext, UnitDeclarations};
     use incan_semantics_core::{
         CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
     };
@@ -278,13 +226,17 @@ mod tests {
         assert_eq!(called_by, expected);
 
         let loaded = [dependency];
-        let targets = DependencyCallTargets::new(&loaded);
+        let targets = UnitDeclarations::new(&loaded);
         let selected: Vec<_> = retained_dependency_call_targets(&mut importer).into_iter().collect();
         assert_eq!(selected.len(), 1);
-        let moved = targets.refresh(&mut importer, &[], Some(&selected));
+        let moved = targets.refresh(&mut importer, SourceContext::default(), Some(&selected));
         assert_eq!(moved.get(&selected[0]), Some(&current));
         let selected: Vec<_> = retained_dependency_call_targets(&mut importer).into_iter().collect();
-        assert!(targets.refresh(&mut importer, &[], Some(&selected)).is_empty());
+        assert!(
+            targets
+                .refresh(&mut importer, SourceContext::default(), Some(&selected))
+                .is_empty()
+        );
 
         for (frame, role) in importer.executable_roles() {
             let Some(bir::StatementKind::Call {
@@ -306,10 +258,10 @@ mod tests {
         let new = identity("first", "read", 2, 11);
         let other = identity("first", "read", 3, 12);
         let foreign = identity("second", "read", 1, 10);
-        assert_eq!(displaced_call_target(&old, &[], &[&foreign]), None);
-        assert_eq!(displaced_call_target(&old, &[&new], &[&old]), None);
-        assert_eq!(displaced_call_target(&old, &[&new], &[&other]), None);
-        assert_eq!(displaced_call_target(&old, &[&foreign, &new], &[&new]), Some(&new));
+        assert_eq!(displaced_call_target(&old, &[&foreign]), None);
+        assert_eq!(displaced_call_target(&old, &[&new, &old]), None);
+        assert_eq!(displaced_call_target(&old, &[&new, &other]), None);
+        assert_eq!(displaced_call_target(&old, &[&foreign, &new, &new]), Some(&new));
     }
 
     /// Build one module-level function identity whose span can change independently of its stable identity.

@@ -286,7 +286,13 @@ mod tests {
             ListLeaf::Decimal,
             ListLeaf::FrozenStr,
             ListLeaf::FrozenBytes,
-            ListLeaf::FrozenCollection("FrozenList".into(), vec![PlanType::Int]),
+            ListLeaf::FrozenCollection(
+                incan_lang::lang::types::collections::as_str(
+                    incan_lang::lang::types::collections::CollectionTypeId::FrozenList,
+                )
+                .into(),
+                vec![PlanType::Int],
+            ),
             ListLeaf::Parameter(0, "T".into()),
             ListLeaf::Applied("crate::Entry".into(), vec![PlanType::Parameter(0, "T".into())]),
             ListLeaf::Model(1, "Row".into()),

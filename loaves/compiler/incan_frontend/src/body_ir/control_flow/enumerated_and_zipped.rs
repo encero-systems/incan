@@ -2,7 +2,7 @@
 
 use super::{
     BodyBuilder, CollectionTypeId, HirSourceSpan, IncanPrimitiveType, IncanType, RangeLoopSource, ZipLoopSource, ast,
-    bir, borrow_iterable_exclusively, index_read, tuple_element_types,
+    bir, index_read, tuple_element_types,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -173,7 +173,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.remap_enumerated_bindings(&mut stmts, pattern_local, current_index, element);
         self.retain_in_place_iteration_bindings(&mut stmts, element);
         if !native && self.body_changes_item_in_place(&stmts, element) {
-            borrow_iterable_exclusively(&mut out[initializer]);
+            self.borrow_iteration_item(element, &mut out[initializer]);
         }
         self.loop_break_targets.pop();
         self.loop_scopes.pop();
@@ -461,7 +461,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             if let ZipLoopSource::List { initializer, .. } = source
                 && self.body_changes_item_in_place(&stmts, item)
             {
-                borrow_iterable_exclusively(&mut out[initializer]);
+                self.borrow_iteration_item(item, &mut out[initializer]);
             }
         }
         if let Some(advances) = self.loop_continue_actions.last() {

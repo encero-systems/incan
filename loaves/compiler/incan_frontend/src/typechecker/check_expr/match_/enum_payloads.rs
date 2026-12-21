@@ -261,6 +261,8 @@ impl TypeChecker {
         let public_path = self.rust_public_type_path(&path);
         let (identity, _) = incan_semantics_core::body_ir::native_enum_variant(&public_path, variant)?;
         self.type_info.record_resolved_identity(span, identity);
+        self.candidate_map_write(|checker| &mut checker.type_info.rust.checked_enums, &public_path);
+        self.record_native_layout_demand(&public_path, internal_models_native::NativeLayoutKind::Enum);
         self.type_info.rust.checked_enums.insert(public_path, layout);
         Some(RustEnumPatternResolution::PayloadTypes { fields, names })
     }

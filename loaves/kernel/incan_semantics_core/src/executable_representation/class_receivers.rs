@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::body_ir::{Body, BodyIrModule, LoafCallable, LocalOrigin};
 use crate::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace};
 
-use super::{AdmittedDeclaration, ExecutableDeclaration, PublishedBodyRange, publication};
+use super::{AdmittedDeclaration, ExecutableDeclaration, PublishedBodyRange, publication, surface_build::owned_by};
 
 /// The exact checked receiver frames one public class lets a downstream class instantiate. Private helpers travel
 /// under their original identities so the inherited bodies can reach them without widening the package API.
@@ -56,7 +56,8 @@ impl ClassReceiverMembers {
 }
 
 /// Project the class's receiver members with the same checked publication audit as other caller-instantiable bodies.
-/// A compiled declaration frame does not authorize reconstruction when its original body cannot be projected.
+/// A compiled declaration frame does not authorize reconstruction when its original body cannot be projected. An
+/// ancestor of another package has its receiver members in that package's own section.
 pub(super) fn project_receivers(
     modules: &[BodyIrModule],
     library: &str,
@@ -88,7 +89,7 @@ pub(super) fn project_receivers(
     for module in modules {
         let native_callables = module.loaf_callables.iter().collect::<Vec<_>>();
         for owner in &module.nominal_declarations {
-            if !reachable.contains(&owner.canonical) {
+            if !reachable.contains(&owner.canonical) || !owned_by(&owner.canonical, library) {
                 continue;
             }
             let mut collected = ClassReceiverBodies {

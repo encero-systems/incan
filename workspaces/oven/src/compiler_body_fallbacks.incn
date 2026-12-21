@@ -2,7 +2,7 @@
 
 from pub::internal_models import CompiledBodyFallback
 from rust::incan_authority import SymbolNamespace, SymbolOrigin
-from rust::incan_semantics_core import decode_incan_symbol_identity
+from rust::incan_semantics_core import decode_checked_declaration_identity
 from cfg_predicate import identifier
 from unit import UnitDescription
 
@@ -54,7 +54,7 @@ model EventOwner:
 
 def event_owner(identity: str) -> Result[Option[EventOwner], str]:
     """Read the project module and declaration from a canonical event identity; any other origin names no owner."""
-    decoded = decode_incan_symbol_identity(identity).map_err((error) => str(error))?
+    decoded = decode_checked_declaration_identity(identity).map_err((error) => str(error))?
     selected = match decoded:
         None => return Ok(None)
         Some(value) => value
@@ -115,7 +115,7 @@ def source_module(relative: str) -> str:
 
 pub def member_event(identity: str) -> Result[bool, str]:
     """Whether a lowering event names a member body, such as a method, which the graph holds no owner record for."""
-    match decode_incan_symbol_identity(identity).map_err((error) => str(error))?:
+    match decode_checked_declaration_identity(identity).map_err((error) => str(error))?:
         None => return Ok(false)
         Some(selected) => return Ok(selected.namespace == SymbolNamespace.Member)
 

@@ -440,3 +440,58 @@ pub def record_spool_bytes(context: StoreContextRef, size: int, temporary: bool)
             spilled=current.usage.spilled,
         )
     restore_context(context, current)
+
+
+# NUL cannot be part of a path. It separates parent names and gives an inclusive range a strict successor.
+const CHILD_KEY_BOUNDARY: str = "\u{0}"
+
+
+pub class ChildNames:
+    """One host directory stream or a position in the memory placement's ordered names."""
+
+    pub disk: Option[Rc[RefCell[ReadDir]]] = None
+    pub prefix: str = ""
+    pub following: str = ""
+
+    pub def next(mut self, context: StoreContextRef) -> Result[Option[str], str]:
+        """Advance before giving the caller a name it can remove."""
+        if let Some(reader) = self.disk:
+            mut stream = reader.borrow_mut()
+            if let Some(entry) = stream.next():
+                child = entry.map_err((error) => str(error))?
+                return Ok(Some(child.path().to_string_lossy().into_owned()))
+            return Ok(None)
+        current = take_context(context.clone())
+        bounds: RangeFrom[str] = RangeFrom(start=self.following.clone())
+        mut remaining = current.child_names.range[str, RangeFrom[str]](bounds)
+        next_name = match remaining.next():
+            Some(key) => Some(str(key))
+            None => None
+        restore_context(context, current)
+        if let Some(key) = next_name:
+            if key.startswith(self.prefix):
+                self.following = key + CHILD_KEY_BOUNDARY
+                return Ok(Some(key[len(self.prefix):]))
+        return Ok(None)
+
+
+pub def open_disk_children(path: str) -> Result[ChildNames, str]:
+    """Visit direct children through the host's open directory, without retaining its past entries."""
+    reader = read_dir(RustPath.new(path)).map_err((error) => str(error))?
+    return Ok(ChildNames(disk=Some(Rc.new(RefCell.new(reader)))))
+
+
+pub def open_memory_children(context: StoreContextRef, path: str) -> Result[ChildNames, str]:
+    """Seek straight to this parent's first child in the ordered namespace."""
+    current = take_context(context.clone())
+    exists = path in current.directories
+    restore_context(context, current)
+    if not exists:
+        return Err("directory does not exist")
+    prefix = child_key(path, "")
+    return Ok(ChildNames(prefix=prefix, following=prefix))
+
+
+pub def child_key(parent: str, path: str) -> str:
+    """Group each directory's immediate names together regardless of the ordering of its descendants."""
+    return parent + CHILD_KEY_BOUNDARY + path

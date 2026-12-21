@@ -386,6 +386,7 @@ impl BodyBuilder<'_, '_> {
                 mutable: false,
                 input_access: incan_semantics_core::IncanInputAccess::Inferred,
                 native_owned: super::runtime_nominals::owned_collection_storage(ty),
+                native_vector: false,
             });
             arguments.push(bir::ArgumentElement::One(self.temp_operand(local, ty)));
         }
@@ -500,6 +501,7 @@ impl BodyBuilder<'_, '_> {
     ) -> Option<bir::Operand> {
         let canonical = bir::rust_item_identity(&call.path)?;
         let storage = call.storage.as_ref()?;
+        self.retain_vector_views(&storage.parameters, &operands, &binding);
         let type_args = storage.type_arguments.clone();
         let result = storage.return_type.clone();
         Some(self.push_call_temp(

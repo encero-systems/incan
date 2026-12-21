@@ -1,10 +1,14 @@
 //! API alias projections, public namespace materialization, and alias target resolution.
 
+use std::borrow::Cow;
+use std::collections::{VecDeque, hash_map::Entry};
+
 use super::{
     ApiAliasProjectionRequest, ApiCallableMetadata, ApiDeclaration, ApiFunction, ApiProjectedFunction,
     CheckedApiMetadata, CheckedApiMetadataPackage, CheckedApiPublicNamespace, CheckedApiPublicNamespaceError,
     CheckedApiPublicNamespaceMember, CheckedExportKind, CheckedNamedExport, HashMap, HashSet, Visibility,
 };
+use incan_lang::lang::stdlib::STDLIB_ROOT;
 
 /// Attach checked function projections to public aliases that target decorated or ordinary public functions.
 ///
@@ -20,10 +24,11 @@ pub fn materialize_api_alias_projections(modules: &mut [CheckedApiMetadata]) {
         for declaration in &module.declarations {
             match declaration {
                 ApiDeclaration::Function(function) => {
+                    let path = declaration_path(&module.module_path, &function.name);
                     projections.insert(
-                        declaration_path(&module.module_path, &function.name),
+                        path.clone(),
                         ApiProjectedFunction {
-                            source_path: declaration_path(&module.module_path, &function.name),
+                            source_path: path,
                             callable: callable_from_function(function),
                             decorators: function.decorators.clone(),
                         },
@@ -42,7 +47,7 @@ pub fn materialize_api_alias_projections(modules: &mut [CheckedApiMetadata]) {
                     if alias
                         .target_path
                         .first()
-                        .is_some_and(|root| matches!(root.as_str(), "pub" | "std"))
+                        .is_some_and(|root| root == "pub" || root == STDLIB_ROOT)
                     {
                         if let Some(function) = &alias.projected_function {
                             projections.insert(path.clone(), function.clone());
@@ -54,10 +59,8 @@ pub fn materialize_api_alias_projections(modules: &mut [CheckedApiMetadata]) {
                         }
                     }
                     aliases.push(ApiAliasProjectionRequest {
-                        path: declaration_path(&module.module_path, &alias.name),
+                        path,
                         target_path: resolve_api_alias_target(&module.module_path, &alias.target_path),
-                        name: alias.name.clone(),
-                        anchor: alias.anchor.clone(),
                     });
                 }
                 _ => {}
@@ -65,47 +68,64 @@ pub fn materialize_api_alias_projections(modules: &mut [CheckedApiMetadata]) {
         }
     }
 
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for alias in &aliases {
-            if projections.contains_key(&alias.path) && type_projections.contains_key(&alias.path) {
-                continue;
-            }
-            // An alias records its target as the source spelled it -- `pub run = alias helper` inside `provider`
-            // records `["helper"]` -- while projections are keyed by resolved declaration path, so look the target up
-            // under the path its spelling resolves to. The alias's recorded `target_path` is deliberately left alone:
-            // it is compared against the identity graph downstream, and rewriting it here would move that comparison
-            // rather than fix this one.
-            let resolved = projections.get(&alias.target_path);
-            if !projections.contains_key(&alias.path)
-                && let Some(target) = resolved
-            {
-                let projection = projected_function_for_alias(alias, target);
-                projections.insert(alias.path.clone(), projection);
-                changed = true;
-            }
-            if !type_projections.contains_key(&alias.path) {
-                let target = type_projections.get(&alias.target_path).cloned();
-                if let Some(target) = target {
-                    type_projections.insert(alias.path.clone(), target);
-                    changed = true;
-                }
-            }
-        }
+    let mut dependents = HashMap::<&[String], Vec<&[String]>>::new();
+    for alias in &aliases {
+        dependents.entry(&alias.target_path).or_default().push(&alias.path);
     }
+    let callable_sources = alias_projection_sources(&projections, &aliases, &dependents);
+    let type_sources = alias_projection_sources(&type_projections, &aliases, &dependents);
 
     for module in modules {
         for declaration in &mut module.declarations {
             if let ApiDeclaration::Alias(alias) = declaration {
                 let alias_path = declaration_path(&module.module_path, &alias.name);
-                alias.projected_function = projections.get(&alias_path).cloned();
-                if let Some(ty) = type_projections.get(&alias_path) {
+                alias.projected_function = callable_sources
+                    .get(alias_path.as_slice())
+                    .and_then(|source| projections.get(*source))
+                    .cloned()
+                    .map(|mut projection| {
+                        if !projections.contains_key(&alias_path) {
+                            projection.callable.name.clone_from(&alias.name);
+                            projection.callable.anchor.clone_from(&alias.anchor);
+                        }
+                        projection
+                    });
+                if let Some(ty) = type_sources
+                    .get(alias_path.as_slice())
+                    .and_then(|source| type_projections.get(*source))
+                {
                     alias.projected_type = Some(ty.clone());
                 }
             }
         }
     }
+}
+
+/// Follow each reachable alias edge once, carrying the original projection's path without copying its payload.
+fn alias_projection_sources<'a, T>(
+    seeds: &'a HashMap<Vec<String>, T>,
+    aliases: &'a [ApiAliasProjectionRequest],
+    dependents: &HashMap<&[String], Vec<&'a [String]>>,
+) -> HashMap<&'a [String], &'a [String]> {
+    let mut sources = HashMap::new();
+    let mut pending = VecDeque::new();
+    for alias in aliases {
+        if seeds.contains_key(&alias.path) {
+            sources.insert(alias.path.as_slice(), alias.path.as_slice());
+        }
+        if seeds.contains_key(&alias.target_path) {
+            pending.push_back((alias.path.as_slice(), alias.target_path.as_slice()));
+        }
+    }
+    while let Some((path, source)) = pending.pop_front() {
+        if let Entry::Vacant(slot) = sources.entry(path) {
+            slot.insert(source);
+            if let Some(next) = dependents.get(path) {
+                pending.extend(next.iter().map(|&alias| (alias, source)));
+            }
+        }
+    }
+    sources
 }
 
 /// Whether a checked API module path names the package's root module, whose declarations the package publishes under
@@ -226,16 +246,18 @@ pub fn validate_checked_api_public_namespaces(
 
 /// Return every materialized public module path carried by one checked package API.
 pub fn checked_api_public_module_paths(api: &CheckedApiMetadataPackage) -> Vec<Vec<String>> {
-    if !api.public_namespaces.is_empty() {
-        return api
-            .public_namespaces
-            .iter()
-            .map(|namespace| namespace.path.clone())
-            .collect();
+    checked_api_public_namespaces(api)
+        .iter()
+        .map(|namespace| namespace.path.clone())
+        .collect()
+}
+
+/// Borrow the admitted namespace inventory, deriving it once for a reader of a predecessor that omitted it.
+pub(crate) fn checked_api_public_namespaces(api: &CheckedApiMetadataPackage) -> Cow<'_, [CheckedApiPublicNamespace]> {
+    if api.public_namespaces.is_empty() {
+        return Cow::Owned(public_namespaces_from_modules(&api.modules).unwrap_or_default());
     }
-    public_namespaces_from_modules(&api.modules)
-        .map(|namespaces| namespaces.into_iter().map(|namespace| namespace.path).collect())
-        .unwrap_or_default()
+    Cow::Borrowed(&api.public_namespaces)
 }
 
 /// Return source API modules whose public declarations participate directly in one materialized namespace.
@@ -243,19 +265,17 @@ pub fn checked_api_modules_for_public_namespace<'a>(
     api: &'a CheckedApiMetadataPackage,
     module_path: &[String],
 ) -> Vec<&'a CheckedApiMetadata> {
-    let source_modules = checked_api_public_namespace(api, module_path)
-        .map(|namespace| {
-            namespace
-                .members
-                .iter()
-                .filter_map(|member| member.source_path.get(..member.source_path.len().saturating_sub(1)))
-                .map(<[String]>::to_vec)
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
+    let namespaces = checked_api_public_namespaces(api);
+    let source_modules = namespaces
+        .iter()
+        .find(|namespace| namespace.path == module_path)
+        .into_iter()
+        .flat_map(|namespace| &namespace.members)
+        .filter_map(|member| member.source_path.split_last().map(|(_, module)| module))
+        .collect::<HashSet<_>>();
     api.modules
         .iter()
-        .filter(|module| source_modules.contains(&module.module_path))
+        .filter(|module| source_modules.contains(module.module_path.as_slice()))
         .collect()
 }
 
@@ -267,17 +287,10 @@ pub fn checked_api_public_namespace(
     api: &CheckedApiMetadataPackage,
     module_path: &[String],
 ) -> Option<CheckedApiPublicNamespace> {
-    if !api.public_namespaces.is_empty() {
-        return api
-            .public_namespaces
-            .iter()
-            .find(|namespace| namespace.path == module_path)
-            .cloned();
-    }
-    public_namespaces_from_modules(&api.modules)
-        .ok()?
-        .into_iter()
+    checked_api_public_namespaces(api)
+        .iter()
         .find(|namespace| namespace.path == module_path)
+        .cloned()
 }
 
 /// Return whether checked metadata authorizes a declaration in an automatic package namespace.
@@ -346,17 +359,6 @@ pub(super) fn callable_from_function(function: &ApiFunction) -> ApiCallableMetad
         return_type: function.return_type.clone(),
         is_async: function.is_async,
     }
-}
-
-/// Build projected callable metadata for an alias re-export.
-pub(super) fn projected_function_for_alias(
-    alias: &ApiAliasProjectionRequest,
-    target: &ApiProjectedFunction,
-) -> ApiProjectedFunction {
-    let mut projected = target.clone();
-    projected.callable.name = alias.name.clone();
-    projected.callable.anchor = alias.anchor.clone();
-    projected
 }
 
 /// Look up the checked export kind for a public name.

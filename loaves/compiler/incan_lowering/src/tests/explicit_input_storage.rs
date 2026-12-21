@@ -22,6 +22,7 @@ fn list_parameter(access: IncanInputAccess, mutable: bool) -> CallableParam {
         default: CallableParamDefault::Required,
         mutable,
         native_owned: false,
+        native_vector: false,
         input_access: access,
     }
 }
@@ -71,6 +72,25 @@ fn read_only_list_frame_slots_are_slices() -> Result<(), String> {
     let bytes = PlanType::List(ListLeaf::U8, 1);
     let lent_bytes = PlanType::ListRef(ListLeaf::U8, 1);
     assert!(stored_parameter_type(&body, &list_parameter(inferred, false), bytes)? == lent_bytes);
+    Ok(())
+}
+
+/// A list input the body views as a native vector receives the caller's vector, inferred or explicitly shared, so the
+/// view keeps the caller's storage; the frame and every caller read the fact from the same declaration.
+#[test]
+fn vector_viewed_list_inputs_keep_the_callers_vector() -> Result<(), String> {
+    let list = PlanType::List(ListLeaf::Int, 1);
+    let vector = PlanType::ListRef(ListLeaf::Int, 1);
+    let body = empty_body("spare");
+    for access in [
+        IncanInputAccess::Inferred,
+        IncanInputAccess::InferredShared,
+        IncanInputAccess::Shared,
+    ] {
+        let mut viewed = list_parameter(access, false);
+        viewed.native_vector = true;
+        assert!(stored_parameter_type(&body, &viewed, list.clone())? == vector);
+    }
     Ok(())
 }
 
@@ -144,6 +164,15 @@ fn callable_and_frame_inputs_share_access_selection() -> Result<(), String> {
     let lending =
         crate::callable_values::CallableView::declare(PlanType::LendingClosure(signature.clone()), &signature)?;
     assert_eq!(lending.carrier(), &PlanType::LendingClosureRef(signature));
+    let callback = incan_semantics_core::function_type(Vec::new(), IncanType::Primitive(IncanPrimitiveType::Int));
+    for (send, sync) in [(false, false), (true, false), (false, true), (true, true)] {
+        let storage = incan_semantics_core::generic(
+            incan_semantics_core::native_callable_storage(send, sync).into(),
+            vec![callback.clone()],
+        );
+        let expected = PlanType::NativeClosure(vec![PlanType::Int], send, sync);
+        assert_eq!(crate::layout_types::context_free_type(&storage)?, expected);
+    }
     Ok(())
 }
 

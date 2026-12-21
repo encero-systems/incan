@@ -50,7 +50,7 @@ impl TypeChecker {
         let rust_field = Self::rust_field_for_source_name(info, field)?;
         self.retain_rust_layout(path, info);
         let base = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
-        if let Some(owner) = incan_semantics_core::body_ir::rust_item_identity(base) {
+        if let Some(owner) = self.rust_public_item_identity(base) {
             self.type_info.record_resolved_identity(
                 span,
                 Self::synthetic_member_identity(&owner, &rust_field.name, SemanticSourceTargetKind::Field),

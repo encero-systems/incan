@@ -310,7 +310,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .expressions
                 .expression_type_identities
                 .get(&span)
-                .cloned()
+                .map(|identities| identities.to_map())
                 .unwrap_or_default();
             // A side its destination settled can name leaves the checker's own constructor type does not.
             let canonical_types = if self.settled_types.contains_key(&span) {
@@ -1027,7 +1027,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             return true;
         }
-        self.lowering_facts.local_nominal_declarations.values().any(|owner| {
+        self.declarations.field_owners(field).any(|owner| {
             owner
                 .field_identities
                 .iter()

@@ -17,12 +17,7 @@ impl TypeChecker {
     ) -> ResolvedType {
         let explicit_body = self.current_body_identity().is_some_and(|owner| {
             self.type_info.declarations.ownership_contracts.contains_key(owner)
-                || self
-                    .type_info
-                    .protocols
-                    .explicit_local_modes
-                    .values()
-                    .any(|mode| &mode.owner == owner)
+                || self.type_info.protocols.explicit_local_modes.has_owner(owner)
         });
         if !explicit_body {
             return source;

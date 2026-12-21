@@ -162,6 +162,25 @@ fn derives_field() -> ModelField {
     ModelField::new(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>")
 }
 
+/// Whether the declaration's values hold a borrow, as its own module answered it.
+fn stored_borrows_field() -> ModelField {
+    ModelField::new(
+        b"\x2b\x59\x65\xbf\x72\x73",
+        "stored_borrows",
+        "option<record@468af221f671>",
+    )
+}
+
+/// Every builtin derive that the declaration provides, as its own module resolved them.
+fn builtin_derives_field() -> ModelField {
+    ModelField::new(b"\x26\x27\x27\x72\x2d\xdd", "builtin_derives", "list<string>")
+}
+
+/// Whether an unlisted builtin derive is known to be absent.
+fn derive_list_complete_field() -> ModelField {
+    ModelField::new(b"\xe2\x6e\x78\xf2\x9e\xae", "derive_list_complete", "boolean")
+}
+
 /// The shared checked fields field.
 fn fields_field() -> ModelField {
     ModelField::new(b"\xbf\xe5\xd6\x97\x16\x2d", "fields", "list<record@54738c6fe61a>")
@@ -246,13 +265,16 @@ fn shape_partial() -> Description {
 fn shape_model() -> Description {
     model_description(
         b"lbexmd\0",
-        "compiler.library.root-signature.model/1",
+        "compiler.library.root-signature.model/3",
         &[
             name_field(),
             generics_field(),
             traits_field(),
             adoptions_field(),
             derives_field(),
+            stored_borrows_field(),
+            builtin_derives_field(),
+            derive_list_complete_field(),
             fields_field(),
             properties_field(),
             methods_field(),
@@ -264,7 +286,7 @@ fn shape_model() -> Description {
 fn shape_class() -> Description {
     model_description(
         b"lbexcl\0",
-        "compiler.library.root-signature.class/1",
+        "compiler.library.root-signature.class/3",
         &[
             name_field(),
             generics_field(),
@@ -272,6 +294,9 @@ fn shape_class() -> Description {
             traits_field(),
             adoptions_field(),
             derives_field(),
+            stored_borrows_field(),
+            builtin_derives_field(),
+            derive_list_complete_field(),
             fields_field(),
             properties_field(),
             methods_field(),
@@ -299,7 +324,7 @@ fn shape_trait() -> Description {
 fn shape_enum() -> Description {
     model_description(
         b"lbexen\0",
-        "compiler.library.root-signature.enum/1",
+        "compiler.library.root-signature.enum/3",
         &[
             name_field(),
             generics_field(),
@@ -315,6 +340,9 @@ fn shape_enum() -> Description {
             ),
             methods_field(),
             derives_field(),
+            stored_borrows_field(),
+            builtin_derives_field(),
+            derive_list_complete_field(),
         ],
     )
 }
@@ -323,15 +351,17 @@ fn shape_enum() -> Description {
 fn shape_newtype() -> Description {
     model_description(
         b"lbexnt\0",
-        "compiler.library.root-signature.newtype/1",
+        "compiler.library.root-signature.newtype/4",
         &[
             name_field(),
             generics_field(),
             traits_field(),
             adoptions_field(),
             derives_field(),
-            ModelField::new(b"\x20\xa5\xde\xab\x29\xa0", "rust_builtin_derives", "list<string>"),
-            ModelField::new(b"\xe2\x6e\x78\xf2\x9e\xae", "derive_list_complete", "boolean"),
+            stored_borrows_field(),
+            builtin_derives_field(),
+            derive_list_complete_field(),
+            ModelField::new(b"\x29\x09\xd5\xc5\x14\x27", "automatic_derives_listed", "boolean"),
             ModelField::new(b"\x46\xc9\x03\x9d\x0e\x71", "is_rusttype", "boolean"),
             ModelField::new(b"\x34\x2c\x8c\x61\xe6\x79", "underlying", "enum@20bf1c617420"),
             ModelField::new(b"\x98\x43\xd5\x51\x67\xfc", "checked_constructor", "option<string>"),

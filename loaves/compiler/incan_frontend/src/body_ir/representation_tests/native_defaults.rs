@@ -3,8 +3,8 @@
 use super::{BodyIrContext, ProviderOperationCatalog, TypeChecker, bir};
 use crate::loaf_index::LoafIndex;
 use incan_lang::interop::{
-    RustFieldInfo, RustFunctionSig, RustItemKind, RustItemMetadata, RustMethodSig, RustTypeInfo, RustTypeShape,
-    RustVisibility,
+    RustFieldInfo, RustFunctionSig, RustItemKind, RustItemMetadata, RustMethodSig, RustParam, RustTypeInfo,
+    RustTypeShape, RustVisibility,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,7 +30,7 @@ fn request_facts() -> BTreeMap<String, RustItemMetadata> {
         impl_type_params: Vec::new(),
         impl_self_type: Some("demo::Request".into()),
     };
-    BTreeMap::from([(
+    let mut facts = BTreeMap::from([(
         "demo::Request".to_owned(),
         RustItemMetadata {
             canonical_path: "demo::Request".into(),
@@ -42,32 +42,70 @@ fn request_facts() -> BTreeMap<String, RustItemMetadata> {
                 ..RustTypeInfo::default()
             }),
         },
-    )])
+    )]);
+    facts.insert(
+        "demo::size".into(),
+        RustItemMetadata {
+            canonical_path: "demo::size".into(),
+            definition_path: None,
+            visibility: RustVisibility::Public,
+            kind: RustItemKind::Function(RustFunctionSig {
+                receiver_contract: None,
+                type_params: Vec::new(),
+                bounds: Vec::new(),
+                params: vec![RustParam {
+                    name: Some("request".into()),
+                    type_display: "demo::Request".into(),
+                }],
+                return_type: "i64".into(),
+                is_async: false,
+                is_unsafe: false,
+            }),
+        },
+    );
+    facts.insert("demo::invoke".into(), callback_fact());
+    facts
 }
 
-/// Body IR calls the published default for the field the source leaves out, declares that native callable, and
-/// builds the record with every slot bound.
+/// A native function whose F argument is selected through its declared callable predicate.
+fn callback_fact() -> RustItemMetadata {
+    use incan_lang::interop::{RustAssociatedTypeBinding, RustTraitBound};
+    RustItemMetadata {
+        canonical_path: "demo::invoke".into(),
+        definition_path: None,
+        visibility: RustVisibility::Public,
+        kind: RustItemKind::Function(RustFunctionSig {
+            receiver_contract: None,
+            type_params: vec!["F".into()],
+            bounds: vec![RustTraitBound {
+                self_type: "F".into(),
+                path: "std::ops::Fn".into(),
+                type_arguments: vec!["(i64,)".into()],
+                associated_type_bindings: vec![RustAssociatedTypeBinding {
+                    name: "Output".into(),
+                    value_path: "i64".into(),
+                }],
+            }],
+            params: vec![RustParam {
+                name: Some("callback".into()),
+                type_display: "F".into(),
+            }],
+            return_type: "i64".into(),
+            is_async: false,
+            is_unsafe: false,
+        }),
+    }
+}
+
+/// Native defaults, their storage and all callable declarations survive graph and scalar replay, including a
+/// second body whose fresh check hits the module's existing native layout.
 #[test]
 fn native_construction_calls_published_defaults() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "from rust::demo import Request\n\ndef make() -> Request:\n    return Request(name=1)\n";
+    use crate::checker_records::GraphBodyRecords;
+    use crate::declaration_interface::CallableBodyInputs;
     let mut loaves = LoafIndex::default();
     loaves.add_rust_facts(&Default::default(), request_facts());
-    let mut checker = TypeChecker::new();
-    checker.set_loaves(Arc::new(loaves));
-    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
-    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-    checker
-        .check_test_program(&program)
-        .map_err(|errors| format!("{errors:?}"))?;
-    let facts = checker.into_type_info();
-    let binding = facts
-        .calls
-        .body_ir_native_constructor_bindings
-        .values()
-        .map(|(_, binding)| binding)
-        .next()
-        .ok_or("missing retained native construction")?;
-    assert_eq!(binding.defaulted_slots, vec![1]);
+    let loaves = Arc::new(loaves);
     let providers = ProviderOperationCatalog::new();
     let context = BodyIrContext {
         modules: crate::body_ir::ContextModules::default(),
@@ -77,14 +115,203 @@ fn native_construction_calls_published_defaults() -> Result<(), Box<dyn std::err
         include_inline_tests: false,
         stored_callable_contracts: None,
     };
-    let module = super::build_module_seed(&program, &[], &facts, &context);
-    let function = "demo::Request::__incan_default_limit";
-    assert!(module.loaf_callables.iter().any(|callable| callable.item == function));
-    let rendered = format!("{:?}", module.bodies);
-    assert!(rendered.contains(function), "{rendered}");
-    assert!(!rendered.contains("unsupported"), "{rendered}");
-    assert!(!rendered.contains("defaulted_slots: [1]"), "{rendered}");
+    let module_path = vec!["main".into()];
+    for (source, scalar) in [
+        (
+            "from rust::demo import Request\n\ndef make() -> Request:\n    return Request(name=1)\n\ndef again() -> Request:\n    return Request(name=2)\n",
+            false,
+        ),
+        (
+            "from rust::demo import Request, size\n\ndef make() -> int:\n    return size(Request(1))\n\ndef again() -> int:\n    return size(Request(2))\n",
+            true,
+        ),
+    ] {
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let baseline = check_default_program(&program, &loaves, GraphBodyRecords::default(), None)?;
+        for (_, binding) in baseline.type_info().calls.body_ir_native_constructor_bindings.values() {
+            assert_eq!(binding.defaulted_slots, vec![1]);
+        }
+        let mut module = crate::body_ir::build_body_ir_module(&program, &module_path, baseline.type_info(), &context);
+        let function = "demo::Request::__incan_default_limit";
+        assert!(module.loaf_callables.iter().any(|callable| callable.item == function));
+        let rendered = format!("{:?}", module.bodies);
+        assert!(rendered.contains(function), "{rendered}");
+        assert!(!rendered.contains("unsupported"), "{rendered}");
+        assert!(!rendered.contains("defaulted_slots: [1]"), "{rendered}");
+        let products = if scalar {
+            Some(
+                CallableBodyInputs::from_checked_for_unit(&program, source, &baseline, "fixture", true)?
+                    .finish(&module)?,
+            )
+        } else {
+            None
+        };
+        let records = default_graph_records(&program, &baseline, &mut module)?;
+        assert!(
+            records
+                .iter()
+                .all(|record| record.final_value.native_layouts.len() == 1)
+        );
+        let mut replays = vec![check_default_program(
+            &program,
+            &loaves,
+            GraphBodyRecords::new(records)?,
+            None,
+        )?];
+        if let Some(products) = products {
+            let products = crate::declaration_interface::CallableBodyProducts::from_bytes(&products.to_bytes()?)?;
+            let selected = products.select_with_rust(&program, source, "fixture", &module_path, true)?;
+            assert_eq!(selected.len(), 2, "both primitive owners select scalar products");
+            replays.push(check_default_program(
+                &program,
+                &loaves,
+                GraphBodyRecords::default(),
+                Some(selected),
+            )?);
+        }
+        for replay in replays {
+            assert_eq!(replay.check_work().function_bodies, 0);
+            for declaration in program
+                .declarations
+                .iter()
+                .filter(|declaration| matches!(declaration.node, crate::ast::Declaration::Function(_)))
+            {
+                assert!(replay.type_info().selected_callable_body(declaration.span).is_some());
+            }
+            let replayed = crate::body_ir::build_body_ir_module(&program, &module_path, replay.type_info(), &context);
+            assert_eq!(
+                replayed.loaf_callables, module.loaf_callables,
+                "restored native default has no callable"
+            );
+            assert_eq!(
+                format!("{:?}", replayed.nominal_declarations),
+                format!("{:?}", module.nominal_declarations)
+            );
+        }
+    }
+    verify_callback_replay(&loaves, &context)?;
     Ok(())
+}
+
+/// Callback ABI slots are module-level dependencies even when the complete calling frame comes from its record.
+fn verify_callback_replay(
+    loaves: &Arc<LoafIndex>,
+    context: &BodyIrContext<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::checker_records::GraphBodyRecords;
+    let source = "from rust::demo import invoke\n\ndef identity(value: int) -> int:\n    return value\n\ndef call() -> int:\n    return invoke(identity)\n";
+    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let baseline = check_default_program(&program, loaves, GraphBodyRecords::default(), None)?;
+    let slots = baseline
+        .type_info()
+        .rust
+        .native_callable_parameters
+        .get("demo::invoke")
+        .ok_or("missing native callback slots")?;
+    assert_eq!(slots, &[(0, 0)]);
+    let path = &["main".into()];
+    let mut module = crate::body_ir::build_body_ir_module(&program, path, baseline.type_info(), context);
+    let records = default_graph_records(&program, &baseline, &mut module)?;
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.final_value.native_callbacks.len())
+            .sum::<usize>(),
+        1
+    );
+    let replay = check_default_program(&program, loaves, GraphBodyRecords::new(records)?, None)?;
+    assert_eq!(replay.check_work().function_bodies, 0);
+    let replayed = crate::body_ir::build_body_ir_module(&program, path, replay.type_info(), context);
+    assert_eq!(replayed.loaf_callables, module.loaf_callables);
+    Ok(())
+}
+
+/// Check a native-default fixture with either ordinary graph records or independently validated scalar products.
+fn check_default_program(
+    program: &crate::ast::Program,
+    loaves: &Arc<LoafIndex>,
+    records: crate::checker_records::GraphBodyRecords,
+    scalar: Option<crate::declaration_interface::ValidatedCallableBodies>,
+) -> Result<TypeChecker, Box<dyn std::error::Error>> {
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(Arc::clone(loaves));
+    checker.set_current_module_path(Some(vec!["main".into()]));
+    checker.set_graph_body_records(records);
+    if let Some(scalar) = scalar {
+        checker.set_callable_body_reuse(scalar);
+    }
+    checker
+        .check_test_program(program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    Ok(checker)
+}
+
+/// Cross the actual Crumb boundary for each checker record; typed native demands must survive its encoding.
+fn default_record_fields(
+    fields: &internal_models_native::CheckerFields,
+    family: internal_models_native::CheckedFamily,
+) -> Result<Arc<internal_models_native::CheckerFields>, Box<dyn std::error::Error>> {
+    use internal_models_native::{checker_fields, decode_record, encode_record, from_checker_fields};
+    let record = from_checker_fields(fields, family).map_err(|fault| format!("{fault:?}"))?;
+    let encoded = encode_record(&record).map_err(|fault| format!("{fault:?}"))?;
+    let decoded =
+        decode_record(&encoded, &record.profile, &record.owner, &record.root).map_err(|fault| format!("{fault:?}"))?;
+    assert_eq!(decoded.native_layouts, record.native_layouts);
+    assert_eq!(decoded.native_callbacks, record.native_callbacks);
+    Ok(checker_fields(&decoded).map_err(|fault| format!("{fault:?}"))?.into())
+}
+
+/// Publish native-default owners through the normal executable scope and owner codecs, retaining physical inputs.
+fn default_graph_records(
+    program: &crate::ast::Program,
+    checker: &TypeChecker,
+    module: &mut bir::BodyIrModule,
+) -> Result<Vec<crate::checker_records::GraphBodyRecord>, Box<dyn std::error::Error>> {
+    use crate::checker_records::{CheckedOwnerRecordOutput, GraphBodyRecord, checked_owner_record_outputs};
+    use crate::typechecker::executable_frames::{
+        ExecutableOwnerInputs, ExecutableScopeRecords, encode_graph_executable_owner, open_graph_executable_owner,
+        open_graph_executable_scope,
+    };
+    use internal_models_native::CheckedFamily;
+    let records = checked_owner_record_outputs(program, checker, &["main".into()])?;
+    let scopes = ExecutableScopeRecords::pack("src/main.incn", module)?;
+    let mut selected = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let CheckedOwnerRecordOutput::Value(owner) = record else {
+            return Err(format!("unadmitted native owner: {record:?}").into());
+        };
+        let body = &mut module.bodies[index];
+        let encoded = encode_graph_executable_owner(
+            ExecutableOwnerInputs {
+                module: &module.module_id,
+                source: "src/main.incn",
+                identity: &owner.identity,
+                physical_inputs: checker.graph_body_physical_inputs(program, body.span),
+                meaning: None,
+                coordinates: &[],
+                call_witness: None,
+                scope_digest: scopes.digests[scopes.slots[index]].as_deref(),
+            },
+            body,
+        )?;
+        let mut frame = open_graph_executable_owner(&encoded)?;
+        if let Some(digest) = frame.scope_digest {
+            frame.frame.body.named_type_identities = open_graph_executable_scope(
+                scopes.values.get(&digest).ok_or("missing scope")?,
+                "src/main.incn",
+                &digest,
+            )?;
+        }
+        selected.push(GraphBodyRecord {
+            identity: owner.identity.clone(),
+            local: default_record_fields(&owner.local, CheckedFamily::Local)?,
+            final_value: default_record_fields(&owner.final_value, CheckedFamily::Final)?,
+            body_ir: Some(frame.frame),
+        });
+    }
+    Ok(selected)
 }
 
 /// A Rust `&'static str` constant used as Incan text reads the native item at its borrowed native type.

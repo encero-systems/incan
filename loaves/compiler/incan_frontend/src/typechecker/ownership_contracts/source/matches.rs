@@ -255,7 +255,7 @@ impl Builder<'_> {
             self.pattern_read_dependencies.insert(binding.clone());
         }
         Self::stage_pattern_dependencies(arm, binding, &loans, pattern.span)?;
-        Ok(incoming)
+        self.store_held_path(name, pattern.span, &place.place, incoming)
     }
 
     /// Alternate writes of one checked binding can carry the same subject loans. Different loans would require a
@@ -959,13 +959,23 @@ impl Builder<'_> {
             {
                 return self.unpack_stored_slots(unpack, source, incoming);
             }
-            return self.write_multiple_names(
+            let mut incoming = self.write_multiple_names(
                 &unpack.value,
                 &unpack.names,
                 &unpack.name_spans,
                 unpack.binding,
                 incoming,
-            );
+            )?;
+            if let Expr::Tuple(values) = &unpack.value.node {
+                for ((name, &span), value) in unpack.names.iter().zip(&unpack.name_spans).zip(values) {
+                    incoming = self.store_held_name(name, span, value, incoming)?;
+                }
+            } else if let Some(source) = source {
+                for (name, &span) in unpack.names.iter().zip(&unpack.name_spans) {
+                    incoming = self.store_held_path(name, span, &source.place, incoming)?;
+                }
+            }
+            return Ok(incoming);
         };
         if !self.tuple_carrier(&unpack.value) {
             return Err(unavailable("tuple unpacking needs checked aggregate dependency facts"));
@@ -1047,7 +1057,11 @@ impl Builder<'_> {
                 incoming = result.incoming;
             }
         }
-        self.write_names(&unpack.names, &unpack.name_spans, unpack.binding, incoming)
+        let mut incoming = self.write_names(&unpack.names, &unpack.name_spans, unpack.binding, incoming)?;
+        for (name, &span) in unpack.names.iter().zip(&unpack.name_spans) {
+            incoming = self.store_held_path(name, span, &source.place, incoming)?;
+        }
+        Ok(incoming)
     }
 
     /// Whether a call's checked result is a tuple, so the payload carrying its view is one of its elements.

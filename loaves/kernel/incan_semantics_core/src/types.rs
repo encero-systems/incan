@@ -19,6 +19,44 @@ pub const OWNED_CALLABLE_STORAGE: &str = "<owned-callable>";
 /// Compiler-only storage for an owned callback whose environment retains a loan.
 pub const BORROWING_CALLABLE_STORAGE: &str = "<borrowing-callable>";
 
+/// Native owned callback storage without a Send or Sync promise.
+pub const NATIVE_LOCAL_CALLABLE_STORAGE: &str = "<native-local-callable>";
+/// Native callback storage requiring Send without promising Sync.
+pub const NATIVE_SEND_CALLABLE_STORAGE: &str = "<native-send-callable>";
+/// Native callback storage requiring Sync without promising Send.
+pub const NATIVE_SYNC_CALLABLE_STORAGE: &str = "<native-sync-callable>";
+/// Native callback storage requiring both Send and Sync.
+pub const NATIVE_SEND_SYNC_CALLABLE_STORAGE: &str = "<native-send-sync-callable>";
+
+/// Select the exact native callable object contract; absent auto traits keep a local environment.
+pub fn native_callable_storage(send: bool, sync: bool) -> &'static str {
+    match (send, sync) {
+        (false, false) => NATIVE_LOCAL_CALLABLE_STORAGE,
+        (true, false) => NATIVE_SEND_CALLABLE_STORAGE,
+        (false, true) => NATIVE_SYNC_CALLABLE_STORAGE,
+        (true, true) => NATIVE_SEND_SYNC_CALLABLE_STORAGE,
+    }
+}
+
+/// Read the auto traits of an explicitly native callback object, preserving ordinary callable view storage.
+pub fn native_callable_auto_traits(storage: &str) -> Option<(bool, bool)> {
+    match storage {
+        NATIVE_LOCAL_CALLABLE_STORAGE => Some((false, false)),
+        NATIVE_SEND_CALLABLE_STORAGE => Some((true, false)),
+        NATIVE_SYNC_CALLABLE_STORAGE => Some((false, true)),
+        NATIVE_SEND_SYNC_CALLABLE_STORAGE => Some((true, true)),
+        _ => None,
+    }
+}
+
+/// Recognize compiler-owned callable constructors before any native display parsing.
+pub fn is_callable_storage(storage: &str) -> bool {
+    matches!(
+        storage,
+        OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE | BORROWING_CALLABLE_STORAGE
+    ) || native_callable_auto_traits(storage).is_some()
+}
+
 /// A checked stored callable whose invocation requires mutable access.
 pub const MUTABLE_CALLABLE_STORAGE: &str = "<mutable-callable>";
 
@@ -186,10 +224,7 @@ impl IncanType {
     /// Read the signature of a stored callable without replacing the type of its place.
     pub fn callable_view_signature(&self) -> &Self {
         if let Self::Generic { base, args } = self
-            && matches!(
-                base.as_str(),
-                OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE | BORROWING_CALLABLE_STORAGE
-            )
+            && is_callable_storage(base)
             && let [signature] = args.as_slice()
         {
             return signature;

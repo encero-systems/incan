@@ -203,6 +203,17 @@ impl TypeCheckInfo {
         .then_some(call)
     }
 
+    /// Identify the selected source `__getitem__` hook of an index operator, with its receiver and one index slot.
+    pub(super) fn selected_index_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
+        let call = self.protocols.explicit_input_calls.get(&span)?;
+        let dispatch = self.resolved_operator_call(span)?;
+        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Index
+            && self.resolved_identity(span) == Some(&call.callee)
+            && call.receiver.is_some()
+            && call.parameters.len() == 1)
+            .then_some(call)
+    }
+
     /// Retain a selected Boolean comparison's exact canonical method and its single receiver-first slot.
     pub(super) fn selected_comparison_input_call(
         &self,
@@ -422,21 +433,8 @@ impl TypeCheckInfo {
         let Some(binding) = self.ordinary_header_binding(call)? else {
             return Ok(None);
         };
-        // A native borrow slot takes its access from its mode, whatever instantiates its referent (RFC 164).
         let free_parameter_types_changed = call.callee.kind == SemanticSourceTargetKind::Function
-            && binding.params.iter().zip(&call.parameters).any(|(declared, selected)| {
-                declared.ty != selected.ty
-                    && !matches!(
-                        (&declared.ty, &selected.ty),
-                        (
-                            crate::symbols::ResolvedType::Ref(_),
-                            crate::symbols::ResolvedType::Ref(_)
-                        ) | (
-                            crate::symbols::ResolvedType::RefMut(_),
-                            crate::symbols::ResolvedType::RefMut(_)
-                        )
-                    )
-            });
+            && !instantiated_header_matches(&binding.params, &call.parameters);
         // An async callee whose inputs are all native borrows or Copy scalars passes each by its mode, as its
         // explicit spelling did (RFC 164); its loans last until the call is awaited.
         let async_by_modes = binding.params.iter().all(|parameter| {
@@ -659,16 +657,8 @@ impl TypeCheckInfo {
         // ---- Owning declaration and explicit obligations ----
         let required = self.declarations.ownership_contracts.contains_key(owner)
             || self.protocols.explicit_input_flow.contains_key(owner)
-            || self
-                .protocols
-                .explicit_local_modes
-                .values()
-                .any(|mode| &mode.owner == owner)
-            || self
-                .protocols
-                .explicit_input_calls
-                .values()
-                .any(|call| call.owner.as_ref() == Some(owner));
+            || self.protocols.explicit_local_modes.has_owner(owner)
+            || self.protocols.explicit_input_calls.has_owner(owner);
         if !required {
             return Ok(None);
         }
@@ -702,19 +692,18 @@ impl TypeCheckInfo {
         if &graph.owner != owner {
             return Err("explicit input graph belongs to another callable");
         }
-        if graph.ordinary_place_aliases != self.ordinary_place_body(owner) {
+        let ordinary_places = self.ordinary_place_body(owner);
+        if graph.ordinary_place_aliases != ordinary_places {
             return Err("input body profile differs from its checked declaration");
         }
-        let recomputed = flow::analyze(graph).map_err(|_| "input body has an invalid source graph")?;
-        if &recomputed != analysis || !analysis.conflicts.is_empty() {
-            return Err("explicit input body has conflicting or stale source flow evidence");
+        if !analysis.settles(graph) || !analysis.conflicts.is_empty() {
+            return Err("explicit input body has conflicting or foreign source flow evidence");
         }
-        if !self.ordinary_place_body(owner) {
+        if !ordinary_places {
             self.validate_input_invocations(owner, graph)?;
         }
 
-        // Current-source classifications are exact owner/type facts. Records restore this map empty and cannot
-        // manufacture the authority; a fresh source check supplies it again when one of the new routes is needed.
+        // Current-source classifications are exact owner/type facts, checked here whether they are fresh or restored.
         for (span, value_use) in &graph.value_uses {
             if self.expr_type(*span) != Some(&value_use.value_type) {
                 return Err("value-use classification differs from its checked source type");
@@ -904,12 +893,7 @@ impl TypeCheckInfo {
     /// Each local ownership annotation of this body names its checked value declaration, and its borrow or owned
     /// mode has the loan destination or retained initializer it requires.
     fn validate_local_modes(&self, owner: &CanonicalSymbolId, graph: &flow::Graph) -> Result<(), &'static str> {
-        for (local, mode) in self
-            .protocols
-            .explicit_local_modes
-            .iter()
-            .filter(|(_, mode)| &mode.owner == owner)
-        {
+        for (local, mode) in self.protocols.explicit_local_modes.of(owner) {
             if local.kind != SemanticSourceTargetKind::Local
                 || self.resolved_write_identity(local.declaration_span, &local.declaration_name) != Some(local)
                 || !mode.declares(self.resolved_write_type(local.declaration_span, &local.declaration_name))
@@ -1028,6 +1012,62 @@ fn ordinary_header_matches(
                 && declared.is_mut == selected.is_mut
                 && declared.is_partial_preset == selected.is_partial_preset
         })
+}
+
+/// Whether a free function's selected slot types are its declared ones. A native borrow slot takes its access from
+/// its mode, whatever instantiates its referent (RFC 164). A generic function's selected header replaces each of its
+/// own type parameters by one type across every slot, as the call binder did; any other difference is an adapter
+/// the source-flow graph does not describe.
+pub(super) fn instantiated_header_matches(
+    declared: &[crate::symbols::CallableParam],
+    selected: &[crate::symbols::CallableParam],
+) -> bool {
+    use crate::symbols::ResolvedType::{Ref, RefMut};
+    let mut instantiation = BTreeMap::new();
+    declared.iter().zip(selected).all(|(declared, selected)| {
+        matches!((&declared.ty, &selected.ty), (Ref(_), Ref(_)) | (RefMut(_), RefMut(_)))
+            || instantiates(&declared.ty, &selected.ty, &mut instantiation)
+    })
+}
+
+/// Whether `selected` is `declared` with each type parameter replaced by the type it was first bound to.
+fn instantiates<'a>(
+    declared: &'a crate::symbols::ResolvedType,
+    selected: &'a crate::symbols::ResolvedType,
+    instantiation: &mut BTreeMap<&'a str, &'a crate::symbols::ResolvedType>,
+) -> bool {
+    use crate::symbols::ResolvedType as Type;
+    let each = |declared: &'a [Type], selected: &'a [Type], instantiation: &mut BTreeMap<&'a str, &'a Type>| {
+        declared.len() == selected.len()
+            && declared
+                .iter()
+                .zip(selected)
+                .all(|(declared, selected)| instantiates(declared, selected, instantiation))
+    };
+    match (declared, selected) {
+        (Type::TypeVar(name), _) => *instantiation.entry(name.as_str()).or_insert(selected) == selected,
+        (Type::Generic(left, declared), Type::Generic(right, selected)) => {
+            left == right && each(declared, selected, instantiation)
+        }
+        (Type::Tuple(declared), Type::Tuple(selected)) => each(declared, selected, instantiation),
+        (Type::FrozenList(declared), Type::FrozenList(selected))
+        | (Type::FrozenSet(declared), Type::FrozenSet(selected))
+        | (Type::TypeToken(declared), Type::TypeToken(selected))
+        | (Type::Ref(declared), Type::Ref(selected))
+        | (Type::RefMut(declared), Type::RefMut(selected)) => instantiates(declared, selected, instantiation),
+        (Type::FrozenDict(key, value), Type::FrozenDict(selected_key, selected_value)) => {
+            instantiates(key, selected_key, instantiation) && instantiates(value, selected_value, instantiation)
+        }
+        (Type::Function(declared, result), Type::Function(selected, selected_result)) => {
+            ordinary_header_matches(declared, selected)
+                && declared
+                    .iter()
+                    .zip(selected.iter())
+                    .all(|(declared, selected)| instantiates(&declared.ty, &selected.ty, instantiation))
+                && instantiates(result, selected_result, instantiation)
+        }
+        _ => declared == selected,
+    }
 }
 
 /// Whether an invocation argument passes a closure local: its source read is of the closure local itself.

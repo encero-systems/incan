@@ -1,14 +1,16 @@
 //! Enum and value-enum declaration checking.
 
+use crate::typechecker::diagnostic_values::DiagnosticPositions;
+
 use super::{
-    CallableMarkerOwner, DerivedKind, DerivedMember, EnumDecl, HashMap, HashSet, Program, ResolvedTraitAdoption,
-    ResolvedType, ScopeKind, SemanticSourceTargetKind, Span, StoredTypeParamOwner, Symbol, SymbolKind, TraitInfo,
-    TypeChecker, TypeInfo, ValueEnumBacking, ValueEnumLiteral, ValueEnumType, ValueEnumValue, derives, errors,
+    CallableMarkerOwner, DerivedKind, DerivedMember, EnumDecl, HashMap, HashSet, ResolvedTraitAdoption, ResolvedType,
+    ScopeKind, SemanticSourceTargetKind, Span, StoredTypeParamOwner, Symbol, SymbolKind, TraitInfo, TypeChecker,
+    TypeInfo, ValueEnumBacking, ValueEnumLiteral, ValueEnumType, ValueEnumValue, derives, errors,
 };
 
 impl TypeChecker {
     /// Validate enum decorators, value-enum rules, and variant payload field types.
-    pub(super) fn check_enum(&mut self, en: &EnumDecl, program: Option<&Program>) {
+    pub(super) fn check_enum(&mut self, en: &EnumDecl, mut positions: Option<&mut DiagnosticPositions<'_>>) {
         self.symbols.enter_scope(ScopeKind::Block);
 
         self.validate_decorators_rejecting_user_defined(&en.decorators, "enum");
@@ -65,7 +67,13 @@ impl TypeChecker {
             .filter(|method| self.member_binding_is_active(method.span))
             .collect::<Vec<_>>();
         for method in active_methods {
-            self.check_method_with_owner_type_params(&method.node, method.span, &en.name, &en.type_params, program);
+            self.check_method_with_owner_type_params(
+                &method.node,
+                method.span,
+                &en.name,
+                &en.type_params,
+                positions.as_deref_mut(),
+            );
         }
         if let Some(TypeInfo::Enum(info)) = self.lookup_type_info(&en.name).cloned() {
             let mut native_derives = self.json_derive_selections(&derives);

@@ -1,5 +1,72 @@
 //! Retained call targets for checked function values.
 
+use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo, RustVisibility};
+use std::collections::BTreeMap;
+
+/// Selected final callable frames constrain fresh field signatures without changing their checked statements.
+#[test]
+fn selected_callable_frames_preserve_field_inputs() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Context:
+    value: int
+model Producer:
+    fact: Callable[(Context) -> int]
+def classify(context: Context, select: Callable[(Context) -> int]) -> int:
+    result = select(context)
+    return result + context.value
+def prepare(context: Context, producer: Producer) -> int:
+    return classify(context, producer.fact)
+def measure(context: Context) -> int:
+    return context.value
+"#;
+    let (program, facts, mut fresh) = super::seed::checked_callable_seed(source)?;
+    super::retain_module_representations(&mut fresh, &program, &facts, Default::default(), &Default::default());
+    super::shared_reads::retain_modules(std::slice::from_mut(&mut fresh), Default::default());
+    let (_, _, mut warm) = super::seed::checked_callable_seed(source)?;
+    super::retain_module_representations(&mut warm, &program, &facts, Default::default(), &Default::default());
+    warm.bodies = fresh.bodies.clone();
+    let selected = warm.bodies.iter().filter_map(|body| body.canonical.clone()).collect();
+    super::shared_reads::retain_modules_with_selected(std::slice::from_mut(&mut warm), Default::default(), &selected);
+    assert_eq!(warm.nominal_declarations, fresh.nominal_declarations);
+    assert_eq!(warm.bodies, fresh.bodies);
+    for (restored, original) in warm.bodies.iter().zip(&fresh.bodies) {
+        assert!(std::sync::Arc::ptr_eq(&restored.block, &original.block));
+    }
+    let contracts = crate::typechecker::StoredCallableContracts::default();
+    let mut previous = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&warm))?;
+    previous.retain_stored_callable_contracts(std::slice::from_ref(&warm), &contracts)?;
+    let reads = previous.reads_with_storage(&mut warm, &facts);
+    let storage_reads = reads
+        .iter()
+        .filter(|read| read.target.starts_with("stored-callable:"))
+        .collect::<Vec<_>>();
+    assert!(
+        !storage_reads.is_empty(),
+        "the checked field read must witness its callable ABI"
+    );
+    assert!(storage_reads.iter().all(|read| previous.matches(read)));
+    let field = warm
+        .nominal_declarations
+        .iter_mut()
+        .find(|owner| owner.name == "Producer")
+        .and_then(|owner| owner.field_types.first_mut())
+        .ok_or("missing callable field")?;
+    let super::IncanType::Generic { args, .. } = field else {
+        return Err("missing callable storage".into());
+    };
+    let super::IncanType::Function { params, .. } = &mut args[0] else {
+        return Err("missing field signature".into());
+    };
+    params[0].input_access = incan_semantics_core::IncanInputAccess::Inferred;
+    let mut changed = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&warm))?;
+    changed.retain_stored_callable_contracts(std::slice::from_ref(&warm), &contracts)?;
+    assert!(
+        storage_reads.iter().all(|read| !changed.matches(read)),
+        "changed callable inputs must reopen their readers"
+    );
+    Ok(())
+}
+
 /// The same checked target kind invokes a local, a module static, a closure, an alias, and an indexed function value.
 #[test]
 fn function_values_select_an_indirect_call_target() -> Result<(), Box<dyn std::error::Error>> {
@@ -70,6 +137,102 @@ def indexed_value(slot: int) -> int:
     Ok(())
 }
 
+/// Extracting an optional callable preserves the shared input mode of the function value packed into it.
+#[test]
+fn matched_callable_preserves_the_packed_input_mode() -> Result<(), Box<dyn std::error::Error>> {
+    use super::{IncanType, bir};
+    use incan_semantics_core::IncanInputAccess;
+
+    let source = r#"
+def measure(value: str) -> int:
+    return len(value)
+
+def dispatch(value: str) -> int:
+    callback: Callable[(str) -> int] = measure
+    packed = Some(callback)
+    match packed:
+        Some(extracted) => return extracted(value)
+        None => return 0
+"#;
+    let (_, _, mut module) = super::seed::checked_callable_seed(source)?;
+
+    // Seed a settled callable value, as when a selected producer has already published its input mode.
+    let dispatch = module
+        .bodies
+        .iter_mut()
+        .find(|body| body.name == "dispatch")
+        .ok_or("missing dispatch")?;
+    let callback = dispatch
+        .locals
+        .iter_mut()
+        .find(|local| local.name.as_deref() == Some("callback"))
+        .ok_or("missing callable producer")?;
+    let IncanType::Generic { args, .. } = &mut callback.ty else {
+        return Err("missing stored callable type".into());
+    };
+    let [IncanType::Function { params, .. }] = args.as_mut_slice() else {
+        return Err("missing stored callable signature".into());
+    };
+    let [parameter] = params.as_mut_slice() else {
+        return Err("missing stored callable input".into());
+    };
+    parameter.input_access = IncanInputAccess::InferredShared;
+
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    let body = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "dispatch")
+        .ok_or("missing dispatch")?;
+    let (scrutinee, pattern) = body
+        .block
+        .stmts
+        .iter()
+        .find_map(|statement| {
+            let bir::StatementKind::Assign {
+                rvalue: bir::Rvalue::Match { scrutinee, arms },
+                ..
+            } = &statement.kind
+            else {
+                return None;
+            };
+            arms.first().map(|arm| (scrutinee, &arm.pattern))
+        })
+        .ok_or("missing Option match")?;
+    let bir::Pattern::Enum { fields, .. } = pattern else {
+        return Err("missing Some pattern".into());
+    };
+    let bir::Operand::Place(carrier) = scrutinee else {
+        return Err("missing matched callable storage".into());
+    };
+    let carrier = carrier.place.local_id().ok_or("missing matched callable local")?;
+    let Some([payload]) = body.locals[carrier.index()]
+        .ty
+        .collection_arguments(incan_lang::lang::types::collections::CollectionTypeId::Option)
+    else {
+        return Err("missing Option carrier".into());
+    };
+    let IncanType::Function { params, .. } = payload.callable_view_signature() else {
+        return Err("missing packed callable signature".into());
+    };
+    assert_eq!(
+        params[0].input_access,
+        IncanInputAccess::InferredShared,
+        "packed carrier must keep the producer's input mode"
+    );
+    let [bir::Pattern::Var(binding)] = fields.as_slice() else {
+        return Err("missing extracted callable".into());
+    };
+    let IncanType::Function { params, .. } = body.locals[binding.local.index()].ty.callable_view_signature() else {
+        return Err("missing callable input signature".into());
+    };
+    assert_eq!(params[0].input_access, IncanInputAccess::InferredShared);
+    Ok(())
+}
+
 /// A trait default that reads its item after passing it to a callable input lends that input, so a closure argument
 /// receives a scalar by reference and reads its own copy, as a named function does.
 #[test]
@@ -100,5 +263,103 @@ def below_three() -> Option[int]:
     return Countdown(n=3).find((value) => value < 3)
 "#,
     )?;
+    Ok(())
+}
+
+/// `demo::Shared`, a cloneable handle that rustc's facts keep off other threads.
+fn thread_bound_facts() -> BTreeMap<String, RustItemMetadata> {
+    let clone = incan_lang::interop::RustImplTemplate {
+        definition: None,
+        predicate_evidence: None,
+        path: "core::clone::Clone".into(),
+        mutable_reference: false,
+        self_type: "demo::Shared".into(),
+        type_params: Vec::new(),
+        const_params: Vec::new(),
+        type_arguments: Vec::new(),
+        bounds: Vec::new(),
+        associated_type_bindings: Vec::new(),
+    };
+    let item = |path: String, kind| RustItemMetadata {
+        canonical_path: path,
+        definition_path: None,
+        visibility: RustVisibility::Public,
+        kind,
+    };
+    let evidence = incan_lang::interop::rust_thread_safety_key("demo::Shared");
+    BTreeMap::from([
+        (
+            "demo::Shared".to_owned(),
+            item(
+                "demo::Shared".into(),
+                RustItemKind::Type(RustTypeInfo {
+                    implemented_traits: vec![clone.into()],
+                    ..RustTypeInfo::default()
+                }),
+            ),
+        ),
+        (
+            evidence.clone(),
+            item(
+                evidence,
+                RustItemKind::ThreadSafety(incan_lang::interop::RustThreadSafety {
+                    type_params: Vec::new(),
+                    type_param_defaults: Vec::new(),
+                    parts: None,
+                    implementations: Vec::new(),
+                }),
+            ),
+        ),
+    ])
+}
+
+/// A closure that owns a value which cannot cross threads is still called where it was built, so its environment
+/// promises no auto trait. A capture lent to an immediate callback needs no such mark, and neither does a closure
+/// whose captures can cross threads.
+#[test]
+fn a_closure_owning_a_thread_bound_value_promises_no_auto_trait() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+from rust::demo import Shared
+
+def read(shared: Shared, offset: int) -> int:
+    return offset
+
+def kept(shared: Shared) -> int:
+    apply: Callable[(int) -> int] = (offset) => read(shared, offset)
+    return apply(1) + apply(2)
+
+def lent(shared: Shared, step: Result[int, str]) -> Result[int, str]:
+    return step.map((offset) => read(shared, offset))
+
+def plain(base: int) -> int:
+    apply: Callable[(int) -> int] = (offset) => base + offset
+    return apply(1)
+"#;
+    let (_, _, mut module) = super::seed::checked_callable_seed_with_rust(source, thread_bound_facts())?;
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    let promised = Some(incan_semantics_core::body_ir::NativeClosureStorage::default());
+    for (name, expected) in [("kept", promised), ("lent", None), ("plain", None)] {
+        let body = module
+            .bodies
+            .iter()
+            .find(|body| body.name == name)
+            .ok_or(format!("missing body {name}"))?;
+        let storage = body
+            .block
+            .stmts
+            .iter()
+            .find_map(|statement| match &statement.kind {
+                super::bir::StatementKind::Assign {
+                    rvalue: super::bir::Rvalue::Closure { body, .. },
+                    ..
+                } => Some(&body.native_storage),
+                _ => None,
+            })
+            .ok_or(format!("missing closure in {name}"))?;
+        assert_eq!(storage, &expected, "{name}");
+    }
     Ok(())
 }

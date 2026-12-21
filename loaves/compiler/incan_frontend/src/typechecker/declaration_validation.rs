@@ -6,13 +6,19 @@ use super::{
     is_public_decl,
 };
 
+/// A single-segment alias or partial in this module's projection graph.
+struct ProjectionEdge<'source> {
+    target: &'source str,
+    span: Span,
+    partial: bool,
+}
+
 impl TypeChecker {
     /// Validate alias and partial relationships that need declaration-level context before symbol collection flattens
     /// aliases and projected callable presets.
     pub(super) fn validate_alias_declarations(&mut self, program: &Program) {
         let mut public_decls = HashMap::new();
-        let mut alias_targets = HashMap::new();
-        let mut partial_targets = HashMap::new();
+        let mut projection_edges = HashMap::new();
         let mut newtype_names = HashSet::new();
         let mut newtype_underlyings = HashMap::new();
 
@@ -28,12 +34,7 @@ impl TypeChecker {
         for decl in &program.declarations {
             match &decl.node {
                 Declaration::Alias(_) | Declaration::Partial(_) => {
-                    self.collect_checked_projection_targets(
-                        decl,
-                        &public_decls,
-                        &mut alias_targets,
-                        &mut partial_targets,
-                    );
+                    self.collect_checked_projection_target(decl, &public_decls, &mut projection_edges);
                 }
                 Declaration::Model(model) => {
                     self.validate_member_name_collisions(
@@ -115,24 +116,37 @@ impl TypeChecker {
             }
         }
 
-        self.validate_top_level_alias_cycles(&alias_targets);
-        self.validate_top_level_partial_cycles(&alias_targets, &partial_targets);
+        self.validate_projection_cycles(&projection_edges);
         self.validate_newtype_underlying_cycles(&newtype_underlyings, &newtype_names);
     }
 
     /// Collect local alias or partial targets and reject public projections of private declarations before cycle
     /// checks.
-    pub(super) fn collect_checked_projection_targets(
+    fn collect_checked_projection_target<'source>(
         &mut self,
-        decl: &Spanned<Declaration>,
+        decl: &'source Spanned<Declaration>,
         public_decls: &HashMap<String, bool>,
-        alias_targets: &mut HashMap<String, (String, Span)>,
-        partial_targets: &mut HashMap<String, (String, Span)>,
+        edges: &mut HashMap<&'source str, ProjectionEdge<'source>>,
     ) {
         match &decl.node {
             Declaration::Alias(alias) => {
                 if let [target] = alias.target.segments.as_slice() {
-                    alias_targets.insert(alias.name.clone(), (target.clone(), decl.span));
+                    edges
+                        .entry(&alias.name)
+                        .and_modify(|edge| {
+                            if !edge.partial {
+                                *edge = ProjectionEdge {
+                                    target,
+                                    span: decl.span,
+                                    partial: false,
+                                };
+                            }
+                        })
+                        .or_insert(ProjectionEdge {
+                            target,
+                            span: decl.span,
+                            partial: false,
+                        });
                     if matches!(alias.visibility, Visibility::Public)
                         && public_decls.get(target).is_some_and(|is_public| !*is_public)
                     {
@@ -149,7 +163,14 @@ impl TypeChecker {
             }
             Declaration::Partial(partial) => {
                 if let [target] = partial.target.segments.as_slice() {
-                    partial_targets.insert(partial.name.clone(), (target.clone(), decl.span));
+                    edges.insert(
+                        &partial.name,
+                        ProjectionEdge {
+                            target,
+                            span: decl.span,
+                            partial: true,
+                        },
+                    );
                     if matches!(partial.visibility, Visibility::Public)
                         && public_decls.get(target).is_some_and(|is_public| !*is_public)
                     {
@@ -175,61 +196,56 @@ impl TypeChecker {
         }
     }
 
-    /// Reject direct and indirect cycles between top-level aliases.
-    pub(super) fn validate_top_level_alias_cycles(&mut self, alias_targets: &HashMap<String, (String, Span)>) {
-        let mut reported = HashSet::new();
-        for (name, (_, span)) in alias_targets {
-            let mut path = Vec::new();
-            let mut current = name.clone();
-            while let Some((target, _)) = alias_targets.get(&current) {
-                if let Some(cycle_start) = path.iter().position(|seen| seen == &current) {
-                    let mut cycle = path[cycle_start..].to_vec();
-                    cycle.push(current.clone());
-                    let key = cycle.join(" -> ");
-                    if reported.insert(key.clone()) {
-                        self.errors
-                            .push(CompileError::type_error(format!("Alias cycle detected: {key}"), *span));
+    /// Classify each local projection cycle once. Completed vertices never enter a later path, and the active
+    /// path index identifies the cycle without a search along each edge.
+    fn validate_projection_cycles(&mut self, edges: &HashMap<&str, ProjectionEdge<'_>>) {
+        use std::collections::hash_map::Entry;
+
+        let mut positions = HashMap::new();
+        let mut path = Vec::new();
+        let mut cycles = Vec::new();
+        for &start in edges.keys() {
+            let mut current = start;
+            while let Some(edge) = edges.get(current) {
+                match positions.entry(current) {
+                    Entry::Occupied(visit) => {
+                        if let Some(repeated) = *visit.get() {
+                            cycles.push(Self::projection_cycle_diagnostic(&mut path[repeated..], edges));
+                        }
+                        break;
                     }
-                    break;
+                    Entry::Vacant(slot) => {
+                        slot.insert(Some(path.len()));
+                        path.push(current);
+                        current = edge.target;
+                    }
                 }
-                path.push(current);
-                current = target.clone();
+            }
+            for member in path.drain(..) {
+                positions.insert(member, None);
             }
         }
+        cycles.sort_by_key(|error| error.span);
+        self.errors.extend(cycles);
     }
 
-    /// Reject direct and indirect cycles in top-level partial declarations, including cycles that route through
-    /// aliases.
-    pub(super) fn validate_top_level_partial_cycles(
-        &mut self,
-        alias_targets: &HashMap<String, (String, Span)>,
-        partial_targets: &HashMap<String, (String, Span)>,
-    ) {
-        let mut edges: HashMap<String, (String, Span)> = alias_targets.clone();
-        edges.extend(partial_targets.clone());
-
-        let mut reported = HashSet::new();
-        for (name, (_, span)) in partial_targets {
-            let mut path = Vec::new();
-            let mut current = name.clone();
-            while let Some((target, _)) = edges.get(&current) {
-                if let Some(cycle_start) = path.iter().position(|seen| seen == &current) {
-                    let mut cycle = path[cycle_start..].to_vec();
-                    cycle.push(current.clone());
-                    let key = cycle.join(" -> ");
-                    if cycle.iter().any(|segment| partial_targets.contains_key(segment)) && reported.insert(key.clone())
-                    {
-                        self.errors.push(CompileError::type_error(
-                            format!("Partial cycle detected: {key}"),
-                            *span,
-                        ));
-                    }
-                    break;
-                }
-                path.push(current);
-                current = target.clone();
-            }
-        }
+    /// Anchor the diagnostic at the first authored member. Any partial in the cycle makes it a partial cycle.
+    fn projection_cycle_diagnostic(cycle: &mut [&str], edges: &HashMap<&str, ProjectionEdge<'_>>) -> CompileError {
+        let first = cycle
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, name)| edges[**name].span)
+            .map_or(0, |(index, _)| index);
+        cycle.rotate_left(first);
+        let kind = if cycle.iter().any(|name| edges[name].partial) {
+            "Partial"
+        } else {
+            "Alias"
+        };
+        let mut route = cycle.join(" -> ");
+        route.push_str(" -> ");
+        route.push_str(cycle[0]);
+        CompileError::type_error(format!("{kind} cycle detected: {route}"), edges[cycle[0]].span)
     }
 
     /// Public partial provenance must remain checkable for consumers without private module state.
@@ -457,5 +473,57 @@ pub(super) fn preset_private_root(expr: &Spanned<Expr>, public_decls: &HashMap<S
             .is_some_and(|is_public| !*is_public)
             .then(|| name.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use std::fmt::Write as _;
+
+    use super::TypeChecker;
+
+    /// A reverse chain resolves through a partial. Cycles report their first written member once, even with feeders.
+    #[test]
+    fn projections_resolve_forward_and_report_each_cycle_once() -> Result<(), Box<dyn std::error::Error>> {
+        let mut forward = String::new();
+        for index in 0..64 {
+            writeln!(forward, "link_{index} = alias link_{}", index + 1)?;
+        }
+        forward.push_str(
+            "link_64 = partial source(value=3)\n\ndef source(value: int) -> int:\n    return value\n\ndef main() -> None:\n    result: int = link_0()\n",
+        );
+        let tokens = crate::lexer::lex(&forward).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        TypeChecker::new()
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+
+        let cyclic =
+            "feeder = alias right\nleft = alias right\nright = alias left\na = partial b(value=1)\nb = alias a\n";
+        let tokens = crate::lexer::lex(cyclic).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let errors = TypeChecker::new()
+            .check_test_program(&program)
+            .err()
+            .ok_or("projection cycles were accepted")?;
+        let cycles: Vec<_> = errors
+            .iter()
+            .filter(|error| error.message.contains("cycle detected"))
+            .map(|error| (error.span.start, error.message.as_str()))
+            .collect();
+        assert_eq!(
+            cycles,
+            [
+                (
+                    cyclic.find("left =").ok_or("missing alias")?,
+                    "Alias cycle detected: left -> right -> left"
+                ),
+                (
+                    cyclic.find("a =").ok_or("missing partial")?,
+                    "Partial cycle detected: a -> b -> a"
+                ),
+            ],
+        );
+        Ok(())
     }
 }

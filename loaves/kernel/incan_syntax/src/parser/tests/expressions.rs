@@ -689,6 +689,11 @@ async def run() -> int:
                     expr.span,
                 )]);
             };
+            assert!(
+                surface
+                    .key
+                    .is_scoped_dsl(incan_lang::lang::surface::scoped_dsl::STD_ASYNC_RACE_FOR)
+            );
 
             assert_eq!(race.binding.node, "value");
             let binding_start = require_source_span(source, "race for value", 0)?.start + "race for ".len();

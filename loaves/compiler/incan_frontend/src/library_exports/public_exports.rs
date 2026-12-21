@@ -50,13 +50,26 @@ pub fn collect_checked_made_private_types(
 
 /// Collect checked public exports from one program while preserving alias identity.
 pub fn collect_checked_public_exports(program: &Program, checker: &TypeChecker) -> Vec<CheckedNamedExport> {
+    collect_checked_public_exports_with_origin_pool(program, checker, &mut super::CheckedTypeOriginPool::default())
+}
+
+/// Collect one module's checked public exports while sharing equal foreign origin rows with earlier modules in
+/// this publication. The pool changes storage only; the checker remains the authority for each accepted binding.
+pub fn collect_checked_public_exports_with_origin_pool(
+    program: &Program,
+    checker: &TypeChecker,
+    pool: &mut super::CheckedTypeOriginPool,
+) -> Vec<CheckedNamedExport> {
     let mut exports = Vec::new();
 
     for decl in &program.declarations {
         exports.extend(declaration_exports(decl, checker));
     }
+    if exports.is_empty() {
+        return exports;
+    }
 
-    let type_origins = Arc::new(checker.checked_nominal_type_origins());
+    let type_origins = Arc::new(checker.checked_export_type_origins(pool));
     for export in &mut exports {
         export.identity.type_origins = Arc::clone(&type_origins);
         export.identity.source_signature = export

@@ -5,12 +5,13 @@ from std.primitives.crumb.values import Value
 from std.primitives.views import MappedView
 from pub::incan_platform.store import Lookup, Snapshot, locate_value, read_frame, read_manifest
 from pub::incan_platform.store.disk import root as disk_root
-from pub::incan_platform.store.index import Location
+from pub::incan_platform.store.index import Location, view_digest
+from std.primitives.hex import hexlify
 from crumb_rows import ModelField, model_description, required_value
 from graph_crumb_fields import decode_graph_row, encode_graph_row, integer as signed, number, text
-from records import encode_record_key
+from records import RecordKey, encode_record_key
 from namespace_references import NamespaceReference
-from executable_scope import complete_scope_digest, executable_scope_key
+from executable_scope import ExecutableScopeFault, complete_scope_digest, executable_scope_key
 from pub::incan_platform.error_text import store_result
 
 const ROW: bytes = b"reopen\x00"
@@ -30,9 +31,10 @@ pub model ExecutableSnapshot:
 
 
 pub model ExecutableScopeSelection:
-    """The exact frame digest selected for a scope, with the authenticated view when opened."""
+    """The selected frame revision, complete authenticated value digest, and its optional mapped bytes."""
 
     pub revision: bytes
+    pub value_digest: str
     pub value: Option[MappedView]
 
 
@@ -67,29 +69,38 @@ pub def reopen_executable_snapshot(bakery: Borrowed[str], encoded: Borrowed[byte
     return Ok(ExecutableSnapshot(graph=graph, origin=origin))
 
 
-pub def select_executable_scope(selected: Borrowed[ExecutableSnapshot], module: Borrowed[str], digest: Borrowed[str], retained: Option[bytes]) -> Result[ExecutableScopeSelection, str]:
+pub def select_executable_scope(
+    selected: Borrowed[ExecutableSnapshot], module: Borrowed[str], digest: Borrowed[str], retained: Option[bytes],
+) -> Result[ExecutableScopeSelection, ExecutableScopeFault]:
     """
     Select the scope's full origin and module key in the pinned snapshot.
 
     The index binds the full key and frame digest. A matching retained digest supplies an already authenticated
     immutable value even after compaction relocates it. Otherwise open and authenticate the selected frame.
     """
-    key = encode_record_key(executable_scope_key(selected.origin, module, digest)?)?
+    _, key = scope_address(selected, module, digest)?
     location = executable_scope_location(selected, key)?
     if let Some(revision) = retained:
         if revision == location.digest:
-            return Ok(ExecutableScopeSelection(revision=location.digest, value=None))
-    match store_result(read_frame(selected.graph.root, key, location))?:
-        Lookup.Found(value) => return Ok(ExecutableScopeSelection(revision=location.digest, value=Some(value.view)))
-        _ => return Err("selected executable scope is missing")
+            return Ok(ExecutableScopeSelection(revision=location.digest, value_digest=digest.clone(), value=None))
+    match store_result(read_frame(selected.graph.root, key, location)):
+        Ok(Lookup.Found(value)) =>
+            # Shared and inline extents already authenticate the complete value under this exact digest.
+            observed = match location.is_shared() or location.inline_value:
+                true => hexlify(location.digest)
+                false => hexlify(view_digest(value.view))
+            return Ok(ExecutableScopeSelection(
+                revision=location.digest, value_digest=observed, value=Some(value.view),
+            ))
+        Ok(_) => return Err(ExecutableScopeFault.Admission("selected executable scope frame is absent"))
+        Err(reason) => return Err(ExecutableScopeFault.Admission(reason))
 
 
 pub def executable_scope_reference(
     selected: Borrowed[ExecutableSnapshot], module: Borrowed[str], digest: Borrowed[str],
-) -> Result[NamespaceReference, str]:
+) -> Result[NamespaceReference, ExecutableScopeFault]:
     """Offer the exact scope extent for a native worker while leaving its bytes unopened."""
-    origin = executable_scope_key(selected.origin, module, digest)?
-    key = encode_record_key(origin)?
+    origin, key = scope_address(selected, module, digest)?
     location = executable_scope_location(selected, key)?
     return Ok(NamespaceReference(
         key=origin, segment=location.segment, offset=location.offset, length=location.length,
@@ -97,9 +108,26 @@ pub def executable_scope_reference(
     ))
 
 
-def executable_scope_location(selected: Borrowed[ExecutableSnapshot], key: Borrowed[str]) -> Result[Location, str]:
-    """Select the scope's owner and range from the already open graph lease."""
-    if let Some(location) = store_result(locate_value(selected.graph, key))?:
-        if not location.tombstone:
-            return Ok(location)
-    return Err("selected executable scope is missing")
+def scope_address(
+    selected: Borrowed[ExecutableSnapshot], module: Borrowed[str], digest: Borrowed[str],
+) -> Result[tuple[RecordKey, str], ExecutableScopeFault]:
+    """Project the exact origin, module and digest into a scope address for the pinned store."""
+    key = executable_scope_key(selected.origin, module, digest).map_err(
+        (reason) => ExecutableScopeFault.Projection(reason),
+    )?
+    address = encode_record_key(key).map_err((reason) => ExecutableScopeFault.Projection(reason))?
+    return Ok((key, address))
+
+
+def executable_scope_location(
+    selected: Borrowed[ExecutableSnapshot], key: Borrowed[str],
+) -> Result[Location, ExecutableScopeFault]:
+    """
+    Select the scope's owner and range from the already open graph lease.
+
+    A missing or deleted index binding has no live frame. An index read refusal retains its admission error.
+    """
+    match store_result(locate_value(selected.graph, key)):
+        Ok(Some(location)) => return Ok(location)
+        Ok(None) => return Err(ExecutableScopeFault.Missing)
+        Err(reason) => return Err(ExecutableScopeFault.Admission(reason))

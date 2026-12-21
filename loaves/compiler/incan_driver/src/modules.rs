@@ -385,7 +385,9 @@ fn collect_modules_detailed_from_seeds(
         modules.push(collected.module);
     }
 
-    Ok(order_source_modules(modules, &dependency_edges, &id_by_key))
+    let modules = order_source_modules(modules, &dependency_edges, &id_by_key);
+    session.publish_vocabulary_replies(&path, &modules);
+    Ok(modules)
 }
 
 /// One source file as module collection reads it: its parsed module, the collection seed of each module its imports

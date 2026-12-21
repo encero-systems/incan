@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_frontend::ast::{Declaration, Span};
-use incan_frontend::checker_records::NamespaceReceiverCall;
+use incan_frontend::checker_records::{NamespaceReceiverCall, NamespaceReceiverDemand, NamespaceReceiverRow};
 use incan_frontend::diagnostics::{CompileError, DiagnosticPhase, errors};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeChecker;
-use incan_semantics_core::body_ir::{BodyIrModule, ClassInheritance};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, ClassInheritance, LoafCallable, NominalDeclaration};
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
 use crate::diagnostics::{CliDiagnostic, CliDiagnosticFailure, CliDiagnosticSource};
@@ -67,6 +67,73 @@ struct Extension {
     edge: ClassInheritance,
 }
 
+/// One checked declaration view kept alive while a receiver obligation is inspected.
+pub(crate) enum ReceiverDeclaration<'a> {
+    /// The current checker still owns this namespace.
+    Resident(&'a BodyIrModule),
+    /// The exact row selected from an admitted namespace.
+    Restored(Arc<NamespaceReceiverRow>),
+}
+
+impl ReceiverDeclaration<'_> {
+    /// Lend complete placement only for a resident module or an admitted predecessor projection.
+    fn module(&self) -> Option<&BodyIrModule> {
+        match self {
+            Self::Resident(module) => Some(module),
+            Self::Restored(row) => match row.as_ref() {
+                NamespaceReceiverRow::Legacy(module) => Some(module),
+                _ => None,
+            },
+        }
+    }
+
+    /// Find a source extension at the authenticated class position.
+    fn class(&self, declaration: Span) -> Option<&NominalDeclaration> {
+        if let Self::Restored(row) = self
+            && let NamespaceReceiverRow::Extension(class) = row.as_ref()
+        {
+            return (class.canonical.declaration_span == declaration).then_some(class);
+        }
+        self.module()?
+            .nominal_declarations
+            .iter()
+            .find(|class| class.canonical.declaration_span == declaration)
+    }
+
+    /// Lend an authored body or the linked frame supplying an inherited method.
+    fn body(&self, target: &CanonicalSymbolId, inherited_method: bool) -> Option<&Body> {
+        if let Self::Restored(row) = self
+            && let NamespaceReceiverRow::Body(body) = row.as_ref()
+        {
+            return (body.canonical.as_ref() == Some(target)).then_some(body);
+        }
+        let module = self.module()?;
+        if inherited_method {
+            module
+                .inherited_receiver_bodies
+                .iter()
+                .map(Arc::as_ref)
+                .chain(&module.bodies)
+                .find(|body| body.canonical.as_ref() == Some(target))
+        } else {
+            module.body_for_canonical_target(target)
+        }
+    }
+
+    /// Lend a callable whose declaration has no matching frame body.
+    fn callable(&self, target: &CanonicalSymbolId) -> Option<&LoafCallable> {
+        if let Self::Restored(row) = self
+            && let NamespaceReceiverRow::Callable(callable) = row.as_ref()
+        {
+            return (&callable.canonical == target).then_some(callable);
+        }
+        self.module()?
+            .loaf_callables
+            .iter()
+            .find(|callable| &callable.canonical == target)
+    }
+}
+
 /// The exact checked inheritance demands for one request. A native request reuses the admitted Loaf frames
 /// after validating these edges.
 #[derive(Debug, Default)]
@@ -80,7 +147,10 @@ impl ReceiverSelection {
     pub(crate) fn collect<'a>(
         modules: &[ParsedModule],
         source: &[Option<Arc<SourceReceivers>>],
-        namespace: impl Fn(usize) -> Result<Option<&'a BodyIrModule>, CliDiagnosticFailure>,
+        namespace: impl Fn(
+            usize,
+            NamespaceReceiverDemand<'_>,
+        ) -> Result<Option<ReceiverDeclaration<'a>>, CliDiagnosticFailure>,
         package: &str,
     ) -> Result<Self, CliDiagnosticFailure> {
         let mut selection = Self::default();
@@ -89,12 +159,15 @@ impl ReceiverSelection {
                 selection
                     .extensions
                     .extend(checked.extensions.iter().cloned().map(|edge| (index, edge)));
-            } else if has_extension(module)
-                && let Some(restored) = namespace(index)?
-            {
-                selection
-                    .extensions
-                    .extend(restored_extensions(module, restored).map(|edge| (index, edge)));
+            } else {
+                for (clause, declaration) in extension_spans(module) {
+                    if let Some(restored) =
+                        namespace(index, NamespaceReceiverDemand::Extension { clause, declaration })?
+                        && let Some(edge) = restored_extension(&restored, clause, declaration)
+                    {
+                        selection.extensions.push((index, edge));
+                    }
+                }
             }
         }
         selection.parents = selection
@@ -119,7 +192,10 @@ impl ReceiverSelection {
         &self,
         modules: &[ParsedModule],
         source: &[Option<Arc<SourceReceivers>>],
-        namespace: impl Fn(usize) -> Result<Option<&'a BodyIrModule>, CliDiagnosticFailure>,
+        namespace: impl Fn(
+            usize,
+            NamespaceReceiverDemand<'_>,
+        ) -> Result<Option<ReceiverDeclaration<'a>>, CliDiagnosticFailure>,
         receiver_calls: impl Fn(usize) -> Result<Option<&'a [NamespaceReceiverCall]>, CliDiagnosticFailure>,
         published: &'a [BodyIrModule],
         package: Option<&str>,
@@ -243,26 +319,24 @@ pub(crate) fn has_extension(module: &ParsedModule) -> bool {
 }
 
 /// Resolve the child declaration and its authored clause using a selected checked namespace frame.
-fn restored_extensions<'a>(
-    module: &'a ParsedModule,
-    restored: &'a BodyIrModule,
-) -> impl Iterator<Item = Arc<Extension>> + 'a {
+fn extension_spans(module: &ParsedModule) -> impl Iterator<Item = (Span, Span)> + '_ {
     module.ast.declarations.iter().filter_map(|declaration| {
         let Declaration::Class(class) = &declaration.node else {
             return None;
         };
         class.extends.as_ref()?;
-        let span = class.extends_span.unwrap_or(declaration.span);
-        let nominal = restored
-            .nominal_declarations
-            .iter()
-            .find(|nominal| nominal.canonical.declaration_span == declaration.span)?;
-        Some(Arc::new(Extension {
-            child: nominal.canonical.clone(),
-            span,
-            edge: nominal.class_inheritance.as_ref()?.clone(),
-        }))
+        Some((class.extends_span.unwrap_or(declaration.span), declaration.span))
     })
+}
+
+/// Recover the checked edge under the same authored span that selected its declaration.
+fn restored_extension(module: &ReceiverDeclaration<'_>, clause: Span, declaration: Span) -> Option<Arc<Extension>> {
+    let nominal = module.class(declaration)?;
+    Some(Arc::new(Extension {
+        child: nominal.canonical.clone(),
+        span: clause,
+        edge: nominal.class_inheritance.as_ref()?.clone(),
+    }))
 }
 
 /// Test whether the method's exact declaration belongs to this class rather than an ancestor.

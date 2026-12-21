@@ -19,7 +19,7 @@ pub(in crate::loaf_index) fn read_runtime_bindings(
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    read_runtime_bindings_in(set, dir, name)
+    read_runtime_bindings_in(&set, dir, name)
 }
 
 /// Read one Loaf group's runtime callable bindings from `set` by name, with the manifest digest of the group they

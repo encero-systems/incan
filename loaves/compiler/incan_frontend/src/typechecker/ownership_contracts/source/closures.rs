@@ -254,28 +254,8 @@ impl Builder<'_> {
                 };
                 reads.push((identity.clone(), read));
             } else {
-                if capture.writes
-                    && !path.through.is_some_and(|parent| {
-                        self.graph.loans[parent.0].kind == LoanKind::Exclusive && self.graph.loans[parent.0].writable
-                    })
-                {
-                    return Err(refuse(
-                        "closure writes through a capture with no writable parent borrow",
-                    ));
-                }
-                let loan = LoanId(self.graph.loans.len());
-                self.graph.loans.push(Loan {
-                    source: path.place.clone(),
-                    kind: if capture.writes {
-                        LoanKind::Exclusive
-                    } else {
-                        LoanKind::Shared
-                    },
-                    writable: capture.writes,
-                    parent: path.through,
-                    span: closure.span,
-                });
-                incoming = self.event(incoming, Event::Borrow(loan), closure.span);
+                let (next, loan) = self.borrow_closure_capture(&path, capture.writes, closure.span, incoming)?;
+                incoming = next;
                 loans.push((identity.clone(), loan));
                 if can_snapshot {
                     snapshot_candidates.push(loan);
@@ -296,6 +276,35 @@ impl Builder<'_> {
             snapshot_candidates,
             consumes_environment,
         })
+    }
+
+    /// Create a capture loan only after proving the source place can supply its checked access.
+    fn borrow_closure_capture(
+        &mut self,
+        path: &Path,
+        writes: bool,
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, LoanId), Unavailable> {
+        if writes
+            && !path.through.is_some_and(|parent| {
+                self.graph.loans[parent.0].kind == LoanKind::Exclusive && self.graph.loans[parent.0].writable
+            })
+        {
+            return Err(Unavailable {
+                span,
+                reason: "closure writes through a capture with no writable parent borrow".into(),
+            });
+        }
+        let loan = LoanId(self.graph.loans.len());
+        self.graph.loans.push(Loan {
+            source: path.place.clone(),
+            kind: if writes { LoanKind::Exclusive } else { LoanKind::Shared },
+            writable: writes,
+            parent: path.through,
+            span: span,
+        });
+        Ok((self.event(incoming, Event::Borrow(loan), span), loan))
     }
 
     /// Evaluate the bound receiver and use its loan through the decorator call. An independent result carries

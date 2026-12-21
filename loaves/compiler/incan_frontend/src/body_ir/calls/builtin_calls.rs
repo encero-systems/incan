@@ -210,6 +210,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             kind: IncanCallableParamKind::Normal,
             ty: IncanType::Unknown,
             is_mut: false,
+            rest_element: None,
         }));
         let (operands, binding) = match self.bind_declared_args("builtin `list.repeat`", Some(slots), args, scope, out)
         {

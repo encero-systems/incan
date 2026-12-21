@@ -1,0 +1,42 @@
+# behavior: A local bound from an index operator that a type selects through __getitem__ is a fresh value the body may borrow, also as a native vector
+# expect-stdout:
+#   shelf=2
+#   ordered=2
+
+"""Bind an authored index operator's result to a local, then borrow the local."""
+
+from rust::std::vec import Vec
+from std.collections import OrderedDict
+
+
+class Shelf:
+    """A type whose index operator builds a fresh list."""
+
+    pub values: list[int]
+
+    def __getitem__(self, index: int) -> list[int]:
+        """Return a new two-element list of the value at `index`."""
+        return [self.values[index], self.values[index]]
+
+
+def shelf_length(shelf: Shelf, index: int) -> int:
+    """Borrow the list an authored index operator returned."""
+    value = shelf[index]
+    view: Borrowed[list[int]] = value
+    return len(view)
+
+
+def ordered_length(table: OrderedDict[int, list[int]], rank: int) -> int:
+    """Borrow an ordered dictionary's indexed value as a native vector."""
+    value = table[rank]
+    native: Borrowed[Vec[int]] = value
+    return int(native.len())
+
+
+def main() -> None:
+    """Print the length of each borrowed result."""
+    shelf = Shelf(values=[1, 2, 3])
+    mut table: OrderedDict[int, list[int]] = OrderedDict()
+    table.set(1, [1, 2])
+    println(f"shelf={shelf_length(shelf, 1)}")
+    println(f"ordered={ordered_length(table, 1)}")

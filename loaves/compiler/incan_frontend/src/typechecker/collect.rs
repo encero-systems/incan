@@ -29,7 +29,7 @@ use super::{
 mod aliases_and_partials;
 mod callable_results;
 pub(super) mod decl_helpers;
-mod declaration_scopes;
+pub(super) mod declaration_scopes;
 pub(super) mod decorators;
 mod forward_references;
 mod functions;

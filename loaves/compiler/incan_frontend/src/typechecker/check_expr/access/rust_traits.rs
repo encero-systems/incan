@@ -10,6 +10,8 @@ use super::{RustPathMethodCall, RustTraitQualifiedCall, TypeChecker};
 mod native_values;
 mod trait_calls;
 mod trait_candidates;
+#[cfg(test)]
+mod trait_candidates_tests;
 use crate::ast::{Expr, Spanned};
 use crate::resolved_type_subst::{map_resolved_type_leaves, substitute_resolved_type};
 use crate::symbols::ResolvedType;

@@ -11,8 +11,10 @@ use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::demand_journal::{DemandJournal, DemandKind};
 use super::manifest_input::compiler_generation;
 use super::manifest_input::{self, Generation, generation};
+use super::namespace_members::{NamespaceDirectory, NamespaceMemberSelection, PublicNamespaceRecord};
 use super::{LIBRARY_MANIFEST_EXTENSION, LoafArtifact, LoafEntry, LoafIdentity, LoafIndexError, LoafNamespace};
 use crate::api_metadata::ApiDeclaration;
 use crate::library_manifest::capabilities::Contributions;
@@ -114,9 +116,13 @@ pub(super) struct IndexedLoaf {
     rust_abi: Arc<OnceLock<Result<Option<Arc<RustAbiCache>>, LoafIndexError>>>,
     /// The records read by family and name, kept for the rest of the compilation so each is read once; `None` where
     /// the installed set holds no such record.
-    named: Arc<Mutex<NamedRecords>>,
+    named: Arc<Mutex<NamedRecords<serde_json::Value>>>,
+    /// Shared namespace and type-scope rows, selected under their own fact models.
+    namespaces: Arc<Mutex<SingletonRecords<PublicNamespaceRecord>>>,
+    type_scopes: Arc<Mutex<SingletonRecords<ModuleTypeScope>>>,
+    namespace_directories: Arc<Mutex<HashMap<Vec<String>, Arc<NamespaceDirectory>>>>,
     scoped: Arc<Mutex<ScopedRecords>>,
-    scoped_failure: Arc<OnceLock<LoafIndexError>>,
+    demands: Option<DemandJournal>,
     /// The one admitted install record, including any authentication failure, for this indexed owner.
     install: Arc<OnceLock<Result<Option<Arc<LoafInstallRecord>>, LoafIndexError>>>,
     /// The admitted install and named API values of a path Loaf, including its refusal.
@@ -124,12 +130,14 @@ pub(super) struct IndexedLoaf {
 }
 
 /// Records read by name, keyed by family and name.
-type NamedRecords = HashMap<(&'static str, String), Option<Arc<Vec<serde_json::Value>>>>;
+type NamedRecords<T> = HashMap<(&'static str, String), Option<Arc<Vec<T>>>>;
+type SingletonRecords<T> = HashMap<String, Option<Arc<T>>>;
 type ScopedRecords = BTreeMap<LibraryDeclarationKey, Option<Arc<ApiDeclaration>>>;
 
 impl IndexedLoaf {
     /// Each pending lazy read keeps its outcome in the prefetch until the caller selects that context.
-    pub(super) fn isolate_pending_demands(&mut self) {
+    pub(super) fn isolate_pending_demands(&mut self, demands: &DemandJournal) {
+        self.demands = Some(demands.clone());
         isolate_pending(&mut self.selected_summary);
         isolate_pending(&mut self.entry);
         isolate_pending(&mut self.execution);
@@ -139,7 +147,6 @@ impl IndexedLoaf {
         isolate_pending(&mut self.rust_abi);
         isolate_pending(&mut self.install);
         isolate_pending(&mut self.path_install);
-        isolate_pending(&mut self.scoped_failure);
     }
 
     /// Start with the admitted owner and keep each later demand local to that exact indexed artifact.
@@ -167,8 +174,11 @@ impl IndexedLoaf {
             vocabulary: Arc::default(),
             rust_abi: Arc::default(),
             named: Arc::default(),
+            namespaces: Arc::default(),
+            type_scopes: Arc::default(),
+            namespace_directories: Arc::default(),
             scoped: Arc::default(),
-            scoped_failure: Arc::default(),
+            demands: None,
             install: Arc::default(),
             path_install: Arc::default(),
         }
@@ -219,6 +229,7 @@ impl IndexedLoaf {
             })
             .as_ref()
             .map_err(Clone::clone)
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::Summary, error))
     }
 
     /// An indexed installed package has an already verified ABI cache by construction. Only a legacy artifact
@@ -328,6 +339,7 @@ impl IndexedLoaf {
             })
             .as_ref()
             .map_err(Clone::clone)
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::Manifest, error))
     }
 
     /// The Loaf's shipped native ABI cache. A demanded manifest already holds it; otherwise it is read and
@@ -335,10 +347,13 @@ impl IndexedLoaf {
     /// the manifest, which names the cache.
     pub fn rust_abi_cache(&self) -> Result<Option<Arc<RustAbiCache>>, LoafIndexError> {
         if let Some(entry) = self.entry.get() {
-            return entry
-                .as_ref()
-                .map(|entry| entry.artifact.rust_abi_cache.clone())
-                .map_err(Clone::clone);
+            return self.observe_demand(
+                DemandKind::Manifest,
+                entry
+                    .as_ref()
+                    .map(|entry| entry.artifact.rust_abi_cache.clone())
+                    .map_err(Clone::clone),
+            );
         }
         let Some(expected) = self.summary()?.rust_abi_cache_digest.as_deref() else {
             return Ok(self.demand()?.artifact.rust_abi_cache.clone());
@@ -396,9 +411,8 @@ impl IndexedLoaf {
         if root != "rust" || alias.projected_function.is_some() || alias.projected_type.is_some() {
             return Ok(None);
         }
-        let mut roots = record.identity_graph.exports.iter().filter(|entry| {
-            matches!(entry.public_path.as_slice(), [package, member] if package == &self.name && member == name)
-        });
+        let public_path = [self.name.clone(), name.to_owned()];
+        let mut roots = record.identity_graph.entries_at_public_path(&public_path);
         let (Some(identity), None) = (roots.next(), roots.next()) else {
             return Ok(None);
         };
@@ -478,6 +492,7 @@ impl IndexedLoaf {
             .as_ref()
             .map(Arc::clone)
             .map_err(Clone::clone)
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::Surface, error))
     }
 
     /// The runtime callables native lowering binds in this Loaf, from its installed or authenticated path records.
@@ -530,26 +545,56 @@ impl IndexedLoaf {
         Ok(value)
     }
 
-    /// One public namespace by its path in the selected Loaf's authenticated directory.
-    pub fn public_namespace(&self, path: &[String]) -> Result<Option<serde_json::Value>, LoafIndexError> {
-        let Some(values) = self.named_records(RecordFamily::PublicNamespace.as_str(), &path.join("::"))? else {
-            return Ok(None);
-        };
-        match values.as_slice() {
-            [namespace] => Ok(Some(namespace.clone())),
-            _ => Err(self.inventory_mismatch("a public namespace record differs from its admitted inventory")),
-        }
+    /// Share the single typed public namespace admitted at this path.
+    pub fn public_namespace(&self, path: &[String]) -> Result<Option<Arc<PublicNamespaceRecord>>, LoafIndexError> {
+        self.singleton_named(
+            &self.namespaces,
+            RecordFamily::PublicNamespace,
+            &path.join("::"),
+            "a public namespace record differs from its admitted inventory",
+        )
     }
 
-    /// The type scope of a module in the selected Loaf's authenticated directory.
-    pub fn type_scope(&self, module: &[String]) -> Result<Option<ModuleTypeScope>, LoafIndexError> {
-        let Some(values) = self.named_records(RecordFamily::TypeScope.as_str(), &module.join("::"))? else {
-            return Ok(None);
+    /// Choose membership and identities through one directory over the admitted row.
+    pub(super) fn public_namespace_member(
+        &self,
+        path: &[String],
+        member: &str,
+    ) -> Result<NamespaceMemberSelection, LoafIndexError> {
+        let mut directories = self
+            .namespace_directories
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let directory = if let Some(directory) = directories.get(path) {
+            Arc::clone(directory)
+        } else {
+            // A child row can prove absence without opening the wider parent namespace.
+            let mut child = path.to_vec();
+            child.push(member.to_owned());
+            if let Ok(Some(record)) = self.public_namespace(&child)
+                && record.parent_members.as_ref().is_some_and(Vec::is_empty)
+            {
+                return Ok(NamespaceMemberSelection::Absent);
+            }
+            let Some(record) = self.public_namespace(path)? else {
+                return Ok(NamespaceMemberSelection::Unresolved);
+            };
+            let directory = Arc::new(NamespaceDirectory::new(record));
+            directories.insert(path.to_vec(), Arc::clone(&directory));
+            directory
         };
-        let [scope] = values.as_slice() else {
-            return Ok(None);
-        };
-        Ok(serde_json::from_value(scope.clone()).ok())
+        drop(directories);
+        Ok(directory.select(&self.name, path, member))
+    }
+
+    /// The authenticated type scope of a module. Only an absent row yields `None`.
+    pub fn type_scope(&self, module: &[String]) -> Result<Option<Arc<ModuleTypeScope>>, LoafIndexError> {
+        self.singleton_named(
+            &self.type_scopes,
+            RecordFamily::TypeScope,
+            &module.join("::"),
+            "a type scope must select exactly one record",
+        )
     }
 
     /// Share the checked declaration under its attributed key, and retain an invalid publication's refusal.
@@ -562,11 +607,7 @@ impl IndexedLoaf {
             return Ok(selected.clone());
         }
         let value = self
-            .read_scoped_declaration(key)
-            .map_err(|error| {
-                let _ = self.scoped_failure.set(error.clone());
-                error
-            })?
+            .observe_demand(DemandKind::Scoped, self.read_scoped_declaration(key))?
             .map(Arc::new);
         kept.insert(key.clone(), value.clone());
         Ok(value)
@@ -601,22 +642,54 @@ impl IndexedLoaf {
         if let Some(found) = kept.get(&(family, name.to_owned())) {
             return Ok(found.clone());
         }
+        let values = self.read_named(family, name)?.map(Arc::new);
+        kept.insert((family, name.to_owned()), values.clone());
+        Ok(values)
+    }
+
+    /// Retain the single decoded typed record so consumers borrow its fields from the same admission.
+    fn singleton_named<T: serde::de::DeserializeOwned>(
+        &self,
+        cache: &Mutex<SingletonRecords<T>>,
+        family: RecordFamily,
+        name: &str,
+        cardinality: &str,
+    ) -> Result<Option<Arc<T>>, LoafIndexError> {
+        let mut kept = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = kept.get(name) {
+            return Ok(found.clone());
+        }
+        let value = match self.read_named(family.as_str(), name)? {
+            Some(values) => {
+                let [value] = <[T; 1]>::try_from(values).map_err(|_| self.inventory_mismatch(cardinality))?;
+                Some(Arc::new(value))
+            }
+            None => None,
+        };
+        kept.insert(name.to_owned(), value.clone());
+        Ok(value)
+    }
+
+    /// Read the exact installed or path address under the consumer's fact model.
+    fn read_named<T: serde::de::DeserializeOwned>(
+        &self,
+        family: &'static str,
+        name: &str,
+    ) -> Result<Option<Vec<T>>, LoafIndexError> {
         let read = super::compiler_record_set::read_declaration(&self.dir, &self.name, family, name)?;
         let values = match read {
             Some((_, digest)) if digest != self.summary()?.identity.digest => {
                 return Err(self.inventory_mismatch("records read by name differ from their admitted inventory"));
             }
-            Some((values, _)) => Some(Arc::new(values)),
+            Some((values, _)) => Some(values),
             None if self.path_generation.is_some() && PathInstallFacts::supports(family) => self
                 .path_install_facts()?
                 .map(|facts| facts.lookup(family, name))
                 .transpose()
                 .map_err(|error| self.inventory_mismatch(&error.to_string()))?
-                .flatten()
-                .map(Arc::new),
+                .flatten(),
             None => None,
         };
-        kept.insert((family, name.to_owned()), values.clone());
         Ok(values)
     }
 
@@ -643,11 +716,15 @@ impl IndexedLoaf {
                 Ok(Some(Arc::new(record)))
             })
             .clone()
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::Install, error))
     }
 
     /// Retain the checked path directory across named reads in this compilation.
     fn path_install_facts(&self) -> Result<Option<Arc<PathInstallFacts>>, LoafIndexError> {
-        self.path_install.get_or_init(|| self.read_path_install_facts()).clone()
+        self.path_install
+            .get_or_init(|| self.read_path_install_facts())
+            .clone()
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::PathInstall, error))
     }
 
     /// Fetch one checked anchor from the archive that belongs to this indexed path generation.
@@ -791,19 +868,25 @@ impl IndexedLoaf {
                 Ok(self.demand()?.artifact.manifest.vocab.clone().map(Arc::new))
             })
             .clone()
+            .inspect_err(|error| self.note_demand_refusal(DemandKind::Vocabulary, error))
     }
 
-    /// Report a failed demand without opening an untouched manifest.
-    pub fn failure(&self) -> Option<&LoafIndexError> {
-        self.entry
-            .get()
-            .and_then(|result| result.as_ref().err())
-            .or_else(|| self.selected_summary.get().and_then(|result| result.as_ref().err()))
-            .or_else(|| self.vocabulary.get().and_then(|result| result.as_ref().err()))
-            .or_else(|| self.surface.get().and_then(|result| result.as_ref().err()))
-            .or_else(|| self.install.get().and_then(|result| result.as_ref().err()))
-            .or_else(|| self.path_install.get().and_then(|result| result.as_ref().err()))
-            .or_else(|| self.scoped_failure.get())
+    /// Bind this provider's observations to the catalog that issued its selection.
+    pub(super) fn with_demands(mut self, demands: &DemandJournal) -> Self {
+        self.demands = Some(demands.clone());
+        self
+    }
+
+    /// Publish once the admitting catalog has attached this entry to its request journal.
+    fn note_demand_refusal(&self, category: DemandKind, error: &LoafIndexError) {
+        if let Some(demands) = &self.demands {
+            demands.provider(&self.key, category, error);
+        }
+    }
+
+    /// Pass a failed demand to its owner in stable provider and category order.
+    fn observe_demand<T>(&self, category: DemandKind, result: Result<T, LoafIndexError>) -> Result<T, LoafIndexError> {
+        result.inspect_err(|error| self.note_demand_refusal(category, error))
     }
 
     /// Resolve namespace ownership from the index's declared binding, before reading manifest contents.

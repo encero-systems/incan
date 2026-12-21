@@ -326,7 +326,9 @@ impl TypeChecker {
         if inserted {
             self.c_abi_raw_argument_spans.remove(&receiver_span);
         }
+        self.candidate_set_write(|checker| &mut checker.available_c_abi_output_slots, &slot_identity);
         self.available_c_abi_output_slots.remove(&slot_identity);
+        self.candidate_map_write(|checker| &mut checker.consumed_c_abi_output_slots, &slot_identity);
         self.consumed_c_abi_output_slots.insert(slot_identity, span);
         self.type_info
             .c_abi

@@ -2,18 +2,20 @@
 
 use std::sync::Arc;
 
+use super::declaration_index::{ContextIndex, DeclarationIndex};
+use super::visible_declarations::VisibleDeclarations;
 use super::{
-    BodyIrContext, BodyIrLoweringFacts, CanonicalSymbolId, CompilerNodeId, ContextModules, HashMap, HashSet, IncanType,
-    LocalFieldlessEnumDeclarations, LocalNominalDeclarations, LocalValueEnumDeclarations, RetainedTypeLeaf,
-    TypeCheckInfo, ast, bir, body_ir_module_identity, body_is_selected, collect, collect_function_default_sources,
-    collect_local_enum_declarations, collect_local_fieldless_enum_declarations, collect_local_function_declarations,
-    collect_local_nominal_declarations, collect_local_nongeneric_function_identities, collect_local_receiver_methods,
+    BodyIrContext, BodyIrLoweringFacts, CanonicalSymbolId, CompilerNodeId, ContextModules, HashSet, IncanType,
+    RetainedTypeLeaf, TypeCheckInfo, ast, bir, body_ir_module_identity, body_is_selected, collect,
+    collect_function_default_sources, collect_local_enum_declarations, collect_local_fieldless_enum_declarations,
+    collect_local_function_declarations, collect_local_nominal_declarations,
+    collect_local_nongeneric_function_identities, collect_local_receiver_methods,
     collect_local_value_enum_declarations, decorated_bindings, defaults, entrypoint_effects, hir_span,
     is_direct_native_rusttype_alias, lower_function_body, lower_owner_member_bodies, lower_owner_method_bodies,
-    model_constants, newtype_string_conversion, nominal_carriers, opaque_returns, owner_self_type, parameter_types,
-    partials, primitive_adapters, published_callables, published_methods, refusals, registry_effects,
-    representation_facts, runtime_nominals, rust_calls, rust_values, selected_body_identities, signature_reflection,
-    source_comparison, trait_partials, trait_returns, trait_values, union_layouts, work,
+    model_constants, newtype_string_conversion, nominal_carriers, opaque_returns, owner_self_type, partials,
+    primitive_adapters, published_callables, refusals, registry_effects, representation_facts, runtime_nominals,
+    rust_calls, rust_values, selected_body_identities, signature_reflection, source_comparison, trait_partials,
+    trait_returns, trait_values, union_layouts, work,
 };
 
 /// Construct the compatibility module before representation refinement. This remains the whole-module route;
@@ -64,54 +66,41 @@ pub(super) fn build_module_seed_observed(
     if let Some(contracts) = stored_callable_contracts {
         contracts.retain_field_storage(&mut nominal_declarations);
     }
+    let unshared = context.unshared_index();
+    let context = context.declarations(unshared.as_ref());
     super::class_inheritance::include_provider_members(&mut nominal_declarations, context);
-    let local_enum_declarations = collect_visible_enum_declarations(&enum_declarations, context);
     let local_receiver_methods = collect_local_receiver_methods(program, type_info);
     // Immutable values bind to retained layout skeletons before deferred defaults are attached.
-    let mut published_constants = collect_published_constants(context);
-    let constant_declarations =
-        collect::collect_constants(program, type_info, &nominal_declarations, &published_constants);
-    publish_local_constants(&mut published_constants, &constant_declarations);
-    let mut local_nominal_declarations: LocalNominalDeclarations =
-        keyed_by_name(&nominal_declarations, |declaration| &declaration.name);
-    let mut local_fieldless_enum_declarations: LocalFieldlessEnumDeclarations =
-        keyed_by_name(&fieldless_enum_declarations, |declaration| &declaration.name);
-    let mut local_value_enum_declarations: LocalValueEnumDeclarations =
-        keyed_by_name(&value_enum_declarations, |declaration| &declaration.name);
-    extend_published_nominal_declarations(
-        context,
-        &mut local_nominal_declarations,
-        &mut local_fieldless_enum_declarations,
-        &mut local_value_enum_declarations,
+    let constant_declarations = collect::collect_constants(program, type_info, &nominal_declarations, context);
+    // Bodies read the module's own nominal layouts as they are before defaults are attached to its output.
+    let skeletons = nominal_declarations.clone();
+    let mut own = DeclarationIndex::default();
+    own.add_nominals(0, &skeletons);
+    own.add_enums(
+        0,
+        &enum_declarations,
+        &fieldless_enum_declarations,
+        &value_enum_declarations,
     );
-    let published_callables = collect::collect_published_callables(context, type_info);
-    let published_newtype_returns = collect::collect_published_newtype_returns(context);
-    let published_storage_types = collect::collect_published_storage_types(context);
+    own.add_constants(
+        0,
+        constant_declarations.iter().filter(|constant| reads_as_value(constant)),
+    );
+    let declarations = VisibleDeclarations::new(context, ContextIndex::all(&own), type_info);
     let local_trait_partials = trait_partials::collect(program, type_info);
-    let published_methods = published_methods::collect(context);
-    let runtime_type_conflicts = parameter_types::runtime_name_conflicts(context);
-    let model_constants = model_constants::collect(program, type_info, &local_nominal_declarations);
+    let model_constants = model_constants::collect(program, type_info, &skeletons);
     let signature_docstrings = signature_reflection::source_docstrings(program, type_info);
     let lowering_facts = BodyIrLoweringFacts {
         stored_callable_contracts,
         model_constants: &model_constants,
         signature_docstrings: &signature_docstrings,
-        local_enum_declarations: &local_enum_declarations,
-        published_methods: &published_methods,
-        published_callables: &published_callables,
-        published_newtype_returns: &published_newtype_returns,
-        published_storage_types: &published_storage_types,
-        published_constants: &published_constants,
+        declarations: &declarations,
         type_info,
         function_default_sources: &function_default_sources,
         local_function_declarations: &local_function_declarations,
         local_nongeneric_functions: &local_nongeneric_functions,
         local_receiver_methods: &local_receiver_methods,
         local_trait_partials: &local_trait_partials,
-        local_nominal_declarations: &local_nominal_declarations,
-        local_fieldless_enum_declarations: &local_fieldless_enum_declarations,
-        local_value_enum_declarations: &local_value_enum_declarations,
-        runtime_type_conflicts: &runtime_type_conflicts,
         retain_nominal_carriers,
         module_identity: &module_identity,
         registry_package,
@@ -119,15 +108,14 @@ pub(super) fn build_module_seed_observed(
     };
     defaults::attach_nominal_field_defaults(program, &mut nominal_declarations, &lowering_facts);
     defaults::attach_method_partial_defaults(program, &mut nominal_declarations, &lowering_facts);
-    let mut bodies = lower_source_bodies(program, &lowering_facts, include_inline_tests, observer);
-    let mut static_declarations =
-        collect_source_storage(program, &lowering_facts, &constant_declarations, &nominal_declarations);
-    let decorated_bindings =
-        decorated_bindings::collect(program, &lowering_facts, &mut bodies, &mut static_declarations);
-    record_built_bodies(type_info, &bodies);
-    retain_source_body_contracts(program, type_info, &mut bodies);
-    static_declarations.sort_by_key(|declaration| declaration.canonical.declaration_span.start);
-    registry_effects::collect(program, &lowering_facts, &mut static_declarations);
+    let (bodies, static_declarations, decorated_bindings) = complete_source_products(
+        program,
+        &lowering_facts,
+        include_inline_tests,
+        observer,
+        &constant_declarations,
+        &nominal_declarations,
+    );
     let published_callables = published_callables::collect(program, &bodies);
     bir::BodyIrModule {
         inherited_receiver_bodies: Vec::new(),
@@ -162,12 +150,30 @@ pub(super) fn build_module_seed_observed(
     }
 }
 
-/// Key each declaration by its name, as the module's local declaration tables look them up.
-fn keyed_by_name<T: Clone, C: FromIterator<(String, T)>>(declarations: &[T], name: impl Fn(&T) -> &String) -> C {
-    declarations
-        .iter()
-        .map(|declaration| (name(declaration).clone(), declaration.clone()))
-        .collect()
+/// Lower source-owned bodies and stores, then settle the published decoration and registry effects in source order.
+fn complete_source_products(
+    program: &ast::Program,
+    lowering_facts: &BodyIrLoweringFacts<'_, '_>,
+    include_inline_tests: bool,
+    observer: &mut dyn FnMut(
+        &ast::FunctionDecl,
+        ast::Span,
+        &BodyIrLoweringFacts<'_, '_>,
+        &bir::Body,
+    ) -> Option<bir::Body>,
+    constant_declarations: &[bir::ConstantDeclaration],
+    nominal_declarations: &[bir::NominalDeclaration],
+) -> (Vec<bir::Body>, Vec<bir::StaticDeclaration>, Vec<bir::DecoratedBinding>) {
+    let mut bodies = lower_source_bodies(program, lowering_facts, include_inline_tests, observer);
+    let mut static_declarations =
+        collect_source_storage(program, lowering_facts, constant_declarations, nominal_declarations);
+    let decorated_bindings =
+        decorated_bindings::collect(program, lowering_facts, &mut bodies, &mut static_declarations);
+    record_built_bodies(lowering_facts.type_info, &bodies);
+    retain_source_body_contracts(program, lowering_facts.type_info, &mut bodies);
+    static_declarations.sort_by_key(|declaration| declaration.canonical.declaration_span.start);
+    registry_effects::collect(program, lowering_facts, &mut static_declarations);
+    (bodies, static_declarations, decorated_bindings)
 }
 
 /// Count each body this module built itself, leaving out the bodies a validated callable reuse supplied.
@@ -223,8 +229,12 @@ pub(super) fn build_cycle_declarations(
     let mut module = bir::BodyIrModule::declarations_only(module_identity);
     module.enum_declarations = skeletons.enum_declarations;
     module.nominal_declarations = skeletons.nominal_declarations;
-    module.constant_declarations =
-        collect::collect_constants(program, type_info, &module.nominal_declarations, &HashMap::new());
+    module.constant_declarations = collect::collect_constants(
+        program,
+        type_info,
+        &module.nominal_declarations,
+        ContextIndex::default(),
+    );
     module.fieldless_enum_declarations = skeletons.fieldless_enum_declarations;
     module.value_enum_declarations = skeletons.value_enum_declarations;
     module
@@ -243,6 +253,21 @@ pub(super) fn collect_source_storage(
     declarations
 }
 
+/// Whether a read of this module's own constant is lowered as the constant's value. Text and bytes keep their place.
+fn reads_as_value(constant: &bir::ConstantDeclaration) -> bool {
+    matches!(
+        constant.value,
+        bir::Constant::Int(_)
+            | bir::Constant::Float(_)
+            | bir::Constant::Bool(_)
+            | bir::Constant::TypedNumeric(_)
+            | bir::Constant::None
+            | bir::Constant::FrozenAggregate(..)
+            | bir::Constant::NumericNewtype(_)
+            | bir::Constant::RustItem(..)
+    )
+}
+
 /// Preserve explicit input-contract refusals before retaining each body's executable representation facts.
 /// These checks run after decoration has added its bodies and before module-wide representation passes.
 pub(super) fn retain_source_body_contracts(
@@ -259,74 +284,6 @@ pub(super) fn retain_source_body_contracts(
         }
         representation_facts::retain(body);
     }
-}
-
-/// Index local and dependency enum declarations by the checked canonical identity, preserving dependency
-/// overwrite precedence when the same identity is already present in the local inventory.
-pub(super) fn collect_visible_enum_declarations(
-    local: &[bir::EnumDeclaration],
-    context: ContextModules<'_>,
-) -> HashMap<CanonicalSymbolId, bir::EnumDeclaration> {
-    local
-        .iter()
-        .chain(context.iter().flat_map(|module| module.enum_declarations.iter()))
-        .map(|declaration| (declaration.canonical.clone(), declaration.clone()))
-        .collect()
-}
-
-/// Add dependency layouts under their existing compact canonical lookup keys. Local spelling entries stay
-/// available alongside those qualified keys; this does not recreate identity from an unqualified name.
-pub(super) fn extend_published_nominal_declarations(
-    context: ContextModules<'_>,
-    nominals: &mut LocalNominalDeclarations,
-    fieldless_enums: &mut LocalFieldlessEnumDeclarations,
-    value_enums: &mut LocalValueEnumDeclarations,
-) {
-    for module in context {
-        for declaration in &module.nominal_declarations {
-            nominals.insert(declaration.canonical.render_compact(), declaration.clone());
-        }
-        for declaration in &module.fieldless_enum_declarations {
-            fieldless_enums.insert(declaration.canonical.render_compact(), declaration.clone());
-        }
-        for declaration in &module.value_enum_declarations {
-            value_enums.insert(declaration.canonical.render_compact(), declaration.clone());
-        }
-    }
-}
-
-/// Index dependency values by their published declaration rather than the consumer's import spelling.
-fn collect_published_constants(context: ContextModules<'_>) -> HashMap<CanonicalSymbolId, bir::Constant> {
-    context
-        .iter()
-        .flat_map(|module| module.constant_declarations.iter())
-        .map(|declaration| (declaration.canonical.clone(), declaration.value.clone()))
-        .collect()
-}
-
-/// Expose retained local values whose carrier is already available before building defaults and bodies.
-fn publish_local_constants(
-    published: &mut HashMap<CanonicalSymbolId, bir::Constant>,
-    local: &[bir::ConstantDeclaration],
-) {
-    published.extend(
-        local
-            .iter()
-            .filter(|declaration| {
-                matches!(
-                    declaration.value,
-                    bir::Constant::Int(_)
-                        | bir::Constant::Float(_)
-                        | bir::Constant::Bool(_)
-                        | bir::Constant::TypedNumeric(_)
-                        | bir::Constant::None
-                        | bir::Constant::FrozenAggregate(..)
-                        | bir::Constant::NumericNewtype(_)
-                        | bir::Constant::RustItem(..)
-                )
-            })
-            .map(|declaration| (declaration.canonical.clone(), declaration.value.clone())),
-    );
 }
 
 /// Lower executable declarations in source order using the module's already collected checked facts. Inline test
@@ -423,6 +380,8 @@ pub(super) fn retain_module_representations(
     retain_checked_standard_dispatch(module, type_info);
     source_comparison::retain_equality_witnesses(module, declared_slots);
     let opaque_carriers = opaque_returns::collect(module, type_info);
+    let unshared = context.unshared_index();
+    let context = context.declarations(unshared.as_ref());
     // Retain source trait annotations before local opaque propagation replaces return types with model witnesses.
     trait_values::retain_inputs(module, program, type_info, context, selected);
     trait_returns::retain_returns(module, program, type_info, context, selected);
@@ -435,25 +394,37 @@ pub(super) fn retain_module_representations(
 /// Publish checked implicit standard slots through the same retained dispatch as written adoptions. Direct calls,
 /// codec defaults, and native collection operations then select the exact checked body of their retained owner.
 fn retain_checked_standard_dispatch(module: &mut bir::BodyIrModule, type_info: &TypeCheckInfo) {
-    for checked in &type_info.declarations.checked_standard_implementations {
-        let owner_retained = module
-            .nominal_declarations
-            .iter()
-            .any(|declaration| declaration.canonical == checked.owner)
-            || module
+    let checked = &type_info.declarations.checked_standard_implementations;
+    if checked.is_empty() {
+        return;
+    }
+    let owners = module
+        .nominal_declarations
+        .iter()
+        .map(|declaration| &declaration.canonical)
+        .chain(
+            module
                 .enum_declarations
                 .iter()
-                .any(|declaration| declaration.canonical == checked.owner);
-        if owner_retained
-            && !module.trait_implementations.iter().any(|record| {
-                record.owner == checked.owner
-                    && record.method == checked.method
-                    && record.slot_arguments == checked.slot_arguments
-            })
-        {
-            module.trait_implementations.push(checked.clone());
-        }
-    }
+                .map(|declaration| &declaration.canonical),
+        )
+        .collect::<HashSet<_>>();
+    let mut slots = module
+        .trait_implementations
+        .iter()
+        .map(standard_dispatch_slot)
+        .collect::<HashSet<_>>();
+    let missing = checked
+        .iter()
+        .filter(|&record| owners.contains(&record.owner) && slots.insert(standard_dispatch_slot(record)))
+        .collect::<Vec<_>>();
+    drop(slots);
+    module.trait_implementations.extend(missing.into_iter().cloned());
+}
+
+/// Identify the exact slot used by a checked implicit implementation and existing written adoptions.
+fn standard_dispatch_slot(record: &bir::TraitImplementation) -> (&CanonicalSymbolId, &CanonicalSymbolId, &[IncanType]) {
+    (&record.owner, &record.method, &record.slot_arguments)
 }
 
 /// Collect the identity-bearing leaves of `ty` with their structural paths below `path`, through generic arguments and

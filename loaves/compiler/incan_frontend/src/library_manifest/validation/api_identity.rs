@@ -1,15 +1,159 @@
 //! Checked API backing for identity entries, canonical identity matches, and member identities.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use crate::api_metadata::{
+    CheckedApiMetadataPackage, CheckedApiPublicNamespaceMember, api_declaration_public_name, is_package_root_module,
+};
+
 use super::{
     ApiDeclaration, ApiProjectedFunction, BTreeSet, CanonicalIdentityExport, CanonicalIdentityNamespaceExport,
     CanonicalIdentityOriginExport, ExportIdentityKind, ExportIdentityProjection, HashSet, LibraryManifestError,
     RawLibraryManifest, SemanticSourceTargetKind, resolve_api_alias_target, validate_alias_callable_metadata,
 };
 
+/// Checked source bindings owned by one API admission. Overloads remain ordered by the published declaration roster.
+pub(super) struct ApiIdentityIndex<'a> {
+    namespaces: HashMap<&'a [String], HashMap<&'a str, Vec<&'a CheckedApiPublicNamespaceMember>>>,
+    root_reexports: HashMap<&'a str, HashSet<&'a [String]>>,
+    declarations: HashMap<&'a [String], HashMap<&'a str, Vec<&'a ApiDeclaration>>>,
+    alias_slots: HashMap<Vec<String>, usize>,
+    links: Vec<AliasLink>,
+    reached: RefCell<HashMap<String, HashMap<usize, bool>>>,
+}
+
+/// One source-local alias edge resolved in its declaring module before graph validation asks about it.
+struct AliasLink {
+    target: Vec<String>,
+    next: Option<usize>,
+}
+
+impl<'a> ApiIdentityIndex<'a> {
+    /// Index the first module at each path and the first alias at each declaration name, preserving lookup order.
+    pub(super) fn new(api: &'a CheckedApiMetadataPackage) -> Self {
+        let mut declarations = HashMap::new();
+        let mut root_reexports = HashMap::<_, HashSet<_>>::new();
+        let mut alias_slots = HashMap::new();
+        let mut links = Vec::new();
+        for module in &api.modules {
+            let std::collections::hash_map::Entry::Vacant(slot) = declarations.entry(module.module_path.as_slice())
+            else {
+                continue;
+            };
+            let mut names = HashMap::<&str, Vec<&ApiDeclaration>>::new();
+            for declaration in &module.declarations {
+                if let Some(name) = api_declaration_public_name(declaration) {
+                    names.entry(name).or_default().push(declaration);
+                }
+                if let ApiDeclaration::Alias(alias) = declaration {
+                    if alias.is_public && is_package_root_module(&module.module_path) {
+                        root_reexports
+                            .entry(alias.name.as_str())
+                            .or_default()
+                            .insert(alias.target_path.as_slice());
+                    }
+                    let mut path = module.module_path.clone();
+                    path.push(alias.name.clone());
+                    alias_slots.entry(path).or_insert_with(|| {
+                        let slot = links.len();
+                        links.push(AliasLink {
+                            target: resolve_api_alias_target(&module.module_path, &alias.target_path),
+                            next: None,
+                        });
+                        slot
+                    });
+                }
+            }
+            slot.insert(names);
+        }
+        for link in &mut links {
+            link.next = alias_slots.get(&link.target).copied();
+        }
+        let mut namespaces = HashMap::new();
+        for namespace in &api.public_namespaces {
+            namespaces.entry(namespace.path.as_slice()).or_insert_with(|| {
+                let mut members = HashMap::<_, Vec<_>>::new();
+                for member in &namespace.members {
+                    members.entry(member.name.as_str()).or_default().push(member);
+                }
+                members
+            });
+        }
+        Self {
+            namespaces,
+            root_reexports,
+            declarations,
+            alias_slots,
+            links,
+            reached: RefCell::default(),
+        }
+    }
+
+    /// Borrow every checked declaration at the exact source name, including any callable overloads.
+    pub(super) fn named(&self, module: &[String], name: &str) -> impl Iterator<Item = &'a ApiDeclaration> + '_ {
+        self.declarations
+            .get(module)
+            .and_then(|names| names.get(name))
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
+    /// Authorize an exact re-export spelling written in a package root.
+    pub(super) fn root_reexports(&self, name: &str, target: &[String]) -> bool {
+        self.root_reexports
+            .get(name)
+            .is_some_and(|targets| targets.contains(target))
+    }
+
+    /// The exact checked members under this namespace spelling. An absent namespace has no backing at all.
+    pub(super) fn namespace_members(
+        &self,
+        path: &[String],
+        name: &str,
+    ) -> Option<&[&'a CheckedApiPublicNamespaceMember]> {
+        self.namespaces
+            .get(path)
+            .map(|members| members.get(name).map(Vec::as_slice).unwrap_or_default())
+    }
+
+    /// Check the authored hop and its successors for a name, refusing cycles that never reach it.
+    pub(super) fn alias_chain_reaches(&self, module: &[String], target: &[String], name: &str) -> bool {
+        let path = resolve_api_alias_target(module, target);
+        if path.last().is_some_and(|spelling| spelling == name) {
+            return true;
+        }
+        let Some(&first) = self.alias_slots.get(&path) else {
+            return false;
+        };
+        let mut reached = self.reached.borrow_mut();
+        let results = reached.entry(name.to_owned()).or_default();
+        let mut visited = HashSet::new();
+        let mut next = Some(first);
+        let found = loop {
+            let Some(slot) = next else { break false };
+            if let Some(&known) = results.get(&slot) {
+                break known;
+            }
+            if !visited.insert(slot) {
+                break false;
+            }
+            let link = &self.links[slot];
+            if link.target.last().is_some_and(|spelling| spelling == name) {
+                break true;
+            }
+            next = link.next;
+        };
+        results.extend(visited.into_iter().map(|slot| (slot, found)));
+        found
+    }
+}
+
 /// Return whether one checked API declaration authorizes the graph kind and projection at its public path.
 pub(super) fn api_declaration_backs_identity_entry(
     raw: &RawLibraryManifest,
-    api: &crate::api_metadata::CheckedApiMetadataPackage,
+    api: &ApiIdentityIndex<'_>,
     module_path: &[String],
     declaration: &ApiDeclaration,
     declaration_name: &str,
@@ -32,7 +176,7 @@ pub(super) fn api_declaration_backs_identity_entry(
                 | ExportIdentityProjection::Reexport { target_path } => {
                     target_path.last() == alias.target_path.last()
                         || target_path.last().is_some_and(|declaration| {
-                            checked_api_alias_chain_reaches(api, module_path, &alias.target_path, declaration)
+                            api.alias_chain_reaches(module_path, &alias.target_path, declaration)
                         })
                 }
                 ExportIdentityProjection::Direct | ExportIdentityProjection::Partial { .. } => false,
@@ -110,51 +254,13 @@ pub(super) fn api_declaration_backs_identity_entry(
     }
 }
 
-/// Return whether one checked API alias path resolves, through any number of hops, to the named declaration.
-///
-/// Each link of a re-export chain records the hop it was written on, so the first hop names an intermediate alias
-/// rather than the declaration the canonical identity carries. Follow the remaining hops instead of demanding that the
-/// first one already be terminal. Each hop records its target as spelled in its own module, so resolve it there before
-/// the next step, and stop on a repeated path so a cyclic manifest cannot loop here.
-pub(super) fn checked_api_alias_chain_reaches(
-    api: &crate::api_metadata::CheckedApiMetadataPackage,
-    owning_module: &[String],
-    target_path: &[String],
-    declaration_name: &str,
-) -> bool {
-    let mut seen = HashSet::new();
-    let mut path = resolve_api_alias_target(owning_module, target_path);
-    loop {
-        let Some((name, module_path)) = path.split_last() else {
-            return false;
-        };
-        let (name, module_path) = (name.clone(), module_path.to_vec());
-        if name == declaration_name {
-            return true;
-        }
-        if !seen.insert(path.clone()) {
-            return false;
-        }
-        let Some(module) = api.modules.iter().find(|module| module.module_path == module_path) else {
-            return false;
-        };
-        let Some(next) = module.declarations.iter().find_map(|declaration| match declaration {
-            ApiDeclaration::Alias(alias) if alias.name == name => Some(alias.target_path.clone()),
-            _ => None,
-        }) else {
-            return false;
-        };
-        path = resolve_api_alias_target(&module_path, &next);
-    }
-}
-
 /// Return whether an alias hop's target republishes the same callable projection, as a re-export chain does.
 ///
 /// Alias projections record the declaration a chain ultimately reaches, not the hop each link was written on. Comparing
 /// a link against the terminal path rejects every chain longer than one alias, so compare what the two links can
 /// honestly agree on instead: the declaration whose projection they both carry.
 pub(super) fn alias_target_republishes_projection(
-    api: &crate::api_metadata::CheckedApiMetadataPackage,
+    api: &ApiIdentityIndex<'_>,
     owning_module: &[String],
     target_path: &[String],
     projected: &ApiProjectedFunction,
@@ -163,28 +269,23 @@ pub(super) fn alias_target_republishes_projection(
     let Some((declaration_name, module_path)) = resolved.split_last() else {
         return false;
     };
-    api.modules
-        .iter()
-        .find(|module| module.module_path == module_path)
-        .is_some_and(|module| {
-            module.declarations.iter().any(|declaration| {
-                matches!(
-                    declaration,
-                    ApiDeclaration::Alias(target)
-                        if target.name == *declaration_name
-                            && target
-                                .projected_function
-                                .as_ref()
-                                .is_some_and(|hop| hop.source_path == projected.source_path)
-                )
-            })
-        })
+    api.named(module_path, declaration_name).any(|declaration| {
+        matches!(
+            declaration,
+            ApiDeclaration::Alias(target)
+                if target.name == *declaration_name
+                    && target
+                        .projected_function
+                        .as_ref()
+                        .is_some_and(|hop| hop.source_path == projected.source_path)
+        )
+    })
 }
 
 /// Require a package-local alias target to name the exact checked declaration and source span.
 pub(super) fn package_local_identity_target_matches(
     raw: &RawLibraryManifest,
-    api: &crate::api_metadata::CheckedApiMetadataPackage,
+    api: &ApiIdentityIndex<'_>,
     identity: &CanonicalIdentityExport,
 ) -> bool {
     let CanonicalIdentityOriginExport::Package { library, module_path } = &identity.origin else {
@@ -193,23 +294,14 @@ pub(super) fn package_local_identity_target_matches(
     if library != &raw.name {
         return true;
     }
-    api.modules
-        .iter()
-        .find(|module| module.module_path == *module_path)
-        .is_some_and(|module| {
-            module.declarations.iter().any(|declaration| match declaration {
-                ApiDeclaration::Partial(partial) => api_declaration_matches_canonical(
-                    raw,
-                    &module.module_path,
-                    &partial.name,
-                    "partial",
-                    &partial.anchor,
-                    identity,
-                ),
-                declaration => api_declaration_identity_parts(declaration).is_some_and(|(name, kind, anchor)| {
-                    api_declaration_matches_canonical(raw, &module.module_path, name, kind, anchor, identity)
-                }),
-            })
+    api.named(module_path, &identity.declaration_name)
+        .any(|declaration| match declaration {
+            ApiDeclaration::Partial(partial) => {
+                api_declaration_matches_canonical(raw, module_path, &partial.name, "partial", &partial.anchor, identity)
+            }
+            declaration => api_declaration_identity_parts(declaration).is_some_and(|(name, kind, anchor)| {
+                api_declaration_matches_canonical(raw, module_path, name, kind, anchor, identity)
+            }),
         })
 }
 

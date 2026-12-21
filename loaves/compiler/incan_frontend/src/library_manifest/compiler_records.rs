@@ -37,7 +37,7 @@ use internal_models_native::library_name_facts;
 use internal_models_native::library_runtime_facts;
 use internal_models_native::source_position_records;
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::Map;
 use sha2::{Digest, Sha256};
 
 use super::executable_surface::{own_public_identities, runtime_bindings};
@@ -45,7 +45,10 @@ use super::fact_set::named_records_digest;
 use super::install_record::{LoafInstallRecord, project_typed_install_value, write_install_value};
 use super::type_scope::module_type_scopes;
 use super::{LibraryManifest, LibraryManifestError};
+
+mod namespace;
 use crate::typechecker::contract_projection;
+use namespace::namespace_records;
 
 pub(crate) use internal_models_native::library_fact_families::REACHABLE_DECLARATION_ORDINAL;
 use internal_models_native::library_fact_families::address;
@@ -228,11 +231,19 @@ impl LibraryManifest {
     }
 
     /// Project the checked source tool's metadata and parser registration without writing a library type manifest.
+    ///
+    /// What a type's values store and which derives it provides are facts for the checker, which reads them from the
+    /// typed records only.
     pub fn source_metadata_json(&self) -> Result<Vec<u8>, LibraryManifestError> {
+        let mut contract_metadata = self.contract_metadata.clone();
+        let modules = contract_metadata.api.iter_mut().flat_map(|api| &mut api.modules);
+        for declaration in modules.flat_map(|module| &mut module.declarations) {
+            declaration.drop_checker_facts();
+        }
         let mut data = Map::new();
         data.insert(
             "contract_metadata".into(),
-            serde_json::to_value(&self.contract_metadata)
+            serde_json::to_value(&contract_metadata)
                 .map_err(|error| LibraryManifestError::Serialize(error.to_string()))?,
         );
         if let Some(vocab) = &self.vocab {
@@ -886,130 +897,6 @@ fn source_records(
         )?);
     }
     Ok(records)
-}
-
-/// One record per public namespace of the documentation-free `api`, named by its path: its members, its child modules
-/// and the identities of the public paths directly under it, and what its parent publishes under its name, so a
-/// consumer resolves an import of it from that record.
-fn namespace_records(
-    api: &crate::api_metadata::CheckedApiMetadataPackage,
-    graph: &super::LibraryIdentityGraph,
-    package: &str,
-) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
-    use internal_models_native::library_namespace_facts::{self, NamespaceMember, NamespaceRecord};
-
-    let member = |member: &crate::api_metadata::CheckedApiPublicNamespaceMember| NamespaceMember {
-        name: member.name.clone(),
-        source_path: member.source_path.clone(),
-    };
-    let mut records = Vec::with_capacity(api.public_namespaces.len());
-    for (index, namespace) in api.public_namespaces.iter().enumerate() {
-        let prefix = std::iter::once(package.to_owned())
-            .chain(namespace.path.iter().cloned())
-            .collect::<Vec<_>>();
-        let identities = graph
-            .exports
-            .iter()
-            .filter(|export| export.public_path.len() == prefix.len() + 1 && export.public_path.starts_with(&prefix))
-            .map(namespace_export)
-            .collect::<Result<Vec<_>, _>>()?;
-        // A consumer importing from this namespace's parent reads this record alone. An existing parent can have no
-        // matches for this namespace's spelling.
-        let parent_members = namespace.path.split_last().and_then(|(name, parent)| {
-            if parent.is_empty() {
-                return None;
-            }
-            api.public_namespaces
-                .iter()
-                .find(|candidate| candidate.path.as_slice() == parent)
-                .map(|parent| {
-                    parent
-                        .members
-                        .iter()
-                        .filter(|binding| binding.name == *name)
-                        .map(member)
-                        .collect()
-                })
-        });
-        let value = library_namespace_facts::encode(NamespaceRecord {
-            path: namespace.path.clone(),
-            members: namespace.members.iter().map(member).collect(),
-            child_modules: namespace.child_modules.clone(),
-            identities,
-            parent_members,
-        })
-        .map_err(LibraryManifestError::Serialize)?;
-        records.push(CompilerRecord {
-            family: RecordFamily::PublicNamespace,
-            index,
-            name: namespace.path.join("::"),
-            value,
-        });
-    }
-    Ok(records)
-}
-
-/// Bind one public export to its checked namespace record fields and versioned projection domain.
-fn namespace_export(
-    export: &super::ExportIdentity,
-) -> Result<internal_models_native::library_namespace_facts::NamespaceExport, LibraryManifestError> {
-    use super::{ExportIdentityKind, ExportIdentityProjection, PartialTargetKindExport};
-    use internal_models_native::library_namespace_facts::{NamespaceExport, NamespaceProjection};
-
-    let kind = match export.kind {
-        ExportIdentityKind::Function => "function",
-        ExportIdentityKind::Partial => "partial",
-        ExportIdentityKind::Alias => "alias",
-        ExportIdentityKind::TypeAlias => "type_alias",
-        ExportIdentityKind::Model => "model",
-        ExportIdentityKind::Class => "class",
-        ExportIdentityKind::Trait => "trait",
-        ExportIdentityKind::Enum => "enum",
-        ExportIdentityKind::Newtype => "newtype",
-        ExportIdentityKind::Const => "const",
-        ExportIdentityKind::Static => "static",
-    };
-    let projection = match &export.projection {
-        ExportIdentityProjection::Direct => NamespaceProjection::Direct,
-        ExportIdentityProjection::Alias { target_path } => NamespaceProjection::Alias {
-            target_path: target_path.clone(),
-        },
-        ExportIdentityProjection::Reexport { target_path } => NamespaceProjection::Reexport {
-            target_path: target_path.clone(),
-        },
-        ExportIdentityProjection::Partial {
-            target_path,
-            target_kind,
-        } => NamespaceProjection::Partial {
-            target_path: target_path.clone(),
-            target_kind: match target_kind {
-                PartialTargetKindExport::Function => "function",
-                PartialTargetKindExport::ModelConstructor => "model_constructor",
-                PartialTargetKindExport::ClassConstructor => "class_constructor",
-                PartialTargetKindExport::NewtypeConstructor => "newtype_constructor",
-                PartialTargetKindExport::Partial => "partial",
-                PartialTargetKindExport::Unknown => "unknown",
-            },
-        },
-    };
-    let canonical = export
-        .canonical
-        .as_ref()
-        .map(|identity| {
-            identity
-                .hydrate()
-                .ok_or_else(|| LibraryManifestError::Invalid("public namespace identity cannot hydrate".into()))
-        })
-        .transpose()?;
-    Ok(NamespaceExport {
-        public_name: export.public_name.clone(),
-        public_path: export.public_path.clone(),
-        source_path: export.source_path.clone(),
-        kind,
-        projection,
-        canonical,
-        source_signature: export.source_signature.as_ref().map(|value| value.as_str().to_owned()),
-    })
 }
 
 /// One record per module of the documentation-free `api`, named by its path: its type scope, so a consumer reads how

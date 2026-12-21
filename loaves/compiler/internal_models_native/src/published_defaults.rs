@@ -12,8 +12,9 @@ use crate::body_ir_declarations::CompilerBodyIrModule;
 use crate::checked_body_counts::CheckedBodyCounts;
 use crate::checker_publication::CheckerRecordCounts;
 use crate::checker_record_models::{
-    CheckedRecord, CheckedReflection, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs,
-    CompiledBodyValue, CompiledNamespaceValue, GraphNamespaceValue, SettledCallContract, SettledCallRead,
+    CheckedHeldStore, CheckedNativeCallback, CheckedNativeLayout, CheckedRecord, CheckedReflection,
+    CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue,
+    GraphNamespaceValue, SettledCallContract, SettledCallRead,
 };
 use crate::compiler_contributors::CompilerContributors;
 use crate::compiler_records::HirSourceSpan;
@@ -57,7 +58,10 @@ published_defaults!(CheckerRecordCounts {
 });
 
 published_defaults!(CheckedRecord {
+    __incan_default_native_callbacks -> Vec<CheckedNativeCallback> = Vec::new(),
+    __incan_default_native_layouts -> Vec<CheckedNativeLayout> = Vec::new(),
     __incan_default_reflections -> Vec<CheckedReflection> = Vec::new(),
+    __incan_default_held -> Vec<CheckedHeldStore> = Vec::new(),
 });
 
 published_defaults!(GraphNamespaceValue {

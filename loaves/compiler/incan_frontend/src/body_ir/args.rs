@@ -2,7 +2,7 @@
 
 use super::{
     CallableParam, CanonicalSymbolId, CompilerNodeId, FixedUnpackPlan, IncanCallableParam, IncanCallableParamKind,
-    IncanType, TypeCheckInfo, ast, bir, parameter_types, semantic_type_from_resolved,
+    IncanType, ResolvedType, TypeCheckInfo, ast, bir, parameter_types, semantic_type_from_resolved,
 };
 
 /// One resolved direct-call declaration narrowed to the executor-relevant facts.
@@ -44,6 +44,9 @@ pub(super) struct DeclaredSlot {
     /// Whether the parameter is declared `mut`, so a non-`Copy` argument is borrowed mutably rather than copied
     /// (#2022).
     pub(super) is_mut: bool,
+    /// The typechecker's element type for a rest role of a source parameter. Its pack stores the elements in the
+    /// calling frame, so the pack's element type is projected from it as the frame's locals are.
+    pub(super) rest_element: Option<ResolvedType>,
 }
 impl DeclaredSlot {
     /// Narrow a semantic callable parameter (a local callable value's signature) to its binding-relevant facts.
@@ -60,6 +63,7 @@ impl DeclaredSlot {
             kind: param.kind,
             ty,
             is_mut: param.is_mut,
+            rest_element: None,
         }
     }
 
@@ -73,6 +77,8 @@ impl DeclaredSlot {
             kind: parameter_types::source_parameter_kind(param.kind),
             ty: semantic_type_from_resolved(&param.ty),
             is_mut: param.is_mut,
+            rest_element: matches!(param.kind, ast::ParamKind::RestPositional | ast::ParamKind::RestKeyword)
+                .then(|| param.ty.clone()),
         }
     }
 
