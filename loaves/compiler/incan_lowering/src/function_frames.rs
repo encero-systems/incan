@@ -36,7 +36,6 @@ use crate::redo_counts::record_lowering;
 use crate::result_requirements::validate_result_requirements;
 use crate::signature_lifetimes::{NominalSignatureKey, SignatureLoans, signature_lifetimes};
 use crate::statements::{is_nominal_type, is_owned_callable, lower_block};
-use crate::operation_cursor::ClaimedCall;
 use crate::traits::append_default_type_bindings;
 use crate::type_parameters::{Instance, substitute};
 use crate::unions::retain_body_unions;
@@ -1057,6 +1056,7 @@ fn body_builder(
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
         operation_cursor: None,
+        native_claims: None,
         operation_helpers: None,
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
@@ -1136,10 +1136,10 @@ fn initialize_body_frame(
             builder.owned.push(plan_index(index) + 1);
         }
     }
-    let header = |declaration: Option<ExternalFunction>| declaration.map(ClaimedCall::header);
     let program_entry = prologue.invocation.is_some();
-    if let Some(invocation) = header(prologue.invocation) {
+    if let Some(invocation) = prologue.invocation {
         let initialized = temporary(builder, PlanType::Unit, span);
+        let invocation = builder.claim_declared(invocation, span)?;
         invocation.emit(builder, Vec::new(), initialized, span)?;
     }
     // Computed statics initialize on module entry (RFC 052), before a program entry installs the panic hook.
@@ -1147,8 +1147,9 @@ fn initialize_body_frame(
         initializer.emit(builder, span)?;
     }
     // Only the checked program entry requests panic initialization; other functions named main remain ordinary calls.
-    if let Some(panic_hook) = header(prologue.panic_hook) {
+    if let Some(panic_hook) = prologue.panic_hook {
         let initialized = temporary(builder, PlanType::Unit, span);
+        let panic_hook = builder.claim_declared(panic_hook, span)?;
         panic_hook.emit(builder, Vec::new(), initialized, span)?;
     }
     if let Some(validation) = prologue.float_ingress {
@@ -1156,7 +1157,7 @@ fn initialize_body_frame(
             if parameter.ty == PlanType::F32 {
                 let input = plan_place(plan_index(index) + 1, span);
                 let operand = read_place(input.clone(), false, span);
-                let validate = ClaimedCall::header(validation.clone());
+                let validate = builder.claim_declared(validation.clone(), span)?;
                 validate.emit(builder, vec![operand], input, span)?;
             }
         }
@@ -1182,10 +1183,10 @@ fn lower_entrypoint_effects(
         let span = builder_location(builder, source_span);
         let value = temporary(builder, PlanType::String, &span);
         let parts = vec![text_literal(text, &span), text_literal("", &span)];
-        let concat = ClaimedCall::header(text_call);
+        let concat = builder.claim_declared(text_call, &span)?;
         concat.emit(builder, parts, value.clone(), &span)?;
         let output = temporary(builder, PlanType::Unit, &span);
-        let print = ClaimedCall::header(print);
+        let print = builder.claim_declared(print, &span)?;
         print.emit(builder, vec![read_place(value, true, &span)], output, &span)?;
     }
     Ok(())

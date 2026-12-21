@@ -9,7 +9,6 @@ use incan_semantics_core::body_ir::{
     Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace, PlaceElem,
 };
 
-use crate::calls::emit_instantiated_external;
 use crate::checked_values::scalar_operand;
 use crate::collections::{borrow_collection, collection_arguments, is_collection};
 use crate::dictionary_key_text::dictionary_key_text;
@@ -289,7 +288,9 @@ fn list_element_place(
     let element = element.clone();
     let output = temporary(builder, declaration.return_type.clone(), span);
     let receiver = borrow_frozen_receiver(builder, container, span)?;
-    emit_instantiated_external(builder, declaration, vec![receiver, index], output.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![receiver, index], output.clone(), span)?;
     dereferenced_place(&output, element, span)
 }
 
@@ -383,7 +384,9 @@ fn dictionary_element(
     )?;
     let mut operands = vec![receiver, probe];
     operands.extend(dictionary_key_text(builder, &declaration, span)?);
-    emit_instantiated_external(builder, declaration, operands, output.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output.clone(), span)?;
     dereferenced_place(&output, value, span)
 }
 

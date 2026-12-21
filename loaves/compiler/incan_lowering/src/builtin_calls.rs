@@ -19,8 +19,7 @@ use crate::closures::callable_signature;
 use crate::decls::library_enum_item;
 use crate::formatting::{display_at_input, display_operand};
 use crate::frame::{
-    Builder, drop_owned, forget_owned, literal, place_type, read_place, temporary, terminate_call,
-    value_type,
+    Builder, drop_owned, forget_owned, literal, place_type, read_place, temporary, terminate_call, value_type,
 };
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::generator_adapters::zip_generators;
@@ -308,9 +307,12 @@ fn lower_text_scalar_conversion(
     let builtin = if integer { BuiltinFnId::Int } else { BuiltinFnId::Float };
     let parse = ScalarBuiltin::select(builtin, &PlanType::StringRef)
         .ok_or("checked numeric text conversion has no native parser")?;
-    builder
-        .claim_declared(parse.declare(span), span)?
-        .emit(builder, vec![read_place(reference, false, span)], output.clone(), span)?;
+    builder.claim_declared(parse.declare(span), span)?.emit(
+        builder,
+        vec![read_place(reference, false, span)],
+        output.clone(),
+        span,
+    )?;
     drop_owned(builder, text.local, span);
     Ok(true)
 }
@@ -381,21 +383,23 @@ pub fn clone_enum_reference(
     index: i64,
     name: &str,
     span: &SourceSpan,
-) -> Operand {
+) -> Result<Operand, String> {
     let result = temporary(builder, PlanType::Enum(index, name.to_string()), span);
-    let mut callee = CalleeKind::CloneEnum(index, name.to_string());
     let native = builder
         .enums()
         .get(table_position(index))
         .is_some_and(|declaration| !library_enum_item(declaration).is_empty());
     if index >= 0 && native {
         let declaration = linked_enum_clone(index, name, span);
-        callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
-        builder.externals.push(declaration);
+        builder
+            .claim_declared(declaration, span)?
+            .emit_unowned(builder, vec![reference], result.clone(), span)?;
+    } else {
+        let callee = CalleeKind::CloneEnum(index, name.to_string());
+        terminate_call(builder, callee, vec![reference], result.clone(), span);
     }
-    terminate_call(builder, callee, vec![reference], result.clone(), span);
     builder.owned.push(result.local);
-    read_place(result, true, span)
+    Ok(read_place(result, true, span))
 }
 
 /// Declare the concrete Clone implemented by the linked Rust enum's native item.
@@ -697,7 +701,7 @@ fn lower_zip_builtin(
         vec![first, second],
         output,
         span,
-    );
+    )?;
     builder.owned.push(local);
     Ok(())
 }

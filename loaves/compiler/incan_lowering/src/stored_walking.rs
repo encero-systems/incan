@@ -341,7 +341,12 @@ impl WalkFrame<'_> {
         let frozen = FrozenStoredWalk::select(ty, &native, self.span)?;
         let receiver = stored_argument(builder, &value, &frozen.view.parameters[0], self.span)?;
         let view = temporary(builder, frozen.view.return_type.clone(), self.span);
-        crate::calls::emit_instantiated_external(builder, frozen.view, vec![receiver], view.clone())?;
+        builder.claim_declared(frozen.view, self.span)?.emit_result(
+            builder,
+            vec![receiver],
+            view.clone(),
+            self.span,
+        )?;
         self.slice(
             builder,
             frozen.kind,
@@ -427,9 +432,16 @@ impl WalkFrame<'_> {
         let abi = StoredHashWalk::select(&native, option, self.span)?;
         let receiver = crate::collections::borrow_collection(builder, &value, false, self.span)?;
         let length = temporary(builder, PlanType::Int, self.span);
-        crate::calls::emit_instantiated_external(builder, abi.length, vec![receiver.clone()], length.clone())?;
+        builder.claim_declared(abi.length, self.span)?.emit_result(
+            builder,
+            vec![receiver.clone()],
+            length.clone(),
+            self.span,
+        )?;
         let state = temporary(builder, abi.start.return_type.clone(), self.span);
-        crate::calls::emit_instantiated_external(builder, abi.start, vec![receiver], state.clone())?;
+        builder
+            .claim_declared(abi.start, self.span)?
+            .emit_result(builder, vec![receiver], state.clone(), self.span)?;
         self.begin_sequence(builder, kind, length)?;
 
         let head = builder.new_block(self.span);
@@ -440,11 +452,11 @@ impl WalkFrame<'_> {
         let view = temporary(builder, abi.next.parameters[0].clone(), self.span);
         builder.emit(assign(view.clone(), RvalueKind::MutBorrow(state), self.span));
         let polled = temporary(builder, abi.next.return_type.clone(), self.span);
-        crate::calls::emit_instantiated_external(
+        builder.claim_declared(abi.next, self.span)?.emit_result(
             builder,
-            abi.next,
             vec![read_place(view, true, self.span)],
             polled.clone(),
+            self.span,
         )?;
         let present = variant_condition(builder, &polled, 1, self.span);
         builder.finish(TerminatorKind::SwitchBool(present, end, body), self.span);
@@ -606,11 +618,11 @@ pub(super) fn frozen_item(
     let declaration = frozen_item_declaration(&place_type(&builder.locals, fields), span)?;
     let argument = stored_argument(builder, fields, &declaration.parameters[0], span)?;
     let output = temporary(builder, declaration.return_type.clone(), span);
-    crate::calls::emit_instantiated_external(
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        declaration,
         vec![argument, literal(Constant::Int(index), span)],
         output.clone(),
+        span,
     )?;
     Ok(output)
 }

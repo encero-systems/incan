@@ -1,8 +1,8 @@
 //! Construct models, enum variants and tuples from checked aggregates, with their retained field order and ownership.
 
 use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, TupleElement,
-    Unwind, assign as plan_assign, tuple_element_type,
+    ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, TupleElement, Unwind,
+    assign as plan_assign, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentBinding, ArgumentElement, BodyIrModule, Constant as SourceConstant, NominalDeclaration,
@@ -18,8 +18,7 @@ use crate::enums::variant_index;
 use crate::explicit_arguments::reference_contract;
 use crate::formatting::{display_operand, lower_format};
 use crate::frame::{
-    Builder, cleanup_exit, forget_owned, place_type, read_place, temporary, terminate_call, track_rvalue_moves,
-    value_type,
+    Builder, cleanup_exit, forget_owned, place_type, read_place, temporary, track_rvalue_moves, value_type,
 };
 use crate::helper_sites::HelperSite;
 use crate::layout_types::{native_source_type, stored_field_type};
@@ -328,7 +327,7 @@ fn materialize_field(
     if let Some(inner) = boxed_field_referent(field_type) {
         let operand = boundary_operand(builder, value, inner, span)?;
         let stored = coerce_numeric_operand(builder, operand, inner, span)?;
-        return Ok(boxed_operand(builder, stored, inner.clone(), span));
+        return boxed_operand(builder, stored, inner.clone(), span);
     }
     let operand = model_field_boundary(builder, value, declaration, slot, field_type, span)?;
     // Generic inference has already selected this field's carrier; retain its widening just as a call slot does.
@@ -372,14 +371,19 @@ pub(crate) fn box_value_declaration(referent: PlanType, span: &SourceSpan) -> Ex
 }
 
 /// Move a checked field value onto the heap for a boxed class field, as `Box::new` does.
-fn boxed_operand(builder: &mut Builder, value: Operand, referent: PlanType, span: &SourceSpan) -> Operand {
+fn boxed_operand(
+    builder: &mut Builder,
+    value: Operand,
+    referent: PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
     let declaration = box_value_declaration(referent, span);
     let destination = temporary(builder, declaration.return_type.clone(), span);
-    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
-    builder.externals.push(declaration);
-    terminate_call(builder, callee, vec![value], destination.clone(), span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, vec![value], destination.clone(), span)?;
     builder.owned.push(destination.local);
-    read_place(destination, true, span)
+    Ok(read_place(destination, true, span))
 }
 
 /// Replace a projected string after evaluating its new value, retaining the containing owner or borrowed slot.

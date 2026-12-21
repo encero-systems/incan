@@ -120,18 +120,25 @@ impl AsyncRunner {
     }
 
     /// Emit the two calls under the retained executor ABI without reading the coroutine body.
-    pub(crate) fn lower(self) -> Function {
+    pub(crate) fn lower(self) -> Result<Function, String> {
         let Self {
             name,
             constructor,
             external,
         } = self;
+        let issued = crate::operation_cursor::OperationCursor::from_header(std::slice::from_ref(&external))?;
+        let run = issued.claim_header(&external, &external.span)?.terminator(
+            vec![read_place(place(1, &external.span), true, &external.span)],
+            place(0, &external.span),
+            2,
+            Unwind::Continue,
+            &external.span,
+        )?;
         let ExternalFunction {
-            path,
-            type_arguments,
             parameters,
             return_type,
             span,
+            ..
         } = external;
         let call = |kind, operands, destination, target| {
             TerminatorKind::Call(
@@ -151,22 +158,13 @@ impl AsyncRunner {
                 call(CalleeKind::Planned(constructor), Vec::new(), 1, 1),
                 &span,
             ),
-            block(
-                Vec::new(),
-                call(
-                    CalleeKind::Instantiated(path, type_arguments),
-                    vec![read_place(place(1, &span), true, &span)],
-                    0,
-                    2,
-                ),
-                &span,
-            ),
+            block(Vec::new(), run, &span),
             block(Vec::new(), TerminatorKind::Return, &span),
         ];
         let locals = std::iter::once(return_type.clone())
             .chain(parameters)
             .map(|ty| Local { ty, span: span.clone() })
             .collect();
-        Function::new(name, Vec::new(), return_type, locals, blocks, span)
+        Ok(Function::new(name, Vec::new(), return_type, locals, blocks, span))
     }
 }

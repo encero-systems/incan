@@ -12,7 +12,6 @@ use incan_semantics_core::body_ir::{
 use crate::array_views::borrow_array_slice;
 use crate::builtins::{emit_list_declaration, list_call, list_declaration};
 use crate::bytes_plan::bytes_literal;
-use crate::calls::{emit_instantiated_external, instantiated_external_call};
 use crate::carrier_operands::{boundary_operand, element_operand};
 use crate::checked_values::{
     clone_nominal_operand, reference_value_read, scalar_operand, scalar_place, validate_callback_place,
@@ -24,8 +23,8 @@ use crate::element_places::is_element_place;
 use crate::explicit_arguments::reference_contract;
 use crate::formatting::display_plan_operand;
 use crate::frame::{
-    Builder, appended_field, dereferenced_place, drop_owned, forget_owned, literal, place_type,
-    read_place, temporary, value_type,
+    Builder, appended_field, dereferenced_place, drop_owned, forget_owned, literal, place_type, read_place, temporary,
+    value_type,
 };
 use crate::frozen_plan::frozen_observation_type;
 use crate::generators::generator_collect;
@@ -169,7 +168,7 @@ pub fn cloned_list(builder: &mut Builder, source: Place, span: &SourceSpan) -> R
     let reference = list_borrow(builder, source, false, span)?;
     let output = temporary(builder, PlanType::List(leaf.clone(), depth), span);
     let declaration = clone_list_declaration(leaf, depth, span);
-    emit_list_declaration(builder, declaration, vec![reference], output.clone(), span);
+    emit_list_declaration(builder, declaration, vec![reference], output.clone(), span)?;
     Ok(output)
 }
 
@@ -504,7 +503,9 @@ fn read_text_element(builder: &mut Builder, place: Place, index: Operand, span: 
         )?);
     }
     let output = temporary(builder, PlanType::String, span);
-    emit_instantiated_external(builder, declaration, operands, output.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output.clone(), span)?;
     Ok(output)
 }
 
@@ -532,7 +533,7 @@ pub fn read_list_element(
         vec![reference, argument],
         output.clone(),
         span,
-    );
+    )?;
     if open_element {
         builder.owned.push(output.local);
     }
@@ -610,7 +611,7 @@ pub fn copy_list_range(
     let output = temporary(builder, declaration.return_type.clone(), span);
     let mut operands = vec![view];
     operands.extend(bounds);
-    emit_list_declaration(builder, declaration, operands, output.clone(), span);
+    emit_list_declaration(builder, declaration, operands, output.clone(), span)?;
     Ok(output)
 }
 
@@ -722,7 +723,7 @@ fn materialize_element_field(builder: &mut Builder, field: Place, span: &SourceS
             vec![reference],
             output.clone(),
             span,
-        );
+        )?;
         return Ok(output);
     }
     if is_owned_collection(&ty) {
@@ -880,7 +881,7 @@ fn list_assignment_at(
                 Vec::new(),
                 output.clone(),
                 span,
-            );
+            )?;
             for (entry, item) in elements.iter().enumerate() {
                 match item.as_one() {
                     Some(value) => {
@@ -943,7 +944,7 @@ pub fn append_list_value(
         vec![reference, value],
         unit,
         span,
-    );
+    )?;
     Ok(())
 }
 
@@ -977,11 +978,11 @@ pub fn frozen_list_assignment(
     let values = temporary(builder, declaration.parameters[0].clone(), span);
     let local = table_position(target.local - builder.local_offset - 1);
     list_assignment_at(builder, values.clone(), local, value, span)?;
-    emit_instantiated_external(
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        declaration,
         vec![read_place(values.clone(), true, span)],
         target,
+        span,
     )?;
     forget_owned(builder, values.local);
     Ok(())
@@ -1043,7 +1044,7 @@ fn splice_list_spread(
         vec![target, reference],
         unit,
         span,
-    );
+    )?;
     drop_owned(builder, local, span);
     Ok(())
 }

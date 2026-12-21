@@ -12,9 +12,7 @@ use crate::builtin_calls::coerce_numeric_operand;
 use crate::builtins::{emit_list_declaration, list_call, list_declaration};
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::enums::enum_owner;
-use crate::frame::{
-    Builder, drop_owned, forget_owned, literal, place_type, read_place, temporary,
-};
+use crate::frame::{Builder, drop_owned, forget_owned, literal, place_type, read_place, temporary};
 use crate::layout_types::native_source_type;
 use crate::list_values::{append_list_value, copy_list_range, list_borrow, value_operand};
 use crate::lists::{list_element, require_list_shape};
@@ -268,7 +266,7 @@ fn copy_utf8(
         Vec::new(),
         copied.clone(),
         span,
-    );
+    )?;
     let index = temporary(builder, PlanType::Int, span);
     builder.emit(plan_assign(
         index.clone(),
@@ -646,7 +644,7 @@ fn buffer_length(builder: &mut Builder, buffer: Place, span: &SourceSpan) -> Res
     let declaration = span_length_declaration(&place_type(&builder.locals, &buffer), span)?;
     let reference = list_borrow(builder, buffer, false, span)?;
     let count = temporary(builder, PlanType::Int, span);
-    emit_list_declaration(builder, declaration, vec![reference], count.clone(), span);
+    emit_list_declaration(builder, declaration, vec![reference], count.clone(), span)?;
     Ok(count)
 }
 

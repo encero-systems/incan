@@ -210,10 +210,10 @@ impl StaticSdkForwarder {
         }
     }
 
-    /// Forward the receiver loan and move each ordinary input into the native method.
-    pub(crate) fn lower(&self) -> Function {
+    /// Forward the receiver loan and move each ordinary input into the native method, the claimed callee of
+    /// `external`.
+    pub(crate) fn lower(&self, callee: incan_mir_plan_native::CalleeKind) -> Function {
         let span = &self.span;
-        let callee = crate::frame::native_callee(&self.path, &self.type_arguments);
         let mut locals = vec![local(&self.result, span)];
         let mut arguments = Vec::with_capacity(self.parameters.len());
         for (index, parameter) in self.parameters.iter().enumerate() {

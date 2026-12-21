@@ -13,7 +13,7 @@ use crate::closures::{callable_copy_type, callable_signature, closure_arguments,
 use crate::element_places::is_element_place;
 use crate::explicit_arguments::{explicit_place_argument, reference_contract};
 use crate::frame::{Builder, place_type, read_place, temporary, terminate_call, value_type};
-use crate::function_items::{FunctionItem, function_item_callee};
+use crate::function_items::FunctionItem;
 use crate::hashed_collections::cloned_collection;
 use crate::list_values::cloned_list;
 use crate::plan_indices::{plan_index, table_position};
@@ -21,9 +21,9 @@ use crate::slice_inputs::read_only_list_slot;
 use crate::statements::{finish_return, is_nominal_type, is_owned_callable};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
-/// The callable known to a forwarding frame, either by its checked declaration or as one captured operand.
+/// The callable known to a forwarding frame: a named item, with a Loaf item's declared call, or one captured operand.
 enum ForwardedCallable {
-    Item(CalleeKind),
+    Item(String, Option<incan_mir_plan_native::ExternalFunction>),
     Held(PlanType),
 }
 
@@ -65,12 +65,14 @@ pub(crate) fn adapt_item(
         .map(|parameter| parameter.input_access)
         .collect::<Vec<_>>();
     let name = item_adapter_name(&builder.name, &builder.helper_site_suffix());
-    let target = function_item_callee(builder, &item.0, span).kind;
     let source = source.iter().map(|parameter| parameter.input_access);
     let forwarded = forward_callable(
         builder,
         &name,
-        ForwardedCallable::Item(target),
+        ForwardedCallable::Item(
+            item.0.clone(),
+            crate::function_items::item_declaration(builder, &item.0, &actual, span),
+        ),
         &wanted,
         &actual,
         &accesses,
@@ -232,7 +234,7 @@ fn forward_callable(
     }
     let capture = match &target {
         ForwardedCallable::Held(capture) => Some(capture),
-        ForwardedCallable::Item(_) => None,
+        ForwardedCallable::Item(..) => None,
     };
     let offset = i64::from(capture.is_some());
     let mut locals = Vec::with_capacity(wanted.len() + usize::from(capture.is_some()));
@@ -274,6 +276,7 @@ fn forward_callable(
         owned,
     };
     let mut forwarder = synthetic_builder(builder.program.clone(), frame);
+    forwarder.native_claims = builder.lend_claims();
     forwarder.new_block(span);
     let mut arguments = Vec::with_capacity(inputs.len());
     for (index, (((provided, required), access), source_access)) in
@@ -291,7 +294,10 @@ fn forward_callable(
     }
     let output = temporary(&mut forwarder, result.clone(), span);
     match target {
-        ForwardedCallable::Item(callee) => terminate_call(&mut forwarder, callee, arguments, output.clone(), span),
+        ForwardedCallable::Item(item, declaration) => {
+            let callee = crate::function_items::item_callee(&mut forwarder, &item, declaration, span)?;
+            terminate_call(&mut forwarder, callee, arguments, output.clone(), span);
+        }
         ForwardedCallable::Held(PlanType::FunctionPointer(_)) => {
             let callee = CalleeKind::Value(read_place(place(1, span), false, span));
             terminate_call(&mut forwarder, callee, arguments, output.clone(), span);

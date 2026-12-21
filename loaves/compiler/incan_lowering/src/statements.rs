@@ -474,7 +474,7 @@ fn lower_loop(
     start: usize,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let enclosing_positions = text_positions::enter(builder, body, start, span);
+    let enclosing_positions = text_positions::enter(builder, body, start, span)?;
     let header = builder.new_block(span);
     let after = builder.new_block(span);
     builder.finish(TerminatorKind::Goto(header), span);

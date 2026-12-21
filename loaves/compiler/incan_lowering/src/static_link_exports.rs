@@ -222,6 +222,7 @@ impl ScalarAccessor {
 
     /// Build the selected wrapper with the same checked static read and assignment used in ordinary bodies.
     pub(crate) fn lower(self, program: &ProgramContext) -> Result<(Function, Vec<ExternalFunction>), String> {
+        let header = self.externals(program)?;
         let Self {
             name,
             source,
@@ -262,6 +263,7 @@ impl ScalarAccessor {
                 owned: Vec::new(),
             },
         );
+        builder.native_claims = Some(crate::operation_cursor::OperationCursor::from_header(&header)?);
         builder.new_block(&span);
         let output = if store {
             persist_static_value(&mut builder, &global, place(1, &span), &span)?;

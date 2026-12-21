@@ -22,9 +22,7 @@ use crate::collections::{borrow_collection, collection_call, collection_referenc
 use crate::computed_statics::has_native_static_cell;
 use crate::decls::{has_derive, static_slot};
 use crate::element_places::{element_place_type, is_element_place};
-use crate::frame::{
-    Builder, literal, place_type, read_place, temporary, value_type,
-};
+use crate::frame::{Builder, literal, place_type, read_place, temporary, value_type};
 use crate::layout_types::native_source_type;
 use crate::list_iteration::shared_sequence_receiver;
 use crate::list_methods::{argument_value, borrowed_list_argument, call_destination, shared_receiver_place};
@@ -128,7 +126,7 @@ pub fn lower_sequence_builtin(
             builder.owned.push(local);
         }
     } else {
-        emit_list_declaration(builder, declaration, vec![reference], output, span);
+        emit_list_declaration(builder, declaration, vec![reference], output, span)?;
     }
     Ok(())
 }
@@ -271,7 +269,7 @@ pub fn lower_list_repeat(
             None => return Err("unsupported Body IR list_repeat spread".into()),
         }
     }
-    crate::builtins::emit_list_declaration(builder, declaration, operands, output, span);
+    crate::builtins::emit_list_declaration(builder, declaration, operands, output, span)?;
     Ok(())
 }
 
@@ -311,7 +309,7 @@ pub fn lower_list_concat(
     ];
     let declaration = list_concat_declaration(leaf, depth, span);
     let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
-    crate::builtins::emit_list_declaration(builder, declaration, operands, output, span);
+    crate::builtins::emit_list_declaration(builder, declaration, operands, output, span)?;
     Ok(())
 }
 
@@ -405,7 +403,7 @@ pub fn lower_truth_builtin(
             vec![reference],
             output,
             span,
-        );
+        )?;
         return Ok(());
     }
     Err("unsupported Body IR builtin Bool type".into())

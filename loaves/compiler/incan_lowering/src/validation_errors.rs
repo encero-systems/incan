@@ -1,13 +1,11 @@
 //! Plan construction and borrowed observation of the checked builtin validation error carrier.
 
-use incan_mir_plan_native::{CalleeKind, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
+use incan_mir_plan_native::{Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{ArgumentElement, Place as SourcePlace};
 
 use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::builtin_calls::fixed_arguments;
-use crate::callable_calls::lower_callable_result;
-use crate::calls::declared_call::emit_claimed_external;
 use crate::checked_values::scalar_place;
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::frame_runtime::FrameRuntimeCall;
@@ -39,21 +37,15 @@ pub fn lower_validation_error(
         return Err("unsupported Body IR validation error constructor destination".into());
     }
     if builder.operation_cursor.is_some() {
-        let claim = builder.require_operation(OperationInput::Primary)?;
+        let call = builder.require_operation(OperationInput::Primary)?.call(span)?;
         let operands = fixed_arguments(builder, arguments, span)?;
-        return emit_claimed_external(builder, &claim, operands, output, span);
+        return call.emit_result(builder, operands, output, span);
     }
     let runtime = FrameRuntimeCall::ValidationError { coded };
     let operands = fixed_arguments(builder, arguments, span)?;
-    builder.externals.push(runtime.declare(span));
-    lower_callable_result(
-        builder,
-        CalleeKind::External(runtime.path().into()),
-        operands,
-        output,
-        PlanType::ValidationError,
-        span,
-    )
+    builder
+        .claim_declared(runtime.declare(span), span)?
+        .emit_result(builder, operands, output, span)
 }
 
 /// Borrow an owned native validation error or preserve its existing shared reference without cloning its payload.

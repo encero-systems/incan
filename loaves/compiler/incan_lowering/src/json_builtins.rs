@@ -1,9 +1,7 @@
 //! The JSON builtin and the JSON protocol default: models and enums through their Serialize derive, scalars, text and
 //! lists through the runtime's serde boundary.
 
-use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
-};
+use incan_mir_plan_native::{ExternalFunction, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{
     ArgumentElement, BuiltinFnId, CallableTarget, Callee, Constant as SourceConstant, Operand as SourceOperand,
     Place as SourcePlace,
@@ -11,13 +9,10 @@ use incan_semantics_core::body_ir::{
 
 use internal_models_native::namespace_operation_sites::OperationInput;
 
-use crate::calls::declared_call::{claimed_external, emit_claimed_external};
 use crate::checked_values::scalar_place;
 use crate::element_places::is_element_place;
 use crate::enum_values::serialize_enum_operand;
-use crate::frame::{
-    Builder, drop_owned, forget_owned, place_type, read_place, terminate_call, value_type,
-};
+use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, value_type};
 use crate::list_methods::call_destination;
 use crate::list_values::{checked_list_argument, value_operand};
 use crate::lists::{is_list, require_list_shape};
@@ -76,9 +71,8 @@ fn write_claimed_json(
     result: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let claim = builder.require_operation(OperationInput::Primary)?;
-    let declaration = claimed_external(&claim, span)?;
-    let [parameter] = declaration.parameters.as_slice() else {
+    let call = builder.require_operation(OperationInput::Primary)?.call(span)?;
+    let [parameter] = call.parameters() else {
         return Err("checked JSON writer does not take one operand".into());
     };
     let argument = match parameter {
@@ -87,7 +81,7 @@ fn write_claimed_json(
         PlanType::StringRef => borrow_text_operand(builder, value, span)?,
         _ => value_operand(builder, value, span)?,
     };
-    emit_claimed_external(builder, &claim, vec![argument], result, span)
+    call.emit_result(builder, vec![argument], result, span)
 }
 
 /// Whether a JSON writer lends its one operand, rather than taking a scalar by value.
@@ -281,8 +275,7 @@ fn serialize_json_list(
         reference,
         result,
         span,
-    );
-    Ok(())
+    )
 }
 
 /// Borrow string text into serde's generic boundary, avoiding recursion through runtime's serialize_string wrapper.
@@ -293,8 +286,7 @@ fn serialize_json_text(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let operand = borrow_text_operand(builder, value, span)?;
-    serialize_model_call(builder, PlanType::String, PlanType::StringRef, operand, result, span);
-    Ok(())
+    serialize_model_call(builder, PlanType::String, PlanType::StringRef, operand, result, span)
 }
 
 /// Call the runtime's generic serialize over one shared reference; the produced text is a new owner.
@@ -305,9 +297,9 @@ fn serialize_model_call(
     argument: incan_mir_plan_native::Operand,
     result: Place,
     span: &SourceSpan,
-) {
+) -> Result<(), String> {
     let declaration = serialize_borrowed_declaration(owned, reference, span);
-    emit_serialize_borrowed(builder, declaration, argument, result, span);
+    emit_serialize_borrowed(builder, declaration, argument, result, span)
 }
 
 /// Close the same Serialize instantiation and borrowed signature used when rustc requests the body.
@@ -332,10 +324,8 @@ pub(crate) fn emit_serialize_borrowed(
     argument: incan_mir_plan_native::Operand,
     result: Place,
     span: &SourceSpan,
-) {
-    let local = result.local;
-    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
-    builder.externals.push(declaration);
-    terminate_call(builder, callee, vec![argument], result, span);
-    builder.owned.push(local);
+) -> Result<(), String> {
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, vec![argument], result, span)
 }

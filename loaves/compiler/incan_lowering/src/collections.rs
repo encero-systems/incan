@@ -2,15 +2,15 @@
 
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
-    assign as plan_assign, list_leaf_type,
+    ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+    list_leaf_type,
 };
 use incan_semantics_core::body_ir::{ArgumentElement, Operand as SourceOperand, OwnershipFact};
 use incan_semantics_core::{IncanPrimitiveType, IncanType, NumericTypeId};
 
 use crate::carrier_operands::element_plan_operand;
 use crate::dictionary_key_text::dictionary_key_text;
-use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, value_type};
+use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, value_type};
 use crate::layout_types::{collection_leaf, shared_receiver_type};
 use crate::lists::list_type_for_leaf;
 use crate::models::runtime_storage_marker;
@@ -154,7 +154,7 @@ pub(crate) fn emit_collection_declaration(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let admitted = admit_runtime_operands(builder, &declaration, operands, span)?;
-    emit_collection_result(builder, declaration, admitted, destination, span);
+    emit_collection_result(builder, declaration, admitted, destination, span)?;
     Ok(())
 }
 
@@ -187,15 +187,17 @@ fn emit_collection_result(
     admitted: Vec<Operand>,
     destination: Place,
     span: &SourceSpan,
-) {
+) -> Result<(), String> {
     let result = &declaration.return_type;
     let owned_result = *result == PlanType::String || is_owned_collection(result);
     let local = destination.local;
-    let callee = register_collection_declaration(builder, declaration);
-    terminate_call(builder, callee, admitted, destination, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, admitted, destination, span)?;
     if owned_result {
         builder.owned.push(local);
     }
+    Ok(())
 }
 
 /// Supply the same missing-key formatter for ordinary indexing and indexing under a static guard.
@@ -212,26 +214,6 @@ pub(crate) fn dictionary_index_formatter_reference(
     let key = leaf_type(key);
     let reference = shared_receiver_type(key.clone())?;
     Ok(Some((key, reference)))
-}
-
-/// Declare one hashed runtime operation with exactly its checked generic instantiation, and name it as a callee.
-pub fn declare_collection_runtime(
-    builder: &mut Builder,
-    ty: &PlanType,
-    operation: &str,
-    parameters: Vec<PlanType>,
-    result: PlanType,
-    span: &SourceSpan,
-) -> Result<CalleeKind, String> {
-    let declared = collection_declaration(ty, operation, parameters, result, span)?;
-    Ok(register_collection_declaration(builder, declared))
-}
-
-/// Register one exact hashed runtime ABI and produce the matching instantiated callee.
-pub(crate) fn register_collection_declaration(builder: &mut Builder, declared: ExternalFunction) -> CalleeKind {
-    let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
-    builder.externals.push(declared);
-    callee
 }
 
 /// Declare one hashed collection operation from its checked carrier and exact runtime signature.
@@ -363,9 +345,9 @@ fn emit_insert(
     operands.extend(admitted);
     let unit = temporary(builder, PlanType::Unit, span);
     let declaration = declaration()?;
-    let callee = register_collection_declaration(builder, declaration);
-    terminate_call(builder, callee, operands, unit, span);
-    Ok(())
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, operands, unit, span)
 }
 
 /// Declare the insert ABI of the checked set or dictionary, including the exclusive receiver.
@@ -383,8 +365,9 @@ pub fn begin_collection(builder: &mut Builder, destination: &Place, span: &Sourc
     }
     let output = temporary(builder, ty.clone(), span);
     let declaration = empty_collection_declaration(&ty, span)?;
-    let callee = register_collection_declaration(builder, declaration);
-    terminate_call(builder, callee, Vec::new(), output.clone(), span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, Vec::new(), output.clone(), span)?;
     builder.owned.push(output.local);
     Ok(output)
 }

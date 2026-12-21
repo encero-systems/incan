@@ -125,8 +125,8 @@ pub fn lower_static_sdk_method(
     };
     let result = forwarder.result().clone();
     let name = forwarder.name().to_owned();
-    builder.externals.push(forwarder.external());
-    synthesize(builder, forwarder.lower());
+    let method = builder.claim_declared(forwarder.external(), span)?.callee(builder);
+    synthesize(builder, forwarder.lower(method));
     let owner_module = static_owner(&builder.program.statics[slot]);
     initialize_module_statics(builder, &owner_module, span)?;
     let output = call_destination(builder, destination, result.clone(), span)?;

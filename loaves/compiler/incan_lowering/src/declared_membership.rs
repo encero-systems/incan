@@ -9,7 +9,6 @@ use incan_semantics_core::body_ir::{ArgumentElement, Operand as SourceOperand, P
 use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::call_arguments::call_argument_operand;
-use crate::calls::emit_instantiated_external;
 use crate::collections::{borrow_collection, is_collection};
 use crate::frame::{Builder, read_place, value_type};
 use crate::list_iteration::shared_sequence_receiver;
@@ -67,7 +66,9 @@ pub(crate) fn lower(
     if hashed {
         crate::collections::emit_collection_declaration(builder, declaration, operands, output.clone(), span)?;
     } else {
-        emit_instantiated_external(builder, declaration, operands, output.clone())?;
+        builder
+            .claim_declared(declaration, span)?
+            .emit_result(builder, operands, output.clone(), span)?;
     }
     if negated {
         let value = read_place(output.clone(), false, span);
@@ -113,7 +114,7 @@ fn member_view(
         declaration,
         false,
         span,
-    ))
+    )?)
 }
 
 /// Identify the checked local receiver shapes whose declaration must issue a predicate.

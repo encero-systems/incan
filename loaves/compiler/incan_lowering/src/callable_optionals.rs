@@ -253,7 +253,8 @@ fn lower_optional_adapter(
         };
         operands.push(operand);
     }
-    let callee = adapter.implementation.clone();
+    let declaration = crate::function_items::item_declaration(builder, &adapter.item, &adapter.inputs_and_result, span);
+    let callee = crate::function_items::item_callee(&mut lifted, &adapter.item, declaration, span)?;
     let output = temporary(&mut lifted, result.clone(), span);
     lower_callable_result(&mut lifted, callee, operands, output.clone(), result.clone(), span)?;
     finish_return(&mut lifted, read_place(output, owns_argument(result), span), span)?;

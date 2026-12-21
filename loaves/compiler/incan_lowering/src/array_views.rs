@@ -1,11 +1,11 @@
 //! Materialize checked native array-to-slice borrows through the canonical core view traits.
 
 use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
+    ExternalFunction, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::OwnershipFact;
 
-use crate::frame::{Builder, place_type, read_place, temporary, terminate_call};
+use crate::frame::{Builder, place_type, read_place, temporary};
 
 /// Borrow only an exact checked array element carrier, retaining exclusive authority for mutable views.
 pub fn borrow_array_slice(
@@ -56,9 +56,9 @@ pub fn borrow_array_slice(
         reference = read_place(borrowed, mutable, span);
     }
     let output = temporary(builder, declaration.return_type.clone(), span);
-    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
-    builder.externals.push(declaration);
-    terminate_call(builder, callee, vec![reference], output.clone(), span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, vec![reference], output.clone(), span)?;
     Ok(Some(read_place(output, mutable, span)))
 }
 

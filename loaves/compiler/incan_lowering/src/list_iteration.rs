@@ -11,7 +11,6 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::builtins::list_call;
-use crate::calls::{emit_instantiated_external, instantiated_external_call};
 use crate::checked_values::scalar_place;
 use crate::collections::{collection_arguments, is_owned_collection};
 use crate::element_borrows::{mutable_element_place, shared_iteration_place, shared_list_element};
@@ -152,11 +151,11 @@ fn frozen_dictionary_value(
         .ok_or("unsupported Body IR direct frozen dictionary entry")?;
     let value_type = declaration.return_type.clone();
     let raw = temporary(builder, value_type.clone(), span);
-    emit_instantiated_external(
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        declaration,
         vec![read_place(receiver, false, span), key],
         raw.clone(),
+        span,
     )?;
     if snapshot_owns(&value_type) {
         builder.owned.push(raw.local);
@@ -245,11 +244,11 @@ pub fn frozen_dictionary_contains(
     };
     let receiver = collection_read_storage(builder, receiver, span)?;
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
-    emit_instantiated_external(
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        declaration,
         vec![read_place(receiver, false, span), key],
         output.clone(),
+        span,
     )?;
     if negated {
         negate(builder, output, span);
@@ -286,7 +285,9 @@ pub fn frozen_list_snapshot(builder: &mut Builder, value: Operand, span: &Source
     let ty = value_type(builder, &value)?;
     let declaration = frozen_list_snapshot_declaration(ty, span)?;
     let output = temporary(builder, declaration.return_type.clone(), span);
-    emit_instantiated_external(builder, declaration, vec![value], output.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![value], output.clone(), span)?;
     builder.owned.push(output.local);
     Ok(output)
 }
@@ -584,7 +585,9 @@ fn bind_frozen_item(
     let declaration = frozen_cursor_item_declaration(name, elements, &element, span)?;
     let reference = declaration.return_type.clone();
     let item = temporary(builder, reference.clone(), span);
-    emit_instantiated_external(builder, declaration, vec![receiver, position], item.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![receiver, position], item.clone(), span)?;
     let target_type = place_type(&builder.locals, &target);
     drop_owned(builder, target.local, span);
     if target_type == reference {
@@ -748,7 +751,7 @@ fn in_place_item(
         vec![exclusive_list, position],
         item.clone(),
         span,
-    );
+    )?;
     Ok(())
 }
 

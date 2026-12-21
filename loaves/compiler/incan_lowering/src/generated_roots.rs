@@ -52,10 +52,7 @@ impl GeneratedRoot {
         intrinsics: &[EnumDeclaration],
     ) -> Result<LoweredFrame, String> {
         let (function, externals) = match self {
-            Self::CheckedJson(root) => {
-                let (function, external) = root.lower(constructors, module, intrinsics)?;
-                (function, vec![external])
-            }
+            Self::CheckedJson(root) => root.lower(constructors, module, intrinsics)?,
             Self::StringConversion(root) => root.lower(constructors, module, intrinsics)?,
         };
         Ok((function, externals, Vec::new(), Vec::new()))

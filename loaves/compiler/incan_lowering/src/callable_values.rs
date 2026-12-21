@@ -469,18 +469,16 @@ pub fn register_callable_item(
     let registered = temporary(builder, PlanType::Bool, span);
     let declaration = callable_registration_declaration(READ_REGISTRATION, span)
         .ok_or("missing native callable registration read")?;
-    builder
-        .claim_declared(declaration, span)?
-        .emit(
-            builder,
-            vec![
-                unit_operand(span),
-                literal(Constant::Int(slot), span),
-                literal(Constant::Bool(false), span),
-            ],
-            registered.clone(),
-            span,
-        )?;
+    builder.claim_declared(declaration, span)?.emit(
+        builder,
+        vec![
+            unit_operand(span),
+            literal(Constant::Int(slot), span),
+            literal(Constant::Bool(false), span),
+        ],
+        registered.clone(),
+        span,
+    )?;
     let register = builder.new_block(span);
     let after = builder.new_block(span);
     builder.finish(
@@ -492,18 +490,16 @@ pub fn register_callable_item(
     let marked = temporary(builder, PlanType::Unit, span);
     let declaration = callable_registration_declaration(WRITE_REGISTRATION, span)
         .ok_or("missing native callable registration write")?;
-    builder
-        .claim_declared(declaration, span)?
-        .emit(
-            builder,
-            vec![
-                unit_operand(span),
-                literal(Constant::Int(slot), span),
-                literal(Constant::Bool(true), span),
-            ],
-            marked,
-            span,
-        )?;
+    builder.claim_declared(declaration, span)?.emit(
+        builder,
+        vec![
+            unit_operand(span),
+            literal(Constant::Int(slot), span),
+            literal(Constant::Bool(true), span),
+        ],
+        marked,
+        span,
+    )?;
     builder.finish(TerminatorKind::Goto(after), span);
     builder.select(after);
     Ok(())
@@ -534,14 +530,12 @@ fn register_callable_name(builder: &mut Builder, value: Operand, name: &str, spa
     let output = temporary(builder, PlanType::Unit, span);
     let declaration = callable_registration_declaration(REGISTER_CALLABLE_NAME, span)
         .ok_or("missing native callable name registration")?;
-    builder
-        .claim_declared(declaration, span)?
-        .emit(
-            builder,
-            vec![read_place(module, true, span), address, read_place(label, true, span)],
-            output,
-            span,
-        )?;
+    builder.claim_declared(declaration, span)?.emit(
+        builder,
+        vec![read_place(module, true, span), address, read_place(label, true, span)],
+        output,
+        span,
+    )?;
     Ok(())
 }
 
@@ -872,7 +866,9 @@ fn boxed_callable_adopter(
     let declaration = crate::model_construction::box_value_declaration(carrier, span);
     let boxed = declaration.return_type.clone();
     let owner = temporary(builder, boxed.clone(), span);
-    crate::calls::emit_instantiated_external(builder, declaration, vec![value], owner.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![value], owner.clone(), span)?;
     unsize_callable(builder, read_place(owner, true, span), boxed, view, span)
 }
 

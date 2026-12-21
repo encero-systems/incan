@@ -757,6 +757,7 @@ pub fn lifted_frame<'a>(
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
         operation_cursor: None,
+        native_claims: builder.lend_claims(),
         operation_helpers: None,
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
@@ -1130,7 +1131,7 @@ fn environment_operand(builder: &mut Builder, slot: i64, span: &SourceSpan) -> R
         vec![reference],
         copy.clone(),
         span,
-    );
+    )?;
     builder.owned.push(copy.local);
     Ok((read_place(copy, true, span), ty))
 }

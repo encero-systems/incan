@@ -12,7 +12,7 @@ use crate::async_::construct_boxed_future;
 use crate::builtin_calls::lower_runtime_helper;
 use crate::c_bridges::lower_checked_bridge;
 use crate::call_arguments::{CallFrame, SlotPolicy, call_parameter_type, has_defaulted_slots, ordered_slot_operands};
-use crate::callable_calls::{checked_type_arguments, lower_callable_result, lower_named_target};
+use crate::callable_calls::{checked_type_arguments, lower_named_target};
 use crate::callable_values::lower_callable_value;
 use crate::closures::return_representation;
 use crate::defaults::{DefaultCall, default_arguments, library_default_arguments};
@@ -427,7 +427,7 @@ pub fn library_call_operands(
     ordered_slot_operands(builder, binding, arguments, types, span, &policy)
 }
 
-/// Declare one selected external signature and preserve owned-result replacement and cleanup.
+/// Claim one selected external signature and preserve owned-result replacement and cleanup.
 #[allow(clippy::too_many_arguments)]
 pub fn instantiated_external_call(
     builder: &mut Builder,
@@ -446,21 +446,9 @@ pub fn instantiated_external_call(
         return_type: result,
         span: span.clone(),
     };
-    emit_instantiated_external(builder, declaration, operands, output)
-}
-
-/// Emit a prepared external ABI without reselecting its type arguments or result ownership.
-pub(crate) fn emit_instantiated_external(
-    builder: &mut Builder,
-    declaration: ExternalFunction,
-    operands: Vec<Operand>,
-    output: Place,
-) -> Result<(), String> {
-    let callee = crate::frame::declared_callee(&declaration);
-    let span = declaration.span.clone();
-    let result = declaration.return_type.clone();
-    builder.externals.push(declaration);
-    lower_callable_result(builder, callee, operands, output, result, &span)
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output, span)
 }
 
 /// Use the body's parameter types when materializing arguments in source order.

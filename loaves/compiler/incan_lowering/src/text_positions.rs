@@ -272,10 +272,10 @@ pub(crate) fn checkpoint_declaration(span: &SourceSpan) -> incan_mir_plan_native
 }
 
 /// Allocate an empty, lazy index for each invariant string the loop indexes, sharing any enclosing loop's index.
-pub fn enter(builder: &mut Builder, body: &Block, start: usize, span: &SourceSpan) -> usize {
+pub fn enter(builder: &mut Builder, body: &Block, start: usize, span: &SourceSpan) -> Result<usize, String> {
     let enclosing = builder.text_positions.len();
     if builder.in_unsafe_region {
-        return enclosing;
+        return Ok(enclosing);
     }
     let records = builder.checked_text_loops.clone().filter(|_| builder.local_offset == 0);
     let unrecorded;
@@ -295,10 +295,10 @@ pub fn enter(builder: &mut Builder, body: &Block, start: usize, span: &SourceSpa
         }
         let declaration = checkpoint_declaration(span);
         let positions = temporary(builder, declaration.return_type.clone(), span);
-        crate::builtins::emit_list_declaration(builder, declaration, Vec::new(), positions.clone(), span);
+        crate::builtins::emit_list_declaration(builder, declaration, Vec::new(), positions.clone(), span)?;
         builder.text_positions.push((slot, positions.local));
     }
-    enclosing
+    Ok(enclosing)
 }
 
 /// End caches owned by this loop after its last reachable exit. Returns and unwinds use normal owner cleanup.

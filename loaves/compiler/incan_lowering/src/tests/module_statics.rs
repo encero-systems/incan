@@ -112,11 +112,11 @@ fn a_static_added_to_another_module_keeps_a_module_s_initializer_and_its_saved_f
         let key = *cells.first().ok_or("missing checked fixture module storage")?;
         Ok::<_, String>(ModuleInitializer::checked(owner, key, cells, &span()))
     };
-    let second = initializer(&after_index, &beta)?.lower();
+    let second = initializer(&after_index, &beta)?.lower()?;
     assert_eq!(planned_calls(&saved), [second.name.clone()]);
     assert_eq!(second.name, initializer(&before_index, &beta)?.signature().name);
     // Each module keeps its own initializer.
-    let first = initializer(&after_index, &alpha)?.lower();
+    let first = initializer(&after_index, &alpha)?.lower()?;
     assert_ne!(first.name, second.name);
     Ok(())
 }
@@ -162,10 +162,10 @@ fn computed_static_storage_omits_initializer_execution() -> Result<(), String> {
 
 /// Exercise both copied scalar loads from the joined declarations before executing their binary instruction.
 fn checked_binary_storage_operands() -> Result<(), String> {
+    use incan_mir_plan_native::operation_recipe::{CallOperation, OperationEffect, OperationRoute};
     use incan_semantics_core::body_ir::{
         BinOp, GlobalPlace, GlobalWritePolicy, LocalDecl, LocalId, LocalOrigin, OwnershipFact, Place, Rvalue, ScopeId,
     };
-    use incan_mir_plan_native::operation_recipe::{CallOperation, OperationEffect, OperationRoute};
     use internal_models_native::namespace_operation_sites::{LexicalComponent, LexicalSite, OperationInput};
 
     use crate::decorator_caches::DecoratorFrame;

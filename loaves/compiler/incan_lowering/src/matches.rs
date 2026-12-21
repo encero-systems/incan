@@ -1115,7 +1115,7 @@ fn exclusive_element(builder: &mut Builder, source: &SourcePlace, span: &SourceS
         arguments,
         reference.clone(),
         span,
-    );
+    )?;
     Ok(Place {
         local: reference.local,
         projection: Projection::Deref(element),

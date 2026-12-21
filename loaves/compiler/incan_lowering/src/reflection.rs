@@ -13,8 +13,8 @@ use crate::builtins::list_call;
 use crate::checked_values::scalar_place;
 use crate::formatting::display_plan_value;
 use crate::frame::{
-    Builder, appended_field, drop_owned, place_type, read_place, temporary, terminate_call,
-    track_rvalue_moves, value_type,
+    Builder, appended_field, drop_owned, place_type, read_place, temporary, terminate_call, track_rvalue_moves,
+    value_type,
 };
 use crate::layout_types::native_source_type;
 use crate::list_values::append_list_value;
@@ -427,7 +427,7 @@ fn reflect_items(builder: &mut Builder, reflected: &Reflected, output: Place, sp
         Vec::new(),
         output.clone(),
         span,
-    );
+    )?;
     for slot in &reflected.fields {
         let field = reflected_field(builder, reflected.owner, &reflected.receiver, *slot, span)?;
         let value = field_value(builder, field, reflected.string, &expected, span)?;

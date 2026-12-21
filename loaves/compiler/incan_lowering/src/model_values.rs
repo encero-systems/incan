@@ -12,8 +12,6 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
-use crate::callable_calls::lower_callable_result;
-use crate::calls::emit_instantiated_external;
 use crate::checked_values::scalar_place;
 use crate::decls::{has_derive, library_item};
 use crate::element_places::{element_place_type, is_element_place};
@@ -129,7 +127,9 @@ fn compare_places(
         borrow_model(builder, first, &ty, span)?,
         borrow_model(builder, second, &ty, span)?,
     ];
-    emit_instantiated_external(builder, declaration, arguments, destination)?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, arguments, destination, span)?;
     Ok(true)
 }
 
@@ -282,7 +282,7 @@ pub fn serialize_model_operand(
     let argument = borrow_model(builder, place, &ty, span)?;
     let reference = PlanType::ModelRef(*owner, name.clone());
     let declaration = crate::json_builtins::serialize_borrowed_declaration(ty, reference, span);
-    crate::json_builtins::emit_serialize_borrowed(builder, declaration, argument, destination, span);
+    crate::json_builtins::emit_serialize_borrowed(builder, declaration, argument, destination, span)?;
     Ok(true)
 }
 
@@ -399,11 +399,11 @@ pub fn lower_model_from_json(
     require_parsed_result(builder, &result, &ty)?;
     let incoming = builder.owned.clone();
     let text = text_argument(builder, arguments, 0, span)?;
-    let declaration = deserialize_model_declaration(ty, result.clone(), span);
-    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
-    builder.externals.push(declaration);
+    let declaration = deserialize_model_declaration(ty, result, span);
     let local = output.local;
-    lower_callable_result(builder, callee, vec![text], output, result, span)?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![text], output, span)?;
     drop_borrowed_text_temporaries(builder, &incoming, local, span);
     Ok(())
 }

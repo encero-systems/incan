@@ -237,7 +237,7 @@ pub fn append_generator_constructor(
     if generator {
         functions.push(
             declare_generator_constructor(constructors, module, body, source, file, intrinsics)?
-                .lower()
+                .lower()?
                 .into(),
         );
     }
@@ -324,7 +324,7 @@ impl GeneratorConstructor {
     }
 
     /// Construct just this lazy runtime wrapper without executing any of the checked producer's statements.
-    pub(crate) fn lower(self) -> Function {
+    pub(crate) fn lower(self) -> Result<Function, String> {
         let Self {
             name,
             parameters,
@@ -333,6 +333,7 @@ impl GeneratorConstructor {
             validation,
         } = self;
         let span = &spawn.span;
+        let issued = crate::operation_cursor::OperationCursor::from_header(&validation)?;
         let output = plan_place(0, span);
         let mut locals = vec![Local {
             ty: result.clone(),
@@ -351,22 +352,15 @@ impl GeneratorConstructor {
             if parameter_declaration.ty == PlanType::F32
                 && let Some(validation) = &validation
             {
-                let checked = Callee {
-                    kind: crate::frame::declared_callee(validation),
-                    span: span.clone(),
-                };
                 let next = plan_index(blocks.len()) + 1;
-                blocks.push(plan_block(
-                    Vec::new(),
-                    TerminatorKind::Call(
-                        checked,
-                        vec![read_place(parameter.clone(), false, span)],
-                        parameter,
-                        next,
-                        Unwind::Continue,
-                    ),
+                let validate = issued.claim_header(validation, span)?.terminator(
+                    vec![read_place(parameter.clone(), false, span)],
+                    parameter,
+                    next,
+                    Unwind::Continue,
                     span,
-                ));
+                )?;
+                blocks.push(plan_block(Vec::new(), validate, span));
             }
         }
         let span = span.clone();
@@ -377,7 +371,7 @@ impl GeneratorConstructor {
             &span,
         ));
         blocks.push(plan_block(Vec::new(), TerminatorKind::Return, &span));
-        Function::new(name, parameters, result, locals, blocks, span)
+        Ok(Function::new(name, parameters, result, locals, blocks, span))
     }
 }
 
@@ -451,11 +445,11 @@ pub(crate) fn emit_generator_declaration(
     declaration: ExternalFunction,
     operands: Vec<Operand>,
     output: Place,
-) {
-    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+) -> Result<(), String> {
     let span = declaration.span.clone();
-    builder.externals.push(declaration);
-    terminate_call(builder, callee, operands, output, &span);
+    builder
+        .claim_declared(declaration, &span)?
+        .emit_unowned(builder, operands, output, &span)
 }
 
 /// Select the allocation, poll and item read used by an ordinary lazy generator cursor.
@@ -494,7 +488,7 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
     };
     let [allocate, poll, read] = generator_poll_declarations(&leaf, depth, span);
     let storage = temporary(builder, allocate.return_type.clone(), span);
-    emit_generator_declaration(builder, allocate, Vec::new(), storage.clone());
+    emit_generator_declaration(builder, allocate, Vec::new(), storage.clone())?;
     builder.owned.push(storage.local);
     let buffer_type = PlanType::ListMutRef(leaf.clone(), depth + 1);
     let item_reference = temporary(builder, buffer_type.clone(), span);
@@ -510,7 +504,7 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
         poll,
         vec![reference, read_place(item_reference, true, span)],
         available.clone(),
-    );
+    )?;
     let exhausted = builder.new_block(span);
     let selected = builder.new_block(span);
     // The selected branch resumes from the owners live before the exhausted branch drops the poll buffer.
@@ -538,7 +532,7 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
         read,
         vec![read_place(final_reference, true, span)],
         output.clone(),
-    );
+    )?;
     if owns_item {
         builder.owned.push(output.local);
     }
@@ -574,7 +568,7 @@ mod tests {
             },
             validation: Some(validation),
         };
-        let function = constructor.lower();
+        let function = constructor.lower()?;
         let Some(TerminatorKind::Call(callee, ..)) = function.blocks.first().map(|block| &block.terminator.kind) else {
             return Err("the constructor does not validate its f32 input first".into());
         };

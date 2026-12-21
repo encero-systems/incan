@@ -1,11 +1,10 @@
 //! Copy or clone the active payload using its exact native storage.
 
 use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, Operand as PlanOperand, Place, PlanType, RvalueKind, SourceSpan,
-    assign as plan_assign,
+    ExternalFunction, Operand as PlanOperand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
 };
 
-use crate::frame::{Builder, place_type, read_place, temporary, terminate_call, track_rvalue_moves};
+use crate::frame::{Builder, place_type, read_place, temporary, track_rvalue_moves};
 use crate::frozen_plan::frozen_observation_type;
 use crate::numerics::numeric_carrier;
 use crate::text_plan::clone_text;
@@ -25,7 +24,7 @@ pub fn carrier_payload_value(builder: &mut Builder, place: Place, span: &SourceS
     let Some(declaration) = declaration else {
         return Ok(read_place(place, false, span));
     };
-    let output = emit_borrowed_native_value(builder, place, declaration, span);
+    let output = emit_borrowed_native_value(builder, place, declaration, span)?;
     Ok(read_place(output, true, span))
 }
 
@@ -108,7 +107,7 @@ pub fn borrowed_native_value(
     reference_type: PlanType,
     result_type: PlanType,
     span: &SourceSpan,
-) -> Place {
+) -> Result<Place, String> {
     let declaration = ExternalFunction {
         path: path.to_owned(),
         type_arguments: vec![ty],
@@ -125,19 +124,16 @@ pub(super) fn emit_borrowed_native_value(
     source: Place,
     declaration: ExternalFunction,
     span: &SourceSpan,
-) -> Place {
+) -> Result<Place, String> {
     let reference = temporary(builder, declaration.parameters[0].clone(), span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(source), span));
     let output = temporary(builder, declaration.return_type.clone(), span);
-    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
-    builder.externals.push(declaration);
-    terminate_call(
+    builder.claim_declared(declaration, span)?.emit_unowned(
         builder,
-        callee,
         vec![read_place(reference, false, span)],
         output.clone(),
         span,
-    );
+    )?;
     builder.owned.push(output.local);
-    output
+    Ok(output)
 }

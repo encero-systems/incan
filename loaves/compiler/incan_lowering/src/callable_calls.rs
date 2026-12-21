@@ -369,22 +369,23 @@ pub(crate) fn emit_open_checked_call(
     result: PlanType,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let CalleeKind::Instantiated(path, type_arguments) = &callee else {
+    let CalleeKind::Instantiated(path, type_arguments) = callee else {
         return Err("open native call did not retain its checked type arguments".into());
     };
     let parameters = operands
         .iter()
         .map(|operand| value_type(builder, operand))
         .collect::<Result<_, _>>()?;
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: type_arguments.clone(),
+    let declaration = ExternalFunction {
+        path,
+        type_arguments,
         parameters,
         return_type: result.clone(),
         span: span.clone(),
-    });
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    lower_callable_result(builder, callee, operands, output, result, span)
+    };
+    let call = builder.claim_declared(declaration, span)?;
+    let output = call_destination(builder, destination, result, span)?;
+    call.emit_result(builder, operands, output, span)
 }
 
 /// Authenticate an exact retained adapter slot before inspecting an unrelated call's operands.
@@ -548,6 +549,21 @@ pub fn lower_callable_result(
     result_type: PlanType,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    deliver_callable_result(builder, output, result_type, span, |builder, result| {
+        terminate_call(builder, callee, operands, result, span);
+        Ok(())
+    })
+}
+
+/// Deliver one call's `result_type` into `output` through the steps `lower_callable_result` names. `call` terminates
+/// the block with the call into the place it is given.
+pub(crate) fn deliver_callable_result(
+    builder: &mut Builder,
+    output: Place,
+    result_type: PlanType,
+    span: &SourceSpan,
+    call: impl FnOnce(&mut Builder, Place) -> Result<(), String>,
+) -> Result<(), String> {
     let owned_closure = matches!(result_type, PlanType::Closure(_) | PlanType::BorrowingClosure(_));
     let whole = output.projection == incan_mir_plan_native::Projection::Whole;
     if owned_closure && !whole {
@@ -570,7 +586,7 @@ pub fn lower_callable_result(
     {
         // 1. Materialize the result in its declared return carrier.
         let result = temporary(builder, result_type, span);
-        terminate_call(builder, callee, operands, result.clone(), span);
+        call(builder, result.clone())?;
         builder.owned.push(result.local);
         // 2. Convert the checked boundary before replacing the old destination.
         let target_type = place_type(&builder.locals, &output);
@@ -582,7 +598,7 @@ pub fn lower_callable_result(
         builder.emit(plan_assign(output, RvalueKind::Use(value), span));
         builder.owned.push(local);
     } else {
-        terminate_call(builder, callee, operands, output, span);
+        call(builder, output)?;
     }
     Ok(())
 }

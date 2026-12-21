@@ -96,7 +96,9 @@ pub fn source_generator(builder: &mut Builder, value: Operand, span: &SourceSpan
         _ => return Err("unsupported Body IR generator expression source".into()),
     };
     let output = temporary(builder, declaration.return_type.clone(), span);
-    crate::calls::emit_instantiated_external(builder, declaration, vec![value], output.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![value], output.clone(), span)?;
     builder.owned.push(output.local);
     Ok(read_place(output, true, span))
 }
@@ -247,7 +249,9 @@ pub(crate) fn construct_chain(
     let result = builder.locals[table_position(output.local)].ty.clone();
     let source_type = value_type(builder, &source)?;
     let declaration = chain_declaration(item, captures, source_type, result, span)?;
-    crate::calls::emit_instantiated_external(builder, declaration, vec![source, step], output)
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![source, step], output, span)
 }
 
 /// Declare a native chain from its checked item, adapter and output carriers.
@@ -303,7 +307,12 @@ pub fn step_result(builder: &mut Builder, accepted: Option<Operand>, span: &Sour
         return Err("unsupported Body IR generator expression element coercion".into());
     }
     let output = temporary(builder, declaration.return_type.clone(), span);
-    crate::calls::emit_instantiated_external(builder, declaration, accepted.into_iter().collect(), output.clone())?;
+    builder.claim_declared(declaration, span)?.emit_result(
+        builder,
+        accepted.into_iter().collect(),
+        output.clone(),
+        span,
+    )?;
     Ok(read_place(output, true, span))
 }
 

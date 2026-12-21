@@ -843,8 +843,8 @@ fn retain_governed_body(
         "",
     )?;
     let mut called = symbol.clone();
-    let callee = CalleeKind::Planned(symbol.clone());
-    if let Some(adapter) = RuntimeAdapter::declare(module, external, &parameters, &result, &symbol, &callee)? {
+    let forwarded = || crate::runtime_frames::ForwardedFrame::Instance(symbol.clone());
+    if let Some(adapter) = RuntimeAdapter::declare(module, external, &parameters, &result, &symbol, forwarded)? {
         called = adapter.signature().name.to_owned();
         retain_runtime_adapter(functions, adapter)?;
     }

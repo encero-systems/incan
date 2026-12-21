@@ -6,7 +6,6 @@ use incan_mir_plan_native::{
 };
 
 use crate::builtins::emit_list_declaration;
-use crate::calls::emit_instantiated_external;
 use crate::element_borrows::shared_list_element;
 use crate::frame::{Builder, literal, place_type, read_place, temporary};
 use crate::list_values::list_borrow;
@@ -205,7 +204,7 @@ fn list_length(builder: &mut Builder, value: Place, span: &SourceSpan) -> Result
         vec![reference],
         output.clone(),
         span,
-    );
+    )?;
     Ok(read_place(output, false, span))
 }
 
@@ -220,21 +219,15 @@ fn compare_elements(builder: &mut Builder, left: Place, right: Place, span: &Sou
     if is_text(&left_type) && is_text(&right_type) {
         let (first, first_type) = text_argument(builder, left, &left_type, span);
         let (second, second_type) = text_argument(builder, right, &right_type, span);
-        emit_instantiated_external(
-            builder,
-            text_equality_declaration([first_type, second_type], span),
-            vec![first, second],
-            output.clone(),
-        )?;
+        builder
+            .claim_declared(text_equality_declaration([first_type, second_type], span), span)?
+            .emit_result(builder, vec![first, second], output.clone(), span)?;
     } else {
         let first = bytes_view(builder, left, &left_type, span)?;
         let second = bytes_view(builder, right, &right_type, span)?;
-        emit_instantiated_external(
-            builder,
-            byte_equality_declaration(span),
-            vec![first, second],
-            output.clone(),
-        )?;
+        builder
+            .claim_declared(byte_equality_declaration(span), span)?
+            .emit_result(builder, vec![first, second], output.clone(), span)?;
     }
     Ok(read_place(output, false, span))
 }
@@ -252,11 +245,11 @@ pub(super) fn bytes_view(
         let reference = temporary(builder, reference_type.clone(), span);
         builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(value), span));
         let output = temporary(builder, PlanType::SliceRef(vec![PlanType::U8]), span);
-        emit_instantiated_external(
+        builder.claim_declared(declaration, span)?.emit_result(
             builder,
-            declaration,
             vec![read_place(reference, false, span)],
             output.clone(),
+            span,
         )?;
         return Ok(read_place(output, false, span));
     }

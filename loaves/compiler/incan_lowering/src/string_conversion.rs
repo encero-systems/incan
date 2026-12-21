@@ -169,20 +169,25 @@ impl StringConversionRoot {
             owner,
             index,
             callee,
-            mut runtime,
+            runtime,
         } = self;
         let span = &span;
         let mut builder = owned_string_frame(constructors.clone(), module, &name, result.clone(), intrinsics, span);
+        builder.native_claims = Some(crate::operation_cursor::OperationCursor::from_header(&runtime)?);
         let payload = temporary(&mut builder, underlying, span);
         if let Some(callee) = callee {
             let parsed = temporary(&mut builder, underlying_result, span);
-            terminate_call(
-                &mut builder,
-                callee,
-                vec![read_place(plan_place(1, span), true, span)],
-                parsed.clone(),
-                span,
-            );
+            let text = vec![read_place(plan_place(1, span), true, span)];
+            match runtime.first() {
+                // The leaf parser is the call the header issued; a named edge calls its validated local root.
+                Some(parser) => builder.claim_declared(parser.clone(), span)?.emit_unowned(
+                    &mut builder,
+                    text,
+                    parsed.clone(),
+                    span,
+                )?,
+                None => terminate_call(&mut builder, callee, text, parsed.clone(), span),
+            }
             builder.owned.push(parsed.local);
             propagate_result(&mut builder, parsed, payload.clone(), span)?;
         } else {
@@ -213,8 +218,7 @@ impl StringConversionRoot {
             builder.blocks,
             span.clone(),
         );
-        runtime.append(&mut builder.externals);
-        Ok((function, runtime))
+        Ok((function, builder.externals))
     }
 }
 
@@ -369,12 +373,10 @@ pub fn string_conversion_callee(
         let claim = builder.require_operation(OperationInput::Callee)?;
         let (callee, result) = crate::calls::declared_call::closed_signature(&claim)?;
         let (callee, result) = (callee.clone(), result.clone());
-        if !matches!(callee, CalleeKind::Planned(_)) {
-            builder
-                .externals
-                .push(crate::calls::declared_call::claimed_external(&claim, span)?);
+        if matches!(callee, CalleeKind::Planned(_)) {
+            return Ok(Some((callee, result)));
         }
-        return Ok(Some((callee, result)));
+        return Ok(Some((claim.call(span)?.callee(builder), result)));
     }
     let closed = substitute(receiver, &builder.type_parameters, &builder.type_arguments)?;
     let output = conversion_result(closed.clone());
@@ -388,7 +390,10 @@ pub fn string_conversion_callee(
         "",
     )?;
     let (kind, external) = conversion_callee(module, &closed, &result, span)?;
-    builder.externals.extend(external);
+    let kind = match external {
+        Some(external) => builder.claim_declared(external, span)?.callee(builder),
+        None => kind,
+    };
     Ok(Some((kind, result)))
 }
 

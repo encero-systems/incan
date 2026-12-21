@@ -16,7 +16,6 @@ use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, canonical_mod
 
 use crate::decorator_caches::DecoratorDeclaration;
 use crate::frame::{Builder, literal, temporary, terminate_call};
-use crate::operation_cursor::ClaimedCall;
 use crate::plan_indices::plan_index;
 
 const BEGIN_MODULE_INITIALIZATION: &str = "incan_native_runtime::begin_unit_module_initialization";
@@ -166,7 +165,9 @@ mod initializer_tests {
     /// Each forced static of the claimed frame unwinds into one cleanup block that releases the claim and resumes.
     #[test]
     fn a_claimed_initializer_releases_its_claim_when_a_static_unwinds() {
-        let function = ModuleInitializer::checked("beta", 7, &[3, 4], &source_span("beta.incn", 1, 1)).lower();
+        let function = ModuleInitializer::checked("beta", 7, &[3, 4], &source_span("beta.incn", 1, 1))
+            .lower()
+            .expect("the initializer claims its header protocol");
         let call = |index: usize| match &function.blocks[index].terminator.kind {
             TerminatorKind::Call(callee, _, _, target, unwind) => Some((callee.kind.clone(), *target, unwind.clone())),
             _ => None,
@@ -199,7 +200,7 @@ mod initializer_tests {
         for (position, declaration) in initializer.protocol.iter_mut().enumerate() {
             declaration.path = format!("selected::claim_{position}");
         }
-        let function = initializer.lower();
+        let function = initializer.lower().expect("the initializer claims its header protocol");
         let paths: Vec<_> = function
             .blocks
             .iter()
@@ -239,7 +240,7 @@ impl ModuleInitializationCall {
                 Ok(())
             }
             Self::Linked(path) => {
-                let initializer = ClaimedCall::header(linked_initializer(path, span));
+                let initializer = builder.claim_declared(linked_initializer(path, span), span)?;
                 initializer.emit(builder, Vec::new(), output, span)
             }
         }
@@ -397,19 +398,30 @@ impl ModuleInitializer {
     /// 1. Fast-path completed modules and wait for an owner from another thread.
     /// 2. Use the runtime claim to force computed statics once in declaration order.
     /// 3. Publish completion after the last cell, or release waiters before resuming the original panic.
-    pub(crate) fn lower(self) -> Function {
+    pub(crate) fn lower(self) -> Result<Function, String> {
         let Self {
             name,
             key,
             forced,
             span,
-            protocol: [begin, end, fail],
+            protocol,
         } = self;
         let span = &span;
+        let issued = crate::operation_cursor::OperationCursor::from_header(&protocol)?;
+        let [begin, end, fail] = &protocol;
+        let runtime = |declaration, destination, target, unwind| {
+            let operands = vec![unit_operand(span), literal(Constant::Int(key), span)];
+            issued.claim_header(declaration, span)?.terminator(
+                operands,
+                plan_place(destination, span),
+                target,
+                unwind,
+                span,
+            )
+        };
         // 1. Completed modules return after a single native atomic load.
         let done = 4 + plan_index(forced.len()) + 2;
         let failed = done + 1;
-        let runtime_operands = || vec![unit_operand(span), literal(Constant::Int(key), span)];
         let probe = initializer_call(
             CalleeKind::ModuleInitialized(key),
             Vec::new(),
@@ -418,14 +430,7 @@ impl ModuleInitializer {
             Unwind::Continue,
             span,
         );
-        let claim = initializer_call(
-            crate::frame::declared_callee(&begin),
-            runtime_operands(),
-            1,
-            3,
-            Unwind::Continue,
-            span,
-        );
+        let claim = runtime(begin, 1, 3, Unwind::Continue)?;
         let claimed = || Operand {
             kind: OperandKind::Copy(plan_place(1, span)),
             span: span.clone(),
@@ -448,14 +453,7 @@ impl ModuleInitializer {
             );
             blocks.push(plan_block(Vec::new(), force, span));
         }
-        let complete = initializer_call(
-            crate::frame::declared_callee(&end),
-            runtime_operands(),
-            2,
-            done - 1,
-            Unwind::Continue,
-            span,
-        );
+        let complete = runtime(end, 2, done - 1, Unwind::Continue)?;
         blocks.push(plan_block(Vec::new(), complete, span));
         // 3. Publish completion only after every static and the runtime completion record succeed.
         let publish = initializer_call(
@@ -473,14 +471,7 @@ impl ModuleInitializer {
             span,
         );
         blocks.push(plan_block(vec![unit], TerminatorKind::Return, span));
-        let failure = initializer_call(
-            crate::frame::declared_callee(&fail),
-            runtime_operands(),
-            2,
-            failed + 1,
-            Unwind::Terminate,
-            span,
-        );
+        let failure = runtime(fail, 2, failed + 1, Unwind::Terminate)?;
         let mut failure = plan_block(Vec::new(), failure, span);
         failure.cleanup = true;
         blocks.push(failure);
@@ -488,13 +479,13 @@ impl ModuleInitializer {
         resume.cleanup = true;
         blocks.push(resume);
         let local = |ty: PlanType| Local { ty, span: span.clone() };
-        Function::new(
+        Ok(Function::new(
             name,
             Vec::new(),
             PlanType::Unit,
             vec![local(PlanType::Unit), local(PlanType::Bool), local(PlanType::Unit)],
             blocks,
             span.clone(),
-        )
+        ))
     }
 }

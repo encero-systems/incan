@@ -107,7 +107,7 @@ fn declare_runtime_frame_call(
         &compiled.parameters,
         &compiled.return_type,
         &symbol,
-        &callee,
+        || crate::runtime_frames::ForwardedFrame::Native(compiled.clone()),
     )?;
     let target = adapter.as_ref().map_or_else(
         || callee.clone(),
@@ -186,7 +186,7 @@ pub(crate) fn retain_runtime_adapter(functions: &mut Vec<FunctionSlot>, adapter:
         }
         return verify_runtime_adapter(&function.parameters, &function.return_type, signature);
     }
-    functions.push(adapter.lower().into());
+    functions.push(adapter.lower()?.into());
     Ok(())
 }
 

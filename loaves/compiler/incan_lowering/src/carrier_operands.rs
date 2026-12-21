@@ -126,12 +126,9 @@ pub fn boundary_plan_operand(
     }
     if source == PlanType::StaticBytes && *target == PlanType::List(ListLeaf::U8, 1) {
         let output = temporary(builder, target.clone(), span);
-        crate::calls::emit_instantiated_external(
-            builder,
-            crate::frozen_plan::own_static_bytes_declaration(span),
-            vec![value],
-            output.clone(),
-        )?;
+        builder
+            .claim_declared(crate::frozen_plan::own_static_bytes_declaration(span), span)?
+            .emit_result(builder, vec![value], output.clone(), span)?;
         builder.owned.push(output.local);
         return Ok(read_place(output, true, span));
     }
@@ -185,7 +182,7 @@ fn finish_boundary_operand(
             return Ok(clone_model_reference(builder, value, *owner, name, span));
         }
         (PlanType::EnumRef(owner, name), PlanType::Enum(target_owner, _)) if owner == target_owner => {
-            return Ok(clone_enum_reference(builder, value, *owner, name, span));
+            return Ok(clone_enum_reference(builder, value, *owner, name, span)?);
         }
         (PlanType::ModelMutRef(owner, name), PlanType::Model(target_owner, target_name))
         | (PlanType::EnumMutRef(owner, name), PlanType::Enum(target_owner, target_name))
@@ -306,7 +303,7 @@ fn owned_union_member(
     }
     match value_type(builder, &value)? {
         PlanType::ModelRef(nominal, name) => Ok(clone_model_reference(builder, value, nominal, &name, span)),
-        PlanType::EnumRef(nominal, name) => Ok(clone_enum_reference(builder, value, nominal, &name, span)),
+        PlanType::EnumRef(nominal, name) => Ok(clone_enum_reference(builder, value, nominal, &name, span)?),
         _ => Ok(value),
     }
 }

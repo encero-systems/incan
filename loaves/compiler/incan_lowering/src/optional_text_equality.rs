@@ -5,7 +5,6 @@ use incan_mir_plan_native::{
     SourceSpan, TerminatorKind, UnaryOp, assign as plan_assign, carrier_position,
 };
 
-use crate::calls::emit_instantiated_external;
 use crate::frame::{Builder, appended_field, place_type, read_place, temporary};
 use crate::options::variant_condition;
 use crate::plan_indices::{plan_index, table_position};
@@ -91,7 +90,12 @@ pub fn optional_text_equality(
     let second_field = appended_field(right, second_projection, span)?;
     let (first_argument, _) = text_argument(builder, first_field, &first, span);
     let (second_argument, _) = text_argument(builder, second_field, &second, span);
-    emit_instantiated_external(builder, equality, vec![first_argument, second_argument], output.clone())?;
+    builder.claim_declared(equality, span)?.emit_result(
+        builder,
+        vec![first_argument, second_argument],
+        output.clone(),
+        span,
+    )?;
     builder.finish(TerminatorKind::Goto(joined), span);
     builder.select(joined);
     if negate {

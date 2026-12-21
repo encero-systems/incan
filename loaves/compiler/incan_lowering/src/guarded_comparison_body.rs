@@ -98,7 +98,9 @@ pub(crate) fn emit(
                 borrow(builder, right, reference, span),
             ];
             let result = temporary(builder, PlanType::Bool, span);
-            crate::calls::emit_instantiated_external(builder, declaration, operands, result.clone())?;
+            builder
+                .claim_declared(declaration, span)?
+                .emit_result(builder, operands, result.clone(), span)?;
             if *negate {
                 Ok(crate::operators::negated_result(builder, result, span))
             } else {
@@ -124,7 +126,9 @@ pub(crate) fn emit(
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             let result = temporary(builder, PlanType::Bool, span);
-            crate::calls::emit_instantiated_external(builder, declaration, operands, result.clone())?;
+            builder
+                .claim_declared(declaration, span)?
+                .emit_result(builder, operands, result.clone(), span)?;
             Ok(read_place(result, false, span))
         }
     }

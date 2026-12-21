@@ -1,8 +1,7 @@
 //! Operands lowered for their effects or as borrows: discarded values, text views and shared slices.
 
 use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
-    assign as plan_assign,
+    ExternalFunction, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
 };
 use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{
@@ -17,9 +16,7 @@ use crate::checked_values::{reference_value_read, scalar_operand, scalar_place};
 use crate::element_borrows::shared_element_place;
 use crate::element_places::is_element_place;
 use crate::formatting::{display_operand, display_plan_operand};
-use crate::frame::{
-    Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, text_literal, value_type,
-};
+use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, text_literal, value_type};
 use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
 use crate::layout_types::{mutable_receiver_type, shared_receiver_type};
 use crate::list_values::value_operand;
@@ -83,9 +80,12 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
 /// Narrow a checked shared String to its native string slice without copying its text.
 pub fn string_reference_slice(builder: &mut Builder, reference: Operand, span: &SourceSpan) -> Result<Operand, String> {
     let output = temporary(builder, PlanType::StrRef, span);
-    builder
-        .claim_declared(string_slice_declaration(span), span)?
-        .emit(builder, vec![reference], output.clone(), span)?;
+    builder.claim_declared(string_slice_declaration(span), span)?.emit(
+        builder,
+        vec![reference],
+        output.clone(),
+        span,
+    )?;
     Ok(read_place(output, false, span))
 }
 
@@ -411,7 +411,7 @@ pub fn list_slice_view(
         return Ok(reference);
     }
     let declared = list_slice_declaration(parameter, elements, mutable, span)?;
-    Ok(emit_declared_slice_view(builder, reference, declared, mutable, span))
+    emit_declared_slice_view(builder, reference, declared, mutable, span)
 }
 
 /// Emit the selected conversion of an existing vector loan to its declared slice view.
@@ -421,12 +421,12 @@ pub(crate) fn emit_declared_slice_view(
     declared: ExternalFunction,
     mutable: bool,
     span: &SourceSpan,
-) -> Operand {
+) -> Result<Operand, String> {
     let output = temporary(builder, declared.return_type.clone(), span);
-    let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
-    builder.externals.push(declared);
-    terminate_call(builder, callee, vec![reference], output.clone(), span);
-    read_place(output, mutable, span)
+    builder
+        .claim_declared(declared, span)?
+        .emit_unowned(builder, vec![reference], output.clone(), span)?;
+    Ok(read_place(output, mutable, span))
 }
 
 /// Declare the slice loan of a vector from its checked reference and exact element storage.

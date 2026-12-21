@@ -4,7 +4,6 @@
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_mir_plan_native::{Carrier, ExternalFunction, ListLeaf, Operand, Place, PlanType, SourceSpan};
 
-use crate::calls::emit_instantiated_external;
 use crate::frame::{Builder, value_type};
 use crate::generator_adapters::adapter_callable;
 use crate::generators::generator_element;
@@ -70,7 +69,9 @@ pub fn generator_consumer(
         };
         operands.push(operand);
     }
-    emit_instantiated_external(builder, declaration, operands, output)
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output, span)
 }
 
 /// Select the precise runtime or Rust trait ABI from the checked owned iterator and result.

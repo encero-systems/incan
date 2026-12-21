@@ -7,7 +7,6 @@ use incan_mir_plan_native::{
     place as plan_place,
 };
 
-use crate::calls::emit_instantiated_external;
 use crate::closure_constructor::ClosureConstructor;
 use crate::closure_evaluator::LiftedDeclaration;
 use crate::closure_lifting::{step_callable, synthesize};
@@ -91,7 +90,9 @@ pub fn generator_adapter(
                 };
                 operands.push(value);
             }
-            emit_instantiated_external(builder, declaration, operands, output)
+            builder
+                .claim_declared(declaration, span)?
+                .emit_result(builder, operands, output, span)
         }
         AdapterAbi::ModelMap(abi) => {
             let [mapping] =
@@ -293,9 +294,9 @@ impl ModelMapAbi {
         let pointer = self.pointer();
         let transform = adapter_callable(builder, transform, vec![self.item.clone(), self.mapped.clone()], span)?;
         let once = step_result_declaration(self.result.clone(), true, span)?;
+        let once = builder.claim_declared(once, span)?.callee(builder);
         let evaluator = ModelMapStep::new(&name, pointer.clone(), &self.item, &self.mapped, &self.result, span);
-        synthesize(builder, evaluator.lower(&once));
-        builder.externals.push(once);
+        synthesize(builder, evaluator.lower(once));
         let step = step_callable(
             builder,
             &name,
@@ -375,7 +376,7 @@ impl ModelMapStep {
     }
 
     /// Call the retained mapper once and move its result into the selected cursor.
-    fn lower(self, once: &ExternalFunction) -> Function {
+    fn lower(self, once: CalleeKind) -> Function {
         let span = &self.span;
         let local = |ty: &PlanType| Local {
             ty: ty.clone(),
@@ -399,7 +400,7 @@ impl ModelMapStep {
         );
         let yield_item = TerminatorKind::Call(
             Callee {
-                kind: CalleeKind::Instantiated(once.path.clone(), once.type_arguments.clone()),
+                kind: once,
                 span: span.clone(),
             },
             vec![read_place(plan_place(3, span), true, span)],
@@ -436,7 +437,9 @@ pub fn zip_generators(
     let second_type = owned_generator(builder, &second)?;
     let result = builder.locals[table_position(output.local)].ty.clone();
     let declaration = zip_declaration(first_type, second_type, result, span)?;
-    emit_instantiated_external(builder, declaration, vec![first, second], output)
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![first, second], output, span)
 }
 
 /// Declare the same lazy pair ABI for the selected builtin and iterator method.

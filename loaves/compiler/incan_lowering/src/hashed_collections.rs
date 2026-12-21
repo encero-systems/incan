@@ -729,7 +729,7 @@ pub(crate) fn iterable_call(
         operands,
         destination,
         span,
-    );
+    )?;
     Ok(())
 }
 

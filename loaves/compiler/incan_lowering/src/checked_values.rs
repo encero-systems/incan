@@ -670,7 +670,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
             index,
             &name,
             span,
-        )),
+        )?),
         PlanType::Model(index, name) => {
             let reference = temporary(builder, PlanType::ModelRef(index, name.clone()), span);
             builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(value), span));
@@ -699,7 +699,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
                 index,
                 &name,
                 span,
-            ))
+            )?)
         }
         ty => {
             let site = format!("{}:{}:{} in {}", builder.file, span.line, span.column, builder.name);

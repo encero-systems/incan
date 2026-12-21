@@ -16,9 +16,18 @@ pub(crate) struct RuntimeAdapter {
     name: String,
     parameters: Vec<Parameter>,
     result: PlanType,
-    target: Callee,
+    target: ForwardedFrame,
+    span: SourceSpan,
     arguments: Vec<RuntimeArgument>,
     result_alias: Option<PlanType>,
+}
+
+/// The frame an adapter forwards to: a compiled runtime frame, the one native call its header holds, or a closed
+/// source instance.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum ForwardedFrame {
+    Native(ExternalFunction),
+    Instance(String),
 }
 
 /// One forwarded argument's storage operation, established independently of its executable operand.
@@ -40,7 +49,7 @@ impl RuntimeAdapter {
         parameters: &[PlanType],
         result: &PlanType,
         target: &str,
-        callee: &CalleeKind,
+        forwarded: impl FnOnce() -> ForwardedFrame,
     ) -> Result<Option<Self>, String> {
         if parameters == external.parameters.as_slice() && *result == external.return_type {
             return Ok(None);
@@ -79,10 +88,8 @@ impl RuntimeAdapter {
             name: format!("{target}__runtime_frame"),
             parameters,
             result: external.return_type.clone(),
-            target: Callee {
-                kind: callee.clone(),
-                span: external.span.clone(),
-            },
+            target: forwarded(),
+            span: external.span.clone(),
             arguments,
             result_alias,
         }))
@@ -95,7 +102,7 @@ impl RuntimeAdapter {
             parameters: &self.parameters,
             yield_parameter: None,
             return_type: &self.result,
-            span: &self.target.span,
+            span: &self.span,
             is_async: false,
             attributes: &[],
             signature_lifetimes: &[],
@@ -109,24 +116,24 @@ impl RuntimeAdapter {
     }
 
     /// Lower the already declared adapter and release only the owners that it lends to the target.
-    pub(crate) fn lower(self) -> Function {
+    pub(crate) fn lower(self) -> Result<Function, String> {
         let Self {
             name,
             parameters,
             result,
             target,
+            span,
             arguments,
             result_alias,
         } = self;
-        let span = target.span.clone();
         let mut frame = AdapterBody::new(&span, &result, &parameters);
         for (index, (argument, parameter)) in arguments.into_iter().zip(&parameters).enumerate() {
             let source = plan_place(plan_index(index) + 1, &span);
             let operand = frame.argument(argument, source, &parameter.ty);
             frame.operands.push(operand);
         }
-        let (locals, blocks) = frame.finish(&result, result_alias, target);
-        Function::new(name, parameters, result, locals, blocks, span)
+        let (locals, blocks) = frame.finish(&result, result_alias, target)?;
+        Ok(Function::new(name, parameters, result, locals, blocks, span))
     }
 }
 
@@ -230,8 +237,8 @@ impl<'a> AdapterBody<'a> {
         mut self,
         result: &PlanType,
         result_alias: Option<PlanType>,
-        target: Callee,
-    ) -> (Vec<Local>, Vec<BasicBlock>) {
+        target: ForwardedFrame,
+    ) -> Result<(Vec<Local>, Vec<BasicBlock>), String> {
         let span = self.span;
         let mut blocks = vec![plan_block(Vec::new(), TerminatorKind::Unreachable, span)];
         let mut normal = owner_cleanup(&mut blocks, &self.owners, false, span);
@@ -248,9 +255,23 @@ impl<'a> AdapterBody<'a> {
             blocks.push(plan_block(vec![convert], TerminatorKind::Goto(cleanup), span));
         }
         let cleanup = owner_cleanup(&mut blocks, &self.owners, true, span);
-        let call = TerminatorKind::Call(target, self.operands, output, normal, Unwind::Cleanup(cleanup));
+        let unwind = Unwind::Cleanup(cleanup);
+        let call = match target {
+            ForwardedFrame::Native(declaration) => {
+                let issued = crate::operation_cursor::OperationCursor::from_header(std::slice::from_ref(&declaration))?;
+                let call = issued.claim_header(&declaration, span)?;
+                call.terminator(self.operands, output, normal, unwind, span)?
+            }
+            ForwardedFrame::Instance(name) => {
+                let callee = Callee {
+                    kind: CalleeKind::Planned(name),
+                    span: span.clone(),
+                };
+                TerminatorKind::Call(callee, self.operands, output, normal, unwind)
+            }
+        };
         blocks[0] = plan_block(self.statements, call, span);
-        (self.locals, blocks)
+        Ok((self.locals, blocks))
     }
 }
 

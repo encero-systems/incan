@@ -647,7 +647,7 @@ impl Restore<'_> {
             Vec::new(),
             body.clone(),
             self.span,
-        );
+        )?;
         let read = builder.new_block(self.span);
         let append = builder.new_block(self.span);
         let end = builder.new_block(self.span);
@@ -885,7 +885,9 @@ impl Restore<'_> {
             crate::stored_dispatch::stored_argument(builder, right, reference, self.span)?,
         ];
         let result = temporary(builder, PlanType::Bool, self.span);
-        crate::calls::emit_instantiated_external(builder, comparison, operands, result.clone())?;
+        builder
+            .claim_declared(comparison, self.span)?
+            .emit_result(builder, operands, result.clone(), self.span)?;
         Ok(result)
     }
 

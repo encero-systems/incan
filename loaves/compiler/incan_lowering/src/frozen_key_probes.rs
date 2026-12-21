@@ -356,11 +356,11 @@ pub(crate) fn frozen_sequence_contains(
     if matches!(declaration.parameters.first(), Some(PlanType::FrozenCollection(..))) {
         let receiver = collection_read_storage(builder, receiver, span)?;
         let probe = borrow_text_operand(builder, source, span)?;
-        crate::calls::emit_instantiated_external(
+        builder.claim_declared(declaration, span)?.emit_result(
             builder,
-            declaration,
             vec![read_place(receiver, false, span), probe],
             output.clone(),
+            span,
         )?;
     } else {
         let receiver = borrow_frozen_receiver(builder, receiver, span)?;
@@ -368,7 +368,12 @@ pub(crate) fn frozen_sequence_contains(
         if declaration.parameters.len() == 3 {
             run_probe(builder, declaration, receiver, probe, output.clone())?;
         } else {
-            crate::calls::emit_instantiated_external(builder, declaration, vec![receiver, probe], output.clone())?;
+            builder.claim_declared(declaration, span)?.emit_result(
+                builder,
+                vec![receiver, probe],
+                output.clone(),
+                span,
+            )?;
         }
     }
     if negated {
@@ -461,9 +466,12 @@ fn run_probe(
     let [storage, observed, ..] = declaration.type_arguments.as_slice() else {
         return Err("invalid frozen probe layout".into());
     };
-    let predicate = predicate_function(builder, storage, observed, signature, &declaration.span)?;
-    let pointer = step_pointer(builder, &predicate, signature.clone(), &declaration.span);
-    crate::calls::emit_instantiated_external(builder, declaration, vec![receiver, probe, pointer], output)
+    let span = declaration.span.clone();
+    let predicate = predicate_function(builder, storage, observed, signature, &span)?;
+    let pointer = step_pointer(builder, &predicate, signature.clone(), &span);
+    builder
+        .claim_declared(declaration, &span)?
+        .emit_result(builder, vec![receiver, probe, pointer], output, &span)
 }
 
 /// Close the runtime predicate ABI so declaration and emission use the same pair of key loans.
@@ -619,6 +627,7 @@ fn predicate_function(
         owned: Vec::new(),
     };
     let mut frame = synthetic_builder(builder.program.clone(), context);
+    frame.native_claims = builder.lend_claims();
     frame.new_block(span);
     let mismatch = frame.new_block(span);
     let stored = dereferenced_place(&plan_place(1, span), storage.clone(), span)?;
@@ -728,7 +737,9 @@ fn compare_component(
         borrow_observed_place(builder, stored, span)?
     };
     let output = temporary(builder, PlanType::Bool, span);
-    crate::calls::emit_instantiated_external(builder, declaration, vec![key, probe], output.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![key, probe], output.clone(), span)?;
     let next = builder.new_block(span);
     builder.finish(
         TerminatorKind::SwitchBool(read_place(output, false, span), mismatch, next),

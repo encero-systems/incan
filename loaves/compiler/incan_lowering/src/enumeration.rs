@@ -114,7 +114,7 @@ pub(crate) fn lower_enumerate_builtin(
     drop_owned(builder, output.local, span);
     let operand = selection.operand(builder, arguments, &source, span)?;
     if matches!(selection, Enumeration::List(..)) {
-        emit_list_declaration(builder, declaration, vec![operand], output, span);
+        emit_list_declaration(builder, declaration, vec![operand], output, span)?;
     } else {
         let local = output.local;
         builder

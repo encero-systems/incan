@@ -126,6 +126,7 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
         operation_cursor: None,
+        native_claims: None,
         operation_helpers: None,
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),

@@ -13,9 +13,11 @@ pub(crate) enum OperationPosition {
     Unissued,
 }
 
-/// Cursor for an issued frame. An empty table needs no executable index or retained payload.
+/// Cursor for an issued frame. An empty table needs no executable index or retained payload. A copy shares the index
+/// and keeps the position it was taken at.
+#[derive(Clone)]
 pub(crate) struct OperationCursor {
-    directory: Option<Directory>,
+    directory: Option<Arc<Directory>>,
     current: OperationPosition,
 }
 
@@ -46,7 +48,7 @@ impl OperationCursor {
         let directory = if table.operations.is_empty() {
             None
         } else {
-            Some(Directory::index(Arc::new(table))?)
+            Some(Arc::new(Directory::index(Arc::new(table))?))
         };
         Ok(Self {
             directory,
@@ -54,12 +56,33 @@ impl OperationCursor {
         })
     }
 
+    /// Issue a synthetic owner's header calls at its entry site, the same way a checked frame's declaration issues its
+    /// roster, so the owner's body claims each call it makes from the header that declared it.
+    pub(crate) fn from_header<'a>(
+        externals: impl IntoIterator<Item = &'a incan_mir_plan_native::ExternalFunction>,
+    ) -> Result<Self, String> {
+        let mut operations = crate::operation_recipes::OperationClosure::default();
+        operations.declared_natives(externals);
+        Self::new(operations.finish(0))
+    }
+
+    /// Claim a header call of a synthetic owner whose body has no frame builder: the owner issues its header and
+    /// claims each call from it, as a builder frame does.
+    pub(crate) fn claim_header(
+        &self,
+        declaration: &incan_mir_plan_native::ExternalFunction,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<ClaimedCall, String> {
+        self.claim_declared(declaration, span)?
+            .ok_or_else(|| format!("native call `{}` is not in its owner's header", declaration.path))
+    }
+
     /// Borrow the declaration-owned table while building this evaluator's execution index.
     pub(crate) fn for_evaluator(table: &Arc<FrameOperationTable>) -> Result<Self, String> {
         let directory = if table.operations.is_empty() {
             None
         } else {
-            Some(Directory::index(Arc::clone(table))?)
+            Some(Arc::new(Directory::index(Arc::clone(table))?))
         };
         Ok(Self {
             directory,
@@ -117,6 +140,17 @@ impl OperationCursor {
         }
     }
 
+    /// Claim the issued call whose ABI is exactly `declaration`, from the current site outward to the entry.
+    pub(crate) fn claim_declared(
+        &self,
+        declaration: &incan_mir_plan_native::ExternalFunction,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<Option<ClaimedCall>, String> {
+        self.claim_target(&declaration.path, Some(declaration))?
+            .map(|claim| claim.call(span))
+            .transpose()
+    }
+
     /// Describe every call to `path` this frame's table issued, wherever it was issued, for a refused claim.
     pub(crate) fn issued(&self, path: &str) -> String {
         use incan_mir_plan_native::CalleeKind;
@@ -140,7 +174,11 @@ impl OperationCursor {
                 )
             })
             .map(|recipe| {
-                let parameters = recipe.operands.iter().map(|operand| operand.ty.as_ref()).collect::<Vec<_>>();
+                let parameters = recipe
+                    .operands
+                    .iter()
+                    .map(|operand| operand.ty.as_ref())
+                    .collect::<Vec<_>>();
                 format!("{parameters:?} at {:?}", recipe.address)
             })
             .collect::<Vec<_>>();
@@ -242,7 +280,9 @@ impl Directory {
         expected: Option<&incan_mir_plan_native::ExternalFunction>,
     ) -> Result<Option<OperationClaim>, String> {
         use incan_mir_plan_native::CalleeKind;
-        use incan_mir_plan_native::operation_recipe::{CallOperation, OperationEffect, OperationResult, OperationRoute};
+        use incan_mir_plan_native::operation_recipe::{
+            CallOperation, OperationEffect, OperationResult, OperationRoute,
+        };
         let Some((start, end)) = self.range(OperationPosition::Site(site)) else {
             return Ok(None);
         };
@@ -293,7 +333,9 @@ impl Directory {
                                 .all(|(left, right)| left.ty == right.ty)
                     };
                     if matches.any(|(_, (other_kind, other))| other_kind != kind || !same(other)) {
-                        return Err(format!("native call `{path}` has more than one declared signature at one site"));
+                        return Err(format!(
+                            "native call `{path}` has more than one declared signature at one site"
+                        ));
                     }
                 }
                 first
@@ -382,13 +424,17 @@ impl OperationClaim {
 }
 
 impl ClaimedCall {
-    /// The call a synthetic owner's header holds: its declaration selected it once, and the owner's body emits it.
-    pub(crate) fn header(declaration: incan_mir_plan_native::ExternalFunction) -> Self {
-        Self { declaration }
+    /// The declared parameters, for a caller that prepares each operand in its declared carrier.
+    pub(crate) fn parameters(&self) -> &[incan_mir_plan_native::PlanType] {
+        &self.declaration.parameters
     }
 
-    /// Terminate the block with this call, retain its declaration in the frame's roster and record returned text in
-    /// the drop ledger. The operand count must match the declared parameters.
+    /// The native result this call returns, for a caller that prepares its destination first.
+    pub(crate) fn result(&self) -> &incan_mir_plan_native::PlanType {
+        &self.declaration.return_type
+    }
+
+    /// Terminate the block with this call into a fresh `destination` and record returned text in the drop ledger.
     pub(crate) fn emit(
         self,
         builder: &mut crate::frame::Builder,
@@ -396,6 +442,114 @@ impl ClaimedCall {
         destination: incan_mir_plan_native::Place,
         span: &incan_mir_plan_native::SourceSpan,
     ) -> Result<(), String> {
+        let owned = self.declaration.return_type == incan_mir_plan_native::PlanType::String;
+        let local = destination.local;
+        self.terminate(builder, arguments, destination, span)?;
+        if owned {
+            builder.owned.push(local);
+        }
+        Ok(())
+    }
+
+    /// Terminate the block with this call into a fresh `destination` and record any returned owner (a model, enum,
+    /// text, owned collection or tuple holding one) in the drop ledger until the caller consumes it.
+    pub(crate) fn emit_owning(
+        self,
+        builder: &mut crate::frame::Builder,
+        arguments: Vec<incan_mir_plan_native::Operand>,
+        destination: incan_mir_plan_native::Place,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<(), String> {
+        use incan_mir_plan_native::PlanType;
+        let result = &self.declaration.return_type;
+        let owned = matches!(result, PlanType::Model(..) | PlanType::Enum(..) | PlanType::String)
+            || crate::collections::is_owned_collection(result)
+            || crate::tuples::tuple_has_owners(result);
+        let local = destination.local;
+        self.terminate(builder, arguments, destination, span)?;
+        if owned {
+            builder.owned.push(local);
+        }
+        Ok(())
+    }
+
+    /// Terminate the block with this call into `destination` without a drop ledger entry: the caller, or the cursor
+    /// the result feeds, owns what it returns.
+    pub(crate) fn emit_unowned(
+        self,
+        builder: &mut crate::frame::Builder,
+        arguments: Vec<incan_mir_plan_native::Operand>,
+        destination: incan_mir_plan_native::Place,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<(), String> {
+        self.terminate(builder, arguments, destination, span)
+    }
+
+    /// Retain this call's declaration in the frame's roster and lend its callee to a body the caller assembles
+    /// itself: a synthesized helper or a raw block whose terminator the caller builds.
+    pub(crate) fn callee(self, builder: &mut crate::frame::Builder) -> incan_mir_plan_native::CalleeKind {
+        let callee = crate::frame::declared_callee(&self.declaration);
+        builder.externals.push(self.declaration);
+        callee
+    }
+
+    /// Deliver this call's result into `destination` as a checked call result: an owned result is materialized in its
+    /// declared carrier, converted at the value boundary and replaces the destination's previous owner.
+    pub(crate) fn emit_result(
+        self,
+        builder: &mut crate::frame::Builder,
+        arguments: Vec<incan_mir_plan_native::Operand>,
+        destination: incan_mir_plan_native::Place,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<(), String> {
+        let result = self.declaration.return_type.clone();
+        crate::callable_calls::deliver_callable_result(builder, destination, result, span, |builder, place| {
+            self.terminate(builder, arguments, place, span)
+        })
+    }
+
+    /// The call terminator for a synthetic owner whose body is assembled block by block, without a frame builder.
+    /// The owner's header already holds the declaration, so only the terminator is returned.
+    pub(crate) fn terminator(
+        self,
+        arguments: Vec<incan_mir_plan_native::Operand>,
+        destination: incan_mir_plan_native::Place,
+        target: i64,
+        unwind: incan_mir_plan_native::Unwind,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<incan_mir_plan_native::TerminatorKind, String> {
+        self.admit(&arguments)?;
+        let callee = incan_mir_plan_native::Callee {
+            kind: crate::frame::declared_callee(&self.declaration),
+            span: span.clone(),
+        };
+        Ok(incan_mir_plan_native::TerminatorKind::Call(
+            callee,
+            arguments,
+            destination,
+            target,
+            unwind,
+        ))
+    }
+
+    /// Terminate the block with this call and retain its declaration in the frame's roster: the one place lowering
+    /// emits a native call.
+    fn terminate(
+        self,
+        builder: &mut crate::frame::Builder,
+        arguments: Vec<incan_mir_plan_native::Operand>,
+        destination: incan_mir_plan_native::Place,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<(), String> {
+        self.admit(&arguments)?;
+        let callee = crate::frame::declared_callee(&self.declaration);
+        builder.externals.push(self.declaration);
+        crate::frame::terminate_call(builder, callee, arguments, destination, span);
+        Ok(())
+    }
+
+    /// The operand count must match the declared parameters.
+    fn admit(&self, arguments: &[incan_mir_plan_native::Operand]) -> Result<(), String> {
         if arguments.len() != self.declaration.parameters.len() {
             return Err(format!(
                 "native call `{}` declares {} operands but was given {}",
@@ -404,31 +558,34 @@ impl ClaimedCall {
                 arguments.len()
             ));
         }
-        let owned = self.declaration.return_type == incan_mir_plan_native::PlanType::String;
-        let callee = crate::frame::declared_callee(&self.declaration);
-        let local = destination.local;
-        builder.externals.push(self.declaration);
-        crate::frame::terminate_call(builder, callee, arguments, destination, span);
-        if owned {
-            builder.owned.push(local);
-        }
         Ok(())
     }
 }
 
 impl crate::frame::Builder {
+    /// The issued calls this frame claims from: its own operation cursor, or else the claims an enclosing frame lent
+    /// it or its synthetic header issued.
+    fn native_claims(&self, path: &str) -> Result<&OperationCursor, String> {
+        self.operation_cursor
+            .as_ref()
+            .or(self.native_claims.as_ref())
+            .ok_or_else(|| format!("{} emits native call `{path}` but issued no calls", self.name))
+    }
+
+    /// Lend this frame's issued calls, at its current position, to a helper frame it lowers and whose calls its
+    /// declaration issued.
+    pub(crate) fn lend_claims(&self) -> Option<OperationCursor> {
+        self.operation_cursor.clone().or_else(|| self.native_claims.clone())
+    }
+
     /// Claim the fixed native call to `path` that declaration preparation issued at the active position or the frame
-    /// entry. A frame lowered with no issued operation table (lowering's unit builders and helper frames declared
-    /// outside any checked statement) selects through `unissued`, the same declaration function its declaration uses.
+    /// entry.
     pub(crate) fn claim_native(
         &self,
         path: &str,
-        unissued: impl FnOnce() -> incan_mir_plan_native::ExternalFunction,
         span: &incan_mir_plan_native::SourceSpan,
     ) -> Result<ClaimedCall, String> {
-        let Some(cursor) = &self.operation_cursor else {
-            return Ok(ClaimedCall { declaration: unissued() });
-        };
+        let cursor = self.native_claims(path)?;
         cursor
             .claim_target(path, None)?
             .ok_or_else(|| self.missing_recipe(format_args!("native call `{path}` ({})", cursor.issued(path))))?
@@ -436,27 +593,21 @@ impl crate::frame::Builder {
     }
 
     /// Claim the issued native call whose ABI is exactly the one this lowering selected, so the emitted call and
-    /// its roster entry are the ones declaration preparation issued. A frame lowered with no issued operation table
-    /// emits the selection as declared.
+    /// its roster entry are the ones declaration preparation issued.
     pub(crate) fn claim_declared(
         &self,
         declaration: incan_mir_plan_native::ExternalFunction,
         span: &incan_mir_plan_native::SourceSpan,
     ) -> Result<ClaimedCall, String> {
-        let Some(cursor) = &self.operation_cursor else {
-            return Ok(ClaimedCall { declaration });
-        };
-        cursor
-            .claim_target(&declaration.path, Some(&declaration))?
-            .ok_or_else(|| {
-                self.missing_recipe(format_args!(
-                    "native call `{}` with parameters {:?} returning {:?} ({})",
-                    declaration.path,
-                    declaration.parameters,
-                    declaration.return_type,
-                    cursor.issued(&declaration.path)
-                ))
-            })?
-            .call(span)
+        let cursor = self.native_claims(&declaration.path)?;
+        cursor.claim_declared(&declaration, span)?.ok_or_else(|| {
+            self.missing_recipe(format_args!(
+                "native call `{}` with parameters {:?} returning {:?} ({})",
+                declaration.path,
+                declaration.parameters,
+                declaration.return_type,
+                cursor.issued(&declaration.path)
+            ))
+        })
     }
 }

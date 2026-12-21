@@ -160,7 +160,7 @@ fn placeholder(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> Resul
         PlanType::ListRef(leaf, depth) => {
             // A list parameter is a view, so the placeholder views an empty list the caller owns until its scope ends.
             let empty = temporary(builder, PlanType::List(leaf.clone(), *depth), span);
-            empty_list(builder, &empty, leaf, *depth, span);
+            empty_list(builder, &empty, leaf, *depth, span)?;
             list_borrow(builder, empty, false, span)
         }
         _ => Err("unsupported Body IR omitted partial parameter of this type".into()),
@@ -168,7 +168,13 @@ fn placeholder(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> Resul
 }
 
 /// Store a new empty list in `output`, which owns it from then on; it allocates nothing until an item is added.
-fn empty_list(builder: &mut Builder, output: &Place, leaf: &ListLeaf, depth: i64, span: &SourceSpan) {
+fn empty_list(
+    builder: &mut Builder,
+    output: &Place,
+    leaf: &ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> Result<(), String> {
     let ty = PlanType::List(leaf.clone(), depth);
     list_call(
         builder,
@@ -179,7 +185,7 @@ fn empty_list(builder: &mut Builder, output: &Place, leaf: &ListLeaf, depth: i64
         Vec::new(),
         output.clone(),
         span,
-    );
+    )
 }
 
 /// Bind a parameter that carries a default from its supplied flag: the passed value, or else its preset or default.
@@ -227,7 +233,7 @@ pub fn bind_defaulted_parameter(
     if let PlanType::ListRef(leaf, depth) = &ty
         && holder >= 0
     {
-        empty_list(lifted, &plan_place(holder, span), leaf, *depth, span);
+        empty_list(lifted, &plan_place(holder, span), leaf, *depth, span)?;
     }
     lifted.finish(TerminatorKind::Goto(joined), span);
     lifted.select(omitted);

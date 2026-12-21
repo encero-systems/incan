@@ -19,7 +19,7 @@ pub fn bytes_literal(builder: &mut Builder, value: &SourceConstant, span: &Sourc
     };
     let initial = empty_bytes_declaration(span);
     let output = temporary(builder, initial.return_type.clone(), span);
-    emit_list_declaration(builder, initial, Vec::new(), output.clone(), span);
+    emit_list_declaration(builder, initial, Vec::new(), output.clone(), span)?;
     for byte in bytes {
         let reference_type = PlanType::ListMutRef(ListLeaf::U8, 1);
         let reference = temporary(builder, reference_type.clone(), span);
@@ -36,7 +36,7 @@ pub fn bytes_literal(builder: &mut Builder, value: &SourceConstant, span: &Sourc
             vec![read_place(reference, true, span), argument],
             unit,
             span,
-        );
+        )?;
     }
     Ok(output)
 }

@@ -80,7 +80,8 @@ impl StaticFieldWriter {
     }
 
     /// Replace the selected field before dropping its old value, keeping the cell initialized if a destructor unwinds.
-    pub(crate) fn lower(self, fields: Vec<FieldProjection>) -> Function {
+    /// `replace` is the claimed callee of `replacement`.
+    pub(crate) fn lower(self, fields: Vec<FieldProjection>, replace: CalleeKind) -> Function {
         let Self {
             name,
             parameters,
@@ -95,7 +96,7 @@ impl StaticFieldWriter {
         let place = |slot| plan_place(slot, &span);
         let replace = TerminatorKind::Call(
             Callee {
-                kind: CalleeKind::Instantiated(REPLACE.into(), vec![parameters[1].ty.clone()]),
+                kind: replace,
                 span: span.clone(),
             },
             vec![read_place(place(3), true, &span), read_place(place(2), true, &span)],

@@ -1,12 +1,10 @@
 //! Admission of monomorphic scalar builtins by checked identity and representation.
 
-use incan_mir_plan_native::{CalleeKind, ExternalFunction, Operand, Place, PlanType, SourceSpan};
+use incan_mir_plan_native::{ExternalFunction, Operand, Place, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::BuiltinFnId;
 
 use crate::arithmetic_abi::ArithmeticCall;
-use crate::collections::is_owned_collection;
-use crate::frame::{Builder, terminate_call, value_type};
-use crate::tuples::tuple_has_owners;
+use crate::frame::{Builder, value_type};
 
 pub(crate) const EMPTY_LIST: &str = "empty_list";
 pub(crate) const APPEND_LIST: &str = "append_list";
@@ -102,9 +100,9 @@ pub fn list_call(
     arguments: Vec<Operand>,
     destination: Place,
     span: &SourceSpan,
-) {
+) -> Result<(), String> {
     let declared = list_declaration(name, element, parameters, result, span);
-    emit_list_declaration(builder, declared, arguments, destination, span);
+    emit_list_declaration(builder, declared, arguments, destination, span)
 }
 
 /// Emit a prepared list ABI and retain its owned result until the caller consumes it.
@@ -114,19 +112,10 @@ pub(crate) fn emit_list_declaration(
     arguments: Vec<Operand>,
     destination: Place,
     span: &SourceSpan,
-) {
-    let result = &declared.return_type;
-    let owned = matches!(result, PlanType::Model(..) | PlanType::Enum(..))
-        || *result == PlanType::String
-        || is_owned_collection(result)
-        || tuple_has_owners(result);
-    let local = destination.local;
-    let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
-    builder.externals.push(declared);
-    terminate_call(builder, callee, arguments, destination, span);
-    if owned {
-        builder.owned.push(local);
-    }
+) -> Result<(), String> {
+    builder
+        .claim_declared(declared, span)?
+        .emit_owning(builder, arguments, destination, span)
 }
 
 /// Declare one typed list runtime operation without evaluating its arguments.

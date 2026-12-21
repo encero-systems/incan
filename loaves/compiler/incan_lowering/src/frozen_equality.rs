@@ -7,7 +7,6 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace,
 };
 
-use crate::calls::emit_instantiated_external;
 use crate::checked_values::scalar_place;
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{Builder, place_type, read_place, temporary};
@@ -137,7 +136,9 @@ pub fn compare_frozen(
             ];
             let output = temporary(builder, PlanType::Bool, span);
             let declaration = frozen_comparison_declaration(&ty, *operator == BinOp::Ne, span)?;
-            emit_instantiated_external(builder, declaration, references, output.clone())?;
+            builder
+                .claim_declared(declaration, span)?
+                .emit_result(builder, references, output.clone(), span)?;
             Ok(Some(read_place(output, false, span)))
         }
         _ => Err("unsupported Body IR mixed frozen equality".into()),

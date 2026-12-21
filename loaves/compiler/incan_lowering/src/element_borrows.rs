@@ -325,7 +325,7 @@ pub fn borrow_element_mut(
     let declaration = mutable_list_element_declaration(leaf, depth, span)?;
     let reference = list_borrow(builder, receiver, true, span)?;
     let output = temporary(builder, declaration.return_type.clone(), span);
-    crate::builtins::emit_list_declaration(builder, declaration, vec![reference, index], output.clone(), span);
+    crate::builtins::emit_list_declaration(builder, declaration, vec![reference, index], output.clone(), span)?;
     Ok(output)
 }
 
@@ -381,7 +381,7 @@ pub fn reborrow_stored_element(
     let argument = scalar_operand(builder, index, span)?;
     let reference = list_borrow(builder, container, true, span)?;
     let output = temporary(builder, declaration.return_type.clone(), span);
-    crate::builtins::emit_list_declaration(builder, declaration, vec![reference, argument], output.clone(), span);
+    crate::builtins::emit_list_declaration(builder, declaration, vec![reference, argument], output.clone(), span)?;
     Ok(Some(output))
 }
 

@@ -201,7 +201,7 @@ fn type_default(
                 Vec::new(),
                 output.clone(),
                 span,
-            );
+            )?;
             return Ok(read_place(output, true, span));
         }
         PlanType::Model(..) => return default_value(module, builder, ty, span),

@@ -408,23 +408,60 @@ fn loaf_item_signature(
     }
     signature.push(result.clone());
     let name = declaration.item.clone();
-    builder.externals.push(ExternalFunction {
+    let declaration = ExternalFunction {
         path: name.clone(),
         type_arguments: Vec::new(),
         parameters: signature[..signature.len() - 1].to_vec(),
         return_type: result,
         span: span.clone(),
-    });
+    };
+    // The item is reified by name where it is used; `function_item_callee` finds this claimed declaration there.
+    builder.claim_declared(declaration, span)?.callee(builder);
     Ok((name.clone(), PlanType::FunctionItem(name, signature)))
+}
+
+/// Whether a named item is a Loaf item this frame has registered, rather than a function of the plan.
+fn registered_item(builder: &Builder, name: &str) -> bool {
+    builder
+        .externals
+        .iter()
+        .any(|declaration| declaration.path == name && declaration.type_arguments.is_empty())
+}
+
+/// The declaration a call of a registered Loaf item claims, at the item's signature; None for a source item.
+pub(crate) fn item_declaration(
+    builder: &Builder,
+    name: &str,
+    signature: &[PlanType],
+    span: &SourceSpan,
+) -> Option<ExternalFunction> {
+    let (result, parameters) = signature.split_last()?;
+    registered_item(builder, name).then(|| ExternalFunction {
+        path: name.to_owned(),
+        type_arguments: Vec::new(),
+        parameters: parameters.to_vec(),
+        return_type: result.clone(),
+        span: span.clone(),
+    })
+}
+
+/// The callee of an item's call: a Loaf item's declared call, claimed from the frame that emits it, or the plan's own
+/// function for a source item.
+pub(crate) fn item_callee(
+    builder: &mut Builder,
+    name: &str,
+    declaration: Option<ExternalFunction>,
+    span: &SourceSpan,
+) -> Result<CalleeKind, String> {
+    match declaration {
+        Some(declaration) => Ok(builder.claim_declared(declaration, span)?.callee(builder)),
+        None => Ok(CalleeKind::Planned(name.to_owned())),
+    }
 }
 
 /// Use the registered external declaration for a Loaf item and the local declaration for a source item.
 pub fn function_item_callee(builder: &Builder, name: &str, span: &SourceSpan) -> Callee {
-    let external = builder
-        .externals
-        .iter()
-        .any(|declaration| declaration.path == name && declaration.type_arguments.is_empty());
-    let kind = if external {
+    let kind = if registered_item(builder, name) {
         CalleeKind::External(name.to_string())
     } else {
         CalleeKind::Planned(name.to_string())

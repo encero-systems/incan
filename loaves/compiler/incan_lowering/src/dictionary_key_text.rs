@@ -204,8 +204,7 @@ pub(crate) fn dictionary_key_text(
     };
     let (name, callee) = if let Some(external) = probe.external(span) {
         let name = external.path.clone();
-        builder.externals.push(external);
-        (name.clone(), CalleeKind::External(name))
+        (name, builder.claim_declared(external, span)?.callee(builder))
     } else {
         let name = probe.name(&builder.name)?;
         if !builder.synthesized.iter().any(|function| function.name == name) {

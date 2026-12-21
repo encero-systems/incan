@@ -291,13 +291,7 @@ impl CachedBindingFrame {
 
     /// Declare only the runtime operations the selected cache owner can call.
     pub(crate) fn externals(&self) -> Vec<ExternalFunction> {
-        match self.role {
-            BindingFrame::Access => vec![
-                crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(&self.binding.span),
-                initialize_binding_declaration(&self.binding.span),
-            ],
-            _ => Vec::new(),
-        }
+        self.binding.header(self.role)
     }
 
     /// Key one cache operation by its checked binding and callable ABI, before assigning the unit's cell slot.
@@ -371,6 +365,17 @@ impl CachedBinding {
         }
     }
 
+    /// The runtime operations the selected cache owner calls: only a reader registers the binding.
+    fn header(&self, role: BindingFrame) -> Vec<ExternalFunction> {
+        match role {
+            BindingFrame::Access => vec![
+                crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(&self.span),
+                initialize_binding_declaration(&self.span),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
     /// Emit only the selected synthetic frame from its closed checked declaration.
     pub(crate) fn lower(
         &self,
@@ -380,6 +385,9 @@ impl CachedBinding {
         let result = self.result(role);
         let span = &self.span;
         let mut frame = cache_frame(program, role.name(&self.base), result.clone(), &self.module, span);
+        frame.native_claims = Some(crate::operation_cursor::OperationCursor::from_header(
+            &self.header(role),
+        )?);
         match role {
             BindingFrame::Seed => {
                 let seeded = reified_pointer(&mut frame, &self.original, &self.signature, span);

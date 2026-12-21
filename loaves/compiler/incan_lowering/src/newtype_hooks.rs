@@ -4,7 +4,6 @@ use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceS
 use incan_semantics_core::body_ir::{ArgumentElement, Constant, HelperOp, Operand, Place as SourcePlace};
 
 use crate::builtin_calls::fixed_arguments;
-use crate::calls::emit_instantiated_external;
 use crate::checked_values::scalar_place;
 use crate::frame::{Builder, place_type, read_place};
 use crate::frame_runtime::FrameRuntimeCall;
@@ -143,5 +142,7 @@ pub fn lower_newtype_hook_result(
         }
     }
     let operands = fixed_arguments(builder, arguments, span)?;
-    emit_instantiated_external(builder, signature, operands, output)
+    builder
+        .claim_declared(signature, span)?
+        .emit_result(builder, operands, output, span)
 }

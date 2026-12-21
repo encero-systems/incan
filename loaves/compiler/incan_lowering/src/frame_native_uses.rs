@@ -118,6 +118,8 @@ impl FrameSelection<'_> {
         let deferred_calls = native.deferred_calls.unwrap_or_default();
         let method_helper_start = declaration.helpers.len();
         let recipes_issued = demands.is_none_or(|facts| facts.operation_sites.is_some());
+        // The entry block's own calls are issued with the body's, so the prologue claims them as the body does.
+        let prologue = declaration.prologue_externals(self.module, self.file);
         let mut operations = native.operations;
         operations.rebase(method_helper_start);
         for helper in &mut native.guarded_helpers {
@@ -148,7 +150,7 @@ impl FrameSelection<'_> {
             && !native.stored_items.has_pointer_uses()
         {
             declaration.authored_storage = authored_storage;
-            operations.declared_natives(&externals);
+            operations.declared_natives(prologue.iter().chain(&externals));
             declaration.operation_table = recipes_issued.then(|| operations.finish(0));
             declaration.compact_native_effects()?;
             return Ok(externals);
@@ -196,7 +198,7 @@ impl FrameSelection<'_> {
             sort_externals,
             &mut externals,
         )?;
-        operations.declared_natives(&externals);
+        operations.declared_natives(prologue.iter().chain(&externals));
         declaration.operation_table = recipes_issued.then(|| operations.finish(0));
         declaration.compact_native_effects()?;
         if let Some(types) = local_types {

@@ -17,10 +17,8 @@ use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{ArgumentElement, BinOp, Operand as SourceOperand, Place as SourcePlace};
 
 use crate::call_arguments::call_argument_operand;
-use crate::calls::emit_instantiated_external;
 use crate::checked_values::scalar_place;
 use crate::frame::{Builder, place_type, read_place, temporary, value_type};
-use crate::function_items::function_item_callee;
 use crate::layout_types::shared_receiver_type;
 use crate::list_methods::call_destination;
 use crate::list_values::list_borrow;
@@ -100,12 +98,9 @@ pub fn slice_comparison(
         return Err("unsupported Body IR collection equality across different layouts".into());
     }
     let output = temporary(builder, PlanType::Bool, span);
-    emit_instantiated_external(
-        builder,
-        slice_comparison_declaration(operator, element, span),
-        vec![left_view, right_view],
-        output.clone(),
-    )?;
+    builder
+        .claim_declared(slice_comparison_declaration(operator, element, span), span)?
+        .emit_result(builder, vec![left_view, right_view], output.clone(), span)?;
     Ok(read_place(output, false, span))
 }
 
@@ -161,7 +156,9 @@ pub(crate) fn emit_slice_length(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let count = temporary(builder, PlanType::USize, span);
-    emit_instantiated_external(builder, declaration, vec![view], count.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![view], count.clone(), span)?;
     builder.emit(assign(
         output,
         RvalueKind::NumericCast(read_place(count, false, span), PlanType::USize, PlanType::Int),
@@ -195,7 +192,9 @@ pub fn slice_element_place(
 ) -> Result<Place, String> {
     let declaration = slice_element_declaration(element, span)?;
     let output = temporary(builder, declaration.return_type.clone(), span);
-    emit_instantiated_external(builder, declaration, vec![view, index], output.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![view, index], output.clone(), span)?;
     Ok(Place {
         local: output.local,
         projection: Projection::Deref(element.clone()),
@@ -242,7 +241,9 @@ pub fn copy_slice(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    emit_instantiated_external(builder, slice_copy_declaration(element, span)?, vec![view], output)
+    builder
+        .claim_declared(slice_copy_declaration(element, span)?, span)?
+        .emit_result(builder, vec![view], output, span)
 }
 
 /// Declare the actual owned vector created when a checked slice escapes its shared borrow.
@@ -294,12 +295,16 @@ pub(crate) fn lower_declared_slice_method(
     match (method, arguments.len()) {
         (ListMethodId::Clone, 1) => {
             let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
-            emit_instantiated_external(builder, declaration, vec![view], output)
+            builder
+                .claim_declared(declaration, span)?
+                .emit_result(builder, vec![view], output, span)
         }
         (ListMethodId::Count, 1) => {
             let output = call_destination(builder, destination, PlanType::Int, span)?;
             let count = temporary(builder, declaration.return_type.clone(), span);
-            emit_instantiated_external(builder, declaration, vec![view], count.clone())?;
+            builder
+                .claim_declared(declaration, span)?
+                .emit_result(builder, vec![view], count.clone(), span)?;
             builder.emit(assign(
                 output,
                 RvalueKind::NumericCast(read_place(count, false, span), PlanType::USize, PlanType::Int),
@@ -320,7 +325,9 @@ pub(crate) fn lower_declared_slice_method(
                 IncanInputAccess::Inferred,
             )?;
             let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
-            emit_instantiated_external(builder, declaration, vec![view, needle], output)
+            builder
+                .claim_declared(declaration, span)?
+                .emit_result(builder, vec![view, needle], output, span)
         }
         _ => Err(format!(
             "unsupported Body IR list Method {method:?} on a shared list parameter in {}",
@@ -454,10 +461,9 @@ fn vector_input_forwarder(
             });
             let declaration = input_copy(slot, vector, span)?;
             let callee = Callee {
-                kind: CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone()),
+                kind: builder.claim_declared(declaration, span)?.callee(builder),
                 span: span.clone(),
             };
-            builder.externals.push(declaration);
             let next = plan_index(blocks.len()) + 1;
             let call = TerminatorKind::Call(callee, vec![argument], copy.clone(), next, Unwind::Continue);
             blocks.push(block(Vec::new(), call, span));
@@ -473,21 +479,19 @@ fn vector_input_forwarder(
             ty: slot.clone(),
             span: span.clone(),
         });
-        let method = "core::convert::AsRef::as_ref";
-        let arguments = vec![
-            PlanType::List(leaf.clone(), *depth),
-            PlanType::NativeSlice(vec![element]),
-        ];
-        builder.externals.push(ExternalFunction {
-            path: method.into(),
-            type_arguments: arguments.clone(),
+        let declaration = ExternalFunction {
+            path: "core::convert::AsRef::as_ref".into(),
+            type_arguments: vec![
+                PlanType::List(leaf.clone(), *depth),
+                PlanType::NativeSlice(vec![element]),
+            ],
             parameters: vec![vector.clone()],
             return_type: slot.clone(),
             span: span.clone(),
-        });
+        };
         let next = plan_index(blocks.len()) + 1;
         let callee = Callee {
-            kind: CalleeKind::Instantiated(method.into(), arguments),
+            kind: builder.claim_declared(declaration, span)?.callee(builder),
             span: span.clone(),
         };
         let call = TerminatorKind::Call(callee, vec![argument], view.clone(), next, Unwind::Continue);
@@ -495,13 +499,12 @@ fn vector_input_forwarder(
         operands.push(read_place(view, false, span));
     }
     let returned = plan_index(blocks.len()) + 1;
-    let call = TerminatorKind::Call(
-        function_item_callee(builder, item, span),
-        operands,
-        place(0, span),
-        returned,
-        Unwind::Continue,
-    );
+    let declaration = crate::function_items::item_declaration(builder, item, wanted, span);
+    let callee = Callee {
+        kind: crate::function_items::item_callee(builder, item, declaration, span)?,
+        span: span.clone(),
+    };
+    let call = TerminatorKind::Call(callee, operands, place(0, span), returned, Unwind::Continue);
     blocks.push(block(Vec::new(), call, span));
     blocks.push(block(Vec::new(), TerminatorKind::Return, span));
     Ok(Function::new(

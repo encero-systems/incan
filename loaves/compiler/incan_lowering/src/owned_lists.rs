@@ -1,13 +1,11 @@
 //! Consume checker-selected list items through the standard concrete Vec iterator, without Clone or eager polling.
 
 use incan_mir_plan_native::{
-    BinaryOp, CalleeKind, Carrier, Constant, EnumDeclaration, ExternalFunction, ListLeaf, Operand, Place, PlanType,
-    Projection, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, carrier_index,
+    BinaryOp, Carrier, Constant, EnumDeclaration, ExternalFunction, ListLeaf, Operand, Place, PlanType, Projection,
+    RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, carrier_index,
 };
 
-use crate::frame::{
-    Builder, drop_owned, exhaust_loop, forget_owned, literal, place_type, read_place, temporary, terminate_call,
-};
+use crate::frame::{Builder, drop_owned, exhaust_loop, forget_owned, literal, place_type, read_place, temporary};
 use crate::lists::list_element;
 use crate::plan_indices::plan_index;
 
@@ -17,10 +15,16 @@ pub fn is_owned_list_iterator(ty: &PlanType) -> bool {
 }
 
 /// Call the public native trait with its exact concrete Self and metadata-validated signature.
-fn iterator_call(builder: &mut Builder, declaration: ExternalFunction, arguments: Vec<Operand>, output: Place) {
-    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
-    terminate_call(builder, callee, arguments, output, &declaration.span);
-    builder.externals.push(declaration);
+fn iterator_call(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    arguments: Vec<Operand>,
+    output: Place,
+) -> Result<(), String> {
+    let span = declaration.span.clone();
+    builder
+        .claim_declared(declaration, &span)?
+        .emit_unowned(builder, arguments, output, &span)
 }
 
 /// Declare the same Vec-to-iterator conversion before checking or emitting its owned move.
@@ -55,7 +59,7 @@ pub fn initialize_owned_list_iterator(
         list_iterator_start(leaf, *depth, span),
         vec![read_place(source.clone(), true, span)],
         target.clone(),
-    );
+    )?;
     builder.owned.push(target.local);
     Ok(())
 }
@@ -117,7 +121,7 @@ pub fn owned_list_next(
         declaration,
         vec![read_place(reference, true, span)],
         poll.clone(),
-    );
+    )?;
     builder.owned.push(poll.local);
     let raw = temporary(builder, PlanType::EnumTag, span);
     let tag = temporary(builder, PlanType::Int, span);

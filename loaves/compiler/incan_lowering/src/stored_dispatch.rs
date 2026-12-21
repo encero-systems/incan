@@ -414,7 +414,9 @@ fn walker_view(
         WalkerView::Bytes => crate::frozen_list_equality::bytes_view(builder, source.clone(), source_type, span)?,
     };
     let view = temporary(builder, declaration.return_type.clone(), span);
-    crate::calls::emit_instantiated_external(builder, declaration, vec![slice], view.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![slice], view.clone(), span)?;
     stored_argument(builder, &view, expected, span)
 }
 
@@ -431,10 +433,14 @@ fn walker_text_slice(
     let reference = stored_argument(builder, source, &declaration.parameters[0], span)?;
     if *source_type == PlanType::FrozenStr {
         let view = temporary(builder, declaration.return_type.clone(), span);
-        crate::calls::emit_instantiated_external(builder, declaration, vec![reference], view.clone())?;
+        builder
+            .claim_declared(declaration, span)?
+            .emit_result(builder, vec![reference], view.clone(), span)?;
         Ok(read_place(view, false, span))
     } else {
-        Ok(crate::operand_borrows::string_reference_slice(builder, reference, span)?)
+        Ok(crate::operand_borrows::string_reference_slice(
+            builder, reference, span,
+        )?)
     }
 }
 

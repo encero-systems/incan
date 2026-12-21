@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_mir_plan_native::{
-    BasicBlock, CalleeKind, Function, ListLeaf, Local, OperandKind, PlanType, Projection, RvalueKind, SourceSpan,
-    StatementKind, TerminatorKind, TupleElement, source_span,
+    BasicBlock, CalleeKind, EnumDeclaration, ExternalFunction, Function, ListLeaf, Local, OperandKind, PlanType,
+    Projection, RvalueKind, SourceSpan, StatementKind, TerminatorKind, TupleElement, source_span,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, BodyIrModule, Constant as CheckedConstant, GlobalPlace, GlobalWritePolicy, LocalId,
@@ -23,15 +23,20 @@ use super::bodies::empty_body;
 use crate::checked_values::place_read;
 use crate::formatting::display_operand;
 use crate::frame::{Builder, place_type};
+use crate::frame_runtime::FrameRuntimeCall;
+use crate::frame_static_field_copies::declare_field_copy;
 use crate::hashed_collections::{collection_contains, dictionary_method};
+use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::native_type_identity::constructor_index;
 use crate::operators::scalar_rvalue;
 use crate::options::retain_carrier;
 use crate::program_context::synthetic_program_context;
+use crate::static_field_writer::StaticFieldWriter;
 use crate::static_storage::write_static;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::tests::test_rows::{MutRow, run_mut_rows};
+use crate::tuples::declare_tuple_display;
 
 const MODULE: &str = "app";
 
@@ -132,8 +137,47 @@ fn module() -> BodyIrModule {
     module
 }
 
-/// A frame of module `app` whose Body IR local 0 has type `local`.
+/// The calls the module's guarded reads and field writes declare: the copy of a literal key, the copy and replacement
+/// of every field that owns its storage, and each dictionary's operations with their key formatters.
+fn declared_reads(module: &BodyIrModule, intrinsics: &[EnumDeclaration]) -> Result<Vec<ExternalFunction>, String> {
+    let constructors = constructor_index(&module.nominal_declarations);
+    let stored_type = |ty: &IncanType| {
+        native_source_type(
+            &constructors,
+            &module.nominal_declarations,
+            &module.enum_declarations,
+            &[],
+            ty,
+            intrinsics,
+            "static_field_reads.incn",
+        )
+    };
+    let root = stored_type(&IncanType::Named("Selection".into()))?;
+    let mut calls = vec![FrameRuntimeCall::ConcatText.declare(&span())];
+    for ty in &module.nominal_declarations[0].field_types {
+        let writer = StaticFieldWriter::new("write".into(), root.clone(), stored_type(ty)?, &span())?;
+        calls.push(writer.replacement());
+    }
+    let fields = module.nominal_declarations.iter().flat_map(|model| &model.field_types);
+    for ty in fields.chain(module.static_declarations.iter().map(|storage| &storage.ty)) {
+        let stored = stored_type(ty)?;
+        if let Some(copy) = declare_field_copy(&stored, true, &span())? {
+            calls.extend(copy.declaration);
+        }
+        if matches!(stored, PlanType::Dict(..)) {
+            calls.extend(crate::tests::dictionary_calls(&stored, &span())?);
+        }
+    }
+    crate::tests::with_key_formatters("read_selection", calls)
+}
+
+/// A frame of module `app` whose Body IR local 0 has type `local`, issued the calls of its guarded reads.
 fn frame(module: &BodyIrModule, local: PlanType) -> Builder {
+    frame_with(module, local, &[])
+}
+
+/// A frame whose carriers use the module's retained intrinsic layouts.
+fn frame_with(module: &BodyIrModule, local: PlanType, intrinsics: &[EnumDeclaration]) -> Builder {
     let constructors = Arc::new(constructor_index(&module.nominal_declarations));
     let mut builder = synthetic_builder(
         synthetic_program_context(module, constructors),
@@ -157,6 +201,9 @@ fn frame(module: &BodyIrModule, local: PlanType) -> Builder {
             owned: Vec::new(),
         },
     );
+    builder.intrinsics = intrinsics.to_vec();
+    let calls = declared_reads(module, intrinsics).expect("the module's guarded reads have declarations");
+    crate::tests::issue_calls(&mut builder, &calls);
     let _ = builder.new_block(&span());
     builder
 }
@@ -279,6 +326,13 @@ fn display_lends_a_tuple_in_guarded_dictionary_storage() -> Result<(), String> {
         ))));
     let displayed = CheckedOperand::place(selected, OwnershipFact::Borrow, false);
     let mut builder = frame(&module, PlanType::Unit);
+    let mut calls = declared_reads(&module, &[])?;
+    calls.extend(declare_tuple_display(
+        &PlanType::Tuple(vec![TupleElement::String, TupleElement::Int]),
+        &span(),
+    )?);
+    calls.push(FrameRuntimeCall::FormatText.declare(&span()));
+    crate::tests::issue_calls(&mut builder, &calls);
     display_operand(&mut builder, &displayed, &span())?;
     let accessor = only_accessor(&builder, 0)?;
     let tuple = vec![TupleElement::String, TupleElement::Int];
@@ -317,10 +371,10 @@ fn static_optional_read_distinguishes_owned_and_observed() -> Result<(), String>
     let optional = generic(collections::as_str(CollectionTypeId::Option), vec![text()]);
     module.nominal_declarations[0] = model("Selection", 0, &[("optional", optional.clone())]);
     let checked = selected_field(&module, "optional");
-    let mut builder = frame(&module, PlanType::Unit);
     let mut intrinsics = Vec::new();
-    retain_carrier(builder.constructors(), &module, &mut intrinsics, &optional, "main.incn")?;
-    builder.intrinsics = intrinsics.clone();
+    let constructors = constructor_index(&module.nominal_declarations);
+    retain_carrier(&constructors, &module, &mut intrinsics, &optional, "main.incn")?;
+    let mut builder = frame_with(&module, PlanType::Unit, &intrinsics);
     place_read(&mut builder, &checked, OwnershipFact::Clone, &span())?;
     let accessor = only_accessor(&builder, 0)?;
     assert_eq!(accessed_slots(&accessor), [0]);
@@ -329,8 +383,7 @@ fn static_optional_read_distinguishes_owned_and_observed() -> Result<(), String>
         [CalleeKind::Instantiated(path, types)] if path == "core::clone::Clone::clone" && types.len() == 1
     ));
 
-    let mut builder = frame(&module, PlanType::Unit);
-    builder.intrinsics = intrinsics;
+    let mut builder = frame_with(&module, PlanType::Unit, &intrinsics);
     let tested = CheckedOperand::Place(PlaceOperand {
         place: checked,
         fact: OwnershipFact::Borrow,

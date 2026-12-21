@@ -9,7 +9,6 @@ use incan_semantics_core::body_ir::{
     Constant as SourceConstant, NominalPatternTarget, OwnershipFact, Pattern, Rvalue, Statement, StatementKind,
 };
 
-use crate::calls::emit_instantiated_external;
 use crate::enums::pattern_variant;
 use crate::frame::{Builder, appended_field, literal, place_type, read_place, temporary, text_literal};
 use crate::layout_types::{native_source_type, stored_field_type};
@@ -426,11 +425,11 @@ fn text_literal_test(
     };
     let result = temporary(builder, PlanType::Bool, span);
     let declaration = text_pattern_declaration(span);
-    emit_instantiated_external(
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        declaration,
         vec![slice, text_literal(text, span)],
         result.clone(),
+        span,
     )?;
     Ok(result)
 }

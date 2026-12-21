@@ -4,7 +4,6 @@ use incan_mir_plan_native::operation_recipe::{OperandAccess, OperandSource, Oper
 use incan_mir_plan_native::{ListLeaf, Operand, Place, PlanType, SourceSpan, place};
 use incan_semantics_core::body_ir::{OwnershipFact, Place as SourcePlace, PlaceElem};
 
-use crate::calls::emit_instantiated_external;
 use crate::checked_values::scalar_operand;
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporary, value_type};
@@ -97,7 +96,9 @@ fn selected_index(
         list_borrow(builder, root, false, span)?
     };
     let result = temporary(builder, declaration.return_type.clone(), span);
-    emit_instantiated_external(builder, declaration, vec![receiver, index], result.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![receiver, index], result.clone(), span)?;
     Ok(Some((result, lent.then_some(element))))
 }
 

@@ -217,7 +217,7 @@ pub fn guarded_collection_call(
         result.clone(),
         span,
     );
-    let callee = crate::collections::register_collection_declaration(builder, native);
+    let callee = builder.claim_declared(native, span)?.callee(builder);
     let accessor = collection_accessor(signature, receiver, reference, callee);
     builder.synthesized.push(accessor);
     let declaration = &builder.program.statics[receiver.slot];
@@ -253,6 +253,21 @@ pub(crate) fn guarded_collection_declaration(
 pub(crate) struct DeclaredFieldCopy {
     pub(crate) copy: FieldCopy,
     pub(crate) declaration: Option<ExternalFunction>,
+}
+
+impl DeclaredFieldCopy {
+    /// Claim the native copy this declaration selected, so the copier body calls the frame's issued declaration. A
+    /// plain copy or a model's own clone calls no native declaration.
+    pub(crate) fn claim(self, builder: &mut Builder, span: &SourceSpan) -> Result<FieldCopy, String> {
+        match (self.copy, self.declaration) {
+            (FieldCopy::Clone { reference, .. }, Some(declaration)) => Ok(FieldCopy::Clone {
+                reference,
+                callee: builder.claim_declared(declaration, span)?.callee(builder),
+            }),
+            (copy, None) => Ok(copy),
+            (FieldCopy::Copy, Some(_)) => Err("checked static field copy declares a call it does not make".into()),
+        }
+    }
 }
 
 /// The helper signature fixed by a checked guarded read.
@@ -521,12 +536,13 @@ impl GuardedHashMutation {
                 None => return Err("unsupported Body IR collection element coercion".into()),
             }
         }
-        let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+        let reference = reference.clone();
+        let types = types.to_vec();
+        let callee = builder.claim_declared(declaration, span)?.callee(builder);
         let name = self.name(&builder.name, &builder.static_helper_suffix(slot));
         builder
             .synthesized
-            .push(write_accessor(name.clone(), reference.clone(), callee, types, span));
-        builder.externals.push(declaration);
+            .push(write_accessor(name.clone(), reference, callee, &types, span));
         let storage = &builder.program.statics[slot];
         if is_computed_static(storage) {
             let owner_module = static_owner(storage);

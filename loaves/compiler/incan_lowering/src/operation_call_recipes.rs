@@ -88,7 +88,10 @@ impl OperationClosure {
     /// Issue each distinct native call in this scope's roster once at the scope's entry site. A fixed runtime call's
     /// ABI does not depend on the operands it is given, so lowering claims it there by its target, from the same
     /// declaration the roster holds, wherever no checked address closes it.
-    pub(crate) fn declared_natives(&mut self, externals: &[incan_mir_plan_native::ExternalFunction]) {
+    pub(crate) fn declared_natives<'a>(
+        &mut self,
+        externals: impl IntoIterator<Item = &'a incan_mir_plan_native::ExternalFunction>,
+    ) {
         use internal_models_native::namespace_operation_sites::{LexicalComponent, LexicalSite, OperationInput};
         let mut issued: Vec<&incan_mir_plan_native::ExternalFunction> = Vec::new();
         for external in externals {

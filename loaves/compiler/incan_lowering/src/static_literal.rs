@@ -161,6 +161,7 @@ impl LiteralStatic {
         intrinsics: &[EnumDeclaration],
     ) -> Result<(Function, Vec<ExternalFunction>), String> {
         let declaration = &module.static_declarations[self.source];
+        let header = self.externals(module)?;
         let StaticCell {
             initializer: name,
             ty,
@@ -181,6 +182,7 @@ impl LiteralStatic {
             owned: Vec::new(),
         };
         let mut builder = synthetic_builder(program.clone(), frame);
+        builder.native_claims = Some(crate::operation_cursor::OperationCursor::from_header(&header)?);
         builder.new_block(&span);
         let value = static_initial_operand(&mut builder, &declaration.initial, &ty, &span)?;
         builder.emit(plan_assign(plan_place(0, &span), RvalueKind::Use(value), &span));

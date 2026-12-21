@@ -33,7 +33,7 @@ use crate::enums::validate_payload_patterns;
 use crate::formatting::display_plan_value;
 use crate::frame::{
     Builder, cleanup_exit, dereferenced_place, drop_all_owned, drop_owned, forget_owned, place_type, read_place,
-    temporary, terminate_call, track_rvalue_moves, variant_payload_place,
+    temporary, track_rvalue_moves, variant_payload_place,
 };
 use crate::layout_types::{mutable_receiver_type, native_source_type};
 use crate::native_type_identity::{ConstructorIndex, native_owner};
@@ -978,7 +978,7 @@ pub fn none_operand(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> 
 pub fn format_carrier(builder: &mut Builder, source: Place, span: &SourceSpan) -> Result<Place, String> {
     let (owner, declaration) = carrier_layout(builder, &place_type(&builder.locals, &source))?;
     let display = crate::frame_format_uses::carrier_display_declaration(owner, &declaration.name, span);
-    Ok(emit_borrowed_native_value(builder, source, display, span))
+    emit_borrowed_native_value(builder, source, display, span)
 }
 
 /// Transfer active payload owners before replacing and tracking one concrete carrier destination.
@@ -1142,14 +1142,14 @@ fn lower_carrier_unwrap(
         arguments.push(carrier_payload_value(builder, error_place, span)?);
     }
     if let Some(claim) = failure {
-        crate::calls::declared_call::emit_claimed_external(builder, &claim, arguments, unit, span)?;
+        claim.call(span)?.emit_result(builder, arguments, unit, span)?;
     } else {
         let name = if error_type.is_some() {
             "unwrap_err"
         } else {
             "unwrap_none"
         };
-        unwrap_failure(builder, name, error_type.into_iter().collect(), arguments, unit, span);
+        unwrap_failure(builder, name, error_type.into_iter().collect(), arguments, unit, span)?;
     }
     builder.finish(TerminatorKind::Unreachable, span);
     builder.select(selected);
@@ -1175,12 +1175,11 @@ fn unwrap_failure(
     arguments: Vec<PlanOperand>,
     destination: Place,
     span: &SourceSpan,
-) {
+) -> Result<(), String> {
     let declaration = crate::frame_carrier_methods::unwrap_failure_declaration(name, type_arguments, span);
-    // Keep the full instantiation next to the signature that declares it, as `list_call` does.
-    let callee = crate::frame::declared_callee(&declaration);
-    builder.externals.push(declaration);
-    terminate_call(builder, callee, arguments, destination, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, arguments, destination, span)
 }
 
 /// Select the active borrowed payload or the eager default, releasing the unused default on the payload edge.

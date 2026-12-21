@@ -47,6 +47,10 @@ fn owner_frame(span: &SourceSpan) -> Builder {
         },
     );
     builder.new_block(span);
+    crate::tests::issue_calls(
+        &mut builder,
+        &[crate::frame_runtime::FrameRuntimeCall::CloneText.declare(span)],
+    );
     builder
 }
 

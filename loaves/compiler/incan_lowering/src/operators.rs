@@ -3,8 +3,8 @@
 use crate::decls::has_derive;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::{
-    BinaryOp, CalleeKind, Carrier, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType,
-    RvalueKind, SourceSpan, UnaryOp, assign as plan_assign, carrier_position,
+    BinaryOp, Carrier, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind,
+    SourceSpan, UnaryOp, assign as plan_assign, carrier_position,
 };
 use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{
@@ -27,9 +27,7 @@ use crate::element_places::is_element_place;
 use crate::enum_display::native_enum_declaration;
 use crate::enums::{unit_variant, validate_unit_comparison, validate_unit_ordering};
 use crate::equality::{emit_collection_equality, equality_shape};
-use crate::frame::{
-    Builder, dereferenced_place, literal, place_type, read_place, temporary, terminate_call, value_type,
-};
+use crate::frame::{Builder, dereferenced_place, literal, place_type, read_place, temporary, value_type};
 use crate::frozen_equality::compare_frozen;
 use crate::frozen_list_equality::{frozen_list_equality, supports_frozen_list_equality};
 use crate::list_methods::materialized_receiver;
@@ -773,7 +771,9 @@ fn native_enum_comparison(
         operands.push(read_place(borrowed, false, span));
     }
     let output = temporary(builder, PlanType::Bool, span);
-    crate::calls::emit_instantiated_external(builder, declaration, operands, output.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output.clone(), span)?;
     if negate {
         return Ok(Some(negated_result(builder, output, span)));
     }
@@ -1094,7 +1094,9 @@ fn emit_tuple_comparison(
 ) -> Result<Operand, String> {
     let output = temporary(builder, PlanType::Bool, span);
     let declaration = tuple_comparison_declaration(owned, reference, operator, span);
-    crate::calls::emit_instantiated_external(builder, declaration, operands, output.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output.clone(), span)?;
     if operator == BinOp::Ne {
         return Ok(negated_result(builder, output, span));
     }
@@ -1174,22 +1176,17 @@ fn newtype_equality(
         newtype_comparison_operand(builder, left, &ty, &reference, span)?,
         newtype_comparison_operand(builder, right, &ty, &reference, span)?,
     ];
-    let path = "core::cmp::PartialEq::eq";
-    builder.externals.push(ExternalFunction {
-        path: path.to_owned(),
-        type_arguments: vec![ty.clone(), ty.clone()],
+    let declaration = ExternalFunction {
+        path: "core::cmp::PartialEq::eq".to_owned(),
+        type_arguments: vec![ty.clone(), ty],
         parameters: vec![reference.clone(), reference],
         return_type: PlanType::Bool,
         span: span.clone(),
-    });
+    };
     let output = temporary(builder, PlanType::Bool, span);
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.to_owned(), vec![ty.clone(), ty]),
-        operands,
-        output.clone(),
-        span,
-    );
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, operands, output.clone(), span)?;
     if operator == BinOp::Ne {
         return Ok(Some(negated_result(builder, output, span)));
     }

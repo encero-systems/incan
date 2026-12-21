@@ -11,7 +11,6 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::namespace_operation_sites::OperationInput;
 
-use super::emit_instantiated_external;
 use crate::call_arguments::{CallFrame, call_argument_operand};
 use crate::frame::Builder;
 use crate::helper_sites::HelperSite;
@@ -42,10 +41,10 @@ pub(crate) fn lower(
     destination: &Option<Place>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let declaration = claimed_external(claim, span)?;
+    let call = claim.call(span)?;
     let operands = closed_operands(builder, claim.recipe(), target, arguments, span, None)?;
-    let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
-    emit_instantiated_external(builder, declaration, operands, output)
+    let output = call_destination(builder, destination, call.result().clone(), span)?;
+    call.emit_result(builder, operands, output, span)
 }
 
 /// Rebuild the declared native signature from the claim's target, operand carriers and result ABI, so the emitted
@@ -76,21 +75,6 @@ pub(crate) fn claimed_external(claim: &OperationClaim, span: &SourceSpan) -> Res
         return_type: result.clone(),
         span: span.clone(),
     })
-}
-
-/// Emit the claimed native call with already materialized operands, retaining its declaration in the roster.
-pub(crate) fn emit_claimed_external(
-    builder: &mut Builder,
-    claim: &OperationClaim,
-    operands: Vec<Operand>,
-    output: incan_mir_plan_native::Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let declaration = claimed_external(claim, span)?;
-    if declaration.parameters.len() != operands.len() {
-        return Err("native declared call has an incompatible operand count".into());
-    }
-    emit_instantiated_external(builder, declaration, operands, output)
 }
 
 /// Call the admitted source owner while preserving the original result and explicit input profile.

@@ -272,7 +272,7 @@ fn lower_ordinary_module_frames(
         if let Some(entry) = wrappers.entry {
             let (runner, constructor) = entry?;
             let runtime = runner.external().clone();
-            inventories.functions.push(runner.lower().into());
+            inventories.functions.push(runner.lower()?.into());
             inventories.functions.push(constructor.lower().into());
             inventories.merge_externals(vec![runtime])?;
         }

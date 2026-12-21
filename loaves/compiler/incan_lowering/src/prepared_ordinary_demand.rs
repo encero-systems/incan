@@ -202,7 +202,7 @@ impl PreparedOrdinaryFrames {
                 return Err("lifted body requested without its selected checked owner".into());
             }
             OrdinaryRecipe::RuntimeAdapter(adapter) => {
-                return Ok((adapter.lower(), Vec::new(), Vec::new(), Vec::new()));
+                return Ok((adapter.lower()?, Vec::new(), Vec::new(), Vec::new()));
             }
             OrdinaryRecipe::CachedBinding(binding) => {
                 let (frame, runtime) = binding.lower(&self.program)?;
@@ -214,16 +214,16 @@ impl PreparedOrdinaryFrames {
                     .map_err(Into::into);
             }
             OrdinaryRecipe::GeneratorConstructor(constructor) => {
-                return Ok((constructor?.lower(), Vec::new(), Vec::new(), Vec::new()));
+                return Ok((constructor?.lower()?, Vec::new(), Vec::new(), Vec::new()));
             }
             OrdinaryRecipe::BoxedFuture(export) => {
                 return Ok((export.lower(), Vec::new(), Vec::new(), Vec::new()));
             }
             OrdinaryRecipe::AsyncRunner(entry) => {
-                return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));
+                return Ok((entry.lower()?, Vec::new(), Vec::new(), Vec::new()));
             }
             OrdinaryRecipe::ModuleInitializer(entry) => {
-                return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));
+                return Ok((entry.lower()?, Vec::new(), Vec::new(), Vec::new()));
             }
             OrdinaryRecipe::LiteralStatic(entry) => {
                 let (initializer, runtime) =

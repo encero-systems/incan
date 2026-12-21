@@ -18,6 +18,7 @@ use crate::frame::{drop_all_owned, forget_owned, read_place, temporary, terminat
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
+use crate::operation_cursor::OperationCursor;
 use crate::options::{retain_body_carriers, retain_carrier};
 use crate::plan_indices::{plan_index, table_position};
 use crate::string_input::{owned_string_frame, string_ingress_signature};
@@ -164,7 +165,7 @@ impl CheckedIngress {
         constructors: &Arc<ConstructorIndex>,
         module: &BodyIrModule,
         intrinsics: &[EnumDeclaration],
-    ) -> Result<(Function, ExternalFunction), String> {
+    ) -> Result<(Function, Vec<ExternalFunction>), String> {
         let Self {
             name,
             parameter,
@@ -174,6 +175,7 @@ impl CheckedIngress {
         let span = &runtime.span;
         let result = &runtime.return_type;
         let mut builder = owned_string_frame(constructors.clone(), module, &name, result.clone(), intrinsics, span);
+        builder.native_claims = Some(OperationCursor::from_header(std::slice::from_ref(&runtime))?);
         let checked = temporary(&mut builder, runtime.parameters[0].clone(), span);
         terminate_call(
             &mut builder,
@@ -183,12 +185,10 @@ impl CheckedIngress {
             span,
         );
         builder.owned.push(checked.local);
-        lower_callable_result(
+        builder.claim_declared(runtime.clone(), span)?.emit_result(
             &mut builder,
-            CalleeKind::Instantiated(runtime.path.clone(), runtime.type_arguments.clone()),
             vec![read_place(checked, true, span)],
             plan_place(0, span),
-            result.clone(),
             span,
         )?;
         forget_owned(&mut builder, 0);
@@ -202,7 +202,7 @@ impl CheckedIngress {
             builder.blocks,
             span.clone(),
         );
-        Ok((function, runtime))
+        Ok((function, builder.externals))
     }
 }
 

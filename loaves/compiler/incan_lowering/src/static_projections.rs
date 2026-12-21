@@ -201,6 +201,7 @@ fn project_mutation(
         name: name.clone(),
     };
     let mut frame = synthetic_builder(builder.program.clone(), frame);
+    frame.native_claims = builder.lend_claims();
     frame.new_block(span);
     lower(&mut frame, place, slots.into_iter().take(original_count).collect())?;
     forget_owned(&mut frame, 0);

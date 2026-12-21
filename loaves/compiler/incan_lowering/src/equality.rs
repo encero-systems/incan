@@ -3,7 +3,6 @@
 use incan_mir_plan_native::{ExternalFunction, Operand, PlanType, SourceSpan};
 
 use crate::builtins::list_declaration;
-use crate::calls::emit_instantiated_external;
 use crate::collections::{collection_declaration, collection_owned, collection_reference, is_collection};
 use crate::frame::{Builder, read_place, temporary};
 use crate::lists::{list_element, list_shape};
@@ -30,7 +29,9 @@ pub fn emit_collection_equality(
 ) -> Result<Operand, String> {
     let output = temporary(builder, PlanType::Bool, span);
     let declaration = collection_equality_declaration(ty, unequal, span)?;
-    emit_instantiated_external(builder, declaration, references, output.clone())?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, references, output.clone(), span)?;
     Ok(read_place(output, false, span))
 }
 

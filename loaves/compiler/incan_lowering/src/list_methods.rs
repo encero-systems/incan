@@ -17,16 +17,12 @@ use internal_models_native::namespace_operation_sites::OperationInput;
 use crate::builtin_methods::lower_generator_member;
 use crate::builtins::{list_call, list_declaration};
 use crate::call_arguments::call_argument_operand;
-use crate::callable_calls::lower_callable_result;
-use crate::calls::emit_instantiated_external;
 use crate::carrier_operands::{boundary_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::collections::{borrow_collection, is_collection};
 use crate::element_borrows::{borrow_element_mut, shared_element_place};
 use crate::element_places::is_element_place;
-use crate::frame::{
-    Builder, drop_owned, literal, place_type, read_place, temporary, terminate_call, value_type,
-};
+use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary, value_type};
 use crate::frozen_equality::{borrow_frozen_argument, frozen_reference_type};
 use crate::frozen_key_probes::frozen_sequence_contains;
 use crate::generator_adapters::is_generator_adapter;
@@ -205,12 +201,9 @@ pub fn lower_list_iter(
                 borrowed_list_generator_call(builder, view, &leaf, depth, &output, span)?;
             } else if transfers_list_to_generator(&place_type(&builder.locals, &root), read.fact == OwnershipFact::Move)
             {
-                emit_instantiated_external(
-                    builder,
-                    crate::generator_expressions::list_source_declaration(list, span)?,
-                    vec![read_place(root, true, span)],
-                    output.clone(),
-                )?;
+                builder
+                    .claim_declared(crate::generator_expressions::list_source_declaration(list, span)?, span)?
+                    .emit_result(builder, vec![read_place(root, true, span)], output.clone(), span)?;
             } else {
                 let reference = list_borrow(builder, root, false, span)?;
                 borrowed_list_generator_call(builder, reference, &leaf, depth, &output, span)?;
@@ -218,12 +211,9 @@ pub fn lower_list_iter(
         }
         Some(_) => {
             let owned = argument_value(builder, arguments, 0, span)?;
-            emit_instantiated_external(
-                builder,
-                crate::generator_expressions::list_source_declaration(list, span)?,
-                vec![owned],
-                output.clone(),
-            )?;
+            builder
+                .claim_declared(crate::generator_expressions::list_source_declaration(list, span)?, span)?
+                .emit_result(builder, vec![owned], output.clone(), span)?;
         }
         None => return Err("unsupported Body IR list iter spread".into()),
     }
@@ -273,12 +263,9 @@ pub fn borrowed_list_generator_call(
 ) -> Result<(), String> {
     let element = list_element(leaf, depth);
     let slice_reference = list_slice_view(builder, reference, std::slice::from_ref(&element), false, span)?;
-    emit_instantiated_external(
-        builder,
-        borrowed_list_generator_declaration(leaf, depth, span),
-        vec![slice_reference],
-        output.clone(),
-    )
+    builder
+        .claim_declared(borrowed_list_generator_declaration(leaf, depth, span), span)?
+        .emit_result(builder, vec![slice_reference], output.clone(), span)
 }
 
 /// Use the slice borrower ABI shared by list iteration and lazy expression sources.
@@ -439,7 +426,7 @@ pub fn take_ended_list_item(
         vec![loan, index, literal(Constant::Int(-1), span)],
         swapped,
         span,
-    );
+    )?;
     let (pop, _, result, _) = list_method_signature(ListMethodId::Pop, &leaf, depth, 1)?;
     let selected = temporary(builder, result.clone(), span);
     let loan = list_borrow(builder, storage, true, span)?;
@@ -452,7 +439,7 @@ pub fn take_ended_list_item(
         vec![loan],
         selected.clone(),
         span,
-    );
+    )?;
     Ok(read_place(selected, true, span))
 }
 
@@ -566,7 +553,7 @@ pub fn lower_list_method(
             |frame, receiver, mut operands, output| {
                 let reference = list_borrow(frame, receiver, true, span)?;
                 operands.insert(0, reference);
-                crate::builtins::emit_list_declaration(frame, declaration, operands, output, span);
+                crate::builtins::emit_list_declaration(frame, declaration, operands, output, span)?;
                 Ok(())
             },
         );
@@ -574,7 +561,7 @@ pub fn lower_list_method(
     let (reference, cell) = list_method_receiver(builder, arguments, mutable, span)?;
     let mut all_operands = vec![reference];
     all_operands.extend(operands);
-    crate::builtins::emit_list_declaration(builder, declaration, all_operands, output, span);
+    crate::builtins::emit_list_declaration(builder, declaration, all_operands, output, span)?;
     if mutable && let Some((global, receiver)) = cell {
         persist_static_value(builder, &global, receiver, span)?;
     }
@@ -683,16 +670,18 @@ fn lower_list_reservation(
             |frame, receiver, mut operands, output| {
                 let reference = list_borrow(frame, receiver, true, span)?;
                 operands.insert(0, reference);
-                emit_instantiated_external(frame, declaration, operands, output)
+                frame
+                    .claim_declared(declaration, span)?
+                    .emit_result(frame, operands, output, span)
             },
         );
     }
     let (reference, cell) = list_method_receiver(builder, arguments, true, span)?;
-    emit_instantiated_external(
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        declaration,
         vec![reference, read_place(additional, false, span)],
         output,
+        span,
     )?;
     if let Some((global, receiver)) = cell {
         persist_static_value(builder, &global, receiver, span)?;
@@ -766,7 +755,9 @@ pub(crate) fn frozen_length(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let declaration = frozen_collection_length_declaration(name, elements, reference, span);
-    crate::calls::emit_instantiated_external(builder, declaration, vec![value], output)
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![value], output, span)
 }
 
 /// The length ABI uses the immutable collection's element types and its exact shared storage.
@@ -1060,9 +1051,9 @@ fn emit_collection_length(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let output = call_destination(builder, destination, PlanType::Int, span)?;
-    let callee = crate::collections::register_collection_declaration(builder, declaration);
-    terminate_call(builder, callee, vec![reference], output, span);
-    Ok(())
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, vec![reference], output, span)
 }
 
 /// Select the length ABI from the exact list element representation and its shared input.
@@ -1122,14 +1113,10 @@ pub fn lower_list_helper(
         }
     };
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
-    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
-    builder.externals.push(declaration);
-    lower_callable_result(
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        callee,
         vec![slice_reference, argument],
         output.clone(),
-        PlanType::Bool,
         span,
     )?;
     if negated {
@@ -1216,7 +1203,7 @@ pub fn set_list_element(
         vec![reference, subscript, argument],
         unit,
         span,
-    );
+    )?;
     Ok(())
 }
 

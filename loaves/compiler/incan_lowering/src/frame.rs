@@ -116,6 +116,9 @@ pub struct Builder {
     pub(crate) helper_sites: Vec<crate::helper_sites::HelperSite>,
     /// Prepared native selections borrowed by this frame while it emits checked operations.
     pub(crate) operation_cursor: Option<crate::operation_cursor::OperationCursor>,
+    /// Native calls a frame with no operation cursor of its own claims: those its enclosing frame issued, lent at
+    /// the position it was lowered from, or those its synthetic owner's header issued.
+    pub(crate) native_claims: Option<crate::operation_cursor::OperationCursor>,
     /// Exact declaration-issued helpers referenced by this frame's closed recipes.
     pub(crate) operation_helpers: Option<
         std::sync::Arc<std::collections::BTreeMap<usize, std::sync::Arc<crate::closure_evaluator::LiftedDeclaration>>>,

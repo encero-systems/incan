@@ -2,11 +2,10 @@
 
 use incan_lang::lang::types::numerics::NumericResizeMethodId;
 use incan_mir_plan_native::{
-    CalleeKind, Carrier, EnumDeclaration, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan,
-    assign as plan_assign,
+    Carrier, EnumDeclaration, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
 };
 
-use crate::frame::{Builder, place_type, terminate_call};
+use crate::frame::{Builder, place_type};
 use crate::numerics::numeric_carrier;
 use crate::options::carrier_layout;
 
@@ -43,10 +42,9 @@ pub fn emit_resize(
         return Ok(());
     }
     let declaration = resize_declaration(policy, source, target, result, span)?;
-    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
-    builder.externals.push(declaration);
-    terminate_call(builder, callee, vec![operand], output, span);
-    Ok(())
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, vec![operand], output, span)
 }
 
 /// Check the native destination, including the sole present payload for a checked resize.
