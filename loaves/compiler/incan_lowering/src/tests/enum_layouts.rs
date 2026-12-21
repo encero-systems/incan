@@ -1,5 +1,6 @@
 //! Closed enum layouts are selected from checked uses: the first generic enum declaration whose carrier name a closed
-//! use spells is the one instantiated, and a use with another number of arguments is refused.
+//! use spells is the one instantiated, and a use with another number of arguments is refused. An enum applied to itself
+//! closes one layout for each application its arguments name.
 
 use std::collections::BTreeMap;
 
@@ -153,5 +154,34 @@ fn a_closed_use_instantiates_the_first_generic_enum_of_its_name() -> Result<(), 
         closed(&base, vec![IncanType::Primitive(IncanPrimitiveType::Int)]),
     );
     assert!(specialized_enum_layouts(&unused)?.is_empty());
+    Ok(())
+}
+
+/// An enum applied to itself closes one layout for each application its arguments name, and an enum whose payload
+/// applies it to a wider argument on every step is refused.
+#[test]
+fn an_enum_holding_itself_closes_until_its_payload_grows() -> Result<(), String> {
+    let int = IncanType::Primitive(IncanPrimitiveType::Int);
+    let slot = source_enum("Slot", &["T"], vec![IncanType::TypeVar("T".into())]);
+    let base = slot.carrier_name();
+    let inner = closed(&base, vec![int.clone()]);
+    let nested = module(
+        vec![slot.clone()],
+        closed("Option", vec![closed(&base, vec![inner.clone()])]),
+    );
+    let payloads: Vec<_> = specialized_enum_layouts(&nested)?
+        .into_iter()
+        .map(|layout| layout.variants[0].fields.clone())
+        .collect();
+    assert_eq!(payloads, vec![vec![int.clone()], vec![inner]]);
+
+    let widened = closed("list", vec![IncanType::TypeVar("T".into())]);
+    let growing = source_enum("Slot", &["T"], vec![closed(&base, vec![widened])]);
+    assert_eq!(
+        specialized_enum_layouts(&module(vec![growing], closed(&base, vec![int]))).err(),
+        Some(format!(
+            "unsupported Body IR recursive enum payload instantiation on {base}"
+        ))
+    );
     Ok(())
 }
