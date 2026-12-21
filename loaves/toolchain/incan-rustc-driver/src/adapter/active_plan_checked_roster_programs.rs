@@ -99,6 +99,24 @@ const FIELD_LIST_LITERAL: &str = concat!(
     "    return 0\n",
 );
 
+/// A list literal copies each whole list, dictionary and set it reads from a local still in use, lent or owned.
+const WHOLE_LIST_LITERAL: &str = concat!(
+    "def nested(row: list[str], seed: str) -> int:\n",
+    "    owned = [seed]\n",
+    "    rows = [row, owned, row]\n",
+    "    assert len(row) == 1 and len(owned) == 1\n",
+    "    return len(rows)\n\n",
+    "def tables(counts: dict[str, int], seen: set[int]) -> int:\n",
+    "    maps = [counts]\n",
+    "    sets = [seen]\n",
+    "    assert len(counts) == 1 and len(seen) == 1\n",
+    "    return len(maps) + len(sets)\n\n",
+    "def main() -> int:\n",
+    "    assert nested([\"a\"], \"b\") == 3\n",
+    "    assert tables({\"a\": 1}, {2}) == 2\n",
+    "    return 0\n",
+);
+
 /// A comprehension over a dictionary's keys reads the dictionary by each text key.
 const KEYED_COMPREHENSION: &str = concat!(
     "def main() -> int:\n",
@@ -326,6 +344,12 @@ fn checked_displayed_lists_are_lent_to_their_formatter() -> Result<(), Box<dyn s
 #[test]
 fn checked_list_literals_copy_their_list_fields() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(FIELD_LIST_LITERAL, "field-list-literal")
+}
+
+/// A list literal copies each whole collection it reads from a local still in use.
+#[test]
+fn checked_list_literals_copy_their_whole_collections() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(WHOLE_LIST_LITERAL, "whole-list-literal")
 }
 
 /// A comprehension reads a dictionary by the text keys it iterates.

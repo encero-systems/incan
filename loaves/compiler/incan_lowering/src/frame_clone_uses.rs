@@ -35,8 +35,8 @@ pub(crate) fn visit_owned_clones(
             visit_payload_copies(body, &arm.pattern, start, false, &mut retain);
         }
     }
-    let mut visit = |operand: &Operand, kind, moving_loan| {
-        if let Some(copy) = retain_owned_clone(body, operand, kind, start, moving_loan) {
+    let mut visit = |operand: &Operand, kind, boundary| {
+        if let Some(copy) = retain_owned_clone(body, operand, kind, start, boundary) {
             retain(copy);
         }
     };
@@ -45,7 +45,7 @@ pub(crate) fn visit_owned_clones(
             rvalue: Rvalue::ResultVariant(variant),
             ..
         } if body.returned_view.is_none() => {
-            visit(&variant.payload, OwnedCloneKind::Value, false);
+            visit(&variant.payload, OwnedCloneKind::Value, CopyBoundary::Operand);
         }
         StatementKind::Assign {
             rvalue: Rvalue::Aggregate(AggregateKind::OptionSome, operands),
@@ -54,7 +54,7 @@ pub(crate) fn visit_owned_clones(
             if let [operand] = operands.as_slice()
                 && let Some(value) = operand.as_one()
             {
-                visit(value, OwnedCloneKind::Value, false);
+                visit(value, OwnedCloneKind::Value, CopyBoundary::Operand);
             }
         }
         StatementKind::Assign {
@@ -62,7 +62,7 @@ pub(crate) fn visit_owned_clones(
             ..
         } => {
             for operand in elements.iter().filter_map(|element| element.as_one()) {
-                visit(operand, OwnedCloneKind::Value, false);
+                visit(operand, OwnedCloneKind::Value, CopyBoundary::ListElement);
             }
         }
         StatementKind::Assign {
@@ -76,7 +76,7 @@ pub(crate) fn visit_owned_clones(
             }) =>
         {
             // The checker can snapshot a text projection before formatting later operands.
-            visit(operand, OwnedCloneKind::DisplayText, false);
+            visit(operand, OwnedCloneKind::DisplayText, CopyBoundary::Operand);
         }
         StatementKind::Assign {
             place,
@@ -85,7 +85,7 @@ pub(crate) fn visit_owned_clones(
             || read.fact == OwnershipFact::Borrow
                 && crate::nominal_frames::whole_slot(place).is_some_and(|slot| can_own_nominal(body, slot)) =>
         {
-            visit(operand, OwnedCloneKind::Value, false);
+            visit(operand, OwnedCloneKind::Value, CopyBoundary::Operand);
         }
         StatementKind::Return { value: Some(operand) } if body.returned_view.is_none() => {
             let kind = if body.return_type == IncanType::Primitive(IncanPrimitiveType::Str) {
@@ -93,7 +93,12 @@ pub(crate) fn visit_owned_clones(
             } else {
                 OwnedCloneKind::Value
             };
-            visit(operand, kind, moves_lent_parameter(body, operand));
+            let boundary = if moves_lent_parameter(body, operand) {
+                CopyBoundary::MovedLoan
+            } else {
+                CopyBoundary::Operand
+            };
+            visit(operand, kind, boundary);
         }
         StatementKind::Assign {
             rvalue: Rvalue::Format(parts),
@@ -104,7 +109,7 @@ pub(crate) fn visit_owned_clones(
                 if let FormatPart::Expr { operand, style } = part
                     && *style != FormatStyle::Debug
                 {
-                    visit(operand, OwnedCloneKind::DisplayText, false);
+                    visit(operand, OwnedCloneKind::DisplayText, CopyBoundary::Operand);
                 }
             }
         }
@@ -114,7 +119,7 @@ pub(crate) fn visit_owned_clones(
 
 /// Retain the checked copy of an evaluator's implicit owned return in that evaluator's declaration.
 pub(crate) fn closure_result_copy(body: &Body, result: &Operand, start: usize) -> Option<OwnedCloneFacts> {
-    retain_owned_clone(body, result, OwnedCloneKind::Value, start, false)
+    retain_owned_clone(body, result, OwnedCloneKind::Value, start, CopyBoundary::Operand)
 }
 
 /// Retain a written argument's checked clone before a guarded call acquires its receiver.
@@ -125,7 +130,18 @@ pub(crate) fn guarded_argument_clone(body: &Body, argument: &ArgumentElement, st
     if read.fact != OwnershipFact::Clone {
         return None;
     }
-    retain_owned_clone(body, operand, OwnedCloneKind::Value, start, false)
+    retain_owned_clone(body, operand, OwnedCloneKind::Value, start, CopyBoundary::Operand)
+}
+
+/// What a checked value boundary declares for itself, which decides the copies it retains as owned clones.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyBoundary {
+    /// The boundary's own payload, store, or return operand declares the copy of a whole collection.
+    Operand,
+    /// A move out of a whole lent parameter still takes a copy at its owned destination.
+    MovedLoan,
+    /// A list literal element has no operand of its own, so the copy of a whole collection is retained here.
+    ListElement,
 }
 
 /// Identify the exact source slot and canonical field path copied at a checked value boundary.
@@ -134,11 +150,11 @@ fn retain_owned_clone(
     operand: &Operand,
     kind: OwnedCloneKind,
     start: usize,
-    moving_loan: bool,
+    boundary: CopyBoundary,
 ) -> Option<OwnedCloneFacts> {
     let Operand::Place(read) = operand else { return None };
     if !matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow)
-        && !(moving_loan && read.fact == OwnershipFact::Move)
+        && !(boundary == CopyBoundary::MovedLoan && read.fact == OwnershipFact::Move)
         && !(kind == OwnedCloneKind::DisplayText
             && read.fact == OwnershipFact::Copy
             && !read.place.projection.is_empty())
@@ -146,7 +162,10 @@ fn retain_owned_clone(
         return None;
     }
     let local = read.place.local_id()?.index();
-    if read.place.projection.is_empty() && !can_own_nominal(body, local) {
+    if read.place.projection.is_empty()
+        && (!can_own_nominal(body, local)
+            || kind == OwnedCloneKind::Value && boundary != CopyBoundary::ListElement && whole_collection(body, local))
+    {
         return None;
     }
     let projection = match read.place.projection.as_slice() {
@@ -250,6 +269,16 @@ fn can_own_payload(body: &Body, slot: usize) -> bool {
         })
 }
 
+/// A checked list, dictionary, or set local, whose copy is a native collection copy rather than a nominal Clone.
+fn whole_collection(body: &Body, slot: usize) -> bool {
+    use incan_lang::lang::types::collections::CollectionTypeId;
+    body.locals.get(slot).is_some_and(|local| {
+        [CollectionTypeId::List, CollectionTypeId::Dict, CollectionTypeId::Set]
+            .into_iter()
+            .any(|collection| local.ty.collection_arguments(collection).is_some())
+    })
+}
+
 /// Filter source locals that cannot own a nominal value even after closing the frame.
 fn can_own_nominal(body: &Body, slot: usize) -> bool {
     body.locals.get(slot).is_some_and(|local| {
@@ -288,9 +317,10 @@ pub(crate) fn declare_owned_clone(
         crate::frame_carrier_methods::declare_payload_copy(&PlanType::Tuple(fields), span, externals)?;
         return Ok(None);
     }
-    // A projected collection, such as a list field written into a list literal, is copied as a tuple slot is.
+    // A collection written into a list literal, whole or through a field, is copied as a tuple slot is. Only a list
+    // element retains a whole collection at a value boundary.
     if clone.kind == OwnedCloneKind::Value
-        && (clone.tuple_slot.is_some() || !clone.fields.is_empty())
+        && (clone.tuple_slot.is_some() || !clone.fields.is_empty() || whole_collection(frame.body, clone.local))
         && let Some(declaration) = declare_collection_copy(&storage, span)?
     {
         externals.push(declaration);
