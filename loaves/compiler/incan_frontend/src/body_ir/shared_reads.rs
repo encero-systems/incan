@@ -9,7 +9,12 @@ use std::sync::Arc;
 
 use super::{CanonicalSymbolId, IncanPrimitiveType, IncanType, bir};
 use crate::typechecker::TypeCheckInfo;
-use incan_lang::lang::{builtins::BuiltinFnId, types::collections::CollectionTypeId};
+use incan_lang::lang::builtins::{BuiltinFnId, BuiltinMethodId};
+use incan_lang::lang::surface::{
+    bytes_methods::BytesMethodId, dict_methods::DictMethodId, list_methods::ListMethodId,
+    option_methods::OptionMethodId, result_methods::ResultMethodId, set_methods::SetMethodId,
+};
+use incan_lang::lang::types::collections::CollectionTypeId;
 
 mod call_copies;
 mod call_proofs;
@@ -904,13 +909,36 @@ fn argument_type(
     operand_type(arguments.get(index)?.as_one()?, locals, field_types)
 }
 
-/// Hashed collection operations keep their key and inserted-value carriers owned. Their native runtime methods do
-/// not accept an inferred `StringRef`, even though the collection receiver itself is shared.
+/// Whether a builtin method only observes this argument: the receiver and the probe of a collection query, the inputs
+/// of a text operation, and the receiver of a carrier's variant test. The result is independent of all of them.
+fn observed_argument(callee: &bir::Callee, index: usize) -> bool {
+    let bir::Callee::Method(target) = callee else {
+        return false;
+    };
+    match target.builtin_operation() {
+        Some(BuiltinMethodId::List(ListMethodId::Contains | ListMethodId::Count | ListMethodId::Index))
+        | Some(BuiltinMethodId::Dict(DictMethodId::ContainsKey))
+        | Some(BuiltinMethodId::Set(SetMethodId::Contains))
+        | Some(BuiltinMethodId::FrozenDict(_) | BuiltinMethodId::FrozenSet(_))
+        | Some(BuiltinMethodId::Option(OptionMethodId::IsSome | OptionMethodId::IsNone))
+        | Some(BuiltinMethodId::Result(ResultMethodId::IsOk | ResultMethodId::IsErr))
+        | Some(BuiltinMethodId::Str(_) | BuiltinMethodId::FrozenStr(_))
+        | Some(BuiltinMethodId::Bytes(BytesMethodId::Decode)) => true,
+        // A missing key returns the default itself, so only the receiver and the key are observed.
+        Some(BuiltinMethodId::Dict(DictMethodId::Get)) => index <= 1,
+        Some(BuiltinMethodId::Dict(DictMethodId::Keys | DictMethodId::Values)) => index == 0,
+        _ => false,
+    }
+}
+
+/// Hashed collection operations keep an inserted key or value and a returned default, so those arguments need owned
+/// carriers. A probe is only observed ([`observed_argument`]).
 fn collection_argument_requires_owned(callee: &bir::Callee, index: usize) -> bool {
     let bir::Callee::Method(target) = callee else {
         return false;
     };
     index > 0
+        && !observed_argument(callee, index)
         && (target.builtin_dict().is_some()
             || target.builtin_set().is_some()
             || target.builtin_frozen_dict().is_some()
@@ -976,6 +1004,10 @@ fn read_only_callee(callee: &bir::Callee) -> bool {
             | bir::HelperOp::ListRepeat
             | bir::HelperOp::ListContains
             | bir::HelperOp::ListNotContains
+            | bir::HelperOp::SetContains
+            | bir::HelperOp::SetNotContains
+            | bir::HelperOp::DictContainsKey
+            | bir::HelperOp::DictNotContainsKey
     )
 }
 

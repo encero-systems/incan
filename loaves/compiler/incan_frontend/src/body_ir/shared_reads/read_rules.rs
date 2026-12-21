@@ -7,8 +7,8 @@ use super::match_reads::{match_bindings_proof, pattern_is_read_only, pattern_sel
 use super::place_reads::{independent_access, independent_value};
 use super::{
     IncanType, ReadContext, argument_type, argument_uses, bir, borrowed, borrowed_temporary, closure_reads,
-    collection_argument_requires_owned, derived_reads, operand_type, place_uses, projection_uses, read_only_callee,
-    scalar_projection, through_payload, uses, walk_neighbors, whole_type,
+    collection_argument_requires_owned, derived_reads, observed_argument, operand_type, place_uses, projection_uses,
+    read_only_callee, scalar_projection, through_payload, uses, walk_neighbors, whole_type,
 };
 
 /// Prove all uses in this frame against the current callable signatures.
@@ -135,7 +135,8 @@ fn argument_proof(
     }
     if scalar_projection(value, context)
         || independent_value(value, context)
-        || ((read_only_callee(callee) || standard_comparison(callee)) && !through_payload(value))
+        || ((read_only_callee(callee) || observed_argument(callee, index) || standard_comparison(callee))
+            && !through_payload(value))
         || builtin_collection_read(callee, value, context)
     {
         return true.into();

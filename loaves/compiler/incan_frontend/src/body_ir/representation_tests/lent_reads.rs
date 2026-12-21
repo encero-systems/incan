@@ -115,8 +115,8 @@ def kept[T](bin: Bin[T]) -> list[Bin[T]]:
     Ok(())
 }
 
-/// A text item, payload or field that a body hands to a reader stays in place in a closed frame as in a generic one. A
-/// text the body stores is copied once.
+/// A text item, payload or field that a body hands to a reader, or reads through a text operation, stays in place in a
+/// closed frame as in a generic one. A text the body stores is copied once.
 #[test]
 fn a_text_is_lent_to_the_readers_it_is_handed_to() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
@@ -161,6 +161,13 @@ def owned_field() -> int:
         return len(held.name)
     return 0
 
+def methods(values: list[str], whole: str) -> int:
+    mut found = 0
+    for value in values:
+        if value.startswith("a") and value in whole:
+            found += len(value.upper()) + len(value.split(","))
+    return found
+
 def stored(values: list[Held]) -> list[str]:
     mut names: list[str] = []
     for value in values:
@@ -175,7 +182,87 @@ def stored(values: list[Held]) -> list[str]:
             ("payload", 0),
             ("fields", 0),
             ("owned_field", 0),
+            ("methods", 0),
             ("stored", 1),
+        ],
+    )
+}
+
+/// A membership test, a count and a lookup only observe their probe, and a variant test only observes its carrier, so
+/// neither copies the item or payload it reads. A lookup's default is returned, so it stays owned.
+#[test]
+fn a_collection_query_observes_its_probe() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Held:
+    pub name: str
+
+    def listed(self, table: dict[str, int]) -> bool:
+        return self.name in table
+
+def tested(keys: list[str], table: dict[str, int], names: set[str], order: list[str]) -> int:
+    mut found = 0
+    for key in keys:
+        if key in table and key in names and key in order:
+            found += 1
+        if key not in table or key not in names:
+            found += 1
+    return found
+
+def counted(keys: list[str], order: list[str]) -> int:
+    mut found = 0
+    for key in keys:
+        found += order.count(key)
+    return found
+
+def indexed(keys: list[str], table: dict[str, int]) -> int:
+    mut found = 0
+    for key in keys:
+        found += table[key]
+    return found
+
+def looked_up(keys: list[str], table: dict[str, int]) -> int:
+    mut found = 0
+    for key in keys:
+        match table.get(key):
+            Some(value) => found += value
+            None => pass
+    return found
+
+def pairs(keys: list[tuple[str, int]], table: dict[tuple[str, int], int]) -> int:
+    mut found = 0
+    for key in keys:
+        if key in table:
+            found += 1
+    return found
+
+def generic[T with (Clone, Eq, Hash)](keys: list[T], table: dict[T, int], names: set[T]) -> int:
+    mut found = 0
+    for key in keys:
+        if key in table and key in names:
+            found += 1
+    return found
+
+def carriers(slots: list[Option[str]], outcomes: list[Result[str, str]]) -> int:
+    mut found = 0
+    for slot in slots:
+        if slot.is_some() or slot.is_none():
+            found += 1
+    for outcome in outcomes:
+        if outcome.is_ok() or outcome.is_err():
+            found += 1
+    return found
+"#;
+    assert_copies(
+        source,
+        &[
+            ("listed", 0),
+            ("tested", 0),
+            ("counted", 0),
+            ("indexed", 0),
+            ("looked_up", 0),
+            ("pairs", 0),
+            ("generic", 0),
+            ("carriers", 0),
         ],
     )
 }

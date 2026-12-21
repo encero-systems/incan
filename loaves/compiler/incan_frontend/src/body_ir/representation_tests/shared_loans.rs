@@ -623,15 +623,10 @@ fn read_only_string_calls_borrow_the_callers_storage() -> Result<(), Box<dyn std
         super::IncanType::Primitive(super::IncanPrimitiveType::Str),
         "{indexed:#?}"
     );
-    let set_contains = named_body(&module, "set_contains", "missing set-key control")?;
-    assert_eq!(
-        set_contains.params[1].input_access,
-        incan_semantics_core::IncanInputAccess::Inferred,
-        "{set_contains:#?}"
-    );
     assert_parameter_access(
         &module,
         &[
+            "set_contains",
             "dictionary_key",
             "optional_dictionary_key",
             "registration_lookup",
