@@ -253,12 +253,11 @@ pub class GitPins:
         if remembered is None and not self.runs_locked():
             if let Some(found) = store.remembered(directory.0)?:
                 name, digest = found
-                remembered = Some(LocalPin(name=name, directory=directory.0, digest=digest))
+                if not self.moves(name):
+                    remembered = Some(LocalPin(name=name, directory=directory.0, digest=digest))
         match remembered:
             None => return Ok(None)
             Some(pin) =>
-                if self.moves(pin.name):
-                    return Ok(None)
                 match store.admitted(pin.directory, pin.digest)?:
                     None => return Ok(None)
                     Some(copy) =>
