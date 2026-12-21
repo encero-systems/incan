@@ -1,0 +1,24 @@
+pub class Animal:
+    pub id: int
+
+    def sound(self) -> str:
+        return "none"
+
+    pub property label -> str:
+        return f"animal {self.id}"
+
+    pub def speak(self) -> str:
+        return f"{self.label} says {self.sound()}"
+
+    pub def feed(self) -> int:
+        return 1
+
+
+pub class Cage[T]:
+    pub held: T
+
+    pub def size(self) -> int:
+        return 1
+
+    pub def doubled(self) -> int:
+        return self.size() * 2

@@ -1,7 +1,10 @@
 //! Checked inheritance edges and their canonical layout in the native executable seed.
 
+use std::collections::BTreeMap;
+
 use super::checked_seed;
-use incan_semantics_core::SemanticSourceTargetKind;
+use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, canonical_module_identity};
 
 /// A checked trait re-adoption uses the inherited class body selected by the receiver edge.
 #[test]
@@ -84,6 +87,131 @@ fn forward_class_keeps_the_parent_field_and_getter() -> Result<(), Box<dyn std::
                 .is_some_and(|context| context.owner.declaration_name == "Parent")
     }));
     Ok(())
+}
+
+/// A class that extends an imported class answers for the ancestor which it cannot name: with its own override, with
+/// the imported class's override, or with the ancestor's own member.
+#[test]
+fn a_class_answers_for_the_parent_of_its_imported_parent() -> Result<(), Box<dyn std::error::Error>> {
+    let sources = [
+        (
+            "animals",
+            r#"
+pub class Animal:
+    pub id: int
+
+    pub def sound(self) -> int:
+        return 1
+
+    pub def feed(self) -> int:
+        return 2
+
+    pub def wash(self) -> int:
+        return 3
+"#,
+        ),
+        (
+            "dogs",
+            r#"
+from animals import Animal
+
+pub class Dog extends Animal:
+    pub def sound(self) -> int:
+        return 4
+
+    pub def feed(self) -> int:
+        return 5
+"#,
+        ),
+        (
+            "main",
+            r#"
+from dogs import Dog
+
+class Puppy extends Dog:
+    pub def sound(self) -> int:
+        return 6
+"#,
+        ),
+    ];
+    let modules = checked_modules(&sources)?;
+    let implementations = |class: &str| -> Result<BTreeMap<_, _>, String> {
+        let edge = modules
+            .iter()
+            .flat_map(|module| &module.nominal_declarations)
+            .find(|declaration| declaration.name == class)
+            .and_then(|declaration| declaration.class_inheritance.as_ref())
+            .ok_or_else(|| format!("missing receiver edge of {class}"))?;
+        let named = |member: &CanonicalSymbolId| {
+            let owner = canonical_module_identity(member).unwrap_or_default();
+            format!("{owner}.{}", member.declaration_name)
+        };
+        Ok(edge
+            .methods
+            .iter()
+            .map(|member| (named(&member.method), named(&member.implementation)))
+            .collect())
+    };
+    let expected = |members: &[(&str, &str)]| -> BTreeMap<_, _> {
+        members
+            .iter()
+            .map(|(method, implementation)| (method.to_string(), implementation.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        implementations("Dog")?,
+        expected(&[
+            ("animals.feed", "dogs.feed"),
+            ("animals.sound", "dogs.sound"),
+            ("animals.wash", "animals.wash"),
+        ])
+    );
+    assert_eq!(
+        implementations("Puppy")?,
+        expected(&[
+            ("animals.feed", "dogs.feed"),
+            ("animals.sound", "main.sound"),
+            ("animals.wash", "animals.wash"),
+            ("dogs.feed", "dogs.feed"),
+            ("dogs.sound", "main.sound"),
+        ])
+    );
+    Ok(())
+}
+
+/// Check each named module against the modules before it, and build its Body IR with theirs as its context.
+fn checked_modules(sources: &[(&str, &str)]) -> Result<Vec<BodyIrModule>, Box<dyn std::error::Error>> {
+    let mut programs = Vec::new();
+    for (name, source) in sources {
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        programs.push((*name, program));
+    }
+    let mut modules = Vec::new();
+    for (index, (name, program)) in programs.iter().enumerate() {
+        let dependencies: Vec<_> = programs[..index]
+            .iter()
+            .map(|(name, program)| (*name, program))
+            .collect();
+        let mut checker = crate::typechecker::TypeChecker::new();
+        checker.set_current_module_path(Some(vec![name.to_string()]));
+        checker
+            .check_test_program_with_imports(program, &dependencies)
+            .map_err(|errors| format!("{name}: {errors:?}"))?;
+        let facts = checker.into_type_info();
+        let providers = super::ProviderOperationCatalog::new();
+        let context = super::BodyIrContext {
+            modules: crate::body_ir::ContextModules::new(&modules, &[]),
+            provider_operations: &providers,
+            registry_package: None,
+            library_package: None,
+            include_inline_tests: false,
+            stored_callable_contracts: None,
+        };
+        let module = super::build_body_ir_module(program, &[], &facts, &context);
+        modules.push(module);
+    }
+    Ok(modules)
 }
 
 /// Editing a member changes its receiver section while its ordinary compiled declaration frame stays equal.
