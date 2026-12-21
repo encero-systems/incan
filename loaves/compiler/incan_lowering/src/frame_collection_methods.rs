@@ -5,7 +5,7 @@ use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_lang::lang::surface::set_methods::SetMethodId;
 use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    Body, Callee, HelperOp, Operand, OwnershipFact, PlaceElem, Statement, StatementKind,
+    Body, Callee, Constant, HelperOp, Operand, OwnershipFact, PlaceElem, Statement, StatementKind,
 };
 use internal_models_native::namespace_nominal_records::{
     CheckedCollectionMethod, CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
@@ -91,9 +91,12 @@ pub(crate) fn checked_collection_method(body: &Body, statement: &Statement) -> O
         .iter()
         .map(|input| input.as_one().map(checked_text_input))
         .collect::<Option<_>>()?;
+    // A written position may select a tuple field, so its number stays in the receiver's path.
     let (receiver_index, fields) = match read.place.projection.split_last() {
         Some((PlaceElem::Index(key), fields))
-            if read.fact == OwnershipFact::MutBorrow && method.mutates_indexed_list() =>
+            if read.fact == OwnershipFact::MutBorrow
+                && method.mutates_indexed_list()
+                && !matches!(key.as_ref(), Operand::Constant(Constant::Int(_))) =>
         {
             (Some(checked_text_input(key)), fields)
         }

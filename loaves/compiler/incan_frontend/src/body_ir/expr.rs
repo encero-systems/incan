@@ -6,7 +6,7 @@ use super::{
     BodyBuilder, CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, ast, bir,
     collect, hir_span, lower_unary_op, parameter_types, registry_effects,
 };
-use crate::typechecker::CheckedCallTarget;
+use crate::typechecker::{CheckedCallTarget, TypeChecker};
 use incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolNamespace;
@@ -69,7 +69,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         declaration.field_types.get(slot).cloned()
     }
 
-    /// Retain the checker's constant tuple index, including negative literals, before flattening ordinary expressions.
+    /// Name a tuple's element by its position from the front, however the checked constant index is written. An index
+    /// outside the tuple, which checking has reported, keeps its written number.
     /// Other indexes capture checked scalar projections and owned text when evaluated, keeping a deferred receiver's
     /// key alive across its later call arguments without changing the key's ownership decision.
     fn lower_checked_index_operand(
@@ -79,10 +80,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
-        if tuple_type_elements(&self.resolve_ty(base.span)).is_some()
-            && let Some(value) = crate::typechecker::TypeChecker::constant_tuple_index(index)
+        if let Some(elements) = tuple_type_elements(&self.resolve_ty(base.span))
+            && let Some(written) = TypeChecker::constant_tuple_index(index)
         {
-            return bir::Operand::Constant(bir::Constant::Int(value));
+            let position = TypeChecker::tuple_position(written, elements.len())
+                .and_then(|position| i64::try_from(position).ok())
+                .unwrap_or(written);
+            return bir::Operand::Constant(bir::Constant::Int(position));
         }
         let value = self.lower_expr_to_operand(index, scope, out);
         self.retain_evaluated_value_read(index, value, scope, out)
