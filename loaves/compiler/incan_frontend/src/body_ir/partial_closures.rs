@@ -433,10 +433,8 @@ impl BodyBuilder<'_, '_> {
                 SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class | SemanticSourceTargetKind::Newtype
             )
         }) {
-            let declaration = self
-                .local_nominal_declarations
-                .values()
-                .find(|declaration| Some(&declaration.canonical) == selected)
+            let declaration = selected
+                .and_then(|identity| self.declarations.nominal(identity))
                 .filter(|declaration| {
                     declaration.type_parameters.is_empty()
                         || matches!(

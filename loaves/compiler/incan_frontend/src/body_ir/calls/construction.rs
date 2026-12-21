@@ -435,9 +435,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         canonical: Option<&CanonicalSymbolId>,
         field_count: usize,
     ) -> (Option<CompilerNodeId>, Option<Vec<String>>) {
-        self.local_nominal_declarations
-            .values()
-            .find(|declaration| declaration.fields.len() == field_count && canonical == Some(&declaration.canonical))
+        canonical
+            .and_then(|identity| self.declarations.nominal(identity))
+            .filter(|declaration| declaration.fields.len() == field_count)
             .map(|declaration| {
                 (
                     Some(declaration.direct_declaration_id.clone()),
@@ -456,10 +456,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         canonical: &CanonicalSymbolId,
         args: &[ast::CallArg],
     ) -> Option<Vec<usize>> {
-        let declaration = self
-            .local_nominal_declarations
-            .values()
-            .find(|declaration| &declaration.canonical == canonical)?;
+        let declaration = self.declarations.nominal(canonical)?;
         if args.is_empty()
             || args.len() != declaration.fields.len()
             || declaration.field_identities.len() != declaration.fields.len()

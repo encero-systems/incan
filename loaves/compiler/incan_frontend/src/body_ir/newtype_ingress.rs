@@ -38,9 +38,8 @@ impl BodyBuilder<'_, '_> {
             .iter()
             .map(|step| {
                 let owner = step.owner_identity.as_ref()?;
-                self.local_nominal_declarations
-                    .values()
-                    .find(|declaration| &declaration.canonical == owner)
+                self.declarations
+                    .nominal(owner)
                     .filter(|declaration| {
                         declaration.canonical.kind == SemanticSourceTargetKind::Newtype
                             && declaration.fields == ["0"]

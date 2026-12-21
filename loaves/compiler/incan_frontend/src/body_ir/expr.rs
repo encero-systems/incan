@@ -58,7 +58,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return None;
         };
         let owner = parameter_types::retained_nominal_identity(owner, self.type_info)?;
-        let declaration = self.local_nominal_declarations.get(&owner.render_compact())?;
+        let declaration = self.declarations.published_nominal(owner)?;
         if !declaration.type_parameters.is_empty() || declaration.type_parameter_count != 0 {
             return None;
         }
@@ -154,7 +154,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && let Some(returned) = self
                 .type_info
                 .resolved_identity(base.span)
-                .and_then(|method| self.selected_declarations.newtype_return(method))
+                .and_then(|method| self.declarations.newtype_return(method))
         {
             let identity = self.published_newtype_field_owner(owner, returned.as_ref()).cloned();
             return bir::PlaceElem::field(name, identity);
@@ -222,7 +222,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 return None;
             }
         }
-        let declaration = self.local_nominal_declarations.get(&canonical.render_compact())?;
+        let declaration = self.declarations.published_nominal(canonical)?;
         (declaration == returned.declaration).then_some(&declaration.canonical)
     }
 
@@ -233,11 +233,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let IncanType::Named(owner_name) = ty else {
             return None;
         };
-        let declaration = self.local_nominal_declarations.values().find(|declaration| {
-            declaration.name == *owner_name
-                && !declaration.native_item.is_empty()
-                && bir::native_nominal_item(&declaration.canonical).as_deref() == Some(declaration.native_item.as_str())
-        })?;
+        let declaration = self.declarations.native_nominal(owner_name)?;
         for owner in self
             .type_info
             .declarations
@@ -263,7 +259,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             _ => return None,
         };
         let owner = self.type_info.declarations.named_type_identities.get(owner_name)?;
-        let declaration = self.local_nominal_declarations.get(&owner.render_compact())?;
+        let declaration = self.declarations.published_nominal(owner)?;
         let slot = declaration.fields.iter().position(|field| field == name)?;
         declaration.field_identities.get(slot).cloned()
     }
@@ -281,7 +277,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return None;
         }
         let float = IncanType::Primitive(IncanPrimitiveType::Float);
-        if let Some(value) = self.published_constants.get(&global.identity) {
+        if let Some(value) = self.declarations.constant(&global.identity) {
             return Some(match value {
                 bir::Constant::Int(number) if *ty == float => bir::Constant::Float(number.to_string()),
                 value => value.clone(),

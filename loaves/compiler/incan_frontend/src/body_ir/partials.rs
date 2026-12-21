@@ -84,9 +84,8 @@ fn constructor_target(
         .get(name)
         .ok_or_else(|| "source Partial without a checked constructor target".to_string())?;
     let declaration = facts
-        .local_nominal_declarations
-        .values()
-        .find(|declaration| &declaration.canonical == canonical)
+        .declarations
+        .nominal(canonical)
         .ok_or_else(|| "source Partial over an unretained or nonlocal constructor".to_string())?;
     if declaration.canonical.kind == SemanticSourceTargetKind::Newtype
         && !plain_newtype_partial(&declaration.canonical, facts.type_info)

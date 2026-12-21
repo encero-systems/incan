@@ -106,10 +106,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }) else {
             return value;
         };
-        let local = self
-            .local_enum_declarations
-            .values()
-            .any(|declaration| declaration.canonical == *identity);
+        let local = self.declarations.enumeration(identity).is_some();
         let loaf = super::is_loaf_identity(identity) && identity.kind == SemanticSourceTargetKind::Enum;
         if !local && !loaf {
             return value;
@@ -188,7 +185,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && self
                 .type_info
                 .resolved_identity(rhs.span)
-                .and_then(|identity| self.published_constants.get(identity))
+                .and_then(|identity| self.declarations.constant(identity))
                 .is_some_and(|constant| matches!(constant, bir::Constant::FrozenAggregate(..)))
         {
             // A baked collection read cannot change the probe's storage between its read and the lookup.

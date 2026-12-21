@@ -55,7 +55,7 @@ pub(in crate::body_ir) fn collect_constants(
     program: &ast::Program,
     type_info: &TypeCheckInfo,
     nominals: &[bir::NominalDeclaration],
-    imports: &super::super::seed_facts::LayeredFacts<'_, CanonicalSymbolId, bir::Constant>,
+    context: super::super::declaration_index::ContextIndex<'_>,
 ) -> Vec<bir::ConstantDeclaration> {
     program
         .declarations
@@ -84,7 +84,7 @@ pub(in crate::body_ir) fn collect_constants(
                     let ty = type_info.expr_type(item.value.span)?;
                     let imported = type_info
                         .resolved_identity(expression.span)
-                        .and_then(|id| imports.get(id));
+                        .and_then(|id| context.constant(id));
                     let baked = type_info.consts.baked_values.get(&item.name);
                     if let Some(value) = imported.and_then(|value| imported_scalar(value, ty)) {
                         value
@@ -303,7 +303,7 @@ pub(in crate::body_ir) fn collect_statics(
                         declared,
                         type_info,
                         &[],
-                        lowering_facts.selected_declarations,
+                        lowering_facts.declarations,
                     ))
                 })?;
             let canonical = type_info

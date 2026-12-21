@@ -4,7 +4,7 @@
 //! refinement. Different return carriers remain open and are refused; no boxing or vtable conversion is introduced.
 
 use super::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir};
-use crate::body_ir::context_declarations::{ContextDeclarations, DeclarationTable};
+use crate::body_ir::declaration_index::{ContextIndex, DeclarationIndex};
 use incan_semantics_core::body_ir::NominalLookup;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -26,8 +26,8 @@ pub(super) struct ReturnSignature {
 /// retained signatures and owners may include authenticated dependency context.
 struct ReturnContext<'facts> {
     /// The module's own nominal types and trait implementations.
-    own: &'facts DeclarationTable<'facts>,
-    context: &'facts ContextDeclarations<'facts>,
+    own: ContextIndex<'facts>,
+    context: ContextIndex<'facts>,
     /// The module's own callables, whose carriers this pass refines.
     signatures: &'facts HashMap<CanonicalSymbolId, ReturnSignature>,
     facts: &'facts TypeCheckInfo,
@@ -35,11 +35,6 @@ struct ReturnContext<'facts> {
 }
 
 impl<'facts> ReturnContext<'facts> {
-    /// The module's own table, then those of its context.
-    fn tables(&self) -> impl Iterator<Item = &'facts DeclarationTable<'facts>> {
-        std::iter::once(self.own).chain(self.context.tables())
-    }
-
     /// The declared result of a callable. The module's own declaration comes first.
     fn signature(&self, callable: &CanonicalSymbolId) -> Option<&'facts ReturnSignature> {
         self.signatures
@@ -49,7 +44,9 @@ impl<'facts> ReturnContext<'facts> {
 
     /// The declaration of a nominal type.
     fn nominal(&self, identity: &CanonicalSymbolId) -> Option<&'facts bir::NominalDeclaration> {
-        self.tables().find_map(|table| table.nominal(identity))
+        self.own
+            .first_nominal(identity)
+            .or_else(|| self.context.first_nominal(identity))
     }
 
     /// The implementations of one trait method for one owner.
@@ -58,8 +55,9 @@ impl<'facts> ReturnContext<'facts> {
         owner: &CanonicalSymbolId,
         method: &CanonicalSymbolId,
     ) -> impl Iterator<Item = &'facts bir::TraitImplementation> {
-        self.tables()
-            .flat_map(|table| table.implementations(owner, method).iter().copied())
+        self.own
+            .implementations(owner, method)
+            .chain(self.context.implementations(owner, method))
     }
 
     /// Resolve the exact checked nominal before canonical carrier bindings have been added to the body table.
@@ -68,8 +66,9 @@ impl<'facts> ReturnContext<'facts> {
         if let Some(direct) = identities.binding(name) {
             return self.nominal(direct);
         }
-        self.tables()
-            .flat_map(|table| table.nominals_with_carrier(name))
+        self.own
+            .nominals_with_carrier(name)
+            .chain(self.context.nominals_with_carrier(name))
             .find(|owner| identities.entries().any(|(_, identity)| identity == &owner.canonical))
     }
 }
@@ -82,7 +81,7 @@ pub(super) fn retain_returns(
     module: &mut bir::BodyIrModule,
     program: &ast::Program,
     facts: &TypeCheckInfo,
-    context: &ContextDeclarations<'_>,
+    context: ContextIndex<'_>,
     selected: &HashSet<CanonicalSymbolId>,
 ) {
     let mut signatures = HashMap::new();
@@ -102,8 +101,9 @@ pub(super) fn retain_returns(
     // The checked slot can belong to another module or Loaf. Local-only implementation validation would discard
     // that selection before its published default can supply the return carrier; native admission validates the
     // complete project separately. No record or signature is reconstructed here.
-    let mut own = DeclarationTable::default();
-    own.add_types(&module.nominal_declarations, &module.trait_implementations);
+    let mut own = DeclarationIndex::default();
+    own.add_nominals(0, &module.nominal_declarations);
+    own.add_implementations(0, &module.trait_implementations);
     let active = module
         .bodies
         .iter()
@@ -118,7 +118,7 @@ pub(super) fn retain_returns(
             let carrier = refine_body(
                 body,
                 &ReturnContext {
-                    own: &own,
+                    own: ContextIndex::all(&own),
                     context,
                     signatures: &signatures,
                     facts,
@@ -698,7 +698,7 @@ fn type_base(ty: &IncanType) -> Option<&str> {
 
 #[cfg(test)]
 mod carrier_identity_tests {
-    use super::{ContextDeclarations, DeclarationTable, ReturnContext, bir};
+    use super::{ContextIndex, DeclarationIndex, ReturnContext, bir};
     use std::collections::{BTreeMap, HashMap};
 
     /// Canonical spelling alone cannot grant a witness, and a competing checked binding refuses it.
@@ -727,11 +727,11 @@ mod carrier_identity_tests {
             },
         );
         let owner = module.nominal_declarations.first().ok_or("missing source owner")?;
-        let mut own = DeclarationTable::default();
-        own.add_types(&module.nominal_declarations, &[]);
+        let mut own = DeclarationIndex::default();
+        own.add_nominals(0, &module.nominal_declarations);
         let context = ReturnContext {
-            own: &own,
-            context: &ContextDeclarations::default(),
+            own: ContextIndex::all(&own),
+            context: ContextIndex::default(),
             signatures: &HashMap::new(),
             facts: checker.type_info(),
             original: &[],

@@ -26,13 +26,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             return None;
         }
-        let declaration = self
-            .local_fieldless_enum_declarations
-            .values()
-            .find(|declaration| self.type_info.resolved_identity(base.span) == Some(&declaration.canonical))?;
-        if self.type_info.resolved_identity(base.span) != Some(&declaration.canonical) {
-            return None;
-        }
+        let selected = self.type_info.resolved_identity(base.span)?;
+        let declaration = self.declarations.fieldless_enum(selected)?;
         let variant = declaration
             .variants
             .iter()
@@ -172,10 +167,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if !matches!(self.type_info.ident_kind(base.span), Some(IdentKind::TypeName)) {
             return None;
         }
-        let declaration = self
-            .local_value_enum_declarations
-            .values()
-            .find(|declaration| self.type_info.resolved_identity(base.span) == Some(&declaration.canonical))?;
+        let selected = self.type_info.resolved_identity(base.span)?;
+        let declaration = self.declarations.value_enum(selected)?;
         let identity = self.type_info.resolved_identity(access_span)?;
         let variant = declaration
             .variants

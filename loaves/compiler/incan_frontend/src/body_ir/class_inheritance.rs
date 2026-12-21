@@ -1,28 +1,24 @@
 //! Complete the checked receiver edge with the provider's private implementation closure.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{ClassMethodImplementation, NominalDeclaration};
 
-use super::ContextModules;
+use super::declaration_index::ContextIndex;
 
 /// Private receiver dependencies carry the provider's checked identities, without creating any source bindings in
 /// the consumer. Append them to the same edge that transport of public receiver slots already uses.
-pub(super) fn include_provider_members(declarations: &mut [NominalDeclaration], context: ContextModules<'_>) {
+pub(super) fn include_provider_members(declarations: &mut [NominalDeclaration], context: ContextIndex<'_>) {
     if !declarations
         .iter()
         .any(|declaration| declaration.class_inheritance.is_some())
-        || !context
-            .iter()
-            .any(|module| !module.inherited_receiver_bodies.is_empty())
+        || context.inherited_bodies().next().is_none()
     {
         return;
     }
-    let layouts: BTreeMap<_, _> = context
+    let own: HashMap<_, _> = declarations
         .iter()
-        .flat_map(|module| &module.nominal_declarations)
-        .chain(declarations.iter())
         .map(|declaration| (&declaration.canonical, declaration))
         .collect();
     let additions: Vec<_> = declarations
@@ -35,32 +31,26 @@ pub(super) fn include_provider_members(declarations: &mut [NominalDeclaration], 
             let mut seen = BTreeSet::new();
             let mut missing = Vec::new();
             while let Some(parent) = current.filter(|parent| seen.insert(*parent)) {
-                for provider in context
-                    .iter()
-                    .filter(|module| !module.inherited_receiver_bodies.is_empty())
-                {
-                    for body in &provider.inherited_receiver_bodies {
-                        let Some(member) = body.canonical.as_ref() else {
-                            continue;
-                        };
-                        if owns(parent, member) && !existing.contains(member) {
-                            let implementation = edge
-                                .methods
-                                .iter()
-                                .find(|candidate| {
-                                    candidate.method.kind == member.kind
-                                        && candidate.method.declaration_name == member.declaration_name
-                                })
-                                .map_or(member, |candidate| &candidate.implementation);
-                            missing.push(ClassMethodImplementation {
-                                method: member.clone(),
-                                implementation: implementation.clone(),
-                            });
-                        }
+                for member in context.inherited_bodies().filter_map(|body| body.canonical.as_ref()) {
+                    if owns(parent, member) && !existing.contains(member) {
+                        let implementation = edge
+                            .methods
+                            .iter()
+                            .find(|candidate| {
+                                candidate.method.kind == member.kind
+                                    && candidate.method.declaration_name == member.declaration_name
+                            })
+                            .map_or(member, |candidate| &candidate.implementation);
+                        missing.push(ClassMethodImplementation {
+                            method: member.clone(),
+                            implementation: implementation.clone(),
+                        });
                     }
                 }
-                current = layouts
+                current = own
                     .get(parent)
+                    .copied()
+                    .or_else(|| context.nominal(parent))
                     .and_then(|declaration| declaration.class_inheritance.as_ref())
                     .map(|edge| &edge.parent);
             }
