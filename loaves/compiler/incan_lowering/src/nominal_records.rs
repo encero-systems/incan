@@ -290,11 +290,10 @@ impl RecordedLayouts {
         if positioned {
             let owner = module.module_id.path();
             let graph_frames = self.selected_plan_frames(owner)?;
-            let needed = module
-                .bodies
+            let needed = admitted
                 .iter()
-                .map(|body| &body.direct_call_id)
-                .filter(|id| admitted.contains(id) && plan_frame_witness(graph_frames, id).is_none())
+                .copied()
+                .filter(|id| plan_frame_witness(graph_frames, id).is_none())
                 .collect();
             let frames = crate::namespace_plan_frames(module, source, &needed);
             if !frames.is_empty() {

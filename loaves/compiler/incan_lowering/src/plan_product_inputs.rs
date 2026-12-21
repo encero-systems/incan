@@ -94,8 +94,8 @@ impl AuthoredScalarInput {
     }
 }
 
-/// Project positioned key facts from the exact published source frames. Their record must be bound to the same
-/// checked namespace as the witnesses that establish eligibility.
+/// Project positioned key facts from the exact published source frames, each under its checked record address. Their
+/// record must be bound to the same checked namespace as the witnesses that establish eligibility.
 pub fn namespace_plan_frames(
     module: &BodyIrModule,
     source: &str,
@@ -103,8 +103,9 @@ pub fn namespace_plan_frames(
 ) -> Vec<PlanFrameWitness> {
     let mut frames = Vec::new();
     let mut lines = None;
-    for body in &module.bodies {
-        if !admitted.contains(&body.direct_call_id) {
+    for (body, role) in module.executable_roles() {
+        let owner = role.record_node(&body.direct_call_id);
+        if !admitted.contains(owner.as_ref()) {
             continue;
         }
         let Some(canonical) = &body.canonical else {
@@ -116,7 +117,7 @@ pub fn namespace_plan_frames(
         let starts = lines.get_or_insert_with(|| line_starts(source));
         let span = indexed_location(starts, &body.span, "");
         frames.push(PlanFrameWitness {
-            owner: body.direct_call_id.path().to_owned(),
+            owner: owner.path().to_owned(),
             declaration: signed_template(body).map_or_else(
                 || encode_checked_declaration_identity(canonical),
                 |identity| identity.render_compact(),
@@ -276,12 +277,21 @@ pub(crate) fn positioned_frame<'a>(
     records: &'a RecordedLayouts,
     body: &Body,
 ) -> Result<Option<&'a PlanFrameWitness>, String> {
+    positioned_role(records, body, CheckedBodyRole::Callable)
+}
+
+/// Lend the positioned witness of one checked role, whose record address names its initializer or decorated original.
+fn positioned_role<'a>(
+    records: &'a RecordedLayouts,
+    body: &Body,
+    role: CheckedBodyRole,
+) -> Result<Option<&'a PlanFrameWitness>, String> {
     if body.canonical.is_none() {
         return Ok(None);
     }
     Ok(records
         .positioned_plan_frames(&body_module_identity(body)?)?
-        .get(&body.direct_call_id))
+        .get(&role.record_node(&body.direct_call_id)))
 }
 
 /// Information that identifies the checked executable input to rustc, independent of how it is leased when possible.
@@ -314,17 +324,18 @@ pub(crate) fn native_executable_input<'a>(
     let Some(lease) = records.executable_identity(body, role)? else {
         return Ok(None);
     };
-    let Some(witness) = witness.filter(|_| role == CheckedBodyRole::Callable) else {
-        return Ok(Some(NativeExecutableInput::Lease(witness, lease)));
+    let Some(witness) = witness else {
+        return Ok(Some(NativeExecutableInput::Lease(None, lease)));
     };
-    let (meaning, line, column, positions) = if let Some(frame) = positioned_frame(records, body)? {
+    let (meaning, line, column, positions) = if let Some(frame) = positioned_role(records, body, role)? {
         (
             recorded_meaning(frame, body)?,
             frame.line,
             frame.column,
             &frame.positions,
         )
-    } else if let Some(authored) = records.authored_scalar(&body.direct_call_id)
+    } else if role == CheckedBodyRole::Callable
+        && let Some(authored) = records.authored_scalar(&body.direct_call_id)
         && let Some(native) = &authored.native
     {
         let meaning = qualified_meaning(&native.meaning, body)?;

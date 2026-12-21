@@ -1162,7 +1162,8 @@ fn settle_call_reads(
     Ok(SettledReads::Settled(reads_by_module, settled_inputs))
 }
 
-/// The lowering input witnesses: published callable products, namespace inputs, and every remaining own body.
+/// The lowering input witnesses: published callable products, namespace inputs, and every remaining own body, storage
+/// computation and decorated original.
 fn lowering_inputs(
     callable_products: callable_products::CallableProducts,
     modules: &[incan_frontend::ParsedModule],
@@ -1177,15 +1178,16 @@ fn lowering_inputs(
     let mut witnessed = cacheable_bodies
         .iter()
         .chain(analysis.namespace_lowering_inputs())
-        .map(|(identity, _)| identity)
+        .map(|(identity, _)| std::borrow::Cow::Borrowed(identity))
         .collect::<std::collections::HashSet<_>>();
     let mut additional = Vec::new();
-    for body in own_bodies.iter().flat_map(|module| &module.bodies) {
-        if witnessed.insert(&body.direct_call_id) {
+    for (body, role) in own_bodies.iter().flat_map(BodyIrModule::executable_roles) {
+        let owner = role.record_node(&body.direct_call_id);
+        if witnessed.insert(owner.clone()) {
             let mut unwitnessed = body.clone();
             let witness = incan_semantics_core::semantic_digest::body_semantic_digest(&mut unwitnessed)
                 .map_err(|error| format!("cannot witness namespace Body IR for lowering: {error}"))?;
-            additional.push((body.direct_call_id.clone(), format!("namespace-body:{witness}")));
+            additional.push((owner.into_owned(), format!("namespace-body:{witness}")));
         }
     }
     cacheable_bodies.extend(additional);
