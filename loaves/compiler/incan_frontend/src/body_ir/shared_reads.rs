@@ -33,8 +33,10 @@ mod read_rules;
 mod stored_walker;
 mod string_parameter_reads;
 
+use closure_reads::FrameClosures;
 use derived_reads::{
-    derived_temporaries_are_read_only, lend_temporaries, retain_shared_temporaries, temporary_is_read_only,
+    derived_temporaries_are_read_only, lend_temporaries, observing_temporaries, retain_shared_temporaries,
+    temporary_is_read_only,
 };
 use match_reads::pattern_is_read_only;
 pub(super) use owned_inputs::plain_collection_input;
@@ -198,6 +200,23 @@ impl FromIterator<Signature> for Signatures {
     }
 }
 
+impl Signatures {
+    /// Whether every declaration a call can select only calls the callback at argument `index`, so the call keeps
+    /// nothing of it. This is a declared fact, independent of which inputs settle as lent.
+    fn only_calls(&self, callee: &bir::Callee, index: usize) -> bool {
+        call_argument_slot(callee, index).is_some_and(|(identity, _, slot)| {
+            self.by_identity.get(identity).is_some_and(|declarations| {
+                declarations.iter().all(|declaration| {
+                    declaration
+                        .parameters
+                        .get(slot)
+                        .is_some_and(|parameter| parameter.callback_does_not_escape)
+                })
+            })
+        })
+    }
+}
+
 /// One callable input's value type and its single checked access decision.
 #[derive(Clone, PartialEq)]
 struct SignatureParameter {
@@ -235,6 +254,8 @@ struct ReadContext<'a> {
     signatures: &'a Signatures,
     field_types: &'a FieldTypes<'a>,
     candidates: &'a HashSet<Candidate>,
+    /// The closures this frame only calls ([`closure_reads::frame_closures`]).
+    closures: &'a HashSet<bir::LocalId>,
     local: bir::LocalId,
     cursor: bool,
     derived: bool,
@@ -269,6 +290,7 @@ pub(super) fn retain_modules_with_namespaces(
     let no_candidates = HashSet::new();
     let field_types = FieldTypes::collect(modules, context, type_infos);
     let signatures = collect_signatures(modules, context);
+    let closures = FrameClosures::collect(modules, &signatures);
     for (index, module) in modules.iter_mut().enumerate() {
         if restored.get(index) == Some(&true) {
             continue;
@@ -286,14 +308,21 @@ pub(super) fn retain_modules_with_namespaces(
     let walker = stored_walker::borrowed_parameters(modules, context, selected, restored);
     let fixed = modules.iter().map(FixedFrames::collect).collect::<Vec<_>>();
     let base = candidate_parameters(modules, &fixed, selected, restored, InputRule::Base);
-    let mut published = published_reads::read_only_parameters(modules, &signatures, &field_types, base)
+    let mut published = published_reads::read_only_parameters(modules, &signatures, &field_types, &closures, base)
         .into_iter()
         .filter(|&(module_index, body_index, _)| published_body(modules, module_index, body_index))
         .collect::<HashSet<_>>();
     published.extend(walker);
     let mut candidates = candidate_parameters(modules, &fixed, selected, restored, InputRule::NeverConsumed);
     candidates.extend(published.iter().copied());
-    consumed_reads::refuse_consumed_parameters(modules, &signatures, &field_types, &published, &mut candidates);
+    consumed_reads::refuse_consumed_parameters(
+        modules,
+        &signatures,
+        &field_types,
+        &closures,
+        &published,
+        &mut candidates,
+    );
 
     for (module_index, body_index, parameter_index) in &candidates {
         if let Some(body) = modules
@@ -310,26 +339,29 @@ pub(super) fn retain_modules_with_namespaces(
         &field_types,
         selected,
         restored,
+        &closures,
         &candidates,
     );
     for (index, module) in modules.iter_mut().enumerate() {
         if restored.get(index) == Some(&true) {
             continue;
         }
-        for body in &mut module.bodies {
+        for (position, body) in module.bodies.iter_mut().enumerate() {
             if super::body_is_selected(body, selected) {
                 continue;
             }
+            let closures = closures.of(index, position);
             if let Some(receiver) = shared_receiver(body) {
                 retain_shared_temporaries(body, receiver, &signatures, &field_types, &candidates);
             }
-            match_reads::retain_borrowed_payload_bindings(body, &signatures, &field_types, &candidates);
-            loop_reads::retain_borrowed_loop_items(body, &signatures, &field_types, &candidates);
+            match_reads::retain_borrowed_payload_bindings(body, &signatures, &field_types, &candidates, closures);
+            loop_reads::retain_borrowed_loop_items(body, &signatures, &field_types, &candidates, closures);
             retain_body_calls(
                 body,
                 &signatures,
                 &field_types,
                 &candidates,
+                closures,
                 type_infos.get(index).copied(),
             );
         }
@@ -338,11 +370,13 @@ pub(super) fn retain_modules_with_namespaces(
             if matches!(storage.ty, IncanType::Function { .. })
                 && let bir::StaticInitializer::Computed(body) = &mut storage.initial
             {
+                let closures = closure_reads::frame_closures(body, &signatures);
                 retain_body_calls(
                     body,
                     &signatures,
                     &field_types,
                     &candidates,
+                    &closures,
                     type_infos.get(index).copied(),
                 );
             }
@@ -632,9 +666,10 @@ fn retain_body_calls(
     signatures: &Signatures,
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
+    closures: &HashSet<bir::LocalId>,
     facts: Option<&TypeCheckInfo>,
 ) {
-    closure_reads::retain(body, signatures, field_types, candidates);
+    closure_reads::retain(body, signatures, field_types, candidates, closures);
     retain_shared_call_temporaries(body, signatures, field_types, candidates, facts);
     let locals = &mut body.locals;
     let mut visited = 0;

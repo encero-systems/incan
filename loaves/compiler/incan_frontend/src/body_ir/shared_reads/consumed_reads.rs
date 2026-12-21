@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::typechecker::LendingSlot;
 
 use super::call_proofs::{Checks, Proof};
-use super::{Candidate, FieldTypes, ReadContext, Signatures, bir, closure_reads, pattern_is_read_only, walk_neighbors};
+use super::closure_reads::{self, FrameClosures};
+use super::{Candidate, FieldTypes, ReadContext, Signatures, bir, pattern_is_read_only, walk_neighbors};
 
 /// A statement can transfer a whole value or consume the payload of a place.
 #[derive(Clone, Copy)]
@@ -191,6 +192,7 @@ pub(super) fn refuse_consumed_parameters(
     modules: &[bir::BodyIrModule],
     signatures: &Signatures,
     field_types: &FieldTypes,
+    closures: &FrameClosures,
     kept: &HashSet<Candidate>,
     candidates: &mut HashSet<Candidate>,
 ) {
@@ -214,6 +216,7 @@ pub(super) fn refuse_consumed_parameters(
                 signatures,
                 field_types,
                 candidates,
+                closures: closures.of(module, frame),
                 local: parameter.local,
                 cursor: false,
                 derived: false,
@@ -233,6 +236,7 @@ pub(super) fn consumed_inputs(
     signatures: &Signatures,
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
+    closures: &HashSet<bir::LocalId>,
     inputs: &[bir::LocalId],
 ) -> HashSet<bir::LocalId> {
     let moves = FrameMoves::collect(body, field_types);
@@ -244,6 +248,7 @@ pub(super) fn consumed_inputs(
             signatures,
             field_types,
             candidates,
+            closures,
             local,
             cursor: false,
             derived: false,

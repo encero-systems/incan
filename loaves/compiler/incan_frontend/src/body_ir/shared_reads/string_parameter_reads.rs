@@ -41,6 +41,7 @@ pub(super) fn retain_shared_call_temporaries(
             signatures,
             field_types,
             candidates,
+            closures: &HashSet::new(),
             local,
             cursor: false,
             derived: true,

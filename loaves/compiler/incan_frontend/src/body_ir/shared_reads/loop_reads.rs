@@ -18,6 +18,7 @@ pub(super) fn retain_borrowed_loop_items(
     signatures: &Signatures,
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
+    closures: &HashSet<bir::LocalId>,
 ) {
     // A loan must not be held across a suspension, and a lowering-derived instance has already settled its loans.
     if !body.nominal_instantiation.is_empty()
@@ -66,6 +67,7 @@ pub(super) fn retain_borrowed_loop_items(
             signatures,
             field_types,
             candidates,
+            closures,
             local,
             cursor: false,
             derived: false,

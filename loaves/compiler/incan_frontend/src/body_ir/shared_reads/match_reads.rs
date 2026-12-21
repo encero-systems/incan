@@ -95,6 +95,7 @@ pub(super) fn retain_borrowed_payload_bindings(
     signatures: &Signatures,
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
+    closures: &HashSet<bir::LocalId>,
 ) {
     // A loan must not be held across a suspension, and a lowering-derived instance has already settled its loans.
     let lend_payloads = body.nominal_instantiation.is_empty()
@@ -119,6 +120,7 @@ pub(super) fn retain_borrowed_payload_bindings(
             signatures,
             field_types,
             candidates,
+            closures,
             local,
             cursor: false,
             derived: false,

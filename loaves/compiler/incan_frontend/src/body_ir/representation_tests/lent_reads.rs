@@ -1,4 +1,5 @@
-//! Reads that lend: a body that only reads an input, a loop item or a match payload copies none of it (RFC 164).
+//! Reads that lend: a body that only reads an input, a loop item, a match payload or a captured value copies none of
+//! it (RFC 164), and a closure that ends with its frame borrows what it captures (RFC 154).
 
 use super::{bir, shared_reads};
 use incan_semantics_core::IncanInputAccess;
@@ -67,6 +68,24 @@ fn assert_copies(source: &str, expected: &[(&str, usize)]) -> Result<(), Box<dyn
         assert_eq!(copies(body), *count, "{name}: {}", body.render_snapshot());
     }
     Ok(())
+}
+
+/// Every closure capture of a body, in construction order.
+fn captures(body: &bir::Body) -> Vec<bir::OwnershipFact> {
+    let mut facts = Vec::new();
+    shared_reads::walk(&body.block.stmts, &mut |statement| {
+        if let bir::StatementKind::Assign {
+            rvalue: bir::Rvalue::Closure { captured_operands, .. },
+            ..
+        } = &statement.kind
+        {
+            facts.extend(captured_operands.iter().filter_map(|operand| match operand {
+                bir::Operand::Place(read) => Some(read.fact),
+                bir::Operand::Constant(_) => None,
+            }));
+        }
+    });
+    facts
 }
 
 /// An instantiated generic model or enum is lent to a callable that only reads it, as a plain one is, and one the body
@@ -265,4 +284,159 @@ def carriers(slots: list[Option[str]], outcomes: list[Result[str, str]]) -> int:
             ("carriers", 0),
         ],
     )
+}
+
+/// Bodies whose closure ends with its frame, and the controls whose closure leaves it or outlives a change.
+const CAPTURE_SOURCE: &str = r#"
+model Held:
+    pub name: str
+
+model Handler:
+    pub run: Callable[() -> int]
+
+def reads(held: Held) -> int:
+    return len(held.name)
+
+def applied(run: Callable[(int) -> int]) -> int:
+    return run(1)
+
+def item(values: list[Held]) -> int:
+    mut found = 0
+    for value in values:
+        run = () => reads(value) + len(value.name)
+        found += run() + run()
+    return found
+
+def payload(slot: Option[Held]) -> int:
+    match slot:
+        Some(value) =>
+            run = () => reads(value)
+            return run()
+        None => return 0
+
+def input(value: Held) -> int:
+    run: Callable[(int) -> int] = (step) => reads(value) + step
+    first = run(2)
+    return first + applied(run)
+
+def owned() -> int:
+    value = Held(name="ab")
+    run = () => reads(value)
+    first = reads(value)
+    return first + run()
+
+def rebuilt() -> int:
+    mut value = Held(name="ab")
+    value = Held(name="abc")
+    run = () => reads(value)
+    return run() + reads(value)
+
+def changed() -> int:
+    mut names = ["a"]
+    run = () => len(names)
+    names.append("b")
+    return run() * 10 + len(names)
+
+def replaced(mut value: Held, other: Held) -> int:
+    run = () => reads(value)
+    value = other
+    return run() * 10 + reads(value)
+
+def renamed() -> int:
+    mut value = Held(name="ab")
+    run = () => reads(value)
+    value.name = "abc"
+    return run() * 10 + reads(value)
+
+def handed_over() -> int:
+    value = Held(name="ab")
+    run = () => reads(value)
+    kept = [value]
+    return run() * 10 + len(kept)
+
+def returned(value: Held) -> Callable[() -> int]:
+    return () => reads(value)
+
+def bound_then_returned(value: Held) -> Callable[() -> int]:
+    run = () => reads(value)
+    return run
+
+def listed(value: Held) -> list[Callable[() -> int]]:
+    return [() => reads(value)]
+
+def fielded(value: Held) -> Handler:
+    return Handler(run=() => reads(value))
+"#;
+
+/// A closure its frame only calls borrows the item, payload, input or local it reads, for as long as it lives: the
+/// frame drops an owned local only after the closure's last call.
+#[test]
+fn a_closure_that_ends_with_its_frame_borrows_its_captures() -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(CAPTURE_SOURCE)?;
+    for name in ["item", "payload", "input", "owned", "rebuilt"] {
+        let body = body(&module, name)?;
+        assert_eq!(
+            captures(body),
+            vec![bir::OwnershipFact::Borrow],
+            "{name}: {}",
+            body.render_snapshot()
+        );
+        assert_eq!(copies(body), 0, "{name}: {}", body.render_snapshot());
+    }
+    let owned = body(&module, "owned")?;
+    let statements = &owned.block.stmts;
+    let source = owned
+        .locals
+        .iter()
+        .position(|local| local.name.as_deref() == Some("value"))
+        .ok_or("missing captured local")?;
+    let dropped = statements
+        .iter()
+        .position(|statement| matches!(statement.kind, bir::StatementKind::Drop { local } if local.index() == source));
+    let called = statements.iter().rposition(|statement| {
+        matches!(
+            statement.kind,
+            bir::StatementKind::Call {
+                callee: bir::Callee::Function(bir::CallableTarget::Local(_)),
+                ..
+            }
+        )
+    });
+    assert!(dropped > called && called.is_some(), "{}", owned.render_snapshot());
+    Ok(())
+}
+
+/// A closure that is returned, or stored in a list or a field, outlives its frame and owns what it captures: the
+/// capture moves in when nothing else reads the value.
+#[test]
+fn a_closure_that_leaves_its_frame_owns_its_captures() -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(CAPTURE_SOURCE)?;
+    for name in ["returned", "bound_then_returned", "listed", "fielded"] {
+        let body = body(&module, name)?;
+        assert_eq!(
+            captures(body),
+            vec![bir::OwnershipFact::Move],
+            "{name}: {}",
+            body.render_snapshot()
+        );
+        assert_eq!(body.params[0].input_access, IncanInputAccess::Inferred, "{name}");
+    }
+    Ok(())
+}
+
+/// A local that is changed or handed over while its closure can still run is never lent to that closure, so the closure
+/// keeps the value it was built with.
+#[test]
+fn a_capture_of_a_value_that_changes_is_not_a_loan() -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(CAPTURE_SOURCE)?;
+    for name in ["changed", "replaced", "renamed", "handed_over"] {
+        let body = body(&module, name)?;
+        assert_eq!(
+            captures(body),
+            vec![bir::OwnershipFact::Clone],
+            "{name}: {}",
+            body.render_snapshot()
+        );
+    }
+    Ok(())
 }
