@@ -50,8 +50,12 @@ struct LoopWalk {
 }
 
 impl LoopWalk {
-    /// Select the walk for the collection behind `iterator`, or nothing when the loop polls by position.
+    /// Select the walk for the collection behind `iterator`, or nothing when the loop polls by position. A shared
+    /// reference that no loop polls is an ordinary alias of its collection, which walks nothing.
     fn select(builder: &Builder, iterator: &Place, span: &SourceSpan) -> Result<Option<Self>, String> {
+        if !builder.iteration_locals.contains(&iterator.local) {
+            return Ok(None);
+        }
         let checked = usize::try_from(iterator.local - builder.local_offset - 1)
             .ok()
             .and_then(|local| builder.checked_local_types.get(local));
