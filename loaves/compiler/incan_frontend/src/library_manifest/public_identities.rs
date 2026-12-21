@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 use super::{CanonicalIdentityExport, FieldExport, LibraryManifest, MemberVisibilityExport};
 

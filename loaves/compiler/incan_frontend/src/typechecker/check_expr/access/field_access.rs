@@ -2,9 +2,9 @@
 
 use super::{
     CallableParam, CanonicalSymbolId, CompileError, EnumInfo, Expr, GenericPartialTarget, IdentKind, ResolvedType,
-    RustItemInfo, RustItemKind, SemanticSourceTargetKind, Span, Spanned, SymbolKind, TypeBoundInfo, TypeChecker,
-    TypeInfo, VariantInfo, Visibility, canonical_public_library_type_name, conventions, errors,
-    substitute_resolved_type, surface_types, type_param_subst_map,
+    RustItemInfo, RustItemKind, Span, Spanned, SymbolKind, TypeBoundInfo, TypeChecker, TypeInfo, VariantInfo,
+    Visibility, canonical_public_library_type_name, conventions, errors, substitute_resolved_type, surface_types,
+    type_param_subst_map,
 };
 use crate::ast::ImportPath;
 use crate::typechecker::ResolvedNamespaceMemberKind;

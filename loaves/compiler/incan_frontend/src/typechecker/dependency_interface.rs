@@ -6,10 +6,9 @@
 use super::nominal_type_param_bounds::NominalBoundTable;
 use super::{
     Arc, CanonicalSymbolId, Declaration, DeclarationCallableTypes, DependencyMemberReexport,
-    DependencyRegistryDefinitions, ExportedSymbol, FieldInfo, FunctionOverloadInfo, HashMap, ImportPath, MethodInfo,
-    MethodReadDecorator, PartialProjectionInfo, Program, PropertyInfo, PublicLibraryTypeIdentity,
-    SemanticSourceTargetKind, Symbol, SymbolKind, SymbolOrigin, TraitInfo, TransitiveLayout, TypeAliasTarget,
-    TypeChecker, TypeInfo, ownership_contracts,
+    DependencyRegistryDefinitions, ExportedSymbol, FunctionOverloadInfo, HashMap, ImportPath, MethodReadDecorator,
+    PartialProjectionInfo, Program, PublicLibraryTypeIdentity, SemanticSourceTargetKind, Symbol, SymbolKind,
+    SymbolOrigin, TraitInfo, TransitiveLayout, TypeAliasTarget, TypeChecker, TypeInfo, ownership_contracts,
 };
 #[cfg(test)]
 use super::{CompileError, ResolvedType};

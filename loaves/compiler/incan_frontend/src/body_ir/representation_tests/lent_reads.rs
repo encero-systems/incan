@@ -782,3 +782,73 @@ fn a_capture_of_a_value_that_changes_is_not_a_loan() -> Result<(), Box<dyn std::
     }
     Ok(())
 }
+
+/// Every local is dropped straight after the call that borrows it last, also behind a branch whose own drops moved up
+/// from its end. The function that a later call takes by name stays a plain forwarding call.
+#[test]
+fn a_local_is_dropped_right_after_the_call_that_borrows_it_last() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Held:
+    pub name: str
+
+def built() -> Held:
+    return Held(name="a")
+
+def reads(held: Held) -> int:
+    return len(held.name)
+
+def checked(held: Held) -> Result[int, str]:
+    return Ok(len(held.name))
+
+def widened(why: str) -> list[str]:
+    return [why]
+
+def run(early: bool) -> Result[int, list[str]]:
+    if early:
+        first = built()
+        one = reads(first)
+        second = built()
+        two = reads(second)
+        third = built()
+        return Ok(one + two + reads(third))
+    last = built()
+    found = checked(last).map_err(widened)?
+    return Ok(found)
+"#;
+    let module = settled(source)?;
+    let run = body(&module, "run")?;
+    let mut lent = 0;
+    let mut misplaced = 0;
+    let mut check = |statements: &[bir::Statement]| {
+        for (index, statement) in statements.iter().enumerate() {
+            let bir::StatementKind::Call { callee, args, .. } = &statement.kind else {
+                continue;
+            };
+            if !matches!(callee, bir::Callee::Function(bir::CallableTarget::Named(target)) if target.builtin.is_none())
+            {
+                continue;
+            }
+            let [bir::ArgumentElement::One(bir::Operand::Place(read))] = args.as_slice() else {
+                continue;
+            };
+            lent += 1;
+            misplaced += usize::from(!matches!(
+                statements.get(index + 1).map(|next| &next.kind),
+                Some(bir::StatementKind::Drop { local }) if Some(*local) == read.place.local_id()
+            ));
+        }
+    };
+    check(&run.block.stmts);
+    let mut forwarded = Vec::new();
+    shared_reads::walk(&run.block.stmts, &mut |statement| match &statement.kind {
+        bir::StatementKind::If { then_block, .. } => check(&then_block.stmts),
+        bir::StatementKind::Assign {
+            rvalue: bir::Rvalue::Closure { body, .. },
+            ..
+        } => forwarded.push(body.stmts.len()),
+        _ => {}
+    });
+    assert_eq!((lent, misplaced), (4, 0), "{}", run.render_snapshot());
+    assert_eq!(forwarded, [1], "{}", run.render_snapshot());
+    Ok(())
+}
