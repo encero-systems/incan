@@ -303,6 +303,10 @@ impl TypeChecker {
         if let Some(never) = Self::never_after_operands(evaluated.into_iter().flatten()) {
             return never;
         }
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            self.require_truth_value(&left_ty, left, left.span);
+            self.require_truth_value(&right_ty, right, right.span);
+        }
 
         match op {
             BinaryOp::Add
