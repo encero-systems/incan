@@ -4,6 +4,24 @@ use super::{CompileError, Span, derives};
 
 // -- Type mismatches ---------------------------------------------------------
 
+/// A statically known scalar fails a declared bound at the site where it would be converted.
+pub fn constrained_scalar_value(
+    name: &str,
+    value: &str,
+    primitive: &str,
+    requirement: &str,
+    remedy: &str,
+    span: Span,
+) -> (CompileError, String) {
+    let error = CompileError::type_error(format!("{value} does not fit `{name}`"), span)
+        .with_stable_code(crate::diagnostics::stable::CONSTRAINED_SCALAR_VALUE_CODE)
+        .with_primary_label(format!("this value is {value}"))
+        .with_hint(format!(
+            "Use a value {remedy}, or use `{primitive}` if this value is intended"
+        ));
+    (error, format!("`{name}` requires a value {requirement}"))
+}
+
 /// Build the generic expected-versus-actual type mismatch diagnostic.
 pub fn type_mismatch(expected: &str, found: &str, span: Span) -> CompileError {
     let mut error = CompileError::type_error(
@@ -376,6 +394,16 @@ pub fn type_name_used_as_value(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot use type '{name}' as a value"), span)
         .with_hint("Use a `Type[...]` parameter for type-token APIs, or pass the type as `helper[...]`")
         .with_note("Type tokens are explicit API values, not general runtime type objects")
+}
+
+/// Type error for a trait written where a generic call needs a type: a trait names a contract that types adopt, and the
+/// value form of a trait is its `Type[...]` token (RFC 107).
+pub fn trait_used_as_type_argument(name: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("Cannot use trait '{name}' as a type argument"), span)
+        .with_hint(format!(
+            "Pass a type that adopts '{name}', or take the trait itself as a `Type[{name}]` token parameter"
+        ))
+        .with_note("A type argument stands for one type; a trait is a contract that types adopt")
 }
 
 /// Type error for applying an ordinary runtime operation to a compile-time type token.

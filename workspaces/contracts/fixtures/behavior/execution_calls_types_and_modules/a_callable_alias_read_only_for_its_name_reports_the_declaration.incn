@@ -1,0 +1,19 @@
+# behavior: a callable alias read only for its name reports its declaration's name, directly and passed to a generic parameter, with no other use of the alias in the module (#1033; RFC 107)
+# expect-stdout:
+#   plain
+#   plain
+
+def plain(value: int) -> int:
+    return value
+
+
+plain_alias = alias plain
+
+
+def name_of[F](func: F) -> str:
+    return func.__name__
+
+
+def main() -> None:
+    println(plain_alias.__name__)
+    println(name_of(plain_alias))

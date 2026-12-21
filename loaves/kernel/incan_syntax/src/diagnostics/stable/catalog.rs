@@ -1063,7 +1063,26 @@ const STORED_CALLABLE_CAPTURE_NOT_THREAD_SAFE: DiagnosticCatalogEntry = Diagnost
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/functions/"),
 };
 
+const CONSTRAINED_SCALAR_VALUE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0149",
+    title: "Value does not fit a constrained scalar",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A literal or constant fails a bound on the scalar type required at the conversion.",
+    explanation: "Converting a primitive value to a constrained scalar requires every bound on the type to hold. The compiler refuses a conversion when the checked value already fails one of those bounds.",
+    examples: &["type Positive = int[gt=0]\nvalue: Positive = -10"],
+    common_causes: &["Passing a literal or constant outside the declared range."],
+    fixes: &[
+        "Pass a value within the declared range, or use the underlying scalar type if the range restriction is unnecessary.",
+    ],
+    docs_url: None,
+};
+
+/// Stable diagnostic identity for a known value that violates a constrained scalar bound.
+pub const CONSTRAINED_SCALAR_VALUE_CODE: &str = CONSTRAINED_SCALAR_VALUE.code;
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    CONSTRAINED_SCALAR_VALUE,
     STORED_CALLABLE_CAPTURE_NOT_THREAD_SAFE,
     BARE_CALLABLE_SIGNATURE,
     INVALID_CALLABLE_SIGNATURE,

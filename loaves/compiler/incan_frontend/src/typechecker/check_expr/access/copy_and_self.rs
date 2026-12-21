@@ -22,6 +22,7 @@ impl TypeChecker {
                 | ResolvedType::Unit
                 | ResolvedType::Ref(_)
                 | ResolvedType::RefMut(_)
+                | ResolvedType::TypeToken(_)
         )
     }
 

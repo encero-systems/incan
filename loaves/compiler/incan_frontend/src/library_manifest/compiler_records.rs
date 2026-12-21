@@ -967,6 +967,8 @@ fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, 
         RecordFamily::ContractMetadata => {
             // The install record already contributes its normalized value. Its byte address can include positions.
             changed |= remove_fields(&mut decoded, &["install_record_digest"]);
+            // An authored alias spelling is displayed, not checked: the checked types beside it are the facts.
+            changed |= super::signature_positions::strip_presentation_spellings(&mut decoded);
             // These are two views of the publishing package. Dependency versions elsewhere still identify the
             // selected dependencies that the checker observed.
             for name in ["api", "registry"] {

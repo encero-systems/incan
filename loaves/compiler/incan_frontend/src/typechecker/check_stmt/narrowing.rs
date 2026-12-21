@@ -47,8 +47,12 @@ impl TypeChecker {
             && !self.types_compatible(&return_ty, &expected)
             && !self.record_native_usize_return(expr, &return_ty, &expected)
         {
+            let expected_display = self
+                .symbols
+                .current_return_display()
+                .map_or_else(|| self.diagnostic_type(&expected), str::to_owned);
             self.errors.push(errors::return_type_mismatch(
-                &self.diagnostic_type(&expected),
+                &expected_display,
                 &self.diagnostic_type(&return_ty),
                 span,
             ));

@@ -24,6 +24,32 @@ fn one_type_error(source: &str, dependencies: &[(&str, &Program)]) -> Result<Com
     errors.into_iter().next().ok_or_else(|| "missing type error".into())
 }
 
+/// Direct and fixed unpack arguments prefer the same overload when only one needs a scalar conversion.
+#[test]
+fn fixed_call_unpacks_preserve_scalar_overload_ranking() -> Result<(), Box<dyn std::error::Error>> {
+    let program = parse(
+        r#"type Positive = int[gt=0]
+
+def choose(value: Positive) -> str:
+    return "positive"
+
+def choose(value: int) -> int:
+    return value
+
+def main() -> None:
+    direct: int = choose(5)
+    positional: int = choose(*(5,))
+    keyword: int = choose(**{"value": 5})
+    positive: Positive = 5
+    exact: str = choose(**{"value": positive})
+"#,
+    )?;
+    TypeChecker::new()
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}
+
 /// Plain enum construction keeps source type names in non-generic and generic mismatch diagnostics (#2763).
 #[test]
 fn plain_enum_construction_keeps_source_names_in_mismatch_diagnostics() -> Result<(), Box<dyn std::error::Error>> {

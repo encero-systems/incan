@@ -1,12 +1,14 @@
 //! Validated-newtype coercions, rigid type parameters, and type compatibility.
 
 use super::{
-    CanonicalSymbolId, CollectionTypeId, HashMap, HashSet, MethodInfo, NewtypeInfo, ResolvedType, Span, StringLikeId,
-    SurfaceTypeKind, TraitId, TypeBoundInfo, TypeChecker, TypeCompatibilityDepthGuard, TypeInfo, UNION_TYPE_NAME,
-    ValidatedNewtypeCoercionInfo, ValidatedNewtypeCoercionMode, ValidatedNewtypeCoercionStep, builtin_traits,
-    collection_type_id, conventions, errors, helpers, numeric_type_id_for_compat, numeric_type_losslessly_widens_to,
-    stringlike_type_id, surface_types, type_info,
+    CanonicalSymbolId, CollectionTypeId, Expr, HashMap, HashSet, MethodInfo, NewtypeInfo, ResolvedType, Span, Spanned,
+    StringLikeId, SurfaceTypeKind, TraitId, TypeBoundInfo, TypeChecker, TypeCompatibilityDepthGuard, TypeInfo,
+    UNION_TYPE_NAME, ValidatedNewtypeCoercionInfo, ValidatedNewtypeCoercionMode, ValidatedNewtypeCoercionStep,
+    builtin_traits, collection_type_id, conventions, errors, helpers, numeric_type_id_for_compat,
+    numeric_type_losslessly_widens_to, stringlike_type_id, surface_types, type_info,
 };
+
+mod constrained_scalar;
 
 impl TypeChecker {
     // ========================================================================
@@ -21,13 +23,33 @@ impl TypeChecker {
         &mut self,
         actual: &ResolvedType,
         expected: &ResolvedType,
-        span: Span,
+        value: &Spanned<Expr>,
     ) -> bool {
-        let Some(coercion) = self.validated_newtype_coercion(actual, expected, span) else {
-            return false;
-        };
+        self.record_validated_newtype_argument_coercion(actual, expected, value.span, Some(value))
+            .is_some()
+    }
+
+    /// Check an argument's scalar constraint only when binding retained its source expression. Unpacked slots whose
+    /// individual expressions are unavailable can still use the ordinary run-time validation. Return whether the
+    /// recorded conversion has a checked scalar constraint so the exact argument binder can rank the candidate.
+    pub(super) fn record_validated_newtype_argument_coercion(
+        &mut self,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+        span: Span,
+        expression: Option<&Spanned<Expr>>,
+    ) -> Option<bool> {
+        let coercion = self.validated_newtype_coercion(actual, expected, span)?;
+        let constrained_scalar = coercion
+            .steps
+            .first()
+            .and_then(|step| step.constraints.first())
+            .is_some_and(|constraint| constraint.check_known_values);
+        if let Some(expression) = expression {
+            self.check_known_scalar_ingress(&coercion, expression);
+        }
         self.type_info.record_validated_newtype_coercion(span, coercion);
-        true
+        Some(constrained_scalar)
     }
 
     /// Record an RFC 017 model/class field coercion that should aggregate validation errors.
@@ -36,11 +58,13 @@ impl TypeChecker {
         actual: &ResolvedType,
         expected: &ResolvedType,
         field_name: &str,
-        span: Span,
+        value: &Spanned<Expr>,
     ) -> bool {
+        let span = value.span;
         let Some(mut coercion) = self.validated_newtype_coercion(actual, expected, span) else {
             return false;
         };
+        self.check_known_scalar_ingress(&coercion, value);
         coercion.mode = ValidatedNewtypeCoercionMode::AggregateField {
             field_name: field_name.to_string(),
         };

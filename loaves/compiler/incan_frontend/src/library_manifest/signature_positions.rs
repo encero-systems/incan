@@ -32,6 +32,32 @@ fn strip_documentation(value: &mut Metadata) {
     }
 }
 
+/// The checked API's authored type spellings. They are presentation, like a docstring, and never a compile fact.
+const PRESENTATION_SPELLINGS: [&str; 2] = ["return_surface_type_name", "target_surface_type_name"];
+
+/// Remove the authored type spellings of return types and alias targets in place, at any depth.
+pub(super) fn strip_presentation_spellings(value: &mut Metadata) -> bool {
+    match value {
+        Metadata::Map(fields) => {
+            let original = fields.len();
+            fields.retain(|field| !PRESENTATION_SPELLINGS.contains(&field.key.as_str()));
+            let mut changed = original != fields.len();
+            for field in fields {
+                changed |= strip_presentation_spellings(&mut field.value);
+            }
+            changed
+        }
+        Metadata::List(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= strip_presentation_spellings(item);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 /// Move the sparse source locations into their selected signature before restoring the checked type.
 pub(super) fn decode<T: DeserializeOwned>(signature: Vec<u8>, locations: Option<Vec<u8>>) -> Result<T, String> {
     let mut fields = read_embedded(signature)?;
