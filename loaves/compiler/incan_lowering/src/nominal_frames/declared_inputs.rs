@@ -66,10 +66,12 @@ pub(super) fn visit_statement_storage<'a>(
                 FormatInput::Value(input, format) => visit(DeclaredFrameInput::Format(input, format), start),
             }
         });
-        crate::frame_clone_uses::visit_owned_clones(body, statement, guarded_match.is_some(), |clone| {
-            visit(DeclaredFrameInput::OwnedClone(clone), start);
-        });
     }
+    // An unscoped evaluator's statements have no site of their own: the lifted evaluator claims its copies from the
+    // owner's declarations, so the owner declares them with its own.
+    crate::frame_clone_uses::visit_owned_clones(body, statement, guarded_match.is_some(), |clone| {
+        visit(DeclaredFrameInput::OwnedClone(clone), start);
+    });
     if let Some(guarded_match) = guarded_match {
         visit(DeclaredFrameInput::StaticCollectionRead(guarded_match, None), start);
     }
