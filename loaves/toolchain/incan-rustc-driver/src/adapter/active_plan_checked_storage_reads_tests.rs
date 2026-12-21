@@ -421,6 +421,79 @@ fn a_text_of_a_tuple_is_read_in_place() -> Result<(), Box<dyn std::error::Error>
     )
 }
 
+/// Interpolation lends each text to the result, while an explicit clone and a returned field retain their owner.
+#[test]
+fn interpolated_texts_are_lent_to_one_result() -> Result<(), Box<dyn std::error::Error>> {
+    const SOURCE: &str = r#"
+model Label:
+    pub text: str
+
+static LABEL: Label = Label(text="static")
+
+def shown(pair: tuple[str, int]) -> str:
+    return f"{pair[0]}!"
+
+def many(pair: tuple[str, int], names: list[str], other: str) -> str:
+    return f"{pair[0]}:{names[0]}:{other}:{pair[0]}"
+
+def static_text() -> str:
+    return f"{LABEL.text}:{LABEL.text}"
+
+def explicit(pair: tuple[str, int]) -> str:
+    return f"{pair[0].clone()}!"
+
+def generic[T with Display](text: T) -> str:
+    return f"{text}/{text}"
+
+def number(value: int) -> str:
+    return f"{value}!"
+
+def exclusive(mut text: str) -> str:
+    return f"{text}/{text}"
+
+def replace(mut names: list[str]) -> str:
+    names[0] = "changed"
+    return "done"
+
+def ordered(mut names: list[str]) -> str:
+    return f"{names[0]}:{replace(names)}:{names[0]}"
+
+def reassigned() -> str:
+    mut text = "a"
+    text = f"{text}b"
+    return text
+
+def kept(pair: tuple[str, int]) -> str:
+    return pair[0]
+
+def main() -> int:
+    pair = ("one", 2)
+    assert shown(pair) == "one!"
+    assert many(pair, ["two"], "three") == "one:two:three:one"
+    assert static_text() == "static:static"
+    assert explicit(pair) == "one!" and kept(pair) == "one"
+    assert generic("word") == "word/word" and number(7) == "7!"
+    mut text = "lent"
+    assert exclusive(text) == "lent/lent" and text == "lent"
+    mut names = ["old"]
+    assert ordered(names) == "old:done:changed"
+    assert reassigned() == "ab"
+    return 0
+"#;
+    assert_owned_answers(
+        SOURCE,
+        &[
+            ("shown", 1, 1),
+            ("many", 1, 1),
+            ("explicit", 1, 2),
+            ("kept", 1, 1),
+            ("generic", 1, 1),
+            ("number", 1, 2),
+        ],
+    )?;
+    verify_checked_program(SOURCE, "borrowed-interpolated-texts")
+}
+
 /// Frames that ask a dictionary for what its keys and values hold, and controls that need a list of them.
 const TABLE_VIEWS: &str = r#"
 def measured(table: dict[str, str]) -> int:
