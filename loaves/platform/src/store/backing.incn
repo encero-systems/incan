@@ -1,9 +1,8 @@
 """An immutable placement generation observed before authenticating an index extent."""
 
-from rust::std::fs import File, Metadata
+from rust::std::fs import File, Metadata, metadata
 from rust::std::os::fd import AsRawFd
 from rust::std::os::unix::fs import MetadataExt
-from rust::std::sync import Arc
 from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
 from std.primitives.views import MappedFile
 
@@ -19,15 +18,15 @@ pub model CapturedPayload:
 
 @derive(Clone)
 enum BackingSource:
-    """Hold a disk inode until mapping it, or carry the placement's existing immutable mapping."""
+    """Name a disk file that no page was read from yet, or carry an existing immutable mapping."""
 
-    Disk(Arc[File])
+    Named(str)
     Mapped(MappedFile)
 
 
 @derive(Clone)
 pub model StoreBacking:
-    """The length and identity observed together with the source that supplies the bytes."""
+    """A backing's length and identity, observed by name until `map` binds them to the bytes that it reads."""
 
     pub generation: Option[str]
     pub length: int
@@ -35,13 +34,12 @@ pub model StoreBacking:
 
     @staticmethod
     pub def disk(path: str) -> Result[StoreBacking, str]:
-        """Obtain metadata from the opened file so replacement cannot separate it from the admitted inode."""
-        file = File.open(path).map_err((error) => str(error))?
-        found = file.metadata().map_err((error) => str(error))?
+        """Observe a file without opening it, so a request whose pages are all checked already holds no descriptor."""
+        found = metadata(path).map_err((error) => str(error))?
         if not found.is_file():
             return Err("index backing is not a regular file")
         return Ok(StoreBacking(
-            generation=disk_generation(found), length=int(found.size()), source=BackingSource.Disk(Arc.new(file)),
+            generation=disk_generation(found), length=int(found.size()), source=BackingSource.Named(path),
         ))
 
     @staticmethod
@@ -53,15 +51,24 @@ pub model StoreBacking:
         """Whether the admitted source already has a reusable mapping."""
         match self.source:
             BackingSource.Mapped(_) => return true
-            BackingSource.Disk(_) => return false
+            BackingSource.Named(_) => return false
 
     pub def map(mut self) -> Result[MappedFile, str]:
-        """Map the admitted inode once and let the view take over its backing lifetime."""
+        """
+        Map the named file once and let the view take over its lifetime. The generation and length become those of the
+        mapped inode, which differ from the first observation when the file was replaced in between.
+        """
         match self.source:
             BackingSource.Mapped(mapped) => return Ok(mapped)
-            BackingSource.Disk(file) =>
-                # The descriptor stays open through mmap even when its published name has been replaced.
-                descriptor = int(file.as_ref().as_raw_fd())
+            BackingSource.Named(path) =>
+                file = File.open(path).map_err((error) => str(error))?
+                found = file.metadata().map_err((error) => str(error))?
+                if not found.is_file():
+                    return Err("index backing is not a regular file")
+                self.generation = disk_generation(found)
+                self.length = int(found.size())
+                # The mapping opens the same descriptor again, so it reads the inode that was just observed.
+                descriptor = int(file.as_raw_fd())
                 native = NativeMapping.open(f"/dev/fd/{descriptor}")?
                 mapped = MappedFile(native)
                 self.source = BackingSource.Mapped(mapped)

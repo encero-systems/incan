@@ -769,6 +769,9 @@ def mapped_page_at(
     mapped = backing.map().map_err((detail) => unreadable(path, StoreIoError(path=path.value, detail=detail)))?
     if needs_mapping:
         request.store_mapping(physical, backing)
+        if request.generation(backing) != generation:
+            # The file was replaced after it was observed; the request now holds the replacement mapped.
+            return mapped_page_at(request, location, keep, cursor_capacity)
     match mapped.view(location.offset, length):
         None => return Err(malformed(path, "the page lies outside its file"))
         Some(view) =>

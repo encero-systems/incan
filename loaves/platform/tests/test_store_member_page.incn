@@ -84,6 +84,45 @@ pub def test_checked_page_admission_belongs_to_the_requested_backing() -> Result
     return Ok(None)
 
 
+pub def test_a_pack_replaced_after_its_observation_is_read_as_the_replacement() -> Result[None, str]:
+    """
+    A request whose first pages are all checked already only observes the pack. When an equal pack takes its place
+    before a further page is read, that page comes from the file that is there, under the identity of that file.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0)
+    mut writes = begin(store_result(snapshot(store))?)
+    for number in range(2048):
+        stage_put(writes, f"member\t{number}", b"value")
+    index = store_result(commit(writes))?.index
+    top = store_result(read_page(store, index).map_err(index_failure))?
+    assert top.level > 0
+    path = store_result(page_file(store, index).map_err(index_failure))?
+    replacement = path.at(path.value + ".replacement")
+    _ = store_io_result(path.store_copy(replacement, true, true))?
+
+    begin_request_reads()
+    children = pages_after_replacement(store, index, path, replacement)
+    end_request_reads()
+    assert children? > 0
+    return Ok(None)
+
+
+def pages_after_replacement(
+    store: StorePath, index: str, path: StorePath, replacement: StorePath,
+) -> Result[int, str]:
+    """Read the checked top page, replace its pack, then count the entries of a child that was not read before."""
+    top = store_result(read_page(store, index).map_err(index_failure))?
+    mut observed = store_io_result(path.store_open_backing())?
+    _ = store_io_result(replacement.store_replace(path))?
+    present = store_io_result(path.store_open_backing())?.generation
+    assert observed.generation != present
+    _ = observed.map()?
+    assert observed.generation == present, "the mapped bytes kept the identity of the replaced file"
+    child = store_result(read_page(store, top.entries[0].child).map_err(index_failure))?
+    return Ok(len(child.entries))
+
+
 def check_replaced_backing(store: StorePath) -> Result[None, str]:
     """Exercise the replacement boundary against one placement implementation."""
     mut writes = begin(store_result(snapshot(store))?)
