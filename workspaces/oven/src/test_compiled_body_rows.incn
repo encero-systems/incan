@@ -45,6 +45,30 @@ pub def test_a_compiled_output_past_the_former_row_bound_is_written_and_read() -
     return Ok(None)
 
 
+pub def test_a_fallback_row_cannot_name_an_owner_with_a_value_row() -> Result[None, str]:
+    """An owner has either a value or a fallback. The same identity in another module is another owner."""
+    scratch = scratch_directory()?
+    value = match body_output():
+        CompiledBodyOutput.Value(row) => row
+        _ => return Err("expected a value row")
+
+    for module, refused in [("src/main.incn", true), ("src/other.incn", false)]:
+        output = scratch.path().joinpath(f"rows-{refused}")
+        io_result(output.mkdir(true, true))?
+        fallback = CompiledBodyFallback(module=module, name="main", identity=Some("main"), reason="fixture")
+        position = [
+            (CompiledBodyOutputs(namespaces=[], values=[value.clone()], fallbacks=[]), "00000000.crumb"),
+            (CompiledBodyOutputs(namespaces=[], values=[], fallbacks=[fallback]), "00000001.crumb"),
+        ]
+        for outputs, name in position:
+            rows = encode_compiled_body_rows(outputs).map_err((error) => f"the writer refused {name}: {error:?}")?
+            publish_binary(output.joinpath(name), rows[0])?
+        match read_compiled_body_outputs(output):
+            Ok(read) => assert not refused and len(read.values) == 1 and len(read.fallbacks) == 1, module
+            Err(message) => assert refused and message.endswith("duplicates an eligible owner"), message
+    return Ok(None)
+
+
 def owner_name(index: int) -> str:
     """An owner name whose text order is its index order."""
     return "owner_" + str(10000 + index)
