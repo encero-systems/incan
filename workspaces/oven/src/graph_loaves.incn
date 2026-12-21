@@ -117,7 +117,7 @@ def standard_graph(
         project=owner.0,
         profile=profile,
         rustc=rustc,
-        registry=selected_source_registry(selected, Path(source_root), facets, profile, toolchain.native_closures)?,
+        registry=selected_source_registry(selected, facets, profile, toolchain.native_closures)?,
         toolchain_search=toolchain.search,
         toolchain=Some(toolchain),
     )

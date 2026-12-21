@@ -11,19 +11,23 @@ from pub::internal_models import (
     CompiledBodyDependencyRead,
     CompiledBodyOutputs,
     CompiledBodyValue,
+    CompiledNamespaceValue,
     encode_compiled_body_rows,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
 from std.fs import Path
-from checker_record_fixtures import empty_checker_record, executable_owner
+from checker_record_fixtures import empty_checker_record, executable_namespace, executable_owner
 from compiler_body_publication import prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies
 from compiler_body_values import body_owners_reading
-from compiler_source_projection import compiler_generation_record
+from compiler_source_projection import compiler_generation_record, dependency_interface_record
+from compiler_body_keys import namespace_key
+from compiler_graph_records import reusable_evaluation
+from rust::std::rc import Rc
 from engine_capture import CapturedInput, InputRole
 from observation import file_digest, file_metadata
 from publication import publish_binary
 from scratch import scratch_directory
-from unit import UnitDescription, UnitLoaf
+from unit import CheckedInterfaces, UnitDescription, UnitLoaf
 from pub::incan_platform.error_text import io_result, store_result
 
 
@@ -83,7 +87,71 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
     )?
     assert generation not in edited.keys, "a changed Rust archive changed the compiler's generation"
     assert body_owners_reading(published.snapshot, edited.keys, CHECKER_PROFILE)? == []
+    # Stored selectors name the registry of the package that declares each type, so a registry that this package or a
+    # dependency starts to declare withdraws them.
+    unit.registry_id = Some("own registry")
+    own = prepare_captured_source_inputs(published.snapshot, begin(published.snapshot), unit, inputs, "compiler-a")?
+    assert body_owners_reading(published.snapshot, own.keys, CHECKER_PROFILE)? == [identity]
+    unit.registry_id = None
+    unit.loaves = [UnitLoaf(key="data", name="data", dir="", standard=false, registry_id=Some("its registry"))]
+    provider = prepare_captured_source_inputs(published.snapshot, begin(published.snapshot), unit, inputs, "compiler-a")?
+    assert generation in provider.keys, "a dependency's new registry kept the selectors that were checked without it"
     return Ok(None)
+
+
+pub def test_two_projects_in_one_graph_witness_the_selected_provider_interface() -> Result[None, str]:
+    """The same package names under another project cannot leave an earlier project's checked namespace current."""
+    scratch = scratch_directory()?
+    first = interface_project(scratch.path().joinpath("first"), "first", "first interface")?
+    other = interface_project(scratch.path().joinpath("other"), "other", "other interface")?
+    output = scratch.path().joinpath("rows")
+    empty = store_result(store_snapshot(memory_root()))?
+    write_namespace(output)?
+    original = publish_compiled_bodies(empty, first, output, "compiler")?
+    key = namespace_key("first", "main.incn")
+    assert reusable_evaluation(original.snapshot, key, CHECKER_PROFILE)?.is_some()
+    interface = dependency_interface_record("provider", "").key
+    unchanged = prepare_captured_source_inputs(
+        original.snapshot, begin(original.snapshot), first, captured(Path(first.source))?, "compiler",
+    )?
+    assert interface not in unchanged.keys
+    changed = prepare_captured_source_inputs(
+        original.snapshot, begin(original.snapshot), other, captured(Path(other.source))?, "compiler",
+    )?
+    assert interface in changed.keys
+    write_namespace(output)?
+    different = publish_compiled_bodies(original.snapshot, other, output, "compiler")?
+    assert reusable_evaluation(different.snapshot, key, CHECKER_PROFILE)?.is_none(), (
+        "another consumer's selection kept the old namespace current"
+    )
+    returned = prepare_captured_source_inputs(
+        different.snapshot, begin(different.snapshot), first, captured(Path(first.source))?, "compiler",
+    )?
+    assert interface in returned.keys, "returning to the first interface did not reach its prior readers"
+    return Ok(None)
+
+
+def interface_project(root: Path, package: str, identity: str) -> Result[UnitDescription, str]:
+    """Describe a real source tree whose captured request already selected one admitted provider identity."""
+    io_result(root.mkdir(true, true))?
+    source = root.joinpath("main.incn")
+    edit(source, "def main() -> None:\n    pass\n")?
+    return Ok(UnitDescription(
+        source=source.0, project_root=root.0, source_root=root.0, package=package, version="0.1.0",
+        profile="debug", declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[],
+        c_headers=[], checked_interfaces=Some(Rc.new(CheckedInterfaces(
+            bindings=["provider=provider " + identity], packages={"provider": identity},
+        ))),
+    ))
+
+
+def write_namespace(output: Path) -> Result[None, str]:
+    """Publish the same bounded namespace fixture the namespace companion tests use, with fresh sidecar rows."""
+    namespace = CompiledNamespaceValue(
+        module="main.incn", interface=b"interface", semantic_interface=b"01234567890123456789012345678901",
+        body_ir=executable_namespace("main.incn")?, dependencies=[], identity_proof=b"compiler identity proof",
+    )
+    return write_output(output, CompiledBodyOutputs(namespaces=[namespace], values=[], fallbacks=[]))
 
 
 pub def test_dependency_interfaces_change_with_a_signature_and_not_with_a_body() -> Result[None, str]:

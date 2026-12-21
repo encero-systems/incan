@@ -15,6 +15,7 @@ from trace_adapter import count_work, finish_counting
 from toolchain import NativeCrate
 from unit import UnitLoaf
 from unit_publication import record_payload
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_a_checked_source_selection_resolves_each_native_path_once() -> Result[None, str]:
@@ -176,16 +177,16 @@ pub def test_own_rust_facet_reuses_the_checked_context_across_archive_publicatio
     unit.own_rust_facade = "provider_native"
     unit.own_rust_signature = "selected own function signature"
     shared = scratch.path().joinpath("baseline")
-    shared.mkdir(true, true).map_err((error) => error.message())?
+    io_result(shared.mkdir(true, true))?
     mut selections: list[tuple[Option[str], Option[str]]] = []
     for generation in ["before", "after"]:
         path = scratch.path().joinpath(generation).joinpath("payload")
         write(path, generation)?
         record_payload(path, generation)?
         view = scratch.path().joinpath(generation).joinpath("search")
-        view.mkdir(true, true).map_err((error) => error.message())?
+        io_result(view.mkdir(true, true))?
         alias = view.joinpath("libprovider_native.rlib")
-        alias.symlink_to(path).map_err((error) => error.message())?
+        io_result(alias.symlink_to(path))?
         record_payload(alias, generation)?
         unit.externs = [NativeCrate(name="provider_native", path=alias.0)]
         unit.search = sorted([view.0, shared.0])

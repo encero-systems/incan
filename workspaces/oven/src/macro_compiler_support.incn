@@ -61,9 +61,7 @@ pub def write_macro_receipt(
                 fields["sdk"] = JsonValue.string(evidence.name())
                 fields["sdk_digest"] = JsonValue.string(digest)
             staged = io_result(NamedTemporaryFile.try_new_with(".macro-receipt-", "", Some(path.parent())))?
-            staged.path().write_text(json_text(JsonValue.object(fields))?, "utf-8", "strict", None).map_err(
-                (error) => error.message(),
-            )?
+            io_result(staged.path().write_text(json_text(JsonValue.object(fields))?, "utf-8", "strict", None))?
             place(staged.path(), path)?
     return Ok(None)
 

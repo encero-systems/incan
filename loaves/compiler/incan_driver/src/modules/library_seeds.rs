@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use incan_frontend::module::{canonicalize_library_declaration_module_path, logical_module_segments_from_file};
+use incan_semantics_core::source_modules::source_module_candidates;
 
 use crate::error::{CliError, CliResult};
 use crate::session::CompilationSession;
@@ -40,7 +41,7 @@ pub fn library_source_seeds(
         .iter()
         .map(|source| source.canonicalize().unwrap_or_else(|_| source.clone()))
         .collect::<BTreeSet<_>>();
-    let mut logical_sources = BTreeMap::<Vec<String>, PathBuf>::new();
+    let mut logical_sources = BTreeMap::<Vec<String>, usize>::new();
     let mut seeds = vec![(path.to_path_buf(), "main".to_string(), vec!["main".to_string()])];
     for source_file in source_files {
         let canonical = source_file.canonicalize().unwrap_or_else(|_| source_file.clone());
@@ -56,10 +57,15 @@ pub fn library_source_seeds(
         if own_roots.is_some_and(|roots| path_segments.first().is_none_or(|root| !roots.contains(&root.as_str()))) {
             continue;
         }
-        if let Some(existing) = logical_sources.insert(path_segments.clone(), canonical.clone()) {
-            return Err(duplicate_library_module(&existing, &canonical, &path_segments));
+        if let Some(&index) = logical_sources.get(&path_segments) {
+            let existing = &mut seeds[index].0;
+            if prefer_library_source(&session.source_root, &path_segments, existing, &canonical)? {
+                *existing = canonical;
+            }
+        } else {
+            logical_sources.insert(path_segments.clone(), seeds.len());
+            seeds.push((canonical, path_segments.join("_"), path_segments));
         }
-        seeds.push((canonical, path_segments.join("_"), path_segments));
     }
     let Some(selected_source) = selected_vocabulary_source else {
         return Ok(seeds);
@@ -92,13 +98,31 @@ pub fn library_source_seeds(
     let existing = if canonicalize_library_declaration_module_path(&path_segments) == ["lib"] {
         Some(entry_path.as_path())
     } else {
-        logical_sources.get(&path_segments).map(PathBuf::as_path)
+        logical_sources
+            .get(&path_segments)
+            .map(|&index| seeds[index].0.as_path())
     };
     if let Some(existing) = existing {
         return Err(duplicate_library_module(existing, selected_source, &path_segments));
     }
     seeds.push((selected_source.to_path_buf(), path_segments.join("_"), path_segments));
     Ok(seeds)
+}
+
+/// Rank competing authored files only when both belong to the ordinary layouts for their shared module.
+fn prefer_library_source(root: &Path, segments: &[String], existing: &Path, source: &Path) -> CliResult<bool> {
+    if segments.is_empty() {
+        return Err(duplicate_library_module(existing, source, segments));
+    }
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let module = segments.iter().fold(root, |path, segment| path.join(segment));
+    let candidates = source_module_candidates(&module);
+    let earlier = candidates.iter().position(|candidate| candidate == existing);
+    let later = candidates.iter().position(|candidate| candidate == source);
+    match (earlier, later) {
+        (Some(existing_rank), Some(source_rank)) => Ok(source_rank < existing_rank),
+        _ => Err(duplicate_library_module(existing, source, segments)),
+    }
 }
 
 /// The refusal for two sources that resolve to one library module, naming both sources and the module.
@@ -109,4 +133,25 @@ fn duplicate_library_module(existing: &Path, source: &Path, path_segments: &[Str
         source.display(),
         path_segments.join(".")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefer_library_source;
+
+    /// A library seed is replaced only by the earlier of two ordinary source layouts.
+    #[test]
+    fn published_library_seeds_follow_import_precedence() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().canonicalize()?;
+        let module = ["helper".to_owned()];
+        let direct_short = root.join("helper.incn");
+        let direct_long = root.join("helper.incan");
+        let directory_entry = root.join("helper/mod.incn");
+        assert!(prefer_library_source(&root, &module, &direct_long, &direct_short)?);
+        assert!(prefer_library_source(&root, &module, &directory_entry, &direct_long)?);
+        assert!(!prefer_library_source(&root, &module, &direct_short, &direct_long)?);
+        assert!(prefer_library_source(&root, &module, &direct_short, &root.join("helper/prelude.incn")).is_err());
+        Ok(())
+    }
 }

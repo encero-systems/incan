@@ -38,7 +38,7 @@ The store substrate is the one RFC 165 specifies. `std.db` is its public typed s
 | Process | Owns | Holds while idle | Ends when |
 | --- | --- | --- | --- |
 | `incan` / `oven` CLI | Arguments, terminal streams, request interest, the launched program | Nothing beyond its command | Its command or child finishes |
-| Engine service | Capture, the ranked work graph, scheduling and tokens, claims, publication, leases and pins, interests, traces | A store descriptor, bounded buffers, worker descriptors and observer control state; no decoded program, Loaf or ABI closure | Explicit stop, or 600 s without client, worker, effect or pinned reader |
+| Engine service | Capture, the ranked work graph, scheduling and tokens, claims, publication, leases and pins, interests, traces | A store descriptor, bounded buffers, worker descriptors and observer control state; no decoded program, Loaf or ABI closure | Explicit stop, or 600 s without client, worker, effect or pinned reader; an engine that a test run started ends as soon as it has none |
 | Record worker | One compiler activation at a time | Executable code and small protocol state | Unsafe cleanup, crash, incompatible generation, excess idle footprint, or 10 s idle |
 | rustc native worker | One native unit through a record-backed `PlanReader` | Nothing semantic | The native invocation ends. A contained worker stays for the next compile under the same grant, until another grant, a footprint above 1 GiB or the end of its settlement |
 | Program / test process | Its runtime and effects | Its own state | Exit or explicit cancellation |
@@ -1000,7 +1000,7 @@ This distinction is necessary for inexpensive test forks and LSP snapshots. A lo
 | Process | Owns | May retain while idle | Ends when |
 | --- | --- | --- | --- |
 | `incan` or `oven` CLI | Argument validation, terminal streams, request interest, run child where applicable | Nothing beyond its command | Command or child finishes |
-| Engine service | Scheduling, active interests, resource tokens, publication coordination, snapshot/claim handles | Store descriptor, bounded protocol buffers, worker descriptors, filesystem-observer control state; no decoded program/Loaf/ABI closure | Explicit stop or 600 s with no client, worker, effect, or pinned-reader interest |
+| Engine service | Scheduling, active interests, resource tokens, publication coordination, snapshot/claim handles | Store descriptor, bounded protocol buffers, worker descriptors, filesystem-observer control state; no decoded program/Loaf/ABI closure | Explicit stop, or 600 s with no client, worker, effect or pinned-reader interest; an engine that a test run started ends as soon as it has none |
 | Compiler worker | One serialized compiler activation at a time; per-record compiler calls and one rustc session at a time | Executable/runtime code and small protocol state only | Retired on unsafe cleanup, crash, incompatible generation, excess idle footprint, or 10 s idle |
 | Program/test process | Program runtime and its own effects | Its own application state | Program exits or explicit cancellation |
 | LSP/MCP client | Document versions and small snapshot/cursor descriptors | Its document state and requested snapshot handles | Client/session ends |

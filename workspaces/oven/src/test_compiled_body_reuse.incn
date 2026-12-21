@@ -9,7 +9,7 @@ from checker_record_fixtures import empty_checker_record, executable_owner
 from pub::internal_models.checker_records import CheckedFamily
 from std.environ import get_or
 from std.fs import Path
-from compiler_body_publication import prepare_compiled_bodies
+from compiler_body_publication import BodyPublicationSelection, CompiledBodyInputs, prepare_compiled_bodies
 from compiler_body_values import SelectedBodyRecord
 from engine_capture import CaptureCounters
 from engine_programs import ProgramOutcome
@@ -196,7 +196,8 @@ pub def test_a_selected_body_the_compiler_checked_again_counts_as_checked() -> R
     publish_output_rows(output, CompiledBodyOutputs(namespaces=[], values=values, fallbacks=[]))?
     selected = [SelectedBodyRecord(identity=value.identity, local=value.local, final=value.final, body_ir=value.body_ir) for value in values]
     empty = store_result(store_snapshot(memory_root()))?
-    prepared = prepare_compiled_bodies(begin(empty), unit, output, None, Some(empty), selected)?
+    selection = BodyPublicationSelection(selected=Some(empty), retained=selected)
+    prepared = prepare_compiled_bodies(begin(empty), unit, output, selection=selection)?
     assert prepared.checking_evaluations == 2, f"{prepared.checking_evaluations} checking evaluations, expected 2"
     assert prepared.body_reuses == 0, f"{prepared.body_reuses} reuses, expected none"
     return Ok(None)
@@ -212,12 +213,15 @@ pub def test_a_body_the_compiler_restored_counts_as_reused() -> Result[None, str
     selected = [SelectedBodyRecord(identity=value.identity, local=value.local, final=value.final, body_ir=value.body_ir) for value in values]
     empty = store_result(store_snapshot(memory_root()))?
     restored = [values[1].identity]
-    prepared = prepare_compiled_bodies(begin(empty), unit, output, None, Some(empty), selected, restored)?
+    selection = BodyPublicationSelection(selected=Some(empty), retained=selected)
+    prepared = prepare_compiled_bodies(begin(empty), unit, output, CompiledBodyInputs(restored=restored), selection)?
     assert prepared.body_ir_evaluations == 2
     assert prepared.checking_evaluations == 1, f"{prepared.checking_evaluations} checking evaluations, expected 1"
     assert prepared.body_reuses == 1, f"{prepared.body_reuses} reuses, expected 1"
     publish_output_rows(output, CompiledBodyOutputs(namespaces=[], values=values, fallbacks=[]))?
-    installed = prepare_compiled_bodies(begin(empty), unit, output, None, Some(empty), selected, restored, [], [values[1].identity])?
+    installed = prepare_compiled_bodies(begin(empty), unit, output, CompiledBodyInputs(
+        restored=restored, restored_body_ir=[values[1].identity],
+    ), selection)?
     assert installed.body_ir_evaluations == 1 and installed.checking_evaluations == 1
     return Ok(None)
 

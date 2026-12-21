@@ -1,6 +1,7 @@
 """Publish successful compiler body outputs into the ranked record graph."""
 
 from std.fs import Path
+from rust::std::mem import take
 from pub::incan_mir_plan import INTERFACE_REPORT, LoweringEvent, decode_lowering_event, decode_native_interface
 from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, stage_delete, stage_put
 from pub::internal_models import (
@@ -12,7 +13,6 @@ from pub::internal_models import (
     ProducerStage,
     CompiledBodyOutputs,
     NamespaceOrder,
-    checking_basis_key,
     GraphNamespaceValue,
     encode_graph_namespace_value,
     namespace_admission_records,
@@ -27,7 +27,6 @@ from pub::internal_models.records import (
     encode_record_key,
 )
 from pub::internal_models.source_value_records import source_value
-from pub::internal_models.namespace_order import encode_checking_basis
 from compiler_owner_retirement import retire_missing_functions, retire_missing_methods
 from compiler_owner_records import encode_body_frame, read_body_frame
 from store_selection_records import encode_binding
@@ -80,7 +79,8 @@ from compiler_signature_documentation import SignatureDocSelection, stage_checke
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
 from compiler_selected_body_roots import BodyRootSelection
-from compiler_lowering_settlement import check_reused_output, require_plan_refusal, settle_reported_lowering
+from compiler_lowering_settlement import require_plan_refusal, settle_reported_lowering
+from compiler_plan_entry import stage_entry_plan
 from engine_lowering_evidence import LoweredFunction, PlanRefusalReport, SelectedBodyRoot
 from stale_retention import StaleKind, StaleRetention
 from selected_provider_call_shapes import (
@@ -91,6 +91,7 @@ from compiler_source_projection import (
     SourceProjection,
     compiled_owner_source,
     compiler_generation_record,
+    dependency_interface_record,
     declaration_index_key,
     import_declaration_indexes,
     owner_census_key,
@@ -167,7 +168,7 @@ pub def publish_compiled_bodies(
     compiler: str = "",
 ) -> Result[PublishedCompiledBodies, str]:
     """Publish one successful compiler sidecar in a standalone atomic transaction."""
-    prepared = prepare_compiled_bodies(begin(selected), unit, output, compiler=compiler)?
+    prepared = prepare_compiled_bodies(begin(selected), unit, output, CompiledBodyInputs(compiler=compiler))?
     published = store_result(commit(prepared.transaction))?
     return Ok(
         PublishedCompiledBodies(
@@ -180,31 +181,41 @@ pub def publish_compiled_bodies(
     )
 
 
+pub model BodyPublicationSelection:
+    """Keep the request's selected graph and retained bodies available through checking and publication."""
+
+    pub selected: Option[Snapshot] = None
+    pub retained: list[SelectedBodyRecord] = []
+    pub plan_modules: list[AdmittedPlanModule] = []
+    pub covered: CoveredBodyOwners = CoveredBodyOwners()
+    pub plan_reads: PlanReads = PlanReads()
+
+
+pub model CompiledBodyInputs:
+    """The source observations and completed compiler products of one activation."""
+
+    pub plan_output: Option[Path] = None
+    pub restored: list[str] = []
+    pub restored_body_ir: list[str] = []
+    pub changed_sources: list[RecordKey] = []
+    pub captured_positions: Dict[str, CapturedPosition] = {}
+    pub admission_report: Option[Path] = None
+    pub cutoff: EditCutoff = EditCutoff()
+    pub compiler: str = ""
+    pub captured_sources: Dict[str, SourceProjection] = {}
+    pub plan_admissions: Option[PlanModuleAdmissions] = None
+    pub completed_plan_events: Option[CompletedPlanEvents] = None
+    pub report_roots: bool = false
+    pub provider_shapes: ProviderCallShapeSelection = ProviderCallShapeSelection()
+    pub ranked_methods: Dict[str, list[MethodLookup]] = {}
+    pub ranked_rust_witnesses: str = ""
+    pub documentation: SignatureDocSelection = SignatureDocSelection()
+
+
 pub def prepare_compiled_bodies(
-    transaction: Transaction,
-    unit: UnitDescription,
-    output: Path,
-    plan_output: Option[Path] = None,
-    selected: Option[Snapshot] = None,
-    retained: list[SelectedBodyRecord] = [],
-    restored: list[str] = [],
-    plan_modules: list[AdmittedPlanModule] = [],
-    restored_body_ir: list[str] = [],
-    covered: CoveredBodyOwners = CoveredBodyOwners(),
-    changed_sources: list[RecordKey] = [],
-    captured_positions: Dict[str, CapturedPosition] = {},
-    admission_report: Option[Path] = None,
-    plan_reads: PlanReads = PlanReads(),
-    cutoff: EditCutoff = EditCutoff(),
-    compiler: str = "",
-    mut captured_sources: Dict[str, SourceProjection] = {},
-    plan_admissions: Option[PlanModuleAdmissions] = None,
-    completed_plan_events: Option[CompletedPlanEvents] = None,
-    report_roots: bool = false,
-    provider_shapes: ProviderCallShapeSelection = ProviderCallShapeSelection(),
-    ranked_methods: Dict[str, list[MethodLookup]] = {},
-    ranked_rust_witnesses: str = "",
-    documentation: SignatureDocSelection = SignatureDocSelection(),
+    transaction: Transaction, unit: UnitDescription, output: Path,
+    mut inputs: CompiledBodyInputs = CompiledBodyInputs(),
+    selection: BodyPublicationSelection = BodyPublicationSelection(),
 ) -> Result[PreparedCompiledBodies, str]:
     """
     Stage one successful compiler sidecar through source projections and witnessed checker evaluations.
@@ -215,41 +226,30 @@ pub def prepare_compiled_bodies(
 
     1. Authenticate the bounded sidecar through the shared checker codec.
     2. Stage each source projection and declaration value before any body receipt reads them.
-    3. Stage local, final and Body IR evaluations in the caller's request transaction.
+    3. Stage local, final, Body IR and lowering evaluations in the caller's request transaction.
+    4. Retire removed owners after staging the current evaluations and their module pages.
     """
     # 1. The sidecar is invocation output, not an authority until this graph publication succeeds.
-    authenticated = authenticate_compiled_bodies(unit, output, retained, restored, restored_body_ir, covered, ranked_methods)?
+    authenticated = authenticate_compiled_bodies(
+        unit, output, selection.retained, inputs.restored, inputs.restored_body_ir,
+        selection.covered, inputs.ranked_methods,
+    )?
     origin = authenticated.origin
     owner_evaluations = authenticated.owner_evaluations
     owner_reuses = authenticated.owner_reuses
 
     # 2. The prepared source authenticates pending values and the request's selected Rust evidence.
     staging = begin_work()
-    staging_sources = begin_work()
-    mut staged = stage_compiled_body_sources(
-        transaction, unit, origin, authenticated.outputs, authenticated.methods, authenticated.project_sources,
-        compiler, captured_sources, selected,
-    )?
-    if unit.graph_rust_selection != "":
-        observed = read_rust_witnesses(ranked_rust_witnesses + authenticated.rust_witnesses, origin)?
-        staged.source.bind_rust_witnesses(
-            selected, origin, unit.graph_rust_replay, observed,
-        )
-    for slot in provider_shapes.values.keys():
-        staged.source.add(slot, provider_shapes.values[slot].digest)
-    for positioned in captured_positions.keys():
-        match captured_positions[positioned]:
-            CapturedPosition.Carried(value) => staged.source.add(positioned, value)
-            CapturedPosition.Staged(write) => staged.source.add(positioned, write.as_ref().value)
-
-    record_work(Operation.EngineGraphStaging, "compiled-source-staging", staging_sources)
+    mut staged = prepare_publication_sources(transaction, unit, authenticated, inputs, selection.selected)?
     order = authenticated.order
     executable, local_receipts = stage_compiled_scope_and_namespaces(
-        staged, authenticated, origin, selected, changed_sources, retained, cutoff, plan_output is not None,
-        provider_shapes,
+        staged, unit, authenticated, origin, selection.selected, selection.retained, inputs.cutoff,
+        inputs.plan_output is not None,
+        inputs.provider_shapes, inputs.documentation,
     )?
+    # 3. Stage the current checker and lowering outputs.
     staging_bodies = begin_work()
-    mut body_roots = BodyRootSelection(enabled=report_roots, restored=set(restored_body_ir))
+    mut body_roots = BodyRootSelection(enabled=inputs.report_roots, restored=set(inputs.restored_body_ir))
     published = stage_compiled_body_values(
         staged.transaction,
         staged.source,
@@ -257,43 +257,43 @@ pub def prepare_compiled_bodies(
         staged.projections,
         authenticated.outputs.values,
         authenticated.methods,
-        selected,
+        selection.selected,
         unit,
         origin,
         staged.editable_packages,
         set([namespace.module for namespace in authenticated.outputs.namespaces]),
         order,
         executable,
-        authenticated.scopes, body_roots, provider_shapes, authenticated.project_sources,
+        authenticated.scopes, body_roots, inputs.provider_shapes, authenticated.project_sources,
         staged.declaration_spans.owners,
     )?
     record_work(Operation.EngineGraphStaging, "compiled-body-staging", staging_bodies)
     staging_lowering = begin_work()
+    mut completed_plan_events = take(inputs.completed_plan_events)
     lowering = prepare_optional_lowering_records(
         staged.transaction,
         staged.source,
         staged.projections,
         authenticated.outputs,
         LoweringOrders.new(origin, order),
-        retained,
-        selected,
+        selection.retained,
+        selection.selected,
         unit,
         origin,
         staged.rechecked,
-        plan_output,
+        inputs.plan_output,
         local_receipts,
-        plan_modules,
-        covered,
-        admission_report,
-        plan_reads,
-        cutoff,
+        selection.plan_modules,
+        selection.covered,
+        inputs.admission_report,
+        selection.plan_reads,
+        inputs.cutoff,
         authenticated.scopes,
-        plan_admissions,
+        take(inputs.plan_admissions),
         completed_plan_events, body_roots,
-        provider_shapes, authenticated.project_sources,
+        inputs.provider_shapes, authenticated.project_sources,
     )?
     record_work(Operation.EngineGraphStaging, "compiled-lowering-staging", staging_lowering)
-    record_work(Operation.EngineGraphStaging, output.0, staging)
     lowering_demands, selected_roots, lowered_functions = match lowering:
         Ok(stage) => stage
         Err(stale) =>
@@ -301,6 +301,14 @@ pub def prepare_compiled_bodies(
                 transaction=staged.transaction, bodies=0, fallbacks=0, checking_evaluations=0, body_ir_evaluations=0,
                 stale=Some(stale),
             ))
+    # 4. Retire only slots that still have no successor after folding the current Plan modules.
+    if let Some(prior) = selection.selected:
+        retire_missing_functions(
+            prior, staged.transaction, origin, inputs.changed_sources, staged.projections, staged.rechecked,
+            authenticated.outputs,
+        )?
+        retire_missing_methods(prior, staged.transaction, origin, inputs.changed_sources, authenticated.outputs)?
+    record_work(Operation.EngineGraphStaging, output.0, staging)
     return Ok(
         PreparedCompiledBodies(
             transaction=staged.transaction,
@@ -315,10 +323,37 @@ pub def prepare_compiled_bodies(
     )
 
 
+
+def prepare_publication_sources(
+    transaction: Transaction, unit: UnitDescription, authenticated: Borrowed[AuthenticatedCompiledBodies],
+    mut inputs: BorrowedMut[CompiledBodyInputs], selected: Option[Snapshot],
+) -> Result[StagedCompiledBodySources, str]:
+    """Stage selected source projections and bind the request's Rust, provider and position evidence."""
+    origin = authenticated.origin
+    staging_sources = begin_work()
+    mut staged = stage_compiled_body_sources(
+        transaction, unit, origin, authenticated.outputs, authenticated.methods, authenticated.project_sources,
+        inputs.compiler, take(inputs.captured_sources), selected,
+    )?
+    if unit.graph_rust_selection != "":
+        observed = read_rust_witnesses(inputs.ranked_rust_witnesses + authenticated.rust_witnesses, origin)?
+        staged.source.bind_rust_witnesses(
+            selected, origin, unit.graph_rust_replay, observed,
+        )
+    for slot in inputs.provider_shapes.values.keys():
+        staged.source.add(slot, inputs.provider_shapes.values[slot].digest)
+    for positioned in inputs.captured_positions.keys():
+        match inputs.captured_positions[positioned]:
+            CapturedPosition.Carried(value) => staged.source.add(positioned, value)
+            CapturedPosition.Staged(write) => staged.source.add(positioned, write.as_ref().copy_payload())
+    record_work(Operation.EngineGraphStaging, "compiled-source-staging", staging_sources)
+    return Ok(staged)
+
+
 def stage_compiled_scope_and_namespaces(
     mut staged: BorrowedMut[StagedCompiledBodySources], unit: Borrowed[UnitDescription],
     authenticated: Borrowed[AuthenticatedCompiledBodies],
-    origin: str, selected: Option[Snapshot], changed_sources: list[RecordKey], retained: list[SelectedBodyRecord],
+    origin: str, selected: Option[Snapshot], retained: list[SelectedBodyRecord],
     cutoff: EditCutoff, has_plan: bool, provider_shapes: Borrowed[ProviderCallShapeSelection],
     documentation: SignatureDocSelection,
 ) -> Result[tuple[ExecutableCallInputs, PublicationLocalReceipts], str]:
@@ -334,9 +369,6 @@ def stage_compiled_scope_and_namespaces(
         if position.evidence not in staged_certificates:
             stage_put(staged.transaction, "incan.compiler.namespace-order\t" + position.evidence, position.certificate)
             staged_certificates.add(position.evidence)
-    if let Some(prior) = selected:
-        retire_missing_functions(prior, staged.transaction, origin, changed_sources, staged.projections, staged.rechecked, authenticated.outputs)?
-        retire_missing_methods(prior, staged.transaction, origin, changed_sources, authenticated.outputs)?
     executable = staged.source.stage_call_contracts(staged.transaction, origin, authenticated.outputs.namespaces)?
     mut local_receipts = PublicationLocalReceipts.open(selected, has_plan)
     mut dependencies = namespace_dependency_reads(
@@ -390,8 +422,9 @@ def stage_compiled_body_values(
         mut position = NamespaceOrder()
         if order.contains_key(value.module):
             position = order[value.module]
-        projection = projections[value.module].clone()
+        let projection: Borrowed[SourceProjection] = projections[value.module]
         owner = compiled_owner_source(projection, value.module, value.name, value.identity)?
+        placement_read = prepared_product_request(projection.placements[owner.key.facet].key)
         declaration_key = declarations[value.identity]
         local_key = body_key("local", origin, value.identity, "checked", root(value.local)?)
         mut local_reads = [prepared_product_request(owner.key), prepared_product_request(projection.header.key)]
@@ -435,37 +468,19 @@ def stage_compiled_body_values(
         local_reads.extend([prepared_product_request(key) for key in signature_reads])
         if source.rust_records:
             local_reads.extend([prepared_product_request(key) for key in source.rust_reads_by_owner(value.identity)])
-        local_receipt = source.receipt(scope, local_key, local_reads, position.evidence)?
-        local = prepare_evaluation(
-            prepared,
-            "compiled-local-" + value.identity,
-            ProducerRank(namespace=position.rank, stage=ProducerStage.CheckBody, dependency=0),
-            value.local,
-            local_receipt,
+        source.stage_checker_value(
+            prepared, scope, local_key, "compiled-local-" + value.identity, value.local,
+            local_reads, position, 0, independent,
         )?
-        if independent:
-            stage_put(prepared, checking_basis_key(local_key)?, encode_checking_basis(local_key, local.receipt_root)?)
-        else:
-            stage_delete(prepared, checking_basis_key(local_key)?)
-        source.add(encode_record_key(local_key)?, value.local)
         final_key = body_key("final", origin, value.identity, "checked", root(value.final)?)
         final_reads = local_reads + [prepared_product_request(local_key)]
-        final_receipt = source.receipt(scope, final_key, final_reads, position.evidence)?
-        settled = prepare_evaluation(
-            prepared,
-            "compiled-final-" + value.identity,
-            ProducerRank(namespace=position.rank, stage=ProducerStage.CheckBody, dependency=1),
-            value.final,
-            final_receipt,
+        source.stage_checker_value(
+            prepared, scope, final_key, "compiled-final-" + value.identity, value.final,
+            final_reads, position, 1, independent,
         )?
-        if independent:
-            stage_put(prepared, checking_basis_key(final_key)?, encode_checking_basis(final_key, settled.receipt_root)?)
-        else:
-            stage_delete(prepared, checking_basis_key(final_key)?)
-        source.add(encode_record_key(final_key)?, value.final)
         body_ir_key = body_key("body-ir", origin, value.identity, "checked", final_key.context)
         body_frame = encode_body_frame(body_ir_key, scope.profile, value.body_ir)?
-        mut frame_reads = [prepared_product_request(final_key), prepared_product_request(projection.placements[owner.key.facet].key)]
+        mut frame_reads = [prepared_product_request(final_key), placement_read]
         frame_reads.extend([prepared_product_request(key) for key in offered])
         if value.identity in declaration_spans:
             frame_reads.extend([prepared_product_request(key) for key in declaration_spans[value.identity]])
@@ -474,18 +489,10 @@ def stage_compiled_body_values(
         if value.identity in scopes.owners:
             if let Some(digest) = scopes.owners[value.identity].scope:
                 frame_reads.append(prepared_product_request(executable_scope_key(origin, value.module, digest)?))
-        body_ir_receipt = source.receipt(scope, body_ir_key, frame_reads, position.evidence)?
-        _ = prepare_evaluation(
-            prepared,
-            "compiled-body-ir-" + value.identity,
-            ProducerRank(namespace=position.rank, stage=ProducerStage.BodyIr, dependency=0),
-            body_frame,
-            body_ir_receipt,
+        source.stage_body_ir_value(
+            prepared, scope, body_ir_key, "compiled-body-ir-" + value.identity, body_frame,
+            frame_reads, position, value.identity in body_roots.restored,
         )?
-        if value.identity in body_roots.restored:
-            source.add_positioned_body(body_ir_key, body_frame)?
-        else:
-            source.add(encode_record_key(body_ir_key)?, body_frame)
         body_roots.published(body_ir_key, value.name)
         published += 1
     return Ok(published)
@@ -640,7 +647,7 @@ def prepare_optional_lowering_records(
     cutoff: EditCutoff = EditCutoff(),
     scopes: Borrowed[ExecutableScopeInputs],
     plan_admissions: Option[PlanModuleAdmissions],
-    completed_plan_events: Option[CompletedPlanEvents], mut body_roots: BorrowedMut[BodyRootSelection],
+    mut completed_plan_events: Option[CompletedPlanEvents], mut body_roots: BorrowedMut[BodyRootSelection],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
     project_sources: Borrowed[Dict[str, str]],
 ) -> Result[Result[LoweringStage, StaleRetention], str]:
@@ -651,7 +658,7 @@ def prepare_optional_lowering_records(
     if let Some(report) = plan_output:
         no_refusals: Option[PlanRefusalReport] = None
         events, refusals = match completed_plan_events:
-            Some(current) => take_completed_plan_events(current, report)?
+            Some(mut current) => take_completed_plan_events(current, report)?
             None => (lowering_events(report)?, no_refusals)
         mut fresh = set([value.identity for value in outputs.values])
         notes = admission_report.unwrap_or(report)
@@ -688,17 +695,16 @@ def prepare_optional_lowering_records(
                 roots, witnesses, events, observed, body_roots.admissions,
             )
             _ => []
+        mut lowering_report = LoweringReport(path=report, bodies=witnesses, events=events, refusals=refusals)
         work = prepare_lowering_records(
             projections,
             prepared,
             source,
             orders,
-            witnesses,
-            events,
+            lowering_report,
             outputs.fallbacks,
             rechecked,
             origin,
-            report,
             unit,
             selected,
             outputs.namespaces,
@@ -706,7 +712,7 @@ def prepare_optional_lowering_records(
             covered,
             plan_reads,
             cutoff,
-            admissions, refusals,
+            admissions,
         )?
         return Ok(Ok((work, selected_roots, functions)))
     return Ok(Ok((LoweringDemandWork(), body_roots.selected(), [])))
@@ -730,9 +736,18 @@ def stage_compiled_body_sources(
     scope = ReadScope(snapshot=transaction.id, profile=CHECKER_PROFILE)
     mut source = PreparedBodyRecordSource.open(scope)
     mut prepared, _ = transaction, 0
-    generation = compiler_generation_record(origin, compiler)
+    mut bindings: list[str] = []
+    mut interfaces: list[RecordKey] = []
+    if let Some(selected_interfaces) = unit.checked_interfaces:
+        provider_inputs = selected_interfaces.as_ref()
+        bindings = provider_inputs.bindings
+        for package in sorted([name for name in provider_inputs.packages.keys()]):
+            record = dependency_interface_record(package, provider_inputs.packages[package])
+            stage_source_record(prepared, source, record)?
+            interfaces.append(record.key)
+    generation = compiler_generation_record(origin, compiler, unit.declared_registries(), bindings)
     stage_source_record(prepared, source, generation)?
-    source.bind_compiler(generation.key)
+    source.bind_compiler(generation.key, interfaces)
     projecting = begin_work()
     mut lookup_modules: set[str] = set()
     for groups in methods.groups.values():
@@ -1098,17 +1113,24 @@ def lowering_events(report: Path) -> Result[list[LoweringEvent], str]:
     return Ok(events)
 
 
+model LoweringReport:
+    """One completed report and the exact Body IR witnesses its evaluation requires."""
+
+    path: Path
+    bodies: list[LoweringBody]
+    events: list[LoweringEvent]
+    refusals: Option[PlanRefusalReport]
+
+
 def prepare_lowering_records(
     mut projections: Dict[str, SourceProjection],
     mut prepared: Transaction,
     mut source: PreparedBodyRecordSource,
     mut orders: LoweringOrders,
-    values: list[LoweringBody],
-    events: list[LoweringEvent],
+    mut report: LoweringReport,
     fallbacks: list[CompiledBodyFallback],
     rechecked: list[str],
     origin: str,
-    report: Path,
     unit: UnitDescription,
     selected: Option[Snapshot],
     namespaces: list[CompiledNamespaceValue] = [],
@@ -1116,7 +1138,7 @@ def prepare_lowering_records(
     covered: CoveredBodyOwners = CoveredBodyOwners(),
     plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
-    admissions: Borrowed[PlanModuleAdmissions], refusals: Option[PlanRefusalReport] = None,
+    admissions: Borrowed[PlanModuleAdmissions],
 ) -> Result[LoweringDemandWork, str]:
     """
     Stage evaluated lowering-demand and plan-function values through their exact Body IR witnesses.
@@ -1124,25 +1146,31 @@ def prepare_lowering_records(
     A module-level body reads its own Body IR. A member reads its compiler-proven body meaning and checked interface.
     Earlier compilers, members without a stable identity and full-source fallback owners retain the full namespace
     witness. A member or fallback owner whose module staged no namespace record has no authoritative plan input.
+
+    1. Stage scalar lowering suppliers from the admitted Body IR witnesses.
+    2. Stage entry Plans and module Plans in producer rank order.
+    3. Publish the native interface only for the report that covers its exact Plan products.
     """
+    # 1. One report and one pinned selection supply every staged producer.
     scope = ReadScope(snapshot=prepared.id, profile=LOWERING_PROFILE)
     source.bind_profile(LOWERING_PROFILE)
     mut bodies: Dict[str, LoweringBody] = {}
-    for value in values:
+    for value in report.bodies:
         if value.symbol == "":
             continue
         if value.symbol in bodies:
             return Err("multiple graph-eligible Body IR owners have the same canonical identity")
         bodies[value.symbol] = value
     scalar = stage_scalar_lowering(
-        prepared, source, orders, scope, selected, cutoff, unit, origin, events, bodies, rechecked, fallbacks,
+        prepared, source, orders, scope, selected, cutoff, unit, origin, report.events, bodies, rechecked, fallbacks,
         namespaces, covered, plan_reads,
     )?
+    # 2. Entry Plans borrow their scalar suppliers. Module Plans join restored and new functions.
     mut plan_keys = scalar.keys.clone()
     mut interface_namespace = scalar.namespace.clone()
     mut entry_reported = false
     work = LoweringDemandWork(evaluations=scalar.evaluations, reuses=scalar.reuses)
-    for event in events:
+    for event in report.events:
         if event.role != "entry":
             continue
         entry_reported = true
@@ -1152,51 +1180,11 @@ def prepare_lowering_records(
         if event_identity not in bodies and retained_namespace_event(unit, rechecked, event_identity)?:
             continue
         body = body_value(bodies, fallbacks, event_identity)?
-        key = body_key("plan-function", origin, body.identity, "entry", event.key)
-        product = event.product
-        check_reused_output(selected, event, key, product, plan_reads)?
-        # The current entry producer admits one synchronous unit function named `main`.
-        supplier = body_key("plan-function", origin, body.identity, "body:main", event.demand)
-        request = prepared_product_request(supplier)
-        # The entry consumes the selected scalar plan's key. A placement-only change can move Body IR while this exact
-        # normalized product and the entry binding remain valid.
-        mut position = body.order.clone()
-        mut witnessed: Dict[str, str] = {}
-        written = encode_record_key(supplier)?
-        if not source.holds(written):
-            graph = match selected:
-                Some(value) => value
-                None => return Err("a carried entry function has no selected graph")
-            for module in admitted:
-                if module.key.identity != body.module or module.plan.module != event.module:
-                    continue
-                if module.admitted_snapshot != graph.digest or prepared.root.value != graph.root.value or prepared.root.placement != graph.root.placement or prepared.base != graph.generation or prepared.view != graph.view:
-                    return Err("the carried entry function belongs to a different snapshot")
-                # The module's receipt proves this exact supplier when its selection derived a proof for it.
-                if written in module.proofs:
-                    witnessed[written] = module.proofs[written]
-                if written in witnessed:
-                    position = orders.selected_order(graph, body.module, origin, module.namespace, module.certificate)?
-                break
-            if written not in witnessed:
-                prior = match reusable_evaluation(graph, supplier, LOWERING_PROFILE, plan_reads=plan_reads)?:
-                    Some(value) => value
-                    None => return Err("a carried entry function has no selected evaluation")
-                witnessed[written] = prior.value_digest
-                position = orders.retained(graph, body.module, prior)?
-        if position.rank > interface_namespace:
-            interface_namespace = position.rank
-        receipt = source.receipt(scope, key, [request], position.evidence, witnessed)?
-        _ = prepare_evaluation(
-            prepared,
-            "plan-entry-" + body.identity,
-            ProducerRank(namespace=position.rank, stage=ProducerStage.PlanFunction, dependency=1),
-            product,
-            receipt,
+        key, namespace = stage_entry_plan(
+            prepared, source, orders, scope, selected, origin, event, body, admitted, plan_reads,
         )?
-        source.add(encode_record_key(key)?, product)
+        interface_namespace = max([interface_namespace, namespace])
         plan_keys.append(key)
-    # Each module's plan functions fold into its module record; a restored module's record joins the interface's reads.
     carried, carried_namespace, carried_digests = stage_plan_modules(
         prepared,
         source,
@@ -1210,15 +1198,14 @@ def prepare_lowering_records(
         admitted,
         cutoff,
         plan_reads,
-        Some(report),
+        Some(report.path),
     )?
-    # A complete request report can describe generated functions without giving them graph body witnesses.
-    # The separate entry event proves the compiler covered the plan with graph products.
-    if not entry_reported or not report.joinpath(INTERFACE_REPORT).is_file():
-        require_plan_refusal(report, refusals)?
+    # 3. The separate entry event proves the compiler covered the plan with graph products.
+    if not entry_reported or not report.path.joinpath(INTERFACE_REPORT).is_file():
+        require_plan_refusal(report.path, report.refusals)?
         return Ok(work)
     prepare_native_interface(
-        projections, prepared, source, scope, unit, origin, values, report, plan_keys + carried,
+        projections, prepared, source, scope, unit, origin, report.bodies, report.path, plan_keys + carried,
         [module for module in covered.module_owners.keys()],
         max([interface_namespace, carried_namespace]), orders, carried_digests,
     )?

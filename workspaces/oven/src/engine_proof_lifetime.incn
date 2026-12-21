@@ -1,0 +1,60 @@
+"""Withdraw proof record groups at their publication and legacy collection boundaries."""
+
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_put
+from pub::incan_platform.store.history_index import history_int, history_integer
+from pub::incan_platform.store.history_state import default_policy, history_clock
+from pub::incan_platform.store.pending import stage_remove_binding
+from pub::incan_platform.store.record_rows import StoreRow
+from pub::incan_platform.store.view_layers import first_visible_key
+
+
+const PROOF_PAGE_PREFIX: str = "incan.engine.proof-page/1\t"
+const LEGACY_RETENTION: str = "incan.engine.legacy-proof-retention/1"
+
+
+pub def settle_legacy_proofs(selected: Snapshot, mut transaction: Transaction) -> Result[None, str]:
+    """Give the inherited home proof group the store's default history allowance at first collection."""
+    shape = legacy_retention_shape()
+    if let Some(data) = store_result(get(selected, LEGACY_RETENTION))?:
+        fields = store_result(shape.decode(LEGACY_RETENTION, data))?
+        until = store_result(history_int(LEGACY_RETENTION, fields[0]))?
+        if store_result(history_clock(selected.root))? >= until:
+            retire_legacy_group(selected, transaction)?
+        return Ok(None)
+    prefix = report_key("")
+    if let Some(key) = store_result(first_visible_key(selected, prefix))?:
+        if key.startswith(prefix):
+            policy = default_policy(selected.root.placement != "disk")
+            if let Some(age) = policy.expire_after:
+                now = store_result(history_clock(selected.root, checkpoint=true))?
+                until = now + age.total_nanoseconds()
+                if until <= now:
+                    return retire_legacy_group(selected, transaction)
+                marker = store_result(shape.encode(LEGACY_RETENTION, [history_integer(until)]))?
+                stage_put(transaction, LEGACY_RETENTION, marker)
+    return Ok(None)
+
+
+def retire_legacy_group(selected: Snapshot, mut transaction: Transaction) -> Result[None, str]:
+    """Withdraw inherited home reports and all their shared pages in the same selection switch."""
+    withdraw_proof_contents(selected, transaction)?
+    return store_result(stage_remove_binding(transaction, LEGACY_RETENTION))
+
+
+pub def withdraw_proof_contents(selected: Snapshot, mut transaction: Transaction) -> Result[None, str]:
+    """Release every report, evidence sidecar and content page in the selected proof group."""
+    for prefix in [report_key(""), str(PROOF_PAGE_PREFIX)]:
+        for key in store_result(keys_with_prefix(selected, prefix))?:
+            store_result(stage_remove_binding(transaction, key))?
+    return Ok(None)
+
+
+def legacy_retention_shape() -> StoreRow:
+    """Record the durable elapsed deadline for the inherited home proof group."""
+    return StoreRow.define(b"prfage\x00", LEGACY_RETENTION, [("deadline", "i64")])
+
+
+pub def report_key(run: str) -> str:
+    """The record family of proof reports explicitly retained by their caller."""
+    return f"incan.engine.proofs\t{run}"

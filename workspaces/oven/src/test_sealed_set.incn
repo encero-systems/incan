@@ -413,7 +413,11 @@ def write_value(root: Path, key: str, value: bytes) -> Result[Snapshot, str]:
 
 
 def inventory(directory: Path, prefix: str = "") -> Result[list[str], str]:
-    """Sorted relative filenames and full digests, so a no-op cannot hide any new or changed file."""
+    """
+    Sorted relative filenames and full digests of durable entries, so a no-op cannot hide any new or changed file.
+
+    A `.<name>.incan.lock` file registers a live reader or writer and ends with it. It is not stored state.
+    """
     if not directory.is_dir():
         return Ok([])
     mut entries: list[str] = []
@@ -421,6 +425,8 @@ def inventory(directory: Path, prefix: str = "") -> Result[list[str], str]:
         name = prefix + entry.name()
         if entry.is_dir():
             entries.extend(inventory(entry, name + "/")?)
+        elif entry.name().startswith(".") and entry.name().endswith(".incan.lock"):
+            continue
         else:
             digest = hexlify(hash_result(file_digest(entry, "sha256"))?)
             entries.append(f"{name} {digest}")

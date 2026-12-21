@@ -1,6 +1,8 @@
 """Compiler output publication: successful compiles publish reusable body pairs, executable reads require the current
 callee contract, and a rechecked namespace reads the imports whose bodies were retained."""
 
+from compiler_projection_cache import editable_dependency_projection_key, projection_cache
+from compiler_source_projection import compiled_owner_source
 from checker_record_fixtures import empty_checker_record, executable_namespace, executable_owner
 from compiler_body_rows import PROJECT_SOURCE_MODULES_FILE, PROJECT_SOURCE_MODULES_MARKER
 from compiler_graph_record_fixtures import required
@@ -22,7 +24,7 @@ from pub::incan_platform.store import (
 from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store import snapshot as store_snapshot
 from pub::incan_platform.store.memory import root as memory_root
-from pub::incan_platform.trace import Operation
+from pub::incan_platform.trace import MAX_TEXT, Operation
 from pub::internal_models.records import ReadScope, ReadWitness, RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, read_documentation, source_value
 from pub::internal_models import (
@@ -56,9 +58,13 @@ from compiler_body_values import (
     select_body_inventory,
 )
 from compiler_captured_sources import publish_captured_source_inputs
+from compiler_lowering_sources import LoweringBody, body_value
+from compiler_lowering_order import LoweringOrder
+from rust::std::string import String as RustString
 from compiler_body_projection import projection_refusals
 from compiler_body_publication import (
-    CapturedPosition, prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies,
+    CapturedPosition, CompiledBodyInputs, prepare_captured_source_inputs, prepare_compiled_bodies,
+    publish_compiled_bodies,
 )
 from engine_capture import (
     CaptureOutcome, CaptureRequest, CapturedInput, InputRole, InputSelection, admitted_home, capture,
@@ -69,7 +75,7 @@ from project_library import library_key
 from trace_adapter import flush as flush_trace
 from pub::incan_mir_plan import LoweringEvent, LoweringRefusal, encode_lowering_event, encode_lowering_refusal
 from std.fs import Path
-from compiler_body_fallbacks import fallback_reasons, namespace_witnessed_event
+from compiler_body_fallbacks import fallback_reasons, namespace_witnessed_event, retained_namespace_event
 from compiler_source_projection import (
     captured_source_key,
     compiler_generation_record,
@@ -84,6 +90,7 @@ from rust::incan_authority import (
     CanonicalSymbolId as RustCanonicalSymbolId,
     HirSourceSpan as RustHirSourceSpan,
     SemanticSourceTargetKind as RustDeclarationKind,
+    SymbolOrigin,
 )
 from rust::incan_semantics_core import encode_checked_declaration_identity
 from pub::incan_platform.error_text import io_result, store_result
@@ -209,7 +216,40 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
     check_fallback_lowering(scratch.path(), unit, published.snapshot, fallback_identity)?
     check_retained_body_pair(published.snapshot, identity, source_text, provider_source, helper_symbol, helper_signature)?
     verify_linked_capture(unit, scratch.path())?
+    verify_editable_dependency_layouts(unit, provider_root)?
     return verify_durable_source_values(scratch.path().joinpath("durable-source"))
+
+
+def verify_editable_dependency_layouts(unit: UnitDescription, provider: Path) -> Result[None, str]:
+    """The owner preflight and cached publication resolve the same source under all six module layouts."""
+    layouts = [
+        "flat_short.incn", "flat_long.incan", "mod_short/mod.incn", "mod_long/mod.incan",
+        "init_short/__init__.incn", "init_long/__init__.incan",
+    ]
+    modules = ["flat_short", "flat_long", "mod_short", "mod_long", "init_short", "init_long"]
+    for index in range(len(layouts)):
+        module = modules[index]
+        source = provider.joinpath(layouts[index])
+        io_result(source.parent().mkdir(true, true))?
+        text = f"pub def value() -> int:\n    return {index}\n"
+        io_result(source.write_text(text, "utf-8", "strict", None))?
+        identity = f"provider|module:{module}|value|function|module|0|() -> int"
+        read = CompiledBodyDependencyRead(
+            package=Some("provider"), module=module, name="value", identity=identity, reference_subject="",
+        )
+        consumer = CompiledBodyValue(
+            module="src/main.incn", name="main", identity="app|module:main|main|function|module|0|() -> int",
+            declaration=b"", local=b"", final=b"", body_ir=b"", dependency_reads=[read], scope_names=[],
+        )
+        assert projection_refusals(unit, "app", [consumer], {}) == []
+        outputs = CompiledBodyOutputs(namespaces=[], values=[consumer], fallbacks=[])
+        projections = projection_cache(unit, "app", outputs, set(), {}, {})?
+        key = editable_dependency_projection_key("provider", module)
+        projected = compiled_owner_source(projections[key], module, "value", identity)?
+        expected = compiled_owner_source(project_source("provider", module, text)?, module, "value", identity)?
+        assert projected.key == expected.key
+        assert projected.digest() == expected.digest()
+    return Ok(None)
 
 
 def publish_test_body_pair(
@@ -397,7 +437,9 @@ def check_fallback_lowering(
             .joinpath("other.event")
             .write_bytes(encode_lowering_event(LoweringEvent(identity=fallback_identity, key="plan", function="other", product=b"native", reused=false))?),
     )?
-    match prepare_compiled_bodies(begin(graph), unit, fallback_output, Some(report)):
+    match prepare_compiled_bodies(
+        begin(graph), unit, fallback_output, CompiledBodyInputs(plan_output=Some(report)),
+    ):
         Ok(_) =>
             assert false, "a checker-record fallback authenticated a lowering record"
         Err(message) =>
@@ -437,7 +479,9 @@ def check_fallback_lowering(
             .joinpath("other.refusal")
             .write_bytes(encode_lowering_refusal(LoweringRefusal(identity=fallback_symbol, function="other", refusal="full-source fallback"))?),
     )?
-    skipped = prepare_compiled_bodies(begin(graph), unit, canonical_fallback_output, Some(canonical_report))?
+    skipped = prepare_compiled_bodies(
+        begin(graph), unit, canonical_fallback_output, CompiledBodyInputs(plan_output=Some(canonical_report)),
+    )?
     assert skipped.bodies == 0 and skipped.fallbacks == 1
     # A fallback owner's plan is witnessed by its module's namespace record, as a member's is: the record carries the
     # owner's Body IR. This request staged no namespace record, so the event above published no plan.
@@ -449,7 +493,51 @@ def check_fallback_lowering(
         RustCanonicalSymbolId.module_declaration(["main"], "main", RustDeclarationKind.Function, RustHirSourceSpan.new(0, 10)),
     )
     assert not namespace_witnessed_event(unit, fallbacks, checked_symbol)?, "a checked owner's plan read its namespace"
+    # A library names its functions under its own package, so its fallback owners have the same witness.
+    mut packaged = RustCanonicalSymbolId.module_declaration(
+        ["main"], "other", RustDeclarationKind.Function, RustHirSourceSpan.new(0, 10),
+    )
+    packaged.origin = SymbolOrigin.Package(library=unit.package, module_path=["main"])
+    own = encode_checked_declaration_identity(packaged)
+    assert namespace_witnessed_event(unit, fallbacks, own)?, "a library's fallback owner has no namespace witness"
+    assert not retained_namespace_event(unit, ["src/main.incn"], own)?, "a checked module's owner counted as restored"
+    assert retained_namespace_event(unit, [], own)?, "a restored module's owner didn't count as restored"
+    packaged.origin = SymbolOrigin.Package(library="elsewhere", module_path=["main"])
+    foreign = encode_checked_declaration_identity(packaged)
+    assert not namespace_witnessed_event(unit, fallbacks, foreign)?, "another library's function took this unit's witness"
+    assert not retained_namespace_event(unit, [], foreign)?, "another library's function counted as this unit's own"
+    check_absent_owner_refusal(fallback_symbol)
     return Ok(None)
+
+
+def check_absent_owner_refusal(owner: str) -> None:
+    """
+    A lowering event whose owner has no Body IR is refused in a message that fits a trace field, as many as a library
+    has: it counts the eligible owners and names the owner's own fallback before the others.
+    """
+    mut eligible: Dict[str, LoweringBody] = {}
+    for index in range(6000):
+        name = f"pub::app::helper{index}"
+        eligible[name] = LoweringBody(
+            identity=name,
+            symbol=name,
+            module="src/main.incn",
+            final=b"",
+            order=LoweringOrder(),
+        )
+    mut fallbacks: list[CompiledBodyFallback] = []
+    for index in range(103):
+        fallbacks.append(
+            CompiledBodyFallback(module="src/main.incn", name=f"helper{index}", identity=None, reason="another refusal"),
+        )
+    fallbacks.append(CompiledBodyFallback(module="src/main.incn", name="other", identity=None, reason="its own refusal"))
+    match body_value(eligible, fallbacks, owner):
+        Ok(_) => assert false, "an owner without Body IR was authenticated"
+        Err(message) =>
+            assert int(RustString.len(message)) <= MAX_TEXT, message[:300]
+            assert message.contains("absent from the 6000 owners with graph-eligible Body IR"), message
+            assert message.contains("104 checker-record fallbacks: src/main.incn::other: its own refusal; "), message
+            assert message.endswith("; and 99 more"), message
 
 
 def check_retained_body_pair(
@@ -687,7 +775,9 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     unit.loaves.append(
         UnitLoaf(key="shadow", name="shadow", dir=unit.loaves[0].dir, standard=false, source_root=Some(shadow.0)),
     )
-    paths = [project.joinpath("src/main.incn"), provider.joinpath("lib.incn")]
+    shadowed = provider.joinpath("lib.incan")
+    io_result(shadowed.write_text("pub def shadowed() -> int:\n    return 99\n", "utf-8", "strict", None))?
+    paths = [project.joinpath("src/main.incn"), shadowed, provider.joinpath("lib.incn")]
     inputs = captured(paths)?
     empty = store_result(store_snapshot(memory_root()))?
     clock = begin_work()
@@ -701,6 +791,7 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     assert declarations[0].origin == "app" and declarations[0].identity == "src/main.incn"
     assert declarations[1].origin == "provider" and declarations[1].identity == "lib"
     assert len(prepared.positioned) == 2, "a fresh capture dropped a positioned write"
+    assert [key for key in prepared.keys if key.facet == "shadowed"] == []
     for slot in prepared.positioned.keys():
         match prepared.positioned[slot]:
             CapturedPosition.Staged(write) => assert write.as_ref().key == slot

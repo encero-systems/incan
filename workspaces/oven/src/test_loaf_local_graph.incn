@@ -4,6 +4,7 @@ from std.fs import Path
 from std.json import JsonValue
 from std.testing import fail
 from files import json_text, make_directory, write
+from home import standard_library_dir
 from home_paths import qualify_generation
 from intake import ManifestReader, read_project
 from loaf_local_graph import LocalDemand, LocalFacet, catalog, local_facets, local_facet_session
@@ -12,7 +13,7 @@ from observation import file_digest
 from rust_activation import ActivationPurpose, CfgSnapshot, DependencyDomain, TargetConfiguration
 from rust_build import ordered
 from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, RegistryUnits
-from rust_registry import bind_standard_registry_facets
+from rust_registry import bind_installed_standard_registry, bind_standard_registry_facets
 from scratch import scratch_directory
 from toolchain_native import retain_support_facet
 from error_text import intake_result, json_result
@@ -233,7 +234,7 @@ pub def test_installed_registry_binding_follows_the_entry_and_payload() -> Resul
 
 
 def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str]:
-    """Bind the same installed standard receipt against three different selected catalogs."""
+    """A nonstandard consumer keeps its standard dependency's installed entry across catalog relocation."""
     entry = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     other = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     original = registry_product(home.joinpath("registry"), entry, "original payload")?
@@ -243,7 +244,8 @@ def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str
     make_directory(receipt.parent())?
     pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + original.artifact)])
     write(receipt, json_text(JsonValue.object({"externs": JsonValue.array([pair])}))?)?
-    stdlib = root.joinpath("stdlib")
+    make_directory(root.joinpath("stdlib"))?
+    stdlib = standard_library_dir()?
     declaration = JsonValue.object(
         {"loaf": JsonValue.string("crates-io/serde"), "req": JsonValue.string("1"), "features": JsonValue.array([])},
     )
@@ -253,13 +255,15 @@ def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str
     )
     readings = NativeClosureInput()
     mut relocated = RegistryUnits(units=[carried], search=[])
-    relocation = bind_standard_registry_facets(relocated, stdlib, [facet], readings)
+    relocation = bind_installed_standard_registry(relocated, [facet], readings)
     mut replacement = original.clone()
     replacement.entry = other
     mut substituted = RegistryUnits(units=[replacement], search=[])
     substitution = bind_standard_registry_facets(substituted, stdlib, [facet], readings)
     assert relocation.is_ok() and substitution.is_err(), "relocation must bind and a same-path substitute must refuse"
     selection = RegistrySelection(loaf="crates-io/serde", requirement="1", features=[])
+    demand = RegistryDemand(selection=selection, domain="target")
+    assert demand.key() in relocated.bindings, "the consumer dropped its standard dependency's installed binding"
     assert relocated.artifact_for(selection, "target")? == carried.artifact
     mut different = RegistryUnits(units=[changed], search=[])
     match bind_standard_registry_facets(different, stdlib, [facet], readings):

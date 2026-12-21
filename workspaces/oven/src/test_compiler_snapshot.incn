@@ -85,7 +85,7 @@ pub def test_two_homes_over_one_bakery_keep_their_own_views() -> Result[None, st
     """
     Two homes over one physical bakery bind the same store under their own home views (BE-01): each resolves only the
     descriptors it staged, advancing one home's project never changes what the other home's descriptor reads, and a
-    copied `bakery.view` keeps naming the view it names rather than forking one.
+    copied `bakery.view` keeps naming the view it names rather than forking one, including after the store moves.
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
@@ -124,6 +124,16 @@ pub def test_two_homes_over_one_bakery_keep_their_own_views() -> Result[None, st
     io_result(copy.joinpath("bakery.view").write_text(descriptor, "utf-8", "strict", None))?
     _ = stage_snapshot(copy, store, project, ["compiler.input"], SNAPSHOT_FORMAT_PROFILE)?
     assert field(binding(copy)?, "home_view")? == field(first_binding, "home_view")?
+    # A moved store leaves the copied locator unusable until staging binds it to the current location.
+    relocated = scratch.path().joinpath("relocated-bakery")
+    _ = io_result(store.rename(relocated))?
+    assert resolve_snapshot(copy.0, first_staged.digest).is_err(), "a copied binding followed a missing store"
+    current = store_result(snapshot(relocated, "project"))?
+    rebound = stage_snapshot(copy, relocated, current, ["compiler.input"], SNAPSHOT_FORMAT_PROFILE)?
+    assert field(binding(copy)?, "locator")? == relocated.0, "staging left the copied locator unchanged"
+    assert field(binding(copy)?, "home_view")? == field(first_binding, "home_view")?
+    moved = snapshot_result(resolve_snapshot(copy.0, rebound.digest))?
+    assert text(snapshot_value_result(moved.read_value("compiler.input\tallowed"))?)? == "new"
     return Ok(None)
 
 

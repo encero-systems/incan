@@ -3,6 +3,7 @@
 from rust::std::rc import Rc
 from graph_read_demands import note_graph_demand
 from std.encoding.hex import hexlify
+from rust::incan_semantics_core::source_modules import is_incan_source_name, source_module_candidate_names
 from std.fs import Path
 from std.fs.file import _decode_text
 from std.primitives.hash import sha256
@@ -21,6 +22,7 @@ from compiler_source_projection import (
     captured_root_key,
     captured_source_key,
     compiler_generation_record,
+    dependency_interface_record,
     positioned_source_key,
     project_source_file,
     raw_source_key,
@@ -30,6 +32,7 @@ from compiler_source_projection import (
     source_comments_key,
     source_family,
 )
+from compiler_projection_cache import editable_dependency_projection_key
 from compiler_rust_witnesses import stage_rust_replay
 from compiler_signature_documentation import SignatureDocSelection, stage_current_documentation
 from core_process import executable
@@ -175,12 +178,7 @@ pub def prepare_captured_source_inputs(
     staging.generation(compiler)?
     staging.rust_records()?
     staging.published_documentation(documents)?
-    for input in inputs:
-        if input.path.endswith(".incn") and input.role in [
-            InputRole.Root, InputRole.Member, InputRole.ProjectMember, InputRole.Resolved,
-        ]:
-            if let Some(identity) = staging.identity(input.path, input.role == InputRole.ProjectMember)?:
-                staging.stage(input, identity)?
+    staging.captured(inputs)?
     staging.pinned()?
     return Ok(staging.prepared_inputs())
 
@@ -208,7 +206,13 @@ model SourceStaging:
 
     def generation(mut self, compiler: str) -> Result[None, str]:
         """Stage the compiler generation every checked record reads."""
-        generation = compiler_generation_record(self.origin, compiler)
+        mut bindings: list[str] = []
+        if let Some(selected) = self.unit.checked_interfaces:
+            interfaces = selected.as_ref()
+            bindings = interfaces.bindings
+            for package in sorted([name for name in interfaces.packages.keys()]):
+                self.staged(dependency_interface_record(package, interfaces.packages[package]))?
+        generation = compiler_generation_record(self.origin, compiler, self.unit.declared_registries(), bindings)
         slot = encode_record_key(generation.key)?
         if stage_changed_projection(self.selected, self.prepared, slot, generation, self.positioned)?:
             self.changed.append(generation.key)
@@ -233,6 +237,48 @@ model SourceStaging:
     def identity(mut self, path: str, project_member: bool) -> Result[Option[Tuple[str, str]], str]:
         """The package and logical module of one source file, as its Loaf's source root names them."""
         return captured_source_identity(self.unit, path, project_member, self.roots)
+
+    def captured(mut self, inputs: list[CapturedInput]) -> Result[None, str]:
+        """
+        Stage authored project paths and one selected source per editable dependency module, in the order they were
+        captured.
+        """
+        mut selected: Dict[str, int] = {}
+        mut chosen: list[tuple[int, tuple[str, str]]] = []
+        for index in range(len(inputs)):
+            input = inputs[index]
+            if not is_incan_source_name(input.path) or input.role not in [
+                InputRole.Root, InputRole.Member, InputRole.ProjectMember, InputRole.Resolved,
+            ]:
+                continue
+            if let Some(identity) = self.identity(input.path, input.role == InputRole.ProjectMember)?:
+                package, module = identity
+                if package == self.origin:
+                    chosen.append((index, identity))
+                    continue
+                key = editable_dependency_projection_key(package, module)
+                if key not in selected:
+                    selected[key] = len(chosen)
+                    chosen.append((index, identity))
+                else:
+                    position = selected[key]
+                    previous = inputs[chosen[position][0]].path
+                    if self.prefers_dependency_source(package, module, previous, input.path)?:
+                        chosen[position] = (index, identity)
+        mut staged: Dict[int, tuple[str, str]] = {}
+        for index, identity in chosen:
+            staged[index] = identity
+        for index in range(len(inputs)):
+            if index in staged:
+                self.stage(inputs[index], staged[index])?
+        return Ok(None)
+
+    def prefers_dependency_source(self, package: str, module: str, previous: str, current: str) -> Result[bool, str]:
+        """Compare two captured files against the dependency root already selected for this module."""
+        for dependency in self.roots.ordered:
+            if dependency[0] == package:
+                return prefers_module_source(dependency[1], module, previous, current)
+        return Err(f"missing captured dependency root for {package}:{module}")
 
     def stage(mut self, input: CapturedInput, identity: Tuple[str, str]) -> Result[None, str]:
         """
@@ -388,16 +434,26 @@ model SourceStaging:
             if held:
                 return Ok(None)
         mut lines = [header]
-        mut current: set[str] = set()
+        mut current: Dict[str, str] = {}
+        mut modules: list[str] = []
         for path in Ledger(location=Path("")).sources(Path(directory), true)?:
             if let Some(identity) = self.identity(path, false)?:
-                digest = hexlify(sha256.digest(read_bytes(Path(path))?))
-                module = CapturedInput(
-                    path=path, role=InputRole.Member, metadata=unobserved(), digest=digest, settled=false,
-                )
-                self.stage(module, identity)?
-                current.add(identity[1])
-                lines.append(f"{path}\t{identity[1]}\n")
+                if identity[0] != package:
+                    continue
+                module = identity[1]
+                if module not in current:
+                    current[module] = path
+                    modules.append(module)
+                elif prefers_module_source(directory, module, current[module], path)?:
+                    current[module] = path
+        for module in modules:
+            path = current[module]
+            digest = hexlify(sha256.digest(read_bytes(Path(path))?))
+            input = CapturedInput(
+                path=path, role=InputRole.Member, metadata=unobserved(), digest=digest, settled=false,
+            )
+            self.stage(input, (package, module))?
+            lines.append(f"{path}\t{module}\n")
         for module in previous:
             if module not in current:
                 self.retired(package, module)?
@@ -628,7 +684,7 @@ def captured_source_identity(
     for dependency in roots.ordered:
         if let Some(relative) = captured_relative_path(normalized, dependency[1])?:
             if unit.project_library == Some(dependency[0]):
-                if not project_member or not provides_source(relative):
+                if not project_member or not provides_captured_source(unit, normalized, relative):
                     continue
             return Ok(Some((dependency[0], logical_module(relative))))
     if let Some(relative) = relative_to_root(path, unit.project_root):
@@ -636,6 +692,13 @@ def captured_source_identity(
     if let Some(relative) = captured_relative_path(normalized, unit.project_root)?:
         return Ok(Some((source_origin(unit), relative)))
     return Ok(None)
+
+
+def provides_captured_source(unit: UnitDescription, project_path: str, relative: str) -> bool:
+    """Use the selected provider's exact input paths when capture assigns ownership."""
+    if let Some(paths) = unit.shared_provider_paths:
+        return project_path in paths
+    return provides_source(relative)
 
 
 def captured_relative_path(path: str, root: str) -> Result[Option[str], str]:
@@ -652,11 +715,31 @@ def relative_to_root(path: str, root: str) -> Option[str]:
     return None
 
 
+def prefers_module_source(root: str, module: str, previous: str, current: str) -> Result[bool, str]:
+    """Resolve competing ordinary layouts in import order and refuse other duplicate module identities."""
+    if previous == current:
+        return Ok(false)
+    if module == "":
+        return Err(f"captured sources {previous} and {current} both define the source root")
+    base = io_result(Path(root).resolve())?.joinpath(module)
+    earlier = io_result(Path(previous).resolve())?.0
+    later = io_result(Path(current).resolve())?.0
+    candidates = source_module_candidate_names(base.0)
+    if earlier not in candidates or later not in candidates:
+        return Err(f"captured sources {previous} and {current} both define {module}")
+    for path in candidates:
+        if path == earlier:
+            return Ok(false)
+        if path == later:
+            return Ok(true)
+    return Err(f"captured module {module} has no ordered candidate")
+
+
 def logical_module(relative: str) -> str:
     """Canonicalize an editable dependency source path the same way source-module resolution names its module."""
     mut without_extension = relative.clone()
-    if without_extension.endswith(".incn"):
-        without_extension = without_extension[:len(without_extension) - len(".incn")]
+    if is_incan_source_name(relative):
+        without_extension = relative[:len(relative) - len(Path(relative).suffix())]
     mut parts = without_extension.split("/")
     if len(parts) > 0 and parts[len(parts) - 1] in ["mod", "__init__"]:
         parts = parts[:len(parts) - 1]

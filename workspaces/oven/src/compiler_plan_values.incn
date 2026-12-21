@@ -10,7 +10,7 @@ from compiler_plan_frames import canonical_digest
 from compiler_plan_reads import PlanAuthority, PlanReads
 pub from compiler_plan_reads import LOWERING_PROFILE
 from compiler_body_values import CoveredBodyOwners, NamespacePlanDemand, SelectedBodyPage
-from compiler_graph_records import EditCutoff, InputReaders, OutputSlot, OutputSlots, PlanImportReach, decode_record_key, evaluation_revision, family_slots, reusable_evaluation, reusable_family_records, select_slot_record, slot_output
+from compiler_graph_records import EditCutoff, InputReaders, OutputSlot, OutputSlots, PlanImportReach, decode_record_key, evaluation_revision, family_slots, retained_lowering_value, reusable_evaluation, reusable_family_records, select_slot_record, slot_output
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value as crumb_field
@@ -118,7 +118,8 @@ pub def carried_lowering_demand(
         None => return Ok(None)
     if hexlify(sha256.digest(product)) != evidence.product:
         return Err("a reused lowering record differs from its selected graph authority")
-    value = match plan_reads.value(graph, encode_record_key(demand)?, "carried-lowering-demand")?:
+    # A plan read from its retained generation carries the demand evaluated with it there.
+    value = match retained_lowering_value(graph, encode_record_key(demand)?, "carried-lowering-demand", plan_reads)?:
         Some(bytes) => bytes
         None => return Err("a reused lowering record has no selected demand")
     return Ok(Some((value, evidence.demand)))

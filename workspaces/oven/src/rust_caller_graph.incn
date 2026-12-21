@@ -4,7 +4,7 @@ from std.fs import Path
 from std.json import JsonValue
 from driver_command import driver_command
 from error_text import intake_result, json_result
-from files import parse_json, read
+from files import parse_json
 from intake import ManifestReader, library_source, read_project
 from json_fields import required_text
 from pub::incan_platform.error_text import io_result
@@ -13,6 +13,8 @@ from retained_reading_records import ReadingKind
 from rust_macro_inputs import rust_source_files
 from rust_caller_receipt import STANDARD_CALLER_CRATE, StandardCaller, standard_caller
 from rust_manifest import RustFacet, rust_facet
+from source_security import NativeSourceScanner
+from observation import PassReads
 from rust_target import decoded
 from toolchain import Toolchain
 from workspace import find_workspace
@@ -34,6 +36,7 @@ pub model CallerIntake:
     pub toolchain: Option[Toolchain] = None
     pub profile: str = "debug"
     pub test_sources: list[str] = []
+    pub native_admission: NativeSourceScanner = NativeSourceScanner.for_pass(PassReads())
     workspace: Option[CallerWorkspace] = None
 
     pub def candidates(mut self, project: str, alias: str, reader: ManifestReader) -> Result[list[str], str]:
@@ -62,7 +65,7 @@ pub model CallerIntake:
         extra = match test:
             true => self.test_sources
             false => []
-        references = rust_references(project, declared, self.root, toolchain, extra)?
+        references = rust_references(project, declared, self.root, toolchain, extra, self.native_admission)?
         mut usages: Dict[str, JsonValue] = {}
         mut inferred: list[tuple[str, str]] = []
         authored = {alias.replace("-", "_"): provider for alias, provider in local}
@@ -143,6 +146,7 @@ pub def can_supply_caller(project: str, reader: ManifestReader) -> Result[bool, 
 
 def rust_references(
     project: str, declared: RustFacet, root: Path, toolchain: Toolchain, extra: list[str],
+    mut admission: BorrowedMut[NativeSourceScanner],
 ) -> Result[Dict[str, JsonValue], str]:
     """Read the selected crate roots from the normal Rust build and merge references from their source reach."""
     mut entries: list[str] = []
@@ -155,7 +159,7 @@ def rust_references(
         return Ok({})
     mut references: Dict[str, Dict[str, JsonValue]] = {}
     for path in sorted(list(set(rust_source_files(Path(project), entries)?))):
-        found = source_references(Path(path), toolchain)?
+        found = source_references(Path(project), Path(path), toolchain, admission)?
         for alias in found.keys():
             items = json_result(found.require(alias))?
             mut merged = references.get(alias, {})
@@ -166,7 +170,9 @@ def rust_references(
     return Ok({alias: JsonValue.object(references[alias]) for alias in references.keys()})
 
 
-def source_references(path: Path, toolchain: Toolchain) -> Result[JsonValue, str]:
+def source_references(
+    project: Path, path: Path, toolchain: Toolchain, mut admission: BorrowedMut[NativeSourceScanner],
+) -> Result[JsonValue, str]:
     """Retain the compiler's lexical projection against the exact generation of this Rust input."""
     mut receipt = file_reading(
         path, f"rust-caller-references/2:{toolchain.driver_observation}", ReadingKind.RustProbe,
@@ -175,11 +181,8 @@ def source_references(path: Path, toolchain: Toolchain) -> Result[JsonValue, str
         if let Some(encoded) = value.as_str():
             return parse_json(encoded)
     receipt.before_read()
-    text = read(path)?
     mut output = "{}"
-    native_caller = "incan" in text and ("caller" in text or "std" in text)
-    blocking_caller = "caller" in text and "blocking" in text
-    if native_caller or blocking_caller:
+    if admission.caller_probe(project, path)?:
         output = caller_driver(toolchain, ["--rust-caller-references", path.0])?
     document = parse_json(output)?
     _ = json_result(document.expect_object())?

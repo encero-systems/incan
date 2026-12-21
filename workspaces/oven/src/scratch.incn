@@ -9,6 +9,7 @@ from pub::incan_platform.resident_processes import remove_resident_scratch
 from observation import FileMetadata, ObservationClock, file_metadata
 from request_directory import working_directory
 from request_environment import STEP_SCRATCH, environment_value, temporary_root
+from pub::incan_platform.error_text import io_result
 
 
 model ResidentScratch:
@@ -35,7 +36,7 @@ pub def scratch_directory() -> Result[TemporaryDirectory, str]:
     """
     if RESIDENT_SCRATCH.directory != "":
         directory = temporary_scratch(Path(RESIDENT_SCRATCH.directory))?
-        _ = directory.persist().map_err((error) => error.message())?
+        _ = io_result(directory.persist())?
         return Ok(directory)
     return temporary_scratch(scratch_root()?)
 

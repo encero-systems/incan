@@ -66,7 +66,12 @@ model ReceiptProjection:
 
     def matches(self, location: Location, generation: str) -> bool:
         """Require the original authenticated bytes at their current physical placement."""
-        return self.segment == location.segment and self.offset == location.offset and self.length == location.length and self.revision == location.digest and self.generation == generation
+        return (
+            self.segment == location.segment and self.offset == location.offset
+            and self.length == location.length and self.revision == location.digest
+            and self.inline_value == location.inline_value
+            and self.generation == generation
+        )
 
 
 pub class ReceiptProjectionCache:

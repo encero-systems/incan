@@ -18,7 +18,8 @@ from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
 
 
 pub const COMPACTION_BYTES: int = 67108864
-const BATCH_FRAMES: int = 256
+# The working budget, not the frame count, sizes a segment: a small cap multiplies the files a large store becomes.
+const BATCH_FRAMES: int = 16384
 const MAX_IO_BUFFER: int = 1048576
 
 

@@ -117,6 +117,34 @@ pub def test_incomplete_package_identities_have_no_stored_selector() -> Result[N
     return Ok(None)
 
 
+pub def test_a_registry_declared_after_a_build_reaches_every_selector() -> Result[None, str]:
+    """
+    A package without a registry has no stored selector. Declaring one in its manifest alone gives its types their
+    selectors on the next run, in the package itself and in a consumer that was built before.
+    """
+    temporary = scratch_directory()?
+    root = temporary.path()
+    cause = "the manifest does not declare registry-id and the toolchain has no default"
+    app = root.joinpath("own")
+    make_directory(app.joinpath("src"))?
+    scripts = "\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(app.joinpath("loaf.toml"), project("example/crm", None) + scripts)?
+    write(app.joinpath("src/main.incn"), CUSTOMER + PROBE)?
+    assert run_probe(app, "src/main.incn")? == cause
+    write(app.joinpath("loaf.toml"), project("example/crm", Some(REGISTRY)) + scripts)?
+    declared = run_probe(app, "src/main.incn")?
+    assert declared.startswith("record@"), declared
+
+    consumer = root.joinpath("consumer")
+    write_producer(consumer, "example/crm", None)?
+    write_consumer(consumer, "catalog", "producer")?
+    assert run_probe(consumer, "src/main.incn")? == cause
+    write_producer(consumer, "example/crm", Some(REGISTRY))?
+    reached = run_probe(consumer, "src/main.incn")?
+    assert reached == "record@c336563362db", reached
+    return Ok(None)
+
+
 pub def test_stored_selectors_follow_checked_rename_history() -> Result[None, str]:
     """Keep model and enum selectors through module, package and registry changes and across publication."""
     temporary = scratch_directory()?

@@ -29,31 +29,29 @@ use incan_driver::session::CompilationSession;
 use incan_driver::testing::types::{DiscoveryResult, FixtureInfo, ParametrizeCase, TestInfo, TestMarker};
 use incan_frontend::ast::{CallArg, Declaration, DecoratorArg, Expr, FunctionDecl, ListEntry, Program, Spanned};
 use incan_frontend::decorator_resolution::collect_import_aliases;
-use incan_frontend::testing_markers::{TestingMarkerKind, TestingMarkerSemantics, resolve_testing_marker_kind};
+use incan_frontend::testing_markers::{TestingMarkerKind, resolve_testing_marker_kind};
 use incan_lang::lang::conventions::NONE_TYPE_NAME;
 
 /// The crate path 0.5.1's documentation imports `TestEnv` from, and the standard testing crate that provides it now.
 const LEGACY_TESTING_CRATE: (&str, &str) = ("rust::incan_stdlib::testing", "rust::incan_std_testing");
 
-/// One case the harness runs: the name reports give it, the function it registers and the case's own markers.
-pub(crate) struct NativeCase {
-    /// Position of the case's test in the discovery result.
-    pub(crate) test: usize,
-    /// `test_add[1-2-3]` for a parametrized case, otherwise the test's name.
+/// A layout-independent report row and the test and parameter markers that apply to it.
+pub(crate) struct CaseRow<'a> {
+    pub(crate) test: &'a TestInfo,
     pub(crate) name: String,
-    /// The zero-argument function the harness registers.
+    pub(crate) parameters: &'a [String],
+    pub(crate) markers: &'a [TestMarker],
+}
+
+/// A case's actual registration and optional member in a generated file or batch group.
+pub(crate) struct NativeEntry {
     pub(crate) entry: String,
-    /// In a file group, the function that runs this case, which the group calls (`crate::test_groups`).
     pub(crate) case: Option<String>,
-    /// Each parametrized argument's display value, in parameter-set order.
-    pub(crate) parameters: Vec<String>,
-    /// Markers a `param_case(..., marks=[...])` adds to this case alone.
-    pub(crate) markers: Vec<TestMarker>,
 }
 
 /// A partition member's cases and checked text, after choosing its native layout.
 pub(crate) struct NativeCases {
-    pub(crate) cases: Vec<NativeCase>,
+    pub(crate) cases: Vec<NativeEntry>,
     pub(crate) source: Option<String>,
 }
 
@@ -64,7 +62,7 @@ pub(crate) struct EntryDraft {
     shared_locations: Vec<(usize, usize)>,
     shared: HashSet<String>,
     roots: Vec<String>,
-    semantics: TestingMarkerSemantics,
+    rows: Vec<Vec<Row>>,
     pub(crate) sessions: Vec<SessionFixture>,
 }
 
@@ -140,6 +138,19 @@ pub(crate) fn draft(
     let semantics = session
         .require_testing_marker_semantics()
         .map_err(|error| error.message)?;
+    let aliases = collect_import_aliases(&program);
+    let text = |node: &Spanned<Expr>| writer.text(node.span.start, node.span.end).to_string();
+    let rows = discovery
+        .tests
+        .iter()
+        .map(|test| {
+            if test.parameter_names.is_empty() && autouse_fixtures(&fixtures, test).is_empty() {
+                return Ok(vec![Row::default()]);
+            }
+            let function = writer.function(&test.function_name)?;
+            rows(test, &parametrize_decorators(function, &aliases, &semantics), &text)
+        })
+        .collect::<Result<_, String>>()?;
     Ok(Some(EntryDraft {
         shared: writer.shared,
         sessions,
@@ -147,8 +158,41 @@ pub(crate) fn draft(
         program,
         shared_locations,
         roots,
-        semantics,
+        rows,
     }))
+}
+
+/// Lend each parameter row to the census in the same order used for native registration.
+pub(crate) fn census<'a>(
+    discovery: &'a DiscoveryResult,
+    draft: Option<&'a EntryDraft>,
+) -> impl Iterator<Item = CaseRow<'a>> {
+    discovery.tests.iter().enumerate().flat_map(move |(index, test)| {
+        let plain = draft.is_none().then(|| CaseRow {
+            test,
+            name: test.function_name.clone(),
+            parameters: &[],
+            markers: &[],
+        });
+        let rows = draft.map_or(&[][..], |entries| entries.rows[index].as_slice());
+        plain.into_iter().chain(rows.iter().map(move |row| CaseRow {
+            test,
+            name: row.name(test),
+            parameters: &row.displays,
+            markers: &row.markers,
+        }))
+    })
+}
+
+impl Row {
+    /// The displayed id is independent of where the native entry registers.
+    fn name(&self, test: &TestInfo) -> String {
+        if self.ids.is_empty() {
+            test.function_name.clone()
+        } else {
+            format!("{}[{}]", test.function_name, self.ids.join("-"))
+        }
+    }
 }
 
 /// Render case entries for the chosen placement, using the draft's already resolved fixture reach.
@@ -161,12 +205,7 @@ pub(crate) fn stage(
 ) -> Result<NativeCases, String> {
     let Some(draft) = draft else {
         return Ok(NativeCases {
-            cases: discovery
-                .tests
-                .iter()
-                .enumerate()
-                .map(|(index, test)| plain_case(index, test))
-                .collect(),
+            cases: discovery.tests.iter().map(plain_entry).collect(),
             source: None,
         });
     };
@@ -179,8 +218,7 @@ pub(crate) fn stage(
     writer.batch = place;
 
     // ---- Generate the partition's entries and cross-module bindings ----
-    let aliases = collect_import_aliases(&draft.program);
-    let (cases, mut generated, members) = write_cases(&writer, discovery, &fixtures, &aliases, &draft.semantics)?;
+    let (cases, mut generated, members) = write_cases(&writer, discovery, &fixtures, &draft.rows)?;
     if !writer.shared.is_empty() {
         let roots: Vec<_> = draft.roots.iter().map(String::as_str).collect();
         generated.push_str(&write_group(&writer, &members, &roots)?);
@@ -299,14 +337,13 @@ fn write_cases(
     writer: &EntryWriter<'_>,
     discovery: &DiscoveryResult,
     fixtures: &[&FixtureInfo],
-    aliases: &HashMap<String, Vec<String>>,
-    semantics: &incan_frontend::testing_markers::TestingMarkerSemantics,
-) -> Result<(Vec<NativeCase>, String, Vec<Member>), String> {
+    rows: &[Vec<Row>],
+) -> Result<(Vec<NativeEntry>, String, Vec<Member>), String> {
     let grouped = !writer.shared.is_empty();
     let mut cases = Vec::new();
     let mut generated = String::new();
     let mut members = Vec::new();
-    for (index, test) in discovery.tests.iter().enumerate() {
+    for (test, rows) in discovery.tests.iter().zip(rows) {
         let autouse = autouse_fixtures(fixtures, test);
         let function = writer.function(&test.function_name)?;
         let returns = return_type(writer, function);
@@ -319,7 +356,7 @@ fn write_cases(
             Vec::new()
         };
         if test.parameter_names.is_empty() && autouse.is_empty() {
-            let mut case = plain_case(index, test);
+            let mut case = plain_entry(test);
             if grouped {
                 let marker = case_marker(writer, &case.entry);
                 members.push(Member {
@@ -335,16 +372,9 @@ fn write_cases(
             cases.push(case);
             continue;
         }
-        let parametrized = parametrize_decorators(function, aliases, semantics);
-        let text = |node: &Spanned<Expr>| writer.text(node.span.start, node.span.end).to_string();
-        for row in rows(test, &parametrized, &text)? {
+        for row in rows {
             let entry = format!("{PREFIX}_{}", cases.len());
-            generated.push_str(&write_entry(writer, &entry, test, function, &row, &autouse)?);
-            let name = if row.ids.is_empty() {
-                test.function_name.clone()
-            } else {
-                format!("{}[{}]", test.function_name, row.ids.join("-"))
-            };
+            generated.push_str(&write_entry(writer, &entry, test, function, row, &autouse)?);
             let (registered, case) = if grouped {
                 let marker = case_marker(writer, &entry);
                 members.push(Member {
@@ -358,13 +388,9 @@ fn write_cases(
             } else {
                 (entry, None)
             };
-            cases.push(NativeCase {
-                test: index,
-                name,
+            cases.push(NativeEntry {
                 entry: registered,
                 case,
-                parameters: row.displays,
-                markers: row.markers,
             });
         }
     }
@@ -456,14 +482,10 @@ fn registered_group(writer: &EntryWriter<'_>) -> String {
 }
 
 /// A test that needs no entry registers under its own name.
-fn plain_case(index: usize, test: &TestInfo) -> NativeCase {
-    NativeCase {
-        test: index,
-        name: test.function_name.clone(),
+fn plain_entry(test: &TestInfo) -> NativeEntry {
+    NativeEntry {
         entry: test.function_name.clone(),
         case: None,
-        parameters: Vec::new(),
-        markers: Vec::new(),
     }
 }
 

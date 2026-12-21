@@ -1,0 +1,153 @@
+"""A Rust library whose sources return to an earlier state is the stored unit again, and its consumers keep working."""
+
+from std.fs import Path
+from rust::incan_stdlib::testing import TestEnv
+from pub::incan_platform.error_text import io_result
+from bakery import library_directory, lookup
+from bakery_records import Fact
+from files import make_directory, read, write
+from home_paths import BAKERY_OVERRIDE, bakery
+from provider_body_work import ProviderBodyWork
+from rust_bakery import seal_rust
+from rust_build import RustBuild
+from rust_macro_files import macro_receipt_name
+from rust_registry import read_registry_units
+from rust_units import build_rust
+from scratch import scratch_directory
+from store_path_conversion import payload_path
+from toolchain import load_toolchain, rust_compiler
+
+# Two unit identities, as fingerprints.
+const FIRST: str = "1111111111111111111111111111111111111111111111111111111111111111"
+const SECOND: str = "2222222222222222222222222222222222222222222222222222222222222222"
+const LEAF: str = "/// The leaf's value.\npub fn value() -> u32 { 7 }\n"
+const APP: str = "fn main() { println!(\"{}\", middle::value()); }\n"
+
+
+pub def test_a_second_bake_of_a_rust_library_keeps_its_stored_unit(mut env: TestEnv) -> Result[None, str]:
+    """
+    Two writers that raced for one identity end with one unit.
+
+    1. Bake one library, then another unit under the same name.
+    2. Bake the first identity again with another compiler receipt: its fact and its layout stay, and its name selects
+       it again.
+    3. Remove a payload of the stored unit: the next bake reports the damage and replaces nothing.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    env.set(BAKERY_OVERRIDE, root.joinpath("bakery").0)
+    store = bakery()?
+    make_directory(store)?
+    directory = root.joinpath("target/unit")
+    # 1. The second identity is what the name selects last.
+    first = bake(root, FIRST, "one")?
+    layout = library_directory(store, directory)?
+    _ = bake(root, SECOND, "two")?
+    assert lookup(store, "rust library")? == Some(SECOND)
+    # 2. Only the receipt of the compiler process differs between the two bakes of the first identity.
+    again = bake(root, FIRST, "three")?
+    kept = [file.digest for file in again.files] == [file.digest for file in first.files]
+    assert kept, "a second bake replaced the stored unit"
+    assert library_directory(store, directory)?.0 == layout.0, "a second bake gave the library another layout"
+    assert read(directory.joinpath(macro_receipt_name()))? == "one"
+    assert lookup(store, "rust library")? == Some(FIRST), "the name still selects the unit baked in between"
+    # 3. A damaged unit is neither kept in use nor silently replaced.
+    library = [file for file in first.files if file.path == "libunit.rlib"][0]
+    io_result(payload_path(store, library.digest).unlink())?
+    match bake(root, FIRST, "four"):
+        Ok(_) => assert false, "a bake used or replaced a damaged unit"
+        Err(_) => pass
+    return Ok(None)
+
+
+def bake(root: Path, identity: str, receipt: str) -> Result[Fact, str]:
+    """Write one compiled library and its compiler receipt, then seal them under `identity`."""
+    directory = root.joinpath("target/unit")
+    make_directory(directory)?
+    outputs = [directory.joinpath("libunit.rlib"), directory.joinpath("library.d")]
+    for output in outputs:
+        if output.exists() or output.is_symlink():
+            io_result(output.unlink())?
+        write(output, f"{identity} {output.name()}")?
+    evidence = directory.joinpath(macro_receipt_name())
+    if evidence.exists():
+        io_result(evidence.unlink())?
+    write(evidence, receipt)?
+    return seal_rust(
+        bakery()?, identity, "rust library", "producer", [], directory, outputs, [evidence], root.0, [],
+    )
+
+
+pub def test_sources_that_return_to_an_earlier_state_compile_nothing(mut env: TestEnv) -> Result[None, str]:
+    """
+    `app` uses `middle`, which uses `leaf` and a procedural macro, so rustc compiles `app` in containment.
+
+    1. Build `app`: its three libraries are compiled.
+    2. Add a module file to `leaf` and build again: `leaf` and `middle` are compiled.
+    3. Remove the module. The last evidence of `leaf` names the removed file, but its sources name the stored unit, so
+       no library is compiled.
+    4. Edit `app`: it is compiled against the stored libraries.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    env.set(BAKERY_OVERRIDE, root.joinpath("bakery").0)
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = ['leaf', 'marker', 'middle', 'app']\n")?
+    rust_loaf(root, "leaf", "type='lib'\n", LEAF, [])?
+    marker = (
+        "/// Keep the item.\n#[proc_macro]\n"
+        + "pub fn keep(item: proc_macro::TokenStream) -> proc_macro::TokenStream { item }\n"
+    )
+    rust_loaf(root, "marker", "type='proc-macro'\n", marker, [])?
+    middle = "marker::keep! {\n/// The leaf's value.\npub fn value() -> u32 { leaf::value() }\n}\n"
+    rust_loaf(root, "middle", "type='lib'\n", middle, ["leaf", "marker"])?
+    rust_loaf(root, "app", "", "", ["middle"])?
+    program = root.joinpath("app/src/main.rs")
+    write(program, APP)?
+    # 1. The first build stores every unit.
+    assert build_app(root)? == 3, "the first build did not compile each library once"
+    # 2. The module changes the leaf's source inputs and its value.
+    leaf = root.joinpath("leaf/src/lib.rs")
+    module = root.joinpath("leaf/src/added.rs")
+    write(module, "/// The added value.\npub const VALUE: u32 = 9;\n")?
+    write(leaf, "/// An added module.\npub mod added;\n" + LEAF)?
+    assert build_app(root)? == 2, "the added module did not compile the leaf and its consumer"
+    # 3. The leaf returns to its first identity.
+    write(leaf, LEAF)?
+    io_result(module.unlink())?
+    assert build_app(root)? == 0, "a library was compiled again under an identity that is stored"
+    # 4. rustc finds one layout of each library.
+    write(program, APP + "// edited\n")?
+    assert build_app(root)? == 0, "an edit to the program compiled a library"
+    return Ok(None)
+
+
+def rust_loaf(root: Path, name: str, kind: str, source: str, dependencies: list[str]) -> Result[None, str]:
+    """Write one Rust Loaf beside the others; one without a kind is a program of the same name."""
+    make_directory(root.joinpath(f"{name}/src"))?
+    mut manifest = f"[project]\nname='{name}'\nversion='1.0.0'\n[rust]\nedition='2024'\n{kind}"
+    if kind == "":
+        manifest += f"[[rust.bin]]\nname='{name}'\npath='src/main.rs'\n"
+    if len(dependencies) > 0:
+        manifest += "[dependencies]\n"
+    for dependency in dependencies:
+        manifest += dependency + " = { loaf = '" + dependency + "', path = '../" + dependency + "' }\n"
+    write(root.joinpath(f"{name}/loaf.toml"), manifest)?
+    if source != "":
+        write(root.joinpath(f"{name}/src/lib.rs"), source)?
+    return Ok(None)
+
+
+def build_app(root: Path) -> Result[int, str]:
+    """Build the program as one command would, and count the libraries that were compiled."""
+    toolchain = load_toolchain()?
+    work = ProviderBodyWork()
+    programs = build_rust(RustBuild(
+        project=root.joinpath("app").0,
+        rustc=rust_compiler(toolchain),
+        registry=read_registry_units(Path(toolchain.registry_units))?,
+        toolchain=Some(toolchain),
+        toolchain_search=toolchain.search,
+        provider_body_work=Some(work),
+    ))?
+    assert len(programs) == 1, "the build produced no program"
+    return Ok(work.total().rust_unit_builds)

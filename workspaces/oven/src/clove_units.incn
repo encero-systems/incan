@@ -25,7 +25,8 @@ from c_facet import (
 )
 from error_text import intake_result
 from files import json_text, read, write
-from observation import trace
+from observation import PassReads, trace
+from source_security import validate_native_project
 from preparation_evidence import PreparationCause, PreparationEvidence, record_preparation_refusal
 from rust_activation import TargetConfiguration, target_matches
 from target_selection import build_host
@@ -168,6 +169,13 @@ def content_digest(path: Path) -> Result[str, str]:
     return Ok(hexlify(sha256.digest(raw)))
 
 
+def source_digest(path: Path, source_pass: PassReads) -> Result[str, str]:
+    """Reuse the scan digest for admitted files and hash any compiler-reported inputs outside the scan."""
+    if let Some(digest) = source_pass.native_digest(path)?:
+        return Ok(digest)
+    return content_digest(path)
+
+
 def run(program: str, arguments: list[str], directory: str) -> Result[str, str]:
     """Run a host tool with the caller's search path and report its stderr on failure."""
     mut command = Command.new(program)
@@ -214,8 +222,10 @@ pub def host_compiler(clove: str, preparation: Option[PreparationEvidence] = Non
 pub def clove_unit(
     name: str, root: str, facet: CFacet, selection: CloveCompileSelection, profile: str, artifact_root: str,
     preparation: Option[PreparationEvidence] = None,
+    source_pass: PassReads = PassReads(),
 ) -> Result[CloveUnit, str]:
     """Compile or reuse every configuration of one Clove, each as its own unit."""
+    validate_native_project(root, source_pass)?
     compiler = host_compiler(name, preparation)?
     mut configurations: list[CloveConfigurationUnit] = []
     mut cplusplus = false
@@ -228,7 +238,9 @@ pub def clove_unit(
         configured = clove_configuration_directory(artifact_root, name, configuration, selection.target)
         directory = configured.joinpath(profile)
         configurations.append(
-            configuration_unit(name, root, facet, resolved, planned, compiler, profile, selection.target, directory)?,
+            configuration_unit(
+                name, root, facet, resolved, planned, compiler, profile, selection.target, directory, source_pass,
+            )?,
         )
     return Ok(
         CloveUnit(
@@ -314,6 +326,7 @@ def declared_identity(
     compiler: HostCompiler,
     profile: str,
     target: str,
+    source_pass: PassReads,
 ) -> Result[str, str]:
     """Everything a configuration's archive depends on that the manifest and the planned sources name."""
     mut inputs = [str(CLOVE_DOMAIN), name, facet.library, resolved.name, str(OS), str(ARCH), profile, compiler.identity]
@@ -325,17 +338,17 @@ def declared_identity(
         Some(standard) => inputs.extend(["std", standard])
         None => pass
     for source in planned:
-        inputs.extend(["source", source.path, content_digest(Path(root).joinpath(source.path))?])
+        inputs.extend(["source", source.path, source_digest(Path(root).joinpath(source.path), source_pass)?])
         inputs.extend(["entry-include"] + source.include + ["entry-definitions"] + definition_texts(source.defines))
     for header in facet.public_headers:
         path = Path(root).joinpath(header)
         if not path.is_file():
             return Err(f"Clove `{name}`: public header `{header}` does not exist")
-        inputs.extend(["public-header", header, content_digest(path)?])
+        inputs.extend(["public-header", header, source_digest(path, source_pass)?])
     return fingerprint(inputs)
 
 
-def recorded_inputs_current(root: str, stamp: Path, identity: str) -> Result[bool, str]:
+def recorded_inputs_current(root: str, stamp: Path, identity: str, source_pass: PassReads) -> Result[bool, str]:
     """Whether the last build's stamp names this identity and every file its compiles read is unchanged."""
     if not stamp.is_file():
         return Ok(false)
@@ -349,7 +362,7 @@ def recorded_inputs_current(root: str, stamp: Path, identity: str) -> Result[boo
         if len(fields) != 2:
             return Ok(false)
         path = Path(root).joinpath(fields[0])
-        if not path.is_file() or content_digest(path)? != fields[1]:
+        if not path.is_file() or source_digest(path, source_pass)? != fields[1]:
             return Ok(false)
     return Ok(true)
 
@@ -364,22 +377,23 @@ def configuration_unit(
     profile: str,
     target: str,
     directory: Path,
+    source_pass: PassReads,
 ) -> Result[CloveConfigurationUnit, str]:
     """Reuse a configuration's archive while its inputs are unchanged; otherwise compile it again."""
-    identity = declared_identity(name, root, facet, resolved, planned, compiler, profile, target)?
+    identity = declared_identity(name, root, facet, resolved, planned, compiler, profile, target, source_pass)?
     archive = directory.joinpath(f"lib{facet.library}.a")
     stamp = directory.joinpath(str(STAMP))
     label = f"unit {name} clove {resolved.name}"
     mut reason = "no stored build"
     if archive.is_file() and stamp.is_file():
-        if recorded_inputs_current(root, stamp, identity)?:
+        if recorded_inputs_current(root, stamp, identity, source_pass)?:
             trace(f"{label}: reused")
             return Ok(configured(resolved, archive)?)
         reason = "inputs changed"
     read_files = compiled_archive(name, root, facet, resolved, planned, compiler, profile, directory, archive)?
     mut lines = [identity]
     for path in read_files:
-        lines.append(f"{path}\t{content_digest(Path(root).joinpath(path))?}")
+        lines.append(f"{path}\t{source_digest(Path(root).joinpath(path), source_pass)?}")
     write(stamp, "\n".join(lines) + "\n")?
     trace(f"{label}: compiled ({reason})")
     return Ok(configured(resolved, archive)?)

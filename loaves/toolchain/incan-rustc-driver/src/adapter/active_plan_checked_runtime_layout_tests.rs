@@ -1,25 +1,19 @@
 //! Native runtime layout declarations shared with the checked frame provider.
 
 use incan_lowering::{
-    CheckedDeclarationAttempt, NamespaceBodyDemand, OrdinaryDeclarationTables, OrdinaryFrameSignature,
+    BodyCustody, CheckedDeclarationAttempt, NativeBodies, OrdinaryDeclarationTables, OrdinaryFrameSignature,
     PreparedOrdinaryFrames, RecordedLayouts, RuntimeInputs, SourceInputs,
 };
-use incan_mir_plan_native::{Plan, PlanType, TupleElement, fold_native_product};
+use incan_mir_plan_native::{Plan, PlanType, TupleElement};
 use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, RuntimeCallableBinding};
 
-use super::{
-    CheckedBodyProvider, CheckedNativeInputs, CheckedUnitSpool, NativeBodySource, check_fixture_for,
-    eager_fixture_plan_for,
-};
+use super::{CheckedNativeInputs, NativeBodySource, admit_fixture, check_fixture_for, eager_fixture_plan_for};
 use crate::native_declarations::{CallableDeclarations, DeclarationIndexes, DeclarationInputs};
 
 #[path = "active_plan_checked_collection_source.rs"]
 mod collection_source;
-#[path = "active_plan_checked_recipe_omissions.rs"]
-mod recipe_omissions;
 
 use collection_source::COLLECTION_SOURCE;
-use recipe_omissions::RecipeOmission;
 
 /// Select runtime carrier layouts before opening checked bodies.
 #[test]
@@ -103,18 +97,8 @@ fn compare_checked_race_recipes(directory: &std::path::Path) -> Result<(), Box<d
     std::fs::create_dir(directory)?;
     let module = check_fixture_for(source, Some("proof"))?;
     let eager = eager_fixture_plan_for(directory, source, "library", &[], module.clone())?;
-    let (checked, tables, layouts) = retain_checked_frames(directory, source, module)?;
-    verify_collection_recipe_claims(
-        checked,
-        tables,
-        layouts,
-        eager.span,
-        &[
-            RecipeOmission::Race,
-            RecipeOmission::RaceArmFormat,
-            RecipeOmission::RaceArmScalar,
-        ],
-    )
+    let (checked, tables) = retain_checked_frames(directory, source, module)?;
+    verify_collection_claims(checked, tables, eager.span)
 }
 
 /// Verify that checked collection declarations match lowering after the executable moves into its lease.
@@ -122,225 +106,45 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     let module = check_fixture_for(COLLECTION_SOURCE, Some("proof"))?;
     verify_collection_nominal_demands(&module)?;
     let placed = eager_fixture_plan_for(directory, COLLECTION_SOURCE, "library", &[], module.clone())?;
-    let (checked, tables, layouts) = retain_checked_frames(directory, COLLECTION_SOURCE, module)?;
+    let (checked, tables) = retain_checked_frames(directory, COLLECTION_SOURCE, module)?;
     verify_collection_runtime_calls(&placed, &checked, &tables)?;
     verify_projected_collection_reads(&placed, &tables)?;
     verify_static_observation_effects(&placed, &checked)?;
     verify_collection_callback_adapters(&placed, &checked)?;
-    verify_collection_recipe_claims(
-        checked,
-        tables,
-        layouts,
-        placed.span,
-        &[
-            RecipeOmission::FormatText,
-            RecipeOmission::PrintScalar,
-            RecipeOmission::PrintText,
-            RecipeOmission::AssertMessage,
-            RecipeOmission::StringScalar,
-            RecipeOmission::DebugScalar,
-            RecipeOmission::DebugList,
-            RecipeOmission::DebugModel,
-            RecipeOmission::DebugField,
-            RecipeOmission::DeferredDefault,
-            RecipeOmission::HashLength,
-            RecipeOmission::HashInsert,
-            RecipeOmission::VectorMembership,
-            RecipeOmission::VectorIndex,
-            RecipeOmission::SliceIndex,
-            RecipeOmission::HashMembership,
-            RecipeOmission::BorrowedHashMembership,
-            RecipeOmission::ClosureBinding,
-            RecipeOmission::ClosureScalar,
-            RecipeOmission::GuardedNone,
-            RecipeOmission::ValueCall,
-            RecipeOmission::RustCall,
-            RecipeOmission::RustCallbackCall,
-            RecipeOmission::SourceCall,
-            RecipeOmission::GenericSourceCall,
-            RecipeOmission::SourceReceiverCall,
-            RecipeOmission::SourceReceiverSlots,
-            RecipeOmission::SourceDefaultCall,
-            RecipeOmission::GenericCallback,
-            RecipeOmission::ValidationError,
-            RecipeOmission::UnwrapNone,
-            RecipeOmission::UnwrapErr,
-            RecipeOmission::ModelJson,
-        ],
-    )
+    verify_collection_claims(checked, tables, placed.span)
 }
 
-/// Prepare the checked declaration and spool authorities through the same fixture entry point for both placements.
+/// Prepare the checked declarations and bodies through the same fixture entry point for both placements.
 fn retain_checked_frames(
     directory: &std::path::Path,
     source: &str,
     mut module: BodyIrModule,
-) -> Result<
-    (
-        PreparedOrdinaryFrames,
-        OrdinaryDeclarationTables,
-        std::sync::Arc<RecordedLayouts>,
-    ),
-    Box<dyn std::error::Error>,
-> {
+) -> Result<(PreparedOrdinaryFrames, OrdinaryDeclarationTables), Box<dyn std::error::Error>> {
     use std::sync::Arc;
     let file = directory.join("lease.incn");
     let mut layouts = RecordedLayouts::default();
-    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
-        .ok_or("missing checked collection caller's spool")?;
-    let _spool = lease.install(directory, &mut layouts)?;
-    let layouts = Arc::new(layouts);
+    admit_fixture(&mut layouts, &mut module, source, BodyCustody::Lowering)?;
     let inputs = SourceInputs {
         sources: vec![source.into()],
         files: vec![file.to_str().ok_or("invalid collection fixture path")?.to_owned()],
-        recorded_layouts: Arc::clone(&layouts),
+        recorded_layouts: Arc::new(layouts),
         ..Default::default()
     };
-    let (checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
-    Ok((checked, tables, layouts))
+    Ok(PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?)
 }
 
-/// A required missing-row check for the reached code in this fixture.
-enum RecipeOmission {
-    Race,
-    RaceArmFormat,
-    RaceArmScalar,
-    FormatText,
-    PrintScalar,
-    PrintText,
-    AssertMessage,
-    StringScalar,
-    DebugScalar,
-    DebugList,
-    DeferredDefault,
-    HashLength,
-    HashInsert,
-    VectorMembership,
-    VectorIndex,
-    SliceIndex,
-    HashMembership,
-    ClosureBinding,
-    ClosureScalar,
-    GuardedNone,
-    ValueCall,
-    RustCall,
-    SourceCall,
-    GenericSourceCall,
-    SourceDefaultCall,
-    GenericCallback,
-}
-
-impl RecipeOmission {
-    /// Name the exact fixture owner of the mutation.
-    fn owner_suffix(&self) -> &'static str {
-        match self {
-            Self::Race => "race_answer",
-            Self::RaceArmFormat | Self::RaceArmScalar => "_r0",
-            Self::FormatText => "format_diagnostic_fields",
-            Self::PrintScalar => "print_selected_scalar",
-            Self::PrintText => "print_selected_text",
-            Self::AssertMessage => "require_condition",
-            Self::StringScalar => "stringify_selected_scalar",
-            Self::DebugScalar => "debug_selected_scalar",
-            Self::DebugList => "debug_selected_list",
-            Self::DeferredDefault => "format_with_deferred_default",
-            Self::HashLength => "hash_length",
-            Self::HashInsert => "hash_update",
-            Self::VectorMembership => "local_vector_membership",
-            Self::VectorIndex => "copied_vector_index",
-            Self::SliceIndex => "borrowed_slice_index",
-            Self::HashMembership => "local_hash_membership",
-            Self::ClosureBinding => "formatted_evaluator",
-            Self::ClosureScalar => "",
-            Self::GuardedNone => "guarded_none_check",
-            Self::ValueCall => "invoke_bound_callable",
-            Self::RustCall => "call_declared_rust",
-            Self::SourceCall => "sum_nested",
-            Self::GenericSourceCall => "call_declared_generic",
-            Self::SourceDefaultCall => "format_with_omitted_input",
-        }
-    }
-
-    /// Identify the operation that has to exist before the test can remove it.
-    fn selects(&self, route: &incan_mir_plan_native::operation_recipe::OperationRoute) -> bool {
-        use incan_mir_plan_native::operation_recipe::{
-            CallOperation, ComparisonInstruction, FormatOperation, GuardedComparisonBody, HashAction, OperationRoute,
-        };
-        if matches!(self, Self::GuardedNone) {
-            return matches!(route, OperationRoute::Compare(comparison)
-                if matches!(&comparison.instruction, ComparisonInstruction::Guarded(guarded)
-                    if matches!(guarded.body, GuardedComparisonBody::NoneTag)));
-        }
-        if matches!(self, Self::HashInsert) {
-            return matches!(route, OperationRoute::Collection(collection) if collection.hash_action == Some(HashAction::Insert));
-        }
-        matches!(
-            (self, route),
-            (Self::Race, OperationRoute::Race(_))
-                | (Self::RaceArmScalar, OperationRoute::Format(FormatOperation::Native(_)))
-                | (
-                    Self::PrintScalar
-                        | Self::PrintText
-                        | Self::AssertMessage
-                        | Self::StringScalar
-                        | Self::DebugScalar
-                        | Self::DebugList,
-                    OperationRoute::Format(FormatOperation::Native(_))
-                )
-                | (Self::HashLength, OperationRoute::Collection(_))
-                | (Self::VectorIndex | Self::SliceIndex, OperationRoute::Collection(_))
-                | (
-                    Self::VectorMembership | Self::HashMembership,
-                    OperationRoute::Membership(_)
-                )
-                | (Self::ValueCall, OperationRoute::Call(CallOperation::Dynamic { .. }))
-                | (
-                    Self::GenericCallback,
-                    OperationRoute::Call(CallOperation::Dynamic { .. })
-                )
-                | (
-                    Self::RustCall | Self::SourceCall | Self::GenericSourceCall | Self::SourceDefaultCall,
-                    OperationRoute::Call(CallOperation::Declared(_))
-                )
-                | (Self::ClosureBinding, OperationRoute::Closure(_))
-                | (Self::ClosureScalar, OperationRoute::Format(FormatOperation::Native(_)))
-                | (
-                    Self::FormatText | Self::DeferredDefault | Self::RaceArmFormat,
-                    OperationRoute::Format(FormatOperation::Text)
-                )
-        )
-    }
-
-    /// Resolve the fixture's lifted owner by its published helper identity.
-    fn matches_owner(&self, name: &str) -> bool {
-        match self {
-            Self::ClosureScalar => name.starts_with("__incan_closure_") && name.contains("formatted_evaluator_s"),
-            Self::GenericCallback => name.contains("invoke_layout_check_named_"),
-            _ => name.ends_with(self.owner_suffix()),
-        }
-    }
-}
-
-/// Demand every fixture frame from both placements against the roster built before any executable opened.
-fn verify_collection_recipe_claims(
+/// Claim every fixture frame from both placements against the roster built before any frame was claimed.
+fn verify_collection_claims(
     frames: PreparedOrdinaryFrames,
     tables: OrdinaryDeclarationTables,
-    layouts: std::sync::Arc<RecordedLayouts>,
     span: incan_mir_plan_native::SourceSpan,
-    omissions: &[RecipeOmission],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let source_enums = tables.source_enums;
-    let mut recipe_bytes = Vec::new();
-    let external_positions = DeclarationIndexes::for_names(std::iter::empty(), &tables.externals);
-    frames.write_native_receipt(&mut recipe_bytes, &tables.externals, |path| {
-        external_positions.externals(path)
-    })?;
-    let extent = incan_lowering::NativeRecipeExtent::read(recipe_bytes.as_slice())?;
-    let transferred =
-        PreparedOrdinaryFrames::read_native_receipt(extent, std::sync::Arc::clone(&layouts), None, &tables.externals)?;
-    let transferred = CheckedBodyProvider::new(transferred, source_enums);
-    let native = CheckedNativeInputs::prepare(frames, tables, span)?
+    let native = CheckedNativeInputs::prepare(frames, tables, None, span)?
         .ok_or("checked collection library has no native declarations")?;
+    let handoff = tempfile::tempdir()?;
+    let mut encoded = Vec::new();
+    native.bodies.write(&mut encoded, handoff.path())?;
+    let transferred = NativeBodies::read(&encoded, handoff.path(), None)?;
     let indexes = DeclarationIndexes::for_names(
         native.callables.iter().map(|header| header.name.as_str()),
         &native.declarations.externals,
@@ -350,92 +154,13 @@ fn verify_collection_recipe_claims(
         CallableDeclarations::Headers(&native.callables),
         &indexes,
     );
-    for omission in omissions {
-        let owner = native
-            .callables
-            .iter()
-            .position(|header| omission.matches_owner(&header.name))
-            .ok_or("fixture has no callable for its required recipe mutation")?;
-        let (bytes, address) = without_recipe(&recipe_bytes, &native.declarations.externals, owner, |route| {
-            omission.selects(route)
-        })?
-        .ok_or_else(|| format!("{} has no required fixture recipe", native.callables[owner].name))?;
-        let extent = incan_lowering::NativeRecipeExtent::read(bytes.as_slice())?;
-        let frames = PreparedOrdinaryFrames::read_native_receipt(
-            extent,
-            std::sync::Arc::clone(&layouts),
-            None,
-            &native.declarations.externals,
-        )?;
-        let refused = CheckedBodyProvider::new(frames, source_enums);
-        let name = &native.callables[owner].name;
-        let Err(error) = refused.claim(owner, &inputs) else {
-            return Err(format!("{name} emitted without its recipe at {address}").into());
-        };
-        assert!(error.to_string().contains(&address), "{name} at {address}: {error}");
-    }
     for (position, header) in native.callables.iter().enumerate() {
         let resident = native.bodies.claim(position, &inputs)?;
+        header.verify_effects(&resident)?;
         let transferred = transferred.claim(position, &inputs)?;
         assert!(**resident == **transferred, "native body differs for {}", header.name);
     }
     Ok(())
-}
-
-/// Reissue a valid envelope without the selected operation, retaining the original effect inventory.
-fn without_recipe(
-    encoded: &[u8],
-    externals: &[incan_mir_plan_native::ExternalFunction],
-    owner: usize,
-    select: impl Fn(&incan_mir_plan_native::operation_recipe::OperationRecipe) -> bool,
-) -> Result<Option<(Vec<u8>, String)>, String> {
-    use incan_mir_plan_native::nominal::preserving_remap;
-    use incan_mir_plan_native::operation_recipe::{
-        BorrowedOperationFrame, decode_operation_recipe_root, encode_operation_recipe_root,
-    };
-    let (header, mut roots) = encoded.split_at_checked(8).ok_or("short recipe section header")?;
-    let mut changed = header.to_vec();
-    loop {
-        let (size, remaining) = roots.split_at_checked(4).ok_or("short recipe root size")?;
-        let length = usize::try_from(u32::from_be_bytes(size.try_into().map_err(|_| "invalid root size")?))
-            .map_err(|_| "root length exceeds host address")?;
-        if length == 0 {
-            return Ok(None);
-        }
-        let (root, rest) = remaining.split_at_checked(length).ok_or("short recipe root")?;
-        let mut frames = decode_operation_recipe_root(root.to_vec(), &mut preserving_remap(), externals)?;
-        for frame in frames.iter_mut().filter(|frame| frame.selector.pending == owner) {
-            let Some(position) = frame.table.operations.iter().position(&select) else {
-                continue;
-            };
-            let operation = frame.table.operations.remove(position);
-            let mut parent = Some(operation.address.site);
-            let mut path = Vec::new();
-            while let Some(site) = parent {
-                let site = &frame.table.sites[site.0];
-                path.push(site.component);
-                parent = site.parent;
-            }
-            path.reverse();
-            let input = operation.address.input;
-            let views: Vec<_> = frames
-                .iter()
-                .map(|frame| BorrowedOperationFrame {
-                    selector: frame.selector,
-                    table: &frame.table,
-                })
-                .collect();
-            let bytes = encode_operation_recipe_root(&views, &mut preserving_remap(), externals)?;
-            let length = u32::try_from(bytes.len()).map_err(|_| "test recipe root size exceeds transport limit")?;
-            changed.extend(length.to_be_bytes());
-            changed.extend(&bytes);
-            changed.extend(rest);
-            return Ok(Some((changed, format!("at {path:?} input {input:?}"))));
-        }
-        changed.extend(size);
-        changed.extend(root);
-        roots = rest;
-    }
 }
 
 /// Verify the producer and consumer agree on the authored nominal demand records.
@@ -910,7 +635,7 @@ fn verify_collection_copy_effects(
     Ok(())
 }
 
-/// A newly resolved native facade extends the preserved declaration authority before its checked body opens.
+/// A newly resolved native facade extends the preserved declaration authority before rustc claims its frames.
 fn compare_runtime_declaration_continuation(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
@@ -923,9 +648,7 @@ fn compare_runtime_declaration_continuation(directory: &std::path::Path) -> Resu
         .push(("incan_native_runtime".into(), vec![FORMAT.into()]));
     let file = directory.join("lease.incn");
     let mut layouts = RecordedLayouts::default();
-    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
-        .ok_or("missing continued runtime caller's checked spool")?;
-    let _spool = lease.install(directory, &mut layouts)?;
+    admit_fixture(&mut layouts, &mut module, SOURCE, BodyCustody::Publication)?;
     let inputs = SourceInputs {
         sources: vec![SOURCE.into()],
         files: vec![file.to_str().ok_or("invalid continued runtime source path")?.to_owned()],
@@ -957,7 +680,7 @@ fn compare_runtime_declaration_continuation(directory: &std::path::Path) -> Resu
     };
     let (fresh, fresh_tables) = PreparedOrdinaryFrames::prepare(&modules, inputs, 0, "library")?;
     assert!(resumed.0.owners().eq(fresh.owners()));
-    assert_eq!(resumed.0.body_input(0)?, fresh.body_input(0)?);
+    assert_eq!(resumed.0.body_inputs()?, fresh.body_inputs()?);
     assert_eq!(resumed.1.externals, fresh_tables.externals);
     Ok(())
 }
@@ -984,16 +707,14 @@ fn compare_compiled_runtime_frame(directory: &std::path::Path) -> Result<(), Box
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
     let file = directory.join("lease.incn");
     let mut layouts = RecordedLayouts::default();
-    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
-        .ok_or("missing runtime caller's checked spool")?;
-    let _spool = lease.install(directory, &mut layouts)?;
+    admit_fixture(&mut layouts, &mut module, SOURCE, BodyCustody::Lowering)?;
     let inputs = SourceInputs {
         sources: vec![SOURCE.into()],
         files: vec![file.to_str().ok_or("invalid runtime caller source path")?.to_owned()],
         recorded_layouts: Arc::new(layouts),
         ..Default::default()
     };
-    let (mut checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
+    let (checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
     assert_eq!(tables.externals, placed.externals);
     assert!(tables.externals.iter().any(|external| external.path == target));
     assert!(tables.externals.iter().all(|external| external.path != FACADE));
@@ -1003,54 +724,11 @@ fn compare_compiled_runtime_frame(directory: &std::path::Path) -> Result<(), Box
             .owners()
             .eq(placed.functions.iter().map(|frame| frame.name.as_str()))
     );
+    let bodies = checked.into_native_bodies(tables.source_enums, None)?;
     for (position, expected) in placed.functions.iter().enumerate() {
-        assert!(checked.body_input(position)?.is_some());
-        let (function, mut externals, instances, helpers) = checked.lower(
-            position,
-            NamespaceBodyDemand::OrdinaryFrame {
-                page_miss: "declared runtime fixture",
-            },
-        )?;
-        assert!(instances.is_empty() && helpers.is_empty());
-        let product = fold_native_product(function, &mut externals, tables.source_enums)?;
-        assert_eq!(&*product, &**expected);
+        assert!(bodies.input(position)?.is_some());
+        let (product, _) = bodies.open(position)?;
+        assert_eq!(&**product, &**expected);
     }
-    Ok(())
-}
-
-/// Staging transfers only the selected module, and a failed write preserves its original executable.
-#[test]
-fn checked_spool_retains_its_source_on_staging_failure() -> Result<(), Box<dyn std::error::Error>> {
-    use incan_lowering::RecordedLayouts;
-
-    use super::{CheckedUnitSpool, SOURCE, check_fixture};
-
-    let mut module = check_fixture(SOURCE)?;
-    let mut layouts = RecordedLayouts::default();
-    let authored: Vec<_> = module
-        .executable_roles()
-        .map(|(frame, _)| frame.block.stmts.len())
-        .collect();
-    let directory = tempfile::tempdir()?;
-    let absent = directory.path().join("uncreated");
-    assert!(CheckedUnitSpool::issue(&absent, &mut layouts, std::slice::from_mut(&mut module)).is_err());
-    assert!(
-        module
-            .executable_roles()
-            .map(|(frame, _)| frame.block.stmts.len())
-            .eq(authored.iter().copied())
-    );
-    let mut retained = check_fixture(SOURCE)?;
-    let modules = [&mut module, &mut retained];
-    let lease = CheckedUnitSpool::issue(directory.path(), &mut layouts, modules.into_iter().take(1))?
-        .ok_or("checked archive has no selected module")?;
-    let _reader = lease.install(directory.path(), &mut layouts)?;
-    assert!(module.executable_roles().all(|(frame, _)| frame.block.stmts.is_empty()));
-    assert!(
-        retained
-            .executable_roles()
-            .map(|(frame, _)| frame.block.stmts.len())
-            .eq(authored)
-    );
     Ok(())
 }

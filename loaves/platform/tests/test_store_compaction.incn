@@ -3,6 +3,7 @@
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_result
 from loaf.store import begin, commit, delete, get, put, snapshot
+from loaf.store.collection import collect_layouts
 from loaf.store.compaction import COMPACTION_BYTES, compact_bounded
 from loaf.store.disk import root as disk_root
 
@@ -27,4 +28,36 @@ pub def test_compaction_accounts_for_live_input_pages() -> Result[None, str]:
         assert store_result(get(report.snapshot, "c"))? == None
         if limit == 15000:
             assert report.peak_working_bytes > 7185, "the peak omits the live input page"
+    return Ok(None)
+
+
+pub def test_compaction_cuts_segments_by_working_bytes() -> Result[None, str]:
+    """Many small frames share one segment while the working budget holds them."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0)
+    mut transaction = begin(store_result(snapshot(store))?)
+    for index in range(600):
+        transaction = put(transaction, f"key-{index}", b"value")
+    _ = store_result(commit(transaction))?
+    report = store_result(compact_bounded(store, COMPACTION_BYTES))?
+    assert report.frames == 600 and report.segments == 1, "a segment was cut by its frame count"
+    assert report.peak_working_bytes <= report.working_bytes
+    return Ok(None)
+
+
+pub def test_collection_measures_the_live_bytes_of_retained_segments() -> Result[None, str]:
+    """Collection reports each retained segment's file bytes and the frame bytes current views still reach in it."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0)
+    large = "".join(list.repeat("x", 4096)).encode("utf-8")
+    _ = store_result(commit(put(put(begin(store_result(snapshot(store))?), "a", large), "b", large)))?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "c", b"z")))?
+    first = store_result(collect_layouts(store))?
+    _ = store_result(commit(delete(begin(store_result(snapshot(store))?), "a")))?
+    second = store_result(collect_layouts(store))?
+    # Only each segment's fixed header is outside its frames and their directory rows.
+    assert first.live_segment_bytes > 8192 and first.segment_bytes - first.live_segment_bytes < 64
+    # The deleted frame stays in the segment the other frame keeps, so only its bytes become dead.
+    dead = second.segment_bytes - second.live_segment_bytes
+    assert dead >= 4096 and second.live_segment_bytes > 4096, "the deleted frame was not counted as dead"
     return Ok(None)

@@ -114,6 +114,7 @@ mod test_cases;
 mod test_conftest;
 mod test_entries;
 mod test_groups;
+mod test_planning;
 mod test_unit;
 mod types;
 mod union_debug;
@@ -213,6 +214,7 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
     match args.first().map(String::as_str) {
         #[cfg(unix)]
         Some("--resident") => worker::serve(&args[1..]),
+        Some("--test-plan") => test_planning::request(&args[1..]),
         Some("--unit") => frontend::compile(&args[1..]),
         Some("--rustc-handoff") => rustc_process::serve(&args[1..]),
         Some("--select-native-carriers") => native_shared::governed::select(&args[1..]),

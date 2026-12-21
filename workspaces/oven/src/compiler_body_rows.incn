@@ -4,9 +4,13 @@ from std.fs import Path
 from compiler_rust_witnesses import RUST_READ_WITNESSES
 from compiler_signature_documentation import SIGNATURE_DOCUMENTATION_FILE
 from pub::internal_models.namespace_order import (
-    IMPORT_ORDER_FILE, LIBRARY_OWNER_OUTPUT_SUFFIX, NamespaceOrder, certified_namespace_order, ranked_output_suffix, read_import_closures,
+    IMPORT_ORDER_FILE,
+    LIBRARY_OWNER_OUTPUT_SUFFIX,
+    NamespaceOrder,
+    certified_namespace_order,
+    ranked_output_suffix,
+    read_import_closures,
 )
-
 from pub::internal_models.overload_members import LOOKUP_FILE, MethodReads, method_lookup_suffix, read_method_lookups
 from pub::internal_models.namespace_references import namespace_layout_output_directory
 from pub::internal_models.executable_scope import EXECUTABLE_SCOPE_DIRECTORY
@@ -57,7 +61,11 @@ def project_relative_source(source: str) -> bool:
     return true
 
 
-pub def compiled_namespace_order(path: Path, origin: str, namespaces: Borrowed[list[CompiledNamespaceValue]]) -> Result[Dict[str, NamespaceOrder], str]:
+pub def compiled_namespace_order(
+    path: Path,
+    origin: str,
+    namespaces: Borrowed[list[CompiledNamespaceValue]],
+) -> Result[Dict[str, NamespaceOrder], str]:
     """Bind fresh owners to verified import closures even when their entire namespace cannot be restored."""
     mut closures: Dict[str, list[str]] = {}
     if path.0.endswith(ranked_output_suffix()) and path.joinpath(IMPORT_ORDER_FILE).exists():
@@ -124,11 +132,13 @@ pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
         return Err("compiled body output is not a row directory")
     layout_directory = path.joinpath(namespace_layout_output_directory()).0
     scope_directory = path.joinpath(EXECUTABLE_SCOPE_DIRECTORY).0
-    entries = sorted([entry.0 for entry in io_result(path.iterdir())?
-        if entry.0 != layout_directory and entry.0 != scope_directory])
+    entries = sorted(
+        [entry.0 for entry in io_result(path.iterdir())? if entry.0 != layout_directory and entry.0 != scope_directory],
+    )
     order_file = path.joinpath(IMPORT_ORDER_FILE).0
-    has_order = order_file in entries and (
-        path.0.endswith(ranked_output_suffix()) or path.0.endswith(LIBRARY_OWNER_OUTPUT_SUFFIX)
+    has_order = (
+        order_file in entries
+        and (path.0.endswith(ranked_output_suffix()) or path.0.endswith(LIBRARY_OWNER_OUTPUT_SUFFIX))
     )
     rust_witness_file = path.joinpath(RUST_READ_WITNESSES).0
     documentation_file = path.joinpath(SIGNATURE_DOCUMENTATION_FILE).0
@@ -140,12 +150,15 @@ pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
     mut fallbacks: list[CompiledBodyFallback] = []
     mut namespaces: list[CompiledNamespaceValue] = []
     mut project_sources: Dict[str, str] = {}
+    mut eligible_owners: set[str] = set()
     mut previous_namespace = ""
     mut previous_value = ""
     mut previous_fallback = ""
     for entry in entries:
-        if entry in [rust_witness_file, documentation_file] or (has_order and entry == order_file) or (
-            has_members and entry == member_file
+        if (
+            entry in [rust_witness_file, documentation_file]
+            or (has_order and entry == order_file)
+            or (has_members and entry == member_file)
         ):
             continue
         row = Path(entry)
@@ -177,6 +190,7 @@ pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
                 if order <= previous_value:
                     return Err("compiled body value rows are not in canonical order")
                 previous_value = order
+                eligible_owners.add(order)
                 values.append(value)
             CompiledBodyOutput.Fallback(fallback) =>
                 identity = match fallback.identity:
@@ -186,13 +200,13 @@ pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
                 order = fallback.module + "\n" + fallback.name + "\n" + identity
                 if order <= previous_fallback:
                     return Err("compiled body fallback rows are not in canonical order")
-                if identity != "":
-                    for value in values:
-                        if value.module == fallback.module and value.identity == identity:
-                            return Err("compiled body fallback duplicates an eligible owner")
+                if identity != "" and fallback.module + "\n" + identity in eligible_owners:
+                    return Err("compiled body fallback duplicates an eligible owner")
                 previous_fallback = order
                 fallbacks.append(fallback)
-    return Ok(CompiledBodyRows(
-        outputs=CompiledBodyOutputs(namespaces=namespaces, values=values, fallbacks=fallbacks),
-        project_sources=project_sources,
-    ))
+    return Ok(
+        CompiledBodyRows(
+            outputs=CompiledBodyOutputs(namespaces=namespaces, values=values, fallbacks=fallbacks),
+            project_sources=project_sources,
+        ),
+    )

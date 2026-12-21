@@ -18,7 +18,7 @@ is ever removed here.
 
 from std.fs import Path
 from std.json import JsonValue
-from files import discard_file, json_text, make_directory, parse_json, read
+from files import discard_file, json_text, make_directory, parse_json, read_optional
 from json_fields import required_text
 from observation import now_seconds
 from publication import publish
@@ -251,7 +251,7 @@ pub def reserve(
     collectable: Callable[(Path) -> Result[Collectable, str]],
 ) -> Result[None, str]:
     """Admit a new attempt's expected `bytes` before it writes the staging directory `name`; see `admit`."""
-    record = Reservation(
+    mut record = Reservation(
         name=name,
         work=work,
         claim=claim,
@@ -278,12 +278,9 @@ pub def extend(
     """
     if bytes <= 0:
         return Ok(None)
-    mut record = Reservation(name=name, work=work, claim="", reserved=bytes, basis="exact", phase="sealing", created=0)
-    match read_record(record_file(store, name)):
-        Some(found) =>
-            record.claim = found.claim
-            record.created = found.created
-        None => record.created = now_seconds()
+    mut record = Reservation(
+        name=name, work=work, claim="", reserved=bytes, basis="exact", phase="sealing", created=now_seconds(),
+    )
     return admit(store, record, bytes, collectable)
 
 
@@ -294,7 +291,7 @@ pub def release(store: Path, name: str) -> None:
 
 def admit(
     store: Path,
-    record: Reservation,
+    mut record: Reservation,
     need: int,
     collectable: Callable[(Path) -> Result[Collectable, str]],
 ) -> Result[None, str]:
@@ -314,8 +311,15 @@ def admit(
     # 2. Maintenance runs at this lifecycle boundary only; warm selections never reach it. Its one reading of the
     #    records serves the decision too: nothing else admits while the lock is held.
     now = now_seconds()
-    maintained = maintain_held(store, policy, now)?
-    others = [reservation for reservation in maintained.remaining if reservation.name != record.name]
+    maintained = maintain_held(store, policy, now, ReservationAllocation.Competing(record.name))?
+    mut others: list[Reservation] = []
+    for reservation in maintained.remaining:
+        if reservation.name == record.name:
+            if record.phase == "sealing":
+                record.claim = reservation.claim
+                record.created = reservation.created
+        elif reservation.outstanding() > 0:
+            others.append(reservation)
     pressure = Pressure(
         store=store,
         work=record.work,
@@ -323,7 +327,7 @@ def admit(
         basis=record.basis,
         available=available_space(store)?,
         policy=policy,
-        others=[reservation for reservation in others if reservation.outstanding() > 0],
+        others=others,
         observed=now,
     )
     # 3. The record is published before the lock is released, so the next admission counts it.
@@ -335,23 +339,48 @@ def admit(
 
 
 pub def read_reservations(store: Path) -> Result[list[Reservation], str]:
-    """Every readable reservation record of `store`, with its owner's liveness and its staging bytes observed now."""
+    """Observe every reservation's owner and staging bytes, or refuse to report incomplete accounting."""
+    return observe_reservations(store, ReservationAllocation.Status)
+
+
+enum ReservationAllocation:
+    """Which staging allocations a reservation inventory needs for its operation."""
+
+    OwnersOnly
+    Status
+    Competing(str)
+
+    pub def measures(self, record: Borrowed[Reservation]) -> bool:
+        """Admission measures only a live competing staging writer with bytes still reserved."""
+        match self:
+            ReservationAllocation.OwnersOnly => return false
+            ReservationAllocation.Status => return true
+            ReservationAllocation.Competing(name) =>
+                return record.name != name and record.live and record.phase == "staging" and record.reserved > 0
+
+
+def observe_reservations(store: Path, allocation: ReservationAllocation) -> Result[list[Reservation], str]:
+    """Read each reservation once, measuring staging only when its allocation matters to the caller."""
     directory = reservations_root(store)
     mut found: list[Reservation] = []
-    if not directory.is_dir():
-        return Ok(found)
-    for entry in directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")?:
+    entries = match directory.iterdir():
+        Ok(items) => items
+        Err(error) =>
+            if error.kind == "not_found" and not directory.is_symlink():
+                return Ok(found)
+            return Err(f"{directory.0}: {error.message()}")
+    for entry in entries:
         if not entry.name().endswith(RECORD_SUFFIX) or entry.name().startswith("."):
             continue
-        # An unreadable record names no owner, so it neither holds space nor authorizes removing anything.
-        match read_record(entry):
+        # A writer can legitimately release its reservation after enumeration.
+        match read_record(entry)?:
             None => pass
-            Some(record) =>
-                mut observed = record.clone()
+            Some(mut record) =>
                 staged = store.joinpath("staging").joinpath(record.name)
-                observed.allocated = tree_bytes(staged)
-                observed.live = owner_live(record.claim, staged)
-                found.append(observed)
+                record.live = owner_live(record.claim, staged)
+                if allocation.measures(record):
+                    record.allocated = tree_bytes(staged)
+                found.append(record)
     return Ok(found)
 
 
@@ -367,35 +396,37 @@ def owner_live(claim: str, staged: Path) -> bool:
         Err(_) => return staged.is_dir()
 
 
-def read_record(path: Path) -> Option[Reservation]:
-    """A reservation record, when `path` holds a readable one."""
-    match read(path):
-        Err(_) => return None
-        Ok(text) =>
-            match parse_json(text):
-                Err(_) => return None
-                Ok(document) =>
-                    match record_of(document):
-                        Ok(record) => return Some(record)
-                        Err(_) => return None
+def read_record(path: Path) -> Result[Option[Reservation], str]:
+    """Authenticate a reservation under its exact staging name before using its accounting."""
+    match read_optional(path)?:
+        None => return Ok(None)
+        Some(text) =>
+            document = parse_json(text).map_err((reason) => f"invalid reservation {path.0}: {reason}")?
+            record = record_of(document).map_err((reason) => f"invalid reservation {path.0}: {reason}")?
+            if path.name() != record.name + RECORD_SUFFIX:
+                return Err(f"invalid reservation {path.0}: staging name differs from its record")
+            return Ok(Some(record))
 
 
 def record_of(document: JsonValue) -> Result[Reservation, str]:
     """Decode a reservation record; any missing field refuses it."""
     if required_text(document, "schema")? != RESERVATION_SCHEMA:
         return Err("another record schema")
-    return Ok(
-        Reservation(
-            name=required_text(document, "staging")?,
-            work=required_text(document, "work")?,
-            claim=required_text(document, "claim")?,
-            reserved=required_int(document, "reserved_bytes")?,
-            basis=required_text(document, "basis")?,
-            phase=required_text(document, "phase")?,
-            created=required_int(document, "created")?,
-            ended=required_int(document, "ended")?,
-        ),
+    record = Reservation(
+        name=required_text(document, "staging")?,
+        work=required_text(document, "work")?,
+        claim=required_text(document, "claim")?,
+        reserved=required_int(document, "reserved_bytes")?,
+        basis=required_text(document, "basis")?,
+        phase=required_text(document, "phase")?,
+        created=required_int(document, "created")?,
+        ended=required_int(document, "ended")?,
     )
+    if record.reserved < 0 or record.created < 0 or record.ended < 0:
+        return Err("negative byte count or time")
+    if record.phase not in ["staging", "sealing", "ended"] or record.basis not in ["estimate", "exact", "unknown"]:
+        return Err("unknown reservation phase or basis")
+    return Ok(record)
 
 
 def required_int(document: JsonValue, key: str) -> Result[int, str]:
@@ -458,7 +489,9 @@ pub def maintain(store: Path, policy: StoragePolicy, now: int) -> Result[int, st
     return Ok(maintain_held(store, policy, now)?.reclaimed)
 
 
-def maintain_held(store: Path, policy: StoragePolicy, now: int) -> Result[Maintained, str]:
+def maintain_held(
+    store: Path, policy: StoragePolicy, now: int, allocation: ReservationAllocation = ReservationAllocation.OwnersOnly,
+) -> Result[Maintained, str]:
     """
     Reclaim the private state of attempts that ended at least the policy's failed-attempt window ago; the caller
     holds the admission lock. Every record is read once: the reservations that remain are returned for the admission
@@ -471,7 +504,7 @@ def maintain_held(store: Path, policy: StoragePolicy, now: int) -> Result[Mainta
     4. Once the window has passed since that confirmation, the staging directory and its record are removed.
     """
     mut maintained = Maintained()
-    for record in read_reservations(store)?:
+    for record in observe_reservations(store, allocation)?:
         # 1. A live owner's attempt is never private state of an ended operation.
         if record.live:
             maintained.remaining.append(record)

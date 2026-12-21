@@ -30,7 +30,7 @@ from macro_grant_receipt import MacroGrantPaths
 from native_carriers import admit_carriers, driver_identity_reads, native_sdk
 from native_link_admission import link_object_mirror, publish_link_objects, stage_link_objects, withdraw_link_objects
 from native_macro_session import MacroSession
-from native_products import publish_native_product, verify_native_product
+from native_products import publish_native_product, publish_native_report, verify_native_product
 from observation import file_digest, query_status, trace
 from pub::incan_platform.children import ChildTerminal, CompilerPipe
 from pub::incan_platform.error_text import io_result
@@ -834,7 +834,5 @@ def publish_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[No
         verify_native_product(body_count)?
         publish_binary(Path(handoff.body_count_report), read_bytes(body_count)?)?
     if handoff.report != "":
-        for path in io_result(outputs.joinpath("report").iterdir())?:
-            if path.is_file() or path.name() == "admissions":
-                publish_native_product(path, Path(handoff.report).joinpath(path.name()))?
+        publish_native_report(outputs.joinpath("report"), Path(handoff.report))?
     return Ok(None)

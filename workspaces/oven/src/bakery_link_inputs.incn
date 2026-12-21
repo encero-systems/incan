@@ -1,0 +1,105 @@
+"""Collect the Bakery's native link inputs: keep the ones a retained unit still reads and remove the rest."""
+
+from std.fs import Path
+from bakery_records import Fact
+from bakery_registration import canonical_digest
+from darwin_debug_positions import debug_map_link_inputs
+from files import read_json
+from json_fields import required_text
+from native_link_admission import witness_products
+from pub::incan_platform.error_text import io_result
+from store_path_conversion import payload_path
+from target_selection import targets_apple
+
+const SHARED: str = "native-shared"
+const CONTENT: str = "link-inputs/sha256"
+const NATIVE_OBJECTS: str = ".native-objects.json"
+
+
+pub model LinkInputs:
+    """The content-named link inputs collection kept and removed, or why it kept them all."""
+
+    pub kept: int = 0
+    pub removed: int = 0
+    pub bytes: int = 0
+    pub deferred: str = ""
+
+
+pub def collect_link_inputs(
+    store: Path, facts: Borrowed[dict[str, list[Fact]]], expired: Borrowed[dict[str, bool]], producing: str,
+) -> Result[LinkInputs, str]:
+    """
+    Remove each native link input no retained unit reads. The caller holds the registration lock, so no producer
+    starts meanwhile, and names any producer already running, whose link may be writing inputs no record names yet.
+
+    1. While a producer runs, keep every input.
+    2. Name what retained units read: their native object lists and, on Apple targets, the debug maps of their debug
+       executables, which Oven reads again whenever it authors their debug view.
+    3. Remove every other content-named object or archive.
+    """
+    shared = store.joinpath(SHARED)
+    directory = shared.joinpath(CONTENT)
+    if not directory.is_dir():
+        return Ok(LinkInputs())
+    # 1. A running producer's inputs are named only once its unit is a record.
+    if producing != "":
+        return Ok(LinkInputs(deferred=producing))
+    # 2. An input list that cannot be read keeps every input rather than guessing.
+    apple = targets_apple()
+    mut named: set[str] = set()
+    for identity in facts.keys():
+        if identity in expired:
+            continue
+        for fact in facts[identity]:
+            if let Err(reason) = name_inputs(store, shared, fact, apple and debug_profile(fact.name), named):
+                return Ok(LinkInputs(deferred=reason))
+    # 3. Leave every file that is not a content-named input as it is.
+    return remove_unnamed(directory, named)
+
+
+def name_inputs(
+    store: Path, shared: Path, fact: Borrowed[Fact], debug_map: bool, mut named: set[str],
+) -> Result[None, str]:
+    """Add the link inputs one retained unit reads: its native object list, and its debug map if it has one."""
+    for file in fact.files:
+        if file.path.endswith(NATIVE_OBJECTS):
+            for product in witness_products(read_json(payload_path(store, file.digest))?, shared)?:
+                named.add(required_text(product, "sha256")? + ".o")
+        elif file.program and debug_map:
+            for name in debug_map_link_inputs(payload_path(store, file.digest))?:
+                named.add(name)
+    return Ok(None)
+
+
+def debug_profile(name: str) -> bool:
+    """Whether a unit name (package, version, kind, profile and features) is a debug build's."""
+    parts = name.split("\t")
+    return len(parts) > 3 and parts[3] == "debug"
+
+
+def remove_unnamed(directory: Path, named: Borrowed[set[str]]) -> Result[LinkInputs, str]:
+    """Remove each content-named object or archive no retained unit reads, and count what stays."""
+    mut result = LinkInputs()
+    for shard in io_result(directory.iterdir())?:
+        if shard.is_symlink() or not shard.is_dir():
+            continue
+        for input in io_result(shard.iterdir())?:
+            name = input.name()
+            if not link_input_name(name, shard.name()) or input.is_symlink() or not input.is_file():
+                continue
+            if name in named:
+                result.kept += 1
+                continue
+            size = io_result(io_result(input.stat())?.size())?
+            io_result(input.unlink())?
+            result.removed += 1
+            result.bytes += size
+    return Ok(result)
+
+
+def link_input_name(name: str, shard: str) -> bool:
+    """Whether a file is a content-named object or archive in its digest's shard."""
+    return (
+        len(name) == 66 and (name.endswith(".o") or name.endswith(".a")) and canonical_digest(name[:64])
+        and name[:2] == shard
+    )

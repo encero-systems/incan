@@ -1,0 +1,53 @@
+"""
+The project directory that owns a native selection, published in the selection's own view when the selection is
+written, so collection can retire a view whose project is gone without reading its capture history.
+"""
+
+from rust::std::path import Path as RustPath
+from std.fs import Path
+from std.primitives.crumb.values import Value
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Snapshot, get
+from pub::incan_platform.store.record_rows import StoreRow
+from engine_capture import BuildEpoch, InputRole
+
+pub const OWNER_KEY: str = "incan.engine.selection-owner/1"
+
+
+pub def capture_owner(epoch: Borrowed[BuildEpoch]) -> str:
+    """Find the nearest witnessed project directory, or the physical entry of a standalone capture."""
+    if len(epoch.roots) != 1 or not RustPath.new(epoch.roots[0]).is_absolute():
+        return ""
+    source = epoch.roots[0]
+    mut directory = ""
+    for input in epoch.inputs:
+        if input.role != InputRole.Manifest or not RustPath.new(input.path).is_absolute():
+            continue
+        candidate = Path(input.path).parent().0
+        if len(candidate) > len(directory) and RustPath.new(source).starts_with(RustPath.new(candidate)):
+            directory = candidate
+    return match directory == "":
+        true => source
+        false => directory
+
+
+pub def encode_owner(owner: str) -> Result[bytes, str]:
+    """The typed owner row of a selection's view."""
+    return store_result(owner_row().encode(OWNER_KEY, [Value.Text(owner)]))
+
+
+pub def stored_owner(selected: Snapshot) -> Result[Option[str], str]:
+    """The owner a view's selection published, or none for a view written before owners were published."""
+    match store_result(get(selected, OWNER_KEY))?:
+        None => return Ok(None)
+        Some(data) =>
+            cells = store_result(owner_row().decode(OWNER_KEY, data))?
+            if let Value.Text(owner) = cells[0]:
+                if owner != "":
+                    return Ok(Some(owner))
+            return Err(f"the selection owner of view {selected.view} is invalid")
+
+
+def owner_row() -> StoreRow:
+    """Identify the selection owner schema."""
+    return StoreRow.define(b"selown\x00", "incan.engine.selection-owner/1", [("owner", "string")])

@@ -19,6 +19,8 @@ from manifest_models import AuthorityLayer
 from unit import project_root_of
 from unit_options import Options
 from target_selection import output_profile, selected_target
+from error_text import intake_result
+from pub::incan_platform.error_text import io_result
 
 
 pub model ProgramPolicy:
@@ -47,7 +49,7 @@ pub def program_policy(options: Options, source: Path, command: str) -> Result[P
         project = Some(source)
     if not options.direct:
         if let Some(root) = project:
-            manifest = read_project(root, options.manifests).map_err((error) => error.message())?
+            manifest = intake_result(read_project(root, options.manifests))?
             intent = manifest.intent.authority
             apply_layer(policy, intent.project, root.0)
             if command in intent.environments:
@@ -58,10 +60,10 @@ pub def program_policy(options: Options, source: Path, command: str) -> Result[P
     if let Some(mode) = options.authority_mode:
         policy.mode = mode
     if len(options.allow) > 0:
-        cwd = Path.cwd().map_err((error) => error.message())?
+        cwd = io_result(Path.cwd())?
         policy.sources.append((cwd.0, options.allow))
     if let Some(file) = get_optional(str(AUTHORITY_CEILING_FILE)):
-        path = Path(file).resolve().map_err((error) => error.message())?
+        path = io_result(Path(file).resolve())?
         grants = [line.strip() for line in read(path)?.split("\n") if line.strip() != ""]
         policy.ceiling = Some((path.parent().0, grants))
     return Ok(policy)

@@ -1,0 +1,76 @@
+"""A project's shared library in the records engine: the Fact an ordinary compile seals, made from selected records."""
+
+from std.fs import Path
+from compiler_body_values import SelectedBodyPage
+from compiler_plan_reads import PlanReads
+from compiler_ranked_build import RankedBuildInputs
+from compiler_signature_documentation import SignatureDocSelection
+from engine_program_records import ProgramOutcome
+from engine_program_staging import RecordProgramRequest
+from home import dependency_artifact_dir
+from incan_units import Made
+from provider_body_work import ProviderBodyCount, ProviderBodyWork
+from unit import UnitDescription
+from unit_compiler import crate_name
+from unit_freshness import Key
+from unit_rust import LibraryRecords, obtain_recorded_library
+
+
+pub model LinkedLibrary:
+    """What compiling a program's shared library through its records left for the program: a refusal, or its work."""
+
+    # The compiler refused the library, so the program compiles its own source reach.
+    pub refused: bool = false
+    # The bodies it checked and the Rust units its dependencies built, which are part of the program's request.
+    pub bodies: ProviderBodyCount = ProviderBodyCount()
+    pub rust_units: int = 0
+    # The bodies it restored from records, and the functions it lowered and restored.
+    pub body_reuses: int = 0
+    pub lowered: int = 0
+    pub lowering_reuses: int = 0
+
+    pub def record(self, work: ProviderBodyWork) -> None:
+        """Count what the library checked and built with the program's other providers."""
+        work.record("shared project library", self.bodies)
+        for _ in range(self.rust_units):
+            work.record_rust_unit()
+
+    pub def add_to(self, mut program: BorrowedMut[ProgramOutcome]) -> None:
+        """Add what the library reused and lowered to the counts of the program that links it."""
+        program.body_reuses += self.body_reuses
+        program.plan_function_evaluations += self.lowered
+        program.plan_function_reuses += self.lowering_reuses
+
+
+pub def library_archive(unit: Borrowed[UnitDescription]) -> Path:
+    """Where a library unit's archive is stored: its artifact directory in its project, as every build stores it."""
+    directory = dependency_artifact_dir(unit.project_root, unit.package, unit.profile)
+    return directory.joinpath(f"lib{crate_name(unit)}.rlib")
+
+
+pub def recorded_library(
+    request: Borrowed[RecordProgramRequest], archive: Path, key: Key, pages: list[SelectedBodyPage],
+    ranked: Option[RankedBuildInputs], records: Path, plan_report: Path, recompile: bool, plan_reads: PlanReads,
+    documents: SignatureDocSelection,
+) -> Result[Made, str]:
+    """Obtain the request's library through the records route, reported as the engine reports an executable."""
+    selected = LibraryRecords(pages=pages, products=records, report=plan_report)
+    obtained = obtain_recorded_library(
+        request.store, request.unit, request.toolchain, archive, key, selected, ranked, plan_reads, recompile,
+        documents,
+    )?
+    completion = obtained.completion
+    evaluations = match obtained.baked or completion.code != 0:
+        true => 1
+        false => 0
+    bakes = match obtained.baked:
+        true => 1
+        false => 0
+    return Ok(Made(
+        code=completion.code, rejection=completion.rejection, launch=archive, evaluations=evaluations,
+        native_bakes=bakes, ranked_methods=obtained.ranked_methods,
+        ranked_rust_witnesses=obtained.ranked_rust_witnesses,
+        plan_module_selection_digest=completion.plan_module_selection_digest, fact=completion.library_fact,
+        transaction=completion.library_transaction, claim=obtained.claim,
+        registration=Some(obtained.registration), identity=obtained.identity, warnings=obtained.warnings,
+    ))

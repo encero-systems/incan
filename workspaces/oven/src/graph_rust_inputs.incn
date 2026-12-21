@@ -10,6 +10,7 @@ from files import make_directory, read
 from home import home
 from graph_exports import exported
 from invocation_identity import invocation_facts
+from observation import PassReads
 from rust_freshness import dependency_arguments, dependency_inputs, library_key, relocate_dependencies
 from toolchain import Toolchain, rust_compiler
 from unit_freshness import Key, fingerprint
@@ -23,6 +24,7 @@ pub def prior_export(
     toolchain: Toolchain,
     compiler: str,
     source_root: str,
+    source_pass: PassReads,
 ) -> Result[Option[Path], str]:
     """
     Reconcile the previous export's portable dep-info in this project before selecting any graph.
@@ -36,7 +38,8 @@ pub def prior_export(
             if let Some(evidence) = fact_file(store, fact, "inputs.d"):
                 directory = observations_directory(project)?
                 match library_key(
-                    project, directory, evidence, arguments, environment, [], toolchain, compiler, source_root=source_root,
+                    project, directory, evidence, arguments, environment, [], toolchain, compiler,
+                    source_root=source_root, source_pass=source_pass,
                 ):
                     Err(_) => pass
                     Ok(key) =>
@@ -122,6 +125,7 @@ pub def observed_key(
     toolchain: Toolchain,
     compiler: str,
     source_root: str,
+    source_pass: PassReads,
 ) -> Result[Key, str]:
     """Use the native producer's existing identity boundary for source, invocation, externs and observed environment."""
     return library_key(
@@ -134,6 +138,7 @@ pub def observed_key(
         toolchain,
         compiler,
         source_root=source_root,
+        source_pass=source_pass,
     )
 
 

@@ -41,6 +41,7 @@ pub def retire_missing_functions(
             changed[key.identity].append(key)
     if len(changed) == 0:
         return Ok(None)
+    census_by_module = checked_function_censuses(outputs, set([module for module in rechecked if module in changed]))
     mut retired: set[str] = set()
     for module in rechecked:
         if module not in changed:
@@ -63,30 +64,19 @@ pub def retire_missing_functions(
                         stage_delete(transaction, encode_record_key(key)?)
                 if old_counts[name] > current.get(name, 0):
                     touched.add(name)
-        mut rows = [value.name for value in outputs.values if value.module == module and value.identity.startswith("function:")]
-        mut known = set([value.identity for value in outputs.values if value.module == module])
-        mut ambiguous: set[str] = set()
-        for fallback in outputs.fallbacks:
-            if fallback.module == module:
-                match fallback.identity:
-                    Some(identity) =>
-                        known.add(identity)
-                        if identity.startswith("function:"):
-                            rows.append(fallback.name)
-                    None => ambiguous.add(fallback.name)
-        reported = name_counts(rows)
+        reported = census_by_module.get(module, CheckedFunctions())
         for name in sorted([facet for facet in touched]):
             # A present spelling needs every overload accounted for. A partial report or unidentified fallback
             # cannot certify that a prior identity disappeared. Kind-qualified facets belong to other producers.
-            if name == "" or ":" in name or name not in prior_names or name in ambiguous:
+            if name == "" or ":" in name or name not in prior_names or name in reported.ambiguous:
                 continue
-            if current.get(name, 0) != reported.get(name, 0):
+            if current.get(name, 0) != reported.names.get(name, 0):
                 continue
             source = owner_source_key(origin, module, name)
             for reader in readers_of(selected, [source], CHECKER_PROFILE)?:
                 if reader.family != "local" or reader.origin != origin or reader.identity_profile != IDENTITY_PROFILE:
                     continue
-                if not reader.identity.startswith("function:") or reader.identity in known:
+                if not reader.identity.startswith("function:") or reader.identity in reported.known:
                     continue
                 # Earlier receipt profiles could also read another owner's source. Retire only an owner whose
                 # admitted local receipt names this source as its sole owner-source input.
@@ -101,6 +91,36 @@ pub def retire_missing_functions(
     return retire_owners(selected, transaction, origin, retired)
 
 
+model CheckedFunctions:
+    """A module's reported overload counts, known identities, and spellings with unresolved fallbacks."""
+
+    pub names: Dict[str, int] = {}
+    pub known: set[str] = set()
+    pub ambiguous: set[str] = set()
+
+    pub def report(mut self, name: str, identity: str) -> None:
+        """Record one checked identity and count it when it names a free function."""
+        self.known.add(identity)
+        if identity.startswith("function:"):
+            self.names[name] = self.names.get(name, 0) + 1
+
+
+def checked_function_censuses(
+    outputs: Borrowed[CompiledBodyOutputs], modules: Borrowed[set[str]],
+) -> Dict[str, CheckedFunctions]:
+    """Visit each checked row and fallback once for the modules eligible for retirement."""
+    mut by_module: Dict[str, CheckedFunctions] = {module: CheckedFunctions() for module in modules}
+    for value in outputs.values:
+        if value.module in by_module:
+            by_module[value.module].report(value.name, value.identity)
+    for fallback in outputs.fallbacks:
+        if fallback.module in by_module:
+            match fallback.identity:
+                Some(identity) => by_module[fallback.module].report(fallback.name, identity)
+                None => by_module[fallback.module].ambiguous.add(fallback.name)
+    return by_module
+
+
 pub def retire_missing_methods(
     selected: Snapshot, mut transaction: Transaction, origin: str, changes: Borrowed[list[RecordKey]],
     outputs: Borrowed[CompiledBodyOutputs],
@@ -110,10 +130,10 @@ pub def retire_missing_methods(
     reports. Every method of such a declaration reads its source, so each was checked afresh in this request: one the
     compile does not name was removed, and its records stay as history, never again as a retained owner.
     """
-    mut changed: list[str] = []
-    for key in changes:
-        if key.origin == origin and key.family == "owner-source" and key.facet.split(":")[0] in ENCLOSING_KINDS:
-            changed.append(f"{key.identity}\t{key.facet}")
+    changed = [
+        key for key in changes
+        if key.origin == origin and key.family == "owner-source" and key.facet.split(":")[0] in ENCLOSING_KINDS
+    ]
     if len(changed) == 0:
         return Ok(None)
     mut named: set[str] = set([value.identity for value in outputs.values])
@@ -122,14 +142,15 @@ pub def retire_missing_methods(
             Some(identity) => named.add(identity)
             # A fallback without an identity cannot certify which methods are gone.
             None => return Ok(None)
-    slots = OutputSlots(origin=origin, identity_profile=body_identity_profile("local"))
     mut retired: set[str] = set()
-    for output in family_outputs(selected, "local", CHECKER_PROFILE, Some(slots))?:
-        identity = decode_record_key(output)?.identity
-        if identity.startswith("member/method:") and identity not in named:
-            for declared in changed:
-                fields = declared.split("\t")
-                if encloses(fields[0], fields[1], identity):
+    for input in select_edit_readers(selected, changed, [CHECKER_PROFILE], false)?.direct:
+        for reader in input.readers:
+            output = reader.output
+            if output.family != "local" or output.origin != origin or output.identity_profile != IDENTITY_PROFILE:
+                continue
+            identity = output.identity
+            if identity.startswith("member/method:") and identity not in named:
+                if encloses(input.input.identity, input.input.facet, identity):
                     retired.add(identity)
     return retire_owners(selected, transaction, origin, retired)
 

@@ -6,6 +6,7 @@ Each converter takes one failure type and renders it as the inline closure it re
 `pub::incan_platform.error_text`, shared with every consumer of the store.
 """
 
+from std.primitives.crumb.encoding_errors import BinaryError
 from std.encoding import EncodingError
 from std.hash import HashError
 from std.json import JsonError
@@ -80,6 +81,13 @@ pub def staged_outputs_result(
     result: Result[StagedCompilerOutputs, SnapshotFault],
 ) -> Result[StagedCompilerOutputs, str]:
     """A worker host's staged compiler outputs, or the staging fault as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def binary_result[T](result: Result[T, BinaryError]) -> Result[T, str]:
+    """Preserve the BinaryError boundary failure as its exact message."""
     match result:
         Ok(value) => return Ok(value)
         Err(error) => return Err(error.message())

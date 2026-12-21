@@ -88,6 +88,13 @@ pub enum CheckedProductRefusal:
     Unavailable(str)
 
 
+pub model CheckedInterfaces:
+    """One request's shared selected interfaces: alias bindings for its context and canonical package identities."""
+
+    pub bindings: list[str] = []
+    pub packages: Dict[str, str] = {}
+
+
 pub model UnitDescription:
     """One unit: its source, its package and every Loaf it reaches."""
 
@@ -153,6 +160,8 @@ pub model UnitDescription:
     pub project_library: Option[str] = None
     # The test modules a project's shared library leaves out, and which a test unit linking it compiles as its own.
     pub excluded_sources: list[str] = []
+    # Exact authored reach of the selected provider, held in memory for source ownership in Oven.
+    pub shared_provider_paths: Option[set[str]] = None
     # Whether a library is checked as its project's program is: a shared library publishes no API.
     pub program_checks: bool = false
     pub vocab_entry: Option[str] = None
@@ -178,6 +187,8 @@ pub model UnitDescription:
     pub runtime_sysroot: str = ""
     # Source-independent semantic context and private independently validated callable products.
     pub checked_context: Option[str] = None
+    # Request-local semantic provider identities shared by capture and checked-record publication; never serialized.
+    pub checked_interfaces: Option[Rc[CheckedInterfaces]] = None
     pub checked_products: Option[str] = None
     # Request-local evidence. It does not participate in the descriptor or unit key.
     pub checked_product_refusal: Option[CheckedProductRefusal] = None
@@ -214,6 +225,17 @@ pub model UnitDescription:
         if self.library_publication == "":
             return None
         return Some(self.library_publication)
+
+    pub def declared_registries(self) -> list[str]:
+        """The registry that this package and each authored dependency declares, for those that declare one."""
+        mut declared: list[str] = []
+        if let Some(registry) = self.registry_id:
+            declared.append(f"{self.package}\t{registry}")
+        for loaf in self.loaves:
+            if loaf.is_dependency():
+                if let Some(registry) = loaf.registry_id:
+                    declared.append(f"{loaf.name}\t{registry}")
+        return sorted(declared)
 
     pub def source_text(self, path: Path) -> Result[str, str]:
         """Read an already captured source from its request, or open a source that has no captured reading."""
@@ -531,6 +553,7 @@ def project_unit(
     preparation: Option[PreparationEvidence],
 ) -> Result[UnitDescription, str]:
     """Describe one project in the root's selected graph; dependency builds share its artifact layout."""
+    source_pass = PassReads()
     return Ok(
         UnitDescription(
             source=entry.0,
@@ -547,7 +570,8 @@ def project_unit(
             rust_crates=rust_crates_of(own, active.facets),
             contract_models=own.intent.contract_models,
             c_headers=own.intent.c_headers,
-            cloves=project_cloves(own, profile, active, projects, preparation)?,
+            cloves=project_cloves(own, profile, active, projects, preparation, source_pass)?,
+            source_pass=source_pass,
             c_archives=linked_archives(own.root, own.intent.c_targets)?,
             vocab_entry=own.intent.vocab_entry,
             toolchain_access=own.intent.toolchain_access,
@@ -564,6 +588,7 @@ def project_cloves(
     active: ActiveGraph,
     projects: Dict[str, LocalProject],
     preparation: Option[PreparationEvidence],
+    source_pass: PassReads,
 ) -> Result[list[CloveUnit], str]:
     """
     The project's own C facet and every reached project's, each compiled or reused as its own unit (RFC 159) under
@@ -577,7 +602,9 @@ def project_cloves(
         if let Some(facet) = project.intent.c_facet:
             match active.clove_at(root):
                 Some(selection) =>
-                    cloves.append(clove_unit(project.intent.name, root, facet, selection, profile, root, preparation)?)
+                    cloves.append(
+                        clove_unit(project.intent.name, root, facet, selection, profile, root, preparation, source_pass)?,
+                    )
                 None => return Err(f"Clove `{project.intent.name}`: the selected graph has no compile selection")
     return Ok(cloves)
 
@@ -595,49 +622,47 @@ def project_loaves(
     List a project's reachable Loaves, preserving direct aliases before transitive package names.
 
     1. Find every project reachable from this one through the active edges.
-    2. The direct dependencies come first, each under the alias this project names it by.
-    3. The transitive ones follow, each under its package name.
+    2. The direct Incan libraries come first, each under the alias this project names it by.
+    3. The transitive Incan libraries follow, each under its package name.
     4. The standard packages come last.
+
+    The native preparation graph binds Rust-only dependencies to their actual artifacts.
     """
     # 1. A unit links every project reachable through the active edges, however far.
     reached = reachable_roots(own.root, active)
     # 2. A direct dependency is named in the unit's source by the alias the project gave it.
     mut loaves: list[UnitLoaf] = []
-    mut direct: list[str] = []
+    mut direct: set[str] = set()
     for edge in active.edges:
         if edge.requester_root != own.root:
             continue
-        dependency = projects[edge.dependency_root]
-        directory = dependency_artifact_dir(artifact_root, dependency.intent.name, profile)
-        loaves.append(
-            UnitLoaf(
-                key=edge.alias,
-                name=dependency.intent.name,
-                dir=directory.0,
-                standard=false,
-                source_root=Some(source_root_of(dependency)?),
-                registry_id=dependency.intent.registry_id,
-            ),
-        )
-        direct.append(edge.dependency_root)
+        if let Some(loaf) = authored_dependency(projects[edge.dependency_root], edge.alias, artifact_root, profile)?:
+            loaves.append(loaf)
+        direct.add(edge.dependency_root)
     # 3. A transitive dependency is named by its package, since no alias of this project reaches it.
     for root in reached[1:]:
         if root in direct:
             continue
-        name = projects[root].intent.name
-        directory = dependency_artifact_dir(artifact_root, name, profile)
-        loaves.append(
-            UnitLoaf(
-                key=name,
-                name=name,
-                dir=directory.0,
-                standard=false,
-                source_root=Some(source_root_of(projects[root])?),
-                registry_id=projects[root].intent.registry_id,
-            ),
-        )
+        project = projects[root]
+        if let Some(loaf) = authored_dependency(project, project.intent.name, artifact_root, profile)?:
+            loaves.append(loaf)
     # 4. Every standard package is available, except the one the unit is.
     return Ok(loaves + standard_loaves(own.intent.name, profile, reader, selected_standard, loaves)?)
+
+
+def authored_dependency(
+    project: Borrowed[LocalProject], alias: str, artifact_root: str, profile: str,
+) -> Result[Option[UnitLoaf], str]:
+    """Describe the Incan facade only when this project has the library entry its producer builds."""
+    root = source_root_of(project)?
+    if not Path(root).joinpath("lib.incn").is_file():
+        return Ok(None)
+    name = project.intent.name
+    directory = dependency_artifact_dir(artifact_root, name, profile)
+    return Ok(Some(UnitLoaf(
+        key=alias, name=name, dir=directory.0, standard=false, source_root=Some(root),
+        registry_id=project.intent.registry_id,
+    )))
 
 
 def reachable_roots(start: str, active: ActiveGraph) -> list[str]:

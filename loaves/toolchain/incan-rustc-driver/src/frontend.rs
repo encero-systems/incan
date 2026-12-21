@@ -819,6 +819,7 @@ fn check_compilation_source(
     graph_body_output: Option<PathBuf>,
     collect_codegraph: bool,
     collected: Option<checked_program::CollectedAttempt>,
+    test_layout: Option<crate::test_unit::TestLayout>,
 ) -> Result<CheckedProgram, Box<dyn std::error::Error>> {
     let parent = tracing::Span::current();
     let check = incan_frontend::loaf_index::InstalledRecordReads::on_current_activation(move || {
@@ -834,6 +835,7 @@ fn check_compilation_source(
                 collect_codegraph,
                 false,
                 collected,
+                test_layout.as_ref(),
             )
         })
     });

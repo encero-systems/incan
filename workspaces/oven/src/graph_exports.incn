@@ -136,7 +136,7 @@ pub def publish_checked_rows(
     owner_marker = store_result(export_owner_shape().encode(identity, [Value.Text(view)]))?
     io_result(directory.joinpath(ROWS_REQUIRED).write_bytes(owner_marker))?
     prepared = prepare_seal(
-        store, identity, directory, "graph", export_name(identity, name), [], "checked graph export",
+        store, identity, directory, "graph", export_name(identity, name), [], "checked graph export", publishing=true,
     )?
     artifact = match fact_member(prepared.fact, ENTRY):
         Some(member) => member
