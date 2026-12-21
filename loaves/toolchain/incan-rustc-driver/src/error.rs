@@ -3,6 +3,16 @@
 /// A malformed plan must be rejected before any native compilation effect.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum PlanError {
+    /// Loaded native support re-exports storage from a different standard Loaf build than this unit selected.
+    #[error(
+        "native support library `{support}` was built against a different standard Loaf `{loaf}` (built against {built}, selected {selected}); rebuild the toolchain's native support against the selected standard Loaf"
+    )]
+    NativeSupport {
+        support: String,
+        loaf: String,
+        built: String,
+        selected: String,
+    },
     /// An index does not name a local in the containing function.
     #[error("function `{function}` refers to unknown local {index}")]
     UnknownLocal { function: String, index: i64 },

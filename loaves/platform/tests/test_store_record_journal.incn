@@ -6,8 +6,8 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from loaf.error_text import record_replay_result, store_io_result, store_result
 from loaf.store import (
-    BindingLookup, Snapshot, begin_compared, commit, durable_commits, lookup_binding_metadata,
-    read_counts, snapshot, stage_delete, stage_put,
+    BindingLookup, Snapshot, ViewRoot, begin_compared, commit, durable_commits, install_segment, locate_value,
+    lookup_binding_metadata, put, read_counts, read_frame, snapshot, stage_delete, stage_put, switch, Lookup,
 )
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.history_state import HistoryPolicy
@@ -18,7 +18,17 @@ from loaf.store.record_journal import (
 )
 from loaf.store.record_rows import StoreRow
 from loaf.store.replay_control import JOURNAL_PREFIX
-from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write
+from loaf.store.codec import (
+    EXPECT_ANY, KIND_VALUE, Write, encoded_frames, frame_digest, leaf_entries, matches_value_frame,
+)
+from loaf.store.segment_data import StagedValue, payload_copy_work, payload_hash_work
+from loaf.store.staged_values import stage_value
+from loaf.store.compaction import compact
+from loaf.store.files import index_failure
+from loaf.store.index import Entry, view_hash_work, write_index
+from loaf.store.frame_proofs import FRAME_PROOF_BYTES, frame_proof_usage
+from rust::std::mem import drop
+from loaf.store.path import StorePath
 
 
 pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_observation() -> Result[None, str]:
@@ -73,6 +83,8 @@ pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_obser
     println("unchanged observation: 0 frames read, 0 commits, 0 bytes written")
     verify_shared_revision()?
     verify_pre_index_batch_is_refused()?
+    verify_inline_value_digest()?
+    verify_immutable_frame_proof()?
     return verify_recreated_store()
 
 
@@ -158,13 +170,13 @@ def verify_shared_revision() -> Result[None, str]:
     original = RecordJournal.open(empty, "shared")
     cursor = store_result(original.cursor())?
     mut creation = begin_compared(empty)
-    creation.writes.append(Rc.new(Write(
+    creation.writes.append(Rc.new(Write.create(
         key="shared", kind=KIND_VALUE, value=b"one", expect=EXPECT_ANY, shared=true,
     )))
     store_result(original.observe(creation, {"shared"}))?
     first = store_result(commit(creation))?
     mut replacement = begin_compared(first)
-    replacement.writes.append(Rc.new(Write(
+    replacement.writes.append(Rc.new(Write.create(
         key="shared", kind=KIND_VALUE, value=b"two", expect=EXPECT_ANY, shared=true,
     )))
     store_result(RecordJournal.open(first, "shared").observe(replacement, {"shared"}))?
@@ -204,3 +216,131 @@ def revision(selected: Snapshot, key: str) -> Result[Option[str], str]:
     match store_result(lookup_binding_metadata(selected, key))?:
         BindingLookup.Present(binding) => return Ok(Some(binding.revision))
         _ => return Ok(None)
+
+
+def verify_inline_value_digest() -> Result[None, str]:
+    """The selected frame and returned binding use the same value digest for a new inline write."""
+    store = root().managed()
+    mut writes = begin_compared(store_result(snapshot(store))?)
+    value = b"inline value"
+    captured = StagedValue.create(value)
+    copies = payload_copy_work()
+    for _read in range(2):
+        match captured.payload_view():
+            Ok(Some(view)) => assert view.to_bytes() == value
+            _ => return Err("a staged value lent no view")
+    assert payload_copy_work() == copies, "reading a staged value copied its payload"
+    assert captured.copy_payload() == value
+    assert payload_copy_work() == (copies[0] + 1, copies[1] + len(value)), "an explicit copy went uncounted"
+    before = payload_hash_work()
+    known = captured.payload_digest()
+    assert payload_hash_work() == (before[0] + 1, before[1] + len(value))
+    owner = Write.from_value("inline", KIND_VALUE, captured, EXPECT_ANY)
+    assert frame_digest(b"", owner) == known
+    assert frame_digest(b"", owner) == known
+    _ = store_result(encoded_frames([Rc.new(owner)]))?
+    assert payload_hash_work() == (before[0] + 1, before[1] + len(value)), "encoding rehashed its captured owner"
+    stage_value(writes, "inline", captured)
+    selected = store_result(commit(writes))?
+    match store_result(locate_value(selected, "inline"))?:
+        None => return Err("inline write did not publish its frame")
+        Some(location) =>
+            assert location.inline_value
+            assert location.digest == known
+            assert store_result(matches_value_frame(owner, location))?
+            # A same-size edit first fails comparison, then encodes from the same owner without hashing it twice.
+            changed = Write.create(key="inline", kind=KIND_VALUE, value=b"inline edit!", expect=EXPECT_ANY)
+            before_edit = payload_hash_work()
+            assert not store_result(matches_value_frame(changed, location))?
+            _ = store_result(encoded_frames([Rc.new(changed)]))?
+            assert payload_hash_work() == (before_edit[0] + 1, before_edit[1] + len(value))
+            println(f"same-size payload comparison + encoding: 1 hash, {len(value)} bytes")
+            assert hexlify(location.digest) == hexlify(sha256.digest(value)), "inline frame stores a second digest"
+    match store_result(lookup_binding_metadata(selected, "inline"))?:
+        BindingLookup.Present(binding) =>
+            assert binding.semantic_digest == hexlify(sha256.digest(value))
+        _ => return Err("inline binding did not authenticate")
+    # An overridden value that is never compared or encoded incurs no digest work.
+    unused = StagedValue.create(b"unused")
+    before_unused = payload_hash_work()
+    mut overwritten = begin_compared(selected)
+    stage_value(overwritten, "inline", unused)
+    stage_put(overwritten, "inline", value)
+    _ = store_result(commit(overwritten))?
+    assert payload_hash_work()[0] == before_unused[0] + 1
+    assert payload_hash_work()[1] == before_unused[1] + len(value)
+    println("overwritten payload: 0 hashes, 0 bytes")
+    return verify_legacy_inline(store, selected)
+
+
+def verify_legacy_inline(store: StorePath, latest: Snapshot) -> Result[None, str]:
+    """Admit a legacy-format producer and preserve its binding through an explicit compaction."""
+    original = b"legacy value"
+    producer = Rc.new(Write.create(
+        key="legacy", kind=KIND_VALUE, value=original, expect=EXPECT_ANY, legacy_digest=true,
+    ))
+    before = payload_hash_work()
+    prefix = b"\x06\x00\x00\x00\x00\x00\x00\x00legacy"
+    first_digest = frame_digest(prefix, producer.as_ref())
+    assert frame_digest(prefix, producer.as_ref()) == first_digest
+    data, frames = store_result(encoded_frames([producer]))?
+    assert payload_hash_work() == (before[0] + 1, before[1] + len(prefix) + len(original))
+    println(f"legacy comparison + encoding: 1 hash, {len(prefix) + len(original)} bytes")
+    legacy = store_result(install_segment(store, store.joinpath("legacy-stage.seg"), data))?
+    inline = store_result(locate_value(latest, "inline"))?
+    mut entries = [Entry(key="inline", location=inline, child="")]
+    entries.extend(leaf_entries(frames, legacy))
+    index = store_result(write_index(store, store.joinpath("legacy-stage.pack"), entries).map_err(index_failure))?
+    seen = legacy_view(store, latest, index)?
+    expected_revision = hexlify(sha256.digest(b"\x06\x00\x00\x00\x00\x00\x00\x00legacylegacy value"))
+    assert revision(seen, "legacy")? == Some(expected_revision)
+    rewritten = store_result(compact(store))?
+    assert revision(rewritten, "legacy")? == Some(expected_revision)
+    assert revision(rewritten, "inline")? == revision(latest, "inline")?
+    match store_result(locate_value(rewritten, "legacy"))?:
+        Some(location) => assert not location.inline_value
+        None => return Err("compaction lost the legacy frame")
+    match store_result(lookup_binding_metadata(rewritten, "legacy"))?:
+        BindingLookup.Present(binding) => assert binding.semantic_digest == hexlify(sha256.digest(original))
+        _ => return Err("legacy inline binding did not authenticate")
+    return Ok(None)
+
+
+def legacy_view(store: StorePath, latest: Snapshot, index: str) -> Result[Snapshot, str]:
+    """Select the supplied legacy index using the normal locked publication boundary."""
+    _ = store_io_result(store.joinpath("locks/publication").store_lock_exclusive())?
+    return store_result(switch(store, latest, [ViewRoot(view=latest.view, root=index)], "legacy-fixture"))
+
+
+def verify_immutable_frame_proof() -> Result[None, str]:
+    """Authenticate once per live immutable owner; another key or a fresh mapping cannot borrow its receipt."""
+    store = root()
+    payload = b"owner proof"
+    selected = store_result(commit(put(begin_compared(store_result(snapshot(store))?), "owner", payload)))?
+    location = match store_result(locate_value(selected, "owner"))?:
+        Some(found) => found
+        None => return Err("the owner fixture has no frame")
+    before = view_hash_work()
+    held = match store_result(read_frame(store, "owner", location))?:
+        Lookup.Found(value) => value
+        _ => return Err("the owner fixture has no value")
+    first = view_hash_work()
+    assert first.calls - before.calls == 1 and first.bytes - before.bytes == len(payload)
+    _ = store_result(read_frame(store, "owner", location))?
+    warm = view_hash_work()
+    println(f"frame hash bytes: cold {first.bytes - before.bytes}, two reads {warm.bytes - before.bytes}")
+    assert warm.calls == first.calls and warm.bytes == first.bytes, "the same immutable owner was hashed twice"
+    assert read_frame(store, "another-key", location).is_err(), "a receipt ignored its full key"
+    assert frame_proof_usage().bytes <= FRAME_PROOF_BYTES
+    drop(held)
+    # With no surviving owner, replacing these bytes creates an independently authenticated mapping.
+    path = store.joinpath("segments").joinpath(location.segment + ".seg")
+    mut changed: list[u8] = [byte.saturating_resize[u8]() for byte in store_io_result(path.store_read_bytes())?]
+    changed[len(changed) - 1] = 0u8
+    store_io_result(path.store_write_bytes(changed))?
+    fresh = view_hash_work()
+    assert read_frame(store, "owner", location).is_err(), "a fresh mapping reused the prior owner's proof"
+    after = view_hash_work()
+    assert after.calls - fresh.calls == 1 and after.bytes - fresh.bytes == len(payload)
+    println(f"frame authentication: cold {len(payload)} bytes, retained owner 0, independent changed owner {len(payload)}")
+    return Ok(None)

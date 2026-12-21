@@ -591,7 +591,7 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
     command.current_dir(directory.0)
     settings = Path(f"{endpoint.ready}.retention")
     write(settings, json_text(JsonValue.array([
-        JsonValue.string(directory.joinpath("worker-retention").0),
+        JsonValue.string(directory.joinpath("worker-retention").joinpath(endpoint.generation).0),
         JsonValue.int(retention_budget()?),
         JsonValue.string(endpoint.lock),
         JsonValue.string(retirement_receipts(endpoint).0),

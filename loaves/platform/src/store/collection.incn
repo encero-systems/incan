@@ -208,6 +208,44 @@ class LeaseManifests:
         return Ok(None)
 
 
+pub model PayloadMarking:
+    """The owning record families and payload witnesses admitted during this collection."""
+
+    pub prefixes: list[str] = []
+    pub known: PayloadWitnesses = PayloadWitnesses()
+    pub references: Option[Callable[(str, bytes) -> Result[list[str], StoreError]]] = None
+
+
+pub class PayloadWitnesses:
+    """Keep the caller's checked payload projections within the collector's working allowance."""
+
+    entries: dict[str, Arc[list[str]]] = {}
+    pub bytes: int = 0
+
+    pub def remember(mut self, frame: str, digests: list[str]) -> Result[None, StoreError]:
+        """Charge a frame's compact ownership once, before retaining it through collection."""
+        if frame in self.entries:
+            return Ok(None)
+        mut total = inventory_bytes(frame)
+        for digest in digests:
+            total += inventory_bytes(digest)
+        if total > COLLECTION_WORK_BYTES - self.bytes:
+            return Err(failure(StoreFailure.Busy, frame, "payload witnesses exceed collection working allowance"))
+        self.bytes += total
+        self.entries[frame] = Arc.new(digests)
+        return Ok(None)
+
+    pub def find(self, frame: str) -> Option[Arc[list[str]]]:
+        """Share the exact checked witness without copying the digests."""
+        return self.entries.get(frame)
+
+
+pub def payload_frame(key: str, location: Location) -> str:
+    """Bind the owner key and digest kind to the immutable extent that authenticated the ownership."""
+    binding = frame_identity(key, location.digest, location.tombstone, location.inline_value)
+    return f"{binding}:{location.segment}:{location.offset}:{location.length}"
+
+
 pub def collect_layouts(root: Path) -> Result[Reclaimed, StoreError]:
     """
     Reclaim superseded manifests, index pages and segments while preserving every current view and live old reader.

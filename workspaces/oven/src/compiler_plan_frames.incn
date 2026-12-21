@@ -1,13 +1,13 @@
 """Selected Plan page transport and native admission notes."""
 
-from std.encoding.hex import hexlify
-from std.fs import Path
-from std.primitives.hash import sha256
+from std.encoding.hex import hexlify, unhexlify
+from std.fs import MappedView, Path
 from pub::incan_mir_plan import (
     ADMITTED_MODULE_NOTE, MAX_PLAN_MODULE_SELECTION_BYTES, POSITIONED_MODULE_PAGE, WHOLE_ADMISSION_SELECTOR,
     WholeModuleAdmission, decode_whole_module_admission,
 )
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.store.index import view_digest
 from pub::internal_models_bindings import single_row_reference_prefix
 from compiler_native_interface import INDEX as INTERFACE_INDEX, PART as INTERFACE_PART, index_parts
 from files import parse_json, read, read_bytes
@@ -27,19 +27,35 @@ pub def stage_checked_ranges(staging: Path, cache: Path) -> Result[None, str]:
             if line == "":
                 continue
             fields = line.split("\t")
-            if len(fields) != 4:
+            if len(fields) != 7:
                 return Err("malformed checked graph range")
             segment, offset, length, digest = fields[0], fields[1], fields[2], fields[3]
-            if not canonical_digest(digest):
-                return Err("checked graph range has no canonical digest")
-            name = digest + ".seg"
-            publish_native_plan_frame(cache.joinpath(name), Path(segment), offset, length, digest)?
+            if not canonical_digest(digest) or not canonical_digest(fields[4]):
+                return Err("checked graph range has no canonical digest or exchange name")
+            name = fields[4] + ".seg"
+            key = checked_range_key(fields[5], fields[6])?
+            publish_native_plan_frame(cache.joinpath(name), Path(segment), offset, length, digest, key)?
             kept.add(name)
         io_result(inventory.unlink())?
     for frame in io_result(cache.iterdir())?:
         if frame.name() not in kept:
             io_result(frame.unlink())?
     return Ok(None)
+
+
+def checked_range_key(kind: str, key: str) -> Result[Option[bytes], str]:
+    """The exchange identifies which extent to hash and supplies the expected key of an inline value."""
+    match kind:
+        "frame" =>
+            if key == "-":
+                return Ok(None)
+        "inline-value" =>
+            if key != "":
+                return unhexlify(key).map((value) => Some(value)).map_err(
+                    (_) => "checked graph range has no valid inline key",
+                )
+        _ => pass
+    return Err("checked graph range has an invalid digest kind")
 
 
 pub def stage_native_plan_frames(records: Path, cache: Path, prepared: Option[Path] = None) -> Result[None, str]:
@@ -106,7 +122,9 @@ def selected_native_frames(admissions: Path) -> Result[Dict[str, str], str]:
     return Ok(selected)
 
 
-def publish_native_plan_frame(frame: Path, segment: Path, start: str, size: str, digest: str) -> Result[None, str]:
+def publish_native_plan_frame(
+    frame: Path, segment: Path, start: str, size: str, digest: str, key: Option[bytes] = None,
+) -> Result[None, str]:
     """Transfer one bounded range once per grant while keeping its original Bakery segment private."""
     if frame.is_file():
         return Ok(None)
@@ -114,13 +132,35 @@ def publish_native_plan_frame(frame: Path, segment: Path, start: str, size: str,
     length = parse_json(size)?.as_int().unwrap_or(-1)
     if offset < 0 or length <= 0 or length > int(MAX_PLAN_MODULE_SELECTION_BYTES):
         return Err("selected Plan frame range is invalid")
-    file = io_result(segment.open("rb"))?
-    _ = io_result(file.seek(offset, 0))?
-    bytes = io_result(file.read_exact(length))?
-    actual = hexlify(sha256.digest(bytes))
-    if actual != digest:
+    mapping = io_result(segment.map_read())?
+    extent = match mapping.view(offset, length):
+        Some(view) => view
+        None => return Err("selected Plan frame range extends past its segment")
+    authenticated = match key:
+        Some(expected) => checked_range_value(extent, expected)?
+        None => extent.clone()
+    if hexlify(view_digest(authenticated)) != digest:
         return Err("selected Plan frame changed before the native compiler could read it")
-    return publish_binary(frame, bytes)
+    return publish_binary(frame, extent.to_bytes())
+
+
+def checked_range_value(frame: MappedView, expected: bytes) -> Result[MappedView, str]:
+    """Check the complete inline key and select only the value bytes for digest verification."""
+    expected_size: u64 = len(expected).wrapping_resize()
+    match frame.read_u64_le(0):
+        Some(size) =>
+            if size != expected_size:
+                return Err("selected checked range has another key length")
+        None => return Err("selected checked range has no key length")
+    match frame.slice(8, len(expected)):
+        Some(key) =>
+            if key.to_bytes() != expected:
+                return Err("selected checked range has another key")
+        None => return Err("selected checked range key extends past its frame")
+    prefix = 8 + len(expected)
+    match frame.slice(prefix, frame.len() - prefix):
+        Some(value) => return Ok(value)
+        None => return Err("selected checked range value extends past its frame")
 
 
 pub def canonical_digest(value: str) -> bool:

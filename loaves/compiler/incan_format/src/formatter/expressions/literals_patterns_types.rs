@@ -5,6 +5,8 @@ use super::{
     Type, UnaryOp, escape_string,
 };
 
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
 impl Formatter {
     // ---- Literals ----
 
@@ -16,13 +18,14 @@ impl Formatter {
             Literal::Float(fl) => self.writer.write(&fl.repr),
             Literal::Decimal(dl) => self.writer.write(&dl.repr),
             Literal::String(s) => {
-                self.writer.write("\"");
-                self.writer.write(&escape_string(s));
-                self.writer.write("\"");
+                let delimiter = self.writer.config().quote_style.delimiter().unwrap_or("\"");
+                self.writer.write(delimiter);
+                self.writer.write(&escape_string(s, delimiter));
+                self.writer.write(delimiter);
             }
             Literal::Bytes(b) => {
                 self.writer.write("b\"");
-                for byte in b {
+                for &byte in b {
                     // A quote or backslash byte is printable, so writing it raw closed the literal early or began a
                     // bogus escape: `b"a\\"b"` came back as `b"a"b"`, which no longer parses. Both need escaping
                     // before the printable-range shortcut, exactly as the string arm escapes through
@@ -30,8 +33,12 @@ impl Formatter {
                     match byte {
                         b'"' => self.writer.write("\\\""),
                         b'\\' => self.writer.write("\\\\"),
-                        _ if *byte >= 32 && *byte < 127 => self.writer.write(&(*byte as char).to_string()),
-                        _ => self.writer.write(&format!("\\x{:02x}", byte)),
+                        b' '..=b'~' => self.writer.write_char(char::from(byte)),
+                        _ => {
+                            self.writer.write("\\x");
+                            self.writer.write_char(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+                            self.writer.write_char(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+                        }
                     }
                 }
                 self.writer.write("\"");
@@ -206,7 +213,9 @@ impl Formatter {
 
     /// Preserve source-sensitive literal patterns before emitting the pattern's structural syntax.
     pub(in crate::formatter) fn format_spanned_pattern(&mut self, pattern: &Spanned<Pattern>) {
-        if matches!(pattern.node, Pattern::Literal(Literal::String(_))) && self.write_source_string(pattern.span) {
+        if let Pattern::Literal(Literal::String(value)) = &pattern.node
+            && self.write_source_string(pattern.span, value)
+        {
             return;
         }
         self.format_pattern(&pattern.node);

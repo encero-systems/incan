@@ -6,13 +6,16 @@ from loaf.store import (
     HOME_VIEW, begin, begin_request_reads, commit, end_request_reads, lookup_members, read_counts,
     snapshot, stage_delete, stage_put,
 )
+from loaf.store.codec import value_length
 from loaf.store.disk import root as disk_root
 from loaf.store.files import index_failure
-from loaf.store.index import page_file, read_page
+from loaf.store.index import (
+    Entry, IndexCursor, Location, page_cache_usage, page_directory, page_file, read_page, view_hash_work, write_index,
+)
 from loaf.store.memory import root
 from loaf.store.page_request import observed_page_backings
 from loaf.store.path import StorePath
-from loaf.store.view_layers import layered_view, register_layer
+from loaf.store.view_layers import layered_view, register_layer, visible_value_length
 
 
 pub def test_member_pages_seek_the_range_and_resume_after_the_last_emitted_key() -> Result[None, str]:
@@ -46,10 +49,40 @@ pub def test_member_pages_seek_the_range_and_resume_after_the_last_emitted_key()
     return Ok(None)
 
 
+pub def test_a_value_length_comes_from_its_index_entry_without_opening_its_frame() -> Result[None, str]:
+    """A live value's length, in the layer or inherited from its base, comes from the index; a tombstone has none."""
+    store = root()
+    let from_base: bytes = b"from the base"
+    let in_layer: bytes = b"written in the layer"
+    mut base = begin(store_result(snapshot(store))?)
+    stage_put(base, "inherited", from_base)
+    stage_put(base, "removed", b"retired in the layer")
+    _ = store_result(commit(base))?
+    name = store_result(layered_view("local", HOME_VIEW))?
+    store_result(register_layer(store, name))?
+    mut edits = begin(store_result(snapshot(store, name))?)
+    stage_put(edits, "own\tkey", in_layer)
+    stage_delete(edits, "removed")
+    _ = store_result(commit(edits))?
+    selected = store_result(snapshot(store, name))?
+
+    before = read_counts()
+    own = store_result(visible_value_length(selected, "own\tkey"))?
+    inherited = store_result(visible_value_length(selected, "inherited"))?
+    assert own == Some(len(in_layer)), f"the layer's value has length {own}"
+    assert inherited == Some(len(from_base)), f"the inherited value has length {inherited}"
+    assert store_result(visible_value_length(selected, "removed"))? is None, "a tombstone has a length"
+    assert store_result(visible_value_length(selected, "absent"))? is None, "an absent key has a length"
+    assert read_counts().records == before.records, "a length read opened a frame"
+    assert value_length("any key", Location.shared_value("segment", 4096, b"")) == 4096
+    return Ok(None)
+
+
 pub def test_checked_page_admission_belongs_to_the_requested_backing() -> Result[None, str]:
     """A warm page cannot admit an absent pack or a replacement first seen by another request."""
     scratch = io_result(TemporaryDirectory.try_new())?
     for store in [root(), disk_root(scratch.path().0)]:
+        check_shared_cursor_proofs(store.joinpath("cursor-proofs"))?
         check_replaced_backing(store)?
     return Ok(None)
 
@@ -124,3 +157,49 @@ def replace_inside_request(store: StorePath, index: str, path: StorePath, replac
     _ = store_io_result(replacement.store_replace(path))?
     _ = store_result(read_page(store, index).map_err(index_failure))?
     return Ok(None)
+
+
+def check_shared_cursor_proofs(store: StorePath) -> Result[None, str]:
+    """Independent cursors share a request's checked page metadata, but a fresh request authenticates again."""
+    location = Location.shared_value("".join(list.repeat("0", 64)), 1, list.repeat(0u8, 32))
+    names = sorted([f"member-{number}" for number in range(256)])
+    entries = [Entry(key=key, location=Some(location), child="") for key in names]
+    store_io_result(page_directory(store).store_mkdir(true, true))?
+    index = store_result(write_index(store, store.joinpath("stage"), entries).map_err(index_failure))?
+    before = view_hash_work().bytes
+    capacity = page_cache_usage().bytes()
+    begin_request_reads()
+    mut deferred = IndexCursor.open(store, index, "member-")
+    first = walk_cursor(store, index)
+    cold = view_hash_work().bytes
+    second = walk_cursor(store, index)
+    warm = view_hash_work().bytes
+    end_request_reads()
+    assert first? == 256 and second? == 256
+    println(f"cursor page hashing: cold={cold - before}, two walks={warm - before}")
+    assert cold > before, "the first cursor did not authenticate its pages"
+    assert warm == cold, "the next cursor rehashed its request's immutable page owner"
+    assert page_cache_usage().bytes() == capacity, "a streaming cursor enrolled owned page copies"
+    assert count_cursor(deferred)? == 256
+    after_deferred = view_hash_work().bytes
+    assert after_deferred - warm == cold - before, "a cursor retained a dead request's page proof"
+    begin_request_reads()
+    fresh = walk_cursor(store, index)
+    end_request_reads()
+    assert fresh? == 256
+    assert view_hash_work().bytes - after_deferred == cold - before, "a fresh request reused another owner's proof"
+    return Ok(None)
+
+
+def walk_cursor(store: StorePath, index: str) -> Result[int, str]:
+    """Consume a streaming walk without requesting an owned cached-page copy."""
+    mut cursor = IndexCursor.open(store, index, "member-")
+    return count_cursor(cursor)
+
+
+def count_cursor(mut cursor: IndexCursor) -> Result[int, str]:
+    """Count an existing cursor, including one created before its outer request ended."""
+    mut count = 0
+    while store_result(cursor.next().map_err(index_failure))? is not None:
+        count += 1
+    return Ok(count)

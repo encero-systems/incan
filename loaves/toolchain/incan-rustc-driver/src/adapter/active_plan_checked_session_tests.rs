@@ -281,7 +281,8 @@ fn native_session_compiles_the_same_checked_receipt_in_either_process() -> Resul
         };
     }
     let directory = tempfile::tempdir()?;
-    let directory = directory.path();
+    let root = directory.path().canonicalize()?;
+    let directory = root.as_path();
     let module = check_fixture_for(SOURCE, Some("proof")).map_err(|why| format!("check fixture source: {why}"))?;
     issue_fixture_module(directory, SOURCE, module).map_err(|why| format!("issue fixture receipt: {why}"))?;
     std::fs::create_dir(directory.join("fresh"))?;

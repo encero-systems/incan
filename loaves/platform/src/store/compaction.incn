@@ -101,7 +101,7 @@ class CompactionWriter:
             _ = read_frame(self.root, entry.key, location)?
         else:
             write = Some(Rc.new(self.read(entry.key, location)?))
-        identity = frame_identity(entry.key, location.digest, location.tombstone)
+        identity = frame_identity(entry.key, location.digest, location.tombstone, location.inline_value)
         self.pending.append(PendingFrame(view=view, identity=identity, entry=entry, write=write))
         self.buffered += cost
         self.peak = max([self.peak, self.buffered + cursor_bytes])
@@ -127,7 +127,8 @@ class CompactionWriter:
             name = install_segment(self.root, self.staged.joinpath("base.seg"), data)?
             for entry in leaf_entries(encoded, name):
                 if let Some(location) = entry.location:
-                    by_binding[frame_identity(entry.key, location.digest, location.tombstone)] = entry
+                    identity = frame_identity(entry.key, location.digest, location.tombstone, location.inline_value)
+                    by_binding[identity] = entry
             self.segments += 1
         mut batches: dict[str, list[Entry]] = {}
         for frame in self.pending:
@@ -158,8 +159,12 @@ class CompactionWriter:
     def read(self, key: str, location: Location) -> Result[Write, StoreError]:
         """Copy the exact checked input payload into this bounded batch."""
         match read_frame(self.root, key, location)?:
-            Lookup.Found(value) => return Ok(Write(key=key, kind=KIND_VALUE, value=owned(value), expect=EXPECT_ANY))
-            Lookup.Deleted => return Ok(Write(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY))
+            Lookup.Found(value) =>
+                return Ok(Write.create(
+                    key=key, kind=KIND_VALUE, value=owned(value), expect=EXPECT_ANY,
+                    legacy_digest=not location.inline_value,
+                ))
+            Lookup.Deleted => return Ok(Write.create(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY))
             Lookup.Absent => return Err(failure(StoreFailure.Integrity, key, "an index frame disappeared"))
 
 

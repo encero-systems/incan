@@ -10,8 +10,8 @@ use incan_lang::interop::{
 
 use super::{
     HEADER_LENGTH, LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts,
-    RUST_ABI_CACHE_PRE_DIGEST, RUST_ABI_CACHE_VERSION, RustAbiCache, RustAbiCacheError, SHIPPED_INDEX_VERSION,
-    ShippedRustAbiCache, encode_native_facts, encode_rust_abi_cache, pack, section_lengths, unpack,
+    RUST_ABI_CACHE_VERSION, RustAbiCache, RustAbiCacheError, SHIPPED_INDEX_VERSION, ShippedRustAbiCache,
+    encode_native_facts, encode_rust_abi_cache, pack, section_lengths, unpack,
 };
 
 /// Alter only the physical dictionary's hash for the selected declaration kind, leaving its cells intact.
@@ -763,7 +763,7 @@ const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &
                 RustAbiCache::decode_shipped(legacy),
                 Err(RustAbiCacheError::Unextractable(version)) if version == SHIPPED_INDEX_VERSION - 1
             ));
-            for version in SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_PRE_DIGEST {
+            for version in SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_VERSION {
                 let stale_paths = match RustAbiCache::decode_shipped(predecessor_index(&current, version)?)? {
                     ShippedRustAbiCache::Previous(paths) => paths,
                     ShippedRustAbiCache::Current(_) => {
@@ -772,13 +772,13 @@ const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &
                 };
                 assert_eq!(stale_paths, items.keys().cloned().collect());
             }
-            let mut compatible = current.clone();
-            compatible[0..4].copy_from_slice(&RUST_ABI_CACHE_PRE_DIGEST.to_le_bytes());
+            // A linked cache is read only at the version its own toolchain writes; an earlier one is refused.
+            let mut previous = current.clone();
+            previous[0..4].copy_from_slice(&(RUST_ABI_CACHE_VERSION - 1).to_le_bytes());
             assert!(matches!(
-                RustAbiCache::decode_shipped(compatible)?,
-                ShippedRustAbiCache::Current(_)
+                RustAbiCache::decode(&previous),
+                Err(RustAbiCacheError::Version(version)) if version == RUST_ABI_CACHE_VERSION - 1
             ));
-
             let mut newer = current;
             newer[0..4].copy_from_slice(&(RUST_ABI_CACHE_VERSION + 1).to_le_bytes());
             let error = match RustAbiCache::decode_shipped(newer) {
@@ -788,6 +788,12 @@ const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &
             assert!(
                 matches!(error, RustAbiCacheError::Version(version) if version == RUST_ABI_CACHE_VERSION + 1),
                 "{error}"
+            );
+            // A linked cache of another version is refused, never extracted again, so the message names the fix.
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("version {}", RUST_ABI_CACHE_VERSION + 1)) && message.contains("relink"),
+                "{message}"
             );
             Ok(())
         },

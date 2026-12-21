@@ -32,3 +32,6 @@ thiserror = { loaf = "crates-io/thiserror", version = "2.0" }
 # Lowering tests write plan and record fixtures under a temporary root.
 [tool.incan.authority.environments.test]
 allow = ["host.fs.read", "host.fs.write", "host.env.read"]
+
+[envs.test.dependencies]
+incan_test_rows = { path = "../../kernel/incan_test_rows" }

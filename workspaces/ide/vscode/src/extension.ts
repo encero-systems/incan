@@ -144,7 +144,7 @@ async function checkIncanFile(uri?: vscode.Uri) {
     });
     
     terminal.show();
-    terminal.sendText(`${shellQuote(compiler.command)} ${shellQuote(filePath)}`);
+    terminal.sendText(`${shellQuote(compiler.command)} check ${shellQuote(filePath)}`);
 }
 
 export function activate(context: vscode.ExtensionContext) {

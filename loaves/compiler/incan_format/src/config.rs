@@ -15,12 +15,26 @@ pub struct FormatConfig {
     pub trailing_commas: bool,
 }
 
-/// Quote style for string literals
+/// Delimiter policy for ordinary single-line string literals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteStyle {
+    /// Prefer double quotes where changing the delimiter preserves the literal's value.
     Double,
+    /// Prefer single quotes where changing the delimiter preserves the literal's value.
     Single,
+    /// Keep the authored token. AST-only formatting uses double quotes when no source token is available.
     Preserve,
+}
+
+impl QuoteStyle {
+    /// Return the preferred delimiter, or leave the authored delimiter in place.
+    pub(crate) fn delimiter(self) -> Option<&'static str> {
+        match self {
+            Self::Double => Some("\""),
+            Self::Single => Some("'"),
+            Self::Preserve => None,
+        }
+    }
 }
 
 impl Default for FormatConfig {

@@ -8,11 +8,16 @@ use super::stable_link::{
 use crate::byte_lengths::recorded_length;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+#[path = "saved_link_slots.rs"]
+mod saved_link_slots;
+
+use saved_link_slots::SavedSlots;
 
 pub(crate) const PREDECESSOR_LOCATOR: &str = "native-link-predecessor.json";
 const PRODUCT_LIMIT: u64 = 4 * 1024 * 1024;
@@ -160,61 +165,226 @@ fn legacy_products(selected: LegacyLink, native_store: &Path, incremental: &Path
     prior
 }
 
-/// Discover local saved slots and authenticate them against the digest in the independently selected witness.
+/// Keep work counts with the collection so a trace distinguishes direct probes from predecessor recovery.
+#[derive(Default)]
+struct SlotWork {
+    probes: usize,
+    sessions: usize,
+}
+
+/// One observed local slot and the memo of its exact file generation.
+struct ObservedSlot {
+    relative: PathBuf,
+    path: PathBuf,
+    metadata: fs::Metadata,
+    memo: RegularDigestMemo,
+    digest: Option<String>,
+    rejected: Option<String>,
+}
+
+impl ObservedSlot {
+    /// Observe one named regular slot and consult its memo once.
+    fn open(root: &Path, relative: &Path, name: &str, store: &Path, work: &mut SlotWork) -> Option<Self> {
+        let path = root.join(relative).join(name);
+        work.probes += 1;
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let memo = RegularDigestMemo::new(store, &metadata);
+        let digest = memo.recall();
+        Some(Self {
+            relative: relative.to_owned(),
+            path,
+            metadata,
+            memo,
+            digest,
+            rejected: None,
+        })
+    }
+
+    /// Keep a memo hit or authenticate an unrecorded generation against the selected content digest.
+    fn matches(&self, digest: &str) -> bool {
+        match self.digest.as_deref() {
+            Some(memoized) => memoized == digest,
+            None if self.rejected.as_deref() == Some(digest) => false,
+            None => self.memo.settle(&self.path, &self.metadata, digest),
+        }
+    }
+
+    /// Construct the linker's local observation of a saved slot.
+    fn previous(&self, saved_name: String, selected: PathBuf) -> PreviousObject {
+        PreviousObject {
+            saved_name,
+            selected,
+            device: self.metadata.dev(),
+            inode: self.metadata.ino(),
+            length: self.metadata.len(),
+            modified: (self.metadata.mtime(), self.metadata.mtime_nsec()),
+        }
+    }
+}
+
+/// Read the selected product's locator. Collect unresolved predecessor names in one indexed session walk.
 fn canonical_products(
     selected: StoredLink,
     native_store: &Path,
     incremental: &Path,
     memo_store: &Path,
 ) -> BTreeMap<String, PreviousObject> {
+    let (prior, work) = collect_canonical_products(selected, native_store, incremental, memo_store);
+    tracing::trace!(target: "incan::invocation", phase = "canonical_link_slots", probes = work.probes, sessions = work.sessions);
+    prior
+}
+
+/// Admit a direct observation once per current product, then collect only unresolved predecessor names.
+fn collect_canonical_products(
+    selected: StoredLink,
+    native_store: &Path,
+    incremental: &Path,
+    memo_store: &Path,
+) -> (BTreeMap<String, PreviousObject>, SlotWork) {
+    let persisted = SavedSlots::read(incremental);
+    let mut placed = SavedSlots::default();
+    let mut work = SlotWork::default();
     let mut prior = BTreeMap::new();
-    let sessions = finalized_sessions(incremental);
+    let mut unresolved = Vec::new();
+    let mut checked_sessions = BTreeMap::new();
+    let mut direct = BTreeMap::new();
+
+    // ---- Current local placements ----
     for product in selected.products {
         let Some(path) =
             content_object_path(native_store, &product.sha256).filter(|_| regular_name(&product.saved_name))
         else {
             continue;
         };
-        let Some(metadata) = canonical_slot(&sessions, memo_store, &product) else {
-            continue;
-        };
-        let record = PreviousObject {
-            saved_name: product.saved_name,
-            selected: path,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            length: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-        };
-        if prior.insert(product.group, record).is_some() {
-            return BTreeMap::new();
+        let observed = persisted
+            .as_ref()
+            .and_then(|saved| saved.session(&product.saved_name, &product.sha256))
+            .filter(|session| {
+                *checked_sessions
+                    .entry(session.to_path_buf())
+                    .or_insert_with(|| local_session(incremental, session))
+            })
+            .and_then(|session| ObservedSlot::open(incremental, session, &product.saved_name, memo_store, &mut work));
+        if let Some(mut slot) = observed {
+            if slot.matches(&product.sha256) {
+                placed.insert(&product.saved_name, &product.sha256, &slot.relative);
+                if prior
+                    .insert(product.group, slot.previous(product.saved_name, path))
+                    .is_some()
+                {
+                    return (BTreeMap::new(), work);
+                }
+                continue;
+            }
+            if slot.digest.is_none() {
+                slot.rejected = Some(product.sha256.clone());
+            }
+            direct.insert((slot.relative.clone(), product.saved_name.clone()), slot);
+        }
+        unresolved.push((product, path));
+    }
+
+    // ---- Predecessor placements ----
+    if !unresolved.is_empty() {
+        let names = unresolved
+            .iter()
+            .map(|(product, _)| product.saved_name.as_str())
+            .collect();
+        let mut candidates = older_slots(incremental, memo_store, names, direct, &mut work);
+        for (product, path) in unresolved {
+            let Some(slot) = candidates
+                .get_mut(&product.saved_name)
+                .and_then(|slots| slots.canonical_slot(&product.sha256))
+            else {
+                continue;
+            };
+            placed.insert(&product.saved_name, &product.sha256, &slot.relative);
+            if prior
+                .insert(product.group, slot.previous(product.saved_name, path))
+                .is_some()
+            {
+                return (BTreeMap::new(), work);
+            }
+        }
+        if !prior.is_empty() {
+            let _ = placed.publish(incremental);
         }
     }
-    prior
+    (prior, work)
 }
 
-/// Prefer an existing matching memo across the finalized sessions. On a miss, authenticate at most the newest
-/// unrecorded slot, so historical sessions cost no object reads when a memo already qualifies.
-fn canonical_slot(sessions: &[PathBuf], native_store: &Path, product: &StoredProduct) -> Option<fs::Metadata> {
-    let mut unrecorded = None;
-    let recorded = sessions.iter().find_map(|session| {
-        let path = session.join(&product.saved_name);
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if !metadata.is_file() {
-            return None;
-        }
-        let memo = RegularDigestMemo::new(native_store, &metadata);
-        match memo.recall() {
-            Some(digest) if digest == product.sha256 => return Some(metadata),
-            None if unrecorded.is_none() => unrecorded = Some((path, metadata, memo)),
-            _ => {}
-        }
-        None
-    });
-    recorded.or_else(|| {
-        let (path, metadata, memo) = unrecorded?;
-        memo.settle(&path, &metadata, &product.sha256).then_some(metadata)
+/// Validate each reached relative crate and session directory once before opening any direct slot from it.
+fn local_session(root: &Path, relative: &Path) -> bool {
+    relative.parent().is_some_and(|parent| {
+        [parent, relative]
+            .into_iter()
+            .all(|directory| fs::symlink_metadata(root.join(directory)).is_ok_and(|metadata| metadata.is_dir()))
     })
+}
+
+/// Index only already existing slots with a demanded name, in the order of the finalized sessions.
+fn older_slots(
+    incremental: &Path,
+    memo_store: &Path,
+    names: BTreeSet<&str>,
+    mut observed: BTreeMap<(PathBuf, String), ObservedSlot>,
+    work: &mut SlotWork,
+) -> BTreeMap<String, PriorSlots> {
+    let mut indexed: BTreeMap<String, PriorSlots> = BTreeMap::new();
+    for session in finalized_sessions(incremental) {
+        let Ok(relative) = session.strip_prefix(incremental) else {
+            continue;
+        };
+        work.sessions += 1;
+        for entry in fs::read_dir(&session).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|name| names.contains(name)) else {
+                continue;
+            };
+            let slot = observed
+                .remove(&(relative.to_owned(), name.to_owned()))
+                .or_else(|| ObservedSlot::open(incremental, relative, name, memo_store, work));
+            if let Some(slot) = slot {
+                indexed.entry(name.to_owned()).or_default().observe(slot);
+            }
+        }
+    }
+    indexed
+}
+
+/// Index the newest qualifying candidate for each observed digest and keep one unrecorded fallback.
+#[derive(Default)]
+struct PriorSlots {
+    recorded: BTreeMap<String, ObservedSlot>,
+    unrecorded: Option<ObservedSlot>,
+}
+
+impl PriorSlots {
+    /// The session walk supplies newest first, so later matches do not displace the current candidate.
+    fn observe(&mut self, mut slot: ObservedSlot) {
+        if let Some(digest) = slot.digest.take() {
+            self.recorded.entry(digest).or_insert(slot);
+        } else if self.unrecorded.is_none() {
+            self.unrecorded = Some(slot);
+        }
+    }
+
+    /// Select a memo directly or authenticate only the newest unrecorded candidate.
+    fn canonical_slot(&mut self, digest: &str) -> Option<&ObservedSlot> {
+        if let Some(slot) = self.recorded.get(digest) {
+            return Some(slot);
+        }
+        let slot = self.unrecorded.as_mut()?;
+        if slot.matches(digest) {
+            slot.digest = Some(digest.to_owned());
+            return Some(slot);
+        }
+        slot.rejected = Some(digest.to_owned());
+        None
+    }
 }
 
 /// Inspect only rustc's finalized children, preferring the newest fixed-width session timestamp as rustc does.
@@ -322,7 +492,7 @@ fn regular_name(name: &str) -> bool {
 /// After successful native output and its loader receipt, stage a candidate member in the same ordinary bake.
 /// Only the later successful Oven selection can admit it for a future request.
 fn store_result(receipt: &File, output: &Path, native_store: &Path, incremental: &Path) {
-    let Some(stored) = linked_products(receipt, native_store, incremental) else {
+    let Some((stored, slots)) = linked_products(receipt, native_store, incremental) else {
         return;
     };
     let Some(parent) = output.parent() else { return };
@@ -337,18 +507,24 @@ fn store_result(receipt: &File, output: &Path, native_store: &Path, incremental:
     drop(writer);
     let mut member = name.to_owned();
     member.push(".native-objects.json");
-    let _ = file.persist(parent.join(member));
+    if file.persist(parent.join(member)).is_ok() {
+        let _ = slots.publish(incremental);
+    }
 }
 
 /// Recover only the actual successful link and bind its selected regular products to the cleaned finalized session.
-fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> Option<StoredLink> {
+fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> Option<(StoredLink, SavedSlots)> {
     let mut file = receipt.try_clone().ok()?;
     file.rewind().ok()?;
     if file.metadata().ok()?.len() > PRODUCT_LIMIT {
         return None;
     }
     let linked: LinkedObjects = serde_json::from_reader(file.take(PRODUCT_LIMIT)).ok()?;
-    let reusable = finalized_in(&linked.finalized, incremental);
+    let root = fs::canonicalize(incremental).ok();
+    let relative = root
+        .as_deref()
+        .and_then(|root| linked.finalized.strip_prefix(root).ok());
+    let mut slots = SavedSlots::default();
     let mut products = Vec::with_capacity(linked.entries.len());
     for entry in linked.entries {
         let complete = entry.completed;
@@ -357,7 +533,7 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
         else {
             continue;
         };
-        if reusable
+        if let Some(relative) = relative
             && let Ok(metadata) = fs::symlink_metadata(linked.finalized.join(&complete.saved_name))
             && metadata.is_file()
             && metadata.dev() == complete.device
@@ -366,6 +542,7 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
             && (metadata.mtime(), metadata.mtime_nsec()) == complete.modified
         {
             remember_regular_digest(native_store, &metadata, digest);
+            slots.insert(&complete.saved_name, digest, relative);
         }
         products.push(StoredProduct {
             group: complete.group,
@@ -377,15 +554,21 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
         return None;
     }
     products.sort_by(|left, right| left.group.cmp(&right.group));
-    Some(StoredLink {
-        format: FORMAT,
-        products,
-    })
+    Some((
+        StoredLink {
+            format: FORMAT,
+            products,
+        },
+        slots,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FORMAT, StoredLink, canonical_products, content_object_path, fs, linked_products};
+    use super::{
+        FORMAT, StoredLink, canonical_products, collect_canonical_products, content_object_path, fs, linked_products,
+        saved_link_slots::LOCATOR,
+    };
     use crate::adapter::stable_link::tests::take_link_work;
     use crate::adapter::stable_link::{
         CompletedObject, LinkedObject, LinkedObjects, RegularDigestMemo, file_identity, settle_test_inputs,
@@ -424,8 +607,40 @@ mod tests {
         fs::write(&unrecorded, OBJECT)?;
         settle_test_inputs(&[&unrecorded])?;
         let _ = take_link_work();
-        assert_eq!(fixture.reusable(&witness)?, 1);
+        let (direct, direct_work) = collect_canonical_products(
+            serde_json::from_slice(&witness)?,
+            &fixture.store,
+            &fixture.incremental,
+            &fixture.store,
+        );
+        assert_eq!(direct.len(), 1);
+        assert_eq!((direct_work.probes, direct_work.sessions), (1, 0));
         assert_eq!(take_link_work().hashed(), 0);
+
+        fs::remove_file(fixture.incremental.join(LOCATOR))?;
+        let mut previous: StoredLink = serde_json::from_slice(&witness)?;
+        for index in 0..24 {
+            previous.products.push(super::StoredProduct {
+                group: format!("missing-{index}"),
+                saved_name: format!("missing-{index}.o"),
+                sha256: fixture.digest.clone(),
+            });
+            fs::create_dir(fixture.incremental.join(format!("crate/s-empty-{index}")))?;
+        }
+        let (migrated, migration_work) =
+            collect_canonical_products(previous, &fixture.store, &fixture.incremental, &fixture.store);
+        assert_eq!(migrated.len(), 1);
+        assert_eq!((migration_work.probes, migration_work.sessions), (2, 26));
+        assert_eq!(take_link_work().hashed(), 0);
+
+        let (restored, restored_work) = collect_canonical_products(
+            serde_json::from_slice(&witness)?,
+            &fixture.store,
+            &fixture.incremental,
+            &fixture.store,
+        );
+        assert_eq!(restored.len(), 1);
+        assert_eq!((restored_work.probes, restored_work.sessions), (1, 0));
         Ok(witness)
     }
 
@@ -521,8 +736,9 @@ mod tests {
 
         /// Read the content witness produced from the completed handoff by the real publish path.
         fn link(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-            let witness =
+            let (witness, slots) =
                 linked_products(self.receipt.as_file(), &self.store, &self.incremental).ok_or("missing witness")?;
+            slots.publish(&self.incremental)?;
             Ok(serde_json::to_vec(&witness)?)
         }
 

@@ -382,12 +382,20 @@ impl WorkerHost {
     /// The request one caller sends, admitted, or `None` when the caller was refused or answered. Only the worker's
     /// own user is served; a frame that is not a request is refused; a request of another protocol or generation
     /// retires the worker; an admitted request opens the activation.
-    fn receive(&mut self, connection: Connection) -> Option<WorkerActivation> {
+    fn receive(&mut self, mut connection: Connection) -> Option<WorkerActivation> {
         let activity = match &self.retention {
             Some(retention) => match retention.protect_activation() {
                 Ok(Some(lock)) => Some(lock),
-                Ok(None) | Err(_) => {
+                Ok(None) => {
                     self.retire(Retirement::Budget);
+                    return None;
+                }
+                Err(error) => {
+                    self.retire(Retirement::Unsafe);
+                    if self.served_peer(&connection) {
+                        bound_writes(&mut connection, WRITE_SECONDS);
+                        self.answer(connection, &Reply::Refused(error.to_string()));
+                    }
                     return None;
                 }
             },

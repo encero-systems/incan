@@ -117,18 +117,19 @@ fn keys_digests_and_roots_keep_their_spelling() {
     assert_eq!(canonical_roots(&roots(&["z"])), Ok(roots(&["z"])));
 }
 
-/// Pins that a directory member key puts the member digest before its ordinal and appends the revision, and refuses
-/// an ordinal under eight digits or not numeric, an identity outside `loaf/` and a revision that is not a digest.
+/// Pins that a directory member key places the declaration class before the member digest and appends the revision, and
+/// refuses an ordinal under eight digits or not numeric, an identity outside `loaf/` and a revision that is not a
+/// digest.
 #[test]
 fn directory_member_keys_keep_their_order_and_refusals() {
     let member = |key: String, revision: &str| directory_member_key("seal", &key, revision);
     assert_eq!(
         member(format!("loaf/a/b/c/00000001/{D1}"), D2),
-        Ok(format!("seal\tloaf/a/b/c/{D1}/00000001/{D2}"))
+        Ok(format!("seal\tloaf/a/b/c/ordinary/{D1}/00000001/{D2}"))
     );
     assert_eq!(
         member(format!("loaf/a/std/primitives/c/00000001/{D1}"), D2),
-        Ok(format!("seal\tloaf/a/std/primitives/c/{D1}/00000001/{D2}"))
+        Ok(format!("seal\tloaf/a/std/primitives/c/ordinary/{D1}/00000001/{D2}"))
     );
     let ordinal = Err("invalid compiler directory ordinal".to_owned());
     assert_eq!(member(format!("loaf/a/b/c/0000001/{D1}"), D2), ordinal);
@@ -137,7 +138,7 @@ fn directory_member_keys_keep_their_order_and_refusals() {
     assert_eq!(member(format!("pkg/a/b/c/00000001/{D1}"), D2), identity);
     assert_eq!(member(format!("loaf/a/b/c/00000001/{D1}"), "short"), identity);
     assert_eq!(
-        member(format!("loaf/a/b/c/123456789/{D2}"), D1),
-        Ok(format!("seal\tloaf/a/b/c/{D2}/123456789/{D1}"))
+        member(format!("loaf/a/b/c/2147483648/{D2}"), D1),
+        Ok(format!("seal\tloaf/a/b/c/reachable/{D2}/2147483648/{D1}"))
     );
 }

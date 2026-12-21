@@ -105,12 +105,13 @@ pub fn verify(sysroot: &Path) -> Result<DriverIdentity, IdentityError> {
     let root = fs::canonicalize(sysroot)?;
     let proof = proof_path();
     let compiler_proof = proof.as_ref().map(|path| path.with_file_name("driver-compiler.proof"));
-    if !built_compiler.lines().any(|line| line == "release: 1.98.0")
+    let release = linked_release()?;
+    if !records_release(built_compiler, release)
         || !library_proof::verify_compiler(&root.join("bin/rustc"), built_compiler, compiler_proof.as_deref())?
     {
-        return Err(IdentityError::Mismatch(
-            "rustc must match the complete pinned 1.98.0 build identity".into(),
-        ));
+        return Err(IdentityError::Mismatch(format!(
+            "rustc must match the complete build identity of the linked {release} compiler"
+        )));
     }
     let library = fs::canonicalize(root.join(built_library))?;
     if !library.starts_with(&root) {
@@ -139,6 +140,21 @@ pub fn verify(sysroot: &Path) -> Result<DriverIdentity, IdentityError> {
         target,
         _verified: (),
     })
+}
+
+/// The release of the rustc whose crates this executable links. The shared Rust release pin selected that compiler when
+/// the driver was built, so the driver needs no second copy of the pin.
+fn linked_release() -> Result<&'static str, IdentityError> {
+    rustc_interface::util::rustc_version_str()
+        .and_then(|version| version.split_whitespace().next())
+        .ok_or_else(|| IdentityError::Mismatch("the linked rustc reports no release".into()))
+}
+
+/// Whether the recorded `rustc -vV` evidence names exactly this release.
+fn records_release(built_compiler: &str, release: &str) -> bool {
+    built_compiler
+        .lines()
+        .any(|line| line.strip_prefix("release: ") == Some(release))
 }
 
 /// Use the compiler that actually loaded this test process to verify a native request.
@@ -170,4 +186,21 @@ fn proof_path() -> Option<PathBuf> {
         return None;
     }
     Some(home.join("driver-library.proof"))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Build evidence that records any release other than the linked compiler's is refused.
+    #[test]
+    fn a_recorded_release_other_than_the_linked_compiler_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let linked = super::linked_release()?;
+        let recorded = |release: &str| format!("rustc {release} (commit date)\nbinary: rustc\nrelease: {release}\n");
+        assert!(super::records_release(&recorded(linked), linked));
+        assert!(!super::records_release(&recorded(&format!("{linked}.1")), linked));
+        assert!(!super::records_release(
+            &format!("rustc {linked} (commit date)\n"),
+            linked
+        ));
+        Ok(())
+    }
 }

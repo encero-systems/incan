@@ -54,6 +54,7 @@ model ReceiptProjection:
     """Verified receipt metadata and the exact backing generation and frame it came from."""
 
     revision: bytes
+    inline_value: bool
     segment: str
     offset: int
     length: int
@@ -148,7 +149,8 @@ pub class ReceiptProjectionCache:
             self.entries = {}
             self.retained_bytes = 0
         self.entries[key] = ReceiptProjection(
-            revision=location.digest, segment=location.segment, offset=location.offset, length=location.length,
+            revision=location.digest, inline_value=location.inline_value,
+            segment=location.segment, offset=location.offset, length=location.length,
             generation=generation, output=output, profile=profile, certificate=certificate, size=cost,
         )
         self.retained_bytes += cost

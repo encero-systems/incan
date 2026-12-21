@@ -276,7 +276,7 @@ pub(super) fn specific_completion_items(
     line_prefix: &str,
     position: Position,
 ) -> Option<Vec<CompletionItem>> {
-    if let Some(loaves) = doc.loaves.as_deref() {
+    if let Some(loaves) = doc.loaf_index() {
         if let Some(items) = loaves::import_item_completions(line_prefix, loaves) {
             return Some(items);
         }
@@ -300,7 +300,7 @@ pub(super) fn specific_completion_items(
         })
     {
         return Some(call_site_type_args::call_site_type_argument_completion_items(
-            doc.ast.as_ref(),
+            doc.ast.as_deref(),
         ));
     }
     None

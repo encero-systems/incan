@@ -43,10 +43,10 @@ impl NamespaceFrameReader {
             length: reference.length,
             digest: reference.frame_digest.clone(),
             tombstone: false,
+            inline_value: reference.inline_value,
         };
         let root = disk_root(self.directory.clone());
-        // The store verifies the whole frame, key and payload, against the frame digest Oven selected. That one
-        // verification authenticates the payload, so it is not hashed a second time for its evaluation digest.
+        // The store checks the selected key and hashes exactly the extent named by the reference kind.
         match read_frame(&root, key, &location).map_err(|error| store_error_text(&error))? {
             Lookup::Found(value) => {
                 self.mappings.insert(location.segment, segment_mapping(&value));

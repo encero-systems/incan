@@ -8,7 +8,7 @@ use super::{
 
 use crate::typechecker::executable_frames::{
     ExecutableOwnerInputs, ExecutableScopeRecords, encode_graph_executable_owner, open_graph_executable_owner,
-    open_graph_executable_scope,
+    open_graph_executable_scope, prepare_graph_executable_owner,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::executable_representation::EncodedOwnerRepresentation;
@@ -23,21 +23,37 @@ fn selected_executable_owner(
     coordinates: &[(u32, u32)],
     call_witness: Option<&[u8]>,
 ) -> Result<EncodedOwnerRepresentation, Box<dyn std::error::Error>> {
+    let meaning = incan_semantics_core::semantic_digest::body_semantic_digest(&mut module.bodies[body_index].clone())?;
     let scopes = ExecutableScopeRecords::pack(source, module)?;
     let scope_digest = scopes.digests[scopes.slots[body_index]].as_deref();
-    let encoded = encode_graph_executable_owner(
+    let native_meaning = physical_inputs
+        .map(|_| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(incan_semantics_core::executable_representation::PreparedNativeMeaning {
+                body: incan_semantics_core::semantic_digest::semantic_digest(&module.bodies[body_index])?,
+                documentation: incan_semantics_core::semantic_digest::body_docstring(&module.bodies[body_index])
+                    .map(str::to_owned),
+                scope: incan_semantics_core::semantic_digest::semantic_digest(
+                    module.bodies[body_index].named_type_identities.as_ref(),
+                )?,
+            })
+        })
+        .transpose()?;
+    let encoded = prepare_graph_executable_owner(
         ExecutableOwnerInputs {
             module: &module.module_id,
             source,
             identity,
             physical_inputs,
+            meaning: Some(&meaning),
             coordinates,
             call_witness,
             scope_digest,
         },
         &mut module.bodies[body_index],
-    )?;
+    )?
+    .encode(native_meaning.as_ref())?;
     let mut opened = open_graph_executable_owner(&encoded)?;
+    assert_eq!(opened.frame.native_meaning.as_deref(), native_meaning.as_ref());
     if let Some(digest) = opened.scope_digest {
         let bytes = scopes.values.get(&digest).ok_or("missing selected scope")?;
         opened.frame.body.named_type_identities = open_graph_executable_scope(bytes, source, &digest)?;
@@ -499,6 +515,7 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
     ] {
         let after = program(&changed)?;
         let warm = check(&after, records.clone())?;
+        assert_eq!(warm.type_info().selected_native_meanings().count(), records.len());
         let fresh = check(&after, Vec::new())?;
         let fresh_module = lower_graph_test_module(&after, &fresh);
         for decl in &after.declarations {
@@ -513,18 +530,48 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
                 "retained frame for {} in {changed}",
                 fresh_body.name
             );
+            let expected_meaning =
+                incan_semantics_core::semantic_digest::body_semantic_digest(&mut fresh_body.clone())?;
+            assert_eq!(
+                warm.type_info()
+                    .selected_callable_meanings()
+                    .find(|(owner, _)| **owner == fresh_body.direct_call_id)
+                    .map(|(_, meaning)| meaning),
+                Some(expected_meaning.as_str())
+            );
             assert_eq!(
                 warm.completed_graph_body_digest(decl.span),
                 warm.graph_body_physical_inputs(&after, decl.span)
             );
         }
         assert_eq!(lower_graph_test_module(&after, &warm).bodies, fresh_module.bodies);
+        let carried = warm
+            .type_info()
+            .selected_callable_meanings()
+            .map(|(owner, meaning)| (owner.clone(), meaning.to_owned()))
+            .collect::<Vec<_>>();
+        let mut retiring = warm.into_type_info();
+        retiring.release_body_ir_facts();
+        assert_eq!(retiring.selected_callable_meanings().count(), 0);
+        assert_eq!(carried.len(), fresh_module.bodies.len());
+        for (owner, meaning) in carried {
+            let body = fresh_module
+                .bodies
+                .iter()
+                .find(|body| body.direct_call_id == owner)
+                .ok_or("carried meaning has no fresh body")?;
+            assert_eq!(
+                meaning,
+                incan_semantics_core::semantic_digest::body_semantic_digest(&mut body.clone())?
+            );
+        }
         let mut corrupted = records.clone();
         for record in &mut corrupted {
             let frame = record.body_ir.as_mut().ok_or("no selected body")?;
             frame.physical_inputs = Some([0x42; 32]);
         }
         let refused = check(&after, corrupted)?;
+        assert_eq!(refused.type_info().selected_native_meanings().count(), 0);
         assert!(
             after
                 .declarations

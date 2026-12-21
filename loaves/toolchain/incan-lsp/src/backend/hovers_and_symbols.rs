@@ -134,7 +134,7 @@ pub(super) fn source_surface_hover(
         let markdown = format!("```incan\n@{}\n```\n\n{}", info.canonical, info.description);
         return Some(source_markdown_hover(&doc.source, markdown, None));
     }
-    let loaves = doc.loaves.as_deref()?;
+    let loaves = doc.loaf_index()?;
     if let Some((markdown, span)) = loaves::import_item_hover(ast, &doc.source, offset, loaves) {
         return Some(source_markdown_hover(&doc.source, markdown, Some(span)));
     }

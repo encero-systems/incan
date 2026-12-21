@@ -1,4 +1,4 @@
-//! Resume the preparing compiler's checked native roster under the selected worker's existing exchange.
+//! Resume the preparing compiler's settled native unit under the selected worker's existing exchange.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -11,15 +11,14 @@ use incan_semantics_core::authority::AUTHORITY_CATALOG_SUFFIX;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::native_body_inputs::NativeBodyInputReceipt;
 use crate::adapter::{CheckedNativeReceipt, CompilationSession, NativePlacement};
 use crate::library_exports::LibraryFacade;
 use crate::native_plan_report::PlanDigest;
 use crate::native_shared::InstalledNative;
 use crate::rustc_process::{PlanRecordProducts, place_governed_link};
 
-/// Version 5 carries checked Loaf implementation roles with their staged publication ranges.
-pub(crate) const MAGIC: &[u8] = b"incan.positioned-native-handoff/5\n";
+/// Version 7 names each settled frame by its position, checked input and staged product, and carries no checked body.
+pub(crate) const MAGIC: &[u8] = b"incan.positioned-native-handoff/7\n";
 
 /// The worker's already verified sysroot and fixed exchange for one authenticated request.
 pub(crate) struct CheckedWorker<'a> {
@@ -36,7 +35,6 @@ pub(super) struct PositionedNativeHandoff<P = StagedLoafPublication, A = crate::
     pub(super) descriptor: [u8; 32],
     pub(super) arguments: Vec<String>,
     pub(super) native: CheckedNativeReceipt,
-    pub(super) bodies: NativeBodyInputReceipt,
     pub(super) externs: Vec<(String, PathBuf)>,
     pub(super) directories: Vec<PathBuf>,
     pub(super) rustc_args: Vec<String>,
@@ -65,7 +63,6 @@ pub(super) struct PositionedNativeHandoff<P = StagedLoafPublication, A = crate::
 struct PositionedPaths {
     output: PathBuf,
     staging: PathBuf,
-    ranges: PathBuf,
     carriers: Option<Vec<(String, PathBuf)>>,
     objects: Option<PathBuf>,
     body_count_slot: Option<PathBuf>,
@@ -128,7 +125,6 @@ impl PositionedNativeHandoff {
                 PositionedPaths {
                     output: original_output.to_path_buf(),
                     staging: self.staging.clone(),
-                    ranges: self.staging.join("checked-frames"),
                     carriers: None,
                     objects: None,
                     body_count_slot: None,
@@ -140,7 +136,6 @@ impl PositionedNativeHandoff {
         let PositionedPaths {
             output,
             staging,
-            ranges,
             carriers,
             objects,
             body_count_slot,
@@ -173,10 +168,7 @@ impl PositionedNativeHandoff {
         } else {
             NativePlacement::Detached
         };
-        let recorded = self.bodies.bind(&staging, &ranges)?;
-        let native = self
-            .native
-            .open(&staging, recorded, records.zip(self.report.as_deref()))?;
+        let native = self.native.open(&staging, records)?;
         crate::spans::retain_checked_sources(&self.checked_sources)?;
         if native
             .compile_at(
@@ -267,7 +259,6 @@ impl PositionedNativeHandoff {
         Ok(PositionedPaths {
             output: outputs.join("products").join(name),
             staging: inputs.join("checked"),
-            ranges: inputs.join("checked-frames"),
             carriers,
             objects,
             body_count_slot: Some(outputs.join("checked-body-counts.crumb")),

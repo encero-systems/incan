@@ -7,6 +7,7 @@ from std.json import JsonValue
 from pub::incan_platform.store import (
     Snapshot, begin, begin_request_reads, commit, end_request_reads, finish_frame_reads, get, measure_frame_reads, put,
 )
+from pub::incan_platform.store.codec import binding_revision
 from pub::incan_platform.store.index import find
 from pub::internal_models import encode_read_receipt
 from pub::internal_models.records import (
@@ -45,7 +46,7 @@ pub def test_graph_oracle_selects_a_past_revision_without_read_counters() -> Res
     result = required_graph_frames(JsonValue.object({"graph_demands": JsonValue.array([item.to_json() for item in requests])}), store)?
     assert len(result.unknown) == 0
     assert len(result.lengths) == 1
-    wanted = hexlify(old.digest) + "\twanted"
+    wanted = binding_revision("wanted", old) + "\twanted"
     assert result.lengths[wanted] == 8 + len("wanted") + 1
 
     # The capture caches the old view before the mismatched selector reaches it.
@@ -136,7 +137,7 @@ def typed_receipt_controls(store: Path, start: Snapshot) -> Result[None, str]:
         wanted_key, size = key_and_size
         match find(selected.root, selected.index, wanted_key).map_err((error) => error.detail)?:
             Some(location) =>
-                identity = hexlify(location.digest) + "\t" + wanted_key
+                identity = binding_revision(wanted_key, location) + "\t" + wanted_key
                 assert frames.lengths.get(identity) == Some(8 + len(wanted_key.encode("utf-8")) + size)
             None => return Err("fixture's selected graph frame is absent")
 

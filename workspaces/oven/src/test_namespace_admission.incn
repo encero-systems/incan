@@ -24,7 +24,7 @@ from compiler_executable_metadata import namespace_digests, typed_namespace_read
 from compiler_graph_records import reusable_evaluation
 from features import FeatureRequest
 from files import parse_json, write
-from json_fields import required_int, required_items, required_text
+from json_fields import required_flag, required_int, required_items, required_text
 from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
@@ -355,7 +355,7 @@ def check_scale_namespace(graph: Snapshot, main: Path) -> Result[NamespaceRefere
         return Err("the selected callee namespace extent does not cover its full frame")
     return Ok(NamespaceReference(
         key=key, segment=extent.segment, offset=extent.offset, length=extent.length,
-        frame_digest=extent.digest, value_digest=selected.value_digest,
+        frame_digest=extent.digest, value_digest=selected.value_digest, inline_value=extent.inline_value,
     ))
 
 
@@ -424,12 +424,17 @@ def require_prime_scale_extent(
         or required_text(scale, "format")?.encode("utf-8") != copy_frozen_bytes(EXECUTABLE_GRAPH_FORMAT)
     ):
         return Err("prime-interface did not issue the observed typed namespace page")
+    # Released Oven traces use the full-frame rule before they carry a digest-kind field.
+    inline_value = match scale.get("inline_value"):
+        Some(_) => required_flag(scale, "inline_value")?
+        None => false
     if (
         required_text(scale, "key")? != encode_record_key(expected.key)?
         or required_text(scale, "segment")? != expected.segment
         or integer_field(scale, "offset")? != expected.offset
         or integer_field(scale, "length")? != expected.length
         or required_text(scale, "frame_digest")? != hexlify(expected.frame_digest)
+        or inline_value != expected.inline_value
         or required_text(scale, "value_digest")? != expected.value_digest
     ):
         return Err("prime-interface issued scale at a different authenticated extent")

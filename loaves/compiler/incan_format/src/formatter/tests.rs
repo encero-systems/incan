@@ -258,9 +258,10 @@ enum Level with Display:
         r#"def main() -> None:
     quoted = b"a\"b"
     slashed = b"x\\y"
+    binary = b"\x00\xff"
     println(f"{len(quoted)}{len(slashed)}")
 "#,
-        &[r#"b"a\"b""#, r#"b"x\\y""#],
+        &[r#"b"a\"b""#, r#"b"x\\y""#, r#"b"\x00\xff""#],
     ),
     (
         "a_string_literal_keeps_its_escapes_between_double_quotes",

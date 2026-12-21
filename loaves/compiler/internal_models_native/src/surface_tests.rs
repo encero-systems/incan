@@ -167,6 +167,7 @@ fn lookup_and_namespace_records_carry_every_reference_field() {
         offset: 0,
         length: 0,
         frame_digest: vec![],
+        inline_value: false,
         value_digest: "v".into(),
     };
     assert!(lookup.candidates.is_empty() && identity.path.is_empty() && publication.interface.is_empty());

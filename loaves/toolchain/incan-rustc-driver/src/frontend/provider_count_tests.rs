@@ -62,11 +62,7 @@ fn ordinary_provider_writes_actual_body_counts() -> Result<(), Box<dyn std::erro
 
 /// Compile the two provider inputs in isolation so their diagnostic settings are local to the child process.
 fn compile_providers() -> Result<(), Box<dyn std::error::Error>> {
-    // The pinned compiler that built this test, never the `rustc` the environment happens to select.
-    let sysroot = loaded_test_sysroot()
-        .map_err(|error| format!("{error:?}"))?
-        .to_string_lossy()
-        .into_owned();
+    let sysroot = test_sysroot()?;
     for (name, source, evaluations) in [
         (
             "provider_with_body",
@@ -80,12 +76,12 @@ fn compile_providers() -> Result<(), Box<dyn std::error::Error>> {
         let unit = describe_provider(root, name, source)?;
         let output = root.join(format!("lib{name}.rlib"));
         let counts = root.join("checked-body-counts.crumb");
-        let authored = authored_source_request(root, source)?;
+        let authored = authored_source_request(root, &["lib.incn"])?;
         let arguments = [
             unit.to_string_lossy().into_owned(),
             name.to_owned(),
             output.to_string_lossy().into_owned(),
-            sysroot.trim().to_owned(),
+            sysroot.clone(),
             "--no-codegraph".to_owned(),
             "--checked-body-counts".to_owned(),
             counts.to_string_lossy().into_owned(),
@@ -106,8 +102,15 @@ fn compile_providers() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Issue the fixture's authored source receipt using the same typed layout as Oven's native library request.
-fn authored_source_request(root: &Path, source: &str) -> Result<String, Box<dyn std::error::Error>> {
+/// The pinned compiler that built this test, never the `rustc` the environment happens to select.
+pub(super) fn test_sysroot() -> Result<String, String> {
+    let sysroot = loaded_test_sysroot().map_err(|error| format!("{error:?}"))?;
+    Ok(sysroot.to_string_lossy().trim().to_owned())
+}
+
+/// Issue the receipt of the fixture's authored `sources`, in name order, using the same typed layout as Oven's native
+/// library request.
+pub(super) fn authored_source_request(root: &Path, sources: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
     let selector = b"libsrc\0";
     let files = b"files_";
     let description = model_description(
@@ -115,16 +118,15 @@ fn authored_source_request(root: &Path, source: &str) -> Result<String, Box<dyn 
         "compiler.library.authored-source-inputs/1",
         &[ModelField::new(files, "files", "list<tuple<string,binary>>")],
     );
+    let mut authored = Vec::with_capacity(sources.len());
+    for source in sources {
+        let digest = Sha256::digest(fs::read(root.join(source))?).to_vec();
+        authored.push(Value::Tuple(vec![Value::Text((*source).into()), Value::Binary(digest)]));
+    }
     let receipt = encode_graph_row(
         selector,
         &description,
-        vec![required_value(
-            files,
-            Value::List(vec![Value::Tuple(vec![
-                Value::Text("lib.incn".into()),
-                Value::Binary(Sha256::digest(source.as_bytes()).to_vec()),
-            ])]),
-        )],
+        vec![required_value(files, Value::List(authored))],
     )?;
     let path = root.join("authored-source-inputs");
     fs::write(&path, &receipt)?;
@@ -136,8 +138,9 @@ fn authored_source_request(root: &Path, source: &str) -> Result<String, Box<dyn 
     .to_string())
 }
 
-/// Describe the smallest ordinary library to the same reader used by Oven's provider command.
-fn describe_provider(root: &Path, name: &str, source: &str) -> std::io::Result<std::path::PathBuf> {
+/// Describe the smallest ordinary library with the physical root spelling Oven uses for authored source identity.
+pub(super) fn describe_provider(root: &Path, name: &str, source: &str) -> std::io::Result<std::path::PathBuf> {
+    let root = fs::canonicalize(root)?;
     let entry = root.join("lib.incn");
     fs::write(&entry, source)?;
     let unit = root.join("provider.unit.json");

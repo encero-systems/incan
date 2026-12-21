@@ -217,7 +217,7 @@ pub fn selected_body_identities(type_info: &TypeCheckInfo) -> HashSet<CanonicalS
     type_info
         .reused_callable_bodies
         .values()
-        .filter_map(|body| body.canonical.clone())
+        .filter_map(|selected| selected.body.canonical.clone())
         .collect()
 }
 

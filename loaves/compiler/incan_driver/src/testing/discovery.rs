@@ -111,7 +111,27 @@ pub fn discover_tests_and_fixtures_with_context(
 ) -> Result<DiscoveryResult, DiscoveryError> {
     let source = fs::read_to_string(file_path).map_err(DiscoveryError::Read)?;
     let ast = parse_collection_program(file_path, &source, compilation_session)?;
+    discover_tests_in_program(
+        file_path,
+        &ast,
+        visible_fixture_names,
+        inherited_marks,
+        inherited_known_markers,
+        eval_context,
+        compilation_session,
+    )
+}
 
+/// Discover fixtures and tests from the same parsed source a caller will project into its checked unit.
+pub fn discover_tests_in_program(
+    file_path: &Path,
+    ast: &Program,
+    visible_fixture_names: &[String],
+    inherited_marks: &[String],
+    inherited_known_markers: &[String],
+    eval_context: &CollectionEvalContext,
+    compilation_session: &CompilationSession,
+) -> Result<DiscoveryResult, DiscoveryError> {
     let is_named_test_file = is_named_test_file(file_path);
     let is_conftest_file = file_path.file_name().and_then(|name| name.to_str()) == Some("conftest.incn");
     let test_module = ast.declarations.iter().find_map(|decl| match &decl.node {
@@ -130,7 +150,7 @@ pub fn discover_tests_and_fixtures_with_context(
         &[]
     };
 
-    let mut import_aliases = incan_frontend::decorator_resolution::collect_import_aliases(&ast);
+    let mut import_aliases = incan_frontend::decorator_resolution::collect_import_aliases(ast);
     if !is_named_test_file {
         import_aliases.extend(incan_frontend::decorator_resolution::collect_declaration_import_aliases(declarations));
     }

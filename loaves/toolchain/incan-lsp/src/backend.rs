@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::RwLock;
 
 use serde::Deserialize;
@@ -22,10 +22,11 @@ use tower_lsp::lsp_types::{
     ExecuteCommandParams, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
     HoverProviderCapability, InitializeParams, InitializeResult, InitializedParams, Location, MarkupContent,
     MarkupKind, MessageActionItem, MessageType, NumberOrString, OneOf, ParameterInformation, ParameterLabel, Position,
-    Range, ReferenceParams, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams,
-    SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo, SignatureHelp,
-    SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolKind, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Url, WorkspaceEdit,
+    Range, ReferenceParams, SemanticToken, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions,
+    SemanticTokensParams, SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo,
+    SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolKind,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit,
+    Url, WorkspaceEdit,
 };
 use tower_lsp::{Client, LanguageServer};
 
@@ -58,7 +59,10 @@ mod graph_navigation;
 mod hover_context;
 mod hovers_and_symbols;
 mod language_server;
+mod live_documents;
+mod loaf_indexes;
 mod loaves;
+mod overlay_transport;
 mod rust_hover;
 mod scoped_symbol_contexts;
 mod scoped_symbols;
@@ -115,11 +119,14 @@ fn preview_at(previews: &[Preview], kind: PreviewKind, offset: usize) -> Option<
 /// Document state stored by the LSP
 #[derive(Debug, Clone)]
 pub struct DocumentState {
-    pub source: String,
-    pub ast: Option<Program>,
+    pub source: Arc<str>,
+    /// Authored syntax shared with background projections of this document revision.
+    pub ast: Option<Arc<Program>>,
     pub version: i32,
+    /// Encoded tokens are computed on demand and released with this revision.
+    semantic_tokens: Arc<OnceLock<Vec<SemanticToken>>>,
     /// The analysis ticket under which these checked identities were published.
-    analysis_ticket: Arc<()>,
+    analysis_ticket: u64,
     /// Canonical source identities from the engine's document of the same check as the published diagnostics.
     ///
     /// Navigation consumers fail closed when a reference has no recorded identity; they never recover a target from
@@ -144,9 +151,16 @@ pub struct DocumentState {
     /// Imported DSL surfaces from loaded `pub::` library manifests, used for scoped symbol LSP affordances.
     library_imported_dsl_surfaces: parser::ImportedLibraryDslSurfaces,
     /// The Loaves the document's compilation reaches, whose public modules drive module and member completion.
-    loaves: Option<Arc<EditorLoaves>>,
+    loaves: Option<Arc<loaf_indexes::LoafIndex>>,
     /// Active root-package features used to keep completion aligned with the compiler's declaration projection.
     active_features: BTreeSet<String>,
+}
+
+impl DocumentState {
+    /// The admitted completion index retained by this checked document.
+    fn loaf_index(&self) -> Option<&EditorLoaves> {
+        self.loaves.as_deref()?.admitted()
+    }
 }
 
 /// Source-aware canonical identity facts from one engine document.
@@ -192,18 +206,14 @@ struct LocalCallSignature {
 /// Incan Language Server
 pub struct IncanLanguageServer {
     client: Client,
-    /// Artifact profile selected once when the server starts and applied to every Oven unit description.
-    profile: Arc<str>,
+    /// The served Oven connection and its selected artifact profile.
+    overlay: Arc<engine_overlay::OverlaySession>,
     documents: Arc<RwLock<HashMap<Url, DocumentState>>>,
     caller_documents: RwLock<HashMap<Url, String>>,
-    /// Only the most recently requested analysis may publish, including after a close and reopen.
-    analysis_tickets: RwLock<HashMap<Url, Arc<()>>>,
-    /// Latest text, including edits awaiting the debounce interval or a checking pass.
-    pending_sources: RwLock<HashMap<Url, String>>,
-    /// The Loaf index of each Loaf closure a document named, by digest; asked of Oven once per digest.
-    loaf_indexes: Arc<std::sync::Mutex<HashMap<String, Arc<EditorLoaves>>>>,
-    /// The document versions the editor was already told have a stale code graph.
-    stale_warnings: std::sync::Mutex<HashSet<(Url, i32)>>,
+    /// The authoritative open buffers and revisions, including edits that are still being checked.
+    live_documents: RwLock<live_documents::LiveDocuments>,
+    /// Digest slots shared by documents and their concurrent analyses.
+    loaf_indexes: loaf_indexes::LoafIndexes,
 }
 
 impl IncanLanguageServer {
@@ -211,13 +221,11 @@ impl IncanLanguageServer {
     pub fn new(client: Client, profile: Arc<str>) -> Self {
         Self {
             client,
-            profile,
+            overlay: Arc::new(engine_overlay::OverlaySession::new(profile)),
             documents: Arc::new(RwLock::new(HashMap::new())),
             caller_documents: RwLock::new(HashMap::new()),
-            analysis_tickets: RwLock::new(HashMap::new()),
-            pending_sources: RwLock::new(HashMap::new()),
-            loaf_indexes: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            stale_warnings: std::sync::Mutex::new(HashSet::new()),
+            live_documents: RwLock::new(live_documents::LiveDocuments::default()),
+            loaf_indexes: loaf_indexes::LoafIndexes::default(),
         }
     }
 
