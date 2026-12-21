@@ -351,8 +351,8 @@ impl<'a> Checks<'a> {
         Some((input, agreement))
     }
 
-    /// Require the selected input to receive the exact owner by shared access. `argument_type` reads the checked type
-    /// of one of the call's arguments.
+    /// Require the selected input to receive the exact owner by shared access, in place or through a loan of it.
+    /// `argument_type` reads the checked type of one of the call's arguments.
     pub(super) fn forwards(
         self,
         signatures: &Signatures,
@@ -371,7 +371,16 @@ impl<'a> Checks<'a> {
             shared.and(|| {
                 input
                     .lent_type(|| argument_type(0))
-                    .is_some_and(|expected| argument_type(index).as_ref() == Some(expected.as_ref()))
+                    .zip(argument_type(index))
+                    .is_some_and(|(expected, argument)| {
+                        // A local that this pass already lent reads its owner through a reference.
+                        let owner = if let IncanType::Ref(owner) = &argument {
+                            owner.as_ref()
+                        } else {
+                            &argument
+                        };
+                        argument == *expected || owner == expected.as_ref()
+                    })
                     .into()
             })
         })

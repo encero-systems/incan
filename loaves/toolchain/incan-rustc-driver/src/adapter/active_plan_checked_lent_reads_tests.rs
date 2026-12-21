@@ -276,6 +276,85 @@ def main() -> int:
     return 0
 "#;
 
+/// Loops that match on their item and only read what it holds, with controls that keep a payload.
+const MATCHED_ITEMS: &str = r#"
+model Held:
+    pub name: str
+
+    def __str__(self) -> str:
+        return "held"
+
+enum Shape:
+    One(Held)
+    Many(list[str])
+    Empty
+
+def reads(held: Held) -> int:
+    return len(held.name)
+
+def seen[K](value: K) -> int:
+    return 1
+
+def options(slots: list[Option[Held]]) -> int:
+    mut found = 0
+    for slot in slots:
+        if let Some(held) = slot:
+            run = () => reads(held)
+            found += reads(held) + run() + len(f"{held}")
+    return found
+
+def shapes(all: list[Shape]) -> int:
+    mut found = 0
+    for shape in all:
+        match shape:
+            Shape.One(held) => found += len(held.name)
+            Shape.Many(names) => found += len(names)
+            Shape.Empty => pass
+    return found
+
+def nested(slots: list[Result[Option[Held], str]], table: dict[str, Option[Held]]) -> int:
+    mut found = 0
+    for slot in slots:
+        match slot:
+            Ok(value) =>
+                match value:
+                    Some(held) => found += reads(held)
+                    None => pass
+            Err(why) => found += len(why)
+    for value in table.values():
+        match value:
+            Some(held) => found += reads(held)
+            None => pass
+    return found
+
+def generic[T](slots: list[Option[T]]) -> int:
+    mut found = 0
+    for slot in slots:
+        match slot:
+            Some(value) => found += seen(value)
+            None => pass
+    return found
+
+def kept(slots: list[Option[Held]]) -> list[Held]:
+    mut found: list[Held] = []
+    for slot in slots:
+        match slot:
+            Some(held) => found.append(held)
+            None => pass
+    return found
+
+def main() -> int:
+    slots = [Some(Held(name="a")), None, Some(Held(name="bb"))]
+    assert options(slots) == 3 + 3 + 8
+    assert shapes([Shape.One(Held(name="a")), Shape.Many(["b", "c"]), Shape.Empty]) == 3
+    assert nested([Ok(Some(Held(name="a"))), Ok(None), Err("why")], {"k": Some(Held(name="bb")), "n": None}) == 6
+    assert generic(slots) == 2
+    assert generic([Some("a"), None]) == 1
+    assert len(kept(slots)) == 2
+    assert len(slots) == 3
+    return 0
+"#;
+
 /// A text item, payload, input or field handed to a reader by a frame without type parameters.
 const TEXT_READERS: &str = r#"
 model Held:
@@ -374,6 +453,7 @@ def main() -> int:
 /// A membership test, a count, a lookup and an entry read borrow the item or the field they look for.
 #[test]
 fn a_lookup_borrows_the_value_it_looks_for() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(LOOKUPS, "lent-lookups")?;
     assert_owned_answers(
         LOOKUPS,
         &[("closed", 1, 0), ("generic", 2, 0), ("fields", 1, 0), ("kept", 1, 2)],
@@ -434,6 +514,22 @@ fn a_closure_that_ends_with_its_frame_copies_no_capture() -> Result<(), Box<dyn 
             ("inputs", 1, 0),
             ("owned", 1, 1),
             ("places", 1, 0),
+        ],
+    )
+}
+
+/// A loop that matches on its item reads the payload in place. Keeping a payload copies its item, and only that.
+#[test]
+fn a_match_on_a_loop_item_copies_no_element() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(MATCHED_ITEMS, "lent-matched-items")?;
+    assert_owned_answers(
+        MATCHED_ITEMS,
+        &[
+            ("options", 1, 2),
+            ("shapes", 1, 0),
+            ("nested", 1, 0),
+            ("generic", 2, 0),
+            ("kept", 1, 2),
         ],
     )
 }

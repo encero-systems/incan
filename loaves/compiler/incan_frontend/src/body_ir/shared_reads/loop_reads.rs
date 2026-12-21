@@ -79,6 +79,24 @@ impl<'a> ItemPoll<'a> {
     }
 }
 
+/// The items that a loop over a lent list, set or dictionary binds for its source body.
+pub(super) fn polled_items(body: &bir::Body, field_types: &FieldTypes) -> HashSet<bir::LocalId> {
+    let iterables = lent_iterables(body, field_types);
+    let mut items = HashSet::new();
+    if iterables.is_empty() {
+        return items;
+    }
+    walk(&body.block.stmts, &mut |statement| {
+        if let bir::StatementKind::Loop { body: block } = &statement.kind
+            && let Some(poll) = ItemPoll::of(block)
+            && iterables.contains_key(&poll.iterator)
+        {
+            items.insert(poll.item);
+        }
+    });
+    items
+}
+
 /// Bind a plain `for` item by reference to its element when the loop only reads it (#1605), instead of copying each
 /// element out of its collection. The loop polls a builtin iterator that lends a list, a set or a dictionary, lowering
 /// can lend its item in place ([`lendable_value`]), and its body only reads both the item and the collection's root
