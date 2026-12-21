@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{ExternalFunction, ListLeaf, Operand, Place, PlanType, SourceSpan};
 
-use crate::frame::{Builder, emit_declared_external, temporary};
+use crate::frame::{Builder, temporary};
 
 pub(crate) const PRINTLN_TEXT: &str = "incan_native_runtime::println_text";
 pub(crate) const REQUIRE_FINITE_F32: &str = "incan_std_primitives::num::require_finite_f32";
@@ -80,11 +80,12 @@ impl ScalarFormatter {
         }
     }
 
-    /// Materialize this scalar as owned display text using its declared ABI.
-    pub(crate) fn emit(&self, builder: &mut Builder, value: Operand, span: &SourceSpan) -> Place {
+    /// Materialize this scalar as owned display text through the formatter its statement declared.
+    pub(crate) fn emit(&self, builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Place, String> {
+        let call = builder.claim_native(self.1, || self.declare(span), span)?;
         let output = temporary(builder, PlanType::String, span);
-        emit_declared_external(builder, self.declare(span), vec![value], output.clone(), span);
-        output
+        call.emit(builder, vec![value], output.clone(), span)?;
+        Ok(output)
     }
 }
 
@@ -276,8 +277,16 @@ impl FrameRuntimeCall {
         }
     }
 
-    /// Materialize the selected runtime call. The declaration is independent of the evaluated arguments.
-    pub(crate) fn emit(self, builder: &mut Builder, arguments: Vec<Operand>, destination: Place, span: &SourceSpan) {
-        emit_declared_external(builder, self.declare(span), arguments, destination, span);
+    /// Materialize the runtime call its statement declared. The declaration is independent of the evaluated arguments.
+    pub(crate) fn emit(
+        self,
+        builder: &mut Builder,
+        arguments: Vec<Operand>,
+        destination: Place,
+        span: &SourceSpan,
+    ) -> Result<(), String> {
+        builder
+            .claim_native(self.path(), || self.declare(span), span)?
+            .emit(builder, arguments, destination, span)
     }
 }

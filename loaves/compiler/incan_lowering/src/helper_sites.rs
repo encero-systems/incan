@@ -247,13 +247,13 @@ impl Builder {
         self.operation_cursor
             .as_ref()
             .and_then(|cursor| cursor.claim(input))
-            .ok_or_else(|| {
-                let path: Vec<_> = self.helper_sites.iter().filter_map(|site| site.lexical()).collect();
-                format!(
-                    "missing native operation recipe for {} at {path:?} input {input:?}",
-                    self.name
-                )
-            })
+            .ok_or_else(|| self.missing_recipe(format_args!("input {input:?}")))
+    }
+
+    /// Name the frame and lexical position where an emitted operation found no declared recipe.
+    pub(crate) fn missing_recipe(&self, operation: std::fmt::Arguments<'_>) -> String {
+        let path: Vec<_> = self.helper_sites.iter().filter_map(|site| site.lexical()).collect();
+        format!("missing native operation recipe for {} at {path:?} {operation}", self.name)
     }
 
     /// Identify a direct call argument without using its source byte offset or a generated helper name.

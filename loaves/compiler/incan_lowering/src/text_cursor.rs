@@ -62,7 +62,9 @@ pub fn text_next(builder: &mut Builder, receiver: Place, target: Place, span: &S
         read_place(receiver.clone(), false, span),
         read_place(cursor.clone(), false, span),
     ];
-    crate::frame::emit_declared_external(builder, width_call, arguments.clone(), width.clone(), span);
+    builder
+        .claim_declared(width_call, span)?
+        .emit(builder, arguments.clone(), width.clone(), span)?;
     let available = temporary(builder, PlanType::Bool, span);
     builder.emit(plan_assign(
         available.clone(),
@@ -88,7 +90,9 @@ pub fn text_next(builder: &mut Builder, receiver: Place, target: Place, span: &S
     builder.owned = owners;
     drop_owned(builder, target.local, span);
     borrow_iteration_item(builder, target.local);
-    crate::frame::emit_declared_external(builder, item_call, arguments, target, span);
+    builder
+        .claim_declared(item_call, span)?
+        .emit(builder, arguments, target, span)?;
     advance(builder, cursor, width, span);
     Ok(())
 }

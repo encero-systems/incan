@@ -30,7 +30,7 @@ use crate::decorator_caches::{DecoratorDeclaration, DecoratorFrame};
 use crate::element_borrows::borrow_element_mut;
 use crate::element_places::has_element_steps;
 use crate::frame::{
-    Builder, emit_declared_external, forget_owned, literal, place_type, read_place, temporary, terminate_call,
+    Builder, forget_owned, literal, place_type, read_place, temporary, terminate_call,
 };
 use crate::frame_instances::{FunctionNames, append_synthesized, function_names, named_functions};
 use crate::frame_static_access::linked_load_declaration;
@@ -322,23 +322,26 @@ pub fn read_static(
     }
     let target = if let Some(getter) = linked_load_declaration(&statics[slot], &ty, span)? {
         let target = temporary(builder, ty.clone(), span);
-        emit_declared_external(builder, getter, Vec::new(), target.clone(), span);
+        builder
+            .claim_declared(getter, span)?
+            .emit(builder, Vec::new(), target.clone(), span)?;
         target
     } else {
         let operation = ScalarCellOperation::select(&ty, false)?;
         let initial = static_initial_operand(builder, &statics[slot].initial, &ty, span)?;
         let target = temporary(builder, ty.clone(), span);
-        emit_declared_external(
-            builder,
-            operation.declare(span),
-            vec![
-                unit_operand(span),
-                literal(Constant::Int(plan_index(slot)), span),
-                initial,
-            ],
-            target.clone(),
-            span,
-        );
+        builder
+            .claim_declared(operation.declare(span), span)?
+            .emit(
+                builder,
+                vec![
+                    unit_operand(span),
+                    literal(Constant::Int(plan_index(slot)), span),
+                    initial,
+                ],
+                target.clone(),
+                span,
+            )?;
         target
     };
     if !owned_collection {
@@ -463,7 +466,7 @@ fn guarded_field(
         field_copier(name.clone(), receiver, result.clone(), fields, copy.copy, span),
     );
     let owner_module = static_owner(&builder.program.statics[slot]);
-    initialize_module_statics(builder, &owner_module, span);
+    initialize_module_statics(builder, &owner_module, span)?;
     let output = temporary(builder, result, span);
     let callee = guarded_static_call(builder, slot, name, false)?;
     terminate_call(builder, callee, Vec::new(), output.clone(), span);
@@ -530,7 +533,7 @@ fn read_guarded_dictionary_entry(
     };
     if is_computed_static(&builder.program.statics[slot]) {
         let owner_module = static_owner(&builder.program.statics[slot]);
-        initialize_module_statics(builder, &owner_module, span);
+        initialize_module_statics(builder, &owner_module, span)?;
     }
     let key = value_operand(builder, index, span)?;
     let Some(admitted) = owned_runtime_operand(builder, key, key_type, span)? else {
@@ -647,7 +650,7 @@ pub(crate) fn local_cell_snapshot(declaration: &StaticDeclaration, slot: usize) 
 fn load_computed_static(builder: &mut Builder, slot: usize, ty: &PlanType, span: &SourceSpan) -> Result<Place, String> {
     if is_computed_static(&builder.program.statics[slot]) {
         let owner_module = static_owner(&builder.program.statics[slot]);
-        initialize_module_statics(builder, &owner_module, span);
+        initialize_module_statics(builder, &owner_module, span)?;
     }
     let snapshot = temporary(builder, ty.clone(), span);
     let declaration = &builder.program.statics[slot];
@@ -661,7 +664,9 @@ fn load_computed_static(builder: &mut Builder, slot: usize, ty: &PlanType, span:
         } else {
             let getter =
                 linked_load_declaration(declaration, ty, span)?.ok_or("linked static has no producer getter")?;
-            emit_declared_external(builder, getter, Vec::new(), snapshot.clone(), span);
+            builder
+                .claim_declared(getter, span)?
+                .emit(builder, Vec::new(), snapshot.clone(), span)?;
         }
     } else {
         terminate_call(
@@ -991,7 +996,7 @@ fn write_guarded_list(
     let declaration = &builder.program.statics[slot];
     if is_computed_static(declaration) {
         let owner = static_owner(declaration);
-        initialize_module_statics(builder, &owner, span);
+        initialize_module_statics(builder, &owner, span)?;
     }
     let output = temporary(builder, PlanType::Unit, span);
     let callee = guarded_static_call(builder, slot, name, true)?;
@@ -1115,7 +1120,7 @@ fn write_guarded_static_field(
     builder.externals.push(writer.replacement());
     synthesize(builder, writer.lower(fields));
     let owner_module = static_owner(&builder.program.statics[slot]);
-    initialize_module_statics(builder, &owner_module, span);
+    initialize_module_statics(builder, &owner_module, span)?;
     forget_owned(builder, replacement.local);
     let output = temporary(builder, PlanType::Unit, span);
     let callee = guarded_static_call(builder, slot, name, true)?;
@@ -1172,7 +1177,7 @@ pub fn persist_static_value(
         return store_computed_static(builder, global, slot, target, span);
     }
     let owner_module = static_owner(&builder.program.statics[slot]);
-    initialize_module_statics(builder, &owner_module, span);
+    initialize_module_statics(builder, &owner_module, span)?;
     let ty = model_type(builder.constructors(), builder.nominals(), &global.ty, "")?;
     if place_type(&builder.locals, &target) != ty {
         return Err("invalid Body IR static replacement carrier".into());
@@ -1183,17 +1188,18 @@ pub fn persist_static_value(
     if persist_linked_static(builder, slot, &ty, &target, moved, &output, span)? {
         return Ok(());
     }
-    emit_declared_external(
-        builder,
-        operation.declare(span),
-        vec![
-            unit_operand(span),
-            literal(Constant::Int(plan_index(slot)), span),
-            read_place(target, moved, span),
-        ],
-        output,
-        span,
-    );
+    builder
+        .claim_declared(operation.declare(span), span)?
+        .emit(
+            builder,
+            vec![
+                unit_operand(span),
+                literal(Constant::Int(plan_index(slot)), span),
+                read_place(target, moved, span),
+            ],
+            output,
+            span,
+        )?;
     Ok(())
 }
 
@@ -1212,7 +1218,7 @@ fn store_computed_static(
     }
     if is_computed_static(&builder.program.statics[slot]) {
         let owner_module = static_owner(&builder.program.statics[slot]);
-        initialize_module_statics(builder, &owner_module, span);
+        initialize_module_statics(builder, &owner_module, span)?;
     }
     let output = temporary(builder, PlanType::Unit, span);
     let moved = snapshot_owns(&ty);
@@ -1243,13 +1249,14 @@ fn persist_linked_static(
     let Some(linkage) = linked_store_declaration(declaration, ty, span)? else {
         return Ok(false);
     };
-    emit_declared_external(
-        builder,
-        linkage,
-        vec![read_place(value.clone(), moved, span)],
-        output.clone(),
-        span,
-    );
+    builder
+        .claim_declared(linkage, span)?
+        .emit(
+            builder,
+            vec![read_place(value.clone(), moved, span)],
+            output.clone(),
+            span,
+        )?;
     Ok(true)
 }
 

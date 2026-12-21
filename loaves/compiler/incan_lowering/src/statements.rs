@@ -340,7 +340,7 @@ pub fn finish_return(builder: &mut Builder, value: Operand, span: &SourceSpan) -
     } else {
         builder.emit(plan_assign(plan_place(0, span), RvalueKind::Use(result), span));
     }
-    validate_exact_float(builder, &plan_place(0, span), span);
+    validate_exact_float(builder, &plan_place(0, span), span)?;
     drop_all_owned(builder, span);
     builder.finish(TerminatorKind::Return, span);
     Ok(())

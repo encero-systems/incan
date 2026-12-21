@@ -87,6 +87,69 @@ impl OperationCursor {
     pub(crate) fn claim(&self, input: OperationInput) -> Option<OperationClaim> {
         self.directory.as_ref()?.claim(self.current, input)
     }
+
+    /// Lend the declared native call to `path` that the active checked position or an enclosing one closed, or else
+    /// the one the frame's declaration issued at its entry site for an operand-independent runtime call. With an
+    /// `expected` ABI, only the issued call with exactly that ABI answers.
+    pub(crate) fn claim_target(
+        &self,
+        path: &str,
+        expected: Option<&incan_mir_plan_native::ExternalFunction>,
+    ) -> Result<Option<OperationClaim>, String> {
+        let Some(directory) = &self.directory else {
+            return Ok(None);
+        };
+        let mut position = self.current;
+        while let OperationPosition::Site(site) = position {
+            if let Some(claim) = directory.claim_target(site, path, expected)? {
+                return Ok(Some(claim));
+            }
+            position = directory
+                .table
+                .sites
+                .get(site.0)
+                .and_then(|site| site.parent)
+                .map_or(OperationPosition::Root, OperationPosition::Site);
+        }
+        match directory.entry_site() {
+            Some(entry) => directory.claim_target(entry, path, expected),
+            None => Ok(None),
+        }
+    }
+
+    /// Describe every call to `path` this frame's table issued, wherever it was issued, for a refused claim.
+    pub(crate) fn issued(&self, path: &str) -> String {
+        use incan_mir_plan_native::CalleeKind;
+        use incan_mir_plan_native::operation_recipe::{CallOperation, OperationEffect, OperationRoute};
+        let Some(directory) = &self.directory else {
+            return "no issued operations".into();
+        };
+        let issued = directory
+            .table
+            .operations
+            .iter()
+            .filter(|recipe| {
+                let OperationRoute::Call(CallOperation::Declared(effect)) = recipe.route else {
+                    return false;
+                };
+                matches!(
+                    directory.table.effects.get(effect),
+                    Some(OperationEffect::Target { callee, .. })
+                        if matches!(&callee.kind, CalleeKind::External(target) | CalleeKind::Instantiated(target, _)
+                            if target == path)
+                )
+            })
+            .map(|recipe| {
+                let parameters = recipe.operands.iter().map(|operand| operand.ty.as_ref()).collect::<Vec<_>>();
+                format!("{parameters:?} at {:?}", recipe.address)
+            })
+            .collect::<Vec<_>>();
+        if issued.is_empty() {
+            "none issued".into()
+        } else {
+            format!("issued {}", issued.join("; "))
+        }
+    }
 }
 
 impl Directory {
@@ -169,6 +232,88 @@ impl Directory {
         })
     }
 
+    /// Find the declared call whose native target is `path` among the operations issued at one site. With an
+    /// `expected` ABI the call must have exactly that ABI; without one, every match there must carry the same ABI, or
+    /// the target is not operand-independent and needs its own checked address.
+    fn claim_target(
+        &self,
+        site: SiteOrdinal,
+        path: &str,
+        expected: Option<&incan_mir_plan_native::ExternalFunction>,
+    ) -> Result<Option<OperationClaim>, String> {
+        use incan_mir_plan_native::CalleeKind;
+        use incan_mir_plan_native::operation_recipe::{CallOperation, OperationEffect, OperationResult, OperationRoute};
+        let Some((start, end)) = self.range(OperationPosition::Site(site)) else {
+            return Ok(None);
+        };
+        let target = |position: usize| {
+            let recipe = &self.table.operations[position];
+            let OperationRoute::Call(CallOperation::Declared(effect)) = recipe.route else {
+                return None;
+            };
+            match self.table.effects.get(effect) {
+                Some(OperationEffect::Target { callee, .. })
+                    if matches!(&callee.kind, CalleeKind::External(target) | CalleeKind::Instantiated(target, _)
+                        if target == path) =>
+                {
+                    Some((&callee.kind, recipe))
+                }
+                _ => None,
+            }
+        };
+        let declares = |kind: &CalleeKind, recipe: &OperationRecipe, abi: &incan_mir_plan_native::ExternalFunction| {
+            let type_arguments: &[incan_mir_plan_native::PlanType] = match kind {
+                CalleeKind::Instantiated(_, types) => types,
+                _ => &[],
+            };
+            type_arguments == abi.type_arguments.as_slice()
+                && matches!(&recipe.result, OperationResult::Temporary(result) if *result == abi.return_type)
+                && recipe.operands.len() == abi.parameters.len()
+                && recipe
+                    .operands
+                    .iter()
+                    .zip(&abi.parameters)
+                    .all(|(operand, parameter)| operand.ty.as_ref() == Some(parameter))
+        };
+        let mut matches = self.operations[start.operations..end.operations]
+            .iter()
+            .filter_map(|&position| target(position).map(|selected| (position, selected)));
+        let selected = match expected {
+            Some(abi) => matches.find(|(_, (kind, recipe))| declares(kind, recipe, abi)),
+            None => {
+                let first = matches.next();
+                if let Some((_, (kind, recipe))) = first {
+                    let same = |other: &OperationRecipe| {
+                        other.result == recipe.result
+                            && other.operands.len() == recipe.operands.len()
+                            && other
+                                .operands
+                                .iter()
+                                .zip(&recipe.operands)
+                                .all(|(left, right)| left.ty == right.ty)
+                    };
+                    if matches.any(|(_, (other_kind, other))| other_kind != kind || !same(other)) {
+                        return Err(format!("native call `{path}` has more than one declared signature at one site"));
+                    }
+                }
+                first
+            }
+        };
+        Ok(selected.map(|(position, _)| OperationClaim {
+            table: Arc::clone(&self.table),
+            position,
+        }))
+    }
+
+    /// The frame-wide site where declaration preparation issues its operand-independent native calls.
+    fn entry_site(&self) -> Option<SiteOrdinal> {
+        self.table
+            .sites
+            .iter()
+            .position(|site| site.parent.is_none() && site.component == LexicalComponent::Entry)
+            .map(SiteOrdinal)
+    }
+
     /// Locate the indexed intervals for the exact reached prefix.
     fn range(&self, position: OperationPosition) -> Option<(ScopeOffsets, ScopeOffsets)> {
         let position = match position {
@@ -220,4 +365,98 @@ impl OperationClaim {
 /// Keep the implicit root at zero, before any addressable checked site.
 fn scope_index(site: SiteOrdinal) -> usize {
     site.0.saturating_add(1)
+}
+
+/// A native call issued by declaration preparation. Lowering supplies only its operands and destination: the target
+/// and its ABI come from the recipe a checked operation claimed or from the header a synthetic owner was declared
+/// with, so the frame's roster entry and the emitted call are one value.
+pub(crate) struct ClaimedCall {
+    declaration: incan_mir_plan_native::ExternalFunction,
+}
+
+impl OperationClaim {
+    /// Take the declared native call this recipe names, with the ABI rebuilt from its target, operands and result.
+    pub(crate) fn call(&self, span: &incan_mir_plan_native::SourceSpan) -> Result<ClaimedCall, String> {
+        crate::calls::declared_call::claimed_external(self, span).map(|declaration| ClaimedCall { declaration })
+    }
+}
+
+impl ClaimedCall {
+    /// The call a synthetic owner's header holds: its declaration selected it once, and the owner's body emits it.
+    pub(crate) fn header(declaration: incan_mir_plan_native::ExternalFunction) -> Self {
+        Self { declaration }
+    }
+
+    /// Terminate the block with this call, retain its declaration in the frame's roster and record returned text in
+    /// the drop ledger. The operand count must match the declared parameters.
+    pub(crate) fn emit(
+        self,
+        builder: &mut crate::frame::Builder,
+        arguments: Vec<incan_mir_plan_native::Operand>,
+        destination: incan_mir_plan_native::Place,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<(), String> {
+        if arguments.len() != self.declaration.parameters.len() {
+            return Err(format!(
+                "native call `{}` declares {} operands but was given {}",
+                self.declaration.path,
+                self.declaration.parameters.len(),
+                arguments.len()
+            ));
+        }
+        let owned = self.declaration.return_type == incan_mir_plan_native::PlanType::String;
+        let callee = crate::frame::declared_callee(&self.declaration);
+        let local = destination.local;
+        builder.externals.push(self.declaration);
+        crate::frame::terminate_call(builder, callee, arguments, destination, span);
+        if owned {
+            builder.owned.push(local);
+        }
+        Ok(())
+    }
+}
+
+impl crate::frame::Builder {
+    /// Claim the fixed native call to `path` that declaration preparation issued at the active position or the frame
+    /// entry. A frame lowered with no issued operation table (lowering's unit builders and helper frames declared
+    /// outside any checked statement) selects through `unissued`, the same declaration function its declaration uses.
+    pub(crate) fn claim_native(
+        &self,
+        path: &str,
+        unissued: impl FnOnce() -> incan_mir_plan_native::ExternalFunction,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<ClaimedCall, String> {
+        let Some(cursor) = &self.operation_cursor else {
+            return Ok(ClaimedCall { declaration: unissued() });
+        };
+        cursor
+            .claim_target(path, None)?
+            .ok_or_else(|| self.missing_recipe(format_args!("native call `{path}`")))?
+            .call(span)
+    }
+
+    /// Claim the issued native call whose ABI is exactly the one this lowering selected, so the emitted call and
+    /// its roster entry are the ones declaration preparation issued. A frame lowered with no issued operation table
+    /// emits the selection as declared.
+    pub(crate) fn claim_declared(
+        &self,
+        declaration: incan_mir_plan_native::ExternalFunction,
+        span: &incan_mir_plan_native::SourceSpan,
+    ) -> Result<ClaimedCall, String> {
+        let Some(cursor) = &self.operation_cursor else {
+            return Ok(ClaimedCall { declaration });
+        };
+        cursor
+            .claim_target(&declaration.path, Some(&declaration))?
+            .ok_or_else(|| {
+                self.missing_recipe(format_args!(
+                    "native call `{}` with parameters {:?} returning {:?} ({})",
+                    declaration.path,
+                    declaration.parameters,
+                    declaration.return_type,
+                    cursor.issued(&declaration.path)
+                ))
+            })?
+            .call(span)
+    }
 }

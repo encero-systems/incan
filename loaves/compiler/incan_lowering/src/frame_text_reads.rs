@@ -6,7 +6,7 @@ use incan_semantics_core::body_ir::{ArgumentElement, Body, Callee, Operand as Ch
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::CheckedSequenceRead;
 
-use crate::frame::{Builder, emit_declared_external, temporary};
+use crate::frame::{Builder, temporary};
 
 /// Native entry point for the uncached checked slice method.
 pub(crate) const STRING_SLICE_BOUNDS: &str = "incan_native_runtime::slice_text_bounds";
@@ -162,10 +162,12 @@ pub(crate) fn emit_text_read(
     declaration: ExternalFunction,
     operands: Vec<Operand>,
     span: &SourceSpan,
-) -> Place {
+) -> Result<Place, String> {
     let output = temporary(builder, declaration.return_type.clone(), span);
-    emit_declared_external(builder, declaration, operands, output.clone(), span);
-    output
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, operands, output.clone(), span)?;
+    Ok(output)
 }
 
 /// Keep each slice bound's presence flag beside its signed value.

@@ -419,9 +419,9 @@ fn text_literal_test(
         PlanType::String => {
             let reference = temporary(builder, PlanType::StringRef, span);
             builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(source.clone()), span));
-            string_reference_slice(builder, read_place(reference, false, span), span)
+            string_reference_slice(builder, read_place(reference, false, span), span)?
         }
-        PlanType::StringRef => string_reference_slice(builder, read_place(source.clone(), false, span), span),
+        PlanType::StringRef => string_reference_slice(builder, read_place(source.clone(), false, span), span)?,
         _ => return Err("invalid Body IR string pattern carrier".into()),
     };
     let result = temporary(builder, PlanType::Bool, span);

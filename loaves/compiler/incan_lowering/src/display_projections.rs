@@ -356,7 +356,7 @@ fn dictionary_element(
         return borrow_dictionary_value(builder, receiver, &[key, value], probe, span);
     }
     if frozen && value_type(builder, &probe)? == PlanType::StringRef {
-        probe = string_reference_slice(builder, probe, span);
+        probe = string_reference_slice(builder, probe, span)?;
     }
     let probe_reference = value_type(builder, &probe)?;
     let probe_type = if probe_reference == PlanType::StrRef {

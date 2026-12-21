@@ -19,7 +19,7 @@ use crate::closures::callable_signature;
 use crate::decls::library_enum_item;
 use crate::formatting::{display_at_input, display_operand};
 use crate::frame::{
-    Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, temporary, terminate_call,
+    Builder, drop_owned, forget_owned, literal, place_type, read_place, temporary, terminate_call,
     value_type,
 };
 use crate::frame_runtime::FrameRuntimeCall;
@@ -54,11 +54,12 @@ use crate::validation_errors::lower_validation_error;
 use incan_semantics_core::body_ir::Operand as SourceOperand;
 
 /// Keep exact f32 values finite at assignment and parameter boundaries, as legacy does.
-pub fn validate_exact_float(builder: &mut Builder, target: &Place, span: &SourceSpan) {
+pub fn validate_exact_float(builder: &mut Builder, target: &Place, span: &SourceSpan) -> Result<(), String> {
     if place_type(&builder.locals, target) == PlanType::F32 {
         let operand = read_place(target.clone(), false, span);
-        FrameRuntimeCall::ValidateFloat.emit(builder, vec![operand], target.clone(), span);
+        FrameRuntimeCall::ValidateFloat.emit(builder, vec![operand], target.clone(), span)?;
     }
+    Ok(())
 }
 
 /// Materialize a checker-admitted destination carrier at typed boundaries, never guess binary promotions.
@@ -84,7 +85,7 @@ pub fn coerce_numeric_operand(
         RvalueKind::NumericCast(operand, source, target.clone()),
         span,
     ));
-    validate_exact_float(builder, &converted, span);
+    validate_exact_float(builder, &converted, span)?;
     Ok(read_place(converted, false, span))
 }
 
@@ -124,9 +125,11 @@ pub fn lower_numeric_helper(
     } else {
         binary_operands(builder, left, right, span, value_operand)?
     };
-    crate::frame::emit_declared_external(builder, declaration, Vec::from(arguments), destination.clone(), span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, Vec::from(arguments), destination.clone(), span)?;
     if sized {
-        validate_exact_float(builder, &destination, span);
+        validate_exact_float(builder, &destination, span)?;
     }
     Ok(())
 }
@@ -151,7 +154,9 @@ pub fn lower_builtin(
         if let Some(scalar) = ScalarBuiltin::select(builtin, &ty) {
             let declaration = scalar.declare(span);
             let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
-            crate::frame::emit_declared_external(builder, declaration, vec![operand], output, span);
+            builder
+                .claim_declared(declaration, span)?
+                .emit(builder, vec![operand], output, span)?;
             return Ok(());
         }
     }
@@ -202,14 +207,14 @@ fn lower_print(
         *last = String::new();
     }
     let text = temporary(builder, PlanType::String, span);
-    format_parts(builder, text.clone(), &parts, &values, span);
+    format_parts(builder, text.clone(), &parts, &values, span)?;
     // Expression arms read this call's retained result; an unrelated Unit temporary leaves that read uninitialized.
     // The Unit temporary is reserved even when the call has a destination, as the reference lowering reserves it.
     let mut output = temporary(builder, PlanType::Unit, span);
     if let Some(place) = destination {
         output = scalar_place(builder, place, span)?;
     }
-    FrameRuntimeCall::PrintLine.emit(builder, vec![read_place(text, true, span)], output, span);
+    FrameRuntimeCall::PrintLine.emit(builder, vec![read_place(text, true, span)], output, span)?;
     Ok(())
 }
 
@@ -303,13 +308,9 @@ fn lower_text_scalar_conversion(
     let builtin = if integer { BuiltinFnId::Int } else { BuiltinFnId::Float };
     let parse = ScalarBuiltin::select(builtin, &PlanType::StringRef)
         .ok_or("checked numeric text conversion has no native parser")?;
-    crate::frame::emit_declared_external(
-        builder,
-        parse.declare(span),
-        vec![read_place(reference, false, span)],
-        output.clone(),
-        span,
-    );
+    builder
+        .claim_declared(parse.declare(span), span)?
+        .emit(builder, vec![read_place(reference, false, span)], output.clone(), span)?;
     drop_owned(builder, text.local, span);
     Ok(true)
 }
@@ -322,7 +323,7 @@ fn lower_str_builtin(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let text = match arguments {
-        [] => owned_literal(builder, "", span),
+        [] => owned_literal(builder, "", span)?,
         [argument] => match argument.as_one() {
             Some(value) => display_at_input(builder, value, OperationInput::WrittenArgument(0), span)?,
             None => return Err("unsupported Body IR spread str argument".into()),
@@ -462,7 +463,7 @@ pub fn lower_runtime_helper(
             }
             let output = temporary(builder, PlanType::Unit, span);
             let operands = fixed_arguments(builder, arguments, span)?;
-            FrameRuntimeCall::ValidateRange.emit(builder, operands, output, span);
+            FrameRuntimeCall::ValidateRange.emit(builder, operands, output, span)?;
             Ok(())
         }
         HelperOp::NewtypeConstraintValidate => {
@@ -493,7 +494,9 @@ fn lower_raise_value_error(
     };
     let operands = vec![borrow_str_operand(builder, message, span)?];
     let output = temporary(builder, PlanType::Never, span);
-    crate::frame::emit_declared_external(builder, value_error_declaration(span), operands, output, span);
+    builder
+        .claim_declared(value_error_declaration(span), span)?
+        .emit(builder, operands, output, span)?;
     builder.finish(TerminatorKind::Unreachable, span);
     Ok(())
 }
@@ -553,7 +556,9 @@ fn lower_extrema_builtin(
     let result = declaration.return_type.clone();
     let output = call_destination(builder, destination, result.clone(), span)?;
     let reference = borrowed_list_argument(builder, arguments, 0, false, span)?;
-    crate::frame::emit_declared_external(builder, declaration, vec![reference], output, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, vec![reference], output, span)?;
     Ok(())
 }
 
@@ -625,7 +630,16 @@ fn lower_file_builtin(
     }
     let local = output.local;
     let path = format!("incan_native_runtime::{name}");
-    external_call(builder, &path, parameters, result, operands, output, span);
+    let declaration = ExternalFunction {
+        path,
+        type_arguments: Vec::new(),
+        parameters,
+        return_type: result,
+        span: span.clone(),
+    };
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, operands, output, span)?;
     drop_borrowed_text_temporaries(builder, &incoming, local, span);
     builder.owned.push(local);
     Ok(())
@@ -717,7 +731,9 @@ fn lower_range_builtin(
     let declaration = FrameRuntimeCall::ConstructRange.declare(span);
     builder.locals[table_position(output.local)].ty = declaration.return_type.clone();
     let local = output.local;
-    crate::frame::emit_declared_external(builder, declaration, bounds, output, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, bounds, output, span)?;
     builder.owned.push(local);
     Ok(())
 }

@@ -154,7 +154,7 @@ fn placeholder(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> Resul
         PlanType::Float => Ok(literal(Constant::Float(0.0), span)),
         PlanType::Bool => Ok(literal(Constant::Bool(false), span)),
         PlanType::String => {
-            let text = owned_literal(builder, "", span);
+            let text = owned_literal(builder, "", span)?;
             Ok(read_place(text, true, span))
         }
         PlanType::ListRef(leaf, depth) => {

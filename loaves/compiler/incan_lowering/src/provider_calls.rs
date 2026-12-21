@@ -18,7 +18,7 @@ use crate::builtins::ScalarBuiltin;
 use crate::callable_calls::lower_named_target;
 use crate::formatting::display_operand;
 use crate::frame::{
-    Builder, drop_owned, emit_declared_external, forget_owned, place_type, read_place, temporary, text_literal,
+    Builder, drop_owned, forget_owned, place_type, read_place, temporary, text_literal,
 };
 use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
 use crate::matches::join_branch_owners;
@@ -161,7 +161,7 @@ pub(super) fn lower_provider_call(
     let encoded = serde_json::to_string(&request).map_err(|error| error.to_string())?;
     let scope = projected_scope(builder, plan, arguments, span)?;
     let reason = temporary(builder, PlanType::String, span);
-    FrameRuntimeCall::ProviderRefusal.emit(builder, vec![text_literal(&encoded, span), scope], reason.clone(), span);
+    FrameRuntimeCall::ProviderRefusal.emit(builder, vec![text_literal(&encoded, span), scope], reason.clone(), span)?;
     let reason_ref = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(
         reason_ref.clone(),
@@ -171,13 +171,9 @@ pub(super) fn lower_provider_call(
     let denied = temporary(builder, PlanType::Bool, span);
     let truth = ScalarBuiltin::select(BuiltinFnId::Bool, &PlanType::StringRef)
         .ok_or("checked authority decision has no text condition")?;
-    emit_declared_external(
-        builder,
-        truth.declare(span),
-        vec![read_place(reason_ref, false, span)],
-        denied.clone(),
-        span,
-    );
+    builder
+        .claim_declared(truth.declare(span), span)?
+        .emit(builder, vec![read_place(reason_ref, false, span)], denied.clone(), span)?;
     let invoke = builder.new_block(span);
     let deny = builder.new_block(span);
     let join = builder.new_block(span);
@@ -243,7 +239,7 @@ fn scope_text(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -
         _ => borrow_text_operand(builder, value, span)?,
     };
     let projected = temporary(builder, PlanType::StrRef, span);
-    FrameRuntimeCall::AuthorityScopeText.emit(builder, vec![source], projected.clone(), span);
+    FrameRuntimeCall::AuthorityScopeText.emit(builder, vec![source], projected.clone(), span)?;
     Ok(read_place(projected, false, span))
 }
 
@@ -296,7 +292,7 @@ pub(super) fn lower_restriction(
             vec![text_literal(declaration, span), scope],
             output.clone(),
             span,
-        );
+        )?;
         builder.owned.push(output.local);
         return Ok(());
     }
@@ -317,7 +313,7 @@ pub(super) fn lower_restriction(
         vec![text_literal(declaration, span), scope],
         encoded.clone(),
         span,
-    );
+    )?;
     forget_owned(builder, encoded.local);
     replace_owned_destination(
         builder,
@@ -348,8 +344,8 @@ fn materialize_denial(
     span: &SourceSpan,
 ) -> Result<incan_mir_plan_native::Operand, String> {
     let (model, fields) = denial_model(builder, error)?;
-    let capability = owned_literal(builder, &request.suggested_grant, span);
-    let operation = owned_literal(builder, &request.operation.declaration_path(), span);
+    let capability = owned_literal(builder, &request.suggested_grant, span)?;
+    let operation = owned_literal(builder, &request.operation.declaration_path(), span)?;
     let values = [capability, operation, reason];
     let operands = fields
         .iter()

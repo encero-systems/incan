@@ -9,7 +9,7 @@ use internal_models_native::namespace_operation_sites::OperationInput;
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::closures::function_assignment;
 use crate::formatting::display_at_input_with;
-use crate::frame::{Builder, emit_declared_external, place_type, read_place, temporary, value_type};
+use crate::frame::{Builder, place_type, read_place, temporary, value_type};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::matches::bind_enum_payload;
 use crate::options::{carrier_layout, intrinsic_pattern, intrinsic_variant, variant_condition};
@@ -153,11 +153,11 @@ fn lower_failure(builder: &mut Builder, message: Option<&SourceOperand>, span: &
         Some(value) => display_at_input_with(builder, value, OperationInput::WrittenArgument(1), span, reserve)?,
         None => {
             reserve(builder);
-            owned_literal(builder, "", span)
+            owned_literal(builder, "", span)?
         }
     };
     let destination = temporary(builder, PlanType::Unit, span);
-    FrameRuntimeCall::AssertFailure.emit(builder, vec![read_place(text, true, span)], destination, span);
+    FrameRuntimeCall::AssertFailure.emit(builder, vec![read_place(text, true, span)], destination, span)?;
     builder.finish(TerminatorKind::Unreachable, span);
     Ok(())
 }
@@ -202,11 +202,13 @@ fn lower_pattern_assertion(
         .ok_or("unsupported Body IR carrier assertion failure")?;
     let failure = assertion_runtime_declaration(path, span).ok_or("missing Body IR carrier assertion ABI")?;
     let destination = temporary(builder, PlanType::Unit, span);
-    let arguments = text
-        .map(|text| read_place(owned_literal(builder, &text, span), true, span))
-        .into_iter()
-        .collect();
-    emit_declared_external(builder, failure, arguments, destination, span);
+    let mut arguments = Vec::new();
+    if let Some(text) = text {
+        arguments.push(read_place(owned_literal(builder, &text, span)?, true, span));
+    }
+    builder
+        .claim_declared(failure, span)?
+        .emit(builder, arguments, destination, span)?;
     builder.finish(TerminatorKind::Unreachable, span);
     builder.select(passed);
     builder.owned = incoming;
@@ -249,21 +251,22 @@ fn lower_raises_assertion(
     let (ty, operation) = function_assignment(&pointer_type, &source_type, operand, true, &context)?;
     let pointer = temporary(builder, ty, span);
     builder.emit(plan_assign(pointer.clone(), operation, span));
-    let error_name = owned_literal(builder, runtime_error_name(expected), span);
-    let failure_message = owned_literal(builder, &text, span);
+    let error_name = owned_literal(builder, runtime_error_name(expected), span)?;
+    let failure_message = owned_literal(builder, &text, span)?;
     let destination = temporary(builder, PlanType::Unit, span);
     let failure =
         assertion_runtime_declaration(ASSERT_RAISES_DEFERRED, span).ok_or("missing Body IR deferred assertion ABI")?;
-    emit_declared_external(
-        builder,
-        failure,
-        vec![
-            read_place(pointer, false, span),
-            read_place(error_name, true, span),
-            read_place(failure_message, true, span),
-        ],
-        destination,
-        span,
-    );
+    builder
+        .claim_declared(failure, span)?
+        .emit(
+            builder,
+            vec![
+                read_place(pointer, false, span),
+                read_place(error_name, true, span),
+                read_place(failure_message, true, span),
+            ],
+            destination,
+            span,
+        )?;
     Ok(())
 }

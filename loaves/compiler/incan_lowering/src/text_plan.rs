@@ -7,7 +7,7 @@ use crate::frame_runtime::FrameRuntimeCall;
 use crate::plan_indices::plan_index;
 
 /// Allocate an owned string from literal text, through the same runtime concatenation the legacy route uses.
-pub fn owned_literal(builder: &mut Builder, text: &str, span: &SourceSpan) -> Place {
+pub fn owned_literal(builder: &mut Builder, text: &str, span: &SourceSpan) -> Result<Place, String> {
     owned_slice_text(builder, text_literal(text, span), span)
 }
 
@@ -24,7 +24,7 @@ pub fn clone_text_reference(builder: &mut Builder, reference: Operand, span: &So
         return Err("unsupported Body IR text clone without a shared string reference".into());
     }
     let result = temporary(builder, PlanType::String, span);
-    FrameRuntimeCall::CloneText.emit(builder, vec![reference], result.clone(), span);
+    FrameRuntimeCall::CloneText.emit(builder, vec![reference], result.clone(), span)?;
     Ok(result)
 }
 
@@ -32,7 +32,13 @@ pub fn clone_text_reference(builder: &mut Builder, reference: Operand, span: &So
 ///
 /// The literal texts and the displayed values become two fixed-size arrays, borrowed as slices for the call. The
 /// value array takes ownership of the displayed strings and is dropped after the call.
-pub fn format_parts(builder: &mut Builder, destination: Place, parts: &[String], values: &[Place], span: &SourceSpan) {
+pub fn format_parts(
+    builder: &mut Builder,
+    destination: Place,
+    parts: &[String],
+    values: &[Place],
+    span: &SourceSpan,
+) -> Result<(), String> {
     let literals = temporary(builder, PlanType::StrArray(plan_index(parts.len())), span);
     let texts = parts.iter().map(|part| text_literal(part, span)).collect();
     builder.emit(plan_assign(literals.clone(), RvalueKind::Array(texts), span));
@@ -77,19 +83,20 @@ pub fn format_parts(builder: &mut Builder, destination: Place, parts: &[String],
         read_place(literal_slice, false, span),
         read_place(string_slice, false, span),
     ];
-    FrameRuntimeCall::FormatText.emit(builder, slices, destination, span);
+    FrameRuntimeCall::FormatText.emit(builder, slices, destination, span)?;
     drop_owned(builder, strings.local, span);
+    Ok(())
 }
 
 /// Materialize a retained native str view as the owned text the checked source result contract requires.
-pub fn owned_slice_text(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Place {
+pub fn owned_slice_text(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Place, String> {
     let result = temporary(builder, PlanType::String, span);
-    FrameRuntimeCall::ConcatText.emit(builder, vec![value, text_literal("", span)], result.clone(), span);
-    result
+    FrameRuntimeCall::ConcatText.emit(builder, vec![value, text_literal("", span)], result.clone(), span)?;
+    Ok(result)
 }
 
 /// Copy a shared String through its native slice without calling the runtime's own clone wrapper.
-pub fn owned_borrowed_text(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Place {
-    let view = crate::operand_borrows::string_reference_slice(builder, value, span);
+pub fn owned_borrowed_text(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Place, String> {
+    let view = crate::operand_borrows::string_reference_slice(builder, value, span)?;
     owned_slice_text(builder, view, span)
 }

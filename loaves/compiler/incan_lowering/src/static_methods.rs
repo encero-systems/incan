@@ -128,7 +128,7 @@ pub fn lower_static_sdk_method(
     builder.externals.push(forwarder.external());
     synthesize(builder, forwarder.lower());
     let owner_module = static_owner(&builder.program.statics[slot]);
-    initialize_module_statics(builder, &owner_module, span);
+    initialize_module_statics(builder, &owner_module, span)?;
     let output = call_destination(builder, destination, result.clone(), span)?;
     let callee = guarded_static_call(builder, slot, name, read.fact == OwnershipFact::MutBorrow)?;
     lower_callable_result(builder, callee, operands, output, result, span)
@@ -267,7 +267,7 @@ pub fn lower_static_method_body(
         return emit_selected_body_call(module, builder, frame, callee, arguments, destination, span);
     }
     let owner_module = static_owner(&builder.program.statics[slot]);
-    initialize_module_statics(builder, &owner_module, span);
+    initialize_module_statics(builder, &owner_module, span)?;
     if !read.place.projection.is_empty() {
         let fields = field_path(
             builder.tables(),

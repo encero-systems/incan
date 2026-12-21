@@ -5,7 +5,7 @@ use incan_semantics_core::body_ir::BuiltinFnId;
 
 use crate::arithmetic_abi::ArithmeticCall;
 use crate::collections::is_owned_collection;
-use crate::frame::{Builder, emit_declared_external, terminate_call, value_type};
+use crate::frame::{Builder, terminate_call, value_type};
 use crate::tuples::tuple_has_owners;
 
 pub(crate) const EMPTY_LIST: &str = "empty_list";
@@ -163,7 +163,9 @@ pub fn emit_boolean_operator(
     let declaration = operation
         .declare(PlanType::Bool, span)
         .ok_or("unsupported Body IR boolean operation")?;
-    emit_declared_external(builder, declaration, operands, destination, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, operands, destination, span)?;
     Ok(())
 }
 
@@ -181,6 +183,8 @@ pub fn emit_power_operator(
     let declaration = ArithmeticCall::Power
         .declare(ty, span)
         .ok_or("unsupported Body IR Pow carrier")?;
-    emit_declared_external(builder, declaration, operands, destination, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, operands, destination, span)?;
     Ok(())
 }

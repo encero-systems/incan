@@ -27,7 +27,7 @@ pub fn lower_type_metadata(
     }
     let closed = substitute(&target.receiver_type, &builder.type_parameters, &builder.type_arguments)?;
     if let Some(class_name) = primitive_class_name(target, &closed) {
-        let name = owned_literal(builder, &class_name, span);
+        let name = owned_literal(builder, &class_name, span)?;
         return store_metadata(
             builder,
             read_place(name, true, span),
@@ -53,7 +53,7 @@ pub fn lower_type_metadata(
                 return Err("unsupported Body IR class-name metadata contract".into());
             }
             let class_name = declaration.canonical.declaration_name.to_string();
-            let name = owned_literal(builder, &class_name, span);
+            let name = owned_literal(builder, &class_name, span)?;
             (read_place(name, true, span), PlanType::String)
         }
         TypeMetadataOperation::FieldCount => {

@@ -11,7 +11,7 @@ use incan_semantics_core::body_ir::{BodyIrModule, DecoratedBinding, DecoratedIni
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 
 use crate::classes::{body_module_identity, callable_binding_component};
-use crate::frame::{Builder, emit_declared_external, literal, read_place, temporary, terminate_call};
+use crate::frame::{Builder, literal, read_place, temporary, terminate_call};
 use crate::nominal_records::RecordedLayouts;
 use crate::plan_indices::table_position;
 use crate::program_context::ProgramContext;
@@ -319,7 +319,7 @@ impl CachedBindingFrame {
     }
 
     /// Generate this cache operation through the same recipe used by a directly lowered instance.
-    pub(crate) fn lower(&self, program: &ProgramContext) -> (Function, Vec<ExternalFunction>) {
+    pub(crate) fn lower(&self, program: &ProgramContext) -> Result<(Function, Vec<ExternalFunction>), String> {
         self.binding.lower(self.role, program)
     }
 }
@@ -372,7 +372,11 @@ impl CachedBinding {
     }
 
     /// Emit only the selected synthetic frame from its closed checked declaration.
-    pub(crate) fn lower(&self, role: BindingFrame, program: &ProgramContext) -> (Function, Vec<ExternalFunction>) {
+    pub(crate) fn lower(
+        &self,
+        role: BindingFrame,
+        program: &ProgramContext,
+    ) -> Result<(Function, Vec<ExternalFunction>), String> {
         let result = self.result(role);
         let span = &self.span;
         let mut frame = cache_frame(program, role.name(&self.base), result.clone(), &self.module, span);
@@ -383,7 +387,7 @@ impl CachedBinding {
             }
             BindingFrame::Publish => self.lower_publication(&mut frame),
             BindingFrame::Access => {
-                claim_binding(&mut frame, self, span);
+                claim_binding(&mut frame, self, span)?;
                 terminate_call(
                     &mut frame,
                     CalleeKind::StaticLoad(self.slot),
@@ -395,7 +399,7 @@ impl CachedBinding {
         }
         frame.finish(TerminatorKind::Return, span);
         let externals = std::mem::take(&mut frame.externals);
-        (finished_frame(frame, result, span), externals)
+        Ok((finished_frame(frame, result, span), externals))
     }
 
     /// The publishing role returns unit. Readers and the seed expose the closed callable pointer.
@@ -434,10 +438,10 @@ impl CachedBinding {
 }
 
 /// Ask the runtime to publish this instance once, keyed by its publisher's and original's addresses.
-fn claim_binding(access: &mut Builder, cached: &CachedBinding, span: &SourceSpan) {
-    let module_text = owned_literal(access, &cached.module, span);
-    let instance_text = owned_literal(access, &cached.base, span);
-    let name_text = owned_literal(access, &cached.declaration, span);
+fn claim_binding(access: &mut Builder, cached: &CachedBinding, span: &SourceSpan) -> Result<(), String> {
+    let module_text = owned_literal(access, &cached.module, span)?;
+    let instance_text = owned_literal(access, &cached.base, span)?;
+    let name_text = owned_literal(access, &cached.declaration, span)?;
     let publisher = reified_pointer(
         access,
         &BindingFrame::Publish.name(&cached.base),
@@ -448,20 +452,22 @@ fn claim_binding(access: &mut Builder, cached: &CachedBinding, span: &SourceSpan
     let original = reified_pointer(access, &cached.original, &cached.signature, span);
     let original_address = function_address(access, original, span);
     let claimed = temporary(access, PlanType::Unit, span);
-    emit_declared_external(
-        access,
-        initialize_binding_declaration(span),
-        vec![
-            read_place(module_text, true, span),
-            read_place(instance_text, true, span),
-            publisher,
-            publisher_address,
-            original_address,
-            read_place(name_text, true, span),
-        ],
-        claimed,
-        span,
-    );
+    access
+        .claim_declared(initialize_binding_declaration(span), span)?
+        .emit(
+            access,
+            vec![
+                read_place(module_text, true, span),
+                read_place(instance_text, true, span),
+                publisher,
+                publisher_address,
+                original_address,
+                read_place(name_text, true, span),
+            ],
+            claimed,
+            span,
+        )?;
+    Ok(())
 }
 
 /// The guarded cache claim's exact publisher, address, and naming inputs.

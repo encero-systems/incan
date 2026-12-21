@@ -872,7 +872,7 @@ fn explicit_constant_argument(
         if *expected != PlanType::String {
             return Err("unsupported Body IR owned text literal carrier mismatch".into());
         }
-        return Ok(read_place(owned_literal(builder, text, span), true, span));
+        return Ok(read_place(owned_literal(builder, text, span)?, true, span));
     }
     if !numeric_carrier(expected) && !matches!(expected, PlanType::Bool | PlanType::Unit) {
         return Err("unsupported Body IR explicit owned constant carrier".into());

@@ -349,6 +349,7 @@ impl FrameSelection<'_> {
             )?;
             crate::frozen_key_probes::declare_key_predicates(owner, &mut scope.externals, &mut scope.guarded_helpers)?;
             let first_helper = dependencies.guarded_helpers.len();
+            scope.operations.declared_natives(&scope.externals);
             let operations = scope.operations.finish(first_helper);
             for helper in &mut scope.guarded_helpers {
                 if let Some(table) = helper.scoped_operations_mut()? {

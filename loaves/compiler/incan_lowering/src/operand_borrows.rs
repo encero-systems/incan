@@ -66,13 +66,9 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
                 PlanType::FrozenStr => {
                     let reference = crate::static_observations::borrow_observed_place(builder, place, span)?;
                     let output = temporary(builder, PlanType::StrRef, span);
-                    crate::frame::emit_declared_external(
-                        builder,
-                        frozen_string_slice_declaration(span),
-                        vec![reference],
-                        output.clone(),
-                        span,
-                    );
+                    builder
+                        .claim_declared(frozen_string_slice_declaration(span), span)?
+                        .emit(builder, vec![reference], output.clone(), span)?;
                     return Ok(read_place(output, false, span));
                 }
                 _ => {}
@@ -81,20 +77,16 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
         _ => {}
     }
     let reference = borrow_text_operand(builder, value, span)?;
-    Ok(string_reference_slice(builder, reference, span))
+    string_reference_slice(builder, reference, span)
 }
 
 /// Narrow a checked shared String to its native string slice without copying its text.
-pub fn string_reference_slice(builder: &mut Builder, reference: Operand, span: &SourceSpan) -> Operand {
+pub fn string_reference_slice(builder: &mut Builder, reference: Operand, span: &SourceSpan) -> Result<Operand, String> {
     let output = temporary(builder, PlanType::StrRef, span);
-    crate::frame::emit_declared_external(
-        builder,
-        string_slice_declaration(span),
-        vec![reference],
-        output.clone(),
-        span,
-    );
-    read_place(output, false, span)
+    builder
+        .claim_declared(string_slice_declaration(span), span)?
+        .emit(builder, vec![reference], output.clone(), span)?;
+    Ok(read_place(output, false, span))
 }
 
 /// Declare the native loan that exposes a checked String's contents as a string slice.
@@ -129,7 +121,7 @@ pub fn borrow_text_operand(builder: &mut Builder, value: &SourceOperand, span: &
                 SourceConstant::Str(text) | SourceConstant::FrozenStr(text) => text,
                 _ => return Err("unsupported Body IR non-string text constant".into()),
             };
-            let owner = owned_literal(builder, text, span);
+            let owner = owned_literal(builder, text, span)?;
             return Ok(borrow_string(builder, owner, span));
         }
     };
@@ -177,12 +169,12 @@ impl TextBorrowConversion {
     }
 
     /// Materialize the precise selected owner while preserving the existing temporary lifetime.
-    fn materialize(self, builder: &mut Builder, value: Operand, span: &SourceSpan) -> Place {
+    fn materialize(self, builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Place, String> {
         match self {
             Self::Slice => {
-                let owner = owned_slice_text(builder, value, span);
+                let owner = owned_slice_text(builder, value, span)?;
                 builder.owned.push(owner.local);
-                owner
+                Ok(owner)
             }
             Self::Frozen(formatter) => formatter.emit(builder, value, span),
         }
@@ -193,7 +185,7 @@ impl TextBorrowConversion {
 fn borrow_text_storage(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Operand, String> {
     let storage = place_type(&builder.locals, &place);
     if let Some(conversion) = TextBorrowConversion::for_storage(&storage) {
-        let owner = conversion.materialize(builder, read_place(place, false, span), span);
+        let owner = conversion.materialize(builder, read_place(place, false, span), span)?;
         return Ok(borrow_string(builder, owner, span));
     }
     match storage {
@@ -232,7 +224,7 @@ fn borrow_element_text(
     if let Some(conversion @ TextBorrowConversion::Frozen(_)) =
         TextBorrowConversion::for_storage(&value_type(builder, &operand)?)
     {
-        let owner = conversion.materialize(builder, operand, span);
+        let owner = conversion.materialize(builder, operand, span)?;
         return Ok(borrow_string(builder, owner, span));
     }
     if let OperandKind::Move(owner) = &operand.kind {
@@ -286,9 +278,9 @@ pub(crate) fn lower_text_helper(
             crate::frame_text_reads::TextRead::Length.declare(true, span),
             operands,
             span,
-        )
+        )?
     } else {
-        helper.emit(builder, operands, span)
+        helper.emit(builder, operands, span)?
     };
     // Literal arguments belong to this call, including when its source branch is skipped elsewhere.
     drop_borrowed_text_temporaries(builder, &incoming, text.local, span);

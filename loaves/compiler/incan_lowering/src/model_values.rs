@@ -18,7 +18,7 @@ use crate::checked_values::scalar_place;
 use crate::decls::{has_derive, library_item};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::formatting::native_format_text;
-use crate::frame::{Builder, emit_declared_external, place_type, read_place, temporary, terminate_call};
+use crate::frame::{Builder, place_type, read_place, temporary, terminate_call};
 use crate::layout_types::native_source_type;
 use crate::list_methods::materialized_receiver;
 use crate::options::carrier_layout;
@@ -229,7 +229,9 @@ fn display_checked_model(builder: &mut Builder, owner: i64, place: Place, span: 
         DisplaySelection::Native(path) => {
             let name = &builder.nominals()[table_position(owner)].name;
             let declaration = model_display_declaration(path, owner, name, span);
-            emit_declared_external(builder, declaration, vec![argument], result.clone(), span);
+            builder
+                .claim_declared(declaration, span)?
+                .emit(builder, vec![argument], result.clone(), span)?;
         }
     }
     builder.owned.push(result.local);

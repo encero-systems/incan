@@ -5,7 +5,7 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::RuntimeCarrier;
 
-use crate::frame::{Builder, emit_declared_external, literal, read_place, temporary};
+use crate::frame::{Builder, literal, read_place, temporary};
 use crate::options::replace_owned_destination;
 use crate::plan_indices::plan_index;
 use crate::stored_members::primitive_reflection_identity;
@@ -56,11 +56,13 @@ impl DecimalNative {
     }
 
     /// Emit the checked scalar operation without changing the operand or result representation.
-    fn emit(self, builder: &mut Builder, operands: Vec<Operand>, span: &SourceSpan) -> Place {
+    fn emit(self, builder: &mut Builder, operands: Vec<Operand>, span: &SourceSpan) -> Result<Place, String> {
         let declaration = self.declaration(span);
         let destination = temporary(builder, declaration.return_type.clone(), span);
-        emit_declared_external(builder, declaration, operands, destination.clone(), span);
-        destination
+        builder
+            .claim_declared(declaration, span)?
+            .emit(builder, operands, destination.clone(), span)?;
+        Ok(destination)
     }
 }
 
@@ -102,8 +104,8 @@ pub(super) fn walk_value(
     let owner = plan_index(owner);
     let native = PlanType::Model(owner, declaration.name.clone());
     let value = read_place(value.clone(), false, span);
-    let coefficient = DecimalNative::Coefficient.emit(builder, vec![value.clone()], span);
-    let written_scale = DecimalNative::Scale.emit(builder, vec![value], span);
+    let coefficient = DecimalNative::Coefficient.emit(builder, vec![value.clone()], span)?;
+    let written_scale = DecimalNative::Scale.emit(builder, vec![value], span)?;
     let written_scale = int_scale(builder, written_scale, span);
     let difference = binary(
         builder,
@@ -114,7 +116,7 @@ pub(super) fn walk_value(
         span,
     );
     // A checked decimal's written scale never exceeds its declared scale and its exact coefficient fits i128.
-    let factor = power_of_ten(builder, difference, span);
+    let factor = power_of_ten(builder, difference, span)?;
     let coefficient = multiply(builder, &coefficient, factor, span);
     let result = temporary(builder, native, span);
     replace_owned_destination(
@@ -186,7 +188,7 @@ pub(super) fn restore_value(
         read_place(source_scale.clone(), false, span),
         span,
     );
-    let factor = power_of_ten(builder, places, span);
+    let factor = power_of_ten(builder, places, span)?;
     let max_input = DecimalNative::Divide.emit(
         builder,
         vec![
@@ -194,7 +196,7 @@ pub(super) fn restore_value(
             read_place(factor.clone(), false, span),
         ],
         span,
-    );
+    )?;
     guard_magnitude(builder, &coefficient, read_place(max_input, false, span), failure, span);
     let expanded = multiply(builder, &coefficient, factor, span);
     builder.emit(assign(
@@ -213,7 +215,7 @@ pub(super) fn restore_value(
         target_scale,
         span,
     );
-    let factor = power_of_ten(builder, places, span);
+    let factor = power_of_ten(builder, places, span)?;
     let remainder = DecimalNative::Remainder.emit(
         builder,
         vec![
@@ -221,7 +223,7 @@ pub(super) fn restore_value(
             read_place(factor.clone(), false, span),
         ],
         span,
-    );
+    )?;
     let exact = binary(
         builder,
         BinaryOp::Equal,
@@ -235,7 +237,7 @@ pub(super) fn restore_value(
         builder,
         vec![read_place(coefficient, false, span), read_place(factor, false, span)],
         span,
-    );
+    )?;
     guard_magnitude(builder, &quotient, number(limit, PlanType::I128, span), failure, span);
     builder.emit(assign(
         rescaled.clone(),
@@ -245,11 +247,11 @@ pub(super) fn restore_value(
     builder.finish(TerminatorKind::Goto(finish), span);
 
     builder.select(finish);
-    Ok(DecimalNative::Construct.emit(
+    DecimalNative::Construct.emit(
         builder,
         vec![read_place(rescaled, false, span), number(scale, PlanType::U8, span)],
         span,
-    ))
+    )
 }
 
 /// Use signed endpoints so a minimum i128 never crosses an overflowing absolute-value operation.
@@ -291,7 +293,7 @@ fn guard(builder: &mut Builder, condition: Place, failure: i64, span: &SourceSpa
 }
 
 /// The supported 0 through 38 digit scale difference keeps this exact power in signed i128.
-fn power_of_ten(builder: &mut Builder, exponent: Place, span: &SourceSpan) -> Place {
+fn power_of_ten(builder: &mut Builder, exponent: Place, span: &SourceSpan) -> Result<Place, String> {
     DecimalNative::Power.emit(
         builder,
         vec![number(10, PlanType::I128, span), read_place(exponent, false, span)],

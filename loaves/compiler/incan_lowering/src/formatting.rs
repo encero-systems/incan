@@ -78,7 +78,7 @@ pub(crate) fn lower_format(
             append_format_part(builder, part, position, &mut parts, &mut values, span)
         })?;
     }
-    format_parts(builder, destination, &parts, &values, span);
+    format_parts(builder, destination, &parts, &values, span)?;
     Ok(())
 }
 
@@ -207,19 +207,16 @@ fn emit_runtime_display(
         parameters.push(suffix);
     }
     let output = temporary(builder, PlanType::String, span);
-    crate::frame::emit_declared_external(
-        builder,
-        incan_mir_plan_native::ExternalFunction {
-            path: path.clone(),
-            type_arguments: Vec::new(),
-            parameters,
-            return_type: PlanType::String,
-            span: callee.span.clone(),
-        },
-        operands,
-        output.clone(),
-        span,
-    );
+    let declaration = incan_mir_plan_native::ExternalFunction {
+        path: path.clone(),
+        type_arguments: Vec::new(),
+        parameters,
+        return_type: PlanType::String,
+        span: callee.span.clone(),
+    };
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, operands, output.clone(), span)?;
     Ok(output)
 }
 
@@ -569,7 +566,7 @@ fn display_value_operand(
     if let SourceOperand::Constant(constant) = value
         && let Some(text) = literal_text(constant)
     {
-        return Ok(owned_literal(builder, text, span));
+        return Ok(owned_literal(builder, text, span)?);
     }
     let operand = value_operand(builder, value, span)?;
     display_plan_value(builder, operand, span, type_parameter)
@@ -805,12 +802,12 @@ pub fn display_plan_value(
         PlanType::StringRef => return clone_text_reference(builder, operand, span),
         PlanType::String => return display_string_operand(builder, operand, span),
         PlanType::StringMutRef => return exclusive_text_display(builder, operand, span),
-        PlanType::StrRef => return Ok(owned_slice_text(builder, operand, span)),
+        PlanType::StrRef => return Ok(owned_slice_text(builder, operand, span)?),
         PlanType::StaticText => return native_format_text(builder, operand, false, span),
         _ => {}
     }
     let formatter = ScalarFormatter::for_type(&ty).ok_or("unsupported Body IR display type")?;
-    Ok(formatter.emit(builder, operand, span))
+    formatter.emit(builder, operand, span)
 }
 
 /// Format an exclusive String reference through a shared reborrow of its referent.
@@ -826,7 +823,7 @@ fn exclusive_text_display(builder: &mut Builder, operand: Operand, span: &Source
     };
     let shared = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(shared.clone(), RvalueKind::Borrow(referent), span));
-    Ok(owned_borrowed_text(builder, read_place(shared, false, span), span))
+    Ok(owned_borrowed_text(builder, read_place(shared, false, span), span)?)
 }
 
 /// Invoke legacy Debug on an admitted carrier after its read ownership has been materialized.
@@ -872,7 +869,7 @@ fn emit_native_format(builder: &mut Builder, target: CalleeKind, operand: Operan
 /// Materialize checked text literals, retain moved strings and clone copied strings for display.
 fn display_string_operand(builder: &mut Builder, operand: Operand, span: &SourceSpan) -> Result<Place, String> {
     match operand.kind {
-        OperandKind::Literal(Constant::Text(text)) => Ok(owned_literal(builder, &text, span)),
+        OperandKind::Literal(Constant::Text(text)) => Ok(owned_literal(builder, &text, span)?),
         OperandKind::Move(place) => Ok(place),
         OperandKind::Copy(place) => clone_text(builder, place, span),
         _ => Err("unsupported Body IR string display ownership".into()),

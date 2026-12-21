@@ -41,7 +41,7 @@ fn span() -> SourceSpan {
 }
 
 /// The frame of a function of module `owner` that only initializes its module on entry, lowered over `statics`.
-fn entering_frame(statics: &[StaticDeclaration], owner: &str) -> Function {
+fn entering_frame(statics: &[StaticDeclaration], owner: &str) -> Result<Function, String> {
     let mut module = BodyIrModule::declarations_only("main".into());
     module.static_declarations = statics.to_vec();
     let program = synthetic_program_context(&module, Arc::new(ConstructorIndex::default()));
@@ -60,16 +60,16 @@ fn entering_frame(statics: &[StaticDeclaration], owner: &str) -> Function {
     };
     let mut builder = synthetic_builder(program, frame);
     builder.new_block(&span());
-    initialize_module_statics(&mut builder, owner, &span());
+    initialize_module_statics(&mut builder, owner, &span())?;
     builder.finish(TerminatorKind::Return, &span());
-    Function::new(
+    Ok(Function::new(
         builder.name,
         Vec::new(),
         PlanType::Unit,
         builder.locals,
         builder.blocks,
         span(),
-    )
+    ))
 }
 
 /// The planned functions a frame calls.
@@ -98,10 +98,10 @@ fn a_static_added_to_another_module_keeps_a_module_s_initializer_and_its_saved_f
     let alpha = static_owner(&after[0]);
     let beta = static_owner(&after[2]);
     // The frame a saved product holds was lowered before the static was added; it is the frame lowered now.
-    let saved = entering_frame(&before, &beta);
+    let saved = entering_frame(&before, &beta)?;
     assert_eq!(
         saved,
-        entering_frame(&after, &beta),
+        entering_frame(&after, &beta)?,
         "a static added to another module changed this frame"
     );
     // Its entry call names the initializer the current plan defines for its module.
@@ -165,7 +165,8 @@ fn checked_binary_storage_operands() -> Result<(), String> {
     use incan_semantics_core::body_ir::{
         BinOp, GlobalPlace, GlobalWritePolicy, LocalDecl, LocalId, LocalOrigin, OwnershipFact, Place, Rvalue, ScopeId,
     };
-    use internal_models_native::namespace_operation_sites::OperationInput;
+    use incan_mir_plan_native::operation_recipe::{CallOperation, OperationEffect, OperationRoute};
+    use internal_models_native::namespace_operation_sites::{LexicalComponent, LexicalSite, OperationInput};
 
     use crate::decorator_caches::DecoratorFrame;
     use crate::function_frames::FrameSelection;
@@ -250,9 +251,27 @@ fn checked_binary_storage_operands() -> Result<(), String> {
         .operation_table
         .as_mut()
         .ok_or("binary fixture has no operation table")?;
-    assert_eq!(table.operations.len(), 2);
+    assert_eq!(table.operations.len(), 3);
     assert_eq!(table.operations[0].address.input, OperationInput::WrittenArgument(0));
     assert_eq!(table.operations[1].address.input, OperationInput::WrittenArgument(1));
+    // The frame's declaration issues its runtime call once at the frame entry site, where lowering claims it.
+    let issued = &table.operations[2];
+    assert_eq!(issued.address.input, OperationInput::Element(0));
+    assert_eq!(
+        table.sites.get(issued.address.site.0),
+        Some(&LexicalSite {
+            parent: None,
+            component: LexicalComponent::Entry,
+        })
+    );
+    let OperationRoute::Call(CallOperation::Declared(effect)) = issued.route else {
+        return Err("the frame's runtime call is not a declared call".into());
+    };
+    assert!(matches!(
+        table.effects.get(effect),
+        Some(OperationEffect::Target { callee, .. })
+            if callee.kind == CalleeKind::External("incan_native_runtime::read_static_int_in_unit".into())
+    ));
     table.operations.remove(1);
     let refusal = frame.with_declaration(&[], Ok(declared)).open(demand)?.lower();
     let reason = refusal

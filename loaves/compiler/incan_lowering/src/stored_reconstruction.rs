@@ -203,7 +203,7 @@ impl Restore<'_> {
             builder,
             &format!("restored {name} violates constraint {description}"),
             self.span,
-        );
+        )?;
         let error = temporary(builder, PlanType::ValidationError, self.span);
         instantiated_external_call(
             builder,
@@ -950,7 +950,7 @@ impl Restore<'_> {
         callback: &StoredCallback<'_>,
         reason: &str,
     ) -> Result<(), String> {
-        let reason = crate::text_plan::owned_literal(builder, reason, self.span);
+        let reason = crate::text_plan::owned_literal(builder, reason, self.span)?;
         let error = self.dispatch.call_selected(builder, callback, &[reason], self.span)?;
         self.complete_error(builder, read_place(error, true, self.span));
         Ok(())

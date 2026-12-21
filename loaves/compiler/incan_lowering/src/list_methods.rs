@@ -25,7 +25,7 @@ use crate::collections::{borrow_collection, is_collection};
 use crate::element_borrows::{borrow_element_mut, shared_element_place};
 use crate::element_places::is_element_place;
 use crate::frame::{
-    Builder, drop_owned, external_call, literal, place_type, read_place, temporary, terminate_call, value_type,
+    Builder, drop_owned, literal, place_type, read_place, temporary, terminate_call, value_type,
 };
 use crate::frozen_equality::{borrow_frozen_argument, frozen_reference_type};
 use crate::frozen_key_probes::frozen_sequence_contains;
@@ -982,13 +982,9 @@ fn frozen_bytes_length(
     if let Some(place) = destination {
         output = scalar_place(builder, place, span)?;
     }
-    crate::frame::emit_declared_external(
-        builder,
-        frozen_bytes_length_declaration(span),
-        vec![operand],
-        output,
-        span,
-    );
+    builder
+        .claim_declared(frozen_bytes_length_declaration(span), span)?
+        .emit(builder, vec![operand], output, span)?;
     Ok(())
 }
 

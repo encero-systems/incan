@@ -223,7 +223,7 @@ pub fn guarded_collection_call(
     let declaration = &builder.program.statics[receiver.slot];
     if operation != "get" && is_computed_static(declaration) {
         let owner_module = static_owner(declaration);
-        initialize_module_statics(builder, &owner_module, span);
+        initialize_module_statics(builder, &owner_module, span)?;
     }
     let local = destination.local;
     let callee = guarded_static_call(builder, receiver.slot, name, false)?;
@@ -530,7 +530,7 @@ impl GuardedHashMutation {
         let storage = &builder.program.statics[slot];
         if is_computed_static(storage) {
             let owner_module = static_owner(storage);
-            initialize_module_statics(builder, &owner_module, span);
+            initialize_module_statics(builder, &owner_module, span)?;
         }
         let output = temporary(builder, PlanType::Unit, span);
         let callee = guarded_static_call(builder, slot, name, true)?;

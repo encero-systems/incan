@@ -13,7 +13,7 @@ use crate::builtins::list_call;
 use crate::checked_values::scalar_place;
 use crate::formatting::display_plan_value;
 use crate::frame::{
-    Builder, appended_field, drop_owned, external_call, place_type, read_place, temporary, terminate_call,
+    Builder, appended_field, drop_owned, place_type, read_place, temporary, terminate_call,
     track_rvalue_moves, value_type,
 };
 use crate::layout_types::native_source_type;
@@ -354,7 +354,7 @@ fn string_field(builder: &mut Builder, field: Place, span: &SourceSpan) -> Resul
     builder.finish(TerminatorKind::Goto(join), span);
     builder.select(missing);
     builder.owned = owners;
-    let text = owned_literal(builder, "None", span);
+    let text = owned_literal(builder, "None", span)?;
     replace_owned_destination(
         builder,
         output.clone(),
@@ -432,7 +432,7 @@ fn reflect_items(builder: &mut Builder, reflected: &Reflected, output: Place, sp
         let field = reflected_field(builder, reflected.owner, &reflected.receiver, *slot, span)?;
         let value = field_value(builder, field, reflected.string, &expected, span)?;
         let field_name = builder.nominals()[table_position(reflected.owner)].fields[table_position(*slot)].to_string();
-        let name = owned_literal(builder, &field_name, span);
+        let name = owned_literal(builder, &field_name, span)?;
         let pair = temporary(builder, element.clone(), span);
         let operation = RvalueKind::Tuple(vec![read_place(name, true, span), value]);
         track_rvalue_moves(builder, &operation);
@@ -464,7 +464,7 @@ fn reflect_value(
             let yes = builder.new_block(span);
             let no = builder.new_block(span);
             let condition = temporary(builder, PlanType::Bool, span);
-            let text = owned_literal(builder, &name, span);
+            let text = owned_literal(builder, &name, span)?;
             let reference = temporary(builder, PlanType::StringRef, span);
             builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(text.clone()), span));
             crate::frame_runtime::FrameRuntimeCall::EqualText.emit(
@@ -472,7 +472,7 @@ fn reflect_value(
                 vec![key.clone(), read_place(reference, false, span)],
                 condition.clone(),
                 span,
-            );
+            )?;
             drop_owned(builder, text.local, span);
             builder.finish(
                 TerminatorKind::SwitchBool(read_place(condition, false, span), no, yes),

@@ -22,7 +22,7 @@ use crate::computed_statics::{ModuleInitializationCall, enters_module_initializa
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
 use crate::entry_frames::IntegerEntry;
 use crate::explicit_arguments::direct_view_access;
-use crate::frame::{Builder, drop_all_owned, literal, read_place, temporary};
+use crate::frame::{Builder, drop_all_owned, literal, read_place, temporary, text_literal};
 use crate::frame_instances::{InstanceAbi, entry_result};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::frame_storage_inputs::FrameStorageProjection;
@@ -36,7 +36,7 @@ use crate::redo_counts::record_lowering;
 use crate::result_requirements::validate_result_requirements;
 use crate::signature_lifetimes::{NominalSignatureKey, SignatureLoans, signature_lifetimes};
 use crate::statements::{is_nominal_type, is_owned_callable, lower_block};
-use crate::text_plan::owned_literal;
+use crate::operation_cursor::ClaimedCall;
 use crate::traits::append_default_type_bindings;
 use crate::type_parameters::{Instance, substitute};
 use crate::unions::retain_body_unions;
@@ -89,6 +89,32 @@ pub(crate) struct FrameDeclaration {
     /// Borrowed native helper declarations bound by the exact pending roster.
     #[serde(skip)]
     pub(crate) operation_helpers: BTreeMap<usize, Arc<LiftedDeclaration>>,
+}
+
+/// The entry setup calls one frame declaration selected, in the order its entry block makes them.
+struct FramePrologue {
+    /// The program entry loads its invocation's authority first.
+    invocation: Option<ExternalFunction>,
+    /// A linked module initializer the frame enters before its body.
+    initializer: Option<ExternalFunction>,
+    /// The program entry then installs its panic hook.
+    panic_hook: Option<ExternalFunction>,
+    /// Every `f32` parameter is validated finite on entry through this one call.
+    float_ingress: Option<ExternalFunction>,
+    /// Each retained entry effect materializes its text and prints it.
+    effects: Vec<[ExternalFunction; 2]>,
+}
+
+impl FramePrologue {
+    /// Lend every selected call to the frame's roster in entry order.
+    fn externals(self) -> Vec<ExternalFunction> {
+        let mut externals: Vec<_> = [self.invocation, self.initializer, self.panic_hook, self.float_ingress]
+            .into_iter()
+            .flatten()
+            .collect();
+        externals.extend(self.effects.into_iter().flatten());
+        externals
+    }
 }
 
 /// The generator's checked native symbol and hidden yield input, shared by frame storage and the native signature.
@@ -452,36 +478,43 @@ impl FrameDeclaration {
 
     /// Declare the entry setup and exact float ingress in their frame order, before any body is opened.
     pub(crate) fn prologue_externals(&self, module: &BodyIrModule, file: &str) -> Vec<ExternalFunction> {
-        let mut externals = Vec::new();
-        if self.program_entry {
-            externals.push(FrameRuntimeCall::InitializeInvocation.declare(&self.span));
+        self.prologue(module, file).externals()
+    }
+
+    /// Select the entry setup calls once from this declaration. The roster lends them and the frame's entry block
+    /// emits them, so lowering selects none of its own.
+    fn prologue(&self, module: &BodyIrModule, file: &str) -> FramePrologue {
+        let entry = |call: FrameRuntimeCall| self.program_entry.then(|| call.declare(&self.span));
+        let effects = if self.program_entry && !self.is_async && !self.has_generator_constructor() {
+            module
+                .entrypoint_effects
+                .iter()
+                .map(|effect| {
+                    let EntrypointEffect::PrintText { span, .. } = effect;
+                    let span = indexed_location(&self.line_starts, span, file);
+                    [
+                        FrameRuntimeCall::ConcatText.declare(&span),
+                        FrameRuntimeCall::PrintLine.declare(&span),
+                    ]
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        FramePrologue {
+            invocation: entry(FrameRuntimeCall::InitializeInvocation),
+            initializer: self
+                .module_initializer
+                .as_ref()
+                .and_then(|call| call.external(&self.span)),
+            panic_hook: entry(FrameRuntimeCall::InitializePanicHook),
+            float_ingress: self
+                .parameters
+                .iter()
+                .any(|parameter| parameter.ty == PlanType::F32)
+                .then(|| FrameRuntimeCall::ValidateFloat.declare(&self.span)),
+            effects,
         }
-        if let Some(external) = self
-            .module_initializer
-            .as_ref()
-            .and_then(|call| call.external(&self.span))
-        {
-            externals.push(external);
-        }
-        if self.program_entry {
-            externals.push(FrameRuntimeCall::InitializePanicHook.declare(&self.span));
-        }
-        if self.parameters.iter().any(|parameter| parameter.ty == PlanType::F32) {
-            externals.push(FrameRuntimeCall::ValidateFloat.declare(&self.span));
-        }
-        if self.program_entry
-            && !self.is_async
-            && !self.has_generator_constructor()
-            && !module.entrypoint_effects.is_empty()
-        {
-            for effect in &module.entrypoint_effects {
-                let EntrypointEffect::PrintText { span, .. } = effect;
-                let span = indexed_location(&self.line_starts, span, file);
-                externals.push(FrameRuntimeCall::ConcatText.declare(&span));
-                externals.push(FrameRuntimeCall::PrintLine.declare(&span));
-            }
-        }
-        externals
     }
 
     /// Lend the declared native storage order, including callable bindings that settle when their site runs.
@@ -658,6 +691,7 @@ fn lower_frame_body(
     callable_defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
     ExecutableFrameDeclaration { abi, operations }: ExecutableFrameDeclaration,
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
+    let prologue = abi.prologue(module, file);
     let FrameDeclaration {
         line_starts,
         module_identity,
@@ -670,7 +704,7 @@ fn lower_frame_body(
         initializing_decorator,
         span,
         is_async,
-        program_entry,
+        program_entry: _,
         integer_entry,
         attributes,
         retained_result_source,
@@ -749,7 +783,7 @@ fn lower_frame_body(
         &mut builder,
         &parameters,
         producer.as_ref(),
-        (module_initializer, program_entry),
+        (module_initializer, prologue),
         &span,
     )?;
     lower_frame_block(module, &mut builder, body)?;
@@ -1082,7 +1116,7 @@ fn initialize_body_frame(
     builder: &mut Builder,
     parameters: &[Parameter],
     producer: Option<&ProducerDeclaration>,
-    (module_initializer, program_entry): (Option<Arc<ModuleInitializationCall>>, bool),
+    (module_initializer, prologue): (Option<Arc<ModuleInitializationCall>>, FramePrologue),
     span: &SourceSpan,
 ) -> Result<(), String> {
     builder.new_block(span);
@@ -1102,47 +1136,59 @@ fn initialize_body_frame(
             builder.owned.push(plan_index(index) + 1);
         }
     }
-    if program_entry {
+    let header = |declaration: Option<ExternalFunction>| declaration.map(ClaimedCall::header);
+    let program_entry = prologue.invocation.is_some();
+    if let Some(invocation) = header(prologue.invocation) {
         let initialized = temporary(builder, PlanType::Unit, span);
-        FrameRuntimeCall::InitializeInvocation.emit(builder, Vec::new(), initialized, span);
+        invocation.emit(builder, Vec::new(), initialized, span)?;
     }
     // Computed statics initialize on module entry (RFC 052), before a program entry installs the panic hook.
     if let Some(initializer) = module_initializer {
-        initializer.emit(builder, span);
+        initializer.emit(builder, span)?;
     }
     // Only the checked program entry requests panic initialization; other functions named main remain ordinary calls.
-    if program_entry {
+    if let Some(panic_hook) = header(prologue.panic_hook) {
         let initialized = temporary(builder, PlanType::Unit, span);
-        FrameRuntimeCall::InitializePanicHook.emit(builder, Vec::new(), initialized, span);
+        panic_hook.emit(builder, Vec::new(), initialized, span)?;
     }
-    for (index, parameter) in parameters.iter().enumerate() {
-        if parameter.ty == PlanType::F32 {
-            let input = plan_place(plan_index(index) + 1, span);
-            let operand = read_place(input.clone(), false, span);
-            FrameRuntimeCall::ValidateFloat.emit(builder, vec![operand], input, span);
+    if let Some(validation) = prologue.float_ingress {
+        for (index, parameter) in parameters.iter().enumerate() {
+            if parameter.ty == PlanType::F32 {
+                let input = plan_place(plan_index(index) + 1, span);
+                let operand = read_place(input.clone(), false, span);
+                let validate = ClaimedCall::header(validation.clone());
+                validate.emit(builder, vec![operand], input, span)?;
+            }
         }
     }
-    if program_entry {
-        if !module.entrypoint_effects.is_empty() && (body.is_async || producer.is_some()) {
-            return Err("unsupported Body IR producer entrypoint setup effects".into());
-        }
-        lower_entrypoint_effects(module, builder);
+    if program_entry && !module.entrypoint_effects.is_empty() && (body.is_async || producer.is_some()) {
+        return Err("unsupported Body IR producer entrypoint setup effects".into());
     }
-    Ok(())
+    lower_entrypoint_effects(module, builder, prologue.effects)
 }
 
-/// Print the entry module's retained setup before its body; project assembly does not merge dependency effects.
-fn lower_entrypoint_effects(module: &BodyIrModule, builder: &mut Builder) {
-    for effect in &module.entrypoint_effects {
+/// Print the entry module's retained setup before its body through the text and print calls its prologue declared;
+/// project assembly does not merge dependency effects.
+fn lower_entrypoint_effects(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    calls: Vec<[ExternalFunction; 2]>,
+) -> Result<(), String> {
+    for (effect, [text_call, print]) in module.entrypoint_effects.iter().zip(calls) {
         let EntrypointEffect::PrintText {
             text,
             span: source_span,
         } = effect;
         let span = builder_location(builder, source_span);
-        let value = owned_literal(builder, text, &span);
+        let value = temporary(builder, PlanType::String, &span);
+        let parts = vec![text_literal(text, &span), text_literal("", &span)];
+        let concat = ClaimedCall::header(text_call);
+        concat.emit(builder, parts, value.clone(), &span)?;
         let output = temporary(builder, PlanType::Unit, &span);
-        FrameRuntimeCall::PrintLine.emit(builder, vec![read_place(value, true, &span)], output, &span);
+        let print = ClaimedCall::header(print);
+        print.emit(builder, vec![read_place(value, true, &span)], output, &span)?;
     }
+    Ok(())
 }
 
 /// Generator producer frames own the captured parameters that their constructor transfers into them.

@@ -361,7 +361,7 @@ fn raw_value_matches(
     let SourceConstant::Str(spelling) = value else {
         return Err("unsupported Body IR value enum raw value".into());
     };
-    let text = owned_literal(builder, &spelling, span);
+    let text = owned_literal(builder, &spelling, span)?;
     let left = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(left.clone(), RvalueKind::Borrow(raw.clone()), span));
     let right = temporary(builder, PlanType::StringRef, span);
@@ -369,7 +369,7 @@ fn raw_value_matches(
     let operands = vec![read_place(left, false, span), read_place(right, false, span)];
     let helper = CheckedTextHelper::for_operation(incan_semantics_core::body_ir::HelperOp::StrEq)
         .ok_or("checked text equality has no native declaration")?;
-    let result = helper.emit(builder, operands, span);
+    let result = helper.emit(builder, operands, span)?;
     drop_owned(builder, text.local, span);
     Ok(read_place(result, false, span))
 }
@@ -401,13 +401,7 @@ pub fn lower_enum_message(
     for (branch, name) in branches.into_iter().zip(names) {
         builder.select(branch);
         let texts = vec![text_literal(&name, span), text_literal("", span)];
-        crate::frame::emit_declared_external(
-            builder,
-            crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(span),
-            texts,
-            output.clone(),
-            span,
-        );
+        crate::frame_runtime::FrameRuntimeCall::ConcatText.emit(builder, texts, output.clone(), span)?;
         builder.finish(TerminatorKind::Goto(join), span);
         builder.owned = owners.clone();
     }

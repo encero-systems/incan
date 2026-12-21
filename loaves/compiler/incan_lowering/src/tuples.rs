@@ -9,7 +9,7 @@ use incan_semantics_core::IncanPrimitiveType;
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{Constant, Operand, PlaceElem};
 
-use crate::frame::{Builder, appended_field, emit_declared_external, place_type, read_place, temporary};
+use crate::frame::{Builder, appended_field, place_type, read_place, temporary};
 use crate::numerics::{numeric_type, sized_numeric};
 use crate::plan_indices::plan_index;
 use crate::text_plan::format_parts;
@@ -337,10 +337,12 @@ pub fn display_tuple(builder: &mut Builder, value: Place, span: &SourceSpan) -> 
             argument = read_place(reference, false, span);
         }
         let text = temporary(builder, PlanType::String, span);
-        emit_declared_external(builder, formatter, vec![argument], text.clone(), span);
+        builder
+            .claim_declared(formatter, span)?
+            .emit(builder, vec![argument], text.clone(), span)?;
         values.push(text);
     }
     let result = temporary(builder, PlanType::String, span);
-    format_parts(builder, result.clone(), &tuple_parts(fields.len()), &values, span);
+    format_parts(builder, result.clone(), &tuple_parts(fields.len()), &values, span)?;
     Ok(result)
 }

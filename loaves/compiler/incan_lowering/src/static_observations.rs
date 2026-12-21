@@ -273,7 +273,7 @@ impl StaticObservation {
             span.clone(),
         ));
         let owner = static_owner(&builder.program.statics[self.slot]);
-        initialize_module_statics(builder, &owner, span);
+        initialize_module_statics(builder, &owner, span)?;
         let output = temporary(builder, result.clone(), span);
         terminate_call(builder, callee, inputs, output.clone(), span);
         if snapshot_owns(result) {

@@ -1249,7 +1249,9 @@ fn text_comparison(
         borrow_text_operand(builder, right, span)?,
     ];
     let output = temporary(builder, PlanType::Bool, span);
-    crate::frame::emit_declared_external(builder, helper.declare(span), operands, output.clone(), span);
+    builder
+        .claim_declared(helper.declare(span), span)?
+        .emit(builder, operands, output.clone(), span)?;
     drop_borrowed_text_temporaries(builder, &incoming, output.local, span);
     Ok(Some(read_place(output, false, span)))
 }

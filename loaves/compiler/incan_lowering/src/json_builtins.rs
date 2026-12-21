@@ -16,7 +16,7 @@ use crate::checked_values::scalar_place;
 use crate::element_places::is_element_place;
 use crate::enum_values::serialize_enum_operand;
 use crate::frame::{
-    Builder, drop_owned, external_call, forget_owned, place_type, read_place, terminate_call, value_type,
+    Builder, drop_owned, forget_owned, place_type, read_place, terminate_call, value_type,
 };
 use crate::list_methods::call_destination;
 use crate::list_values::{checked_list_argument, value_operand};
@@ -109,7 +109,7 @@ fn serialize_scalar_json(
         SourceOperand::Constant(SourceConstant::Str(_)) => return serialize_json_text(builder, value, result, span),
         SourceOperand::Constant(SourceConstant::None) => {
             // Legacy gives untyped None a unit payload; every empty Option serializes as null.
-            let text = owned_literal(builder, "null", span);
+            let text = owned_literal(builder, "null", span)?;
             forget_owned(builder, text.local);
             drop_owned(builder, result.local, span);
             let local = result.local;
@@ -136,7 +136,16 @@ fn serialize_scalar_json(
     let Some(writer) = scalar_writer(&ty) else {
         return Err(format!("unsupported Body IR JSON serialization type {ty:?}"));
     };
-    external_call(builder, writer, vec![ty], PlanType::String, vec![operand], result, span);
+    let declaration = ExternalFunction {
+        path: writer.into(),
+        type_arguments: Vec::new(),
+        parameters: vec![ty],
+        return_type: PlanType::String,
+        span: span.clone(),
+    };
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, vec![operand], result, span)?;
     Ok(())
 }
 

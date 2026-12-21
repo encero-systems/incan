@@ -3,7 +3,7 @@
 use incan_mir_plan_native::{Constant, ExternalFunction, Operand, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{BinOp, TypedNumericConstant};
 
-use crate::frame::{Builder, emit_declared_external, external_call, literal, read_place, temporary};
+use crate::frame::{Builder, literal, read_place, temporary};
 use crate::frame_runtime::FrameRuntimeCall;
 
 /// Materialize the existing legacy carrier from the checker-owned exact payload.
@@ -21,16 +21,11 @@ pub fn decimal_literal(
         return Err("unsupported Body IR nondecimal literal at decimal boundary".into());
     };
     let output = temporary(builder, PlanType::Decimal, span);
-    emit_declared_external(
-        builder,
-        FrameRuntimeCall::DecimalFromParts.declare(span),
-        vec![
-            literal(Constant::Numeric(coefficient.to_string(), PlanType::I128), span),
-            literal(Constant::Numeric(literal_scale.to_string(), PlanType::U8), span),
-        ],
-        output.clone(),
-        span,
-    );
+    let parts = vec![
+        literal(Constant::Numeric(coefficient.to_string(), PlanType::I128), span),
+        literal(Constant::Numeric(literal_scale.to_string(), PlanType::U8), span),
+    ];
+    FrameRuntimeCall::DecimalFromParts.emit(builder, parts, output.clone(), span)?;
     Ok(read_place(output, false, span))
 }
 
@@ -81,14 +76,8 @@ pub fn decimal_comparison(
 ) -> Result<Operand, String> {
     let declaration = decimal_comparison_declaration(operator, span)?;
     let output = temporary(builder, PlanType::Bool, span);
-    external_call(
-        builder,
-        &declaration.path,
-        declaration.parameters,
-        declaration.return_type,
-        vec![left, right],
-        output.clone(),
-        span,
-    );
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, vec![left, right], output.clone(), span)?;
     Ok(read_place(output, false, span))
 }

@@ -627,44 +627,6 @@ pub fn variant_payload_place(
     appended_field(source, field, span)
 }
 
-/// Declare a monomorphic runtime signature and emit its unwinding call.
-pub fn external_call(
-    builder: &mut Builder,
-    name: &str,
-    parameters: Vec<PlanType>,
-    result: PlanType,
-    arguments: Vec<Operand>,
-    destination: Place,
-    span: &SourceSpan,
-) {
-    let declaration = ExternalFunction {
-        path: name.to_owned(),
-        type_arguments: Vec::new(),
-        parameters,
-        return_type: result,
-        span: span.clone(),
-    };
-    emit_declared_external(builder, declaration, arguments, destination, span);
-}
-
-/// Emit a monomorphic call with its already declared ABI and retain any returned text in the drop ledger.
-pub(crate) fn emit_declared_external(
-    builder: &mut Builder,
-    declaration: ExternalFunction,
-    arguments: Vec<Operand>,
-    destination: Place,
-    span: &SourceSpan,
-) {
-    let owned = declaration.return_type == PlanType::String;
-    let callee = CalleeKind::External(declaration.path.clone());
-    let local = destination.local;
-    builder.externals.push(declaration);
-    terminate_call(builder, callee, arguments, destination, span);
-    if owned {
-        builder.owned.push(local);
-    }
-}
-
 /// The callee of a selected native declaration, monomorphic or instantiated with its declared type arguments.
 pub(crate) fn declared_callee(declaration: &ExternalFunction) -> CalleeKind {
     native_callee(&declaration.path, &declaration.type_arguments)

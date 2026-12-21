@@ -538,7 +538,7 @@ fn retain_generic_decorator_frames(
         merge_instance_requests(instances, init_pending);
         cells.push(cache.cell());
         for role in BindingFrame::ORDER {
-            let (frame, runtime) = cache.lower(role, program);
+            let (frame, runtime) = cache.lower(role, program)?;
             retain_instance(&mut inventories.functions, names, frame)?;
             inventories.merge_externals(runtime)?;
         }

@@ -74,6 +74,6 @@ pub fn validation_error_reference(builder: &mut Builder, source: Place, span: &S
 pub fn display_validation_error(builder: &mut Builder, source: Place, span: &SourceSpan) -> Result<Place, String> {
     let reference = validation_error_reference(builder, source, span)?;
     let output = temporary(builder, PlanType::String, span);
-    FrameRuntimeCall::FormatValidationError.emit(builder, vec![reference], output.clone(), span);
+    FrameRuntimeCall::FormatValidationError.emit(builder, vec![reference], output.clone(), span)?;
     Ok(output)
 }

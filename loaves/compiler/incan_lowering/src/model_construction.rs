@@ -227,7 +227,7 @@ fn tuple_value(
         let owns_text = declared.is_some_and(|field| tuple_element_type(field) == PlanType::String);
         match value {
             SourceOperand::Constant(SourceConstant::Str(text)) => {
-                operands.push(read_place(owned_literal(builder, text, span), true, span));
+                operands.push(read_place(owned_literal(builder, text, span)?, true, span));
             }
             SourceOperand::Constant(_) => {
                 let operand = scalar_operand(builder, value, span)?;

@@ -148,6 +148,7 @@ impl FrameSelection<'_> {
             && !native.stored_items.has_pointer_uses()
         {
             declaration.authored_storage = authored_storage;
+            operations.declared_natives(&externals);
             declaration.operation_table = recipes_issued.then(|| operations.finish(0));
             declaration.compact_native_effects()?;
             return Ok(externals);
@@ -195,6 +196,7 @@ impl FrameSelection<'_> {
             sort_externals,
             &mut externals,
         )?;
+        operations.declared_natives(&externals);
         declaration.operation_table = recipes_issued.then(|| operations.finish(0));
         declaration.compact_native_effects()?;
         if let Some(types) = local_types {
@@ -256,6 +258,7 @@ impl FrameSelection<'_> {
                     crate::operation_recipes::offset_helpers(scope, first_helper);
                 }
             }
+            evaluator.operations.declared_natives(&evaluator.externals);
             externals.extend(evaluator.externals);
             declaration.required_callables.extend(evaluator.required_callables);
             declaration.helpers.extend(evaluator.guarded_helpers);

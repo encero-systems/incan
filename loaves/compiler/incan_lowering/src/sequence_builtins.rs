@@ -23,7 +23,7 @@ use crate::computed_statics::has_native_static_cell;
 use crate::decls::{has_derive, static_slot};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{
-    Builder, emit_declared_external, external_call, literal, place_type, read_place, temporary, value_type,
+    Builder, literal, place_type, read_place, temporary, value_type,
 };
 use crate::layout_types::native_source_type;
 use crate::list_iteration::shared_sequence_receiver;
@@ -121,7 +121,9 @@ pub fn lower_sequence_builtin(
     let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
     if declaration.type_arguments.is_empty() {
         let local = output.local;
-        emit_declared_external(builder, declaration, vec![reference], output, span);
+        builder
+            .claim_declared(declaration, span)?
+            .emit(builder, vec![reference], output, span)?;
         if builtin == BuiltinFnId::Sorted {
             builder.owned.push(local);
         }
@@ -350,7 +352,9 @@ pub fn lower_truth_builtin(
     }
     if let Some(scalar) = ScalarBuiltin::select(BuiltinFnId::Bool, &ty) {
         let operand = argument_value(builder, arguments, 0, span)?;
-        crate::frame::emit_declared_external(builder, scalar.declare(span), vec![operand], output, span);
+        builder
+            .claim_declared(scalar.declare(span), span)?
+            .emit(builder, vec![operand], output, span)?;
         return Ok(());
     }
     if is_collection(&ty) {
@@ -431,7 +435,9 @@ fn text_truth(
     let result = output.local;
     let scalar = ScalarBuiltin::select(BuiltinFnId::Bool, &PlanType::StringRef)
         .ok_or("checked text truth has no native operation")?;
-    crate::frame::emit_declared_external(builder, scalar.declare(span), vec![reference], output, span);
+    builder
+        .claim_declared(scalar.declare(span), span)?
+        .emit(builder, vec![reference], output, span)?;
     drop_borrowed_text_temporaries(builder, &incoming, result, span);
     Ok(())
 }
@@ -462,7 +468,7 @@ pub fn lower_power_operator(
         return lower_exact_integer_power(builder, destination, operands, &target, span);
     }
     emit_power_operator(builder, destination.clone(), operands, span)?;
-    validate_exact_float(builder, &destination, span);
+    validate_exact_float(builder, &destination, span)?;
     Ok(())
 }
 
@@ -487,7 +493,9 @@ fn lower_exact_integer_power(
     let declaration = ArithmeticCall::Power
         .declare(target.clone(), span)
         .ok_or("unsupported Body IR sized integer power")?;
-    crate::frame::emit_declared_external(builder, declaration, vec![base, exponent], destination, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, vec![base, exponent], destination, span)?;
     Ok(())
 }
 
@@ -524,7 +532,9 @@ pub fn lower_split_helper(
         .collect::<Result<Vec<_>, _>>()?;
     let output = call_destination(builder, destination, selected.result().clone(), span)?;
     let local = output.local;
-    emit_declared_external(builder, selected.declare(span), operands, output, span);
+    builder
+        .claim_declared(selected.declare(span), span)?
+        .emit(builder, operands, output, span)?;
     builder.owned.push(local);
     Ok(())
 }
@@ -658,6 +668,8 @@ pub fn lower_join_helper(
         list_borrow(builder, values, false, span)?,
     ];
     let output = call_destination(builder, destination, PlanType::String, span)?;
-    emit_declared_external(builder, TextJoinInput::List.declare(span), operands, output, span);
+    builder
+        .claim_declared(TextJoinInput::List.declare(span), span)?
+        .emit(builder, operands, output, span)?;
     Ok(())
 }

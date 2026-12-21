@@ -32,14 +32,14 @@ pub fn lower_newtype_constraint_validation(
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
     let valid = value_operand(builder, valid, span)?;
     let target = format!("{target} at {}:{}:{}", span.file, span.line, span.column);
-    let target = owned_literal(builder, &target, span);
+    let target = owned_literal(builder, &target, span)?;
     let constraint = value_operand(builder, constraint, span)?;
     FrameRuntimeCall::ValidateNewtype.emit(
         builder,
         vec![valid, read_place(target, true, span), constraint],
         output,
         span,
-    );
+    )?;
     Ok(())
 }
 

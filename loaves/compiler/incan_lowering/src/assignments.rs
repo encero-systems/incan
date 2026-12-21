@@ -513,7 +513,7 @@ fn store_operation(
         return Ok(());
     }
     builder.emit(plan_assign(target.clone(), operation, span));
-    validate_exact_float(builder, &target, span);
+    validate_exact_float(builder, &target, span)?;
     Ok(())
 }
 

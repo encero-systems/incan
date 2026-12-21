@@ -434,7 +434,7 @@ fn walker_text_slice(
         crate::calls::emit_instantiated_external(builder, declaration, vec![reference], view.clone())?;
         Ok(read_place(view, false, span))
     } else {
-        Ok(crate::operand_borrows::string_reference_slice(builder, reference, span))
+        Ok(crate::operand_borrows::string_reference_slice(builder, reference, span)?)
     }
 }
 

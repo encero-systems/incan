@@ -24,7 +24,7 @@ use crate::element_places::is_element_place;
 use crate::explicit_arguments::reference_contract;
 use crate::formatting::display_plan_operand;
 use crate::frame::{
-    Builder, appended_field, dereferenced_place, drop_owned, external_call, forget_owned, literal, place_type,
+    Builder, appended_field, dereferenced_place, drop_owned, forget_owned, literal, place_type,
     read_place, temporary, value_type,
 };
 use crate::frozen_plan::frozen_observation_type;
@@ -195,7 +195,7 @@ pub fn value_operand(builder: &mut Builder, value: &SourceOperand, span: &Source
             return Ok(read_place(bytes_literal(builder, constant, span)?, true, span));
         }
         SourceOperand::Constant(SourceConstant::Str(text)) => {
-            let text_place = owned_literal(builder, text, span);
+            let text_place = owned_literal(builder, text, span)?;
             return Ok(read_place(text_place, true, span));
         }
         SourceOperand::Constant(_) => return scalar_operand(builder, value, span),
@@ -416,7 +416,7 @@ pub fn sequence_read_storage(builder: &mut Builder, source: Place, span: &Source
             crate::frame_text_reads::copy_frozen_bytes_declaration(span),
             vec![read_place(source, false, span)],
             span,
-        );
+        )?;
         builder.owned.push(output.local);
         return Ok(output);
     }
@@ -501,7 +501,7 @@ fn read_text_element(builder: &mut Builder, place: Place, index: Operand, span: 
             declaration,
             operands,
             span,
-        ));
+        )?);
     }
     let output = temporary(builder, PlanType::String, span);
     emit_instantiated_external(builder, declaration, operands, output.clone())?;
@@ -579,7 +579,7 @@ fn read_sequence_slice(
         bounds,
         cached,
         span,
-    ))
+    )?)
 }
 
 /// Evaluate the written bounds once, then copy their selection from the list's shared storage.

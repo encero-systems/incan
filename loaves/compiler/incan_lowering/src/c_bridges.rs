@@ -13,7 +13,7 @@ use crate::builtins::{emit_list_declaration, list_call, list_declaration};
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::enums::enum_owner;
 use crate::frame::{
-    Builder, drop_owned, emit_declared_external, forget_owned, literal, place_type, read_place, temporary,
+    Builder, drop_owned, forget_owned, literal, place_type, read_place, temporary,
 };
 use crate::layout_types::native_source_type;
 use crate::list_values::{append_list_value, copy_list_range, list_borrow, value_operand};
@@ -169,7 +169,9 @@ fn make_string(
 ) -> Result<(), String> {
     let text = text_argument(builder, arguments, 0, span)?;
     let local = output.local;
-    emit_declared_external(builder, nul_terminated_declaration(ty, span), vec![text], output, span);
+    builder
+        .claim_declared(nul_terminated_declaration(ty, span), span)?
+        .emit(builder, vec![text], output, span)?;
     builder.owned.push(local);
     Ok(())
 }
@@ -362,7 +364,7 @@ fn decoded_result(
 ) -> Result<(), String> {
     let reference = list_borrow(builder, copied.clone(), false, span)?;
     let replace = literal(Constant::Bool(false), span);
-    let decoded = TextPrimitive::Decode.emit(builder, vec![reference, replace], span);
+    let decoded = TextPrimitive::Decode.emit(builder, vec![reference, replace], span)?;
     let decoded_type = PlanType::Tuple(vec![TupleElement::Bool, TupleElement::String]);
     let fields = tuple_fields(&decoded, &decoded_type, span)?;
     let (Some(failed), Some(text)) = (fields.first(), fields.get(1)) else {
@@ -413,7 +415,7 @@ fn refuse_result(
     after: i64,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let error = owned_literal(builder, message, span);
+    let error = owned_literal(builder, message, span)?;
     let owner = enum_owner(ty)?;
     assign_carrier(
         builder,

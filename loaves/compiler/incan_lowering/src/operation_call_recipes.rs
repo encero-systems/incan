@@ -85,6 +85,43 @@ impl OperationClosure {
         Ok(())
     }
 
+    /// Issue each distinct native call in this scope's roster once at the scope's entry site. A fixed runtime call's
+    /// ABI does not depend on the operands it is given, so lowering claims it there by its target, from the same
+    /// declaration the roster holds, wherever no checked address closes it.
+    pub(crate) fn declared_natives(&mut self, externals: &[incan_mir_plan_native::ExternalFunction]) {
+        use internal_models_native::namespace_operation_sites::{LexicalComponent, LexicalSite, OperationInput};
+        let mut issued: Vec<&incan_mir_plan_native::ExternalFunction> = Vec::new();
+        for external in externals {
+            if !issued.iter().any(|seen| {
+                seen.path == external.path
+                    && seen.type_arguments == external.type_arguments
+                    && seen.parameters == external.parameters
+                    && seen.return_type == external.return_type
+            }) {
+                issued.push(external);
+            }
+        }
+        if issued.is_empty() {
+            return;
+        }
+        let entry = LexicalSite {
+            parent: None,
+            component: LexicalComponent::Entry,
+        };
+        let mut sites = self.table.sites.iter().chain(&self.nested_sites);
+        let site = match sites.position(|site| *site == entry) {
+            Some(position) => internal_models_native::namespace_operation_sites::SiteOrdinal(position),
+            None => self.nested_site(None, LexicalComponent::Entry),
+        };
+        for (position, external) in issued.into_iter().enumerate() {
+            let address = OperationAddress {
+                site,
+                input: OperationInput::Element(position),
+            };
+            self.declared_call(address, external, OperandAccess::Materialize);
+        }
+    }
+
     /// Close a compiler-selected native call from the same declaration it adds to the frame's roster. Each written
     /// operand fills the declared parameter at its own position.
     pub(crate) fn declared_call(

@@ -15,7 +15,8 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, canonical_module_identity};
 
 use crate::decorator_caches::DecoratorDeclaration;
-use crate::frame::{Builder, emit_declared_external, literal, temporary, terminate_call};
+use crate::frame::{Builder, literal, temporary, terminate_call};
+use crate::operation_cursor::ClaimedCall;
 use crate::plan_indices::plan_index;
 
 const BEGIN_MODULE_INITIALIZATION: &str = "incan_native_runtime::begin_unit_module_initialization";
@@ -230,12 +231,16 @@ impl ModuleInitializationCall {
 
     /// Invoke the already selected initializer once at this entry or guarded storage operation, through the same
     /// declaration the entering frame's linkage roster holds.
-    pub(crate) fn emit(&self, builder: &mut Builder, span: &SourceSpan) {
+    pub(crate) fn emit(&self, builder: &mut Builder, span: &SourceSpan) -> Result<(), String> {
         let output = temporary(builder, PlanType::Unit, span);
         match self {
-            Self::Local(name) => terminate_call(builder, CalleeKind::Planned(name.clone()), Vec::new(), output, span),
+            Self::Local(name) => {
+                terminate_call(builder, CalleeKind::Planned(name.clone()), Vec::new(), output, span);
+                Ok(())
+            }
             Self::Linked(path) => {
-                emit_declared_external(builder, linked_initializer(path, span), Vec::new(), output, span);
+                let initializer = ClaimedCall::header(linked_initializer(path, span));
+                initializer.emit(builder, Vec::new(), output, span)
             }
         }
     }
@@ -253,9 +258,10 @@ fn linked_initializer(path: &str, span: &SourceSpan) -> ExternalFunction {
 }
 
 /// Enter the declaring module's initialization before accessing its guarded statics.
-pub fn initialize_module_statics(builder: &mut Builder, owner: &str, span: &SourceSpan) {
-    if let Some(initializer) = builder.program.initializers.entry(owner).cloned() {
-        initializer.emit(builder, span);
+pub fn initialize_module_statics(builder: &mut Builder, owner: &str, span: &SourceSpan) -> Result<(), String> {
+    match builder.program.initializers.entry(owner).cloned() {
+        Some(initializer) => initializer.emit(builder, span),
+        None => Ok(()),
     }
 }
 

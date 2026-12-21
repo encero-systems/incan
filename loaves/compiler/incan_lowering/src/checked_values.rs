@@ -167,7 +167,7 @@ pub fn scalar_operand(builder: &mut Builder, value: &SourceOperand, span: &Sourc
             frozen_collection_literal(builder, constant, span)
         }
         SourceConstant::NumericNewtype(_) => numeric_newtype_literal(builder, constant, span),
-        SourceConstant::Str(text) => Ok(read_place(owned_literal(builder, text, span), true, span)),
+        SourceConstant::Str(text) => Ok(read_place(owned_literal(builder, text, span)?, true, span)),
         SourceConstant::FrozenStr(_) => frozen_literal(builder, constant, span),
         SourceConstant::TypedNumeric(value) if is_decimal_literal(value) => decimal_literal(builder, value, span),
         _ => scalar_constant(constant, span),

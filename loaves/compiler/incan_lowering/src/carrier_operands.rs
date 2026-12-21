@@ -138,7 +138,7 @@ pub fn boundary_plan_operand(
     if *target == PlanType::String {
         let output = match source {
             PlanType::StaticText => native_format_text(builder, value, false, span)?,
-            PlanType::StrRef => owned_slice_text(builder, value, span),
+            PlanType::StrRef => owned_slice_text(builder, value, span)?,
             PlanType::StringRef => clone_text_reference(builder, value, span)?,
             PlanType::FrozenStr => display_plan_operand(builder, value, span)?,
             _ => return finish_boundary_operand(builder, value, &source, target, span),

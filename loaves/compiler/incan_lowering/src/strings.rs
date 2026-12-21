@@ -8,7 +8,7 @@ use incan_semantics_core::body_ir::{
     Operand as SourceOperand,
 };
 
-use crate::frame::{Builder, emit_declared_external, temporary};
+use crate::frame::{Builder, temporary};
 use crate::lists::is_list;
 
 /// The checked operation that selects a borrowed text ABI.
@@ -275,13 +275,20 @@ impl CheckedTextHelper {
     }
 
     /// Emit the same selected ABI and retain any owned list result for transfer or discard.
-    pub(crate) fn emit(&self, builder: &mut Builder, operands: Vec<Operand>, span: &SourceSpan) -> Place {
+    pub(crate) fn emit(
+        &self,
+        builder: &mut Builder,
+        operands: Vec<Operand>,
+        span: &SourceSpan,
+    ) -> Result<Place, String> {
         let output = temporary(builder, self.result.clone(), span);
-        emit_declared_external(builder, self.declare(span), operands, output.clone(), span);
+        builder
+            .claim_declared(self.declare(span), span)?
+            .emit(builder, operands, output.clone(), span)?;
         if is_list(&self.result) {
             builder.owned.push(output.local);
         }
-        output
+        Ok(output)
     }
 }
 
@@ -292,7 +299,7 @@ pub fn emit_text_slice(
     bounds: Vec<Operand>,
     cached: Option<Operand>,
     span: &SourceSpan,
-) -> Place {
+) -> Result<Place, String> {
     let declaration = crate::frame_text_reads::TextRead::Slice.declare(cached.is_some(), span);
     let mut operands = vec![text];
     operands.extend(bounds);

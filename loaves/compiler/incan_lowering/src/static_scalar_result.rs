@@ -6,7 +6,7 @@ use incan_semantics_core::body_ir::{BodyIrModule, GlobalPlace, Rvalue};
 use super::static_initial_operand;
 use crate::closure_lifting::synthesize;
 use crate::computed_statics::{initialize_module_statics, static_owner, unit_operand};
-use crate::frame::{Builder, emit_declared_external, literal, place_type, read_place, temporary, terminate_call};
+use crate::frame::{Builder, literal, place_type, read_place, temporary, terminate_call};
 use crate::plan_indices::plan_index;
 use crate::static_guards::{FieldCopy, field_copier};
 
@@ -36,7 +36,7 @@ pub(super) fn read_result(
         emit_selected_scalar_reader(builder, claim.effects(), helper, carrier, span)?;
     }
     if read.initialize {
-        initialize_module_statics(builder, &static_owner(cell), span);
+        initialize_module_statics(builder, &static_owner(cell), span)?;
     }
     let output = match &callee.kind {
         CalleeKind::External(path) => {
@@ -54,19 +54,16 @@ pub(super) fn read_result(
                 (Vec::new(), Vec::new())
             };
             let output = temporary(builder, carrier.clone(), span);
-            emit_declared_external(
-                builder,
-                ExternalFunction {
-                    path: path.clone(),
-                    type_arguments: Vec::new(),
-                    parameters,
-                    return_type: carrier.clone(),
-                    span: callee.span.clone(),
-                },
-                operands,
-                output.clone(),
-                span,
-            );
+            let declaration = ExternalFunction {
+                path: path.clone(),
+                type_arguments: Vec::new(),
+                parameters,
+                return_type: carrier.clone(),
+                span: callee.span.clone(),
+            };
+            builder
+                .claim_declared(declaration, span)?
+                .emit(builder, operands, output.clone(), span)?;
             output
         }
         CalleeKind::StaticLoad(_) | CalleeKind::LinkedStaticMethod(..) => {
@@ -119,7 +116,7 @@ pub(super) fn write_result(
         return Err("invalid Body IR static replacement carrier".into());
     }
     if write.initialize {
-        initialize_module_statics(builder, &static_owner(cell), span);
+        initialize_module_statics(builder, &static_owner(cell), span)?;
     }
     let output = temporary(builder, PlanType::Unit, span);
     let replacement = read_place(target, false, span);
@@ -136,19 +133,16 @@ pub(super) fn write_result(
         } else {
             (vec![carrier.clone()], vec![replacement])
         };
-        emit_declared_external(
-            builder,
-            ExternalFunction {
-                path: path.clone(),
-                type_arguments: Vec::new(),
-                parameters,
-                return_type: PlanType::Unit,
-                span: callee.span.clone(),
-            },
-            operands,
-            output,
-            span,
-        );
+        let declaration = ExternalFunction {
+            path: path.clone(),
+            type_arguments: Vec::new(),
+            parameters,
+            return_type: PlanType::Unit,
+            span: callee.span.clone(),
+        };
+        builder
+            .claim_declared(declaration, span)?
+            .emit(builder, operands, output, span)?;
     } else {
         terminate_call(builder, callee.kind.clone(), vec![replacement], output, span);
     }

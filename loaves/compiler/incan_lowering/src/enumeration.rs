@@ -4,7 +4,7 @@ use incan_mir_plan_native::{ExternalFunction, ListLeaf, Operand, PlanType, Sourc
 use incan_semantics_core::body_ir::{ArgumentElement, Place as SourcePlace};
 
 use crate::builtins::{emit_list_declaration, list_declaration};
-use crate::frame::{Builder, drop_owned, emit_declared_external, place_type};
+use crate::frame::{Builder, drop_owned, place_type};
 use crate::list_methods::{argument_place, borrowed_list_argument, call_destination, shared_receiver_place};
 use crate::list_values::{list_borrow, sequence_read_storage};
 use crate::lists::list_element;
@@ -117,7 +117,9 @@ pub(crate) fn lower_enumerate_builtin(
         emit_list_declaration(builder, declaration, vec![operand], output, span);
     } else {
         let local = output.local;
-        emit_declared_external(builder, declaration, vec![operand], output, span);
+        builder
+            .claim_declared(declaration, span)?
+            .emit(builder, vec![operand], output, span)?;
         builder.owned.push(local);
     }
     Ok(())

@@ -469,17 +469,18 @@ pub fn register_callable_item(
     let registered = temporary(builder, PlanType::Bool, span);
     let declaration = callable_registration_declaration(READ_REGISTRATION, span)
         .ok_or("missing native callable registration read")?;
-    crate::frame::emit_declared_external(
-        builder,
-        declaration,
-        vec![
-            unit_operand(span),
-            literal(Constant::Int(slot), span),
-            literal(Constant::Bool(false), span),
-        ],
-        registered.clone(),
-        span,
-    );
+    builder
+        .claim_declared(declaration, span)?
+        .emit(
+            builder,
+            vec![
+                unit_operand(span),
+                literal(Constant::Int(slot), span),
+                literal(Constant::Bool(false), span),
+            ],
+            registered.clone(),
+            span,
+        )?;
     let register = builder.new_block(span);
     let after = builder.new_block(span);
     builder.finish(
@@ -491,17 +492,18 @@ pub fn register_callable_item(
     let marked = temporary(builder, PlanType::Unit, span);
     let declaration = callable_registration_declaration(WRITE_REGISTRATION, span)
         .ok_or("missing native callable registration write")?;
-    crate::frame::emit_declared_external(
-        builder,
-        declaration,
-        vec![
-            unit_operand(span),
-            literal(Constant::Int(slot), span),
-            literal(Constant::Bool(true), span),
-        ],
-        marked,
-        span,
-    );
+    builder
+        .claim_declared(declaration, span)?
+        .emit(
+            builder,
+            vec![
+                unit_operand(span),
+                literal(Constant::Int(slot), span),
+                literal(Constant::Bool(true), span),
+            ],
+            marked,
+            span,
+        )?;
     builder.finish(TerminatorKind::Goto(after), span);
     builder.select(after);
     Ok(())
@@ -525,20 +527,21 @@ fn registration_slot(module: &str, item: &str) -> i64 {
 fn register_callable_name(builder: &mut Builder, value: Operand, name: &str, span: &SourceSpan) -> Result<(), String> {
     let address = callable_address(builder, value, span)?;
     let module_identity = builder.module_identity.clone();
-    let module = owned_literal(builder, &module_identity, span);
-    let label = owned_literal(builder, name, span);
+    let module = owned_literal(builder, &module_identity, span)?;
+    let label = owned_literal(builder, name, span)?;
     forget_owned(builder, module.local);
     forget_owned(builder, label.local);
     let output = temporary(builder, PlanType::Unit, span);
     let declaration = callable_registration_declaration(REGISTER_CALLABLE_NAME, span)
         .ok_or("missing native callable name registration")?;
-    crate::frame::emit_declared_external(
-        builder,
-        declaration,
-        vec![read_place(module, true, span), address, read_place(label, true, span)],
-        output,
-        span,
-    );
+    builder
+        .claim_declared(declaration, span)?
+        .emit(
+            builder,
+            vec![read_place(module, true, span), address, read_place(label, true, span)],
+            output,
+            span,
+        )?;
     Ok(())
 }
 
@@ -561,10 +564,10 @@ pub fn lower_callable_name(
     let callback = value_operand(builder, value, span)?;
     let address = callable_address(builder, callback, span)?;
     let module_identity = builder.module_identity.clone();
-    let module = owned_literal(builder, &module_identity, span);
+    let module = owned_literal(builder, &module_identity, span)?;
     forget_owned(builder, module.local);
     let output = call_destination(builder, destination, PlanType::String, span)?;
-    FrameRuntimeCall::CallableName.emit(builder, vec![read_place(module, true, span), address], output, span);
+    FrameRuntimeCall::CallableName.emit(builder, vec![read_place(module, true, span), address], output, span)?;
     Ok(())
 }
 

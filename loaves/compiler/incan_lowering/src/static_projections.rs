@@ -222,7 +222,7 @@ fn project_mutation(
         ),
     );
     if initializes {
-        initialize_module_statics(builder, &owner, span);
+        initialize_module_statics(builder, &owner, span)?;
     }
     Ok((guarded_static_call(builder, slot, name, true)?, operands))
 }

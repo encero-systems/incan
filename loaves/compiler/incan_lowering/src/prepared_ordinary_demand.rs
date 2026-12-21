@@ -205,7 +205,7 @@ impl PreparedOrdinaryFrames {
                 return Ok((adapter.lower(), Vec::new(), Vec::new(), Vec::new()));
             }
             OrdinaryRecipe::CachedBinding(binding) => {
-                let (frame, runtime) = binding.lower(&self.program);
+                let (frame, runtime) = binding.lower(&self.program)?;
                 return Ok((frame, runtime, Vec::new(), Vec::new()));
             }
             OrdinaryRecipe::Generated(root) => {

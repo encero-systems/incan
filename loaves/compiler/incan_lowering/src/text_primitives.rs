@@ -3,7 +3,7 @@
 use incan_mir_plan_native::{ExternalFunction, ListLeaf, Operand, Place, PlanType, SourceSpan, TupleElement};
 use incan_semantics_core::body_ir::Callee;
 
-use crate::frame::{Builder, emit_declared_external, temporary};
+use crate::frame::{Builder, temporary};
 
 pub(crate) const ENCODE_UTF8: &str = "incan_stdlib_primitives::encode_utf8";
 pub(crate) const ENCODE_FROZEN_UTF8: &str = "incan_stdlib_primitives::encode_frozen_utf8";
@@ -88,17 +88,24 @@ impl TextPrimitive {
     }
 
     /// Emit one conversion and register exactly the result carriers that own allocated storage.
-    pub(crate) fn emit(self, builder: &mut Builder, arguments: Vec<Operand>, span: &SourceSpan) -> Place {
+    pub(crate) fn emit(
+        self,
+        builder: &mut Builder,
+        arguments: Vec<Operand>,
+        span: &SourceSpan,
+    ) -> Result<Place, String> {
         let declaration = self.declare(span);
         let output = temporary(builder, declaration.return_type.clone(), span);
-        emit_declared_external(builder, declaration, arguments, output.clone(), span);
+        builder
+            .claim_declared(declaration, span)?
+            .emit(builder, arguments, output.clone(), span)?;
         if matches!(
             self,
             Self::Encode | Self::EncodeFrozen | Self::CopyFrozenBytes | Self::Decode
         ) {
             builder.owned.push(output.local);
         }
-        output
+        Ok(output)
     }
 }
 

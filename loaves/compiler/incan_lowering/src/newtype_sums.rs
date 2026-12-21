@@ -5,7 +5,7 @@ use incan_semantics_core::body_ir::{ArgumentElement, Place as SourcePlace};
 
 use crate::builtin_calls::fixed_arguments;
 use crate::checked_values::scalar_place;
-use crate::frame::{Builder, emit_declared_external, place_type};
+use crate::frame::{Builder, place_type};
 use crate::sequence_builtins::argument_type;
 
 pub(crate) const ADD_NEWTYPE_SUM: &str = "incan_native_runtime::add_newtype_sum";
@@ -44,7 +44,9 @@ pub fn lower_newtype_sum_add(
     let operands = fixed_arguments(builder, arguments, span)?;
     match numeric {
         PlanType::Int => {
-            emit_declared_external(builder, int_sum_declaration(span), operands, output, span);
+            builder
+                .claim_declared(int_sum_declaration(span), span)?
+                .emit(builder, operands, output, span)?;
             Ok(())
         }
         PlanType::Float => {

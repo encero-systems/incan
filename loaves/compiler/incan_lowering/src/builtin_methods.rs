@@ -22,7 +22,7 @@ use crate::builtin_calls::{assign_text_result, coerce_numeric_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::derived_methods::lower_derived_clone;
 use crate::element_places::is_element_place;
-use crate::frame::{Builder, drop_owned, external_call, forget_owned, place_type, read_place, temporary, value_type};
+use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, value_type};
 use crate::generator_adapters::generator_adapter;
 use crate::generator_consumers::{consumer_result, generator_consumer, is_generator_consumer};
 use crate::hashed_collections::{collection_contains, dictionary_method, set_method};
@@ -213,7 +213,7 @@ fn lower_string_method(
             return Err("unsupported Body IR borrowed string conversion spread".into());
         };
         let borrowed = borrow_str_operand(builder, receiver, span)?;
-        let owned = owned_slice_text(builder, borrowed, span);
+        let owned = owned_slice_text(builder, borrowed, span)?;
         builder.owned.push(owned.local);
         return assign_text_result(builder, owned, destination, span);
     }
@@ -279,15 +279,16 @@ fn lower_integer_helper(
         numeric_receiver(builder, arguments, span)?,
         coerce_numeric_operand(builder, value, &operand_type, span)?,
     ];
-    external_call(
-        builder,
-        &format!("u8::{}", integer_helper_name(family, operation)),
-        vec![PlanType::U8, operand_type],
-        result,
-        operands,
-        output,
-        span,
-    );
+    let declaration = incan_mir_plan_native::ExternalFunction {
+        path: format!("u8::{}", integer_helper_name(family, operation)),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::U8, operand_type],
+        return_type: result,
+        span: span.clone(),
+    };
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, operands, output, span)?;
     Ok(())
 }
 
@@ -389,14 +390,14 @@ fn lower_string_slice(
             crate::frame::literal(incan_mir_plan_native::Constant::Bool(false), span),
             crate::frame::literal(incan_mir_plan_native::Constant::Int(0), span),
         ];
-        emit_text_slice(builder, text, bounds, Some(positions), span)
+        emit_text_slice(builder, text, bounds, Some(positions), span)?
     } else {
         crate::frame_text_reads::emit_text_read(
             builder,
             crate::frame_text_reads::TextRead::Bounds.declare(false, span),
             operands,
             span,
-        )
+        )?
     };
     drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
     assign_text_result(builder, text, destination, span)
@@ -455,7 +456,7 @@ fn lower_text_codec_method(
         return Err("unsupported Body IR encode result carrier".into());
     }
     let local = output.local;
-    lower_primitive_encode(builder, frozen, operands, output, span);
+    lower_primitive_encode(builder, frozen, operands, output, span)?;
     drop_borrowed_text_temporaries(builder, &incoming, local, span);
     Ok(())
 }
@@ -496,7 +497,7 @@ fn lower_primitive_decode(
     let [receiver, encoding, errors] = <[Operand; 3]>::try_from(operands)
         .map_err(|_| "unsupported Body IR incomplete builtin codec arguments".to_string())?;
     let policy_type = PlanType::Tuple(vec![TupleElement::Bool, TupleElement::Bool]);
-    let policy = TextPrimitive::DecodePolicy.emit(builder, vec![encoding.clone(), errors.clone()], span);
+    let policy = TextPrimitive::DecodePolicy.emit(builder, vec![encoding.clone(), errors.clone()], span)?;
     let policy_fields = tuple_fields(&policy, &policy_type, span)?;
     let rejected = builder.new_block(span);
     let accepted = builder.new_block(span);
@@ -506,7 +507,7 @@ fn lower_primitive_decode(
     // Rejected options construct the legacy error without reading the receiver.
     let policy_owners = builder.owned.clone();
     builder.select(rejected);
-    let error = TextPrimitive::InvalidOptions.emit(builder, vec![encoding, errors], span);
+    let error = TextPrimitive::InvalidOptions.emit(builder, vec![encoding, errors], span)?;
     let (owner, _) = carrier_layout(builder, result)?;
     assign_carrier(
         builder,
@@ -523,14 +524,14 @@ fn lower_primitive_decode(
     builder.owned = policy_owners;
     let replace_invalid = read_place(policy_fields[1].clone(), false, span);
     let decoded = if frozen {
-        let copied = TextPrimitive::CopyFrozenBytes.emit(builder, vec![receiver], span);
+        let copied = TextPrimitive::CopyFrozenBytes.emit(builder, vec![receiver], span)?;
         let local = copied.local;
         let encoded = list_borrow(builder, copied, false, span)?;
-        let decoded = TextPrimitive::Decode.emit(builder, vec![encoded, replace_invalid], span);
+        let decoded = TextPrimitive::Decode.emit(builder, vec![encoded, replace_invalid], span)?;
         drop_owned(builder, local, span);
         decoded
     } else {
-        TextPrimitive::Decode.emit(builder, vec![receiver, replace_invalid], span)
+        TextPrimitive::Decode.emit(builder, vec![receiver, replace_invalid], span)?
     };
     adapt_decoded(builder, decoded, output, owner, span)?;
     builder.finish(TerminatorKind::Goto(after), span);
@@ -558,7 +559,7 @@ fn adapt_decoded(
     let decoded_owners = builder.owned.clone();
     builder.select(invalid);
     let detail = read_place(decoded_fields[1].clone(), true, span);
-    let adapted = TextPrimitive::InvalidUtf8.emit(builder, vec![detail], span);
+    let adapted = TextPrimitive::InvalidUtf8.emit(builder, vec![detail], span)?;
     assign_carrier(
         builder,
         output.clone(),
@@ -586,19 +587,20 @@ fn lower_primitive_encode(
     operands: Vec<Operand>,
     output: Place,
     span: &SourceSpan,
-) {
+) -> Result<(), String> {
     let mut operands = operands.into_iter();
     let (Some(value), Some(label)) = (operands.next(), operands.next()) else {
-        return;
+        return Ok(());
     };
-    TextPrimitive::ValidateEncoderLabel.emit(builder, vec![label], span);
+    TextPrimitive::ValidateEncoderLabel.emit(builder, vec![label], span)?;
     let operation = if frozen {
         TextPrimitive::EncodeFrozen
     } else {
         TextPrimitive::Encode
     };
-    let encoded = operation.emit(builder, vec![value], span);
+    let encoded = operation.emit(builder, vec![value], span)?;
     replace_owned_destination(builder, output, RvalueKind::Use(read_place(encoded, true, span)), span);
+    Ok(())
 }
 
 /// Lower one checker-selected float operation without reclassifying its canonical name.
@@ -650,7 +652,7 @@ fn lower_float_square_root(
     let output = call_destination(builder, destination, PlanType::Float, span)?;
     let operand = numeric_receiver(builder, arguments, span)?;
     let widened = coerce_numeric_operand(builder, operand, &PlanType::Float, span)?;
-    crate::frame_runtime::FrameRuntimeCall::SquareRoot.emit(builder, vec![widened], output, span);
+    crate::frame_runtime::FrameRuntimeCall::SquareRoot.emit(builder, vec![widened], output, span)?;
     Ok(())
 }
 
@@ -671,7 +673,9 @@ fn lower_float_method(
         operands.push(coerce_numeric_operand(builder, argument, parameter, span)?);
     }
     let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
-    crate::frame::emit_declared_external(builder, declaration, operands, output, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, operands, output, span)?;
     Ok(())
 }
 
