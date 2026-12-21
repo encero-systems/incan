@@ -297,6 +297,8 @@ impl<'a> Reader<'a> {
             "holds-native-loan",
             "holds-signature-loan",
             "holds-storage-loan",
+            "sends",
+            "shares",
         ])?;
         self.value_type()
     }

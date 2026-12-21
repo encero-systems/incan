@@ -2,7 +2,7 @@
 //! a change of a declaration it does depend on. Each case changes the provider its body imports, and each runs with
 //! that provider's source in the check, with its published interface alone, and with it installed as a package.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::{TypeChecker, program, provider_index, selected_graph_record};
@@ -10,6 +10,11 @@ use crate::ast::Program;
 use crate::checker_records::checked_graph_record_outputs;
 use crate::checker_records::{CheckedOwnerRecordFields, CheckedOwnerRecordOutput, GraphBodyRecords};
 use crate::diagnostics::CompileError;
+use crate::loaf_index::LoafIndex;
+use incan_lang::interop::{
+    RustAssociatedTypeBinding, RustFunctionSig, RustItemKind, RustItemMetadata, RustParam, RustTraitBound,
+    RustVisibility,
+};
 
 /// How a check reads the provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +141,10 @@ const FORMS: &[Form] = &[
         source: "from rust::std::sync import Arc as Shared\n\nmodel Worker:\n    name: str\n\ndef take(workers: list[Shared[Worker]]) -> int:\n    return len(workers)\n\ndef use(workers: list[Shared[Worker]]) -> int:\n    return take(workers)\n",
     },
     Form {
+        name: "a closure a Rust function sends to another thread",
+        source: "from rust::demo import start\nfrom shapes import Note\n\ndef use(note: Note) -> None:\n    start(() => len([note]))\n",
+    },
+    Form {
         name: "a guarded match on a borrowed value",
         source: "from shapes import Shape\n\ndef use(shape: Borrowed[Shape], limit: int) -> int:\n    match shape:\n        Shape.Sized(label, size) if size > limit => return len(label.text)\n        _ => return 0\n",
     },
@@ -150,6 +159,12 @@ struct Change {
 }
 
 const CHANGES: &[Change] = &[
+    Change {
+        name: "a type captured for a Rust thread stops being sendable",
+        before: "pub model Note:\n    pub text: str\n",
+        after: "from rust::std::rc import Rc\n\npub model Note:\n    pub text: Rc[str]\n",
+        source: "from rust::demo import start\nfrom shapes import Note\n\ndef use(note: Note) -> None:\n    start(() => len([note]))\n",
+    },
     Change {
         name: "a type stops being copyable",
         before: "@derive(Copy)\npub model Point:",
@@ -194,6 +209,45 @@ const CHANGES: &[Change] = &[
     },
 ];
 
+/// The Rust function the cases import: `demo::start<F: Fn() -> i64 + Send>(run: F)`.
+fn rust_facts() -> BTreeMap<String, RustItemMetadata> {
+    let path = "demo::start";
+    let callable = RustTraitBound {
+        self_type: "F".into(),
+        path: "core::ops::Fn".into(),
+        type_arguments: vec!["()".into()],
+        associated_type_bindings: vec![RustAssociatedTypeBinding {
+            name: "Output".into(),
+            value_path: "i64".into(),
+        }],
+    };
+    let sendable = RustTraitBound {
+        self_type: "F".into(),
+        path: "core::marker::Send".into(),
+        type_arguments: Vec::new(),
+        associated_type_bindings: Vec::new(),
+    };
+    let signature = RustFunctionSig {
+        receiver_contract: None,
+        type_params: vec!["F".into()],
+        bounds: vec![callable, sendable],
+        params: vec![RustParam {
+            name: Some("run".into()),
+            type_display: "F".into(),
+        }],
+        return_type: "()".into(),
+        is_async: false,
+        is_unsafe: false,
+    };
+    let item = RustItemMetadata {
+        canonical_path: path.into(),
+        definition_path: None,
+        visibility: RustVisibility::Public,
+        kind: RustItemKind::Function(signature),
+    };
+    BTreeMap::from([(path.into(), item)])
+}
+
 /// Check `source` against `provider`, restoring `records` for the bodies they name.
 fn checked(
     source: &str,
@@ -206,7 +260,9 @@ fn checked(
     checker.set_graph_body_records(records);
     if route == Route::Package {
         let consumer = program(&source.replace("from shapes import", "from pub::provider import"))?;
-        let (loaves, package) = provider_index(provider)?;
+        let (mut loaves, package) = provider_index(provider)?;
+        let index = Arc::get_mut(&mut loaves).ok_or("the provider's index has another owner")?;
+        index.add_rust_facts(&BTreeSet::new(), rust_facts());
         checker.set_loaves(loaves);
         let errors = checker.check_test_program(&consumer).err().unwrap_or_default();
         return Ok(Checked {
@@ -217,6 +273,9 @@ fn checked(
         });
     }
 
+    let mut loaves = LoafIndex::default();
+    loaves.add_rust_facts(&BTreeSet::new(), rust_facts());
+    checker.set_loaves(Arc::new(loaves));
     let (consumer, provider) = (program(source)?, program(provider)?);
     let module_path = vec!["shapes".to_owned()];
     checker.register_dependency_module_path_segments("shapes", module_path.clone());

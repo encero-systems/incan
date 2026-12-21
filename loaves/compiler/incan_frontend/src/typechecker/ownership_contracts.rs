@@ -361,13 +361,6 @@ impl TypeChecker {
         let Some(identity) = self.current_body_identity().cloned() else {
             return;
         };
-        self.collect_type_answers();
-        self.record_input_flow(callable, span, identity.clone());
-        self.retain_type_answers(&identity);
-    }
-
-    /// Build and publish the input flow of the callable `identity`, when its body needs one.
-    fn record_input_flow(&mut self, callable: CallableSource<'_>, span: Span, identity: CanonicalSymbolId) {
         // The declaration span covers only its header; the body is the extent of its statements.
         let body = match (callable.body().first(), callable.body().last()) {
             (Some(first), Some(last)) => Some(Span {
@@ -377,6 +370,22 @@ impl TypeChecker {
             }),
             _ => None,
         };
+        self.collect_type_answers();
+        if let Some(body) = body {
+            self.keep_closure_thread_answers(body);
+        }
+        self.record_input_flow(callable, span, body, identity.clone());
+        self.retain_type_answers(&identity);
+    }
+
+    /// Build and publish the input flow of the callable `identity`, when its `body` needs one.
+    fn record_input_flow(
+        &mut self,
+        callable: CallableSource<'_>,
+        span: Span,
+        body: Option<Span>,
+        identity: CanonicalSymbolId,
+    ) {
         let requires_declared_flow = self.type_info.declarations.ownership_contracts.contains_key(&identity)
             || self
                 .type_info

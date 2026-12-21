@@ -1,18 +1,19 @@
-//! What a body's ownership graph asks about its value types.
+//! What a body's ownership graph and its Rust closures ask about its value types.
 //!
-//! A body can use a type it never names, and another module declares whether that type is copied, can be cloned or
-//! holds a borrow. The answers a graph was built from therefore travel with the body's record, and a restored body asks
-//! again.
+//! A body can use a type it never names, and another module declares whether that type is copied, can be cloned, holds
+//! a borrow or crosses threads. The answers a body was checked with therefore travel with its record, and a restored
+//! body asks again.
 
 use std::collections::{BTreeMap, HashMap};
 
 use incan_semantics_core::CanonicalSymbolId;
 
+use crate::ast::Span;
 use crate::symbols::ResolvedType;
 use crate::typechecker::TypeChecker;
 use crate::typechecker::type_info::ProtocolArtifacts;
 
-/// A question about one type whose answer depends on the type's declaration, in record order.
+/// A question about one type whose answer depends on the type's declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::typechecker) enum TypeQuestion {
     /// Reading a stored value copies it and leaves the source usable.
@@ -29,11 +30,15 @@ pub(in crate::typechecker) enum TypeQuestion {
     HoldsSignatureLoan,
     /// A stored source value keeps a native loan alive.
     HoldsStorageLoan,
+    /// A value is proven to be Rust's `Send`.
+    Sends,
+    /// A value is proven to be Rust's `Sync`.
+    Shares,
 }
 
 impl TypeQuestion {
-    /// Every question, in record order.
-    const ALL: [Self; 7] = [
+    /// Every question.
+    const ALL: [Self; 9] = [
         Self::Copies,
         Self::Clones,
         Self::HoldsBorrow,
@@ -41,6 +46,8 @@ impl TypeQuestion {
         Self::HoldsNativeLoan,
         Self::HoldsSignatureLoan,
         Self::HoldsStorageLoan,
+        Self::Sends,
+        Self::Shares,
     ];
 
     /// The question's spelling in a record.
@@ -53,6 +60,8 @@ impl TypeQuestion {
             Self::HoldsNativeLoan => "holds-native-loan",
             Self::HoldsSignatureLoan => "holds-signature-loan",
             Self::HoldsStorageLoan => "holds-storage-loan",
+            Self::Sends => "sends",
+            Self::Shares => "shares",
         }
     }
 
@@ -62,7 +71,7 @@ impl TypeQuestion {
     }
 }
 
-/// The answers one ownership graph was built from.
+/// The answers one body was checked with.
 pub(in crate::typechecker) type TypeAnswers = BTreeMap<TypeQuestion, HashMap<ResolvedType, bool>>;
 
 impl TypeChecker {
@@ -111,7 +120,7 @@ impl TypeChecker {
         }
     }
 
-    /// Whether every type a restored body's ownership graphs asked about still has the recorded answers. The body's
+    /// Whether every type a restored body asked about still has the recorded answers. The body's
     /// own type environment must be active, as it was when the graphs were built.
     pub(in crate::typechecker) fn recorded_type_answers_hold(&self, protocols: &ProtocolArtifacts) -> bool {
         let mut decisions = protocols.explicit_input_copy.values().flatten();
@@ -130,6 +139,28 @@ impl TypeChecker {
             TypeQuestion::HoldsNativeLoan => self.type_holds_native_loan(ty),
             TypeQuestion::HoldsSignatureLoan => self.type_holds_native_signature_loan(ty),
             TypeQuestion::HoldsStorageLoan => self.type_holds_source_storage_loan(ty),
+            TypeQuestion::Sends => self.native_thread_safety(ty, "Send") == Some(true),
+            TypeQuestion::Shares => self.native_thread_safety(ty, "Sync") == Some(true),
+        }
+    }
+
+    /// Keep the proofs that the captures of each closure in `body` may cross threads, for a closure whose Rust callee
+    /// requires it. The call was checked before the graph is built, so the answers are those of the call.
+    pub(super) fn keep_closure_thread_answers(&self, body: Span) {
+        for (origin, storage) in &self.type_info.rust.closure_storage {
+            if origin.start < body.start || origin.end > body.end {
+                continue;
+            }
+            for capture in self.closure_captures(*origin).unwrap_or_default() {
+                for (required, question) in [
+                    (storage.send, TypeQuestion::Sends),
+                    (storage.sync, TypeQuestion::Shares),
+                ] {
+                    if required {
+                        self.answer_type(question, &capture.ty, || self.ask_type(question, &capture.ty));
+                    }
+                }
+            }
         }
     }
 }
