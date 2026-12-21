@@ -93,3 +93,32 @@ fn released_items_leave_the_index_and_decode_again() -> Result<(), Box<dyn std::
     assert_eq!(again.canonical_path, path);
     Ok(())
 }
+
+/// A path no provider holds is looked up once: the index keeps its absence with the items it decoded, so a later
+/// lookup doesn't walk the Loaves again. Adding a provider releases the absence with every other answer.
+#[test]
+fn an_absent_path_is_looked_up_once_until_a_provider_is_added() -> Result<(), Box<dyn std::error::Error>> {
+    let path = "native::Header";
+    let item = RustItemMetadata {
+        canonical_path: path.to_owned(),
+        definition_path: None,
+        visibility: RustVisibility::Public,
+        kind: RustItemKind::Type(RustTypeInfo::default()),
+    };
+    let mut index = LoafIndex::default();
+    assert!(index.rust_abi_item(path).is_none(), "an empty index found the path");
+
+    // A fact that appears without a provider being added isn't read: the lookup answers from the kept absence.
+    index.rust_facts.insert(path.to_owned(), item.clone());
+    assert!(
+        index.rust_abi_item(path).is_none(),
+        "the second lookup walked the providers again"
+    );
+
+    index.add_rust_facts(&Default::default(), [(path.to_owned(), item)].into_iter().collect());
+    let found = index
+        .rust_abi_item(path)
+        .ok_or("an added provider did not release the absence")?;
+    assert_eq!(found.canonical_path, path);
+    Ok(())
+}
