@@ -882,7 +882,7 @@ pub def test_text_membership_in_a_frozen_set_or_list_copies_no_element() -> Resu
     names = plan_function_names(report)
     snapshots = [name for name in names if encoded_name("frozen_text_item") in name]
     assert len(snapshots) == 0, f"membership formats frozen elements through {snapshots}"
-    for helper in ["frozen_set_contains_text", "frozen_list_contains_text"]:
+    for helper in ["frozen_set_contains_str", "frozen_list_contains_str"]:
         assert f"incan_std_primitives::frozen::{helper}" in report, f"the program instantiates no {helper}"
     return Ok(None)
 
