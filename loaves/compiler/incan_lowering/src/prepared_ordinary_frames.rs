@@ -27,6 +27,7 @@ use crate::decls::publish_local_layouts;
 use crate::decorator_caches::{CachedBindingFrame, DecoratorFrame};
 use crate::entry_frames::{AsyncRunner, IntegerEntry};
 use crate::frame_instances::ExternalBatch;
+use crate::frame_runtime_bindings::declare_compiled_runtime_frames;
 use crate::function_frames::{FrameDeclaration, FrameSelection};
 use crate::generators::{GeneratorConstructor, declare_generator_constructor};
 use crate::method_refusals::FrameRefusal;
@@ -38,8 +39,8 @@ use crate::program_entries::{
     PlanEntries, TestEntryAbi, async_entry_name, async_export_name, no_emitted_frames, ordinary_body,
 };
 use crate::runtime_calls::{
-    DeclaredRuntimeUse, RuntimeRedirects, declare_compiled_runtime_frames, module_original_positions,
-    ordinary_runtime_requirements, ordinary_runtime_uses, selected_runtime_requirements,
+    DeclaredRuntimeUse, RuntimeRedirects, module_original_positions, ordinary_runtime_requirements,
+    ordinary_runtime_uses, selected_runtime_requirements,
 };
 use crate::runtime_frames::RuntimeAdapter;
 use crate::runtime_layouts::runtime_zip_carriers;

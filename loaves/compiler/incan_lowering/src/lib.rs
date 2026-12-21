@@ -113,6 +113,7 @@ mod frame_projected_aliases;
 mod frame_races;
 mod frame_resize;
 mod frame_runtime;
+mod frame_runtime_bindings;
 mod frame_rust_items;
 mod frame_sequence_builtins;
 mod frame_sequence_reads;

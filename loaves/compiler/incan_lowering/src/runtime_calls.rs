@@ -16,7 +16,8 @@ use crate::classes::function_name;
 use crate::frame_instances::{ExternalBatch, ExternalIndex};
 
 use crate::frame_runtime::{FrameRuntimeCall, MAKE_CODED_VALIDATION_ERROR, VALIDATE_RANGE};
-use crate::function_frames::{frame_parameter_type, frame_parameter_type_for_frame};
+use crate::frame_runtime_bindings::{RuntimeFrameCall, retain_runtime_adapter, retain_runtime_frame_call};
+use crate::function_frames::frame_parameter_type_for_frame;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::{NominalInstance, retain_frame_nominals};
@@ -101,6 +102,44 @@ impl RuntimeDeclarations {
         }
     }
 
+    /// Whether any admitted runtime declaration publishes a compiled frame.
+    pub(crate) fn has_compiled(&self) -> bool {
+        !self.compiled.is_empty()
+    }
+
+    /// Select an authenticated compiled frame after the caller has ruled out a checked body in this unit.
+    pub(crate) fn compiled_frame<'a>(
+        &self,
+        module: &'a BodyIrModule,
+        path: &str,
+    ) -> Result<Option<(&'a Body, String)>, String> {
+        let Some(identity) = self.canonical(module, path)? else {
+            return Ok(None);
+        };
+        let Some(positions) = self.compiled.get(identity) else {
+            return Ok(None);
+        };
+        let mut found: Option<(&Body, String)> = None;
+        for &position in positions {
+            let declaration = &module.loaf_callables[position];
+            if !declaration.type_parameters.is_empty() {
+                continue;
+            }
+            let (Some(native), Some(candidate)) = (declaration.rust_path(), declaration.declaration_frame()) else {
+                continue;
+            };
+            match &found {
+                Some((previous, selected)) => {
+                    if *previous != candidate || *selected != native {
+                        return Err(format!("ambiguous compiled runtime frame for {path}"));
+                    }
+                }
+                None => found = Some((candidate, native)),
+            }
+        }
+        Ok(found)
+    }
+
     /// Whether a checked body or an already compiled declaration answers this exact facade.
     fn contains(&self, bodies: &BodyIndex, identity: &CanonicalSymbolId) -> bool {
         !bodies.positions(identity).is_empty() || self.compiled.contains_key(identity)
@@ -119,7 +158,12 @@ impl RuntimeDeclarations {
     }
 
     /// Keep the exact admitted position while neighboring nominal tables change during runtime registration.
-    fn body_position(&self, module: &BodyIrModule, bodies: &BodyIndex, path: &str) -> Result<Option<usize>, String> {
+    pub(crate) fn body_position(
+        &self,
+        module: &BodyIrModule,
+        bodies: &BodyIndex,
+        path: &str,
+    ) -> Result<Option<usize>, String> {
         let Some(identity) = self.canonical(module, path)? else {
             return Ok(None);
         };
@@ -160,10 +204,11 @@ pub fn runtime_package(path: &str) -> Option<&'static str> {
     }
 }
 
-/// One authenticated external signature and its selected compiled or governed implementation.
+/// One authenticated external signature, identified by its path and type arguments, and its selected compiled or
+/// governed implementation.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeRedirect {
-    pub selected: CalleeKind,
+    pub type_arguments: Vec<PlanType>,
     pub replacement: CalleeKind,
     pub original: String,
     pub path: String,
@@ -666,7 +711,7 @@ pub fn retain_runtime_instances(
             externals.push(external);
             continue;
         }
-        if runtime_redirect(redirects, &crate::frame::declared_callee(&external)).is_some() {
+        if redirects.binds(&external) {
             continue;
         }
         if let Some(body) = governed.frames.program.runtime.body_position(
@@ -803,7 +848,7 @@ fn retain_governed_body(
         retain_runtime_adapter(functions, adapter)?;
     }
     // Register the checked call selection; the completed queue rewrites each block once.
-    retain_runtime_redirect(redirects, external, CalleeKind::Planned(called), &symbol)?;
+    redirects.retain(external, CalleeKind::Planned(called), &symbol)?;
     request_instance(frames.instances, body, arguments, owned, false);
     Ok(())
 }
@@ -838,261 +883,6 @@ fn settle_native(redirects: &mut RuntimeRedirects, external: &ExternalFunction) 
     if external.type_arguments.is_empty() {
         redirects.native.insert(external.path.clone(), true);
     }
-}
-
-/// The checked tables a runtime frame call reads its declared storage from.
-struct RuntimeFrameCall<'a> {
-    constructors: &'a ConstructorIndex,
-    module: &'a BodyIrModule,
-    program: &'a ProgramContext,
-    intrinsics: &'a [EnumDeclaration],
-    unions: &'a [IncanType],
-}
-
-/// A compiled runtime implementation selected entirely from its declaration and permitted external ABI.
-struct CompiledRuntimeBinding {
-    symbol: String,
-    target: CalleeKind,
-    adapter: Option<RuntimeAdapter>,
-    external: ExternalFunction,
-}
-
-/// Attach one compiled runtime implementation and share the same declaration with either body publisher.
-fn retain_runtime_frame_call(
-    tables: &RuntimeFrameCall<'_>,
-    functions: &mut Vec<FunctionSlot>,
-    externals: &mut ExternalBatch<'_>,
-    external: &ExternalFunction,
-    redirects: &mut RuntimeRedirects,
-) -> Result<bool, String> {
-    let Some(binding) = declare_runtime_frame_call(tables, external)? else {
-        return Ok(false);
-    };
-    if let Some(adapter) = binding.adapter {
-        retain_runtime_adapter(functions, adapter)?;
-    }
-    retain_runtime_redirect(redirects, external, binding.target, &binding.symbol)?;
-    externals.merge(vec![binding.external])?;
-    Ok(true)
-}
-
-/// Resolve the public facade, forwarding ABI and compiled callee without materializing a body.
-fn declare_runtime_frame_call(
-    tables: &RuntimeFrameCall<'_>,
-    external: &ExternalFunction,
-) -> Result<Option<CompiledRuntimeBinding>, String> {
-    // 1. Read the governed frame selected by the public facade's canonical identity.
-    let module = tables.module;
-    let Some((frame, native)) = runtime_callable_frame(module, tables.program, &external.path)? else {
-        return Ok(None);
-    };
-    let nominals = &module.nominal_declarations;
-    let enums = &module.enum_declarations;
-    let file = external.span.file.to_string();
-    let mut parameters = Vec::with_capacity(frame.params.len());
-    for parameter in &frame.params {
-        parameters.push(frame_parameter_type(
-            tables.constructors,
-            nominals,
-            enums,
-            frame,
-            parameter,
-            tables.intrinsics,
-            &file,
-        )?);
-    }
-    let result = native_source_type(
-        tables.constructors,
-        nominals,
-        enums,
-        tables.unions,
-        &frame.return_type,
-        tables.intrinsics,
-        "",
-    )?;
-    let symbol = function_name(module, frame);
-    // 2. The compiled callee itself owns the checked ABI rustc must verify; its callee is that declaration's.
-    let compiled = ExternalFunction {
-        path: native,
-        type_arguments: Vec::new(),
-        parameters,
-        return_type: result,
-        span: external.span.clone(),
-    };
-    let callee = crate::frame::declared_callee(&compiled);
-    // 3. Adapt declared storage; an exact ABI calls the compiled item directly.
-    let adapter = RuntimeAdapter::declare(
-        module,
-        external,
-        &compiled.parameters,
-        &compiled.return_type,
-        &symbol,
-        &callee,
-    )?;
-    let target = adapter.as_ref().map_or_else(
-        || callee.clone(),
-        |adapter| CalleeKind::Planned(adapter.signature().name.to_owned()),
-    );
-    Ok(Some(CompiledRuntimeBinding {
-        symbol,
-        target,
-        adapter,
-        external: compiled,
-    }))
-}
-
-/// Settle compiled facades in selected external order, producing adapter recipes and the actual native ABI table.
-pub(crate) fn declare_compiled_runtime_frames(
-    module: &BodyIrModule,
-    program: &ProgramContext,
-    intrinsics: &[EnumDeclaration],
-    unions: &[IncanType],
-    externals: &mut ExternalBatch<'_>,
-) -> Result<(RuntimeRedirects, Vec<RuntimeAdapter>), String> {
-    let mut redirects = runtime_redirects();
-    let mut adapters = Vec::new();
-    if program.runtime.compiled.is_empty() {
-        return Ok((redirects, adapters));
-    }
-    let tables = RuntimeFrameCall {
-        constructors: &program.constructors,
-        module,
-        program,
-        intrinsics,
-        unions,
-    };
-    let mut linked = Vec::new();
-    let mut positions = BTreeMap::<String, usize>::new();
-    for external in externals.take() {
-        if program
-            .runtime
-            .body_position(module, &program.body_indices, &external.path)?
-            .is_some()
-        {
-            externals.values.push(external);
-            continue;
-        }
-        if runtime_redirect(&redirects, &crate::frame::declared_callee(&external)).is_some() {
-            continue;
-        }
-        let Some(binding) = declare_runtime_frame_call(&tables, &external)? else {
-            externals.values.push(external);
-            continue;
-        };
-        if let Some(adapter) = binding.adapter {
-            let signature = adapter.signature();
-            if let Some(&previous) = positions.get(signature.name) {
-                let previous: &RuntimeAdapter = &adapters[previous];
-                let previous = previous.signature();
-                verify_runtime_adapter(previous.parameters, previous.return_type, signature)?;
-            } else {
-                positions.insert(signature.name.to_owned(), adapters.len());
-                adapters.push(adapter);
-            }
-        }
-        retain_runtime_redirect(&mut redirects, &external, binding.target, &binding.symbol)?;
-        linked.push(binding.external);
-    }
-    externals.merge(linked)?;
-    Ok((redirects, adapters))
-}
-
-/// Reuse one canonical forwarder across call-site spans, refusing conflicting parameter or result storage.
-fn retain_runtime_adapter(functions: &mut Vec<FunctionSlot>, adapter: RuntimeAdapter) -> Result<(), String> {
-    let signature = adapter.signature();
-    for function in functions.iter() {
-        if function.name != signature.name {
-            continue;
-        }
-        return verify_runtime_adapter(&function.parameters, &function.return_type, signature);
-    }
-    functions.push(adapter.lower().into());
-    Ok(())
-}
-
-/// Permit reuse only when the canonical adapter's parameter and result carriers agree.
-fn verify_runtime_adapter(
-    parameters: &[incan_mir_plan_native::Parameter],
-    result: &incan_mir_plan_native::PlanType,
-    signature: crate::OrdinaryFrameSignature<'_>,
-) -> Result<(), String> {
-    if parameters.len() != signature.parameters.len() || result != signature.return_type {
-        return Err(format!(
-            "invalid governed runtime adapter signature for {}",
-            signature.name
-        ));
-    }
-    for (retained, added) in parameters.iter().zip(signature.parameters) {
-        if retained.ty != added.ty {
-            return Err(format!(
-                "invalid governed runtime adapter parameter for {}",
-                signature.name
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Select an authenticated compiled frame after the caller has ruled out a checked body in this unit.
-fn runtime_callable_frame<'a>(
-    module: &'a BodyIrModule,
-    program: &ProgramContext,
-    path: &str,
-) -> Result<Option<(&'a Body, String)>, String> {
-    let Some(identity) = program.runtime.canonical(module, path)? else {
-        return Ok(None);
-    };
-    let Some(positions) = program.runtime.compiled.get(identity) else {
-        return Ok(None);
-    };
-    let mut found: Option<(&Body, String)> = None;
-    for &position in positions {
-        let declaration = &module.loaf_callables[position];
-        if !declaration.type_parameters.is_empty() {
-            continue;
-        }
-        let (Some(native), Some(candidate)) = (declaration.rust_path(), declaration.declaration_frame()) else {
-            continue;
-        };
-        match &found {
-            Some((previous, selected)) => {
-                if *previous != candidate || *selected != native {
-                    return Err(format!("ambiguous compiled runtime frame for {path}"));
-                }
-            }
-            None => found = Some((candidate, native)),
-        }
-    }
-    Ok(found)
-}
-
-/// Settle each exact external signature once; contradictory implementation selections remain refused.
-fn retain_runtime_redirect(
-    redirects: &mut RuntimeRedirects,
-    external: &ExternalFunction,
-    replacement: CalleeKind,
-    original: &str,
-) -> Result<(), String> {
-    let selected = crate::frame::declared_callee(external);
-    if let Some(index) = runtime_redirect(redirects, &selected) {
-        let retained = &redirects.bindings[index];
-        if retained.replacement != replacement || retained.original != original {
-            return Err(format!(
-                "conflicting governed runtime implementation for {}",
-                external.path
-            ));
-        }
-        return Ok(());
-    }
-    let index = redirects.bindings.len();
-    redirects.entries.entry(external.path.clone()).or_default().push(index);
-    redirects.bindings.push(RuntimeRedirect {
-        selected,
-        replacement,
-        original: original.to_string(),
-        path: external.path.clone(),
-    });
-    Ok(())
 }
 
 /// Rewrite every redirected runtime call, preserving operands and edges and refusing reentry.
@@ -1136,9 +926,48 @@ impl RuntimeRedirect {
 }
 
 impl RuntimeRedirects {
-    /// Lend the exact callable replacement within its declaration settlement.
+    /// Settle each exact external signature once; contradictory implementation selections remain refused.
+    pub(crate) fn retain(
+        &mut self,
+        external: &ExternalFunction,
+        replacement: CalleeKind,
+        original: &str,
+    ) -> Result<(), String> {
+        if let Some(index) = self.position(&external.path, &external.type_arguments) {
+            let retained = &self.bindings[index];
+            if retained.replacement != replacement || retained.original != original {
+                return Err(format!(
+                    "conflicting governed runtime implementation for {}",
+                    external.path
+                ));
+            }
+            return Ok(());
+        }
+        let index = self.bindings.len();
+        self.entries.entry(external.path.clone()).or_default().push(index);
+        self.bindings.push(RuntimeRedirect {
+            type_arguments: external.type_arguments.clone(),
+            replacement,
+            original: original.to_string(),
+            path: external.path.clone(),
+        });
+        Ok(())
+    }
+
+    /// Whether the declared external's exact signature already has a settled implementation.
+    pub(crate) fn binds(&self, external: &ExternalFunction) -> bool {
+        self.position(&external.path, &external.type_arguments).is_some()
+    }
+
+    /// Lend the exact callable replacement for an emitted call's native path and type arguments.
     pub(crate) fn binding(&self, selected: &CalleeKind) -> Option<&RuntimeRedirect> {
-        runtime_redirect(self, selected).map(|position| &self.bindings[position])
+        let (path, type_arguments) = match selected {
+            CalleeKind::External(path) => (path, [].as_slice()),
+            CalleeKind::Instantiated(path, type_arguments) => (path, type_arguments.as_slice()),
+            _ => return None,
+        };
+        self.position(path, type_arguments)
+            .map(|position| &self.bindings[position])
     }
 
     /// Rewrite calls in an owned frame before it transfers to rustc, without cloning its blocks.
@@ -1155,15 +984,13 @@ impl RuntimeRedirects {
     }
 }
 
-/// Use the path index; exact native type arguments still select the binding.
-fn runtime_redirect(redirects: &RuntimeRedirects, selected: &CalleeKind) -> Option<usize> {
-    let path = match selected {
-        CalleeKind::External(name) | CalleeKind::Instantiated(name, _) => name,
-        _ => return None,
-    };
-    let indices = redirects.entries.get(path)?;
-    indices
-        .iter()
-        .copied()
-        .find(|position| redirects.bindings[*position].selected == *selected)
+impl RuntimeRedirects {
+    /// Use the path index; exact native type arguments still select the binding.
+    fn position(&self, path: &str, type_arguments: &[PlanType]) -> Option<usize> {
+        self.entries
+            .get(path)?
+            .iter()
+            .copied()
+            .find(|position| self.bindings[*position].type_arguments == type_arguments)
+    }
 }
