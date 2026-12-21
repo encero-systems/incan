@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{
     Callee, CalleeKind, Function, ListLeaf, Local, Operand, OperandKind, Parameter, PlanType, RvalueKind, SourceSpan,
-    TerminatorKind, Unwind, assign, block as plan_block, place as plan_place,
+    TerminatorKind, TupleElement, Unwind, assign, block as plan_block, place as plan_place,
 };
 use incan_semantics_core::body_ir::Body;
 use incan_semantics_core::{IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanType};
@@ -373,7 +373,7 @@ pub fn closure_value_type(ty: &PlanType) -> bool {
 
 /// Admit captures according to the retained reusable or consuming environment contract.
 ///
-/// Reusable environments copy scalars and function pointers, and clone owned text, collection, model, and enum
+/// Reusable environments copy scalars and function pointers, and clone owned text, collection, tuple, model, and enum
 /// snapshots for every call.
 /// A reusable environment can also hold checked loans. Each invocation copies a shared reference or reborrows an
 /// exclusive reference for the duration of the call.
@@ -425,18 +425,53 @@ pub fn borrowed_capture(ty: &PlanType) -> bool {
 
 /// Select owned snapshots for construction, validation and invocation. Reusable calls clone these snapshots.
 pub fn owned_capture(ty: &PlanType) -> bool {
-    owned_nominal_value(ty)
-        || matches!(
-            ty,
-            PlanType::String
-                | PlanType::List(..)
-                | PlanType::Set(_)
-                | PlanType::Dict(..)
-                | PlanType::Closure(_)
-                | PlanType::BorrowingClosure(_)
-                | PlanType::NativeClosure(..)
-                | PlanType::ZipIterator(..)
-        )
+    match ty {
+        PlanType::Tuple(elements) => elements.iter().all(owned_tuple_element),
+        PlanType::String
+        | PlanType::List(..)
+        | PlanType::Set(_)
+        | PlanType::Dict(..)
+        | PlanType::Closure(_)
+        | PlanType::BorrowingClosure(_)
+        | PlanType::NativeClosure(..)
+        | PlanType::ZipIterator(..) => true,
+        _ => owned_nominal_value(ty),
+    }
+}
+
+/// Whether a tuple holding this element is one snapshot an environment can clone for every call. A loan would tie the
+/// environment to its source, an exclusive callable has no clone, and an open element proves none.
+fn owned_tuple_element(element: &TupleElement) -> bool {
+    match element {
+        TupleElement::Tuple(elements) => elements.iter().all(owned_tuple_element),
+        TupleElement::Int
+        | TupleElement::Float
+        | TupleElement::Numeric(_)
+        | TupleElement::Bool
+        | TupleElement::Unit
+        | TupleElement::Never
+        | TupleElement::String
+        | TupleElement::List(..)
+        | TupleElement::Dict(..)
+        | TupleElement::Set(_)
+        | TupleElement::Model(..)
+        | TupleElement::Enum(..)
+        | TupleElement::FunctionPointer(_)
+        | TupleElement::Closure(_)
+        | TupleElement::FrozenStr
+        | TupleElement::FrozenBytes
+        | TupleElement::FrozenCollection(..)
+        | TupleElement::StaticText
+        | TupleElement::StaticBytes => true,
+        TupleElement::Reference(..)
+        | TupleElement::ModelRef(..)
+        | TupleElement::ModelMutRef(..)
+        | TupleElement::SliceRef(_)
+        | TupleElement::SliceMutRef(_)
+        | TupleElement::ExclusiveClosure(_)
+        | TupleElement::Parameter(..)
+        | TupleElement::Applied(..) => false,
+    }
 }
 
 /// Function items and function pointers have no environment owner and are native Copy values.
