@@ -852,3 +852,74 @@ def run(early: bool) -> Result[int, list[str]]:
     assert_eq!(forwarded, [1], "{}", run.render_snapshot());
     Ok(())
 }
+
+/// A published callable takes the text it hands to a callee that keeps it, however many calls lie between, exactly as
+/// its private twin does. Lending it would only move the caller's free transfer into a copy in the callee. A text that
+/// reaches readers alone stays lent.
+#[test]
+fn a_published_input_that_reaches_a_keeper_is_taken_by_value() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+pub model Failure:
+    pub detail: str
+
+pub def kept(detail: str) -> Failure:
+    return Failure(detail=detail)
+
+pub def handed(detail: str) -> Failure:
+    return kept(detail)
+
+pub def sometimes(detail: str, tag: int) -> Failure:
+    if tag > 0:
+        return kept(detail)
+    return Failure(detail="")
+
+pub def listed(detail: str) -> list[Failure]:
+    return [kept(detail)]
+
+pub def chained(detail: str) -> list[Failure]:
+    return listed(detail)
+
+pub def used_before(detail: str) -> int:
+    return len(handed(detail).detail) + len(chained(detail))
+
+def private(detail: str) -> list[Failure]:
+    return listed(detail)
+
+pub def reads(detail: str) -> int:
+    return len(detail)
+
+pub def forwards(detail: str) -> int:
+    return reads(detail)
+
+pub def reads_twice(detail: str) -> int:
+    return forwards(detail) + reads(detail)
+"#;
+    let module = settled(source)?;
+    for name in [
+        "kept",
+        "handed",
+        "sometimes",
+        "listed",
+        "chained",
+        "used_before",
+        "private",
+        "reads",
+        "forwards",
+        "reads_twice",
+    ] {
+        let frame = body(&module, name)?;
+        let lent = matches!(name, "reads" | "forwards" | "reads_twice");
+        let access = frame.params.first().map(|parameter| parameter.input_access);
+        assert_eq!(
+            access,
+            Some(if lent {
+                IncanInputAccess::InferredShared
+            } else {
+                IncanInputAccess::Inferred
+            }),
+            "{}",
+            frame.render_snapshot()
+        );
+    }
+    Ok(())
+}

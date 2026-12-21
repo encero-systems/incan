@@ -2,13 +2,14 @@
 //! last use moves it into the frame, so lending it would only turn that caller's free transfer into a copy inside the
 //! callee, on the paths that consume it. A published callable also keeps each input the base's read-only rule lends.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use crate::typechecker::LendingSlot;
 
 use super::call_proofs::{Checks, Proof};
 use super::carrier_reads;
 use super::closure_reads::{self, FrameClosures};
+use super::settlement::Settlement;
 use super::{Candidate, FieldTypes, ReadContext, Signatures, bir, pattern_is_read_only, walk_neighbors};
 
 /// A statement can transfer a whole value or consume the payload of a place.
@@ -141,57 +142,6 @@ fn physical_slot(local: bir::LocalId, locals: &[bir::LocalDecl]) -> LendingSlot<
         .get(local.index())
         .and_then(|local| local.identity.as_deref())
         .map_or(LendingSlot::Compiler(local), LendingSlot::Source)
-}
-
-/// Reverse dependencies from a changing signature slot to the exact move proof it can invalidate.
-#[derive(Default)]
-struct Settlement {
-    dependents: HashMap<Candidate, Vec<(Candidate, usize)>>,
-    proofs: Vec<Proof>,
-    refused: VecDeque<Candidate>,
-    pending: HashSet<Candidate>,
-}
-
-impl Settlement {
-    /// Retain the checked move's logical alternatives, or enqueue its owner if they already fail.
-    fn record(&mut self, candidate: Candidate, proof: Proof, candidates: &HashSet<Candidate>) -> bool {
-        if !proof.holds(candidates) {
-            self.refuse(candidate);
-            return false;
-        }
-        if matches!(proof, Proof::Fixed(_)) {
-            return true;
-        }
-        let mut dependencies = HashSet::new();
-        proof.visit_candidates(&mut |dependency| {
-            dependencies.insert(dependency);
-        });
-        let index = self.proofs.len();
-        self.proofs.push(proof);
-        for dependency in dependencies {
-            self.dependents.entry(dependency).or_default().push((candidate, index));
-        }
-        true
-    }
-
-    /// Record a refusal once, even when several move proofs of the same candidate fail together.
-    fn refuse(&mut self, candidate: Candidate) {
-        if self.pending.insert(candidate) {
-            self.refused.push_back(candidate);
-        }
-    }
-
-    /// Evaluate only move proofs with a changed condition. Their static read evidence needs no further traversal.
-    fn settle(mut self, candidates: &mut HashSet<Candidate>) {
-        while let Some(refused) = self.refused.pop_front() {
-            candidates.remove(&refused);
-            for (candidate, index) in self.dependents.remove(&refused).into_iter().flatten() {
-                if !self.pending.contains(&candidate) && !self.proofs[index].holds(candidates) {
-                    self.refuse(candidate);
-                }
-            }
-        }
-    }
 }
 
 /// Settle the fresh never-consumed hypothesis. Published inputs retained by the base proof remain shared.

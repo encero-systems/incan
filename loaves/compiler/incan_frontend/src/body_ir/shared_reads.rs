@@ -31,6 +31,7 @@ mod owned_inputs;
 mod place_reads;
 mod published_reads;
 mod read_rules;
+mod settlement;
 mod stored_walker;
 mod string_parameter_reads;
 

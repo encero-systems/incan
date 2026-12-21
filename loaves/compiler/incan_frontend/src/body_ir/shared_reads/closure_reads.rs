@@ -10,9 +10,9 @@ use super::call_proofs::{Checks, Proof};
 use super::carrier_reads;
 use super::read_rules;
 use super::{
-    Candidate, FieldTypes, IncanType, ReadContext, Signatures, argument_type, bir, call_input, call_parameter,
-    derived_temporaries_are_read_only, lend_temporaries, observed_argument, observing_temporaries, read_only_callee,
-    scalar_projection, uses, walk, walk_mut, walk_neighbors,
+    Candidate, FieldTypes, IncanType, ReadContext, Signatures, bir, call_parameter, derived_temporaries_are_read_only,
+    lend_temporaries, observed_argument, observing_temporaries, read_only_callee, scalar_projection, uses, walk,
+    walk_mut, walk_neighbors,
 };
 
 /// Every body's closures that never leave their frame ([`frame_closures`]), found once per settlement.
@@ -327,66 +327,6 @@ pub(super) fn statement_proof(
         },
         owned_capture,
     )
-}
-
-/// Retain call-graph dependencies inside admitted immediate closures as well as the caller's lexical statements.
-/// A callee losing shared access invalidates the enclosing parameter's proof through this same reverse graph.
-pub(super) fn dependencies(statements: &[bir::Statement], context: &ReadContext<'_>) -> HashSet<Candidate> {
-    frame_dependencies(statements, context, false)
-}
-
-/// A callback can pass a field through compiler temporaries before calling its reader. Track every candidate call
-/// input inside that frame, not just operands still rooted at the capture. Extra edges only schedule a recheck;
-/// omitting one could leave the enclosing parameter shared after its callback's callee becomes consuming.
-fn frame_dependencies(statements: &[bir::Statement], context: &ReadContext<'_>, callback: bool) -> HashSet<Candidate> {
-    let mut dependencies = HashSet::new();
-    walk_neighbors(statements, &mut |statement, next| {
-        if let bir::StatementKind::Call { callee, args, .. } = &statement.kind {
-            for (index, argument) in args.iter().enumerate() {
-                let Some(value) = argument.as_one() else { continue };
-                if !callback && !uses(value, context) {
-                    continue;
-                }
-                let argument = |index| argument_type(args, index, context.locals, context.field_types);
-                if let Some(dependency) = call_input(callee, index, context.signatures, context.candidates)
-                    .filter(|selected| {
-                        callback
-                            || selected
-                                .shared_owner(context.candidates, || argument(0))
-                                .is_some_and(|owner| argument(index).as_ref() == Some(owner.as_ref()))
-                    })
-                    .and_then(|selected| selected.parameter.candidate)
-                    .filter(|dependency| context.candidates.contains(dependency))
-                {
-                    dependencies.insert(dependency);
-                }
-            }
-        }
-        if let bir::StatementKind::Assign {
-            place,
-            rvalue:
-                bir::Rvalue::Closure {
-                    captured_operands,
-                    body,
-                    ..
-                },
-        } = &statement.kind
-            && immediate_callback(place, next, context)
-        {
-            for (operand, local) in captured_operands.iter().zip(&body.capture_locals) {
-                if uses(operand, context) {
-                    let captured = ReadContext {
-                        local: *local,
-                        cursor: false,
-                        derived: false,
-                        ..*context
-                    };
-                    dependencies.extend(frame_dependencies(&body.stmts, &captured, true));
-                }
-            }
-        }
-    });
-    dependencies
 }
 
 /// Whether every read of `owner` in its frame leaves it in place, and nothing writes it once `closure` is built. The

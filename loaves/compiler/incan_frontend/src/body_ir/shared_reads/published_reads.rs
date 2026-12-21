@@ -3,13 +3,17 @@
 //! "never consumed" rule. An input of a published callable borrows only when its whole body reads it, settled under
 //! the same hypothesis the base settled every callable with, so the published signature is the base's.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 
-use super::closure_reads::{self, FrameClosures};
-use super::{Candidate, FieldTypes, ReadContext, Signatures, bir, readonly};
+use super::call_proofs::Checks;
+use super::closure_reads::FrameClosures;
+use super::read_rules::readonly_proof;
+use super::settlement::Settlement;
+use super::{Candidate, FieldTypes, ReadContext, Signatures, bir};
 
 /// Settle the base's decreasing fixed point over `candidates`: an input stays shared only when its body reads it, and
-/// a callee input that loses shared access refuses every candidate that forwards to it.
+/// a callee input that loses shared access refuses every candidate that forwards to it, directly or through a
+/// temporary.
 pub(super) fn read_only_parameters(
     modules: &[bir::BodyIrModule],
     signatures: &Signatures,
@@ -17,11 +21,12 @@ pub(super) fn read_only_parameters(
     closures: &FrameClosures,
     mut candidates: HashSet<Candidate>,
 ) -> HashSet<Candidate> {
-    let mut dependents: HashMap<Candidate, HashSet<Candidate>> = HashMap::new();
-    let mut refused = VecDeque::new();
+    let retained = HashSet::new();
+    let checks = Checks::recording(&candidates, &retained);
+    let mut settlement = Settlement::default();
     for &candidate in &candidates {
         let Some((body, local)) = candidate_body(modules, candidate) else {
-            refused.push_back(candidate);
+            settlement.refuse(candidate);
             continue;
         };
         let read = ReadContext {
@@ -34,26 +39,9 @@ pub(super) fn read_only_parameters(
             cursor: false,
             derived: false,
         };
-        if !readonly(&body.block.stmts, &read) {
-            refused.push_back(candidate);
-            continue;
-        }
-        for dependency in closure_reads::dependencies(&body.block.stmts, &read) {
-            dependents.entry(dependency).or_default().insert(candidate);
-        }
+        settlement.record(candidate, readonly_proof(&body.block.stmts, &read, checks), &candidates);
     }
-    while let Some(refused_candidate) = refused.pop_front() {
-        if !candidates.remove(&refused_candidate) {
-            continue;
-        }
-        if let Some(affected) = dependents.get(&refused_candidate) {
-            for &candidate in affected {
-                if candidates.contains(&candidate) {
-                    refused.push_back(candidate);
-                }
-            }
-        }
-    }
+    settlement.settle(&mut candidates);
     candidates
 }
 
