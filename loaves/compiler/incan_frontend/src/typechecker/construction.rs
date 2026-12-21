@@ -19,6 +19,12 @@ impl TypeChecker {
         self.graph_body_records = records;
     }
 
+    /// Share the nominal bindings of every checker of one unit, so that their modules' scopes hold each equal binding
+    /// once.
+    pub fn set_nominal_name_pool(&mut self, pool: super::NominalNamePool) {
+        self.nominal_name_pool = pool;
+    }
+
     /// Set the declared Rust crate names from `loaf.toml [rust-dependencies]` for checked direct imports and derives.
     pub fn set_declared_crate_names(&mut self, names: HashSet<String>) {
         self.declared_crate_names = Some(names);

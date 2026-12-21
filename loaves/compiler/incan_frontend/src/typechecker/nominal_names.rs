@@ -1,9 +1,9 @@
 //! The nominal scopes that declarations keep. The scopes of modules imported after one another share the entries that
-//! those modules have in common.
+//! those modules have in common, and the modules of one unit share each name that they bind to the same declaration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{IdentityBindings, NominalLookup, nominal_carrier_key};
@@ -26,6 +26,36 @@ enum Node {
     Branch(Children),
     /// Every name with this hash.
     Names(u64, Vec<(String, CanonicalSymbolId)>),
+}
+
+impl Node {
+    /// Whether this node binds only `name`.
+    fn binds_only(&self, name: &str) -> bool {
+        matches!(self, Self::Names(_, names) if names.len() == 1 && names[0].0 == name)
+    }
+}
+
+/// The nodes that bind one name each, kept once for every scope that the checkers of one unit build. The modules of a
+/// unit bind mostly the same names to the same declarations, so their scopes point to the same nodes instead of each
+/// holding its own copy of every name and declaration.
+#[derive(Clone, Debug, Default)]
+pub struct NominalNamePool(Arc<Mutex<HashMap<String, Vec<Arc<Node>>>>>);
+
+impl NominalNamePool {
+    /// The node that binds `name` to `identity`, made the first time a scope of this unit binds it.
+    fn node(&self, hash: u64, name: &str, identity: &CanonicalSymbolId) -> Arc<Node> {
+        let mut nodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = nodes.get(name).into_iter().flatten().find(|node| match node.as_ref() {
+            Node::Names(_, names) => names[0].1 == *identity,
+            Node::Branch(_) => false,
+        });
+        if let Some(node) = held {
+            return Arc::clone(node);
+        }
+        let node = Arc::new(Node::Names(hash, vec![(name.to_owned(), identity.clone())]));
+        nodes.entry(name.to_owned()).or_default().push(Arc::clone(&node));
+        node
+    }
 }
 
 /// A map from names to declarations that copies in constant time. A changed copy shares every entry with the original
@@ -52,9 +82,9 @@ impl SharedNames {
         }
     }
 
-    /// Bind one name in this copy, replacing the declaration it selected.
-    pub(super) fn insert(&mut self, name: &str, identity: &CanonicalSymbolId) {
-        insert(&mut self.0, name_hash(name), 0, name, identity);
+    /// Bind one name in this copy, replacing the declaration it selected. The binding is the pool's node for it.
+    pub(super) fn insert(&mut self, pool: &NominalNamePool, name: &str, identity: &CanonicalSymbolId) {
+        insert(&mut self.0, pool, name_hash(name), 0, name, identity);
     }
 
     /// Remove one name from this copy.
@@ -89,10 +119,18 @@ fn digit(hash: u64, depth: u32) -> usize {
 }
 
 /// Bind a name below this slot, copying only the nodes that another tree still shares. Two different hashes part
-/// before their digits run out.
-fn insert(slot: &mut Option<Arc<Node>>, hash: u64, depth: u32, name: &str, identity: &CanonicalSymbolId) {
+/// before their digits run out. A name that is alone in its node takes the pool's node, and only names whose hashes
+/// are equal share a node of this tree's own.
+fn insert(
+    slot: &mut Option<Arc<Node>>,
+    pool: &NominalNamePool,
+    hash: u64,
+    depth: u32,
+    name: &str,
+    identity: &CanonicalSymbolId,
+) {
     let Some(node) = slot else {
-        *slot = Some(Arc::new(Node::Names(hash, vec![(name.to_owned(), identity.clone())])));
+        *slot = Some(pool.node(hash, name, identity));
         return;
     };
     if let Node::Names(held, _) = node.as_ref()
@@ -102,8 +140,12 @@ fn insert(slot: &mut Option<Arc<Node>>, hash: u64, depth: u32, name: &str, ident
         children[digit(*held, depth)] = Some(Arc::clone(node));
         *node = Arc::new(Node::Branch(children));
     }
+    if node.binds_only(name) {
+        *node = pool.node(hash, name, identity);
+        return;
+    }
     match Arc::make_mut(node) {
-        Node::Branch(children) => insert(&mut children[digit(hash, depth)], hash, depth + 1, name, identity),
+        Node::Branch(children) => insert(&mut children[digit(hash, depth)], pool, hash, depth + 1, name, identity),
         Node::Names(_, names) => match names.iter_mut().find(|(held, _)| held == name) {
             Some((_, bound)) => *bound = identity.clone(),
             None => names.push((name.to_owned(), identity.clone())),
@@ -111,9 +153,19 @@ fn insert(slot: &mut Option<Arc<Node>>, hash: u64, depth: u32, name: &str, ident
     }
 }
 
-/// Remove a name below this slot, together with the nodes it leaves empty.
+/// Remove a name below this slot, together with the nodes it leaves empty. A node that holds only that name is
+/// dropped without being copied.
 fn remove(slot: &mut Option<Arc<Node>>, hash: u64, depth: u32, name: &str) {
     let Some(node) = slot else { return };
+    if node.binds_only(name) {
+        *slot = None;
+        return;
+    }
+    if let Node::Names(_, names) = node.as_ref()
+        && names.iter().all(|(held, _)| held != name)
+    {
+        return;
+    }
     let empty = match Arc::make_mut(node) {
         Node::Branch(children) => {
             remove(&mut children[digit(hash, depth)], hash, depth + 1, name);
@@ -240,7 +292,7 @@ impl Default for DeclarationScope {
 
 #[cfg(test)]
 mod tests {
-    use super::{CanonicalSymbolId, SharedNames, Table};
+    use super::{CanonicalSymbolId, NominalNamePool, SharedNames, Table};
     use incan_semantics_core::{HirSourceSpan, SemanticSourceTargetKind};
 
     /// A declaration that differs from the others by its name.
@@ -252,6 +304,7 @@ mod tests {
     /// Every copy keeps the names it had when it was made, through replaced, removed and restored names.
     #[test]
     fn a_copy_keeps_its_names_when_the_original_changes() {
+        let pool = NominalNamePool::default();
         let mut names = SharedNames::default();
         let mut expected = Table::new();
         let mut copies = Vec::new();
@@ -262,7 +315,7 @@ mod tests {
                 expected.remove(&name);
             } else {
                 let identity = declaration(&format!("Declared{step}"));
-                names.insert(&name, &identity);
+                names.insert(&pool, &name, &identity);
                 expected.insert(name, identity);
             }
             if step % 50 == 0 {
@@ -279,13 +332,41 @@ mod tests {
         }
     }
 
+    /// Two modules that bind a name to the same declaration hold one node for it; a name that one of them binds to
+    /// another declaration has its own node, and neither module sees the other's binding.
+    #[test]
+    fn scopes_of_one_unit_share_each_equal_binding() {
+        let pool = NominalNamePool::default();
+        let all = (0..300).map(|step| format!("Name{step}")).collect::<Vec<_>>();
+        let mut first = SharedNames::default();
+        let mut second = SharedNames::default();
+        for name in &all {
+            first.insert(&pool, name, &declaration(name));
+        }
+        for name in all.iter().rev() {
+            second.insert(&pool, name, &declaration(name));
+        }
+        second.insert(&pool, "Name7", &declaration("Other"));
+        second.remove("Name8");
+        for name in &all {
+            let (held, other) = (first.get(name), second.get(name));
+            assert_eq!(held, Some(&declaration(name)));
+            match name.as_str() {
+                "Name7" => assert_eq!(other, Some(&declaration("Other"))),
+                "Name8" => assert_eq!(other, None),
+                _ => assert!(held.zip(other).is_some_and(|(held, other)| std::ptr::eq(held, other))),
+            }
+        }
+    }
+
     /// Removing the last name leaves an empty map, whatever the order.
     #[test]
     fn a_map_without_names_holds_no_nodes() {
+        let pool = NominalNamePool::default();
         let mut names = SharedNames::default();
         let all = (0..100).map(|step| format!("Name{step}")).collect::<Vec<_>>();
         for name in &all {
-            names.insert(name, &declaration(name));
+            names.insert(&pool, name, &declaration(name));
         }
         for name in all.iter().rev() {
             names.remove(name);

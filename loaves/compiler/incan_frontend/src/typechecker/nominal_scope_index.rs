@@ -8,7 +8,7 @@ use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::nominal_carrier_key;
 
 use super::TypeChecker;
-use super::nominal_names::{DeclarationScope, SharedNames};
+use super::nominal_names::{DeclarationScope, NominalNamePool, SharedNames};
 use crate::nominal_inventory::InventoryRevision;
 
 /// Where a carrier key takes its declaration from while no binding has that spelling: the first name that selects a
@@ -62,7 +62,7 @@ impl NominalScopeIndex {
         };
         let names = self.read_aliases(checker, names, &aliases);
         let changed = self.read_bindings(checker, names);
-        self.publish(changed);
+        self.publish(&checker.nominal_name_pool, changed);
     }
 
     /// Forget every entry and return all names and aliases to read.
@@ -186,7 +186,7 @@ impl NominalScopeIndex {
     }
 
     /// Write each changed spelling into the scope. A binding wins over a carrier key with the same spelling.
-    fn publish(&mut self, changed: HashSet<String>) {
+    fn publish(&mut self, pool: &NominalNamePool, changed: HashSet<String>) {
         self.count(changed.len());
         for name in changed {
             let selected = self.bound.get(&name).or_else(|| {
@@ -198,7 +198,7 @@ impl NominalScopeIndex {
                 continue;
             }
             match selected {
-                Some(identity) => self.visible.insert(&name, identity),
+                Some(identity) => self.visible.insert(pool, &name, identity),
                 None => self.visible.remove(&name),
             }
             self.unretained.insert(name);

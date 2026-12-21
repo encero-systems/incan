@@ -93,6 +93,7 @@ mod namespace_resolution;
 pub(crate) use namespace_resolution::ResolvedNamespaceMemberKind;
 mod nominal_identities;
 mod nominal_names;
+pub use nominal_names::NominalNamePool;
 mod nominal_scope;
 mod nominal_scope_index;
 mod nominal_type_param_bounds;
@@ -892,6 +893,8 @@ pub struct TypeChecker {
     retained_nominal_carriers: std::collections::BTreeMap<CanonicalSymbolId, String>,
     /// The current module's nominal scope, brought up to date by each import with the names that changed.
     nominal_scope_index: nominal_scope_index::NominalScopeIndex,
+    /// The bindings that the nominal scopes of this checker's unit share.
+    nominal_name_pool: nominal_names::NominalNamePool,
     /// Private value-composition snapshot after declaration collection; lexical alias shadows invalidate it.
     checking_nominal_scope: RefCell<Option<CheckingNominalScope>>,
     /// Original callable signatures before receiver or trait arguments replace their declaration-owned binders.
