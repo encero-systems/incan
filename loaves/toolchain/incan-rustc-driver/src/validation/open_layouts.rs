@@ -101,6 +101,17 @@ fn matches_type(
         (GenericLayoutType::Applied(path, types), Scalar::Enum(slot)) => {
             matching_enum(plan, path, types, *slot, names, arguments)
         }
+        (GenericLayoutType::Applied(path, types), Scalar::Dict(key, value)) if path == "std::collections::HashMap" => {
+            let [key_layout, value_layout] = types.as_slice() else {
+                return false;
+            };
+            leaf_type(key).is_some_and(|ty| matches_type(plan, key_layout, &ty, names, arguments))
+                && leaf_type(value).is_some_and(|ty| matches_type(plan, value_layout, &ty, names, arguments))
+        }
+        (GenericLayoutType::Applied(path, types), Scalar::Set(element)) if path == "std::collections::HashSet" => {
+            let [layout] = types.as_slice() else { return false };
+            leaf_type(element).is_some_and(|ty| matches_type(plan, layout, &ty, names, arguments))
+        }
         (GenericLayoutType::Applied(path, types), Scalar::List(leaf, depth)) if path == "std::vec::Vec" => {
             let [element] = types.as_slice() else { return false };
             if *depth == 1 {

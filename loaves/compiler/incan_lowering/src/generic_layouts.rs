@@ -241,10 +241,13 @@ pub(crate) fn generic_callable_input(
     Ok(GenericLayoutType::Concrete(storage))
 }
 
-/// Use the checked declaration's native item or its local carrier; collection heads have fixed native ADTs.
+/// Use the checked declaration's native item or its local carrier; collection heads have fixed native ADTs. A
+/// dictionary and a set are the standard hashed collections every closed `dict` and `set` lowers to.
 fn generic_layout_path(module: &BodyIrModule, base: &str) -> Result<String, String> {
     match collection_type(base) {
         Some(CollectionTypeId::List) => return Ok("std::vec::Vec".into()),
+        Some(CollectionTypeId::Dict) => return Ok("std::collections::HashMap".into()),
+        Some(CollectionTypeId::Set) => return Ok("std::collections::HashSet".into()),
         Some(CollectionTypeId::Option) => return Ok("std::option::Option".into()),
         Some(CollectionTypeId::Result) => return Ok("std::result::Result".into()),
         _ => {}
