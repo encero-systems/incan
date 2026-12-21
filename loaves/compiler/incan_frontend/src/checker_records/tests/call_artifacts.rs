@@ -67,7 +67,7 @@ fn restores(written: &Written) -> Result<(), Box<dyn std::error::Error>> {
     let first = checked(&original, GraphBodyRecords::default())?;
     let published = records(&original, &first)?;
     let writes = |owner: &CheckedOwnerRecordFields| {
-        let mut rows = owner.local.iter().chain(&owner.final_value);
+        let mut rows = owner.local.rows.iter().chain(&owner.final_value.rows);
         rows.any(|row| row[0] == "artifact-call" && row[2] == written.field)
     };
     if !published.iter().any(writes) {

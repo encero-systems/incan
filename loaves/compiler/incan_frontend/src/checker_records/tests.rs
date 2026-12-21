@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use internal_models_native::{CheckedFamily, checker_fields, from_checker_fields};
+
 use super::{
     CheckedOwnerDependencyRead, CheckedOwnerRecordOutput, GraphBodyRecord, GraphBodyRecords,
     checked_graph_record_outputs, checked_owner_record_outputs, stable_dependency_contexts,
@@ -576,11 +578,11 @@ fn selected_graph_record(
     owner: super::CheckedOwnerRecordFields,
 ) -> Result<super::GraphBodyRecord, Box<dyn std::error::Error>> {
     let refused = |family: &str, fault| format!("{} has a refused {family} record: {fault:?}", owner.name);
-    let local = internal_models_native::from_native_local_fields(&owner.local)
-        .and_then(|record| internal_models_native::native_fields(&record))
+    let local = from_checker_fields(&owner.local, CheckedFamily::Local)
+        .and_then(|record| checker_fields(&record))
         .map_err(|fault| refused("local", fault))?;
-    let final_value = internal_models_native::from_native_final_fields(&owner.final_value)
-        .and_then(|record| internal_models_native::native_fields(&record))
+    let final_value = from_checker_fields(&owner.final_value, CheckedFamily::Final)
+        .and_then(|record| checker_fields(&record))
         .map_err(|fault| refused("final", fault))?;
     Ok(super::GraphBodyRecord {
         identity: owner.identity,
