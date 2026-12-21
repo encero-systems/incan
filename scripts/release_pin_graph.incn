@@ -5,7 +5,6 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
-from std.toml import TomlValue
 from check_support import (
     io_result,
     json_result,
@@ -29,6 +28,22 @@ pub model ProgramGraph:
 
     pub read: list[str]
     pub absent: list[str]
+
+    pub def with_modules(self, modules: list[str], root: str) -> ProgramGraph:
+        """This graph, also reading the absolute `modules`, placed below the checkout `root` as report paths are."""
+        mut prefix = root.clone()
+        if not prefix.endswith("/"):
+            prefix += "/"
+        mut read = self.read.clone()
+        mut seen: set[str] = set(read)
+        for module in modules:
+            path = match module.startswith(prefix):
+                true => module[len(prefix):]
+                false => module.clone()
+            if path not in seen:
+                seen.add(path)
+                read.append(path)
+        return ProgramGraph(read=read, absent=self.absent.clone())
 
 
 pub model ProgramCollection:
@@ -129,17 +144,13 @@ pub def collect_program_graph(
     """
     Collect one release program's graph with the pinned toolchain in the program's production profile.
 
-    1. Check that the release's entry graph can represent its project build.
-    2. Describe the unit and verify that it selected the declared project and entry.
-    3. Collect the graph with that toolchain's compiler and read it strictly.
+    1. Describe the unit and verify that it selected the declared project and entry.
+    2. Collect the graph with that toolchain's compiler and read it strictly.
+    3. A program that links its project's shared library also compiles that library's modules, so they join its graph.
     """
-    # 1. A shared project library needs more than an entry graph.
+    # 1. Retain the unit description and validate the source boundary.
     root = io_result(source.resolve())?
     project = root.joinpath(program.project)
-    manifest = project.joinpath("loaf.toml")
-    require_entry_graph(read(manifest)?)?
-
-    # 2. Retain the unit description and validate the source boundary.
     entry = root.joinpath(program.source_path())
     directory = evidence.joinpath(program.name)
     make_directory(directory)?
@@ -147,42 +158,69 @@ pub def collect_program_graph(
     arguments = ["describe-unit", entry.0, "--unattended", "--profile", program.profile]
     unit = toolchain_text(seed_home.joinpath("bin/oven"), arguments, seed_home, root)?
     write(description, unit)?
-    require_program_unit(unit, project, entry, program.profile)?
+    library = linked_library(unit, project, entry, program.profile)?
 
-    # 3. The compiler collects in a parsing-only session, without requiring native dependency preparation.
+    # 2. The compiler collects in a parsing-only session, without requiring native dependency preparation.
     toolchain = seed_home.joinpath(seed_toolchain_directory(seed_home)?)
     installed = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
     driver = toolchain.joinpath(required_text(installed, "driver")?)
     report = toolchain_text(driver, ["--rust-imports", description.0, "--source-graph"], seed_home, root)?
     write(directory.joinpath("source-graph.json"), report)?
-    return read_program_graph(report, root.0, program.source_path())
+    graph = read_program_graph(report, root.0, program.source_path())?
+
+    # 3. The shared library holds every module of the source root but its tests, whichever the entry imports.
+    match library:
+        Some(source_root) => return Ok(graph.with_modules(library_modules(source_root)?, root.0))
+        None => return Ok(graph)
 
 
-pub def require_entry_graph(manifest: str) -> Result[None, str]:
-    """Require an entry-only graph to account for the build without a shared project library."""
-    scripts = TomlValue
-        .parse(manifest)
-        .and_then((value) => value.get_value("project.scripts"))
-        .and_then((value) => value.as_table())
-        .map_err((error) => error.message())?
-    mut entries: set[str] = set()
-    for script in scripts.values():
-        entries.add(script.as_str().map_err((error) => error.message())?)
-    if len(entries) > 1:
-        return Err("the manifest declares multiple executable sources that can share a project library")
-    return Ok(None)
+pub def library_modules(source_root: Path) -> Result[list[str], str]:
+    """
+    The modules a project's shared library compiles from `source_root`, in byte order: every Incan source but its test
+    modules, its conftest fixtures and the root `main.incn` and `lib.incn` entries. The walk enters no hidden
+    directory, build output (`target`), vendored packages (`node_modules`) or nested project (a `loaf.toml` of its own).
+    """
+    mut modules: list[str] = []
+    mut pending = [source_root]
+    mut index = 0
+    while index < len(pending):
+        directory = pending[index].clone()
+        index += 1
+        at_root = directory.0 == source_root.0
+        for child in io_result(directory.iterdir())?:
+            name = child.name()
+            if name.startswith("."):
+                continue
+            if child.is_dir():
+                if name != "target" and name != "node_modules" and not child.joinpath("loaf.toml").is_file():
+                    pending.append(child)
+            elif is_library_module(name, at_root):
+                modules.append(child.0)
+    return Ok(sorted(modules))
 
 
-def require_program_unit(text: str, project: Path, entry: Path, profile: str) -> Result[None, str]:
-    """Require the described unit to account for the release's exact program and project."""
+def is_library_module(name: str, at_root: bool) -> bool:
+    """Whether a file of that name is a shared library's module: an Incan source, no test or fixture, no root entry."""
+    if not name.endswith(".incn") and not name.endswith(".incan"):
+        return false
+    if name.endswith(".incn") and (name.startswith("test_") or name.endswith("_test.incn") or name == "conftest.incn"):
+        return false
+    return not at_root or name not in ["main.incn", "lib.incn"]
+
+
+pub def linked_library(text: str, project: Path, entry: Path, profile: str) -> Result[Option[Path], str]:
+    """
+    Require the described unit to account for the release's exact program and project, and return the source root of
+    the shared library it links, if it links one.
+    """
     unit = json_result(JsonValue.parse(text))?
-    if unit.get("project_library") is not None:
-        return Err("the described program links a shared project library")
     if required_text(unit, "kind")? != "program" or required_text(unit, "profile")? != profile:
         return Err(f"the unit did not describe a program in profile {profile}")
     if required_text(unit, "project_root")? != project.0 or required_text(unit, "source")? != entry.0:
         return Err(f"the unit did not describe {entry.0} in project {project.0}")
-    return Ok(None)
+    if unit.get("project_library") is None:
+        return Ok(None)
+    return Ok(Some(Path(required_text(unit, "source_root")?)))
 
 
 pub def read_program_graph(text: str, root: str, entry: str) -> Result[ProgramGraph, str]:
