@@ -53,10 +53,9 @@ struct SelectedDefinition {
     exported: bool,
 }
 
-/// Layout 20 addresses trait implementation templates independently of the types and traits that name them.
-pub const RUST_ABI_CACHE_VERSION: u32 = 21;
-/// Same section and cell layout, before the signature digest was retained in the signature payload.
-const RUST_ABI_CACHE_PRE_DIGEST: u32 = 20;
+/// Layout 20 addresses trait implementation templates independently of the types and traits that name them. Version 22
+/// lists for each type only the implementations that can apply to it or a borrow of it.
+pub const RUST_ABI_CACHE_VERSION: u32 = 22;
 
 /// Earliest shipped layout with an authenticated Crumb extraction index.
 const SHIPPED_INDEX_VERSION: u32 = 14;
@@ -67,8 +66,12 @@ pub enum RustAbiCacheError {
     /// The bytes are truncated, out of range or otherwise not a cache of this layout.
     #[error("malformed Rust ABI cache")]
     Malformed,
-    /// The cache was written in another layout version than the one this compiler reads.
-    #[error("Rust ABI cache version {0}; this compiler reads version {RUST_ABI_CACHE_VERSION}")]
+    /// The cache was written in another layout version than the one this compiler reads. A toolchain reads only the
+    /// caches its own build wrote, so the toolchain and the cache need to come from one build.
+    #[error(
+        "Rust ABI cache version {0}; this compiler reads version {RUST_ABI_CACHE_VERSION}: relink the toolchain so \
+         that it and its Rust ABI caches come from one build"
+    )]
     Version(u32),
     /// A shipped cache's layout predates the Crumb index used to select re-extraction.
     #[error("Rust ABI cache version {0} predates the Crumb extraction index")]
@@ -455,10 +458,8 @@ impl RustAbiCache {
     /// its semantics are safely reproducible.
     pub(crate) fn decode_shipped(bytes: Vec<u8>) -> Result<ShippedRustAbiCache, RustAbiCacheError> {
         match cache_version(&bytes)? {
-            RUST_ABI_CACHE_VERSION | RUST_ABI_CACHE_PRE_DIGEST => {
-                Self::decode_owned(bytes).map(ShippedRustAbiCache::Current)
-            }
-            version if (SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_PRE_DIGEST).contains(&version) => {
+            RUST_ABI_CACHE_VERSION => Self::decode_owned(bytes).map(ShippedRustAbiCache::Current),
+            version if (SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_VERSION).contains(&version) => {
                 shipped_index_paths(&bytes).map(ShippedRustAbiCache::Previous)
             }
             version if version < RUST_ABI_CACHE_VERSION => Err(RustAbiCacheError::Unextractable(version)),
