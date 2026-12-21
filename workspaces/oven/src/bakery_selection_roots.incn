@@ -97,15 +97,21 @@ def owner_exists(owner: str, mut exists: dict[str, bool]) -> Result[bool, str]:
     return Ok(exists[owner])
 
 
-pub def stale_standalone_selectors(current: Snapshot, live: set[str]) -> Result[list[str], str]:
-    """Keep up to the cache limit of standalone selectors whose primary and warning units are still reachable."""
+pub def stale_standalone_selectors(
+    current: Snapshot, live: Borrowed[set[str]], expired: Borrowed[dict[str, bool]],
+) -> Result[list[str], str]:
+    """
+    Keep up to the cache limit of standalone selectors whose primary unit is still reachable and whose warning unit,
+    when one was stored, is not expiring. A selector can name the warning unit a later request will look for before
+    any is stored.
+    """
     mut retained = 0
     mut stale: list[str] = []
     for key in store_result(keys_with_prefix(current, STANDALONE_PROGRAM_PREFIX))?:
         if retained < STANDALONE_CACHE_LIMIT:
             if let Some(data) = store_result(get(current, key))?:
                 unit = decode_program(key, data)?
-                if unit.identity in live and (unit.warnings == "" or unit.warnings in live):
+                if unit.identity in live and unit.warnings not in expired:
                     retained += 1
                     continue
         stale.append(key)

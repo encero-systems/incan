@@ -125,7 +125,7 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     expired = expiring(store, current, facts, registrations, installed)?
     retire_graph_bindings(store, facts, expired)?
     live = set([identity for identity in facts.keys() if identity not in expired])
-    stale = stale_standalone_selectors(current, live)?
+    stale = stale_standalone_selectors(current, live, expired)?
     remove_expired_records(order, current, expired, stale)?
     remove_expired_layouts(store, facts, expired)?
     for project in registrations.orphaned:
